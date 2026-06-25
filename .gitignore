@@ -1,0 +1,5 @@
+# Binary build target
+/bin/
+
+# dotenv files
+.env
