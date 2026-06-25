@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"log/slog"
@@ -42,11 +43,43 @@ func main() {
 		l.Error(err.Error())
 		os.Exit(1)
 	}
-	prompt := "What would be a good company name for a company that makes colorful socks?"
-	completion, err := llms.GenerateFromSinglePrompt(ctx, llm, prompt)
-	if err != nil {
-		l.Error(err.Error())
-		os.Exit(1)
+
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "You are a helpful assistant."),
 	}
-	fmt.Println(completion)
+
+	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
+	scanner := bufio.NewScanner(os.Stdin)
+	for {
+		fmt.Print("> ")
+		if !scanner.Scan() {
+			break
+		}
+		err := scanner.Err()
+		if err != nil {
+			l.Error(err.Error())
+			break
+		}
+
+		text := scanner.Text()
+		if text == "exit" || text == "quit" {
+			break
+		}
+		if text == "" {
+			continue
+		}
+
+		messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, text))
+
+		completion, err := llm.GenerateContent(ctx, messages)
+		if err != nil {
+			l.Error(err.Error())
+			continue
+		}
+
+		response := completion.Choices[0].Content
+		fmt.Println(response)
+
+		messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, response))
+	}
 }
