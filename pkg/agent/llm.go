@@ -1,0 +1,215 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+
+	sasha "github.com/sashabaranov/go-openai"
+	"github.com/tmc/langchaingo/llms"
+)
+
+// CustomOpenAILLM implements llms.Model using sashabaranov/go-openai
+type CustomOpenAILLM struct {
+	client *sasha.Client
+	model  string
+}
+
+func NewCustomOpenAILLM(apiKey, baseURL, model string) *CustomOpenAILLM {
+	config := sasha.DefaultConfig(apiKey)
+	if baseURL != "" {
+		config.BaseURL = baseURL
+	}
+	return &CustomOpenAILLM{
+		client: sasha.NewClientWithConfig(config),
+		model:  model,
+	}
+}
+
+func (w *CustomOpenAILLM) Call(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
+	return llms.GenerateFromSinglePrompt(ctx, w, prompt, options...)
+}
+
+func convertRole(role llms.ChatMessageType) string {
+	switch role {
+	case llms.ChatMessageTypeSystem:
+		return sasha.ChatMessageRoleSystem
+	case llms.ChatMessageTypeAI:
+		return sasha.ChatMessageRoleAssistant
+	case llms.ChatMessageTypeHuman:
+		return sasha.ChatMessageRoleUser
+	case llms.ChatMessageTypeTool:
+		return sasha.ChatMessageRoleTool
+	default:
+		return sasha.ChatMessageRoleUser
+	}
+}
+
+func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error) {
+	opts := &llms.CallOptions{}
+	for _, opt := range options {
+		opt(opts)
+	}
+
+	req := sasha.ChatCompletionRequest{
+		Model:       w.model,
+		Temperature: float32(opts.Temperature),
+	}
+	if req.Model == "" {
+		req.Model = sasha.GPT4o
+	}
+
+	// Convert messages
+	for _, m := range messages {
+		sm := sasha.ChatCompletionMessage{
+			Role: convertRole(m.Role),
+		}
+		for _, p := range m.Parts {
+			switch part := p.(type) {
+			case llms.TextContent:
+				sm.Content += part.Text
+			case llms.ToolCall:
+				sm.ToolCalls = append(sm.ToolCalls, sasha.ToolCall{
+					ID:   part.ID,
+					Type: sasha.ToolType(part.Type),
+					Function: sasha.FunctionCall{
+						Name:      part.FunctionCall.Name,
+						Arguments: part.FunctionCall.Arguments,
+					},
+				})
+			case llms.ToolCallResponse:
+				sm.ToolCallID = part.ToolCallID
+				sm.Name = part.Name
+				sm.Content += part.Content
+			}
+		}
+		req.Messages = append(req.Messages, sm)
+	}
+
+	// Convert tools
+	for _, t := range opts.Tools {
+		b, _ := json.Marshal(t.Function.Parameters)
+		var params interface{}
+		json.Unmarshal(b, &params)
+
+		req.Tools = append(req.Tools, sasha.Tool{
+			Type: sasha.ToolType(t.Type),
+			Function: &sasha.FunctionDefinition{
+				Name:        t.Function.Name,
+				Description: t.Function.Description,
+				Parameters:  params,
+			},
+		})
+	}
+
+	if opts.StreamingFunc != nil {
+		req.Stream = true
+		stream, err := w.client.CreateChatCompletionStream(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		defer stream.Close()
+
+		var textResponse string
+		var toolCalls []sasha.ToolCall
+
+		for {
+			resp, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+
+			if len(resp.Choices) == 0 {
+				continue
+			}
+
+			delta := resp.Choices[0].Delta
+
+			// Handle tool calls
+			if len(delta.ToolCalls) > 0 {
+				tc := delta.ToolCalls[0]
+				idx := 0
+				if tc.Index != nil {
+					idx = *tc.Index
+				}
+
+				// ensure capacity
+				for len(toolCalls) <= idx {
+					toolCalls = append(toolCalls, sasha.ToolCall{
+						Type: sasha.ToolTypeFunction,
+					})
+				}
+
+				if tc.ID != "" {
+					toolCalls[idx].ID = tc.ID
+				}
+				if tc.Function.Name != "" {
+					toolCalls[idx].Function.Name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					toolCalls[idx].Function.Arguments += tc.Function.Arguments
+				}
+				continue
+			}
+
+			// Handle text
+			if delta.Content != "" {
+				textResponse += delta.Content
+				if err := opts.StreamingFunc(ctx, []byte(delta.Content)); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		respChoice := &llms.ContentChoice{
+			Content: textResponse,
+		}
+		for _, tc := range toolCalls {
+			respChoice.ToolCalls = append(respChoice.ToolCalls, llms.ToolCall{
+				ID:   tc.ID,
+				Type: string(tc.Type),
+				FunctionCall: &llms.FunctionCall{
+					Name:      tc.Function.Name,
+					Arguments: tc.Function.Arguments,
+				},
+			})
+		}
+
+		return &llms.ContentResponse{
+			Choices: []*llms.ContentChoice{respChoice},
+		}, nil
+	}
+
+	// Non-streaming fallback
+	resp, err := w.client.CreateChatCompletion(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(resp.Choices) == 0 {
+		return nil, errors.New("no choices returned")
+	}
+
+	choice := resp.Choices[0]
+	respChoice := &llms.ContentChoice{
+		Content: choice.Message.Content,
+	}
+	for _, tc := range choice.Message.ToolCalls {
+		respChoice.ToolCalls = append(respChoice.ToolCalls, llms.ToolCall{
+			ID:   tc.ID,
+			Type: string(tc.Type),
+			FunctionCall: &llms.FunctionCall{
+				Name:      tc.Function.Name,
+				Arguments: tc.Function.Arguments,
+			},
+		})
+	}
+
+	return &llms.ContentResponse{
+		Choices: []*llms.ContentChoice{respChoice},
+	}, nil
+}
