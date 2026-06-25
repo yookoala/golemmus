@@ -51,9 +51,9 @@ func NewAgent(ctx context.Context, config *Config, logger *slog.Logger) *Agent {
 	}
 }
 
-// Run starts the agent's main loop, allowing it to interact with the user and
-// generate responses using the OpenAI API.
-func (a *Agent) Run() error {
+// ProxyLoop is the main loop for the agent to pass user input to the LLM and
+// pass responses from the LLM back to the user.
+func (a *Agent) ProxyLoop() {
 	ctx, c, l := a.ctx, a.config, a.logger
 	llm, err := openai.New(
 		openai.WithToken(c.OpenaiApiKey),
@@ -64,91 +64,100 @@ func (a *Agent) Run() error {
 		os.Exit(1)
 	}
 
-	// LLM interaction loop
-	go func() {
-		// Send the system prompt as the first message to the LLM.
-		messages := []llms.MessageContent{
-			llms.TextParts(llms.ChatMessageTypeSystem, a.sysPrompt),
+	// Send the system prompt as the first message to the LLM.
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, a.sysPrompt),
+	}
+
+	// The main loop for passing user input to the LLM and
+	// pass responses from the LLM to the user.
+	for {
+		select {
+		case <-a.chDone:
+			return
+		case i := <-a.chInput:
+			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
+
+			// Create a variable to capture the full response over time
+			var fullResponse string
+
+			// Call GenerateContent with the streaming function option
+			_, err := llm.GenerateContent(ctx, messages, llms.WithStreamingFunc(
+				func(ctx context.Context, chunk []byte) error {
+					text := string(chunk)
+					fullResponse += text
+
+					// Send chunk to the output channel for printing
+					a.chOutput <- &Comm{Content: text}
+					return nil
+				},
+			))
+
+			if err != nil {
+				l.Error(err.Error())
+				continue
+			}
+
+			// Continue storing the complete response in messages as normal
+			messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
+
+			// Tell the input/output loop that we are done with this response
+			a.chOutput <- &Comm{End: true}
 		}
+	}
+}
 
-		// The main loop for passing user input to the LLM and
-		// pass responses from the LLM to the user.
-		for {
-			select {
-			case <-a.chDone:
-				return
-			case i := <-a.chInput:
-				messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
-
-				// Create a variable to capture the full response over time
-				var fullResponse string
-
-				// Call GenerateContent with the streaming function option
-				_, err := llm.GenerateContent(ctx, messages, llms.WithStreamingFunc(
-					func(ctx context.Context, chunk []byte) error {
-						text := string(chunk)
-						fullResponse += text
-
-						// Send chunk to the output channel for printing
-						a.chOutput <- &Comm{Content: text}
-						return nil
-					},
-				))
-
+// IOLoop handles user input and output, allowing the user to interact with the agent
+// in the terminal interface.
+func (a *Agent) IOLoop() {
+	l := a.logger
+	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
+	scanner := bufio.NewScanner(os.Stdin)
+	for {
+		select {
+		case <-a.chDone:
+			return
+		case o := <-a.chOutput:
+			fmt.Print(o.Content)
+			if o.End {
+				// Only unlock after the full output has been printed
+				// to avoid interleaving with user input.
+				fmt.Println()
+				a.ioLock.Unlock()
+			}
+		default:
+			if a.ioLock.TryLock() {
+				fmt.Print("> ")
+				if !scanner.Scan() {
+					break
+				}
+				err := scanner.Err()
 				if err != nil {
 					l.Error(err.Error())
+					break
+				}
+
+				text := scanner.Text()
+				if text == "exit" || text == "quit" {
+					break
+				}
+				if text == "" {
 					continue
 				}
-
-				// Continue storing the complete response in messages as normal
-				messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
-
-				// Tell the input/output loop that we are done with this response
-				a.chOutput <- &Comm{End: true}
+				a.chInput <- &Comm{Content: text}
 			}
 		}
-	}()
+	}
+}
+
+// Run starts the agent's main loop, allowing it to interact with the user and
+// generate responses using the OpenAI API.
+func (a *Agent) Run() error {
+	// LLM interaction loop
+	go a.ProxyLoop()
 
 	// User input/output loop
-	go func() {
-		fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
-		scanner := bufio.NewScanner(os.Stdin)
-		for {
-			select {
-			case <-a.chDone:
-				return
-			case o := <-a.chOutput:
-				fmt.Print(o.Content)
-				if o.End {
-					// Only unlock after the full output has been printed
-					// to avoid interleaving with user input.
-					fmt.Println()
-					a.ioLock.Unlock()
-				}
-			default:
-				if a.ioLock.TryLock() {
-					fmt.Print("> ")
-					if !scanner.Scan() {
-						break
-					}
-					err := scanner.Err()
-					if err != nil {
-						l.Error(err.Error())
-						break
-					}
-
-					text := scanner.Text()
-					if text == "exit" || text == "quit" {
-						break
-					}
-					if text == "" {
-						continue
-					}
-					a.chInput <- &Comm{Content: text}
-				}
-			}
-		}
-	}()
+	go a.IOLoop()
 
 	// Block until the agent is done, allowing the user to exit gracefully.
 	<-a.chDone
