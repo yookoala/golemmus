@@ -3,9 +3,11 @@ package agent
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"sync"
 
 	"github.com/tmc/langchaingo/llms"
@@ -14,6 +16,46 @@ import (
 type Config struct {
 	OpenaiApiKey string
 	OpenaiApiUrl string
+}
+
+// Mock tools listing for now.
+var fileTools = []llms.Tool{
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "read_file",
+			Description: "Reads the contents of a file.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename": map[string]any{
+						"type":        "string",
+						"description": "The path to the file to read",
+					},
+				},
+				"required": []string{"filename"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "write_file",
+			Description: "Writes content to a file.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename": map[string]any{
+						"type": "string",
+					},
+					"content": map[string]any{
+						"type": "string",
+					},
+				},
+				"required": []string{"filename", "content"},
+			},
+		},
+	},
 }
 
 type Agent struct {
@@ -84,44 +126,83 @@ func (a *Agent) ProxyLoop() {
 		case i := <-a.chInput:
 			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
 
-			// Create a variable to capture the full response over time
-			var fullResponse string
+			for {
+				var fullResponse string
 
-			// Call GenerateContent with the streaming function option
-			_, err := llm.GenerateContent(ctx, messages, llms.WithStreamingFunc(
-				func(ctx context.Context, chunk []byte) error {
-					text := string(chunk)
-					fullResponse += text
+				// Call GenerateContent with the streaming function option and tools
+				completion, err := llm.GenerateContent(ctx, messages,
+					llms.WithTools(fileTools),
+					llms.WithStreamingFunc(
+						func(ctx context.Context, chunk []byte) error {
+							text := string(chunk)
+							fullResponse += text
 
-					// Determine the content type from the context
-					contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
+							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
+							commType := CommTypeText
+							if contentType == StreamContentTypeToolCall {
+								commType = CommTypeToolCall
+							}
 
-					var commType CommType
-					if contentType == StreamContentTypeToolCall {
-						commType = CommTypeToolCall
-					} else {
-						commType = CommTypeText
-					}
+							a.chOutput <- &Comm{
+								Content: text,
+								Type:    commType,
+							}
+							return nil
+						},
+					),
+				)
 
-					// Send chunk to the output channel with the proper type
-					a.chOutput <- &Comm{
-						Content: text,
-						Type:    commType,
-					}
-					return nil
-				},
-			))
+				if err != nil {
+					l.Error(err.Error())
+					break // break inner loop, let user try again
+				}
 
-			if err != nil {
-				l.Error(err.Error())
-				continue
+				choice := completion.Choices[0]
+
+				// Append normal text response if generated
+				if fullResponse != "" {
+					messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
+				}
+
+				// If no tools were called, we are done with this turn
+				if len(choice.ToolCalls) == 0 {
+					a.chOutput <- &Comm{End: true}
+					break
+				}
+
+				// Add the tool call to history
+				messages = append(messages, llms.MessageContent{
+					Role: llms.ChatMessageTypeAI,
+					Parts: []llms.ContentPart{
+						llms.ToolCall{
+							ID:           choice.ToolCalls[0].ID,
+							Type:         choice.ToolCalls[0].Type,
+							FunctionCall: choice.ToolCalls[0].FunctionCall,
+						},
+					},
+				})
+
+				// Let user know execution is happening
+				a.chOutput <- &Comm{
+					Type:    CommTypeToolCall,
+					Content: "\n[Executing Tool: " + choice.ToolCalls[0].FunctionCall.Name + "]\n",
+				}
+
+				// Execute tool
+				toolResult := executeTool(choice.ToolCalls[0])
+
+				// Provide result to LLM
+				messages = append(messages, llms.MessageContent{
+					Role: llms.ChatMessageTypeTool,
+					Parts: []llms.ContentPart{
+						llms.ToolCallResponse{
+							ToolCallID: choice.ToolCalls[0].ID,
+							Name:       choice.ToolCalls[0].FunctionCall.Name,
+							Content:    toolResult,
+						},
+					},
+				})
 			}
-
-			// Continue storing the complete response in messages as normal
-			messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
-
-			// Tell the input/output loop that we are done with this response
-			a.chOutput <- &Comm{End: true}
 		}
 	}
 }
@@ -186,4 +267,57 @@ func (a *Agent) Run() error {
 func (a *Agent) Exit() error {
 	close(a.chDone)
 	return nil
+}
+
+// executeTool handles executing the requested tool
+func executeTool(call llms.ToolCall) string {
+	var args map[string]interface{}
+	err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args)
+	if err != nil {
+		return "Error parsing tool arguments: " + err.Error()
+	}
+
+	switch call.FunctionCall.Name {
+	case "read_file":
+		filename, ok := args["filename"].(string)
+		if !ok || filename == "" {
+			return "Error: missing or invalid 'filename' argument"
+		}
+
+		data, err := os.ReadFile(filename)
+		if err != nil {
+			return "Error reading file: " + err.Error()
+		}
+		return string(data)
+
+	case "write_file":
+		filename, ok := args["filename"].(string)
+		if !ok || filename == "" {
+			return "Error: missing or invalid 'filename' argument"
+		}
+
+		content, ok := args["content"].(string)
+		if !ok {
+			return "Error: missing 'content' argument"
+		}
+
+		dir := path.Dir(filename)
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			os.MkdirAll(dir, 0755)
+		} else if err != nil {
+			return "Error checking directory: " + err.Error()
+		} else if info, err := os.Stat(dir); err != nil {
+			return "Error checking directory: " + err.Error()
+		} else if !info.IsDir() {
+			return "Error: " + dir + " is not a directory"
+		}
+
+		err = os.WriteFile(filename, []byte(content), 0644)
+		if err != nil {
+			return "Error writing file: " + err.Error()
+		}
+		return "File successfully written."
+	}
+
+	return "Unknown tool"
 }
