@@ -51,6 +51,12 @@ func NewAgent(ctx context.Context, config *Config, logger *slog.Logger) *Agent {
 	}
 }
 
+// SetSystemPrompt sets the system prompt for the agent, which is used to
+// guide the behavior of the LLM for the agent.
+func (a *Agent) SetSystemPrompt(prompt string) {
+	a.sysPrompt = prompt
+}
+
 // ProxyLoop is the main loop for the agent to pass user input to the LLM and
 // pass responses from the LLM back to the user.
 func (a *Agent) ProxyLoop() {
