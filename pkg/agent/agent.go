@@ -77,6 +77,7 @@ type CommType int
 const (
 	CommTypeText CommType = iota
 	CommTypeToolCall
+	CommTypeReasoning
 )
 
 type Comm struct {
@@ -141,6 +142,8 @@ func (a *Agent) ProxyLoop() {
 							commType := CommTypeText
 							if contentType == StreamContentTypeToolCall {
 								commType = CommTypeToolCall
+							} else if contentType == StreamContentTypeReasoning {
+								commType = CommTypeReasoning
 							}
 
 							a.chOutput <- &Comm{
@@ -213,12 +216,26 @@ func (a *Agent) IOLoop() {
 	l := a.logger
 	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
 	scanner := bufio.NewScanner(os.Stdin)
+	prevType := CommTypeText
+
 	for {
 		select {
 		case <-a.chDone:
 			return
 		case o := <-a.chOutput:
-			fmt.Print(o.Content)
+			switch o.Type {
+			case CommTypeReasoning:
+				fmt.Printf("\033[90m%s\033[0m", o.Content)
+			case CommTypeToolCall:
+				fmt.Printf("\033[93m%s\033[0m", o.Content)
+			default:
+				fmt.Print(o.Content)
+			}
+			if prevType != o.Type {
+				fmt.Println()
+			}
+			prevType = o.Type
+
 			if o.End {
 				// Only unlock after the full output has been printed
 				// to avoid interleaving with user input.

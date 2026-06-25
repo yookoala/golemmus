@@ -57,6 +57,7 @@ type StreamContentType int
 const (
 	StreamContentTypeText StreamContentType = iota
 	StreamContentTypeToolCall
+	StreamContentTypeReasoning
 )
 
 func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error) {
@@ -174,7 +175,18 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 				continue
 			}
 
-			// Handle text
+			// Handle reasoning content
+			if delta.ReasoningContent != "" {
+				// Inject reasoning type into the context
+				ctxWithMeta := context.WithValue(ctx, StreamContextKey, StreamContentTypeReasoning)
+				if err := opts.StreamingFunc(ctxWithMeta, []byte(delta.ReasoningContent)); err != nil {
+					return nil, err
+				}
+				// Optionally, if you want it included in the final text response:
+				// textResponse += delta.ReasoningContent
+			}
+
+			// Handle regular text
 			if delta.Content != "" {
 				textResponse += delta.Content
 				// Inject text type into the context before calling the streaming function
