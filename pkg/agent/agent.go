@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 
 	"github.com/tmc/langchaingo/llms"
 	"github.com/tmc/langchaingo/llms/openai"
@@ -21,6 +22,17 @@ type Agent struct {
 	config    *Config
 	logger    *slog.Logger
 	sysPrompt string
+	chInput   chan *Comm
+	chOutput  chan *Comm
+	chDone    chan int
+
+	// ioLock is the RWMutex used to synchronize access to the
+	// ioLock of LLM outputs.
+	ioLock *sync.RWMutex
+}
+
+type Comm struct {
+	Content string
 }
 
 // NewAgent creates a new Agent instance with the provided context, configuration,
@@ -31,6 +43,10 @@ func NewAgent(ctx context.Context, config *Config, logger *slog.Logger) *Agent {
 		config:    config,
 		logger:    logger,
 		sysPrompt: "You are a helpful assistant.",
+		chInput:   make(chan *Comm),
+		chOutput:  make(chan *Comm),
+		chDone:    make(chan int),
+		ioLock:    new(sync.RWMutex),
 	}
 }
 
@@ -47,44 +63,80 @@ func (a *Agent) Run() error {
 		os.Exit(1)
 	}
 
-	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, a.sysPrompt),
-	}
-
-	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
-	scanner := bufio.NewScanner(os.Stdin)
-	for {
-		fmt.Print("> ")
-		if !scanner.Scan() {
-			break
-		}
-		err := scanner.Err()
-		if err != nil {
-			l.Error(err.Error())
-			break
+	// LLM interaction loop
+	go func() {
+		// Send the system prompt as the first message to the LLM.
+		messages := []llms.MessageContent{
+			llms.TextParts(llms.ChatMessageTypeSystem, a.sysPrompt),
 		}
 
-		text := scanner.Text()
-		if text == "exit" || text == "quit" {
-			break
+		// The main loop for passing user input to the LLM and
+		// pass responses from the LLM to the user.
+		for {
+			select {
+			case <-a.chDone:
+				return
+			case i := <-a.chInput:
+				messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
+
+				completion, err := llm.GenerateContent(ctx, messages)
+				if err != nil {
+					l.Error(err.Error())
+					continue
+				}
+				response := completion.Choices[0].Content
+
+				// Append the AI response to the messages slice to continue with.
+				messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, response))
+
+				// Pass the response to the output channel for further processing or display.
+				a.chOutput <- &Comm{Content: response}
+			}
 		}
-		if text == "" {
-			continue
+	}()
+
+	// User input/output loop
+	go func() {
+		fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
+		scanner := bufio.NewScanner(os.Stdin)
+		for {
+			select {
+			case <-a.chDone:
+				return
+			case o := <-a.chOutput:
+				fmt.Println(o.Content)
+				a.ioLock.Unlock() // Only unlock after the output has been printed to avoid interleaving with user input.
+			default:
+				if a.ioLock.TryLock() {
+					fmt.Print("> ")
+					if !scanner.Scan() {
+						break
+					}
+					err := scanner.Err()
+					if err != nil {
+						l.Error(err.Error())
+						break
+					}
+
+					text := scanner.Text()
+					if text == "exit" || text == "quit" {
+						break
+					}
+					if text == "" {
+						continue
+					}
+					a.chInput <- &Comm{Content: text}
+				}
+			}
 		}
+	}()
 
-		messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, text))
+	// Block until the agent is done, allowing the user to exit gracefully.
+	<-a.chDone
+	return nil
+}
 
-		completion, err := llm.GenerateContent(ctx, messages)
-		if err != nil {
-			l.Error(err.Error())
-			continue
-		}
-
-		response := completion.Choices[0].Content
-		fmt.Println(response)
-
-		messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, response))
-	}
-
+func (a *Agent) Exit() error {
+	close(a.chDone)
 	return nil
 }
