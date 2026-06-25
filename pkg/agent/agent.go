@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"sync"
 
 	"github.com/tmc/langchaingo/llms"
@@ -53,6 +55,111 @@ var fileTools = []llms.Tool{
 					},
 				},
 				"required": []string{"filename", "content"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "delete_file",
+			Description: "Deletes a file or directory.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "The path to the file or directory to delete",
+					},
+				},
+				"required": []string{"path"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "git_cmd",
+			Description: "Executes a git command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"args": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Arguments for the git command",
+					},
+				},
+				"required": []string{"args"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "find_cmd",
+			Description: "Executes a find command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"args": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Arguments for the find command",
+					},
+				},
+				"required": []string{"args"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "grep_cmd",
+			Description: "Executes a grep command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"args": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Arguments for the grep command",
+					},
+				},
+				"required": []string{"args"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "glob_search",
+			Description: "Searches for file paths using a glob pattern.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"pattern": map[string]any{
+						"type":        "string",
+						"description": "The glob pattern to search for",
+					},
+				},
+				"required": []string{"pattern"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "bash_cmd",
+			Description: "Executes a bash shell command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{
+						"type":        "string",
+						"description": "The bash command block to execute",
+					},
+				},
+				"required": []string{"command"},
 			},
 		},
 	},
@@ -334,6 +441,101 @@ func executeTool(call llms.ToolCall) string {
 			return "Error writing file: " + err.Error()
 		}
 		return "File successfully written."
+
+	case "delete_file":
+		target, ok := args["path"].(string)
+		if !ok || target == "" {
+			return "Error: missing or invalid 'path' argument"
+		}
+		err = os.RemoveAll(target)
+		if err != nil {
+			return "Error deleting file/directory: " + err.Error()
+		}
+		return "Successfully deleted: " + target
+
+	case "git_cmd":
+		argsInterface, ok := args["args"].([]interface{})
+		if !ok {
+			return "Error: missing or invalid 'args'"
+		}
+		var strArgs []string
+		for _, arg := range argsInterface {
+			if str, ok := arg.(string); ok {
+				strArgs = append(strArgs, str)
+			}
+		}
+		cmd := exec.Command("git", strArgs...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+		}
+		return string(out)
+
+	case "find_cmd":
+		argsInterface, ok := args["args"].([]interface{})
+		if !ok {
+			return "Error: missing or invalid 'args'"
+		}
+		var strArgs []string
+		for _, arg := range argsInterface {
+			if str, ok := arg.(string); ok {
+				strArgs = append(strArgs, str)
+			}
+		}
+		cmd := exec.Command("find", strArgs...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+		}
+		return string(out)
+
+	case "grep_cmd":
+		argsInterface, ok := args["args"].([]interface{})
+		if !ok {
+			return "Error: missing or invalid 'args'"
+		}
+		var strArgs []string
+		for _, arg := range argsInterface {
+			if str, ok := arg.(string); ok {
+				strArgs = append(strArgs, str)
+			}
+		}
+		cmd := exec.Command("grep", strArgs...)
+		out, err := cmd.CombinedOutput()
+		if err != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() != 1 {
+			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+		}
+		return string(out)
+
+	case "glob_search":
+		pattern, ok := args["pattern"].(string)
+		if !ok || pattern == "" {
+			return "Error: missing or invalid 'pattern' argument"
+		}
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return "Error searching files: " + err.Error()
+		}
+		if len(matches) == 0 {
+			return "No files matched the pattern."
+		}
+		var result string
+		for _, match := range matches {
+			result += match + "\n"
+		}
+		return result
+
+	case "bash_cmd":
+		command, ok := args["command"].(string)
+		if !ok || command == "" {
+			return "Error: missing or invalid 'command' argument"
+		}
+		cmd := exec.Command("bash", "-c", command)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+		}
+		return string(out)
 	}
 
 	return "Unknown tool"
