@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/openai"
 )
 
 type Config struct {
@@ -61,14 +60,7 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 // pass responses from the LLM back to the user.
 func (a *Agent) ProxyLoop() {
 	ctx, c, l := a.ctx, a.config, a.logger
-	llm, err := openai.New(
-		openai.WithToken(c.OpenaiApiKey),
-		openai.WithBaseURL(c.OpenaiApiUrl),
-	)
-	if err != nil {
-		l.Error(err.Error())
-		os.Exit(1)
-	}
+	llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, "gpt-4o")
 
 	// Send the system prompt as the first message to the LLM.
 	messages := []llms.MessageContent{
