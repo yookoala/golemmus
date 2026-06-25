@@ -30,8 +30,16 @@ type Agent struct {
 	ioLock *sync.RWMutex
 }
 
+type CommType int
+
+const (
+	CommTypeText CommType = iota
+	CommTypeToolCall
+)
+
 type Comm struct {
 	Content string
+	Type    CommType
 	End     bool
 }
 
@@ -85,8 +93,21 @@ func (a *Agent) ProxyLoop() {
 					text := string(chunk)
 					fullResponse += text
 
-					// Send chunk to the output channel for printing
-					a.chOutput <- &Comm{Content: text}
+					// Determine the content type from the context
+					contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
+
+					var commType CommType
+					if contentType == StreamContentTypeToolCall {
+						commType = CommTypeToolCall
+					} else {
+						commType = CommTypeText
+					}
+
+					// Send chunk to the output channel with the proper type
+					a.chOutput <- &Comm{
+						Content: text,
+						Type:    commType,
+					}
 					return nil
 				},
 			))

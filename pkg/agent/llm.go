@@ -46,6 +46,19 @@ func convertRole(role llms.ChatMessageType) string {
 	}
 }
 
+type streamContextKeyType string
+
+// StreamContextKey is the context key for passing the stream content type.
+const StreamContextKey streamContextKeyType = "stream_content_type"
+
+// StreamContentType represents the type of content currently streaming.
+type StreamContentType int
+
+const (
+	StreamContentTypeText StreamContentType = iota
+	StreamContentTypeToolCall
+)
+
 func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error) {
 	opts := &llms.CallOptions{}
 	for _, opt := range options {
@@ -152,6 +165,11 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 				}
 				if tc.Function.Arguments != "" {
 					toolCalls[idx].Function.Arguments += tc.Function.Arguments
+					// Inject tool call type into the context before calling the streaming function
+					ctxWithMeta := context.WithValue(ctx, StreamContextKey, StreamContentTypeToolCall)
+					if err := opts.StreamingFunc(ctxWithMeta, []byte(tc.Function.Arguments)); err != nil {
+						return nil, err
+					}
 				}
 				continue
 			}
@@ -159,7 +177,9 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 			// Handle text
 			if delta.Content != "" {
 				textResponse += delta.Content
-				if err := opts.StreamingFunc(ctx, []byte(delta.Content)); err != nil {
+				// Inject text type into the context before calling the streaming function
+				ctxWithMeta := context.WithValue(ctx, StreamContextKey, StreamContentTypeText)
+				if err := opts.StreamingFunc(ctxWithMeta, []byte(delta.Content)); err != nil {
 					return nil, err
 				}
 			}
