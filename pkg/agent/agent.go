@@ -33,6 +33,7 @@ type Agent struct {
 
 type Comm struct {
 	Content string
+	End     bool
 }
 
 // NewAgent creates a new Agent instance with the provided context, configuration,
@@ -79,18 +80,31 @@ func (a *Agent) Run() error {
 			case i := <-a.chInput:
 				messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
 
-				completion, err := llm.GenerateContent(ctx, messages)
+				// Create a variable to capture the full response over time
+				var fullResponse string
+
+				// Call GenerateContent with the streaming function option
+				_, err := llm.GenerateContent(ctx, messages, llms.WithStreamingFunc(
+					func(ctx context.Context, chunk []byte) error {
+						text := string(chunk)
+						fullResponse += text
+
+						// Send chunk to the output channel for printing
+						a.chOutput <- &Comm{Content: text}
+						return nil
+					},
+				))
+
 				if err != nil {
 					l.Error(err.Error())
 					continue
 				}
-				response := completion.Choices[0].Content
 
-				// Append the AI response to the messages slice to continue with.
-				messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, response))
+				// Continue storing the complete response in messages as normal
+				messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 
-				// Pass the response to the output channel for further processing or display.
-				a.chOutput <- &Comm{Content: response}
+				// Tell the input/output loop that we are done with this response
+				a.chOutput <- &Comm{End: true}
 			}
 		}
 	}()
@@ -104,8 +118,13 @@ func (a *Agent) Run() error {
 			case <-a.chDone:
 				return
 			case o := <-a.chOutput:
-				fmt.Println(o.Content)
-				a.ioLock.Unlock() // Only unlock after the output has been printed to avoid interleaving with user input.
+				fmt.Print(o.Content)
+				if o.End {
+					// Only unlock after the full output has been printed
+					// to avoid interleaving with user input.
+					fmt.Println()
+					a.ioLock.Unlock()
+				}
 			default:
 				if a.ioLock.TryLock() {
 					fmt.Print("> ")
