@@ -28,7 +28,12 @@ func main() {
 
 	ctx := context.Background()
 
-	a := agent.NewAgent(ctx, c, l)
+	// Create a new agent with the provided configuration and logger
+	a := agent.NewAgent(
+		agent.WithContext(ctx),
+		agent.WithConfig(c),
+		agent.WithLogger(l),
+	)
 	err = a.Run()
 	if err != nil {
 		l.Error(err.Error())
