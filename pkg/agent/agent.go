@@ -181,9 +181,35 @@ type Agent struct {
 
 type CommType int
 
+// String implements the Stringer interface for CommType to provide a string representation of the type.
+//
+// Reference: https://pkg.go.dev/fmt#Stringer
+func (c CommType) String() string {
+	return c.GoString()
+}
+
+// GoString implement GoStringer interface for CommType to provide a string representation of the type.
+//
+// Reference: https://pkg.go.dev/fmt#GoStringer
+func (c CommType) GoString() string {
+	switch c {
+	case CommTypeText:
+		return "CommType(Text)"
+	case CommTypeToolCallRequest:
+		return "CommType(ToolCallRequest)"
+	case CommTypeToolCallResponse:
+		return "CommType(ToolCallResponse)"
+	case CommTypeReasoning:
+		return "CommType(Reasoning)"
+	default:
+		return "CommType(Unknown)"
+	}
+}
+
 const (
 	CommTypeText CommType = iota
-	CommTypeToolCall
+	CommTypeToolCallRequest
+	CommTypeToolCallResponse
 	CommTypeReasoning
 )
 
@@ -247,9 +273,11 @@ func (a *Agent) ProxyLoop() {
 
 							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
 							commType := CommTypeText
-							if contentType == StreamContentTypeToolCall {
-								commType = CommTypeToolCall
-							} else if contentType == StreamContentTypeReasoning {
+
+							switch contentType {
+							case StreamContentTypeToolCall:
+								commType = CommTypeToolCallRequest
+							case StreamContentTypeReasoning:
 								commType = CommTypeReasoning
 							}
 
@@ -294,7 +322,7 @@ func (a *Agent) ProxyLoop() {
 
 				// Let user know execution is happening
 				a.chOutput <- &Comm{
-					Type:    CommTypeToolCall,
+					Type:    CommTypeToolCallResponse,
 					Content: "\n[Executing Tool: " + choice.ToolCalls[0].FunctionCall.Name + "]\n",
 				}
 
@@ -333,7 +361,10 @@ func (a *Agent) IOLoop() {
 			switch o.Type {
 			case CommTypeReasoning:
 				fmt.Printf("\033[90m%s\033[0m", o.Content)
-			case CommTypeToolCall:
+			case CommTypeToolCallRequest:
+				// Ignore tool request calls in the output, as they are handled internally.
+				// TODO: log them if needed for debugging.
+			case CommTypeToolCallResponse:
 				fmt.Printf("\033[93m%s\033[0m", o.Content)
 			default:
 				fmt.Print(o.Content)
