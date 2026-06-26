@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 )
 
@@ -169,12 +170,17 @@ var fileTools = []llms.Tool{
 // and other initialization parameters. It manages the interaction between an agent
 // and its caller (user or other agent).
 type Agent struct {
+
+	// Unique identifier for the agent, useful for logging and tracking.
+	id uuid.UUID
+
 	// basic fields for the agent
 
 	ctx       context.Context
 	config    *Config
 	logger    *slog.Logger
 	sysPrompt string
+	firstMsg  string
 
 	// channels for communication between the agent and its caller (user or other agent).
 
@@ -193,6 +199,7 @@ type AgentOption func(*Agent) error
 // WithConfig would apply global config to an agent
 func WithConfig(config *Config) AgentOption {
 	return func(a *Agent) error {
+		slog.Debug("with config", "id", a.id, "config", config)
 		a.config = config
 		return nil
 	}
@@ -201,6 +208,7 @@ func WithConfig(config *Config) AgentOption {
 // WithLogger would apply a logger to an agent
 func WithLogger(logger *slog.Logger) AgentOption {
 	return func(a *Agent) error {
+		slog.Debug("with logger", "id", a.id, "logger", logger)
 		a.logger = logger
 		return nil
 	}
@@ -209,6 +217,7 @@ func WithLogger(logger *slog.Logger) AgentOption {
 // WithSystemPrompt would apply a system prompt to an agent
 func WithSystemPrompt(prompt string) AgentOption {
 	return func(a *Agent) error {
+		slog.Debug("with system prompt", "id", a.id, "prompt", prompt)
 		a.sysPrompt = prompt
 		return nil
 	}
@@ -217,7 +226,17 @@ func WithSystemPrompt(prompt string) AgentOption {
 // WithContext would apply a context to an agent
 func WithContext(ctx context.Context) AgentOption {
 	return func(a *Agent) error {
+		slog.Debug("with context", "id", a.id, "context", ctx)
 		a.ctx = ctx
+		return nil
+	}
+}
+
+// WithFirstMessage would apply a first message to an agent
+func WithFirstMessage(message string) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with first message", "id", a.id, "message", message)
+		a.firstMsg = message
 		return nil
 	}
 }
@@ -267,6 +286,7 @@ type Comm struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
+		id:        uuid.New(),
 		sysPrompt: "You are a helpful assistant.",
 		chInput:   make(chan *Comm),
 		chOutput:  make(chan *Comm),
@@ -412,6 +432,12 @@ func (a *Agent) IOLoop() {
 	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
 	scanner := bufio.NewScanner(os.Stdin)
 	prevType := CommTypeText
+
+	if a.firstMsg != "" {
+		a.ioLock.Lock() // Lock the ioLock to prevent user input until the first message is processed
+		fmt.Printf("> %s\n", a.firstMsg)
+		a.chInput <- &Comm{Content: a.firstMsg}
+	}
 
 	for {
 		select {
