@@ -11,11 +11,16 @@ import (
 )
 
 // CustomOpenAILLM implements llms.Model using sashabaranov/go-openai
+//
+// This is necessary because the default OpenAI implementation in langchaingo does not support passing on the underlying
+// streaming types from OpenAI API (e.g. text, tool calls, reasoning). Better signaling of type leads to better formatting
+// of streamed output.
 type CustomOpenAILLM struct {
 	client *sasha.Client
 	model  string
 }
 
+// NewCustomOpenAILLM creates a new instance of CustomOpenAILLM with the provided API key, base URL, and model name.
 func NewCustomOpenAILLM(apiKey, baseURL, model string) *CustomOpenAILLM {
 	config := sasha.DefaultConfig(apiKey)
 	if baseURL != "" {
@@ -27,10 +32,12 @@ func NewCustomOpenAILLM(apiKey, baseURL, model string) *CustomOpenAILLM {
 	}
 }
 
+// Call implements the llms.Model interface. It generates a response based on the provided prompt and options.
 func (w *CustomOpenAILLM) Call(ctx context.Context, prompt string, options ...llms.CallOption) (string, error) {
 	return llms.GenerateFromSinglePrompt(ctx, w, prompt, options...)
 }
 
+// convertRole converts llms.ChatMessageType to sasha.ChatMessageRole.
 func convertRole(role llms.ChatMessageType) string {
 	switch role {
 	case llms.ChatMessageTypeSystem:
@@ -46,20 +53,30 @@ func convertRole(role llms.ChatMessageType) string {
 	}
 }
 
-type streamContextKeyType string
+// contextKeyType used to identify the type of content being used in this subpackage
+// for context.Context.
+type contextKeyType int
 
 // StreamContextKey is the context key for passing the stream content type.
-const StreamContextKey streamContextKeyType = "stream_content_type"
+const (
+	StreamContextKey contextKeyType = iota
+)
 
 // StreamContentType represents the type of content currently streaming.
 type StreamContentType int
 
 const (
+	// StreamContentTypeText indicates that the content being streamed is regular text.
 	StreamContentTypeText StreamContentType = iota
+
+	// StreamContentTypeToolCall indicates that the content being streamed is a tool call.
 	StreamContentTypeToolCall
+
+	// StreamContentTypeReasoning indicates that the content being streamed is reasoning content.
 	StreamContentTypeReasoning
 )
 
+// GenerateContent implements the llms.Model interface. It generates a response based on the provided messages and options.
 func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error) {
 	opts := &llms.CallOptions{}
 	for _, opt := range options {
