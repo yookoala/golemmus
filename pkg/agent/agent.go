@@ -327,7 +327,7 @@ func (a *Agent) ProxyLoop() {
 				}
 
 				// Execute tool
-				toolResult := executeTool(choice.ToolCalls[0])
+				toolResult := executeTool(ctx, choice.ToolCalls[0])
 
 				// Provide result to LLM
 				messages = append(messages, llms.MessageContent{
@@ -425,7 +425,8 @@ func (a *Agent) Exit() error {
 }
 
 // executeTool handles executing the requested tool
-func executeTool(call llms.ToolCall) string {
+func executeTool(ctx context.Context, call llms.ToolCall) string {
+	_ = ctx
 	var args map[string]interface{}
 	err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args)
 	if err != nil {
