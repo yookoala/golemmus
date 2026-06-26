@@ -159,8 +159,6 @@ var fileTools = []llms.Tool{
 
 // executeTool handles executing the requested tool
 func executeTool(ctx context.Context, call llms.ToolCall) (res string, err error) {
-
-	fmt.Printf("Executing tool: %s with arguments: %s\n", call.FunctionCall.Name, call.FunctionCall.Arguments)
 	_ = ctx
 	var args map[string]interface{}
 	err = json.Unmarshal([]byte(call.FunctionCall.Arguments), &args)
