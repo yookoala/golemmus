@@ -1,13 +1,13 @@
 package agent
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"sync"
 
+	"github.com/chzyer/readline"
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 )
@@ -290,7 +290,14 @@ func (a *Agent) ProxyLoop() {
 func (a *Agent) IOLoop() {
 	l := a.logger
 	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
-	scanner := bufio.NewScanner(os.Stdin)
+
+	rl, err := readline.New("> ")
+	if err != nil {
+		l.Error(err.Error())
+		os.Exit(1)
+	}
+	defer rl.Close()
+
 	prevType, prevHasOutput := CommTypeNeutral, false
 
 	if a.firstMsg != "" {
@@ -346,16 +353,11 @@ func (a *Agent) IOLoop() {
 		default:
 			if a.ioLock.TryLock() {
 				fmt.Print("> ")
-				if !scanner.Scan() {
-					break
-				}
-				err := scanner.Err()
+				text, err := rl.Readline()
 				if err != nil {
 					l.Error(err.Error())
-					break
+					os.Exit(1)
 				}
-
-				text := scanner.Text()
 				if text == "exit" || text == "quit" {
 					break
 				}
