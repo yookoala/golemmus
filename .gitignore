@@ -1,6 +1,9 @@
 # Binary build target
 /bin/
 
+# Temporary folder
+/tmp/
+
 # dotenv files
 .env
 
