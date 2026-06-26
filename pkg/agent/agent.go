@@ -165,20 +165,64 @@ var fileTools = []llms.Tool{
 	},
 }
 
+// Agent is a struct for constructing an agent from context, config, logger
+// and other initialization parameters. It manages the interaction between an agent
+// and its caller (user or other agent).
 type Agent struct {
+	// basic fields for the agent
+
 	ctx       context.Context
 	config    *Config
 	logger    *slog.Logger
 	sysPrompt string
-	chInput   chan *Comm
-	chOutput  chan *Comm
-	chDone    chan int
+
+	// channels for communication between the agent and its caller (user or other agent).
+
+	chInput  chan *Comm
+	chOutput chan *Comm
+	chDone   chan int
 
 	// ioLock is the RWMutex used to synchronize access to the
 	// ioLock of LLM outputs.
 	ioLock *sync.RWMutex
 }
 
+// AgentOption is an interface that defines a method for applying configuration changes to an agent.
+type AgentOption func(*Agent) error
+
+// WithConfig would apply global config to an agent
+func WithConfig(config *Config) AgentOption {
+	return func(a *Agent) error {
+		a.config = config
+		return nil
+	}
+}
+
+// WithLogger would apply a logger to an agent
+func WithLogger(logger *slog.Logger) AgentOption {
+	return func(a *Agent) error {
+		a.logger = logger
+		return nil
+	}
+}
+
+// WithSystemPrompt would apply a system prompt to an agent
+func WithSystemPrompt(prompt string) AgentOption {
+	return func(a *Agent) error {
+		a.sysPrompt = prompt
+		return nil
+	}
+}
+
+// WithContext would apply a context to an agent
+func WithContext(ctx context.Context) AgentOption {
+	return func(a *Agent) error {
+		a.ctx = ctx
+		return nil
+	}
+}
+
+// CommType specifies the type of communication from an agent to its caller (user or other agent).
 type CommType int
 
 // String implements the Stringer interface for CommType to provide a string representation of the type.
@@ -221,17 +265,33 @@ type Comm struct {
 
 // NewAgent creates a new Agent instance with the provided context, configuration,
 // and logger.
-func NewAgent(ctx context.Context, config *Config, logger *slog.Logger) *Agent {
-	return &Agent{
-		ctx:       ctx,
-		config:    config,
-		logger:    logger,
+func NewAgent(opts ...AgentOption) (a *Agent) {
+	a = &Agent{
 		sysPrompt: "You are a helpful assistant.",
 		chInput:   make(chan *Comm),
 		chOutput:  make(chan *Comm),
 		chDone:    make(chan int),
 		ioLock:    new(sync.RWMutex),
 	}
+
+	// Apply the provided configurations to the agent.
+	for _, config := range opts {
+		if err := config(a); err != nil {
+			a.logger.Error("Failed to apply agent config", "error", err)
+		}
+	}
+
+	// Ensure some of the fields exists for agent to proper function.
+	if a.ctx == nil {
+		a.ctx = context.Background()
+	}
+	if a.config == nil {
+		a.config = &Config{}
+	}
+	if a.logger == nil {
+		a.logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
+	return
 }
 
 // SetSystemPrompt sets the system prompt for the agent, which is used to
