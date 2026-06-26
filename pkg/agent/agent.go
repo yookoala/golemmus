@@ -403,11 +403,16 @@ func (a *Agent) ProxyLoop() {
 				// Let user know execution is happening
 				a.chOutput <- &Comm{
 					Type:    CommTypeToolCallResponse,
-					Content: "\n[Executing Tool: " + choice.ToolCalls[0].FunctionCall.Name + "]\n",
+					Content: fmt.Sprintf("\n[Executing Tool: %s] %v\n", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
 				}
 
 				// Execute tool
-				toolResult := executeTool(ctx, choice.ToolCalls[0])
+				toolResult, err := executeTool(ctx, choice.ToolCalls[0])
+				if err != nil {
+					toolResult = fmt.Sprintf("[Error executing tool: %v]", err)
+				} else if toolResult == "" {
+					toolResult = "[No output or error from tool. Success]"
+				}
 
 				// Provide result to LLM
 				messages = append(messages, llms.MessageContent{
@@ -511,70 +516,88 @@ func (a *Agent) Exit() error {
 }
 
 // executeTool handles executing the requested tool
-func executeTool(ctx context.Context, call llms.ToolCall) string {
+func executeTool(ctx context.Context, call llms.ToolCall) (res string, err error) {
+
+	fmt.Printf("Executing tool: %s with arguments: %s\n", call.FunctionCall.Name, call.FunctionCall.Arguments)
 	_ = ctx
 	var args map[string]interface{}
-	err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args)
+	err = json.Unmarshal([]byte(call.FunctionCall.Arguments), &args)
 	if err != nil {
-		return "Error parsing tool arguments: " + err.Error()
+		err = fmt.Errorf("Error parsing tool arguments: %s", err.Error())
+		return
 	}
 
 	switch call.FunctionCall.Name {
 	case "read_file":
 		filename, ok := args["filename"].(string)
 		if !ok || filename == "" {
-			return "Error: missing or invalid 'filename' argument"
+			err = fmt.Errorf("Error: missing or invalid 'filename' argument")
+			return
 		}
 
-		data, err := os.ReadFile(filename)
+		var data []byte
+		data, err = os.ReadFile(filename)
 		if err != nil {
-			return "Error reading file: " + err.Error()
+			err = fmt.Errorf("Error reading file: %s", err.Error())
+			return
 		}
-		return string(data)
+		res = string(data)
+		return
 
 	case "write_file":
 		filename, ok := args["filename"].(string)
 		if !ok || filename == "" {
-			return "Error: missing or invalid 'filename' argument"
+			err = fmt.Errorf("Error: missing or invalid 'filename' argument")
+			return
 		}
 
 		content, ok := args["content"].(string)
 		if !ok {
-			return "Error: missing 'content' argument"
+			err = fmt.Errorf("Error: missing 'content' argument")
+			return
 		}
 
+		var info os.FileInfo
 		dir := path.Dir(filename)
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if _, err = os.Stat(dir); os.IsNotExist(err) {
 			os.MkdirAll(dir, 0755)
 		} else if err != nil {
-			return "Error checking directory: " + err.Error()
-		} else if info, err := os.Stat(dir); err != nil {
-			return "Error checking directory: " + err.Error()
+			err = fmt.Errorf("Error checking directory: %s", err.Error())
+			return
+		} else if info, err = os.Stat(dir); err != nil {
+			err = fmt.Errorf("Error checking directory: %s", err.Error())
+			return
 		} else if !info.IsDir() {
-			return "Error: " + dir + " is not a directory"
+			err = fmt.Errorf("Error: %s is not a directory", dir)
+			return
 		}
 
 		err = os.WriteFile(filename, []byte(content), 0644)
 		if err != nil {
-			return "Error writing file: " + err.Error()
+			err = fmt.Errorf("Error writing file: %s", err.Error())
+			return
 		}
-		return "File successfully written."
+		return
 
 	case "delete_file":
 		target, ok := args["path"].(string)
 		if !ok || target == "" {
-			return "Error: missing or invalid 'path' argument"
+			err = fmt.Errorf("Error: missing or invalid 'path' argument")
+			return
 		}
 		err = os.RemoveAll(target)
 		if err != nil {
-			return "Error deleting file/directory: " + err.Error()
+			err = fmt.Errorf("Error deleting file/directory: %s", err.Error())
+			return
 		}
-		return "Successfully deleted: " + target
+		res = "Successfully deleted: " + target
+		return
 
 	case "git_cmd":
 		argsInterface, ok := args["args"].([]interface{})
 		if !ok {
-			return "Error: missing or invalid 'args'"
+			err = fmt.Errorf("Error: missing or invalid 'args'")
+			return
 		}
 		var strArgs []string
 		for _, arg := range argsInterface {
@@ -583,16 +606,21 @@ func executeTool(ctx context.Context, call llms.ToolCall) string {
 			}
 		}
 		cmd := exec.Command("git", strArgs...)
-		out, err := cmd.CombinedOutput()
+
+		var out []byte
+		out, err = cmd.CombinedOutput()
 		if err != nil {
-			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+			err = fmt.Errorf("Error: %v\nOutput: %s", err, string(out))
+			return
 		}
-		return string(out)
+		res = string(out)
+		return
 
 	case "find_cmd":
 		argsInterface, ok := args["args"].([]interface{})
 		if !ok {
-			return "Error: missing or invalid 'args'"
+			err = fmt.Errorf("Error: missing or invalid 'args'")
+			return
 		}
 		var strArgs []string
 		for _, arg := range argsInterface {
@@ -600,17 +628,22 @@ func executeTool(ctx context.Context, call llms.ToolCall) string {
 				strArgs = append(strArgs, str)
 			}
 		}
+
+		var out []byte
 		cmd := exec.Command("find", strArgs...)
-		out, err := cmd.CombinedOutput()
+		out, err = cmd.CombinedOutput()
 		if err != nil {
-			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+			err = fmt.Errorf("Error: %v\nOutput: %s", err, string(out))
+			return
 		}
-		return string(out)
+		res = string(out)
+		return
 
 	case "grep_cmd":
 		argsInterface, ok := args["args"].([]interface{})
 		if !ok {
-			return "Error: missing or invalid 'args'"
+			err = fmt.Errorf("Error: missing or invalid 'args'")
+			return
 		}
 		var strArgs []string
 		for _, arg := range argsInterface {
@@ -619,42 +652,57 @@ func executeTool(ctx context.Context, call llms.ToolCall) string {
 			}
 		}
 		cmd := exec.Command("grep", strArgs...)
-		out, err := cmd.CombinedOutput()
+
+		var out []byte
+		out, err = cmd.CombinedOutput()
 		if err != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() != 1 {
-			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+			err = fmt.Errorf("Error: %v\nOutput: %s", err, string(out))
+			return
 		}
-		return string(out)
+		res = string(out)
+		return
 
 	case "glob_search":
 		pattern, ok := args["pattern"].(string)
 		if !ok || pattern == "" {
-			return "Error: missing or invalid 'pattern' argument"
+			err = fmt.Errorf("Error: missing or invalid 'pattern' argument")
+			return
 		}
-		matches, err := filepath.Glob(pattern)
+		var matches []string
+		matches, err = filepath.Glob(pattern)
 		if err != nil {
-			return "Error searching files: " + err.Error()
+			err = fmt.Errorf("Error searching files: %s", err.Error())
+			return
 		}
 		if len(matches) == 0 {
-			return "No files matched the pattern."
+			err = fmt.Errorf("No files matched the pattern: %s", pattern)
+			return
 		}
-		var result string
+
+		res = ""
 		for _, match := range matches {
-			result += match + "\n"
+			res += match + "\n"
 		}
-		return result
+		return
 
 	case "bash_cmd":
 		command, ok := args["command"].(string)
 		if !ok || command == "" {
-			return "Error: missing or invalid 'command' argument"
+			err = fmt.Errorf("Error: missing or invalid 'command' argument")
+			return
 		}
 		cmd := exec.Command("bash", "-c", command)
-		out, err := cmd.CombinedOutput()
+
+		var out []byte
+		out, err = cmd.CombinedOutput()
 		if err != nil {
-			return fmt.Sprintf("Error: %v\nOutput: %s", err, string(out))
+			err = fmt.Errorf("Error executing bash command: %v\nOutput: %s", err, string(out))
+			return
 		}
-		return string(out)
+		res = string(out)
+		return
 	}
 
-	return "Unknown tool"
+	err = fmt.Errorf("Unknown tool: %s", call.FunctionCall.Name)
+	return
 }
