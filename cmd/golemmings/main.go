@@ -28,12 +28,20 @@ func main() {
 
 	ctx := context.Background()
 
-	// Create a new agent with the provided configuration and logger
-	a := agent.NewAgent(
+	opts := []agent.AgentOption{
 		agent.WithContext(ctx),
 		agent.WithConfig(c),
 		agent.WithLogger(l),
-	)
+	}
+
+	// If an argument is provided, use it as the first message to the agent.
+	if len(os.Args) > 1 {
+		firstMessage := os.Args[1]
+		opts = append(opts, agent.WithFirstMessage(firstMessage))
+	}
+
+	// Create a new agent with the provided configuration and logger
+	a := agent.NewAgent(opts...)
 	err = a.Run()
 	if err != nil {
 		l.Error(err.Error())
