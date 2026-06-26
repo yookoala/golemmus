@@ -121,6 +121,10 @@ func (c CommType) GoString() string {
 }
 
 const (
+	// Just to indicate communication has not been initialized yet.
+	// This is useful for debugging and logging in IO Loop.
+	CommTypeNeutral CommType = -1
+
 	CommTypeText CommType = iota
 	CommTypeToolCallRequest
 	CommTypeToolCallResponse
@@ -254,7 +258,7 @@ func (a *Agent) ProxyLoop() {
 				// Let user know execution is happening
 				a.chOutput <- &Comm{
 					Type:    CommTypeToolCallResponse,
-					Content: fmt.Sprintf("\n[Executing Tool: %s] %v\n", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
+					Content: fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
 				}
 
 				// Execute tool
@@ -287,11 +291,11 @@ func (a *Agent) IOLoop() {
 	l := a.logger
 	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
 	scanner := bufio.NewScanner(os.Stdin)
-	prevType := CommTypeText
+	prevType, prevHasOutput := CommTypeNeutral, false
 
 	if a.firstMsg != "" {
 		a.ioLock.Lock() // Lock the ioLock to prevent user input until the first message is processed
-		fmt.Printf("> %s\n", a.firstMsg)
+		fmt.Printf("> %s\n\n", a.firstMsg)
 		a.chInput <- &Comm{Content: a.firstMsg}
 	}
 
@@ -300,26 +304,43 @@ func (a *Agent) IOLoop() {
 		case <-a.chDone:
 			return
 		case o := <-a.chOutput:
+			if prevType != o.Type && prevHasOutput {
+				fmt.Print("\n\n") // Add a newline to separate different types of output
+				//fmt.Printf("Switching output type from %s to %s", prevType, o.Type)
+				prevHasOutput = false
+			}
+			prevType = o.Type
+
 			switch o.Type {
 			case CommTypeReasoning:
-				fmt.Printf("\033[90m%s\033[0m", o.Content)
+				// Do not print empty / filler reasoning output if there was no previous output
+				// Note: for other output types, we may show animations of thinking if any character
+				// is received at all.
+				if prevHasOutput || (o.Content != "" && o.Content != "\n") {
+					if !prevHasOutput {
+						fmt.Printf("\033[37mThinking: ")
+					}
+					fmt.Printf("\033[38;5;245m%s\033[0m", o.Content)
+					prevHasOutput = true
+				}
 			case CommTypeToolCallRequest:
 				// Ignore tool request calls in the output, as they are handled internally.
 				// TODO: log them if needed for debugging.
 			case CommTypeToolCallResponse:
 				fmt.Printf("\033[93m%s\033[0m", o.Content)
+				if !prevHasOutput {
+					prevHasOutput = true
+				}
 			default:
 				fmt.Print(o.Content)
+				if !prevHasOutput {
+					prevHasOutput = true
+				}
 			}
-			if prevType != o.Type {
-				fmt.Println()
-			}
-			prevType = o.Type
-
 			if o.End {
 				// Only unlock after the full output has been printed
 				// to avoid interleaving with user input.
-				fmt.Println()
+				fmt.Print("\n\n")
 				a.ioLock.Unlock()
 			}
 		default:
