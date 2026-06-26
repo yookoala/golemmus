@@ -1,4 +1,4 @@
-module github.com/yookoala/golemmings
+module github.com/yookoala/golemmus
 
 go 1.26.3
 

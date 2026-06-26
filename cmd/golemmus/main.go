@@ -6,7 +6,7 @@ import (
 	"os"
 
 	"github.com/joho/godotenv"
-	"github.com/yookoala/golemmings/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/agent"
 )
 
 func main() {
