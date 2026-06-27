@@ -73,7 +73,7 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			text = firstMsg
 			fmt.Printf("> %s\n\n", firstMsg)
 			firstMsg = "" // Clear firstMsg after sending it once
-			a.Send(&agent.Comm{Content: text})
+			a.Send(&agent.Request{Content: text})
 		} else {
 			text, err = rl.Readline()
 			if err != nil {
@@ -87,7 +87,7 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			if text == "" {
 				continue
 			}
-			a.Send(&agent.Comm{Content: text})
+			a.Send(&agent.Request{Content: text})
 		}
 
 		for {

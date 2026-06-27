@@ -34,7 +34,7 @@ type Agent struct {
 
 	// channels for communication between the agent and its caller (user or other agent).
 
-	chInput  chan *Comm
+	chInput  chan *Request
 	chOutput chan *Comm
 	chDone   chan int
 
@@ -130,6 +130,11 @@ const (
 	CommTypeReasoning
 )
 
+// Request represents a request to an agent
+type Request struct {
+	Content string
+}
+
 type Comm struct {
 	Content string
 	Type    CommType
@@ -142,7 +147,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:        uuid.New(),
 		sysPrompt: "You are a helpful assistant.",
-		chInput:   make(chan *Comm),
+		chInput:   make(chan *Request),
 		chOutput:  make(chan *Comm),
 		chDone:    make(chan int),
 		ioLock:    new(sync.RWMutex),
@@ -295,11 +300,11 @@ func (a *Agent) Receive() (*Comm, error) {
 }
 
 // Send sends a message to the agent.
-func (a *Agent) Send(c *Comm) error {
+func (a *Agent) Send(req *Request) error {
 	select {
 	case <-a.chDone:
 		return fmt.Errorf("agent is done")
-	case a.chInput <- c:
+	case a.chInput <- req:
 		return nil
 	}
 }
