@@ -61,7 +61,7 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 	}
 	defer rl.Close()
 
-	prevType, prevHasOutput := agent.CommTypeNeutral, false
+	prevType, prevHasOutput := agent.EventTypeNeutral, false
 
 	// Main loop
 	for {
@@ -109,7 +109,7 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			prevType = o.Type
 
 			switch o.Type {
-			case agent.CommTypeReasoning:
+			case agent.EventTypeReasoning:
 				// Do not print empty / filler reasoning output if there was no previous output
 				// Note: for other output types, we may show animations of thinking if any character
 				// is received at all.
@@ -120,10 +120,10 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 					fmt.Printf("\033[38;5;245m%s\033[0m", o.Content)
 					prevHasOutput = true
 				}
-			case agent.CommTypeToolCallRequest:
+			case agent.EventTypeToolCallRequest:
 				// Ignore tool request calls in the output, as they are handled internally.
 				// TODO: log them if needed for debugging.
-			case agent.CommTypeToolCallResponse:
+			case agent.EventTypeToolCallResponse:
 				fmt.Printf("\033[93m%s\033[0m", o.Content)
 				if !prevHasOutput {
 					prevHasOutput = true
