@@ -24,8 +24,12 @@ func main() {
 	c := new(agent.Config)
 	c.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
 	c.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
+	c.ModelString = os.Getenv("OPENAI_MODEL")
 	if c.OpenaiApiUrl == "" {
 		c.OpenaiApiUrl = "https://api.openai.com/v1"
+	}
+	if c.ModelString == "" {
+		c.ModelString = "gpt-4o"
 	}
 
 	ctx := context.Background()
