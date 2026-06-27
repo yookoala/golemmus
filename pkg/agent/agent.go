@@ -35,7 +35,7 @@ type Agent struct {
 	// channels for communication between the agent and its caller (user or other agent).
 
 	chInput  chan *Request
-	chOutput chan *Comm
+	chOutput chan *Event
 	chDone   chan int
 
 	// ioLock is the RWMutex used to synchronize access to the
@@ -91,43 +91,43 @@ func WithFirstMessage(message string) AgentOption {
 	}
 }
 
-// CommType specifies the type of communication from an agent to its caller (user or other agent).
-type CommType int
+// EventType specifies the type of communication from an agent to its caller (user or other agent).
+type EventType int
 
-// String implements the Stringer interface for CommType to provide a string representation of the type.
+// String implements the Stringer interface for EventType to provide a string representation of the type.
 //
 // Reference: https://pkg.go.dev/fmt#Stringer
-func (c CommType) String() string {
+func (c EventType) String() string {
 	return c.GoString()
 }
 
-// GoString implement GoStringer interface for CommType to provide a string representation of the type.
+// GoString implement GoStringer interface for EventType to provide a string representation of the type.
 //
 // Reference: https://pkg.go.dev/fmt#GoStringer
-func (c CommType) GoString() string {
+func (c EventType) GoString() string {
 	switch c {
-	case CommTypeText:
-		return "CommType(Text)"
-	case CommTypeToolCallRequest:
-		return "CommType(ToolCallRequest)"
-	case CommTypeToolCallResponse:
-		return "CommType(ToolCallResponse)"
-	case CommTypeReasoning:
-		return "CommType(Reasoning)"
+	case EventTypeText:
+		return "EventType(Text)"
+	case EventTypeToolCallRequest:
+		return "EventType(ToolCallRequest)"
+	case EventTypeToolCallResponse:
+		return "EventType(ToolCallResponse)"
+	case EventTypeReasoning:
+		return "EventType(Reasoning)"
 	default:
-		return "CommType(Unknown)"
+		return "EventType(Unknown)"
 	}
 }
 
 const (
 	// Just to indicate communication has not been initialized yet.
 	// This is useful for debugging and logging in IO Loop.
-	CommTypeNeutral CommType = -1
+	EventTypeNeutral EventType = -1
 
-	CommTypeText CommType = iota
-	CommTypeToolCallRequest
-	CommTypeToolCallResponse
-	CommTypeReasoning
+	EventTypeText EventType = iota
+	EventTypeToolCallRequest
+	EventTypeToolCallResponse
+	EventTypeReasoning
 )
 
 // Request represents a request to an agent
@@ -135,9 +135,9 @@ type Request struct {
 	Content string
 }
 
-type Comm struct {
+type Event struct {
 	Content string
-	Type    CommType
+	Type    EventType
 	End     bool
 }
 
@@ -148,7 +148,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		id:        uuid.New(),
 		sysPrompt: "You are a helpful assistant.",
 		chInput:   make(chan *Request),
-		chOutput:  make(chan *Comm),
+		chOutput:  make(chan *Event),
 		chDone:    make(chan int),
 		ioLock:    new(sync.RWMutex),
 	}
@@ -211,18 +211,18 @@ func (a *Agent) Run() {
 							fullResponse += text
 
 							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
-							commType := CommTypeText
+							eventType := EventTypeText
 
 							switch contentType {
 							case StreamContentTypeToolCall:
-								commType = CommTypeToolCallRequest
+								eventType = EventTypeToolCallRequest
 							case StreamContentTypeReasoning:
-								commType = CommTypeReasoning
+								eventType = EventTypeReasoning
 							}
 
-							a.chOutput <- &Comm{
+							a.chOutput <- &Event{
 								Content: text,
-								Type:    commType,
+								Type:    eventType,
 							}
 							return nil
 						},
@@ -243,7 +243,7 @@ func (a *Agent) Run() {
 
 				// If no tools were called, we are done with this turn
 				if len(choice.ToolCalls) == 0 {
-					a.chOutput <- &Comm{End: true}
+					a.chOutput <- &Event{End: true}
 					break
 				}
 
@@ -260,8 +260,8 @@ func (a *Agent) Run() {
 				})
 
 				// Let user know execution is happening
-				a.chOutput <- &Comm{
-					Type:    CommTypeToolCallResponse,
+				a.chOutput <- &Event{
+					Type:    EventTypeToolCallResponse,
 					Content: fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
 				}
 
@@ -290,7 +290,7 @@ func (a *Agent) Run() {
 }
 
 // Receive waits for a message from the agent.
-func (a *Agent) Receive() (*Comm, error) {
+func (a *Agent) Receive() (*Event, error) {
 	select {
 	case <-a.chDone:
 		return nil, fmt.Errorf("agent is done")
