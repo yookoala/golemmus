@@ -7,7 +7,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/chzyer/readline"
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 )
@@ -175,9 +174,9 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 	a.sysPrompt = prompt
 }
 
-// ProxyLoop is the main loop for the agent to pass user input to the LLM and
-// pass responses from the LLM back to the user.
-func (a *Agent) ProxyLoop() {
+// Run starts the agent's main loop, allowing it to interact with the user and
+// generate responses using the OpenAI API.
+func (a *Agent) Run() {
 	ctx, c, l := a.ctx, a.config, a.logger
 	llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, "gpt-4o")
 
@@ -285,105 +284,27 @@ func (a *Agent) ProxyLoop() {
 	}
 }
 
-// IOLoop handles user input and output, allowing the user to interact with the agent
-// in the terminal interface.
-func (a *Agent) IOLoop() {
-	l := a.logger
-	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
-
-	rl, err := readline.New("> ")
-	if err != nil {
-		l.Error(err.Error())
-		os.Exit(1)
-	}
-	defer rl.Close()
-
-	prevType, prevHasOutput := CommTypeNeutral, false
-
-	if a.firstMsg != "" {
-		a.ioLock.Lock() // Lock the ioLock to prevent user input until the first message is processed
-		fmt.Printf("> %s\n\n", a.firstMsg)
-		a.chInput <- &Comm{Content: a.firstMsg}
-	}
-
-	for {
-		select {
-		case <-a.chDone:
-			return
-		case o := <-a.chOutput:
-			if prevType != o.Type && prevHasOutput {
-				fmt.Print("\n\n") // Add a newline to separate different types of output
-				//fmt.Printf("Switching output type from %s to %s", prevType, o.Type)
-				prevHasOutput = false
-			}
-			prevType = o.Type
-
-			switch o.Type {
-			case CommTypeReasoning:
-				// Do not print empty / filler reasoning output if there was no previous output
-				// Note: for other output types, we may show animations of thinking if any character
-				// is received at all.
-				if prevHasOutput || (o.Content != "" && o.Content != "\n") {
-					if !prevHasOutput {
-						fmt.Printf("\033[37mThinking: ")
-					}
-					fmt.Printf("\033[38;5;245m%s\033[0m", o.Content)
-					prevHasOutput = true
-				}
-			case CommTypeToolCallRequest:
-				// Ignore tool request calls in the output, as they are handled internally.
-				// TODO: log them if needed for debugging.
-			case CommTypeToolCallResponse:
-				fmt.Printf("\033[93m%s\033[0m", o.Content)
-				if !prevHasOutput {
-					prevHasOutput = true
-				}
-			default:
-				fmt.Print(o.Content)
-				if !prevHasOutput {
-					prevHasOutput = true
-				}
-			}
-			if o.End {
-				// Only unlock after the full output has been printed
-				// to avoid interleaving with user input.
-				fmt.Print("\n\n")
-				a.ioLock.Unlock()
-			}
-		default:
-			if a.ioLock.TryLock() {
-				fmt.Print("> ")
-				text, err := rl.Readline()
-				if err != nil {
-					l.Error(err.Error())
-					os.Exit(1)
-				}
-				if text == "exit" || text == "quit" {
-					break
-				}
-				if text == "" {
-					continue
-				}
-				a.chInput <- &Comm{Content: text}
-			}
-		}
+// Receive waits for a message from the agent.
+func (a *Agent) Receive() (*Comm, error) {
+	select {
+	case <-a.chDone:
+		return nil, fmt.Errorf("agent is done")
+	case o := <-a.chOutput:
+		return o, nil
 	}
 }
 
-// Run starts the agent's main loop, allowing it to interact with the user and
-// generate responses using the OpenAI API.
-func (a *Agent) Run() error {
-	// LLM interaction loop
-	go a.ProxyLoop()
-
-	// User input/output loop
-	go a.IOLoop()
-
-	// Block until the agent is done, allowing the user to exit gracefully.
-	<-a.chDone
-	return nil
+// Send sends a message to the agent.
+func (a *Agent) Send(c *Comm) error {
+	select {
+	case <-a.chDone:
+		return fmt.Errorf("agent is done")
+	case a.chInput <- c:
+		return nil
+	}
 }
 
+// Exit signals the agent to stop its main loop and exit gracefully.
 func (a *Agent) Exit() error {
 	close(a.chDone)
 	return nil
