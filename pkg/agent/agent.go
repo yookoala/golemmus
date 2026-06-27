@@ -14,6 +14,7 @@ import (
 type Config struct {
 	OpenaiApiKey string
 	OpenaiApiUrl string
+	ModelString  string
 }
 
 // Agent is a struct for constructing an agent from context, config, logger
@@ -183,7 +184,7 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
 	ctx, c, l := a.ctx, a.config, a.logger
-	llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, "gpt-4o")
+	llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, c.ModelString)
 
 	// Send the system prompt as the first message to the LLM.
 	messages := []llms.MessageContent{
