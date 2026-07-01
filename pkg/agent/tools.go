@@ -155,6 +155,35 @@ var fileTools = []llms.Tool{
 			},
 		},
 	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "list_skills",
+			Description: "Lists all available skills.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+				"required":   []string{},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "skill",
+			Description: "Executes a specific skill.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "The name of the skill to execute",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+	},
 }
 
 // executeTool handles executing the requested tool
@@ -340,6 +369,49 @@ func executeTool(ctx context.Context, call llms.ToolCall) (res string, err error
 			return
 		}
 		res = string(out)
+		return
+
+	case "list_skills":
+		// TODO: get from agent context
+		skills := ListSkills(
+			os.ExpandEnv("$HOME/.config/golemmus/skills"),
+			"skills",
+		)
+		if len(skills) == 0 {
+			res = "No skills found."
+			return
+		}
+		res = "Available skills:\n"
+		for name, skill := range skills {
+			res += fmt.Sprintf("- %s: %s\n", name, skill.Description)
+		}
+		return
+
+	case "skill":
+		name, ok := args["name"].(string)
+		if !ok || name == "" {
+			err = fmt.Errorf("Error: missing or invalid 'name' argument")
+			return
+		}
+
+		// Open the markdown file, strip the metadata, and return the content.
+		skills := ListSkills(
+			os.ExpandEnv("$HOME/.config/golemmus/skills"),
+			"skills",
+		)
+		skill, exists := skills[name]
+		if !exists {
+			err = fmt.Errorf("Skill not found: %s", name)
+			return
+		}
+
+		content, readErr := os.ReadFile(skill.Path)
+		if readErr != nil {
+			err = fmt.Errorf("Error reading skill file: %s", readErr.Error())
+			return
+		}
+
+		res = string(content)
 		return
 	}
 
