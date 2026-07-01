@@ -31,6 +31,7 @@ type Agent struct {
 	config    *Config
 	logger    *slog.Logger
 	sysPrompt string
+	skills    SkillInfos
 	firstMsg  string
 
 	// channels for communication between the agent and its caller (user or other agent).
@@ -88,6 +89,15 @@ func WithFirstMessage(message string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with first message", "id", a.id, "message", message)
 		a.firstMsg = message
+		return nil
+	}
+}
+
+// WithSkills would apply a list of skills to an agent
+func WithSkills(skills SkillInfos) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with skills", "id", a.id, "skills", skills)
+		a.skills = skills
 		return nil
 	}
 }
@@ -188,7 +198,7 @@ func (a *Agent) Run() {
 
 	// Send the system prompt as the first message to the LLM.
 	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, a.sysPrompt),
+		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
 	}
 
 	// The main loop for passing user input to the LLM and
