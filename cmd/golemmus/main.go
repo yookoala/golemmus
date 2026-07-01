@@ -21,6 +21,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Gather agent environment:
+	// $HOME/.config/golemmus/skills
+	// $PWD/skills
+	skills := agent.ListSkills(
+		os.ExpandEnv("$HOME/.config/golemmus/skills"),
+		"skills",
+	)
+
 	c := new(agent.Config)
 	c.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
 	c.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
@@ -38,6 +46,7 @@ func main() {
 		agent.WithContext(ctx),
 		agent.WithConfig(c),
 		agent.WithLogger(l),
+		agent.WithSkills(skills),
 	}
 
 	// If an argument is provided, use it as the first message to the agent.
