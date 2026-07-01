@@ -9,3 +9,7 @@
 
 # worktree folder
 .worktrees
+
+# editor specific settings or temp files
+.vscode
+.*.swp
