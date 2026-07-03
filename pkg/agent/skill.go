@@ -41,7 +41,7 @@ func (s SkillInfos) String() string {
 	return buf.String()
 }
 
-func ListSkills(dirs ...string) (skills SkillInfos) {
+func ListSkills(dirs ...string) (skills SkillInfos, err error) {
 	// Find all SKILL.md in the provided directories and return a
 	// list of Skill structs. Folders are listed from most general
 	// to most specific, so that more specific skills can override
@@ -51,7 +51,7 @@ func ListSkills(dirs ...string) (skills SkillInfos) {
 	skills = make(SkillInfos)
 	for _, dir := range dirs {
 		// Find all SKILL.md files in the directory and its subdirectories.
-		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		err = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
@@ -73,8 +73,16 @@ func ListSkills(dirs ...string) (skills SkillInfos) {
 			}
 			return nil
 		})
+
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing skills in %s: %v\n", dir, err)
+			if os.IsNotExist(err) {
+				// If skill not found, simply return without error
+				err = nil // reset error to prevent false error reporting
+				continue
+			}
+			// Show other errors
+			err = fmt.Errorf("error listing skills in %s: %v", dir, err)
+			return
 		}
 	}
 	return

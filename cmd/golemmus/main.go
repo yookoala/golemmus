@@ -24,10 +24,14 @@ func main() {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
-	skills := agent.ListSkills(
+	skills, err := agent.ListSkills(
 		os.ExpandEnv("$HOME/.config/golemmus/skills"),
 		"skills",
 	)
+	if err != nil {
+		l.Error("Error listing skills", "error", err)
+		os.Exit(1)
+	}
 
 	c := new(agent.Config)
 	c.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
