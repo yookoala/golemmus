@@ -25,6 +25,7 @@ func main() {
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
 	skills, err := agent.ListSkills(
+		os.ExpandEnv("$HOME/.agents/skills"),
 		os.ExpandEnv("$HOME/.config/golemmus/skills"),
 		"skills",
 	)
