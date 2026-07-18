@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 
 	"github.com/chzyer/readline"
 	"github.com/joho/godotenv"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 )
 
 func main() {
@@ -34,22 +36,61 @@ func main() {
 		os.Exit(1)
 	}
 
-	c := new(agent.Config)
-	c.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
-	c.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
-	c.ModelString = os.Getenv("OPENAI_MODEL")
-	if c.OpenaiApiUrl == "" {
-		c.OpenaiApiUrl = "https://api.openai.com/v1"
-	}
-	if c.ModelString == "" {
-		c.ModelString = "gpt-4o"
+	configDir := os.ExpandEnv("$HOME/.config/golemmus")
+	configPath := filepath.Join(configDir, "config.yaml")
+
+	agentCfg := new(agent.Config)
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Fallback to legacy env loading
+			l.Warn("Config file not found, falling back to environment variables", "path", configPath)
+			agentCfg.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
+			agentCfg.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
+			agentCfg.ModelString = os.Getenv("OPENAI_MODEL")
+			if agentCfg.OpenaiApiUrl == "" {
+				agentCfg.OpenaiApiUrl = "https://api.openai.com/v1"
+			}
+			if agentCfg.ModelString == "" {
+				agentCfg.ModelString = "gpt-4o"
+			}
+		} else {
+			l.Error("Error loading config", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		// Load from yaml config
+		providerName := cfg.DefaultProvider
+		providerCfg, exists := cfg.Providers[providerName]
+		if !exists {
+			l.Error("Provider not found in config", "provider", providerName)
+			os.Exit(1)
+		}
+
+		if providerCfg.Type != "openai" {
+			// Eventually we will use the factory, for now map what we can to the old agent.Config
+			l.Warn("Non-openai provider types are not fully supported yet, using as openai", "type", providerCfg.Type)
+		}
+
+		agentCfg.OpenaiApiKey = providerCfg.APIKey
+		agentCfg.OpenaiApiUrl = providerCfg.BaseURL
+		agentCfg.ModelString = providerCfg.Model
+
+		if agentCfg.OpenaiApiUrl == "" {
+			agentCfg.OpenaiApiUrl = "https://api.openai.com/v1"
+		}
+		if agentCfg.ModelString == "" {
+			agentCfg.ModelString = "gpt-4o"
+		}
 	}
 
 	ctx := context.Background()
 
 	opts := []agent.AgentOption{
 		agent.WithContext(ctx),
-		agent.WithConfig(c),
+		agent.WithConfig(agentCfg),
+		agent.WithAppConfig(cfg), // Attach the global config to agent state
 		agent.WithLogger(l),
 		agent.WithSkills(skills),
 	}
@@ -91,7 +132,6 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			text = firstMsg
 			fmt.Printf("> %s\n\n", firstMsg)
 			firstMsg = "" // Clear firstMsg after sending it once
-			a.Send(&agent.Request{Content: text})
 		} else {
 			text, err = rl.Readline()
 			if err != nil {
@@ -105,8 +145,55 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			if text == "" {
 				continue
 			}
-			a.Send(&agent.Request{Content: text})
 		}
+
+		// Implement specific terminal commands
+		if text == "/model" {
+			models := a.ListAllModels()
+			if len(models) == 0 {
+				fmt.Println("No models configured.")
+				continue
+			}
+
+			fmt.Println("\nAvailable models:")
+			for i, m := range models {
+				suffix := ""
+				if m.IsActive {
+					suffix = " <- selected now"
+				}
+				fmt.Printf("%d. %s (%s)%s\n", i+1, m.ID, m.ProviderName, suffix)
+			}
+
+			fmt.Println("\nEnter number to select [press Enter to cancel]: ")
+			sel, err := readline.New("> ")
+			if err != nil {
+				l.Error(err.Error())
+				continue
+			}
+
+			choiceStr, err := sel.Readline()
+			sel.Close()
+			if err != nil || choiceStr == "" {
+				continue
+			}
+
+			var choice int
+			if _, err := fmt.Sscanf(choiceStr, "%d", &choice); err == nil {
+				if choice > 0 && choice <= len(models) {
+					selModel := models[choice-1]
+					if err := a.SwitchActiveModel(selModel.ProviderKey, selModel.ID); err != nil {
+						fmt.Printf("Error switching: %v\n", err)
+					} else {
+						fmt.Printf("Switched to model: %s (%s)\n", selModel.ID, selModel.ProviderName)
+					}
+				} else {
+					fmt.Println("Invalid selection.")
+				}
+			}
+			continue
+		}
+
+		a.Send(&agent.Request{Content: text})
 
 		for {
 			// Wait and output the responses
