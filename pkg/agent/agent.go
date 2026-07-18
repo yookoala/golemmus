@@ -5,16 +5,26 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"sync"
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/config"
 )
 
 type Config struct {
 	OpenaiApiKey string
 	OpenaiApiUrl string
 	ModelString  string
+}
+
+// ModelInfo represents a model and the provider it belongs to
+type ModelInfo struct {
+	ID           string
+	ProviderKey  string
+	ProviderName string
+	IsActive     bool
 }
 
 // Agent is a struct for constructing an agent from context, config, logger
@@ -29,10 +39,15 @@ type Agent struct {
 
 	ctx       context.Context
 	config    *Config
+	appConfig *config.Config
 	logger    *slog.Logger
 	sysPrompt string
 	skills    SkillInfos
 	firstMsg  string
+
+	// Provider tracking
+	activeProviderKey string
+	activeModel       string
 
 	// channels for communication between the agent and its caller (user or other agent).
 
@@ -47,6 +62,24 @@ type Agent struct {
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
 type AgentOption func(*Agent) error
+
+// WithAppConfig applies the global app configuration to the agent
+func WithAppConfig(appConfig *config.Config) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with app config", "id", a.id)
+		a.appConfig = appConfig
+
+		if appConfig != nil {
+			a.activeProviderKey = appConfig.DefaultProvider
+			// Set the default model from the active provider if config exists
+			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
+				a.activeModel = p.Model
+			}
+		}
+
+		return nil
+	}
+}
 
 // WithConfig would apply global config to an agent
 func WithConfig(config *Config) AgentOption {
@@ -156,12 +189,13 @@ type Event struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:        uuid.New(),
-		sysPrompt: "You are a helpful assistant.",
-		chInput:   make(chan *Request),
-		chOutput:  make(chan *Event),
-		chDone:    make(chan int),
-		ioLock:    new(sync.RWMutex),
+		id:                uuid.New(),
+		sysPrompt:         "You are a helpful assistant.",
+		chInput:           make(chan *Request),
+		chOutput:          make(chan *Event),
+		chDone:            make(chan int),
+		ioLock:            new(sync.RWMutex),
+		activeProviderKey: "default",
 	}
 
 	// Apply the provided configurations to the agent.
@@ -190,11 +224,79 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 	a.sysPrompt = prompt
 }
 
+// ListAllModels queries all active providers and groups models into a single list
+func (a *Agent) ListAllModels() []ModelInfo {
+	if a.appConfig == nil || len(a.appConfig.Providers) == 0 {
+		return nil
+	}
+
+	var results []ModelInfo
+
+	// Loop over providers to get models
+	for key, provider := range a.appConfig.Providers {
+		// If models are hardcoded:
+		if len(provider.Models) > 0 {
+			for _, m := range provider.Models {
+				results = append(results, ModelInfo{
+					ID:           m,
+					ProviderKey:  key,
+					ProviderName: provider.Name,
+					IsActive:     a.activeProviderKey == key && a.activeModel == m,
+				})
+			}
+		} else {
+			// For now, if not hardcoded, we mock query/pull from default
+			// Currently CustomOpenAILLM would need an abstraction.
+			// Defaulting to the configured main model for this provider
+			if provider.Model != "" {
+				results = append(results, ModelInfo{
+					ID:           provider.Model,
+					ProviderKey:  key,
+					ProviderName: provider.Name,
+					IsActive:     a.activeProviderKey == key && a.activeModel == provider.Model,
+				})
+			}
+		}
+	}
+
+	// Sort Alphabetically by provider then model name
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].ProviderName == results[j].ProviderName {
+			return results[i].ID < results[j].ID
+		}
+		return results[i].ProviderName < results[j].ProviderName
+	})
+
+	return results
+}
+
+// SwitchActiveModel changes the active configuration settings
+func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
+	a.ioLock.Lock()
+	defer a.ioLock.Unlock()
+
+	p, exists := a.appConfig.Providers[providerKey]
+	if !exists {
+		return fmt.Errorf("provider %s not found", providerKey)
+	}
+
+	a.activeProviderKey = providerKey
+	a.activeModel = modelID
+
+	// Mirror to legacy config
+	a.config.OpenaiApiKey = p.APIKey
+	a.config.OpenaiApiUrl = p.BaseURL
+	a.config.ModelString = modelID
+
+	return nil
+}
+
 // Run starts the agent's main loop, allowing it to interact with the user and
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
-	ctx, c, l := a.ctx, a.config, a.logger
-	llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, c.ModelString)
+	// The LLM client shouldn't be statically created here anymore,
+	// but created lazily below inside the loop using current configs,
+	// so it can respect SwitchActiveModel.
 
 	// Send the system prompt as the first message to the LLM.
 	messages := []llms.MessageContent{
@@ -208,10 +310,20 @@ func (a *Agent) Run() {
 		case <-a.chDone:
 			return
 		case i := <-a.chInput:
+			if i.Content == "" {
+				continue
+			}
+
 			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
 
 			for {
 				var fullResponse string
+
+				// Generate on the fly using active configuration
+				a.ioLock.RLock()
+				ctx, c, l := a.ctx, a.config, a.logger
+				llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, c.ModelString)
+				a.ioLock.RUnlock()
 
 				// Call GenerateContent with the streaming function option and tools
 				completion, err := llm.GenerateContent(ctx, messages,
