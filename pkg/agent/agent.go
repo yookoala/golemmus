@@ -51,9 +51,15 @@ type Agent struct {
 
 	// channels for communication between the agent and its caller (user or other agent).
 
-	chInput  chan *Request
-	chOutput chan *Event
-	chDone   chan int
+	// chRequests is the channel for receiving input messages from the caller.
+	chRequests chan *Request
+
+	// chEvents is the channel for sending side effects (like chat response, tool calls
+	// or reasoning) to observer(s).
+	chEvents chan *Event
+
+	// chDone is the channel for signaling that the agent has completed its operations and is ready to exit.
+	chDone chan int
 
 	// ioLock is the RWMutex used to synchronize access to the
 	// ioLock of LLM outputs.
@@ -191,8 +197,8 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:                uuid.New(),
 		sysPrompt:         "You are a helpful assistant.",
-		chInput:           make(chan *Request),
-		chOutput:          make(chan *Event),
+		chRequests:        make(chan *Request),
+		chEvents:          make(chan *Event),
 		chDone:            make(chan int),
 		ioLock:            new(sync.RWMutex),
 		activeProviderKey: "default",
@@ -309,7 +315,7 @@ func (a *Agent) Run() {
 		select {
 		case <-a.chDone:
 			return
-		case i := <-a.chInput:
+		case i := <-a.chRequests:
 			if i.Content == "" {
 				continue
 			}
@@ -343,7 +349,7 @@ func (a *Agent) Run() {
 								eventType = EventTypeReasoning
 							}
 
-							a.chOutput <- &Event{
+							a.chEvents <- &Event{
 								Content: text,
 								Type:    eventType,
 							}
@@ -366,7 +372,7 @@ func (a *Agent) Run() {
 
 				// If no tools were called, we are done with this turn
 				if len(choice.ToolCalls) == 0 {
-					a.chOutput <- &Event{End: true}
+					a.chEvents <- &Event{End: true}
 					break
 				}
 
@@ -383,7 +389,7 @@ func (a *Agent) Run() {
 				})
 
 				// Let user know execution is happening
-				a.chOutput <- &Event{
+				a.chEvents <- &Event{
 					Type:    EventTypeToolCallResponse,
 					Content: fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
 				}
@@ -417,7 +423,7 @@ func (a *Agent) Receive() (*Event, error) {
 	select {
 	case <-a.chDone:
 		return nil, fmt.Errorf("agent is done")
-	case o := <-a.chOutput:
+	case o := <-a.chEvents:
 		return o, nil
 	}
 }
@@ -427,7 +433,7 @@ func (a *Agent) Send(req *Request) error {
 	select {
 	case <-a.chDone:
 		return fmt.Errorf("agent is done")
-	case a.chInput <- req:
+	case a.chRequests <- req:
 		return nil
 	}
 }
