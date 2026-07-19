@@ -11,6 +11,7 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
 )
 
 func main() {
@@ -87,12 +88,29 @@ func main() {
 
 	ctx := context.Background()
 
+	// Initialize the Database in XDG_DATA_HOME or fallback to $HOME/.local/share/golemmus
+	dbDir := os.ExpandEnv("$HOME/.local/share/golemmus")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		l.Error("Failed to create db directory", "error", err)
+	}
+	dbPath := filepath.Join(dbDir, "golemmus.db")
+
+	database, err := db.InitDB(dbPath)
+	if err != nil {
+		l.Error("Failed to initialize database", "error", err)
+		// We'll continue without a DB if it fails
+	}
+
 	opts := []agent.AgentOption{
 		agent.WithContext(ctx),
 		agent.WithConfig(agentCfg),
 		agent.WithAppConfig(cfg), // Attach the global config to agent state
 		agent.WithLogger(l),
 		agent.WithSkills(skills),
+	}
+
+	if database != nil {
+		opts = append(opts, agent.WithDB(database))
 	}
 
 	// If an argument is provided, use it as the first message to the agent.
@@ -103,6 +121,18 @@ func main() {
 
 	// Create a new agent with the provided configuration and logger
 	a := agent.NewAgent(opts...)
+
+	// Load DB selection history logic
+	if database != nil {
+		lastSelection, _ := database.GetLastChoice("model")
+		if lastSelection != nil {
+			a.RestoreLastModel()
+		} else if firstMessage == "" {
+			// First run without cli prompt - Prompt the user right away
+			firstMessage = "/model"
+		}
+	}
+
 	go a.Run()
 
 	// Run terminal against the agent.

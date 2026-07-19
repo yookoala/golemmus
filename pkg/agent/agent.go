@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
 )
 
 type Config struct {
@@ -40,6 +41,7 @@ type Agent struct {
 	ctx       context.Context
 	config    *Config
 	appConfig *config.Config
+	db        *db.DB
 	logger    *slog.Logger
 	sysPrompt string
 	skills    SkillInfos
@@ -137,6 +139,15 @@ func WithSkills(skills SkillInfos) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with skills", "id", a.id, "skills", skills)
 		a.skills = skills
+		return nil
+	}
+}
+
+// WithDB applies the database connection to the agent
+func WithDB(database *db.DB) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with db", "id", a.id)
+		a.db = database
 		return nil
 	}
 }
@@ -265,8 +276,27 @@ func (a *Agent) ListAllModels() []ModelInfo {
 		}
 	}
 
-	// Sort Alphabetically by provider then model name
+	// Sort by Usage Count first (if DB is present), then Alphabetically
+	var usageCounts map[string]int
+	if a.db != nil {
+		usageCounts, _ = a.db.GetChoiceCounts("model")
+	}
+
 	sort.Slice(results, func(i, j int) bool {
+		// usage count sorting
+		if usageCounts != nil {
+			keyI := fmt.Sprintf("%s::%s", results[i].ProviderKey, results[i].ID)
+			keyJ := fmt.Sprintf("%s::%s", results[j].ProviderKey, results[j].ID)
+
+			countI := usageCounts[keyI]
+			countJ := usageCounts[keyJ]
+
+			if countI != countJ {
+				return countI > countJ // descending
+			}
+		}
+
+		// alphabetical tie-breaker
 		if results[i].ProviderName == results[j].ProviderName {
 			return results[i].ID < results[j].ID
 		}
@@ -274,6 +304,17 @@ func (a *Agent) ListAllModels() []ModelInfo {
 	})
 
 	return results
+}
+
+// RestoreLastModel loads the most recent model selected by the user.
+// Uses DB history if available, ignores error if the DB fails to read.
+func (a *Agent) RestoreLastModel() {
+	if a.db != nil {
+		lastSelection, err := a.db.GetLastChoice("model")
+		if err == nil && lastSelection != nil {
+			a.SwitchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
+		}
+	}
 }
 
 // SwitchActiveModel changes the active configuration settings
@@ -288,6 +329,12 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 
 	a.activeProviderKey = providerKey
 	a.activeModel = modelID
+
+	if a.db != nil {
+		if err := a.db.RecordChoice("model", modelID, providerKey); err != nil {
+			a.logger.Error("Failed to record model choice", "error", err)
+		}
+	}
 
 	// Mirror to legacy config
 	a.config.OpenaiApiKey = p.APIKey
