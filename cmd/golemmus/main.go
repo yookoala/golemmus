@@ -215,54 +215,11 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 
 		// Implement specific terminal commands
 		if text == "/model" {
-			models := a.ListAllModels()
-			if len(models) == 0 {
-				fmt.Println("No models configured.")
-				continue
-			}
-
-			fmt.Println("\nAvailable models:")
-			for i, m := range models {
-				suffix := ""
-				if m.IsActive {
-					suffix = " <- selected now"
-				}
-				fmt.Printf("%d. %s (%s)%s\n", i+1, m.ID, m.ProviderName, suffix)
-			}
-
-			fmt.Println("\nEnter number to select [press Enter to cancel]: ")
-			sel, err := readline.New("> ")
+			err := a.SelectModelUI(os.Stdout, func(prompt string) (agent.Readline, error) {
+				return readline.New(prompt)
+			})
 			if err != nil {
-				if err != readline.ErrInterrupt && err.Error() != "EOF" {
-					l.Error(err.Error())
-				}
-				continue
-			}
-
-			choiceStr, err := sel.Readline()
-			sel.Close()
-			if err != nil {
-				if err == readline.ErrInterrupt || err.Error() == "EOF" {
-					break // Graceful exit if they hit Ctrl+C/D here
-				}
-				continue
-			}
-			if choiceStr == "" {
-				continue
-			}
-
-			var choice int
-			if _, err := fmt.Sscanf(choiceStr, "%d", &choice); err == nil {
-				if choice > 0 && choice <= len(models) {
-					selModel := models[choice-1]
-					if err := a.SwitchActiveModel(selModel.ProviderKey, selModel.ID); err != nil {
-						fmt.Printf("Error switching: %v\n", err)
-					} else {
-						fmt.Printf("Switched to model: %s (%s)\n", selModel.ID, selModel.ProviderName)
-					}
-				} else {
-					fmt.Println("Invalid selection.")
-				}
+				l.Error("Model selection error", "error", err)
 			}
 			continue
 		}
