@@ -118,7 +118,7 @@ func parseSkillFile(path string) (*SkillInfo, error) {
 
 	// Error: Fences are missing or malformed
 	if metaData == nil {
-		return nil, fmt.Errorf("malformed skill file: frontmatter section (---) not found at the top of the file")
+		return nil, fmt.Errorf("malformed skill file '%s': frontmatter section (---) not found at the top of the file", path)
 	}
 
 	// Decode the frontmatter into the Skill struct
