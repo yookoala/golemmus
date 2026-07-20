@@ -13,6 +13,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
 )
 
 func main() {
@@ -109,8 +110,10 @@ func runAgentCommand(firstMessage string) {
 		}
 
 		if providerCfg.Type != "openai" {
-			// Eventually we will use the factory, for now map what we can to the old agent.Config
-			l.Warn("Non-openai provider types are not fully supported yet, using as openai", "type", providerCfg.Type)
+			if _, exists := provider.Index.Get(providerCfg.Type); !exists {
+				// We don't have a specific provider type registered for this, but maybe it's compatible
+				l.Warn("Non-openai provider types are not fully supported yet, using as openai", "type", providerCfg.Type)
+			}
 		}
 
 		agentCfg.OpenaiApiKey = providerCfg.APIKey
