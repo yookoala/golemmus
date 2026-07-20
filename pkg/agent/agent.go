@@ -12,6 +12,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
 )
 
 type Config struct {
@@ -250,27 +251,41 @@ func (a *Agent) ListAllModels() []ModelInfo {
 	var results []ModelInfo
 
 	// Loop over providers to get models
-	for key, provider := range a.appConfig.Providers {
+	for key, provConf := range a.appConfig.Providers {
 		// If models are hardcoded:
-		if len(provider.Models) > 0 {
-			for _, m := range provider.Models {
+		if len(provConf.Models) > 0 {
+			for _, m := range provConf.Models {
 				results = append(results, ModelInfo{
 					ID:           m,
 					ProviderKey:  key,
-					ProviderName: provider.Name,
+					ProviderName: provConf.Name,
 					IsActive:     a.activeProviderKey == key && a.activeModel == m,
 				})
 			}
 		} else {
-			// For now, if not hardcoded, we mock query/pull from default
-			// Currently CustomOpenAILLM would need an abstraction.
-			// Defaulting to the configured main model for this provider
-			if provider.Model != "" {
+			// Query the actual models array via Provider Index
+			if provType, exists := provider.Index.Get(provConf.Type); exists {
+				fetchedModels, err := provType.GetModelIds(&provConf)
+				if err == nil && len(fetchedModels) > 0 {
+					for _, m := range fetchedModels {
+						results = append(results, ModelInfo{
+							ID:           m,
+							ProviderKey:  key,
+							ProviderName: provConf.Name,
+							IsActive:     a.activeProviderKey == key && a.activeModel == m,
+						})
+					}
+					continue // move onto next provider
+				}
+			}
+
+			// Fallback: Defaulting to the configured main model for this provider if fetching fails
+			if provConf.Model != "" {
 				results = append(results, ModelInfo{
-					ID:           provider.Model,
+					ID:           provConf.Model,
 					ProviderKey:  key,
-					ProviderName: provider.Name,
-					IsActive:     a.activeProviderKey == key && a.activeModel == provider.Model,
+					ProviderName: provConf.Name,
+					IsActive:     a.activeProviderKey == key && a.activeModel == provConf.Model,
 				})
 			}
 		}
