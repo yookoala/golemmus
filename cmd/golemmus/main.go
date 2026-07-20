@@ -9,12 +9,51 @@ import (
 
 	"github.com/chzyer/readline"
 	"github.com/joho/godotenv"
+	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 )
 
 func main() {
+	var rootCmd = &cobra.Command{
+		Use:   "golemmus",
+		Short: "Golemmus is an interactive LLM conversation agent",
+		Long:  `A fast and flexible terminal agent linking multiple LLM providers seamlessly.`,
+	}
+
+	var runCmd = &cobra.Command{
+		Use:   "run [message]",
+		Short: "Start the conversation agent terminal",
+		Long:  `Boot up the conversational terminal. If an argument is provided, it serves as the initial prompt message.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			firstMessage := ""
+			if len(args) > 0 {
+				firstMessage = args[0]
+			}
+			runAgentCommand(firstMessage)
+		},
+	}
+
+	var configCmd = &cobra.Command{
+		Use:   "config",
+		Short: "Open the interactive configuration wizard",
+		Long:  `Interactively bootstrap configurations parsing YAML context setups securely.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			runConfigWizard()
+		},
+	}
+
+	rootCmd.AddCommand(runCmd)
+	rootCmd.AddCommand(configCmd)
+
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+func runAgentCommand(firstMessage string) {
 	l := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(l)
 
@@ -111,12 +150,6 @@ func main() {
 
 	if database != nil {
 		opts = append(opts, agent.WithDB(database))
-	}
-
-	// If an argument is provided, use it as the first message to the agent.
-	firstMessage := ""
-	if len(os.Args) > 1 {
-		firstMessage = os.Args[1]
 	}
 
 	// Create a new agent with the provided configuration and logger
