@@ -100,6 +100,7 @@ func parseSkillFile(path string) (*SkillInfo, error) {
 
 	// Use goldmark to parse the markdown metadata only.
 	md := goldmark.New(
+		goldmark.WithExtensions(&frontmatter.Extender{}),
 		goldmark.WithParserOptions(
 			parser.WithAutoHeadingID(),
 		),
@@ -109,8 +110,8 @@ func parseSkillFile(path string) (*SkillInfo, error) {
 	skill := &SkillInfo{}
 	ctx := parser.NewContext()
 
-	// Convert Markdown
-	if err := md.Convert(content, &buf); err != nil {
+	// Convert Markdown. Must pass the context to Convert for frontmatter to capture data
+	if err := md.Convert(content, &buf, parser.WithContext(ctx)); err != nil {
 		return nil, fmt.Errorf("markdown parsing failed: %w", err)
 	}
 
