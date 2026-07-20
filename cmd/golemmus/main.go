@@ -165,6 +165,9 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 		} else {
 			text, err = rl.Readline()
 			if err != nil {
+				if err == readline.ErrInterrupt || err.Error() == "EOF" {
+					break // Graceful exit on Ctrl+C or Ctrl+D
+				}
 				l.Error(err.Error())
 				os.Exit(1)
 			}
@@ -197,13 +200,21 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			fmt.Println("\nEnter number to select [press Enter to cancel]: ")
 			sel, err := readline.New("> ")
 			if err != nil {
-				l.Error(err.Error())
+				if err != readline.ErrInterrupt && err.Error() != "EOF" {
+					l.Error(err.Error())
+				}
 				continue
 			}
 
 			choiceStr, err := sel.Readline()
 			sel.Close()
-			if err != nil || choiceStr == "" {
+			if err != nil {
+				if err == readline.ErrInterrupt || err.Error() == "EOF" {
+					break // Graceful exit if they hit Ctrl+C/D here
+				}
+				continue
+			}
+			if choiceStr == "" {
 				continue
 			}
 
