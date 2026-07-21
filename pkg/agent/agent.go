@@ -5,16 +5,28 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"sync"
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
 )
 
 type Config struct {
 	OpenaiApiKey string
 	OpenaiApiUrl string
 	ModelString  string
+}
+
+// ModelInfo represents a model and the provider it belongs to
+type ModelInfo struct {
+	ID           string
+	ProviderKey  string
+	ProviderName string
+	IsActive     bool
 }
 
 // Agent is a struct for constructing an agent from context, config, logger
@@ -29,16 +41,28 @@ type Agent struct {
 
 	ctx       context.Context
 	config    *Config
+	appConfig *config.Config
+	db        *db.DB
 	logger    *slog.Logger
 	sysPrompt string
 	skills    SkillInfos
 	firstMsg  string
 
+	// Provider tracking
+	activeProviderKey string
+	activeModel       string
+
 	// channels for communication between the agent and its caller (user or other agent).
 
-	chInput  chan *Request
-	chOutput chan *Event
-	chDone   chan int
+	// chRequests is the channel for receiving input messages from the caller.
+	chRequests chan *Request
+
+	// chEvents is the channel for sending side effects (like chat response, tool calls
+	// or reasoning) to observer(s).
+	chEvents chan *Event
+
+	// chDone is the channel for signaling that the agent has completed its operations and is ready to exit.
+	chDone chan int
 
 	// ioLock is the RWMutex used to synchronize access to the
 	// ioLock of LLM outputs.
@@ -47,6 +71,24 @@ type Agent struct {
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
 type AgentOption func(*Agent) error
+
+// WithAppConfig applies the global app configuration to the agent
+func WithAppConfig(appConfig *config.Config) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with app config", "id", a.id)
+		a.appConfig = appConfig
+
+		if appConfig != nil {
+			a.activeProviderKey = appConfig.DefaultProvider
+			// Set the default model from the active provider if config exists
+			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
+				a.activeModel = p.Model
+			}
+		}
+
+		return nil
+	}
+}
 
 // WithConfig would apply global config to an agent
 func WithConfig(config *Config) AgentOption {
@@ -98,6 +140,15 @@ func WithSkills(skills SkillInfos) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with skills", "id", a.id, "skills", skills)
 		a.skills = skills
+		return nil
+	}
+}
+
+// WithDB applies the database connection to the agent
+func WithDB(database *db.DB) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with db", "id", a.id)
+		a.db = database
 		return nil
 	}
 }
@@ -156,12 +207,13 @@ type Event struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:        uuid.New(),
-		sysPrompt: "You are a helpful assistant.",
-		chInput:   make(chan *Request),
-		chOutput:  make(chan *Event),
-		chDone:    make(chan int),
-		ioLock:    new(sync.RWMutex),
+		id:                uuid.New(),
+		sysPrompt:         "You are a helpful assistant.",
+		chRequests:        make(chan *Request),
+		chEvents:          make(chan *Event),
+		chDone:            make(chan int),
+		ioLock:            new(sync.RWMutex),
+		activeProviderKey: "default",
 	}
 
 	// Apply the provided configurations to the agent.
@@ -190,11 +242,129 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 	a.sysPrompt = prompt
 }
 
+// ListAllModels queries all active providers and groups models into a single list
+func (a *Agent) ListAllModels() []ModelInfo {
+	if a.appConfig == nil || len(a.appConfig.Providers) == 0 {
+		return nil
+	}
+
+	var results []ModelInfo
+
+	// Loop over providers to get models
+	for key, provConf := range a.appConfig.Providers {
+		// If models are hardcoded:
+		if len(provConf.Models) > 0 {
+			for _, m := range provConf.Models {
+				results = append(results, ModelInfo{
+					ID:           m,
+					ProviderKey:  key,
+					ProviderName: provConf.Name,
+					IsActive:     a.activeProviderKey == key && a.activeModel == m,
+				})
+			}
+		} else {
+			// Query the actual models array via Provider Index
+			if provType, exists := provider.Index.Get(provConf.Type); exists {
+				fetchedModels, err := provType.GetModelIds(&provConf)
+				if err == nil && len(fetchedModels) > 0 {
+					for _, m := range fetchedModels {
+						results = append(results, ModelInfo{
+							ID:           m,
+							ProviderKey:  key,
+							ProviderName: provConf.Name,
+							IsActive:     a.activeProviderKey == key && a.activeModel == m,
+						})
+					}
+					continue // move onto next provider
+				}
+			}
+
+			// Fallback: Defaulting to the configured main model for this provider if fetching fails
+			if provConf.Model != "" {
+				results = append(results, ModelInfo{
+					ID:           provConf.Model,
+					ProviderKey:  key,
+					ProviderName: provConf.Name,
+					IsActive:     a.activeProviderKey == key && a.activeModel == provConf.Model,
+				})
+			}
+		}
+	}
+
+	// Sort by Usage Count first (if DB is present), then Alphabetically
+	var usageCounts map[string]int
+	if a.db != nil {
+		usageCounts, _ = a.db.GetChoiceCounts("model")
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		// usage count sorting
+		if usageCounts != nil {
+			keyI := fmt.Sprintf("%s::%s", results[i].ProviderKey, results[i].ID)
+			keyJ := fmt.Sprintf("%s::%s", results[j].ProviderKey, results[j].ID)
+
+			countI := usageCounts[keyI]
+			countJ := usageCounts[keyJ]
+
+			if countI != countJ {
+				return countI > countJ // descending
+			}
+		}
+
+		// alphabetical tie-breaker
+		if results[i].ProviderName == results[j].ProviderName {
+			return results[i].ID < results[j].ID
+		}
+		return results[i].ProviderName < results[j].ProviderName
+	})
+
+	return results
+}
+
+// RestoreLastModel loads the most recent model selected by the user.
+// Uses DB history if available, ignores error if the DB fails to read.
+func (a *Agent) RestoreLastModel() {
+	if a.db != nil {
+		lastSelection, err := a.db.GetLastChoice("model")
+		if err == nil && lastSelection != nil {
+			a.SwitchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
+		}
+	}
+}
+
+// SwitchActiveModel changes the active configuration settings
+func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
+	a.ioLock.Lock()
+	defer a.ioLock.Unlock()
+
+	p, exists := a.appConfig.Providers[providerKey]
+	if !exists {
+		return fmt.Errorf("provider %s not found", providerKey)
+	}
+
+	a.activeProviderKey = providerKey
+	a.activeModel = modelID
+
+	if a.db != nil {
+		if err := a.db.RecordChoice("model", modelID, providerKey); err != nil {
+			a.logger.Error("Failed to record model choice", "error", err)
+		}
+	}
+
+	// Mirror to legacy config
+	a.config.OpenaiApiKey = p.APIKey
+	a.config.OpenaiApiUrl = p.BaseURL
+	a.config.ModelString = modelID
+
+	return nil
+}
+
 // Run starts the agent's main loop, allowing it to interact with the user and
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
-	ctx, c, l := a.ctx, a.config, a.logger
-	llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, c.ModelString)
+	// The LLM client shouldn't be statically created here anymore,
+	// but created lazily below inside the loop using current configs,
+	// so it can respect SwitchActiveModel.
 
 	// Send the system prompt as the first message to the LLM.
 	messages := []llms.MessageContent{
@@ -207,11 +377,21 @@ func (a *Agent) Run() {
 		select {
 		case <-a.chDone:
 			return
-		case i := <-a.chInput:
+		case i := <-a.chRequests:
+			if i.Content == "" {
+				continue
+			}
+
 			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
 
 			for {
 				var fullResponse string
+
+				// Generate on the fly using active configuration
+				a.ioLock.RLock()
+				ctx, c, l := a.ctx, a.config, a.logger
+				llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, c.ModelString)
+				a.ioLock.RUnlock()
 
 				// Call GenerateContent with the streaming function option and tools
 				completion, err := llm.GenerateContent(ctx, messages,
@@ -231,7 +411,7 @@ func (a *Agent) Run() {
 								eventType = EventTypeReasoning
 							}
 
-							a.chOutput <- &Event{
+							a.chEvents <- &Event{
 								Content: text,
 								Type:    eventType,
 							}
@@ -254,7 +434,7 @@ func (a *Agent) Run() {
 
 				// If no tools were called, we are done with this turn
 				if len(choice.ToolCalls) == 0 {
-					a.chOutput <- &Event{End: true}
+					a.chEvents <- &Event{End: true}
 					break
 				}
 
@@ -271,7 +451,7 @@ func (a *Agent) Run() {
 				})
 
 				// Let user know execution is happening
-				a.chOutput <- &Event{
+				a.chEvents <- &Event{
 					Type:    EventTypeToolCallResponse,
 					Content: fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
 				}
@@ -305,7 +485,7 @@ func (a *Agent) Receive() (*Event, error) {
 	select {
 	case <-a.chDone:
 		return nil, fmt.Errorf("agent is done")
-	case o := <-a.chOutput:
+	case o := <-a.chEvents:
 		return o, nil
 	}
 }
@@ -315,7 +495,7 @@ func (a *Agent) Send(req *Request) error {
 	select {
 	case <-a.chDone:
 		return fmt.Errorf("agent is done")
-	case a.chInput <- req:
+	case a.chRequests <- req:
 		return nil
 	}
 }

@@ -41,7 +41,7 @@ func (s SkillInfos) String() string {
 	return buf.String()
 }
 
-func ListSkills(dirs ...string) (skills SkillInfos) {
+func ListSkills(dirs ...string) (skills SkillInfos, err error) {
 	// Find all SKILL.md in the provided directories and return a
 	// list of Skill structs. Folders are listed from most general
 	// to most specific, so that more specific skills can override
@@ -51,7 +51,7 @@ func ListSkills(dirs ...string) (skills SkillInfos) {
 	skills = make(SkillInfos)
 	for _, dir := range dirs {
 		// Find all SKILL.md files in the directory and its subdirectories.
-		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		err = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
 			}
@@ -73,8 +73,16 @@ func ListSkills(dirs ...string) (skills SkillInfos) {
 			}
 			return nil
 		})
+
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing skills in %s: %v\n", dir, err)
+			if os.IsNotExist(err) {
+				// If skill not found, simply return without error
+				err = nil // reset error to prevent false error reporting
+				continue
+			}
+			// Show other errors
+			err = fmt.Errorf("error listing skills in %s: %v", dir, err)
+			return
 		}
 	}
 	return
@@ -92,6 +100,7 @@ func parseSkillFile(path string) (*SkillInfo, error) {
 
 	// Use goldmark to parse the markdown metadata only.
 	md := goldmark.New(
+		goldmark.WithExtensions(&frontmatter.Extender{}),
 		goldmark.WithParserOptions(
 			parser.WithAutoHeadingID(),
 		),
@@ -101,8 +110,8 @@ func parseSkillFile(path string) (*SkillInfo, error) {
 	skill := &SkillInfo{}
 	ctx := parser.NewContext()
 
-	// Convert Markdown
-	if err := md.Convert(content, &buf); err != nil {
+	// Convert Markdown. Must pass the context to Convert for frontmatter to capture data
+	if err := md.Convert(content, &buf, parser.WithContext(ctx)); err != nil {
 		return nil, fmt.Errorf("markdown parsing failed: %w", err)
 	}
 
@@ -110,7 +119,7 @@ func parseSkillFile(path string) (*SkillInfo, error) {
 
 	// Error: Fences are missing or malformed
 	if metaData == nil {
-		return nil, fmt.Errorf("malformed skill file: frontmatter section (---) not found at the top of the file")
+		return nil, fmt.Errorf("malformed skill file '%s': frontmatter section (---) not found at the top of the file", path)
 	}
 
 	// Decode the frontmatter into the Skill struct

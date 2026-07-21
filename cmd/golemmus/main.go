@@ -5,13 +5,56 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 
 	"github.com/chzyer/readline"
 	"github.com/joho/godotenv"
+	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
 )
 
 func main() {
+	var rootCmd = &cobra.Command{
+		Use:   "golemmus",
+		Short: "Golemmus is an interactive LLM conversation agent",
+		Long:  `A fast and flexible terminal agent linking multiple LLM providers seamlessly.`,
+	}
+
+	var runCmd = &cobra.Command{
+		Use:   "run [message]",
+		Short: "Start the conversation agent terminal",
+		Long:  `Boot up the conversational terminal. If an argument is provided, it serves as the initial prompt message.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			firstMessage := ""
+			if len(args) > 0 {
+				firstMessage = args[0]
+			}
+			runAgentCommand(firstMessage)
+		},
+	}
+
+	var configCmd = &cobra.Command{
+		Use:   "config",
+		Short: "Open the interactive configuration wizard",
+		Long:  `Interactively bootstrap configurations parsing YAML context setups securely.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			runConfigWizard()
+		},
+	}
+
+	rootCmd.AddCommand(runCmd)
+	rootCmd.AddCommand(configCmd)
+
+	if err := rootCmd.Execute(); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+func runAgentCommand(firstMessage string) {
 	l := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(l)
 
@@ -24,39 +67,108 @@ func main() {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
-	skills := agent.ListSkills(
+	skills, err := agent.ListSkills(
+		os.ExpandEnv("$HOME/.agents/skills"),
 		os.ExpandEnv("$HOME/.config/golemmus/skills"),
 		"skills",
 	)
-
-	c := new(agent.Config)
-	c.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
-	c.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
-	c.ModelString = os.Getenv("OPENAI_MODEL")
-	if c.OpenaiApiUrl == "" {
-		c.OpenaiApiUrl = "https://api.openai.com/v1"
+	if err != nil {
+		l.Error("Error listing skills", "error", err)
+		os.Exit(1)
 	}
-	if c.ModelString == "" {
-		c.ModelString = "gpt-4o"
+
+	configDir := os.ExpandEnv("$HOME/.config/golemmus")
+	configPath := filepath.Join(configDir, "config.yaml")
+
+	agentCfg := new(agent.Config)
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Fallback to legacy env loading
+			l.Warn("Config file not found, falling back to environment variables", "path", configPath)
+			agentCfg.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
+			agentCfg.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
+			agentCfg.ModelString = os.Getenv("OPENAI_MODEL")
+			if agentCfg.OpenaiApiUrl == "" {
+				agentCfg.OpenaiApiUrl = "https://api.openai.com/v1"
+			}
+			if agentCfg.ModelString == "" {
+				agentCfg.ModelString = "gpt-4o"
+			}
+		} else {
+			l.Error("Error loading config", "error", err)
+			os.Exit(1)
+		}
+	} else {
+		// Load from yaml config
+		providerName := cfg.DefaultProvider
+		providerCfg, exists := cfg.Providers[providerName]
+		if !exists {
+			l.Error("Provider not found in config", "provider", providerName)
+			os.Exit(1)
+		}
+
+		if providerCfg.Type != "openai" {
+			if _, exists := provider.Index.Get(providerCfg.Type); !exists {
+				// We don't have a specific provider type registered for this, but maybe it's compatible
+				l.Warn("Non-openai provider types are not fully supported yet, using as openai", "type", providerCfg.Type)
+			}
+		}
+
+		agentCfg.OpenaiApiKey = providerCfg.APIKey
+		agentCfg.OpenaiApiUrl = providerCfg.BaseURL
+		agentCfg.ModelString = providerCfg.Model
+
+		if agentCfg.OpenaiApiUrl == "" {
+			agentCfg.OpenaiApiUrl = "https://api.openai.com/v1"
+		}
+		if agentCfg.ModelString == "" {
+			agentCfg.ModelString = "gpt-4o"
+		}
 	}
 
 	ctx := context.Background()
 
+	// Initialize the Database in XDG_DATA_HOME or fallback to $HOME/.local/share/golemmus
+	dbDir := os.ExpandEnv("$HOME/.local/share/golemmus")
+	if err := os.MkdirAll(dbDir, 0755); err != nil {
+		l.Error("Failed to create db directory", "error", err)
+	}
+	dbPath := filepath.Join(dbDir, "golemmus.db")
+
+	database, err := db.InitDB(dbPath)
+	if err != nil {
+		l.Error("Failed to initialize database", "error", err)
+		// We'll continue without a DB if it fails
+	}
+
 	opts := []agent.AgentOption{
 		agent.WithContext(ctx),
-		agent.WithConfig(c),
+		agent.WithConfig(agentCfg),
+		agent.WithAppConfig(cfg), // Attach the global config to agent state
 		agent.WithLogger(l),
 		agent.WithSkills(skills),
 	}
 
-	// If an argument is provided, use it as the first message to the agent.
-	firstMessage := ""
-	if len(os.Args) > 1 {
-		firstMessage = os.Args[1]
+	if database != nil {
+		opts = append(opts, agent.WithDB(database))
 	}
 
 	// Create a new agent with the provided configuration and logger
 	a := agent.NewAgent(opts...)
+
+	// Load DB selection history logic
+	if database != nil {
+		lastSelection, _ := database.GetLastChoice("model")
+		if lastSelection != nil {
+			a.RestoreLastModel()
+		} else if firstMessage == "" {
+			// First run without cli prompt - Prompt the user right away
+			firstMessage = "/model"
+		}
+	}
+
 	go a.Run()
 
 	// Run terminal against the agent.
@@ -86,10 +198,12 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			text = firstMsg
 			fmt.Printf("> %s\n\n", firstMsg)
 			firstMsg = "" // Clear firstMsg after sending it once
-			a.Send(&agent.Request{Content: text})
 		} else {
 			text, err = rl.Readline()
 			if err != nil {
+				if err == readline.ErrInterrupt || err.Error() == "EOF" {
+					break // Graceful exit on Ctrl+C or Ctrl+D
+				}
 				l.Error(err.Error())
 				os.Exit(1)
 			}
@@ -100,8 +214,20 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			if text == "" {
 				continue
 			}
-			a.Send(&agent.Request{Content: text})
 		}
+
+		// Implement specific terminal commands
+		if text == "/model" {
+			err := a.SelectModelUI(os.Stdout, func(prompt string) (agent.Readline, error) {
+				return readline.New(prompt)
+			})
+			if err != nil {
+				l.Error("Model selection error", "error", err)
+			}
+			continue
+		}
+
+		a.Send(&agent.Request{Content: text})
 
 		for {
 			// Wait and output the responses

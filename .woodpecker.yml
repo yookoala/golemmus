@@ -1,0 +1,8 @@
+when:
+  - event: pull_request
+
+steps:
+  test:
+    image: golang
+    commands:
+      - go test ./... -v
