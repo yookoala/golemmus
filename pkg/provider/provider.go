@@ -1,0 +1,72 @@
+package provider
+
+import (
+	"net/http"
+)
+
+type Provider struct {
+	Name    string                 `yaml:"name"` // Optional: Human-readable name. Will default to the provider's key if empty.
+	Type    string                 `yaml:"type"` // e.g., "openai", "ollama"
+	BaseURL string                 `yaml:"base_url"`
+	APIKey  string                 `yaml:"api_key"`
+	Models  []string               `yaml:"models"` // Optional: Hardcoded list of models.
+	Model   string                 `yaml:"model"`
+	Extra   map[string]interface{} `yaml:"extra,omitempty"`
+}
+
+// ProviderType defines the interface that all provider types must implement.
+// This allows for extensibility and support for multiple provider types.
+type ProviderType interface {
+	// GetId returns the type of the provider.
+	GetId() string
+
+	// GetModelIds returns a list of ids of available models for the provider.
+	GetModelIds(p *Provider) ([]string, error)
+
+	// GetModelInfo returns attributes for a specific model.
+	GetModelInfo(p *Provider, model string) (*ProviderModelInfo, error)
+}
+
+// commonProviderType is a base implementation of the ProviderType interface.
+// It can be used to create new provider types with minimal boilerplate.
+type commonProviderType struct {
+	// c is an HTTP client used for making requests to the provider's API.
+	c *http.Client
+
+	// id is the unique identifier for the provider type.
+	id string
+
+	// modelIdsGetter is a function that retrieves the model IDs for the provider.
+	modelIdsGetter func(c *http.Client, p *Provider) ([]string, error)
+
+	// modelInfoGetter is a function that retrieves the model information for a specific model.
+	modelInfoGetter func(c *http.Client, p *Provider, model string) (*ProviderModelInfo, error)
+}
+
+// GetId returns the unique identifier for the provider type.
+func (t *commonProviderType) GetId() string {
+	return t.id
+}
+
+// GetModelIds retrieves the model IDs for the provider using the provided getter function.
+func (t *commonProviderType) GetModelIds(providerCfg *Provider) ([]string, error) {
+	if t.modelIdsGetter != nil {
+		return t.modelIdsGetter(t.c, providerCfg)
+	}
+	return nil, nil
+}
+
+// GetModelInfo retrieves the model information for a specific model using the provided getter function.
+func (t *commonProviderType) GetModelInfo(p *Provider, model string) (*ProviderModelInfo, error) {
+	if t.modelInfoGetter != nil {
+		return t.modelInfoGetter(t.c, p, model)
+	}
+	return nil, nil
+}
+
+// ProviderModelInfo holds information about a specific model provided by a provider.
+type ProviderModelInfo struct {
+	Id          string                 `yaml:"id"`
+	ContextSize int                    `yaml:"context_size"`
+	Attributes  map[string]interface{} `yaml:"attributes,omitempty"`
+}

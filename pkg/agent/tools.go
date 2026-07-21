@@ -373,10 +373,15 @@ func executeTool(ctx context.Context, call llms.ToolCall) (res string, err error
 
 	case "list_skills":
 		// TODO: get from agent context
-		skills := ListSkills(
+		var skills SkillInfos
+		skills, err = ListSkills(
 			os.ExpandEnv("$HOME/.config/golemmus/skills"),
 			"skills",
 		)
+		if err != nil {
+			err = fmt.Errorf("Error listing skills: %s", err.Error())
+			return
+		}
 		if len(skills) == 0 {
 			res = "No skills found."
 			return
@@ -395,10 +400,15 @@ func executeTool(ctx context.Context, call llms.ToolCall) (res string, err error
 		}
 
 		// Open the markdown file, strip the metadata, and return the content.
-		skills := ListSkills(
+		var skills SkillInfos
+		skills, err = ListSkills(
 			os.ExpandEnv("$HOME/.config/golemmus/skills"),
 			"skills",
 		)
+		if err != nil {
+			err = fmt.Errorf("Error listing skills: %s", err.Error())
+			return
+		}
 		skill, exists := skills[name]
 		if !exists {
 			err = fmt.Errorf("Skill not found: %s", name)
