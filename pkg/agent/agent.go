@@ -15,12 +15,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/provider"
 )
 
-type Config struct {
-	OpenaiApiKey string
-	OpenaiApiUrl string
-	ModelString  string
-}
-
 // ModelInfo represents a model and the provider it belongs to
 type ModelInfo struct {
 	ID           string
