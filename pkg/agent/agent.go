@@ -37,6 +37,9 @@ type Agent struct {
 	// Unique identifier for the agent, useful for logging and tracking.
 	id uuid.UUID
 
+	// Type of the agent, which can be used to differentiate between different kinds of agents.
+	agentType ActorType
+
 	// basic fields for the agent
 
 	ctx       context.Context
@@ -73,6 +76,15 @@ type Agent struct {
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
 type AgentOption func(*Agent) error
+
+// WithActorType applies the actor type to an agent
+func WithActorType(actorType ActorType) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with actor type", "id", a.id, "actorType", actorType)
+		a.agentType = actorType
+		return nil
+	}
+}
 
 // WithAppConfig applies the global app configuration to the agent
 func WithAppConfig(appConfig *config.Config) AgentOption {
@@ -183,6 +195,7 @@ const (
 	EventTypeToolCallRequest
 	EventTypeToolCallResponse
 	EventTypeReasoning
+	EventTypeOperation
 )
 
 // Request represents a request to an agent
@@ -190,7 +203,39 @@ type Request struct {
 	Content string
 }
 
+type ActorType int
+
+const (
+	ActorTypeUnknown ActorType = iota
+	ActorTypeUser
+	ActorTypeAgent
+	ActorTypeSubAgent
+)
+
+// String implements the Stringer interface for EventSource to provide a string representation of the type.
+func (s ActorType) String() string {
+	switch s {
+	case ActorTypeUser:
+		return "ActorType(User)"
+	case ActorTypeAgent:
+		return "ActorType(Agent)"
+	case ActorTypeSubAgent:
+		return "ActorType(SubAgent)"
+	default:
+		return "ActorType(Unknown)"
+	}
+}
+
+// GoString implements the GoStringer interface for EventSource to provide a string representation of the type.
+func (s ActorType) GoString() string {
+	return s.String()
+}
+
+// Event represents an event from an agent to its caller (user or other agent).
 type Event struct {
+	ActorID   uuid.UUID
+	ActorType ActorType
+
 	Content string
 	Type    EventType
 	End     bool
@@ -410,8 +455,10 @@ func (a *Agent) Run() {
 							}
 
 							a.chEvents <- &Event{
-								Content: text,
-								Type:    eventType,
+								ActorID:   a.id,
+								ActorType: a.agentType,
+								Type:      eventType,
+								Content:   text,
 							}
 							return nil
 						},
@@ -432,7 +479,12 @@ func (a *Agent) Run() {
 
 				// If no tools were called, we are done with this turn
 				if len(choice.ToolCalls) == 0 {
-					a.chEvents <- &Event{End: true}
+					a.chEvents <- &Event{
+						ActorID:   a.id,
+						ActorType: a.agentType,
+						Type:      EventTypeOperation,
+						End:       true,
+					}
 					break
 				}
 
@@ -450,8 +502,10 @@ func (a *Agent) Run() {
 
 				// Let user know execution is happening
 				a.chEvents <- &Event{
-					Type:    EventTypeToolCallResponse,
-					Content: fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
+					ActorID:   a.id,
+					ActorType: a.agentType,
+					Type:      EventTypeToolCallResponse,
+					Content:   fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
 				}
 
 				// Execute tool
