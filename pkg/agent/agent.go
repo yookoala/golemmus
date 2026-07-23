@@ -47,6 +47,8 @@ type Agent struct {
 	skills    SkillInfos
 	firstMsg  string
 
+	messages []llms.MessageContent
+
 	// Provider tracking
 	activeProviderKey string
 	activeProviderCfg *provider.ProviderConfig
@@ -341,6 +343,13 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 	return nil
 }
 
+func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
+	if a.messages == nil {
+		return nil, fmt.Errorf("no history available")
+	}
+	return a.messages, nil
+}
+
 // Run starts the agent's main loop, allowing it to interact with the user and
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
@@ -349,7 +358,7 @@ func (a *Agent) Run() {
 	// so it can respect SwitchActiveModel.
 
 	// Send the system prompt as the first message to the LLM.
-	messages := []llms.MessageContent{
+	a.messages = []llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
 	}
 
@@ -364,7 +373,10 @@ func (a *Agent) Run() {
 				continue
 			}
 
-			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, i.Content))
+			a.messages = append(
+				a.messages,
+				llms.TextParts(llms.ChatMessageTypeHuman, i.Content),
+			)
 
 			for {
 				var fullResponse string
@@ -380,7 +392,7 @@ func (a *Agent) Run() {
 				a.ioLock.RUnlock()
 
 				// Call GenerateContent with the streaming function option and tools
-				completion, err := llm.GenerateContent(ctx, messages,
+				completion, err := llm.GenerateContent(ctx, a.messages,
 					llms.WithTools(fileTools),
 					llms.WithStreamingFunc(
 						func(ctx context.Context, chunk []byte) error {
@@ -415,7 +427,7 @@ func (a *Agent) Run() {
 
 				// Append normal text response if generated
 				if fullResponse != "" {
-					messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
+					a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 				}
 
 				// If no tools were called, we are done with this turn
@@ -425,7 +437,7 @@ func (a *Agent) Run() {
 				}
 
 				// Add the tool call to history
-				messages = append(messages, llms.MessageContent{
+				a.messages = append(a.messages, llms.MessageContent{
 					Role: llms.ChatMessageTypeAI,
 					Parts: []llms.ContentPart{
 						llms.ToolCall{
@@ -451,7 +463,7 @@ func (a *Agent) Run() {
 				}
 
 				// Provide result to LLM
-				messages = append(messages, llms.MessageContent{
+				a.messages = append(a.messages, llms.MessageContent{
 					Role: llms.ChatMessageTypeTool,
 					Parts: []llms.ContentPart{
 						llms.ToolCallResponse{
