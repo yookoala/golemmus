@@ -145,7 +145,6 @@ func runAgentCommand(firstMessage string) {
 
 	opts := []agent.AgentOption{
 		agent.WithContext(ctx),
-		agent.WithConfig(agentCfg),
 		agent.WithAppConfig(cfg), // Attach the global config to agent state
 		agent.WithLogger(l),
 		agent.WithSkills(skills),
