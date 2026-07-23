@@ -95,7 +95,7 @@ func runConfigWizard() {
 			rl.SetPrompt("API Key (optional): ")
 			apiKey, _ := rl.Readline()
 
-			p := provider.Provider{
+			p := provider.ProviderConfig{
 				Name:    name,
 				Type:    pType,
 				BaseURL: baseURL,

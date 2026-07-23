@@ -30,7 +30,7 @@ func TestOllamaGetModelIds(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	p := &Provider{BaseURL: mockServer.URL}
+	p := &ProviderConfig{BaseURL: mockServer.URL}
 	client := mockServer.Client()
 
 	models, err := OllamaGetModelIds(client, p)
@@ -73,7 +73,7 @@ func TestOllamaGetModelInfo(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	p := &Provider{BaseURL: mockServer.URL}
+	p := &ProviderConfig{BaseURL: mockServer.URL}
 	client := mockServer.Client()
 
 	info, err := OllamaGetModelInfo(client, p, "llama3:latest")

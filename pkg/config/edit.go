@@ -11,7 +11,7 @@ import (
 
 // AddOrUpdateProvider modifies the raw YAML AST to preserve comments and layout while intelligently injecting or updating a provider.
 // It guarantees the output does not obliterate YAML whitespace comments that manual serialization typically destroys.
-func AddOrUpdateProvider(path string, key string, p provider.Provider) error {
+func AddOrUpdateProvider(path string, key string, p provider.ProviderConfig) error {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err

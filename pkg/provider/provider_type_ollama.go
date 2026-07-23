@@ -15,7 +15,7 @@ type ollamaTagsResponse struct {
 }
 
 // OllamaGetModelIds returns a list of available models for the Ollama provider.
-func OllamaGetModelIds(c *http.Client, p *Provider) ([]string, error) {
+func OllamaGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
 	// Start with BaseURL from the initialized pointer, fallback to providerCfg, or fallback to default
 	url := p.BaseURL
 	if url == "" {
@@ -67,7 +67,7 @@ type ollamaShowResponse struct {
 }
 
 // OllamaGetModelInfo returns attributes for a specific model in the Ollama provider.
-func OllamaGetModelInfo(c *http.Client, p *Provider, model string) (*ProviderModelInfo, error) {
+func OllamaGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error) {
 	// For model attributes, we need to know where the Ollama server is.
 	// We'll rely on the standard local default here, since OllamaShow doesn't take Provider pointer natively
 	url := p.BaseURL

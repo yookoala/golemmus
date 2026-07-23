@@ -14,7 +14,7 @@ type lmStudioModelsResponse struct {
 }
 
 // LmStudioGetModelIds returns a list of available models for the LM Studio (lmstudio) provider.
-func LmStudioGetModelIds(c *http.Client, p *Provider) ([]string, error) {
+func LmStudioGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
 	// Start with BaseURL from the initialized pointer, fallback to providerCfg, or fallback to default
 	url := p.BaseURL
 	if url == "" {
@@ -67,7 +67,7 @@ type lmStudioApiModelsResponse struct {
 }
 
 // LmStudioGetModelInfo retrieves the model information for a specific model using the provided getter function.
-func LmStudioGetModelInfo(c *http.Client, p *Provider, model string) (*ProviderModelInfo, error) {
+func LmStudioGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error) {
 	if p.BaseURL == "" {
 		err := fmt.Errorf("no base URL provided for LmStudio provider")
 		return nil, err
@@ -128,7 +128,7 @@ func LmStudioGetModelInfo(c *http.Client, p *Provider, model string) (*ProviderM
 	return runLmStudioOpenAIFallback(c, p, model)
 }
 
-func runLmStudioOpenAIFallback(c *http.Client, p *Provider, model string) (*ProviderModelInfo, error) {
+func runLmStudioOpenAIFallback(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error) {
 	url := fmt.Sprintf("%s/models/%s", p.BaseURL, model)
 
 	req, err := http.NewRequest("GET", url, nil)

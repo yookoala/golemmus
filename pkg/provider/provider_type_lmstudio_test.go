@@ -33,7 +33,7 @@ func TestLmStudioGetModelIds(t *testing.T) {
 	defer mockServer.Close()
 
 	// Test case
-	p := &Provider{BaseURL: mockServer.URL}
+	p := &ProviderConfig{BaseURL: mockServer.URL}
 	client := mockServer.Client()
 
 	models, err := LmStudioGetModelIds(client, p)
@@ -76,7 +76,7 @@ func TestLmStudioGetModelInfo_Native(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	p := &Provider{BaseURL: mockServer.URL} // Mocks an arbitrary base
+	p := &ProviderConfig{BaseURL: mockServer.URL} // Mocks an arbitrary base
 	client := mockServer.Client()
 
 	info, err := LmStudioGetModelInfo(client, p, "qwen/qwen3.5-9b")
@@ -118,7 +118,7 @@ func TestLmStudioGetModelInfo_Fallback(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	p := &Provider{BaseURL: mockServer.URL}
+	p := &ProviderConfig{BaseURL: mockServer.URL}
 	client := mockServer.Client()
 
 	info, err := LmStudioGetModelInfo(client, p, "qwen/qwen3.5-9b")
