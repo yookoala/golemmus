@@ -40,7 +40,6 @@ type Agent struct {
 	// basic fields for the agent
 
 	ctx       context.Context
-	config    *Config
 	appConfig *config.Config
 	db        *db.DB
 	logger    *slog.Logger
@@ -50,6 +49,7 @@ type Agent struct {
 
 	// Provider tracking
 	activeProviderKey string
+	activeProviderCfg *provider.ProviderConfig
 	activeModel       string
 
 	// channels for communication between the agent and its caller (user or other agent).
@@ -86,15 +86,6 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 			}
 		}
 
-		return nil
-	}
-}
-
-// WithConfig would apply global config to an agent
-func WithConfig(config *Config) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with config", "id", a.id, "config", config)
-		a.config = config
 		return nil
 	}
 }
@@ -227,9 +218,6 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.ctx == nil {
 		a.ctx = context.Background()
 	}
-	if a.config == nil {
-		a.config = &Config{}
-	}
 	if a.logger == nil {
 		a.logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	}
@@ -341,8 +329,7 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 	if !exists {
 		return fmt.Errorf("provider %s not found", providerKey)
 	}
-
-	a.activeProviderKey = providerKey
+	a.activeProviderCfg = &p
 	a.activeModel = modelID
 
 	if a.db != nil {
@@ -350,11 +337,6 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 			a.logger.Error("Failed to record model choice", "error", err)
 		}
 	}
-
-	// Mirror to legacy config
-	a.config.OpenaiApiKey = p.APIKey
-	a.config.OpenaiApiUrl = p.BaseURL
-	a.config.ModelString = modelID
 
 	return nil
 }
@@ -389,8 +371,12 @@ func (a *Agent) Run() {
 
 				// Generate on the fly using active configuration
 				a.ioLock.RLock()
-				ctx, c, l := a.ctx, a.config, a.logger
-				llm := NewCustomOpenAILLM(c.OpenaiApiKey, c.OpenaiApiUrl, c.ModelString)
+				ctx, l := a.ctx, a.logger
+				llm := NewCustomOpenAILLM(
+					a.activeProviderCfg.APIKey,
+					a.activeProviderCfg.BaseURL,
+					a.activeModel,
+				)
 				a.ioLock.RUnlock()
 
 				// Call GenerateContent with the streaming function option and tools
