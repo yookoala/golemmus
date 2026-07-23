@@ -8,8 +8,8 @@ import (
 )
 
 type Config struct {
-	DefaultProvider string                       `yaml:"default_provider"`
-	Providers       map[string]provider.Provider `yaml:"providers"`
+	DefaultProvider string                             `yaml:"default_provider"`
+	Providers       map[string]provider.ProviderConfig `yaml:"providers"`
 }
 
 func Load(path string) (*Config, error) {
