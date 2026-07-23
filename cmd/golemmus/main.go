@@ -80,22 +80,11 @@ func runAgentCommand(firstMessage string) {
 	configDir := os.ExpandEnv("$HOME/.config/golemmus")
 	configPath := filepath.Join(configDir, "config.yaml")
 
-	agentCfg := new(agent.Config)
-
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// Fallback to legacy env loading
 			l.Warn("Config file not found, falling back to environment variables", "path", configPath)
-			agentCfg.OpenaiApiKey = os.Getenv("OPENAI_API_KEY")
-			agentCfg.OpenaiApiUrl = os.Getenv("OPENAI_API_URL")
-			agentCfg.ModelString = os.Getenv("OPENAI_MODEL")
-			if agentCfg.OpenaiApiUrl == "" {
-				agentCfg.OpenaiApiUrl = "https://api.openai.com/v1"
-			}
-			if agentCfg.ModelString == "" {
-				agentCfg.ModelString = "gpt-4o"
-			}
 		} else {
 			l.Error("Error loading config", "error", err)
 			os.Exit(1)
@@ -114,17 +103,6 @@ func runAgentCommand(firstMessage string) {
 				// We don't have a specific provider type registered for this, but maybe it's compatible
 				l.Warn("Non-openai provider types are not fully supported yet, using as openai", "type", providerCfg.Type)
 			}
-		}
-
-		agentCfg.OpenaiApiKey = providerCfg.APIKey
-		agentCfg.OpenaiApiUrl = providerCfg.BaseURL
-		agentCfg.ModelString = providerCfg.Model
-
-		if agentCfg.OpenaiApiUrl == "" {
-			agentCfg.OpenaiApiUrl = "https://api.openai.com/v1"
-		}
-		if agentCfg.ModelString == "" {
-			agentCfg.ModelString = "gpt-4o"
 		}
 	}
 
