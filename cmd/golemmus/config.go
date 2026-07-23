@@ -74,11 +74,12 @@ func runConfigWizard() {
 			pType, _ := rl.Readline()
 
 			var defaultBase string
-			if pType == "ollama" {
+			switch pType {
+			case "ollama":
 				defaultBase = "http://localhost:11434"
-			} else if pType == "lmstudio" {
+			case "lmstudio":
 				defaultBase = "http://localhost:1234/v1"
-			} else if pType == "openai" {
+			case "openai":
 				defaultBase = "https://api.openai.com/v1"
 			}
 
