@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sync/atomic"
+	"syscall"
 
 	"github.com/chzyer/readline"
 	"github.com/joho/godotenv"
@@ -164,6 +167,25 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 	}
 	defer rl.Close()
 
+	// Capture interrupt signals
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	// Keep track of whether we are waiting for / receiving agent output
+	var receiving atomic.Bool
+
+	// Wait for interrupts in a separate goroutine
+	go func() {
+		for range sigCh {
+			if receiving.Load() {
+				// While communicating with LLM, interrupt just stops the generation
+				a.Terminate()
+			}
+			// When not receiving, we let readline handle the Ctrl+C
+			// naturally (it will return readline.ErrInterrupt).
+		}
+	}()
+
 	prevType, prevHasOutput := agent.EventTypeNeutral, false
 
 	// Main loop
@@ -184,6 +206,7 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 				}
 				l.Error(err.Error())
 				os.Exit(1)
+				receiving.Store(true)
 			}
 
 			if text == "exit" || text == "quit" {
@@ -254,6 +277,7 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			if o.End {
 				// Only unlock after the full output has been printed
 				// to avoid interleaving with user input.
+				receiving.Store(false)
 				fmt.Print("\n\n")
 				break
 			}
