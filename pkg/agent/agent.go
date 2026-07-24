@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -66,6 +67,13 @@ type Agent struct {
 	// ioLock is the RWMutex used to synchronize access to the
 	// ioLock of LLM outputs.
 	ioLock *sync.RWMutex
+
+	// cancelFunc is used to cancel ongoing LLM generation.
+	cancelFunc context.CancelFunc
+	cancelMu   sync.Mutex
+
+	// unfinishedToken is appended to incomplete messages
+	unfinishedToken string
 }
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
@@ -112,6 +120,15 @@ func WithSystemPrompt(prompt string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with system prompt", "id", a.id, "prompt", prompt)
 		a.sysPrompt = prompt
+		return nil
+	}
+}
+
+// WithUnfinishedToken sets the special token to append to interrupted generations
+func WithUnfinishedToken(token string) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with unfinished token", "id", a.id, "token", token)
+		a.unfinishedToken = token
 		return nil
 	}
 }
@@ -246,6 +263,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		chDone:            make(chan int),
 		ioLock:            new(sync.RWMutex),
 		activeProviderKey: "default",
+		unfinishedToken:   "[UNFINISHED]",
 	}
 
 	// Apply the provided configurations to the agent.
@@ -422,7 +440,19 @@ func (a *Agent) Run() {
 
 				// Generate on the fly using active configuration
 				a.ioLock.RLock()
-				ctx, l := a.ctx, a.logger
+				// Setup cancelable context for this generation run
+				reqCtx, cancel := context.WithCancel(a.ctx)
+				a.cancelMu.Lock()
+				a.cancelFunc = cancel
+				a.cancelMu.Unlock()
+
+				ctx, l := reqCtx, a.logger
+
+				if a.activeProviderCfg == nil {
+					l.Error("activeProviderCfg is nil, terminating program")
+					os.Exit(1)
+				}
+
 				llm := NewCustomOpenAILLM(
 					a.activeProviderCfg.APIKey,
 					a.activeProviderCfg.BaseURL,
@@ -459,8 +489,18 @@ func (a *Agent) Run() {
 					),
 				)
 
+				a.cancelMu.Lock()
+				a.cancelFunc = nil
+				a.cancelMu.Unlock()
+
 				if err != nil {
 					l.Error(err.Error())
+					if errors.Is(err, context.Canceled) {
+						if fullResponse != "" {
+							fullResponse += a.unfinishedToken
+							a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
+						}
+					}
 					break // break inner loop, let user try again
 				}
 
@@ -550,4 +590,31 @@ func (a *Agent) Send(req *Request) error {
 func (a *Agent) Exit() error {
 	close(a.chDone)
 	return nil
+}
+
+// Terminate interrupts the currently ongoing inference or tool call.
+func (a *Agent) Terminate() {
+	a.cancelMu.Lock()
+	defer a.cancelMu.Unlock()
+	if a.cancelFunc != nil {
+		a.cancelFunc()
+	}
+}
+
+// Peek returns the last generated message, or an error if there's no history.
+func (a *Agent) Peek() (llms.MessageContent, error) {
+	if len(a.messages) == 0 {
+		return llms.MessageContent{}, fmt.Errorf("no messages to peek")
+	}
+	return a.messages[len(a.messages)-1], nil
+}
+
+// Pop removes and returns the last generated message from the state. Error if no history.
+func (a *Agent) Pop() (llms.MessageContent, error) {
+	if len(a.messages) == 0 {
+		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
+	}
+	lastItem := a.messages[len(a.messages)-1]
+	a.messages = a.messages[:len(a.messages)-1]
+	return lastItem, nil
 }
