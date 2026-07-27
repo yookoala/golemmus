@@ -15,12 +15,16 @@ func init() {
 		id:              "ollama",
 		modelIdsGetter:  OllamaGetModelIds,
 		modelInfoGetter: OllamaGetModelInfo,
+		modelLoader:     OllamaLoadModel,
+		modelUnloader:   OllamaUnloadModel,
 	})
 	Index.Register(&commonProviderType{
 		c:               c,
 		id:              "lmstudio",
 		modelIdsGetter:  LmStudioGetModelIds,
 		modelInfoGetter: LmStudioGetModelInfo,
+		modelLoader:     LmStudioLoadModel,
+		modelUnloader:   LmStudioUnloadModel,
 	})
 }
 

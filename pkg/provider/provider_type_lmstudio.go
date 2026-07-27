@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -167,4 +168,84 @@ func runLmStudioOpenAIFallback(c *http.Client, p *ProviderConfig, model string) 
 	}
 
 	return &info, nil
+}
+
+// LmStudioLoadModel loads a specific model into memory via the native LM Studio API.
+func LmStudioLoadModel(c *http.Client, p *ProviderConfig, model string) error {
+	if p.BaseURL == "" {
+		return fmt.Errorf("no base URL provided for LmStudio provider")
+	}
+
+	var nativeURL string
+	if len(p.BaseURL) > 3 && p.BaseURL[len(p.BaseURL)-3:] == "/v1" {
+		nativeURL = p.BaseURL[:len(p.BaseURL)-3] + "/api/v1/models/load"
+	} else {
+		nativeURL = p.BaseURL + "/api/v1/models/load"
+	}
+
+	// Payload expected for LM Studio native /api/v1/models/load
+	payload := []byte(fmt.Sprintf(`{"model": "%s", "echo_load_config": true}`, model))
+
+	req, err := http.NewRequest("POST", nativeURL, bytes.NewBuffer(payload))
+	if err != nil {
+		return fmt.Errorf("failed to create request for lmstudio load: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	key := p.APIKey
+	if key != "" {
+		req.Header.Add("Authorization", "Bearer "+key)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to query lmstudio /api/v1/models/load: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code from lmstudio during load: %d", resp.StatusCode)
+	}
+
+	return nil
+}
+
+// LmStudioUnloadModel unloads a specific model from memory via the native LM Studio API.
+func LmStudioUnloadModel(c *http.Client, p *ProviderConfig, model string) error {
+	if p.BaseURL == "" {
+		return fmt.Errorf("no base URL provided for LmStudio provider")
+	}
+
+	var nativeURL string
+	if len(p.BaseURL) > 3 && p.BaseURL[len(p.BaseURL)-3:] == "/v1" {
+		nativeURL = p.BaseURL[:len(p.BaseURL)-3] + "/api/v1/models/unload"
+	} else {
+		nativeURL = p.BaseURL + "/api/v1/models/unload"
+	}
+
+	// Payload expected for LM Studio native /api/v1/models/unload
+	payload := []byte(fmt.Sprintf(`{"model": "%s"}`, model))
+
+	req, err := http.NewRequest("POST", nativeURL, bytes.NewBuffer(payload))
+	if err != nil {
+		return fmt.Errorf("failed to create request for lmstudio unload: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	key := p.APIKey
+	if key != "" {
+		req.Header.Add("Authorization", "Bearer "+key)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to query lmstudio /api/v1/models/unload: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code from lmstudio during unload: %d", resp.StatusCode)
+	}
+
+	return nil
 }
