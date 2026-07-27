@@ -84,3 +84,93 @@ func TestAgentTermination(t *testing.T) {
 		// Just a dummy check, since network request fails
 	}
 }
+
+func TestAgentModelSelfManagementBoundaries(t *testing.T) {
+	loadCount := 0
+	unloadCount := 0
+
+	// Register a dummy provider for testing boundaries
+	provider.Index.Register(&MockProvider{
+		id: "mock",
+		loadFunc: func(p *provider.ProviderConfig, model string) error {
+			loadCount++
+			return nil
+		},
+		unloadFunc: func(p *provider.ProviderConfig, model string) error {
+			unloadCount++
+			return nil
+		},
+	})
+
+	appConfig := &config.Config{
+		DefaultProvider: "test1",
+		Providers: map[string]provider.ProviderConfig{
+			"test1": {
+				Type:                "mock",
+				ModelSelfManagement: true,
+			},
+			"test2": {
+				Type:                "mock",
+				ModelSelfManagement: false,
+			},
+		},
+	}
+
+	a := NewAgent(WithAppConfig(appConfig))
+
+	// Switch to test1
+	err := a.SwitchActiveModel("test1", "modelA")
+	if err != nil {
+		t.Fatalf("failed to switch active model: %v", err)
+	}
+
+	if loadCount != 1 {
+		t.Errorf("Expected 1 load, got %d", loadCount)
+	}
+
+	// Switch to same model on same provider
+	err = a.SwitchActiveModel("test1", "modelA")
+	if err != nil {
+		t.Fatalf("failed to switch active model: %v", err)
+	}
+	if loadCount != 1 || unloadCount != 0 {
+		t.Errorf("Expected no new loads/unloads for same switch, got load:%d, unload:%d", loadCount, unloadCount)
+	}
+
+	// Switch to test2 (no self management)
+	err = a.SwitchActiveModel("test2", "modelB")
+	if err != nil {
+		t.Fatalf("failed to switch active model: %v", err)
+	}
+
+	if unloadCount != 1 {
+		t.Errorf("Expected test1 to be unloaded, got %d unloads", unloadCount)
+	}
+	if loadCount != 1 {
+		t.Errorf("Expected test2 NOT to load, got %d loads", loadCount)
+	}
+}
+
+type MockProvider struct {
+	id         string
+	loadFunc   func(p *provider.ProviderConfig, model string) error
+	unloadFunc func(p *provider.ProviderConfig, model string) error
+}
+
+func (m *MockProvider) GetId() string { return m.id }
+func (m *MockProvider) GetModelIds(p *provider.ProviderConfig) ([]string, error) { return nil, nil }
+func (m *MockProvider) GetModelInfo(p *provider.ProviderConfig, model string) (*provider.ProviderModelInfo, error) {
+	return nil, nil
+}
+func (m *MockProvider) LoadModel(p *provider.ProviderConfig, model string) error {
+	if m.loadFunc != nil {
+		return m.loadFunc(p, model)
+	}
+	return nil
+}
+func (m *MockProvider) UnloadModel(p *provider.ProviderConfig, model string) error {
+	if m.unloadFunc != nil {
+		return m.unloadFunc(p, model)
+	}
+	return nil
+}

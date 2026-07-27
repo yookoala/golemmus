@@ -5,13 +5,14 @@ import (
 )
 
 type ProviderConfig struct {
-	Name    string                 `yaml:"name"` // Optional: Human-readable name. Will default to the provider's key if empty.
-	Type    string                 `yaml:"type"` // e.g., "openai", "ollama"
-	BaseURL string                 `yaml:"base_url"`
-	APIKey  string                 `yaml:"api_key"`
-	Models  []string               `yaml:"models"` // Optional: Hardcoded list of models.
-	Model   string                 `yaml:"model"`
-	Extra   map[string]interface{} `yaml:"extra,omitempty"`
+	Name                string                 `yaml:"name"` // Optional: Human-readable name. Will default to the provider's key if empty.
+	Type                string                 `yaml:"type"` // e.g., "openai", "ollama"
+	BaseURL             string                 `yaml:"base_url"`
+	APIKey              string                 `yaml:"api_key"`
+	Models              []string               `yaml:"models"` // Optional: Hardcoded list of models.
+	Model               string                 `yaml:"model"`
+	Extra               map[string]interface{} `yaml:"extra,omitempty"`
+	ModelSelfManagement bool                   `yaml:"model_self_management"`
 }
 
 // ProviderType defines the interface that all provider types must implement.
@@ -25,6 +26,12 @@ type ProviderType interface {
 
 	// GetModelInfo returns attributes for a specific model.
 	GetModelInfo(p *ProviderConfig, model string) (*ProviderModelInfo, error)
+
+	// LoadModel loads the specified model into memory.
+	LoadModel(p *ProviderConfig, model string) error
+
+	// UnloadModel unloads the specified model from memory.
+	UnloadModel(p *ProviderConfig, model string) error
 }
 
 // commonProviderType is a base implementation of the ProviderType interface.
@@ -41,6 +48,12 @@ type commonProviderType struct {
 
 	// modelInfoGetter is a function that retrieves the model information for a specific model.
 	modelInfoGetter func(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error)
+
+	// modelLoader is a function that loads a specific model into memory.
+	modelLoader func(c *http.Client, p *ProviderConfig, model string) error
+
+	// modelUnloader is a function that unloads a specific model from memory.
+	modelUnloader func(c *http.Client, p *ProviderConfig, model string) error
 }
 
 // GetId returns the unique identifier for the provider type.
@@ -62,6 +75,22 @@ func (t *commonProviderType) GetModelInfo(p *ProviderConfig, model string) (*Pro
 		return t.modelInfoGetter(t.c, p, model)
 	}
 	return nil, nil
+}
+
+// LoadModel loads the specified model into memory using the provided loader function.
+func (t *commonProviderType) LoadModel(p *ProviderConfig, model string) error {
+	if t.modelLoader != nil {
+		return t.modelLoader(t.c, p, model)
+	}
+	return nil
+}
+
+// UnloadModel unloads the specified model from memory using the provided unloader function.
+func (t *commonProviderType) UnloadModel(p *ProviderConfig, model string) error {
+	if t.modelUnloader != nil {
+		return t.modelUnloader(t.c, p, model)
+	}
+	return nil
 }
 
 // ProviderModelInfo holds information about a specific model provided by a provider.

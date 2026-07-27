@@ -99,6 +99,7 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 			// Set the default model from the active provider if config exists
 			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
 				a.activeModel = p.Model
+				a.activeProviderCfg = &p
 			}
 		}
 
@@ -384,11 +385,39 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 	a.ioLock.Lock()
 	defer a.ioLock.Unlock()
 
-	p, exists := a.appConfig.Providers[providerKey]
+	// If switching to the same model on the same provider, do nothing
+	if a.activeProviderKey == providerKey && a.activeModel == modelID {
+		return nil
+	}
+
+	// Fetch config for new provider
+	newProvider, exists := a.appConfig.Providers[providerKey]
 	if !exists {
 		return fmt.Errorf("provider %s not found", providerKey)
 	}
-	a.activeProviderCfg = &p
+
+	// Process unloading of previous model if self management is true
+	if a.activeProviderCfg != nil && a.activeModel != "" && a.activeProviderCfg.ModelSelfManagement {
+		if provType, ok := provider.Index.Get(a.activeProviderCfg.Type); ok {
+			err := provType.UnloadModel(a.activeProviderCfg, a.activeModel)
+			if err != nil {
+				a.logger.Warn("Failed to unload previous model", "provider", a.activeProviderCfg.Type, "model", a.activeModel, "error", err)
+			}
+		}
+	}
+
+	// Process loading of new model if self management is true
+	if newProvider.ModelSelfManagement {
+		if provType, ok := provider.Index.Get(newProvider.Type); ok {
+			err := provType.LoadModel(&newProvider, modelID)
+			if err != nil {
+				a.logger.Warn("Failed to load new model", "provider", newProvider.Type, "model", modelID, "error", err)
+			}
+		}
+	}
+
+	a.activeProviderKey = providerKey
+	a.activeProviderCfg = &newProvider
 	a.activeModel = modelID
 
 	if a.db != nil {

@@ -114,3 +114,69 @@ func OllamaGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*Provi
 
 	return info, nil
 }
+
+// OllamaLoadModel loads a specific model into memory.
+func OllamaLoadModel(c *http.Client, p *ProviderConfig, model string) error {
+	url := p.BaseURL
+	if url == "" {
+		return fmt.Errorf("no base URL provided for Ollama provider")
+	}
+
+	// Payload expected for /api/generate with keep_alive -1
+	payload := []byte(fmt.Sprintf(`{"model": "%s", "keep_alive": -1}`, model))
+
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/generate", url), bytes.NewBuffer(payload))
+	if err != nil {
+		return fmt.Errorf("failed to create request for ollama load: %w", err)
+	}
+
+	key := p.APIKey
+	if key != "" {
+		req.Header.Add("Authorization", "Bearer "+key)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to query ollama /api/generate for load: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code from ollama during load: %d", resp.StatusCode)
+	}
+
+	return nil
+}
+
+// OllamaUnloadModel unloads a specific model from memory.
+func OllamaUnloadModel(c *http.Client, p *ProviderConfig, model string) error {
+	url := p.BaseURL
+	if url == "" {
+		return fmt.Errorf("no base URL provided for Ollama provider")
+	}
+
+	// Payload expected for /api/generate with keep_alive 0
+	payload := []byte(fmt.Sprintf(`{"model": "%s", "keep_alive": 0}`, model))
+
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/generate", url), bytes.NewBuffer(payload))
+	if err != nil {
+		return fmt.Errorf("failed to create request for ollama unload: %w", err)
+	}
+
+	key := p.APIKey
+	if key != "" {
+		req.Header.Add("Authorization", "Bearer "+key)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to query ollama /api/generate for unload: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status code from ollama during unload: %d", resp.StatusCode)
+	}
+
+	return nil
+}
