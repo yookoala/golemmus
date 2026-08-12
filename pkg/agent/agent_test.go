@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,50 @@ func TestAgentTermination(t *testing.T) {
 	}
 }
 
+func TestAgentGenerationErrorEndsTurn(t *testing.T) {
+	appConfig := &config.Config{
+		DefaultProvider: "test",
+		Providers: map[string]provider.ProviderConfig{
+			"test": {
+				BaseURL: "http://127.0.0.1:1/v1",
+				APIKey:  "dummy",
+				Model:   "dummy-model",
+			},
+		},
+	}
+
+	a := NewAgent(WithAppConfig(appConfig))
+	go a.Run()
+	defer a.Exit()
+
+	if err := a.Send(&Request{Content: "hello"}); err != nil {
+		t.Fatalf("send request: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	eventCh := make(chan *Event, 1)
+	go func() {
+		event, err := a.Receive()
+		if err == nil {
+			eventCh <- event
+		}
+	}()
+
+	select {
+	case event := <-eventCh:
+		if !event.End {
+			t.Error("generation error event must end the turn")
+		}
+		if event.Content == "" {
+			t.Error("generation error event must describe the failure")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for generation error event")
+	}
+}
+
 func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	loadCount := 0
 	unloadCount := 0
@@ -157,7 +202,7 @@ type MockProvider struct {
 	unloadFunc func(p *provider.ProviderConfig, model string) error
 }
 
-func (m *MockProvider) GetId() string { return m.id }
+func (m *MockProvider) GetId() string                                            { return m.id }
 func (m *MockProvider) GetModelIds(p *provider.ProviderConfig) ([]string, error) { return nil, nil }
 func (m *MockProvider) GetModelInfo(p *provider.ProviderConfig, model string) (*provider.ProviderModelInfo, error) {
 	return nil, nil

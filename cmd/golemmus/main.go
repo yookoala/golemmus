@@ -206,7 +206,6 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 				}
 				l.Error(err.Error())
 				os.Exit(1)
-				receiving.Store(true)
 			}
 
 			if text == "exit" || text == "quit" {
@@ -228,7 +227,13 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			continue
 		}
 
-		a.Send(&agent.Request{Content: text})
+		receiving.Store(true)
+		if err := a.Send(&agent.Request{Content: text}); err != nil {
+			receiving.Store(false)
+			l.Error("Error sending request", "error", err)
+			fmt.Printf("\n\033[31m[Error sending request: %s]\033[0m\n", err)
+			continue
+		}
 
 		for {
 			// Wait and output the responses

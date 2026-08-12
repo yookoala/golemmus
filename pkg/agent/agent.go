@@ -530,6 +530,13 @@ func (a *Agent) Run() {
 							a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
+					a.chEvents <- &Event{
+						ActorID:   a.id,
+						ActorType: a.agentType,
+						Type:      EventTypeText,
+						Content:   fmt.Sprintf("[Error: %s]", err),
+						End:       true,
+					}
 					break // break inner loop, let user try again
 				}
 
