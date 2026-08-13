@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -28,6 +30,37 @@ var fileTools = []llms.Tool{
 					},
 				},
 				"required": []string{"filename"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "append_file",
+			Description: "Appends text to a file, creating it if needed.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename": map[string]any{"type": "string", "description": "The path to the file to append"},
+					"text":     map[string]any{"type": "string", "description": "The text to append"},
+				},
+				"required": []string{"filename", "text"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "read_file_segment",
+			Description: "Reads a one-based line segment of a file.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename":        map[string]any{"type": "string", "description": "The path to the file to read"},
+					"starting_line":   map[string]any{"type": "integer", "description": "The one-based first line to read"},
+					"number_of_lines": map[string]any{"type": "integer", "description": "The number of lines to read; omit to read through EOF"},
+				},
+				"required": []string{"filename", "starting_line"},
 			},
 		},
 	},
@@ -246,6 +279,85 @@ func executeTool(ctx context.Context, call llms.ToolCall) (res string, err error
 			err = fmt.Errorf("Error writing file: %s", err.Error())
 			return
 		}
+		return
+
+	case "append_file":
+		filename, ok := args["filename"].(string)
+		if !ok || filename == "" {
+			err = fmt.Errorf("Error: missing or invalid 'filename' argument")
+			return
+		}
+		text, ok := args["text"].(string)
+		if !ok {
+			err = fmt.Errorf("Error: missing 'text' argument")
+			return
+		}
+
+		if err = os.MkdirAll(path.Dir(filename), 0755); err != nil {
+			err = fmt.Errorf("Error creating directory: %s", err.Error())
+			return
+		}
+		file, openErr := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if openErr != nil {
+			err = fmt.Errorf("Error opening file: %s", openErr.Error())
+			return
+		}
+		defer file.Close()
+		if _, err = file.WriteString(text); err != nil {
+			err = fmt.Errorf("Error appending file: %s", err.Error())
+		}
+		return
+
+	case "read_file_segment":
+		filename, ok := args["filename"].(string)
+		if !ok || filename == "" {
+			err = fmt.Errorf("Error: missing or invalid 'filename' argument")
+			return
+		}
+		startingLine, ok := args["starting_line"].(float64)
+		if !ok || startingLine < 1 || startingLine != float64(int(startingLine)) {
+			err = fmt.Errorf("Error: 'starting_line' must be a positive integer")
+			return
+		}
+		numberOfLines := 0
+		if value, exists := args["number_of_lines"]; exists {
+			lines, ok := value.(float64)
+			if !ok || lines < 1 || lines != float64(int(lines)) {
+				err = fmt.Errorf("Error: 'number_of_lines' must be a positive integer")
+				return
+			}
+			numberOfLines = int(lines)
+		}
+
+		file, openErr := os.Open(filename)
+		if openErr != nil {
+			err = fmt.Errorf("Error reading file: %s", openErr.Error())
+			return
+		}
+		defer file.Close()
+
+		var lines []string
+		scanner := bufio.NewScanner(file)
+		lineNumber := 0
+		for scanner.Scan() {
+			lineNumber++
+			if lineNumber < int(startingLine) {
+				continue
+			}
+			if numberOfLines > 0 && len(lines) == numberOfLines {
+				break
+			}
+			lines = append(lines, scanner.Text())
+		}
+		if err = scanner.Err(); err != nil {
+			err = fmt.Errorf("Error reading file: %s", err.Error())
+			return
+		}
+		if len(lines) == 0 {
+			err = fmt.Errorf("Error: starting line is beyond end of file")
+			return
+		}
+		res = strings.Join(lines, "\n")
 		return
 
 	case "delete_file":
