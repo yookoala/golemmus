@@ -70,7 +70,7 @@ func runConfigWizard() {
 			rl.SetPrompt("Human Name (e.g. 'Office Local LM Studio'): ")
 			name, _ := rl.Readline()
 
-			rl.SetPrompt("Type [ollama / lmstudio / openai]: ")
+			rl.SetPrompt("Type [ollama / lmstudio / llama-server / openai]: ")
 			pType, _ := rl.Readline()
 
 			var defaultBase string
@@ -79,6 +79,8 @@ func runConfigWizard() {
 				defaultBase = "http://localhost:11434"
 			case "lmstudio":
 				defaultBase = "http://localhost:1234/v1"
+			case "llama-server":
+				defaultBase = "http://localhost:8080"
 			case "openai":
 				defaultBase = "https://api.openai.com/v1"
 			}

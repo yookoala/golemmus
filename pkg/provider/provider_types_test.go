@@ -28,13 +28,17 @@ func TestProviderTypeIndex(t *testing.T) {
 }
 
 func TestGlobalInitRegistration(t *testing.T) {
-	// The init() function should have registered "ollama" and "lmstudio" into the global 'Index'
+	// The init() function should have registered the built-in providers into the global 'Index'
 	if _, exists := Index.Get("ollama"); !exists {
 		t.Error("init() failed to register 'ollama' provider")
 	}
 
 	if _, exists := Index.Get("lmstudio"); !exists {
 		t.Error("init() failed to register 'lmstudio' provider")
+	}
+
+	if _, exists := Index.Get("llama-server"); !exists {
+		t.Error("init() failed to register 'llama-server' provider")
 	}
 }
 
