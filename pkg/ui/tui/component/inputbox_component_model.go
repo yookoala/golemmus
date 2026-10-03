@@ -12,12 +12,17 @@ type InputBoxModel struct {
 	Height   int
 }
 
-func NewInputBoxModel() InputBoxModel {
+func NewInputBoxModel(initialText ...string) InputBoxModel {
 	textArea := textarea.New()
 	textArea.Placeholder = "Type a prompt or command"
 	textArea.Prompt = "> "
 	textArea.ShowLineNumbers = false
 	textArea.Focus()
+
+	if len(initialText) > 0 && initialText[0] != "" {
+		textArea.SetValue(initialText[0])
+		textArea.CursorEnd()
+	}
 
 	return InputBoxModel{TextArea: textArea}
 }
@@ -30,6 +35,15 @@ func (m InputBoxModel) Update(msg tea.Msg) (InputBoxModel, tea.Cmd) {
 	var cmd tea.Cmd
 	m.TextArea, cmd = m.TextArea.Update(msg)
 	return m, cmd
+}
+
+func (m *InputBoxModel) SetValue(text string) {
+	m.TextArea.SetValue(text)
+	m.TextArea.CursorEnd()
+}
+
+func (m InputBoxModel) Value() string {
+	return m.TextArea.Value()
 }
 
 func (m *InputBoxModel) SetSize(width, height int) {

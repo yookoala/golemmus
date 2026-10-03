@@ -26,13 +26,29 @@ const (
 	FocusSidebar
 )
 
-func NewBasicStateModel() BasicStateModel {
+func NewBasicStateModel(initialMessage ...string) BasicStateModel {
+	initMsg := ""
+	if len(initialMessage) > 0 {
+		initMsg = initialMessage[0]
+	}
 	return BasicStateModel{
 		Focus:     FocusInputBox,
-		InputBox:  component.NewInputBoxModel(),
+		InputBox:  component.NewInputBoxModel(initMsg),
 		OutputBox: component.NewOutputBoxModel(),
 		Sidebar:   component.NewSidebarModel(),
 	}
+}
+
+func (m *BasicStateModel) SetInput(text string) {
+	m.InputBox.SetValue(text)
+}
+
+// Run starts the Bubble Tea program with the BasicStateModel.
+func Run(initialMessage string) error {
+	m := NewBasicStateModel(initialMessage)
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	_, err := p.Run()
+	return err
 }
 
 func (m BasicStateModel) Init() tea.Cmd {
