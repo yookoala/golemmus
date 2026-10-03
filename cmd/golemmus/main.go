@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
 func main() {
@@ -39,6 +41,19 @@ func main() {
 		},
 	}
 
+	var tuiCmd = &cobra.Command{
+		Use:   "tui [message]",
+		Short: "Start the conversation agent TUI",
+		Long:  `Boot up the interactive terminal user interface. If an argument is provided, it serves as the initial prompt message.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			firstMessage := ""
+			if len(args) > 0 {
+				firstMessage = strings.Join(args, " ")
+			}
+			runTUICommand(firstMessage)
+		},
+	}
+
 	var configCmd = &cobra.Command{
 		Use:   "config",
 		Short: "Open the interactive configuration wizard",
@@ -49,10 +64,18 @@ func main() {
 	}
 
 	rootCmd.AddCommand(runCmd)
+	rootCmd.AddCommand(tuiCmd)
 	rootCmd.AddCommand(configCmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
+		os.Exit(1)
+	}
+}
+
+func runTUICommand(firstMessage string) {
+	if err := tui.Run(firstMessage); err != nil {
+		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		os.Exit(1)
 	}
 }
