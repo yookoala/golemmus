@@ -1,0 +1,54 @@
+package component
+
+import (
+	"github.com/charmbracelet/bubbles/textarea"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+type InputBoxModel struct {
+	TextArea textarea.Model
+	Width    int
+	Height   int
+}
+
+func NewInputBoxModel() InputBoxModel {
+	textArea := textarea.New()
+	textArea.Placeholder = "Type a prompt or command"
+	textArea.Prompt = "> "
+	textArea.ShowLineNumbers = false
+	textArea.Focus()
+
+	return InputBoxModel{TextArea: textArea}
+}
+
+func (m InputBoxModel) Init() tea.Cmd {
+	return m.TextArea.Focus()
+}
+
+func (m InputBoxModel) Update(msg tea.Msg) (InputBoxModel, tea.Cmd) {
+	var cmd tea.Cmd
+	m.TextArea, cmd = m.TextArea.Update(msg)
+	return m, cmd
+}
+
+func (m *InputBoxModel) SetSize(width, height int) {
+	m.Width = width
+	m.Height = height
+	m.TextArea.SetWidth(width)
+	m.TextArea.SetHeight(max(1, height-1))
+}
+
+func (m InputBoxModel) View() string {
+	content := lipgloss.JoinVertical(lipgloss.Left, panelTitle.Render("PROMPT"), m.TextArea.View())
+	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
+}
+
+var (
+	panelStyle = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"})
+	panelTitle = lipgloss.NewStyle().
+			Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
+			Bold(true)
+)
