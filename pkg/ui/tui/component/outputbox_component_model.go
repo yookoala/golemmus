@@ -2,22 +2,22 @@ package component
 
 import "github.com/charmbracelet/lipgloss"
 
-type OutputBoxModel struct {
+type OutputBoxCompModel struct {
 	Content string
 	Width   int
 	Height  int
 }
 
-func NewOutputBoxModel() OutputBoxModel {
-	return OutputBoxModel{Content: "LLM output will appear here."}
+func NewOutputBoxModel() OutputBoxCompModel {
+	return OutputBoxCompModel{Content: "LLM output will appear here."}
 }
 
-func (m *OutputBoxModel) SetSize(width, height int) {
+func (m *OutputBoxCompModel) SetSize(width, height int) {
 	m.Width = width
 	m.Height = height
 }
 
-func (m OutputBoxModel) View() string {
+func (m OutputBoxCompModel) View() string {
 	body := outputTextStyle.Width(m.Width).Render(m.Content)
 	content := lipgloss.JoinVertical(lipgloss.Left, panelTitle.Render("OUTPUT"), body)
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
