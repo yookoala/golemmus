@@ -1,14 +1,48 @@
 package component
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"strings"
+	"unicode/utf8"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+var spinnerFrames = []string{"|", "/", "-", "\\"}
+
+var peekColors = []lipgloss.Color{
+	"#0F766E",
+	"#2563EB",
+	"#9333EA",
+	"#C2410C",
+}
 
 type SidebarCompModel struct {
 	Status    string
 	Provider  string
 	Model     string
 	APIStatus string
+	Active    bool
 	Width     int
 	Height    int
+
+	spinnerFrame int
+	peekToken    string
+	peekColor    int
+}
+
+func (m *SidebarCompModel) AdvanceSpinner() {
+	if m.Active {
+		m.spinnerFrame = (m.spinnerFrame + 1) % len(spinnerFrames)
+	}
+}
+
+func (m *SidebarCompModel) SetTokenPeek(token string) {
+	peek := formatTokenPeek(token)
+	if peek == "" {
+		return
+	}
+	m.peekToken = peek
+	m.peekColor = (m.peekColor + 1) % len(peekColors)
 }
 
 func NewSidebarModel() SidebarCompModel {
@@ -31,7 +65,10 @@ func (m SidebarCompModel) View() string {
 		panelTitle.Render("STATUS / API"),
 		"",
 		sidebarLabel.Render("STATUS"),
-		m.Status,
+		m.statusView(),
+		"",
+		sidebarLabel.Render("LATEST TOKEN"),
+		m.tokenPeekView(),
 		"",
 		sidebarLabel.Render("PROVIDER"),
 		m.Provider,
@@ -45,6 +82,46 @@ func (m SidebarCompModel) View() string {
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
 }
 
+func (m SidebarCompModel) statusView() string {
+	if !m.Active {
+		return m.Status
+	}
+	return spinnerStyle.Render(spinnerFrames[m.spinnerFrame]) + " " + m.Status
+}
+
+func (m SidebarCompModel) tokenPeekView() string {
+	if m.peekToken == "" {
+		return "-"
+	}
+	token := m.peekToken
+	if m.Width > 2 {
+		token = truncateTokenPeek(token, m.Width-2)
+	}
+	return lipgloss.NewStyle().Foreground(peekColors[m.peekColor]).Render("[" + token + "]")
+}
+
+func formatTokenPeek(token string) string {
+	token = strings.NewReplacer("\n", "\\n", "\r", "\\r", "\t", "\\t").Replace(token)
+	if token == "" {
+		return ""
+	}
+	return truncateTokenPeek(token, 18)
+}
+
+func truncateTokenPeek(token string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(token) <= maxRunes {
+		return token
+	}
+	if maxRunes <= 3 {
+		return string([]rune(token)[:maxRunes])
+	}
+	return string([]rune(token)[:maxRunes-3]) + "..."
+}
+
 var sidebarLabel = lipgloss.NewStyle().
 	Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}).
+	Bold(true)
+
+var spinnerStyle = lipgloss.NewStyle().
+	Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
 	Bold(true)
