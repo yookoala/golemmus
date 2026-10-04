@@ -6,13 +6,13 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-type InputBoxModel struct {
+type InputBoxCompModel struct {
 	TextArea textarea.Model
 	Width    int
 	Height   int
 }
 
-func NewInputBoxModel(initialText ...string) InputBoxModel {
+func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea := textarea.New()
 	textArea.Placeholder = "Type a prompt or command"
 	textArea.Prompt = "> "
@@ -24,36 +24,36 @@ func NewInputBoxModel(initialText ...string) InputBoxModel {
 		textArea.CursorEnd()
 	}
 
-	return InputBoxModel{TextArea: textArea}
+	return InputBoxCompModel{TextArea: textArea}
 }
 
-func (m InputBoxModel) Init() tea.Cmd {
+func (m InputBoxCompModel) Init() tea.Cmd {
 	return m.TextArea.Focus()
 }
 
-func (m InputBoxModel) Update(msg tea.Msg) (InputBoxModel, tea.Cmd) {
+func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 	var cmd tea.Cmd
 	m.TextArea, cmd = m.TextArea.Update(msg)
 	return m, cmd
 }
 
-func (m *InputBoxModel) SetValue(text string) {
+func (m *InputBoxCompModel) SetValue(text string) {
 	m.TextArea.SetValue(text)
 	m.TextArea.CursorEnd()
 }
 
-func (m InputBoxModel) Value() string {
+func (m InputBoxCompModel) Value() string {
 	return m.TextArea.Value()
 }
 
-func (m *InputBoxModel) SetSize(width, height int) {
+func (m *InputBoxCompModel) SetSize(width, height int) {
 	m.Width = width
 	m.Height = height
 	m.TextArea.SetWidth(width)
 	m.TextArea.SetHeight(max(1, height-1))
 }
 
-func (m InputBoxModel) View() string {
+func (m InputBoxCompModel) View() string {
 	content := lipgloss.JoinVertical(lipgloss.Left, panelTitle.Render("PROMPT"), m.TextArea.View())
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
 }

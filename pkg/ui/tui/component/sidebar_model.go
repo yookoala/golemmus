@@ -2,7 +2,7 @@ package component
 
 import "github.com/charmbracelet/lipgloss"
 
-type SidebarModel struct {
+type SidebarCompModel struct {
 	Status    string
 	Provider  string
 	Model     string
@@ -11,8 +11,8 @@ type SidebarModel struct {
 	Height    int
 }
 
-func NewSidebarModel() SidebarModel {
-	return SidebarModel{
+func NewSidebarModel() SidebarCompModel {
+	return SidebarCompModel{
 		Status:    "Ready",
 		Provider:  "-",
 		Model:     "-",
@@ -20,12 +20,12 @@ func NewSidebarModel() SidebarModel {
 	}
 }
 
-func (m *SidebarModel) SetSize(width, height int) {
+func (m *SidebarCompModel) SetSize(width, height int) {
 	m.Width = width
 	m.Height = height
 }
 
-func (m SidebarModel) View() string {
+func (m SidebarCompModel) View() string {
 	content := lipgloss.JoinVertical(
 		lipgloss.Left,
 		panelTitle.Render("STATUS / API"),

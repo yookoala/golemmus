@@ -12,9 +12,9 @@ type BasicStateModel struct {
 	Initialized bool
 	GlobalState GlobalState
 	Focus       BasicStateFocus
-	InputBox    component.InputBoxModel
-	OutputBox   component.OutputBoxModel
-	Sidebar     component.SidebarModel
+	InputBox    component.InputBoxCompModel
+	OutputBox   component.OutputBoxCompModel
+	Sidebar     component.SidebarCompModel
 }
 
 type BasicStateFocus int
