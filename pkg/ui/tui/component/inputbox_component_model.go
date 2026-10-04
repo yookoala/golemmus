@@ -1,15 +1,21 @@
 package component
 
 import (
+	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
+type InputSubmitMsg struct {
+	Value string
+}
+
 type InputBoxCompModel struct {
 	TextArea textarea.Model
 	Width    int
 	Height   int
+	Focused  bool
 }
 
 func NewInputBoxModel(initialText ...string) InputBoxCompModel {
@@ -17,6 +23,7 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea.Placeholder = "Type a prompt or command"
 	textArea.Prompt = "> "
 	textArea.ShowLineNumbers = false
+	textArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j"))
 	textArea.Focus()
 
 	if len(initialText) > 0 && initialText[0] != "" {
@@ -24,7 +31,7 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 		textArea.CursorEnd()
 	}
 
-	return InputBoxCompModel{TextArea: textArea}
+	return InputBoxCompModel{TextArea: textArea, Focused: true}
 }
 
 func (m InputBoxCompModel) Init() tea.Cmd {
@@ -32,6 +39,10 @@ func (m InputBoxCompModel) Init() tea.Cmd {
 }
 
 func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
+	if keyMsg, ok := msg.(tea.KeyMsg); ok && keyMsg.String() == "enter" {
+		return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
+	}
+
 	var cmd tea.Cmd
 	m.TextArea, cmd = m.TextArea.Update(msg)
 	return m, cmd
@@ -40,6 +51,16 @@ func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 func (m *InputBoxCompModel) SetValue(text string) {
 	m.TextArea.SetValue(text)
 	m.TextArea.CursorEnd()
+}
+
+func (m *InputBoxCompModel) Focus() tea.Cmd {
+	m.Focused = true
+	return m.TextArea.Focus()
+}
+
+func (m *InputBoxCompModel) Blur() {
+	m.Focused = false
+	m.TextArea.Blur()
 }
 
 func (m InputBoxCompModel) Value() string {
@@ -54,7 +75,11 @@ func (m *InputBoxCompModel) SetSize(width, height int) {
 }
 
 func (m InputBoxCompModel) View() string {
-	content := lipgloss.JoinVertical(lipgloss.Left, panelTitle.Render("PROMPT"), m.TextArea.View())
+	title := panelTitle
+	if m.Focused {
+		title = title.Underline(true)
+	}
+	content := lipgloss.JoinVertical(lipgloss.Left, title.Render("PROMPT"), m.TextArea.View())
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
 }
 

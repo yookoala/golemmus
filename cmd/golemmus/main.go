@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -74,20 +75,39 @@ func main() {
 }
 
 func runTUICommand(firstMessage string) {
-	if err := tui.Run(firstMessage); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+	a, _, firstMessage, err := setupAgent(firstMessage, os.Stderr, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
+	}
+	go a.Run()
+	defer func() {
+		a.Terminate()
+		_ = a.Exit()
+	}()
+	if err := tui.Run(firstMessage, a); err != nil {
+		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+		return
 	}
 }
 
 func runAgentCommand(firstMessage string) {
-	l := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	a, l, firstMessage, err := setupAgent(firstMessage, os.Stdout, true)
+	if err != nil {
+		l.Error(err.Error())
+		os.Exit(1)
+	}
+	go a.Run()
+	runTerminal(a, l, firstMessage)
+}
+
+func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (*agent.Agent, *slog.Logger, string, error) {
+	l := slog.New(slog.NewJSONHandler(logOutput, nil))
 	slog.SetDefault(l)
 
 	err := godotenv.Load()
 	if err != nil {
-		l.Error("Error loading .env file")
-		os.Exit(1)
+		return nil, l, firstMessage, fmt.Errorf("error loading .env file: %w", err)
 	}
 
 	// Gather agent environment:
@@ -99,8 +119,7 @@ func runAgentCommand(firstMessage string) {
 		"skills",
 	)
 	if err != nil {
-		l.Error("Error listing skills", "error", err)
-		os.Exit(1)
+		return nil, l, firstMessage, fmt.Errorf("error listing skills: %w", err)
 	}
 
 	configDir := os.ExpandEnv("$HOME/.config/golemmus")
@@ -112,16 +131,14 @@ func runAgentCommand(firstMessage string) {
 			// Fallback to legacy env loading
 			l.Warn("Config file not found, falling back to environment variables", "path", configPath)
 		} else {
-			l.Error("Error loading config", "error", err)
-			os.Exit(1)
+			return nil, l, firstMessage, fmt.Errorf("error loading config: %w", err)
 		}
 	} else {
 		// Load from yaml config
 		providerName := cfg.DefaultProvider
 		providerCfg, exists := cfg.Providers[providerName]
 		if !exists {
-			l.Error("Provider not found in config", "provider", providerName)
-			os.Exit(1)
+			return nil, l, firstMessage, fmt.Errorf("provider %q not found in config", providerName)
 		}
 
 		if providerCfg.Type != "openai" {
@@ -167,16 +184,12 @@ func runAgentCommand(firstMessage string) {
 		lastSelection, _ := database.GetLastChoice("model")
 		if lastSelection != nil {
 			a.RestoreLastModel()
-		} else if firstMessage == "" {
+		} else if promptForModel && firstMessage == "" {
 			// First run without cli prompt - Prompt the user right away
 			firstMessage = "/model"
 		}
 	}
-
-	go a.Run()
-
-	// Run terminal against the agent.
-	runTerminal(a, l, firstMessage)
+	return a, l, firstMessage, nil
 }
 
 func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {

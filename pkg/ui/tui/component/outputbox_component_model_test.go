@@ -1,0 +1,52 @@
+package component
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+)
+
+func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(40, 8)
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeToolCallRequest, Content: "hidden"})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeReasoning, Content: "thinking"})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: "answer"})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeToolCallResponse, Content: "tool ran"})
+
+	for _, expected := range []string{"Thinking: ", "thinking", "answer", "tool ran"} {
+		if !strings.Contains(model.Content, expected) {
+			t.Errorf("expected output to contain %q, got %q", expected, model.Content)
+		}
+	}
+	if strings.Contains(model.Content, "hidden") {
+		t.Fatalf("tool call request should not be rendered: %q", model.Content)
+	}
+}
+
+func TestOutputBoxFollowsBottomButPreservesManualScroll(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(40, 5)
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: strings.Repeat("line\n", 12)})
+	if !model.Viewport.AtBottom() {
+		t.Fatal("expected output viewport to follow initial content to the bottom")
+	}
+
+	model.Viewport.ScrollUp(2)
+	manualOffset := model.Viewport.YOffset
+	if model.Viewport.AtBottom() {
+		t.Fatal("expected viewport to be above the bottom after scrolling up")
+	}
+
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: "new output\n"})
+	if model.Viewport.YOffset != manualOffset {
+		t.Fatalf("expected manual scroll offset %d to remain stable, got %d", manualOffset, model.Viewport.YOffset)
+	}
+
+	model.Viewport.GotoBottom()
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: "latest output\n"})
+	if !model.Viewport.AtBottom() {
+		t.Fatal("expected viewport at bottom to follow newly appended output")
+	}
+}
