@@ -22,6 +22,12 @@ type UserChoice struct {
 	UsedAt    time.Time `gorm:"autoCreateTime"` // timestamp
 }
 
+type PromptHistory struct {
+	ID        uint      `gorm:"primaryKey"`
+	Content   string    `gorm:"not null"`
+	CreatedAt time.Time `gorm:"autoCreateTime"`
+}
+
 // Result struct for grouping usage counts
 type UsageCount struct {
 	ChoiceID string
@@ -39,11 +45,28 @@ func InitDB(dbPath string) (*DB, error) {
 	}
 
 	// Migrate the schema
-	if err := database.AutoMigrate(&UserChoice{}); err != nil {
+	if err := database.AutoMigrate(&UserChoice{}, &PromptHistory{}); err != nil {
 		return nil, fmt.Errorf("failed to migrate tables: %w", err)
 	}
 
 	return &DB{DB: database}, nil
+}
+
+func (db *DB) RecordPrompt(content string) error {
+	_, err := db.RecordPromptEntry(content)
+	return err
+}
+
+func (db *DB) RecordPromptEntry(content string) (PromptHistory, error) {
+	prompt := PromptHistory{Content: content}
+	err := db.Create(&prompt).Error
+	return prompt, err
+}
+
+func (db *DB) ListPrompts() ([]PromptHistory, error) {
+	var prompts []PromptHistory
+	err := db.Order("created_at desc, id desc").Find(&prompts).Error
+	return prompts, err
 }
 
 // RecordChoice saves a selection choice to history

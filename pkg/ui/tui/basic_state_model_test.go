@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -673,4 +675,209 @@ func TestBasicStateModelStartupDiscoverySetsSidebarMetadata(t *testing.T) {
 	if model.Sidebar.Provider != "Startup Provider" || model.Sidebar.Model != "startup-model" {
 		t.Fatalf("expected startup discovery to populate sidebar metadata, got %q/%q", model.Sidebar.Provider, model.Sidebar.Model)
 	}
+}
+
+func TestPromptHistoryNavigationAndDraftRestoration(t *testing.T) {
+	model := NewBasicStateModel()
+	model.PromptHistory = []db.PromptHistory{{ID: 2, Content: "newest"}, {ID: 1, Content: "older"}}
+	model.SetInput("unsent draft")
+
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "newest" || model.PromptHistoryIndex != 0 || model.PromptHistoryDraft != "unsent draft" {
+		t.Fatalf("first Up did not recall newest prompt and retain draft: value=%q index=%d draft=%q", model.InputBox.Value(), model.PromptHistoryIndex, model.PromptHistoryDraft)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "older" || model.PromptHistoryIndex != 1 {
+		t.Fatalf("second Up did not recall older prompt: value=%q index=%d", model.InputBox.Value(), model.PromptHistoryIndex)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "older" || model.PromptHistoryIndex != 1 {
+		t.Fatal("Up should clamp at the oldest prompt")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "newest" || model.PromptHistoryIndex != 0 {
+		t.Fatal("Down should move toward newer prompts")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "unsent draft" || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" {
+		t.Fatal("Down past newest should restore the original draft and stop browsing")
+	}
+}
+
+func TestPromptHistoryLoadCommand(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	if err := database.RecordPrompt("older"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RecordPrompt("newer"); err != nil {
+		t.Fatal(err)
+	}
+
+	model := NewBasicStateModelWithDB(database)
+	result := loadPromptHistory(database, 0)().(promptHistoryLoadMsg)
+	if result.err != nil {
+		t.Fatalf("history load failed: %v", result.err)
+	}
+	updated, _ := model.Update(result)
+	model = updated.(BasicStateModel)
+	if len(model.PromptHistory) != 2 || model.PromptHistory[0].Content != "newer" || model.PromptHistory[1].Content != "older" {
+		t.Fatalf("loaded history is not newest-first: %#v", model.PromptHistory)
+	}
+}
+
+func TestAcceptedPromptIsStoredAndImmediatelyRecallable(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	client := &testAgentClient{}
+	model := NewBasicStateModelWithDB(database)
+	model.Agent = client
+
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  multiline\nprompt  "})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("expected accepted prompt commands")
+	}
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("expected send and record commands in a batch, got %T", cmd())
+	}
+	for _, command := range batch {
+		updated, _ = model.Update(command())
+		model = updated.(BasicStateModel)
+	}
+	if len(client.requests) != 1 || client.requests[0].Content != "  multiline\nprompt  " {
+		t.Fatalf("accepted prompt was not sent unchanged: %#v", client.requests)
+	}
+	if len(model.PromptHistory) != 1 || model.PromptHistory[0].Content != "  multiline\nprompt  " {
+		t.Fatalf("accepted prompt was not immediately added to history: %#v", model.PromptHistory)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "  multiline\nprompt  " {
+		t.Fatalf("Up did not recall the newly recorded prompt: %q", model.InputBox.Value())
+	}
+
+	stored, err := database.ListPrompts()
+	if err != nil || len(stored) != 1 || stored[0].Content != "  multiline\nprompt  " {
+		t.Fatalf("prompt was not persisted exactly: prompts=%#v err=%v", stored, err)
+	}
+}
+
+func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	client := &testAgentClient{}
+	for _, test := range []struct {
+		content   string
+		receiving bool
+		agent     AgentClient
+	}{
+		{content: "  "},
+		{content: "/model", agent: client},
+		{content: "busy", receiving: true, agent: client},
+		{content: "missing agent"},
+	} {
+		model := NewBasicStateModelWithDB(database)
+		model.Agent = test.agent
+		model.Receiving = test.receiving
+		_, cmd := model.Update(component.InputSubmitMsg{Value: test.content})
+		if test.content == "/model" && cmd != nil {
+			if _, ok := cmd().(modelDiscoveryMsg); !ok {
+				t.Fatal("/model should only start local model discovery")
+			}
+		} else if cmd != nil {
+			t.Fatalf("rejected prompt %q unexpectedly returned a command", test.content)
+		}
+	}
+	stored, err := database.ListPrompts()
+	if err != nil || len(stored) != 0 {
+		t.Fatalf("rejected or local input polluted history: prompts=%#v err=%v", stored, err)
+	}
+}
+
+func TestPromptHistoryDatabaseErrorsAreNonFatal(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	model := NewBasicStateModelWithDB(database)
+	loadResult := loadPromptHistory(database, 0)().(promptHistoryLoadMsg)
+	updated, _ := model.Update(loadResult)
+	model = updated.(BasicStateModel)
+	if loadResult.err == nil || len(model.PromptHistory) != 0 || !strings.Contains(model.OutputBox.Content, loadResult.err.Error()) {
+		t.Fatal("history load failure should be visible and leave history empty")
+	}
+
+	client := &testAgentClient{}
+	model.Agent = client
+	updated, sendCmd := model.Update(component.InputSubmitMsg{Value: "still send this"})
+	model = updated.(BasicStateModel)
+	if sendCmd == nil {
+		t.Fatal("database failure should not prevent request dispatch")
+	}
+	batch, ok := sendCmd().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("expected send and record command batch, got %T", sendCmd())
+	}
+	var writeErr error
+	for _, command := range batch {
+		result := command()
+		if historyResult, ok := result.(promptHistoryRecordMsg); ok {
+			writeErr = historyResult.err
+		}
+		updated, _ = model.Update(result)
+		model = updated.(BasicStateModel)
+	}
+	if writeErr == nil || !strings.Contains(model.OutputBox.Content, writeErr.Error()) {
+		t.Fatal("database write failure should be visible in the output")
+	}
+	if len(client.requests) != 1 || !model.Receiving || !strings.Contains(model.OutputBox.Content, "still send this") {
+		t.Fatal("database write failure should not prevent or roll back the accepted request")
+	}
+}
+
+func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	if err := database.RecordPrompt("existing"); err != nil {
+		t.Fatal(err)
+	}
+	model := NewBasicStateModelWithDB(database)
+	staleLoad := loadPromptHistory(database, model.promptHistoryVersion)()
+	recordResult := recordPrompt(database, "submitted")()
+	updated, _ := model.Update(recordResult)
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(staleLoad)
+	model = updated.(BasicStateModel)
+	if len(model.PromptHistory) != 2 || model.PromptHistory[0].Content != "submitted" || model.PromptHistory[1].Content != "existing" {
+		t.Fatalf("late history load lost or duplicated a concurrent prompt: %#v", model.PromptHistory)
+	}
+
+	loadIncludingRecord := loadPromptHistory(database, 0)()
+	updated, _ = model.Update(loadIncludingRecord)
+	model = updated.(BasicStateModel)
+	if len(model.PromptHistory) != 2 {
+		t.Fatalf("load containing the recorded row duplicated it: %#v", model.PromptHistory)
+	}
+}
+
+func newTestPromptDatabase(t *testing.T) *db.DB {
+	t.Helper()
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize test database: %v", err)
+	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatalf("get test database connection: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return database
 }

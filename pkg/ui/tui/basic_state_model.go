@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -38,6 +40,11 @@ type BasicStateModel struct {
 	ActiveTurnID          string
 	ModelSelectorVisible  bool
 	ModelSelectorLoading  bool
+	Database              *db.DB
+	PromptHistory         []db.PromptHistory
+	PromptHistoryIndex    int
+	PromptHistoryDraft    string
+	promptHistoryVersion  uint64
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -76,28 +83,50 @@ type modelSwitchResultMsg struct {
 	err   error
 }
 
+type promptHistoryLoadMsg struct {
+	prompts []db.PromptHistory
+	version uint64
+	err     error
+}
+
+type promptHistoryRecordMsg struct {
+	prompt db.PromptHistory
+	err    error
+}
+
 type activityTickMsg time.Time
 
 func NewBasicStateModel(initialMessage ...string) BasicStateModel {
+	return NewBasicStateModelWithDB(nil, initialMessage...)
+}
+
+func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicStateModel {
 	initMsg := ""
 	if len(initialMessage) > 0 {
 		initMsg = initialMessage[0]
 	}
 	return BasicStateModel{
-		Focus:          FocusInputBox,
-		InputBox:       component.NewInputBoxModel(initMsg),
-		OutputBox:      component.NewOutputBoxModel(),
-		Sidebar:        component.NewSidebarModel(),
-		InitialMessage: "",
+		Focus:              FocusInputBox,
+		InputBox:           component.NewInputBoxModel(initMsg),
+		OutputBox:          component.NewOutputBoxModel(),
+		Sidebar:            component.NewSidebarModel(),
+		Database:           database,
+		PromptHistoryIndex: -1,
+		InitialMessage:     "",
 	}
 }
 
 func (m *BasicStateModel) SetInput(text string) {
+	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue(text)
 }
 
-func Run(initialMessage string, agentClient AgentClient) error {
-	m := NewBasicStateModel()
+func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) error {
+	var database *db.DB
+	if len(databases) > 0 {
+		database = databases[0]
+	}
+	m := NewBasicStateModelWithDB(database)
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
 	p := tea.NewProgram(m, tea.WithAltScreen())
@@ -107,6 +136,9 @@ func Run(initialMessage string, agentClient AgentClient) error {
 
 func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
+	if m.Database != nil {
+		cmds = append(cmds, loadPromptHistory(m.Database, m.promptHistoryVersion))
+	}
 	if m.Agent != nil {
 		cmds = append(cmds, waitForAgentEvent(m.Agent))
 		cmds = append(cmds, discoverModels(m.Agent, false))
@@ -136,7 +168,30 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case initialPromptMsg:
 		return m.submit(msg.content)
 	case component.InputSubmitMsg:
+		m.resetPromptHistoryNavigation()
 		return m.submit(msg.Value)
+	case promptHistoryLoadMsg:
+		if msg.err != nil {
+			if msg.version == m.promptHistoryVersion {
+				m.PromptHistory = nil
+			}
+			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		if msg.version == m.promptHistoryVersion {
+			m.PromptHistory = msg.prompts
+		} else {
+			m.mergePromptHistory(msg.prompts)
+		}
+		return m, nil
+	case promptHistoryRecordMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		m.promptHistoryVersion++
+		m.mergePromptHistory([]db.PromptHistory{msg.prompt})
+		return m, nil
 	case modelDiscoveryMsg:
 		for _, model := range msg.models {
 			if model.IsActive {
@@ -284,6 +339,13 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Focus = FocusInputBox
 			return m, m.InputBox.Focus()
 		}
+		if m.Focus == FocusInputBox && (msg.String() == "up" || msg.String() == "down") {
+			m.navigatePromptHistory(msg.String())
+			return m, nil
+		}
+		if m.Focus == FocusInputBox {
+			m.resetPromptHistoryNavigation()
+		}
 	}
 
 	if m.Focus == FocusInputBox {
@@ -370,6 +432,7 @@ func (m BasicStateModel) currentToolDetail() string {
 }
 
 func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
+	m.resetPromptHistoryNavigation()
 	trimmedContent := strings.TrimSpace(content)
 	if trimmedContent == "" || m.Receiving {
 		return m, nil
@@ -423,6 +486,58 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	m.TurnPhase = agent.TurnPhaseConnecting
 	m.updateTurnStatus(m.LastActivity)
 	return m, sendAgentRequest(m.Agent, &agent.Request{Content: content, TurnID: turnID})
+}
+
+func (m *BasicStateModel) navigatePromptHistory(direction string) {
+	if direction == "up" {
+		if len(m.PromptHistory) == 0 {
+			return
+		}
+		if m.PromptHistoryIndex == -1 {
+			m.PromptHistoryDraft = m.InputBox.Value()
+			m.PromptHistoryIndex = 0
+		} else if m.PromptHistoryIndex < len(m.PromptHistory)-1 {
+			m.PromptHistoryIndex++
+		}
+		m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
+		return
+	}
+
+	if m.PromptHistoryIndex == -1 {
+		return
+	}
+	if m.PromptHistoryIndex == 0 {
+		m.InputBox.SetValue(m.PromptHistoryDraft)
+		m.resetPromptHistoryNavigation()
+		return
+	}
+	m.PromptHistoryIndex--
+	m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
+}
+
+func (m *BasicStateModel) mergePromptHistory(prompts []db.PromptHistory) {
+	byID := make(map[uint]db.PromptHistory, len(prompts)+len(m.PromptHistory))
+	for _, prompt := range prompts {
+		byID[prompt.ID] = prompt
+	}
+	for _, prompt := range m.PromptHistory {
+		byID[prompt.ID] = prompt
+	}
+	m.PromptHistory = make([]db.PromptHistory, 0, len(byID))
+	for _, prompt := range byID {
+		m.PromptHistory = append(m.PromptHistory, prompt)
+	}
+	sort.Slice(m.PromptHistory, func(i, j int) bool {
+		if m.PromptHistory[i].CreatedAt.Equal(m.PromptHistory[j].CreatedAt) {
+			return m.PromptHistory[i].ID > m.PromptHistory[j].ID
+		}
+		return m.PromptHistory[i].CreatedAt.After(m.PromptHistory[j].CreatedAt)
+	})
+}
+
+func (m *BasicStateModel) resetPromptHistoryNavigation() {
+	m.PromptHistoryIndex = -1
+	m.PromptHistoryDraft = ""
 }
 
 func activityTick() tea.Cmd {
@@ -489,6 +604,20 @@ func waitForAgentEvent(agentClient AgentClient) tea.Cmd {
 func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	return func() tea.Msg {
 		return agentSendResultMsg{turnID: request.TurnID, err: agentClient.Send(request)}
+	}
+}
+
+func loadPromptHistory(database *db.DB, version uint64) tea.Cmd {
+	return func() tea.Msg {
+		prompts, err := database.ListPrompts()
+		return promptHistoryLoadMsg{prompts: prompts, version: version, err: err}
+	}
+}
+
+func recordPrompt(database *db.DB, content string) tea.Cmd {
+	return func() tea.Msg {
+		prompt, err := database.RecordPromptEntry(content)
+		return promptHistoryRecordMsg{prompt: prompt, err: err}
 	}
 }
 
