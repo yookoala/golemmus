@@ -140,3 +140,31 @@ func TestLmStudioGetModelInfo_Fallback(t *testing.T) {
 		t.Errorf("Expected attribute owned_by = 'organization_owner', got %v", val)
 	}
 }
+
+func TestLmStudioPing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Method != http.MethodGet {
+			t.Errorf("request = %s %s, want GET /v1/models", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer secret" {
+			t.Errorf("authorization = %q", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	if err := LmStudioPing(server.Client(), &ProviderConfig{BaseURL: server.URL + "/v1", APIKey: "secret"}); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+}
+
+func TestLmStudioPingRejectsUnavailableStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	if err := LmStudioPing(server.Client(), &ProviderConfig{BaseURL: server.URL}); err == nil {
+		t.Fatal("expected unavailable health response to fail")
+	}
+}

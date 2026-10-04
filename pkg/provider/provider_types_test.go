@@ -2,6 +2,7 @@ package provider
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -39,6 +40,33 @@ func TestGlobalInitRegistration(t *testing.T) {
 
 	if _, exists := Index.Get("llama-server"); !exists {
 		t.Error("init() failed to register 'llama-server' provider")
+	}
+}
+
+func TestBuiltInProviderPingsAreCallable(t *testing.T) {
+	paths := map[string]string{
+		"ollama":       "/api/version",
+		"lmstudio":     "/models",
+		"llama-server": "/health",
+	}
+	for id, expectedPath := range paths {
+		t.Run(id, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != expectedPath {
+					t.Errorf("ping path = %q, want %q", r.URL.Path, expectedPath)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			providerType, ok := Index.Get(id)
+			if !ok {
+				t.Fatalf("provider %q is not registered", id)
+			}
+			if err := providerType.Ping(&ProviderConfig{BaseURL: server.URL}); err != nil {
+				t.Fatalf("ping %s: %v", id, err)
+			}
+		})
 	}
 }
 

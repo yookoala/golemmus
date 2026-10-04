@@ -203,6 +203,7 @@ type MockProvider struct {
 }
 
 func (m *MockProvider) GetId() string                                            { return m.id }
+func (m *MockProvider) Ping(*provider.ProviderConfig) error                      { return nil }
 func (m *MockProvider) GetModelIds(p *provider.ProviderConfig) ([]string, error) { return nil, nil }
 func (m *MockProvider) GetModelInfo(p *provider.ProviderConfig, model string) (*provider.ProviderModelInfo, error) {
 	return nil, nil

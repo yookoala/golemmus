@@ -14,6 +14,31 @@ type lmStudioModelsResponse struct {
 	} `json:"data"`
 }
 
+// LmStudioPing verifies that LM Studio's OpenAI-compatible endpoint is reachable.
+func LmStudioPing(c *http.Client, p *ProviderConfig) error {
+	if p.BaseURL == "" {
+		return fmt.Errorf("no base URL provided for LmStudio provider")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/models", p.BaseURL), nil)
+	if err != nil {
+		return fmt.Errorf("failed to create LM Studio health request: %w", err)
+	}
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to ping LM Studio: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("LM Studio health check returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // LmStudioGetModelIds returns a list of available models for the LM Studio (lmstudio) provider.
 func LmStudioGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
 	// Start with BaseURL from the initialized pointer, fallback to providerCfg, or fallback to default

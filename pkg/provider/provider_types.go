@@ -13,6 +13,7 @@ func init() {
 	Index.Register(&commonProviderType{
 		c:               c,
 		id:              "ollama",
+		pinger:          OllamaPing,
 		modelIdsGetter:  OllamaGetModelIds,
 		modelInfoGetter: OllamaGetModelInfo,
 		modelLoader:     OllamaLoadModel,
@@ -21,6 +22,7 @@ func init() {
 	Index.Register(&commonProviderType{
 		c:               c,
 		id:              "lmstudio",
+		pinger:          LmStudioPing,
 		modelIdsGetter:  LmStudioGetModelIds,
 		modelInfoGetter: LmStudioGetModelInfo,
 		modelLoader:     LmStudioLoadModel,
@@ -29,6 +31,7 @@ func init() {
 	Index.Register(&commonProviderType{
 		c:               c,
 		id:              "llama-server",
+		pinger:          LlamaServerPing,
 		modelIdsGetter:  LlamaServerGetModelIds,
 		modelInfoGetter: LlamaServerGetModelInfo,
 		modelLoader:     LlamaServerLoadModel,
