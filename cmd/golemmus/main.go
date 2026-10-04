@@ -13,7 +13,6 @@ import (
 	"syscall"
 
 	"github.com/chzyer/readline"
-	"github.com/joho/godotenv"
 	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -104,11 +103,6 @@ func runAgentCommand(firstMessage string) {
 func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (*agent.Agent, *slog.Logger, string, error) {
 	l := slog.New(slog.NewJSONHandler(logOutput, nil))
 	slog.SetDefault(l)
-
-	err := godotenv.Load()
-	if err != nil {
-		return nil, l, firstMessage, fmt.Errorf("error loading .env file: %w", err)
-	}
 
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
