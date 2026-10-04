@@ -8,6 +8,8 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
@@ -69,8 +71,12 @@ type Agent struct {
 	ioLock *sync.RWMutex
 
 	// cancelFunc is used to cancel ongoing LLM generation.
-	cancelFunc context.CancelFunc
-	cancelMu   sync.Mutex
+	cancelFunc     context.CancelFunc
+	cancelMu       sync.Mutex
+	monitorOptions TurnMonitorOptions
+	lastPingMu     sync.Mutex
+	lastPingAt     time.Time
+	pingInFlight   atomic.Bool
 
 	// unfinishedToken is appended to incomplete messages
 	unfinishedToken string
@@ -79,6 +85,48 @@ type Agent struct {
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
 type AgentOption func(*Agent) error
 
+type TurnPhase string
+
+const (
+	TurnPhaseConnecting          TurnPhase = "connecting"
+	TurnPhaseStreamingText       TurnPhase = "streaming_text"
+	TurnPhaseStreamingReasoning  TurnPhase = "streaming_reasoning"
+	TurnPhaseStreamingToolCall   TurnPhase = "streaming_tool_call"
+	TurnPhaseExecutingTool       TurnPhase = "executing_tool"
+	TurnPhaseWaitingForModel     TurnPhase = "waiting_for_model"
+	TurnPhaseNoRecentActivity    TurnPhase = "no_recent_activity"
+	TurnPhaseCheckingProvider    TurnPhase = "checking_provider"
+	TurnPhaseProviderReachable   TurnPhase = "provider_reachable"
+	TurnPhaseProviderUnavailable TurnPhase = "provider_unavailable"
+	TurnPhaseCompleted           TurnPhase = "completed"
+	TurnPhaseCanceled            TurnPhase = "canceled"
+	TurnPhaseFailed              TurnPhase = "failed"
+)
+
+type TurnMonitorOptions struct {
+	IdleWarningAfter    time.Duration
+	PingDelayAfterIdle  time.Duration
+	MinimumPingInterval time.Duration
+}
+
+func DefaultTurnMonitorOptions() TurnMonitorOptions {
+	return TurnMonitorOptions{
+		IdleWarningAfter:    10 * time.Second,
+		PingDelayAfterIdle:  0,
+		MinimumPingInterval: 15 * time.Second,
+	}
+}
+
+func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
+	return func(a *Agent) error {
+		if options.IdleWarningAfter <= 0 || options.PingDelayAfterIdle < 0 || options.MinimumPingInterval <= 0 {
+			return fmt.Errorf("invalid turn monitor timing options")
+		}
+		a.monitorOptions = options
+		return nil
+	}
+}
+
 // WithActorType applies the actor type to an agent
 func WithActorType(actorType ActorType) AgentOption {
 	return func(a *Agent) error {
@@ -86,6 +134,13 @@ func WithActorType(actorType ActorType) AgentOption {
 		a.agentType = actorType
 		return nil
 	}
+}
+
+func (a *Agent) emitEvent(event *Event) {
+	event.ActorID = a.id
+	event.ActorType = a.agentType
+	event.OccurredAt = time.Now()
+	a.chEvents <- event
 }
 
 // WithAppConfig applies the global app configuration to the agent
@@ -248,9 +303,12 @@ type Event struct {
 	ActorID   uuid.UUID
 	ActorType ActorType
 
-	Content string
-	Type    EventType
-	End     bool
+	Content    string
+	Type       EventType
+	End        bool
+	Phase      TurnPhase
+	Detail     string
+	OccurredAt time.Time
 }
 
 // NewAgent creates a new Agent instance with the provided context, configuration,
@@ -265,6 +323,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		ioLock:            new(sync.RWMutex),
 		activeProviderKey: "default",
 		unfinishedToken:   "[UNFINISHED]",
+		monitorOptions:    DefaultTurnMonitorOptions(),
 	}
 
 	// Apply the provided configurations to the agent.
@@ -478,16 +537,30 @@ func (a *Agent) Run() {
 				ctx, l := reqCtx, a.logger
 
 				if a.activeProviderCfg == nil {
-					l.Error("activeProviderCfg is nil, terminating program")
-					os.Exit(1)
+					a.ioLock.RUnlock()
+					cancel()
+					a.cancelMu.Lock()
+					a.cancelFunc = nil
+					a.cancelMu.Unlock()
+					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, End: true})
+					break
 				}
 
+				providerConfig := *a.activeProviderCfg
 				llm := NewCustomOpenAILLM(
-					a.activeProviderCfg.APIKey,
-					a.activeProviderCfg.BaseURL,
+					providerConfig.APIKey,
+					providerConfig.BaseURL,
 					a.activeModel,
 				)
 				a.ioLock.RUnlock()
+				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
+				activity := newInferenceActivity()
+				monitorStop := make(chan struct{})
+				monitorExited := make(chan struct{})
+				go func() {
+					defer close(monitorExited)
+					a.monitorInference(ctx, monitorStop, activity, &providerConfig)
+				}()
 
 				// Call GenerateContent with the streaming function option and tools
 				completion, err := llm.GenerateContent(ctx, a.messages,
@@ -499,24 +572,25 @@ func (a *Agent) Run() {
 
 							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
 							eventType := EventTypeText
+							phase := TurnPhaseStreamingText
 
 							switch contentType {
 							case StreamContentTypeToolCall:
 								eventType = EventTypeToolCallRequest
+								phase = TurnPhaseStreamingToolCall
 							case StreamContentTypeReasoning:
 								eventType = EventTypeReasoning
+								phase = TurnPhaseStreamingReasoning
 							}
 
-							a.chEvents <- &Event{
-								ActorID:   a.id,
-								ActorType: a.agentType,
-								Type:      eventType,
-								Content:   text,
-							}
+							activity.touch()
+							a.emitEvent(&Event{Type: eventType, Content: text, Phase: phase})
 							return nil
 						},
 					),
 				)
+				close(monitorStop)
+				<-monitorExited
 
 				a.cancelMu.Lock()
 				a.cancelFunc = nil
@@ -524,20 +598,24 @@ func (a *Agent) Run() {
 
 				if err != nil {
 					l.Error(err.Error())
+					phase := TurnPhaseFailed
+					content := fmt.Sprintf("[Error: %s]", err)
+					detail := err.Error()
 					if errors.Is(err, context.Canceled) {
+						phase = TurnPhaseCanceled
+						content = "[Turn canceled]"
+						detail = "context canceled"
 						if fullResponse != "" {
 							fullResponse += a.unfinishedToken
 							a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
-					a.chEvents <- &Event{
-						ActorID:   a.id,
-						ActorType: a.agentType,
-						Type:      EventTypeText,
-						Content:   fmt.Sprintf("[Error: %s]", err),
-						End:       true,
-					}
+					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, End: true})
 					break // break inner loop, let user try again
+				}
+				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
+					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", End: true})
+					break
 				}
 
 				choice := completion.Choices[0]
@@ -549,12 +627,7 @@ func (a *Agent) Run() {
 
 				// If no tools were called, we are done with this turn
 				if len(choice.ToolCalls) == 0 {
-					a.chEvents <- &Event{
-						ActorID:   a.id,
-						ActorType: a.agentType,
-						Type:      EventTypeOperation,
-						End:       true,
-					}
+					a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 					break
 				}
 
@@ -571,12 +644,8 @@ func (a *Agent) Run() {
 				})
 
 				// Let user know execution is happening
-				a.chEvents <- &Event{
-					ActorID:   a.id,
-					ActorType: a.agentType,
-					Type:      EventTypeToolCallResponse,
-					Content:   fmt.Sprintf("[Executing Tool: %s(%v)]", choice.ToolCalls[0].FunctionCall.Name, choice.ToolCalls[0].FunctionCall.Arguments),
-				}
+				toolName := choice.ToolCalls[0].FunctionCall.Name
+				a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing Tool: %s(%v)]", toolName, choice.ToolCalls[0].FunctionCall.Arguments), Phase: TurnPhaseExecutingTool, Detail: toolName})
 
 				// Execute tool
 				toolResult, err := executeTool(ctx, choice.ToolCalls[0])
@@ -597,8 +666,154 @@ func (a *Agent) Run() {
 						},
 					},
 				})
+				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 			}
 		}
+	}
+}
+
+type inferenceActivity struct {
+	mu      sync.Mutex
+	version uint64
+	last    time.Time
+	changed chan struct{}
+}
+
+func newInferenceActivity() *inferenceActivity {
+	return &inferenceActivity{last: time.Now(), changed: make(chan struct{}, 1)}
+}
+
+func (activity *inferenceActivity) touch() {
+	activity.mu.Lock()
+	activity.version++
+	activity.last = time.Now()
+	activity.mu.Unlock()
+	select {
+	case activity.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (activity *inferenceActivity) snapshot() (uint64, time.Time) {
+	activity.mu.Lock()
+	defer activity.mu.Unlock()
+	return activity.version, activity.last
+}
+
+func (activity *inferenceActivity) emitIfUnchanged(version uint64, emit func()) bool {
+	activity.mu.Lock()
+	defer activity.mu.Unlock()
+	if activity.version != version {
+		return false
+	}
+	emit()
+	return true
+}
+
+func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig) {
+	options := a.monitorOptions
+	timer := time.NewTimer(options.IdleWarningAfter)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stopped:
+			return
+		case <-activity.changed:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(options.IdleWarningAfter)
+		case <-timer.C:
+			if ctx.Err() != nil || channelClosed(stopped) {
+				return
+			}
+			version, lastActivity := activity.snapshot()
+			a.emitEvent(&Event{
+				Type:   EventTypeOperation,
+				Phase:  TurnPhaseNoRecentActivity,
+				Detail: time.Since(lastActivity).Round(time.Second).String(),
+			})
+			if options.PingDelayAfterIdle > 0 {
+				delay := time.NewTimer(options.PingDelayAfterIdle)
+				select {
+				case <-ctx.Done():
+					delay.Stop()
+					return
+				case <-stopped:
+					delay.Stop()
+					return
+				case <-delay.C:
+				}
+			}
+			if !a.reserveProviderPing(time.Now(), options.MinimumPingInterval) {
+				return
+			}
+			a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCheckingProvider})
+			result := make(chan error, 1)
+			// ProviderType.Ping has no context; built-in clients bound this request with a 10-second timeout.
+			go func() {
+				defer a.pingInFlight.Store(false)
+				result <- a.pingProvider(cfg)
+			}()
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopped:
+				return
+			case pingErr := <-result:
+				if ctx.Err() != nil || channelClosed(stopped) {
+					return
+				}
+				activity.emitIfUnchanged(version, func() {
+					phase := TurnPhaseProviderReachable
+					detail := "provider accepted a new health request"
+					if pingErr != nil {
+						phase, detail = TurnPhaseProviderUnavailable, pingErr.Error()
+					}
+					a.emitEvent(&Event{Type: EventTypeOperation, Phase: phase, Detail: detail})
+				})
+				return
+			}
+		}
+	}
+}
+
+func (a *Agent) reserveProviderPing(now time.Time, minimumInterval time.Duration) bool {
+	if !a.pingInFlight.CompareAndSwap(false, true) {
+		return false
+	}
+	a.lastPingMu.Lock()
+	defer a.lastPingMu.Unlock()
+	if !a.lastPingAt.IsZero() && now.Sub(a.lastPingAt) < minimumInterval {
+		a.pingInFlight.Store(false)
+		return false
+	}
+	a.lastPingAt = now
+	return true
+}
+
+func (a *Agent) pingProvider(cfg *provider.ProviderConfig) error {
+	if cfg == nil {
+		return errors.New("active provider is not configured")
+	}
+	providerType, ok := provider.Index.Get(cfg.Type)
+	if !ok {
+		return fmt.Errorf("provider type %q is not registered", cfg.Type)
+	}
+	return providerType.Ping(cfg)
+}
+
+func channelClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 
