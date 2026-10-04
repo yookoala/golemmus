@@ -20,6 +20,8 @@ type InputBoxCompModel struct {
 
 func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea := textarea.New()
+	textArea.FocusedStyle.CursorLine = textArea.FocusedStyle.CursorLine.UnsetBackground()
+	textArea.BlurredStyle.CursorLine = textArea.BlurredStyle.CursorLine.UnsetBackground()
 	textArea.Placeholder = "Type a prompt or command"
 	textArea.Prompt = "> "
 	textArea.ShowLineNumbers = false
