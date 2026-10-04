@@ -63,6 +63,32 @@ func llamaServerRequest(c *http.Client, p *ProviderConfig, path string, result i
 	return nil
 }
 
+// LlamaServerPing verifies that llama-server is reachable and ready.
+func LlamaServerPing(c *http.Client, p *ProviderConfig) error {
+	endpoint, err := llamaServerURL(p, "health")
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create llama-server health request: %w", err)
+	}
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to ping llama-server: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("llama-server health check returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // LlamaServerGetModelIds returns the models exposed by llama-server's OpenAI-compatible API.
 func LlamaServerGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
 	var response llamaServerModelsResponse

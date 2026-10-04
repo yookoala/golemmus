@@ -21,6 +21,9 @@ type ProviderType interface {
 	// GetId returns the type of the provider.
 	GetId() string
 
+	// Ping verifies that the provider endpoint is reachable and ready to accept requests.
+	Ping(p *ProviderConfig) error
+
 	// GetModelIds returns a list of ids of available models for the provider.
 	GetModelIds(p *ProviderConfig) ([]string, error)
 
@@ -46,6 +49,9 @@ type commonProviderType struct {
 	// modelIdsGetter is a function that retrieves the model IDs for the provider.
 	modelIdsGetter func(c *http.Client, p *ProviderConfig) ([]string, error)
 
+	// pinger verifies that the provider endpoint is reachable.
+	pinger func(c *http.Client, p *ProviderConfig) error
+
 	// modelInfoGetter is a function that retrieves the model information for a specific model.
 	modelInfoGetter func(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error)
 
@@ -59,6 +65,14 @@ type commonProviderType struct {
 // GetId returns the unique identifier for the provider type.
 func (t *commonProviderType) GetId() string {
 	return t.id
+}
+
+// Ping verifies that the provider endpoint is reachable.
+func (t *commonProviderType) Ping(p *ProviderConfig) error {
+	if t.pinger == nil {
+		return nil
+	}
+	return t.pinger(t.c, p)
 }
 
 // GetModelIds retrieves the model IDs for the provider using the provided getter function.

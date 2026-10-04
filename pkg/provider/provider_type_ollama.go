@@ -14,6 +14,31 @@ type ollamaTagsResponse struct {
 	} `json:"models"`
 }
 
+// OllamaPing verifies that the Ollama daemon is reachable.
+func OllamaPing(c *http.Client, p *ProviderConfig) error {
+	if p.BaseURL == "" {
+		return fmt.Errorf("no base URL provided for Ollama provider")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/version", p.BaseURL), nil)
+	if err != nil {
+		return fmt.Errorf("failed to create Ollama health request: %w", err)
+	}
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to ping Ollama: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("Ollama health check returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // OllamaGetModelIds returns a list of available models for the Ollama provider.
 func OllamaGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
 	// Start with BaseURL from the initialized pointer, fallback to providerCfg, or fallback to default
