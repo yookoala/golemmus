@@ -84,7 +84,13 @@ func configureFileLogger() (*os.File, error) {
 
 func runTUICommand(firstMessage, systemPrompt string) {
 	l := slog.Default()
-	a, firstMessage, err := setupAgent(firstMessage, l)
+	database, err := setupDb(l)
+	if err != nil {
+		l.Error("Failed to setup database", "error", err)
+		fmt.Fprintf(os.Stderr, "Error setting up database: %v\n", err)
+		os.Exit(1)
+	}
+	a, firstMessage, err := setupAgent(firstMessage, database, l)
 	if err != nil {
 		l.Error("Agent initialization failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
@@ -96,14 +102,26 @@ func runTUICommand(firstMessage, systemPrompt string) {
 		a.Terminate()
 		_ = a.Exit()
 	}()
-	if err := tui.Run(firstMessage, a); err != nil {
+	if err := tui.Run(firstMessage, a, database); err != nil {
 		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
 }
 
-func setupAgent(firstMessage string, l *slog.Logger) (*agent.Agent, string, error) {
+func setupDb(l *slog.Logger) (database *db.DB, err error) {
+	// Initialize the Database in XDG_DATA_HOME or fallback to $HOME/.local/share/golemmus
+	dbDir := os.ExpandEnv("$HOME/.local/share/golemmus")
+	if err = os.MkdirAll(dbDir, 0755); err != nil {
+		l.Error("Failed to create db directory", "error", err)
+		return
+	}
+	dbPath := filepath.Join(dbDir, "golemmus.db")
+
+	return db.InitDB(dbPath)
+}
+
+func setupAgent(firstMessage string, database *db.DB, l *slog.Logger) (*agent.Agent, string, error) {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
@@ -144,19 +162,6 @@ func setupAgent(firstMessage string, l *slog.Logger) (*agent.Agent, string, erro
 	}
 
 	ctx := context.Background()
-
-	// Initialize the Database in XDG_DATA_HOME or fallback to $HOME/.local/share/golemmus
-	dbDir := os.ExpandEnv("$HOME/.local/share/golemmus")
-	if err := os.MkdirAll(dbDir, 0755); err != nil {
-		l.Error("Failed to create db directory", "error", err)
-	}
-	dbPath := filepath.Join(dbDir, "golemmus.db")
-
-	database, err := db.InitDB(dbPath)
-	if err != nil {
-		l.Error("Failed to initialize database", "error", err)
-		// We'll continue without a DB if it fails
-	}
 
 	opts := []agent.AgentOption{
 		agent.WithContext(ctx),
