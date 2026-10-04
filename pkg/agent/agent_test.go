@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,9 +113,15 @@ func TestAgentGenerationErrorEndsTurn(t *testing.T) {
 
 	eventCh := make(chan *Event, 1)
 	go func() {
-		event, err := a.Receive()
-		if err == nil {
-			eventCh <- event
+		for {
+			event, err := a.Receive()
+			if err != nil {
+				return
+			}
+			if event.End {
+				eventCh <- event
+				return
+			}
 		}
 	}()
 
@@ -122,12 +130,147 @@ func TestAgentGenerationErrorEndsTurn(t *testing.T) {
 		if !event.End {
 			t.Error("generation error event must end the turn")
 		}
+		if event.Phase != TurnPhaseFailed {
+			t.Errorf("generation error phase = %q, want %q", event.Phase, TurnPhaseFailed)
+		}
+		if event.OccurredAt.IsZero() {
+			t.Error("generation error event must have an occurrence timestamp")
+		}
 		if event.Content == "" {
 			t.Error("generation error event must describe the failure")
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for generation error event")
 	}
+}
+
+func TestMonitorDiscardsPingResultAfterNewActivity(t *testing.T) {
+	pingStarted := make(chan struct{})
+	pingResult := make(chan error, 1)
+	var pingCalls atomic.Int32
+	provider.Index.Register(&MockProvider{
+		id: "monitor-test-stale",
+		pingFunc: func(*provider.ProviderConfig) error {
+			pingCalls.Add(1)
+			close(pingStarted)
+			return <-pingResult
+		},
+	})
+	a := NewAgent(WithTurnMonitorOptions(TurnMonitorOptions{
+		IdleWarningAfter:    5 * time.Millisecond,
+		MinimumPingInterval: time.Second,
+	}))
+	events := make(chan *Event, 4)
+	readerStop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-readerStop:
+				return
+			case event := <-a.chEvents:
+				events <- event
+			}
+		}
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopped := make(chan struct{})
+	activity := newInferenceActivity()
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		a.monitorInference(ctx, stopped, activity, &provider.ProviderConfig{Type: "monitor-test-stale"})
+	}()
+
+	var phases []TurnPhase
+	for len(phases) < 2 {
+		select {
+		case event := <-events:
+			phases = append(phases, event.Phase)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for inactivity and ping-start phases")
+		}
+	}
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		t.Fatal("provider ping did not start after inactivity")
+	}
+	if phases[0] != TurnPhaseNoRecentActivity || phases[1] != TurnPhaseCheckingProvider {
+		t.Fatalf("monitor phase order = %v", phases)
+	}
+	activity.touch()
+	pingResult <- nil
+	select {
+	case <-monitorDone:
+	case <-time.After(time.Second):
+		t.Fatal("monitor did not finish after ping result")
+	}
+	if got := pingCalls.Load(); got != 1 {
+		t.Fatalf("ping called %d times, want exactly once", got)
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("stale ping result emitted phase %q after new activity", event.Phase)
+	default:
+	}
+	close(readerStop)
+	<-readerDone
+}
+
+func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
+	provider.Index.Register(&MockProvider{
+		id: "monitor-test-failure",
+		pingFunc: func(*provider.ProviderConfig) error {
+			return errors.New("probe failed")
+		},
+	})
+	a := NewAgent(WithTurnMonitorOptions(TurnMonitorOptions{
+		IdleWarningAfter:    5 * time.Millisecond,
+		MinimumPingInterval: time.Second,
+	}))
+	events := make(chan *Event, 3)
+	readerStop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-readerStop:
+				return
+			case event := <-a.chEvents:
+				events <- event
+			}
+		}
+	}()
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		a.monitorInference(context.Background(), make(chan struct{}), newInferenceActivity(), &provider.ProviderConfig{Type: "monitor-test-failure"})
+	}()
+	var unavailable *Event
+	for unavailable == nil {
+		select {
+		case event := <-events:
+			if event.Phase == TurnPhaseProviderUnavailable {
+				unavailable = event
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for provider failure diagnostic")
+		}
+	}
+	select {
+	case <-monitorDone:
+	case <-time.After(time.Second):
+		t.Fatal("monitor did not stop after provider failure")
+	}
+	if unavailable.End || unavailable.Detail != "probe failed" {
+		t.Fatalf("provider failure event = %+v, want non-terminal diagnostic", unavailable)
+	}
+	close(readerStop)
+	<-readerDone
 }
 
 func TestAgentModelSelfManagementBoundaries(t *testing.T) {
@@ -200,10 +343,16 @@ type MockProvider struct {
 	id         string
 	loadFunc   func(p *provider.ProviderConfig, model string) error
 	unloadFunc func(p *provider.ProviderConfig, model string) error
+	pingFunc   func(p *provider.ProviderConfig) error
 }
 
-func (m *MockProvider) GetId() string                                            { return m.id }
-func (m *MockProvider) Ping(*provider.ProviderConfig) error                      { return nil }
+func (m *MockProvider) GetId() string { return m.id }
+func (m *MockProvider) Ping(p *provider.ProviderConfig) error {
+	if m.pingFunc != nil {
+		return m.pingFunc(p)
+	}
+	return nil
+}
 func (m *MockProvider) GetModelIds(p *provider.ProviderConfig) ([]string, error) { return nil, nil }
 func (m *MockProvider) GetModelInfo(p *provider.ProviderConfig, model string) (*provider.ProviderModelInfo, error) {
 	return nil, nil
