@@ -56,6 +56,14 @@ func (m *OutputBoxCompModel) AppendEvent(event *agent.Event) {
 	if event == nil {
 		return
 	}
+	if event.Content == "" {
+		if notice := phaseNotice(event); notice != "" {
+			eventCopy := *event
+			eventCopy.Content = notice
+			eventCopy.Type = agent.EventTypeOperation
+			event = &eventCopy
+		}
+	}
 
 	visible := event.Content != ""
 	if event.Type == agent.EventTypeToolCallRequest {
@@ -88,6 +96,28 @@ func (m *OutputBoxCompModel) AppendEvent(event *agent.Event) {
 	m.lastType = event.Type
 	m.hasOutput = true
 	m.refreshContentAt(wasAtBottom)
+}
+
+func phaseNotice(event *agent.Event) string {
+	switch event.Phase {
+	case agent.TurnPhaseNoRecentActivity:
+		return "[No activity for " + event.Detail + "]"
+	case agent.TurnPhaseCheckingProvider:
+		return "[Checking provider reachability]"
+	case agent.TurnPhaseProviderReachable:
+		return "[Provider reachable; active stream may still be stalled]"
+	case agent.TurnPhaseProviderUnavailable:
+		return "[Provider unavailable: " + event.Detail + "]"
+	case agent.TurnPhaseCanceled:
+		return "[Turn canceled]"
+	case agent.TurnPhaseFailed:
+		if event.Detail != "" {
+			return "[Turn failed: " + event.Detail + "]"
+		}
+		return "[Turn failed]"
+	default:
+		return ""
+	}
 }
 
 func (m *OutputBoxCompModel) AppendError(err error) {

@@ -186,6 +186,46 @@ func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (
 	return a, l, firstMessage, nil
 }
 
+func formatTerminalPhase(event *agent.Event) string {
+	if event == nil {
+		return ""
+	}
+	switch event.Phase {
+	case agent.TurnPhaseConnecting:
+		return "[Connecting to provider]"
+	case agent.TurnPhaseWaitingForModel:
+		return "[Waiting for model]"
+	case agent.TurnPhaseNoRecentActivity:
+		return "[No activity for " + event.Detail + "]"
+	case agent.TurnPhaseCheckingProvider:
+		return "[Checking provider reachability]"
+	case agent.TurnPhaseProviderReachable:
+		return "[Provider reachable; active stream may still be stalled]"
+	case agent.TurnPhaseProviderUnavailable:
+		return "[Provider unavailable: " + event.Detail + "]"
+	case agent.TurnPhaseCanceled:
+		if event.Detail == "" {
+			return "[Turn canceled]"
+		}
+		return "[Turn canceled: " + event.Detail + "]"
+	case agent.TurnPhaseFailed:
+		if event.Detail == "" {
+			return "[Turn failed]"
+		}
+		return "[Turn failed: " + event.Detail + "]"
+	default:
+		return ""
+	}
+}
+
+func finishTerminalEvent(receiving *atomic.Bool, event *agent.Event) bool {
+	if event == nil || !event.End {
+		return false
+	}
+	receiving.Store(false)
+	return true
+}
+
 func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 	defer a.Exit()
 	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
@@ -283,36 +323,44 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 			}
 			prevType = o.Type
 
-			switch o.Type {
-			case agent.EventTypeReasoning:
-				// Do not print empty / filler reasoning output if there was no previous output
-				// Note: for other output types, we may show animations of thinking if any character
-				// is received at all.
-				if prevHasOutput || (o.Content != "" && o.Content != "\n") {
-					if !prevHasOutput {
-						fmt.Printf("\033[37mThinking: ")
+			phaseLine := formatTerminalPhase(o)
+			if phaseLine != "" {
+				fmt.Printf("\n%s\n", phaseLine)
+				prevHasOutput = false
+			}
+			terminalFailure := o.End && (o.Phase == agent.TurnPhaseFailed || o.Phase == agent.TurnPhaseCanceled)
+
+			if !terminalFailure {
+				switch o.Type {
+				case agent.EventTypeReasoning:
+					// Do not print empty / filler reasoning output if there was no previous output
+					// Note: for other output types, we may show animations of thinking if any character
+					// is received at all.
+					if prevHasOutput || (o.Content != "" && o.Content != "\n") {
+						if !prevHasOutput {
+							fmt.Printf("\033[37mThinking: ")
+						}
+						fmt.Printf("\033[38;5;245m%s\033[0m", o.Content)
+						prevHasOutput = true
 					}
-					fmt.Printf("\033[38;5;245m%s\033[0m", o.Content)
-					prevHasOutput = true
-				}
-			case agent.EventTypeToolCallRequest:
-				// Ignore tool request calls in the output, as they are handled internally.
-				// TODO: log them if needed for debugging.
-			case agent.EventTypeToolCallResponse:
-				fmt.Printf("\033[93m%s\033[0m", o.Content)
-				if !prevHasOutput {
-					prevHasOutput = true
-				}
-			default:
-				fmt.Print(o.Content)
-				if !prevHasOutput {
-					prevHasOutput = true
+				case agent.EventTypeToolCallRequest:
+					// Ignore tool request calls in the output, as they are handled internally.
+					// TODO: log them if needed for debugging.
+				case agent.EventTypeToolCallResponse:
+					fmt.Printf("\033[93m%s\033[0m", o.Content)
+					if !prevHasOutput {
+						prevHasOutput = true
+					}
+				default:
+					fmt.Print(o.Content)
+					if !prevHasOutput {
+						prevHasOutput = true
+					}
 				}
 			}
-			if o.End {
+			if finishTerminalEvent(&receiving, o) {
 				// Only unlock after the full output has been printed
 				// to avoid interleaving with user input.
-				receiving.Store(false)
 				fmt.Print("\n\n")
 				break
 			}

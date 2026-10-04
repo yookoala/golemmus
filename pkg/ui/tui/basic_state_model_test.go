@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -215,11 +216,143 @@ func TestBasicStateModelReceiveErrorClearsGeneration(t *testing.T) {
 
 	updated, _ := model.Update(agentEventMsg{err: errors.New("agent stopped")})
 	model = updated.(BasicStateModel)
-	if model.Receiving || model.Sidebar.Status != "Ready" {
-		t.Fatal("receive error should clear the active generation state")
+	if model.Receiving || model.Sidebar.Status != "Failed" {
+		t.Fatal("receive error should clear the active generation state as a failure")
 	}
 	if !strings.Contains(model.OutputBox.Content, "agent stopped") {
 		t.Fatalf("expected receive error in output, got %q", model.OutputBox.Content)
+	}
+}
+
+func TestTurnPhaseStatusAndInactivityTick(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Receiving = true
+	model.LastActivity = time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	model.updateTurnStatus(model.LastActivity.Add(2 * time.Second))
+	if model.Sidebar.Status != "Streaming" || model.Sidebar.APIStatus != "Active · 2s" {
+		t.Fatalf("stream status = %q / %q", model.Sidebar.Status, model.Sidebar.APIStatus)
+	}
+	updated, tick := model.Update(activityTickMsg(model.LastActivity.Add(17 * time.Second)))
+	model = updated.(BasicStateModel)
+	if tick == nil || model.Sidebar.APIStatus != "Active · 17s" {
+		t.Fatalf("tick did not refresh elapsed activity: %q", model.Sidebar.APIStatus)
+	}
+	model.TurnPhase = agent.TurnPhaseNoRecentActivity
+	model.updateTurnStatus(model.LastActivity.Add(18 * time.Second))
+	if !strings.Contains(model.Sidebar.Status, "No activity") || model.Sidebar.APIStatus != "No activity observed" {
+		t.Fatalf("idle status = %q / %q", model.Sidebar.Status, model.Sidebar.APIStatus)
+	}
+}
+
+func TestTurnPhaseSidebarMapping(t *testing.T) {
+	tests := []struct {
+		phase     agent.TurnPhase
+		detail    string
+		status    string
+		apiStatus string
+	}{
+		{agent.TurnPhaseConnecting, "", "Connecting", "Active · 0s"},
+		{agent.TurnPhaseStreamingText, "", "Streaming", "Active · 0s"},
+		{agent.TurnPhaseStreamingReasoning, "", "Streaming", "Active · 0s"},
+		{agent.TurnPhaseStreamingToolCall, "", "Receiving tool call", "Active · 0s"},
+		{agent.TurnPhaseExecutingTool, "read_file", "Running read_file", "Active · 0s"},
+		{agent.TurnPhaseWaitingForModel, "", "Waiting for model", "Active · 0s"},
+		{agent.TurnPhaseCheckingProvider, "", "Waiting for model", "Checking provider"},
+		{agent.TurnPhaseProviderReachable, "", "Waiting for model", "Provider reachable"},
+		{agent.TurnPhaseProviderUnavailable, "", "Waiting for model", "Provider unavailable"},
+		{agent.TurnPhaseCompleted, "", "Ready", "-"},
+		{agent.TurnPhaseCanceled, "", "Canceled", "-"},
+		{agent.TurnPhaseFailed, "", "Failed", "Request failed"},
+	}
+	for _, test := range tests {
+		model := NewBasicStateModel()
+		model.Receiving = true
+		model.TurnPhase = test.phase
+		model.TurnDetail = test.detail
+		model.LastActivity = time.Now()
+		model.updateTurnStatus(model.LastActivity)
+		if model.Sidebar.Status != test.status || model.Sidebar.APIStatus != test.apiStatus {
+			t.Errorf("phase %s: got %q / %q, want %q / %q", test.phase, model.Sidebar.Status, model.Sidebar.APIStatus, test.status, test.apiStatus)
+		}
+	}
+}
+
+func TestProviderPingDiagnosticDoesNotUnlockTurnAndStreamingRecoversStatus(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Agent = &testAgentClient{}
+	model.Receiving = true
+	model.LastActivity = time.Now().Add(-20 * time.Second)
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		Phase:      agent.TurnPhaseProviderUnavailable,
+		Detail:     "connection refused",
+		OccurredAt: time.Now(),
+	}})
+	model = updated.(BasicStateModel)
+	if !model.Receiving || model.Sidebar.APIStatus != "Provider unavailable" {
+		t.Fatalf("ping diagnostic ended turn or was hidden: receiving=%t api=%q", model.Receiving, model.Sidebar.APIStatus)
+	}
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/model"})
+	model = updated.(BasicStateModel)
+	if cmd != nil || model.ModelSelectorVisible {
+		t.Fatal("model selection should remain disabled while the turn is active")
+	}
+	streamAt := time.Now()
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Phase:      agent.TurnPhaseStreamingText,
+		OccurredAt: streamAt,
+		Content:    "response",
+	}})
+	model = updated.(BasicStateModel)
+	if model.Sidebar.Status != "Streaming" || model.Sidebar.APIStatus != "Active · 0s" || !model.LastActivity.Equal(streamAt) {
+		t.Fatalf("streaming did not recover status: %+v", model.Sidebar)
+	}
+}
+
+func TestStreamingEventsUpdateTokenPeekIncludingToolArguments(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Receiving = true
+	streamedAt := time.Now()
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		Phase:      agent.TurnPhaseStreamingText,
+		Content:    "first",
+		OccurredAt: streamedAt,
+	}})
+	model = updated.(BasicStateModel)
+	if !model.Sidebar.Active || !strings.Contains(model.Sidebar.View(), "first") {
+		t.Fatalf("streaming event did not activate sidebar or update peek: %q", model.Sidebar.View())
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Phase:      agent.TurnPhaseStreamingToolCall,
+		Content:    "hidden arguments",
+		OccurredAt: streamedAt.Add(time.Second),
+	}})
+	model = updated.(BasicStateModel)
+	if !strings.Contains(model.Sidebar.View(), "hidden arguments") {
+		t.Fatalf("tool arguments did not update sidebar peek: %q", model.Sidebar.View())
+	}
+	updated, _ = model.Update(activityTickMsg(streamedAt.Add(2 * time.Second)))
+	model = updated.(BasicStateModel)
+	if !model.Sidebar.Active {
+		t.Fatal("activity tick should keep sidebar spinner active during a turn")
+	}
+}
+
+func TestTurnFailureAndCancellationHaveDistinctTerminalStatuses(t *testing.T) {
+	for _, test := range []struct {
+		phase agent.TurnPhase
+		want  string
+	}{
+		{agent.TurnPhaseFailed, "Failed"},
+		{agent.TurnPhaseCanceled, "Canceled"},
+	} {
+		model := NewBasicStateModel()
+		model.Receiving = true
+		updated, _ := model.Update(agentEventMsg{event: &agent.Event{Phase: test.phase, End: true}})
+		model = updated.(BasicStateModel)
+		if model.Receiving || model.Sidebar.Status != test.want {
+			t.Errorf("phase %s produced receiving=%t status=%q", test.phase, model.Receiving, model.Sidebar.Status)
+		}
 	}
 }
 

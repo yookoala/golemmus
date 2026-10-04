@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -29,6 +30,9 @@ type BasicStateModel struct {
 	Agent                AgentClient
 	InitialMessage       string
 	Receiving            bool
+	TurnPhase            agent.TurnPhase
+	TurnDetail           string
+	LastActivity         time.Time
 	ModelSelectorVisible bool
 	ModelSelectorLoading bool
 }
@@ -65,6 +69,8 @@ type modelSwitchResultMsg struct {
 	model agent.ModelInfo
 	err   error
 }
+
+type activityTickMsg time.Time
 
 func NewBasicStateModel(initialMessage ...string) BasicStateModel {
 	initMsg := ""
@@ -108,6 +114,13 @@ func (m BasicStateModel) Init() tea.Cmd {
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case activityTickMsg:
+		if !m.Receiving {
+			return m, nil
+		}
+		m.Sidebar.AdvanceSpinner()
+		m.updateTurnStatus(time.Time(msg))
+		return m, activityTick()
 	case tea.WindowSizeMsg:
 		m.GlobalState.ViewWidth = msg.Width
 		m.GlobalState.ViewHeight = msg.Height
@@ -173,15 +186,29 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentEventMsg:
 		if msg.err != nil {
 			m.Receiving = false
-			m.Sidebar.Status = "Ready"
+			m.TurnPhase = agent.TurnPhaseFailed
+			m.Sidebar.Active = false
+			m.Sidebar.Status = "Failed"
+			m.Sidebar.APIStatus = "Agent event channel failed"
 			m.OutputBox.AppendError(msg.err)
 			return m, nil
 		}
-		m.OutputBox.AppendEvent(msg.event)
-		if msg.event != nil && msg.event.End {
-			m.Receiving = false
-			m.Sidebar.Status = "Ready"
+		if msg.event == nil {
+			return m, nil
 		}
+		m.TurnPhase = msg.event.Phase
+		m.TurnDetail = msg.event.Detail
+		if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
+			m.Sidebar.SetTokenPeek(msg.event.Content)
+		}
+		if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
+			m.LastActivity = msg.event.OccurredAt
+		}
+		if msg.event.End {
+			m.Receiving = false
+		}
+		m.updateTurnStatus(time.Now())
+		m.OutputBox.AppendEvent(msg.event)
 		if m.Agent != nil {
 			return m, waitForAgentEvent(m.Agent)
 		}
@@ -189,13 +216,21 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentSendResultMsg:
 		if msg.err != nil {
 			m.Receiving = false
-			m.Sidebar.Status = "Ready"
+			m.TurnPhase = agent.TurnPhaseFailed
+			m.Sidebar.Active = false
+			m.Sidebar.Status = "Failed"
+			m.Sidebar.APIStatus = "Request could not be sent"
 			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		if m.Receiving {
+			return m, activityTick()
 		}
 		return m, nil
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			if m.Receiving {
+				m.Sidebar.Status = "Canceling"
 				if m.Agent != nil {
 					m.Agent.Terminate()
 				}
@@ -239,6 +274,56 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *BasicStateModel) updateTurnStatus(now time.Time) {
+	m.Sidebar.Active = m.Receiving
+	elapsed := time.Duration(0)
+	if !m.LastActivity.IsZero() && now.After(m.LastActivity) {
+		elapsed = now.Sub(m.LastActivity).Round(time.Second)
+	}
+	if m.TurnPhase == agent.TurnPhaseNoRecentActivity {
+		m.Sidebar.Status = "No activity · " + elapsed.String()
+		m.Sidebar.APIStatus = "No activity observed"
+		return
+	}
+	switch m.TurnPhase {
+	case agent.TurnPhaseConnecting:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Connecting", "Active · "+elapsed.String()
+	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Streaming", "Active · "+elapsed.String()
+	case agent.TurnPhaseStreamingToolCall:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Receiving tool call", "Active · "+elapsed.String()
+	case agent.TurnPhaseExecutingTool:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Running "+m.currentToolDetail(), "Active · "+elapsed.String()
+	case agent.TurnPhaseWaitingForModel:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Active · "+elapsed.String()
+	case agent.TurnPhaseCheckingProvider:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Checking provider"
+	case agent.TurnPhaseProviderReachable:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider reachable"
+	case agent.TurnPhaseProviderUnavailable:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable"
+	case agent.TurnPhaseCompleted:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
+	case agent.TurnPhaseCanceled:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Canceled", "-"
+	case agent.TurnPhaseFailed:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Failed", "Request failed"
+	default:
+		if m.Receiving {
+			m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Active · "+elapsed.String()
+		} else {
+			m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
+		}
+	}
+}
+
+func (m BasicStateModel) currentToolDetail() string {
+	if m.TurnDetail != "" {
+		return m.TurnDetail
+	}
+	return "tool"
+}
+
 func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	trimmedContent := strings.TrimSpace(content)
 	if trimmedContent == "" || m.Receiving {
@@ -267,8 +352,13 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	m.OutputBox.AppendUserMessage(content)
 	m.InputBox.SetValue("")
 	m.Receiving = true
-	m.Sidebar.Status = "Generating"
+	m.TurnPhase = agent.TurnPhaseConnecting
+	m.updateTurnStatus(m.LastActivity)
 	return m, sendAgentRequest(m.Agent, content)
+}
+
+func activityTick() tea.Cmd {
+	return tea.Tick(time.Second, func(now time.Time) tea.Msg { return activityTickMsg(now) })
 }
 
 func (m BasicStateModel) restoreInputFocus() (tea.Model, tea.Cmd) {

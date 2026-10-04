@@ -25,6 +25,19 @@ func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
 	}
 }
 
+func TestOutputBoxRendersOnlyPhaseMilestones(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseNoRecentActivity, Detail: "12s"})
+	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseCheckingProvider})
+	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseProviderUnavailable, Detail: "connection refused"})
+	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseStreamingText, Content: "token"})
+	for _, expected := range []string{"No activity for 12s", "Checking provider reachability", "Provider unavailable: connection refused", "token"} {
+		if !strings.Contains(model.Content, expected) {
+			t.Errorf("output missing %q: %q", expected, model.Content)
+		}
+	}
+}
+
 func TestOutputBoxFollowsBottomButPreservesManualScroll(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(40, 5)
