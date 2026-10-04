@@ -209,6 +209,45 @@ func TestBasicStateModelCtrlCInterruptsOrQuits(t *testing.T) {
 	}
 }
 
+func TestBasicStateModelEscapeRequiresConfirmationToInterrupt(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Receiving = true
+
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if cmd != nil || client.terminated != 0 {
+		t.Fatal("first Escape should only request cancellation confirmation")
+	}
+	if model.StopConfirmationUntil.IsZero() || model.Sidebar.Status != "Press again to stop the current response" {
+		t.Fatalf("first Escape should show confirmation, got deadline %v and status %q", model.StopConfirmationUntil, model.Sidebar.Status)
+	}
+
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if cmd != nil || client.terminated != 1 {
+		t.Fatal("second Escape within the window should interrupt the response")
+	}
+	if !model.StopConfirmationUntil.IsZero() || model.Sidebar.Status != "Canceling" {
+		t.Fatalf("confirmed cancellation state = deadline %v, status %q", model.StopConfirmationUntil, model.Sidebar.Status)
+	}
+}
+
+func TestBasicStateModelEscapeConfirmationExpires(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Receiving = true
+	model.StopConfirmationUntil = time.Now().Add(-time.Second)
+
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if client.terminated != 0 || model.StopConfirmationUntil.Before(time.Now()) {
+		t.Fatal("expired confirmation should require another Escape")
+	}
+}
+
 func TestBasicStateModelReceiveErrorClearsGeneration(t *testing.T) {
 	model := NewBasicStateModel()
 	model.Receiving = true
