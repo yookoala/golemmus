@@ -20,22 +20,25 @@ type AgentClient interface {
 }
 
 type BasicStateModel struct {
-	Initialized          bool
-	GlobalState          GlobalState
-	Focus                BasicStateFocus
-	InputBox             component.InputBoxCompModel
-	OutputBox            component.OutputBoxCompModel
-	Sidebar              component.SidebarCompModel
-	ModelSelector        component.ModelSelectorModel
-	Agent                AgentClient
-	InitialMessage       string
-	Receiving            bool
-	TurnPhase            agent.TurnPhase
-	TurnDetail           string
-	LastActivity         time.Time
-	ModelSelectorVisible bool
-	ModelSelectorLoading bool
+	Initialized           bool
+	GlobalState           GlobalState
+	Focus                 BasicStateFocus
+	InputBox              component.InputBoxCompModel
+	OutputBox             component.OutputBoxCompModel
+	Sidebar               component.SidebarCompModel
+	ModelSelector         component.ModelSelectorModel
+	Agent                 AgentClient
+	InitialMessage        string
+	Receiving             bool
+	TurnPhase             agent.TurnPhase
+	TurnDetail            string
+	LastActivity          time.Time
+	StopConfirmationUntil time.Time
+	ModelSelectorVisible  bool
+	ModelSelectorLoading  bool
 }
+
+const stopConfirmationWindow = 2 * time.Second
 
 type BasicStateFocus int
 
@@ -206,6 +209,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.event.End {
 			m.Receiving = false
+			m.StopConfirmationUntil = time.Time{}
 		}
 		m.updateTurnStatus(time.Now())
 		m.OutputBox.AppendEvent(msg.event)
@@ -237,6 +241,21 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, tea.Quit
+		}
+		if msg.String() == "esc" && m.Receiving {
+			now := time.Now()
+			if m.stopConfirmationActive(now) {
+				m.StopConfirmationUntil = time.Time{}
+				m.Sidebar.Status = "Canceling"
+				m.Sidebar.APIStatus = "Stopping current response"
+				if m.Agent != nil {
+					m.Agent.Terminate()
+				}
+				return m, nil
+			}
+			m.StopConfirmationUntil = now.Add(stopConfirmationWindow)
+			m.updateTurnStatus(now)
+			return m, nil
 		}
 		if m.ModelSelectorVisible {
 			if m.ModelSelectorLoading {
@@ -276,6 +295,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.Active = m.Receiving
+	if m.stopConfirmationActive(now) {
+		m.Sidebar.Status = "Press again to stop the current response"
+		m.Sidebar.APIStatus = "Esc again within 2s"
+		return
+	}
+	m.StopConfirmationUntil = time.Time{}
 	elapsed := time.Duration(0)
 	if !m.LastActivity.IsZero() && now.After(m.LastActivity) {
 		elapsed = now.Sub(m.LastActivity).Round(time.Second)
@@ -315,6 +340,10 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
 		}
 	}
+}
+
+func (m BasicStateModel) stopConfirmationActive(now time.Time) bool {
+	return !m.StopConfirmationUntil.IsZero() && now.Before(m.StopConfirmationUntil)
 }
 
 func (m BasicStateModel) currentToolDetail() string {
