@@ -2,6 +2,8 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/tmc/langchaingo/llms"
@@ -13,7 +15,23 @@ type Tool interface {
 	Info() llms.Tool
 
 	// Use executes the tool with the given input string (JSON-encoded arguments).
-	Use(ctx context.Context, input string) (string, error)
+	Use(ctx context.Context, input string) (any, error)
+}
+
+type ErrorResponse struct {
+	Message string `json:"error"`
+}
+
+func (response ErrorResponse) Error() string {
+	return response.Message
+}
+
+func formatErrorResponse(err error) string {
+	encoded, _ := json.Marshal(struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}{Status: "error", Error: err.Error()})
+	return string(encoded)
 }
 
 // AllTools returns new instances of all available default tools except the skill-related,
@@ -113,7 +131,28 @@ func (r *Registry) Info() []llms.Tool {
 func (r *Registry) Use(ctx context.Context, name string, input string) (string, error) {
 	t, ok := r.tools[name]
 	if !ok {
-		return "", fmt.Errorf("Unknown tool: %s", name)
+		err := fmt.Errorf("Unknown tool: %s", name)
+		return formatErrorResponse(err), err
 	}
-	return t.Use(ctx, input)
+	output, err := t.Use(ctx, input)
+	if err != nil {
+		var response ErrorResponse
+		if errors.As(err, &response) {
+			return formatErrorResponse(response), nil
+		}
+		var responsePointer *ErrorResponse
+		if errors.As(err, &responsePointer) && responsePointer != nil {
+			return formatErrorResponse(responsePointer), nil
+		}
+		return formatErrorResponse(err), err
+	}
+	if text, ok := output.(string); ok {
+		return text, nil
+	}
+	encoded, err := json.Marshal(output)
+	if err != nil {
+		err = fmt.Errorf("encode output of tool %q as JSON: %w", name, err)
+		return formatErrorResponse(err), err
+	}
+	return string(encoded), nil
 }

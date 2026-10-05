@@ -40,7 +40,7 @@ func (t *ListSkills) Info() llms.Tool {
 }
 
 // Use executes the list_skills tool.
-func (t *ListSkills) Use(ctx context.Context, input string) (string, error) {
+func (t *ListSkills) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	_, err := parseArgs(input)
 	if err != nil {

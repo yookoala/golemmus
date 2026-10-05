@@ -2,12 +2,116 @@ package tool_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
 
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
+
+type resultTool struct {
+	output any
+	err    error
+}
+
+func (stub resultTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{Name: "result"}}
+}
+
+func (stub resultTool) Use(context.Context, string) (any, error) {
+	return stub.output, stub.err
+}
+
+func TestRegistryOutput(t *testing.T) {
+	tests := []struct {
+		name   string
+		output any
+		want   string
+	}{
+		{name: "string", output: "plain text", want: "plain text"},
+		{name: "empty string", output: "", want: ""},
+		{name: "JSON string unchanged", output: `{"ok":true}`, want: `{"ok":true}`},
+		{name: "object", output: map[string]any{"ok": true}, want: `{"ok":true}`},
+		{name: "struct", output: struct {
+			Count int `json:"count"`
+		}{Count: 2}, want: `{"count":2}`},
+		{name: "array", output: []int{1, 2}, want: `[1,2]`},
+		{name: "number", output: 42, want: "42"},
+		{name: "boolean", output: false, want: "false"},
+		{name: "nil", output: nil, want: "null"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			registry := tool.NewRegistry(resultTool{output: test.output})
+			output, err := registry.Use(context.Background(), "result", "{}")
+			if err != nil || output != test.want {
+				t.Fatalf("Use() = %q, %v; want %q, nil", output, err, test.want)
+			}
+		})
+	}
+}
+
+func TestRegistryErrorResponse(t *testing.T) {
+	message := "invalid \"path\"\ntry again"
+	response := tool.ErrorResponse{Message: message}
+	ordinary := errors.New("execution failed")
+	tests := []struct {
+		name    string
+		err     error
+		message string
+		handled bool
+	}{
+		{name: "value", err: response, message: message, handled: true},
+		{name: "pointer", err: &response, message: message, handled: true},
+		{name: "wrapped value", err: fmt.Errorf("wrapper: %w", response), message: message, handled: true},
+		{name: "wrapped pointer", err: fmt.Errorf("wrapper: %w", &response), message: message, handled: true},
+		{name: "ordinary", err: ordinary, message: ordinary.Error()},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			registry := tool.NewRegistry(resultTool{output: "ignored", err: test.err})
+			output, err := registry.Use(context.Background(), "result", "{}")
+			if test.handled && err != nil {
+				t.Fatalf("handled error propagated: %v", err)
+			}
+			if !test.handled && !errors.Is(err, test.err) {
+				t.Fatalf("error = %v; want %v", err, test.err)
+			}
+			var payload struct {
+				Status string `json:"status"`
+				Error  string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(output), &payload); err != nil {
+				t.Fatalf("invalid error JSON: %v", err)
+			}
+			if payload.Status != "error" || payload.Error != test.message {
+				t.Fatalf("unexpected error response: %s", output)
+			}
+		})
+	}
+}
+
+func TestRegistryEncodingError(t *testing.T) {
+	registry := tool.NewRegistry(resultTool{output: make(chan int)})
+	output, err := registry.Use(context.Background(), "result", "{}")
+	var encodingError *json.UnsupportedTypeError
+	if !errors.As(err, &encodingError) {
+		t.Fatalf("error = %v; want JSON encoding error", err)
+	}
+	var payload struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	if decodeErr := json.Unmarshal([]byte(output), &payload); decodeErr != nil {
+		t.Fatalf("invalid error JSON: %v", decodeErr)
+	}
+	if payload.Status != "error" || payload.Error != err.Error() {
+		t.Fatalf("unexpected error response: %s", output)
+	}
+}
 
 // TestToolInterfaceImplementations ensures all tools implement tool.Tool interface.
 func TestToolInterfaceImplementations(t *testing.T) {

@@ -41,7 +41,7 @@ func (t *ReadFile) Info() llms.Tool {
 }
 
 // Use executes the read_file tool.
-func (t *ReadFile) Use(ctx context.Context, input string) (string, error) {
+func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {

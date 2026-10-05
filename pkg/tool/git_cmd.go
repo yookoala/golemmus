@@ -42,7 +42,7 @@ func (t *GitCmd) Info() llms.Tool {
 }
 
 // Use executes the git_cmd tool.
-func (t *GitCmd) Use(ctx context.Context, input string) (string, error) {
+func (t *GitCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err

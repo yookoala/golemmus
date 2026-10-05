@@ -41,7 +41,7 @@ func (t *BashCmd) Info() llms.Tool {
 }
 
 // Use executes the bash_cmd tool.
-func (t *BashCmd) Use(ctx context.Context, input string) (string, error) {
+func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err

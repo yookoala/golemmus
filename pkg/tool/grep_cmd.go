@@ -42,7 +42,7 @@ func (t *GrepCmd) Info() llms.Tool {
 }
 
 // Use executes the grep_cmd tool.
-func (t *GrepCmd) Use(ctx context.Context, input string) (string, error) {
+func (t *GrepCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err

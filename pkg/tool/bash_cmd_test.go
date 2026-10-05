@@ -29,7 +29,7 @@ func TestBashCmd_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bc.Use failed: %v", err)
 	}
-	if strings.TrimSpace(out) != "hello bash" {
+	if strings.TrimSpace(out.(string)) != "hello bash" {
 		t.Errorf("bc.Use output = %q, want 'hello bash'", out)
 	}
 }

@@ -46,7 +46,7 @@ func (t *Skill) Info() llms.Tool {
 }
 
 // Use executes the skill tool.
-func (t *Skill) Use(ctx context.Context, input string) (string, error) {
+func (t *Skill) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {

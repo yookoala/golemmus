@@ -47,7 +47,7 @@ Echo instruction body here
 	if err != nil {
 		t.Fatalf("s.Use failed: %v", err)
 	}
-	if !strings.Contains(out, "Echo instruction body here") {
+	if !strings.Contains(out.(string), "Echo instruction body here") {
 		t.Errorf("unexpected skill content: %q", out)
 	}
 }

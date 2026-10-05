@@ -37,10 +37,10 @@ func TestGlobSearch_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gs.Use failed: %v", err)
 	}
-	if !strings.Contains(out, "file1.log") || !strings.Contains(out, "file2.log") {
+	if !strings.Contains(out.(string), "file1.log") || !strings.Contains(out.(string), "file2.log") {
 		t.Errorf("unexpected matches: %q", out)
 	}
-	if strings.Contains(out, "file3.txt") {
+	if strings.Contains(out.(string), "file3.txt") {
 		t.Errorf("unexpected file3.txt in matches: %q", out)
 	}
 }

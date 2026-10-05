@@ -35,7 +35,7 @@ func TestFindCmd_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fc.Use failed: %v", err)
 	}
-	if !strings.Contains(out, "target.txt") {
+	if !strings.Contains(out.(string), "target.txt") {
 		t.Errorf("fc.Use output = %q, expected target.txt", out)
 	}
 }
