@@ -50,14 +50,14 @@ func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 
 	pattern, ok := args["pattern"].(string)
 	if !ok || pattern == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'pattern' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'pattern' argument"}
 	}
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
-		return "", fmt.Errorf("Error searching files: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error searching files: %s", err)}
 	}
 	if len(matches) == 0 {
-		return "", fmt.Errorf("No files matched the pattern: %s", pattern)
+		return "", ErrorResponse{Message: fmt.Sprintf("no files matched the pattern: %s", pattern)}
 	}
 
 	res := ""

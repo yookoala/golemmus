@@ -50,12 +50,12 @@ func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
 
 	target, ok := args["path"].(string)
 	if !ok || target == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'path' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'path' argument"}
 	}
 
 	err = os.RemoveAll(target)
 	if err != nil {
-		return "", fmt.Errorf("Error deleting file/directory: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error deleting file/directory: %s", err)}
 	}
 	return "Successfully deleted: " + target, nil
 }

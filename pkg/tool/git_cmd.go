@@ -50,7 +50,7 @@ func (t *GitCmd) Use(ctx context.Context, input string) (any, error) {
 
 	argsInterface, ok := args["args"].([]interface{})
 	if !ok {
-		return "", fmt.Errorf("Error: missing or invalid 'args'")
+		return "", ErrorResponse{Message: "Error: missing or invalid 'args'"}
 	}
 	var strArgs []string
 	for _, arg := range argsInterface {
@@ -62,7 +62,7 @@ func (t *GitCmd) Use(ctx context.Context, input string) (any, error) {
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("Error: %v\nOutput: %s", err, string(out))
+		return "", ErrorResponse{Message: fmt.Sprintf("error: %v\noutput: %s", err, out)}
 	}
 	return string(out), nil
 }

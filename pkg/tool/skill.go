@@ -55,7 +55,7 @@ func (t *Skill) Use(ctx context.Context, input string) (any, error) {
 
 	name, ok := args["name"].(string)
 	if !ok || name == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'name' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'name' argument"}
 	}
 
 	skills := t.Skills
@@ -66,18 +66,18 @@ func (t *Skill) Use(ctx context.Context, input string) (any, error) {
 		}
 		skills, err = DiscoverSkills(dirs...)
 		if err != nil {
-			return "", fmt.Errorf("Error listing skills: %s", err.Error())
+			return "", ErrorResponse{Message: fmt.Sprintf("error listing skills: %s", err)}
 		}
 	}
 
 	skill, exists := skills[name]
 	if !exists {
-		return "", fmt.Errorf("Skill not found: %s", name)
+		return "", ErrorResponse{Message: fmt.Sprintf("skill not found: %s", name)}
 	}
 
 	content, readErr := os.ReadFile(skill.Path)
 	if readErr != nil {
-		return "", fmt.Errorf("Error reading skill file: %s", readErr.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error reading skill file: %s", readErr)}
 	}
 
 	return string(content), nil

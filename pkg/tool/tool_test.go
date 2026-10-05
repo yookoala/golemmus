@@ -94,6 +94,41 @@ func TestRegistryErrorResponse(t *testing.T) {
 	}
 }
 
+func TestRegistryHandlesToolInputErrors(t *testing.T) {
+	registry := tool.NewRegistry(tool.AllToolsWithSkills(nil)...)
+	for _, name := range []string{
+		"append_file",
+		"bash_cmd",
+		"delete_file",
+		"find_cmd",
+		"git_cmd",
+		"glob_search",
+		"grep_cmd",
+		"list_skills",
+		"read_file",
+		"read_file_segment",
+		"skill",
+		"write_file",
+	} {
+		t.Run(name, func(t *testing.T) {
+			output, err := registry.Use(context.Background(), name, "{")
+			if err != nil {
+				t.Fatalf("Use() propagated input error: %v", err)
+			}
+			var payload struct {
+				Status string `json:"status"`
+				Error  string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(output), &payload); err != nil {
+				t.Fatalf("invalid error JSON: %v", err)
+			}
+			if payload.Status != "error" || payload.Error == "" {
+				t.Fatalf("unexpected error response: %s", output)
+			}
+		})
+	}
+}
+
 func TestRegistryEncodingError(t *testing.T) {
 	registry := tool.NewRegistry(resultTool{output: make(chan int)})
 	output, err := registry.Use(context.Background(), "result", "{}")

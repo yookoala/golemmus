@@ -15,7 +15,7 @@ func parseArgs(input string) (map[string]interface{}, error) {
 	}
 	var args map[string]interface{}
 	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
-		return nil, fmt.Errorf("Error parsing tool arguments: %s", err.Error())
+		return nil, ErrorResponse{Message: fmt.Sprintf("error parsing tool arguments: %s", err)}
 	}
 	if args == nil {
 		args = map[string]interface{}{}

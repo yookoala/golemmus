@@ -53,29 +53,31 @@ func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 
 	filename, ok := args["filename"].(string)
 	if !ok || filename == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'filename' argument")
+		return "", ErrorResponse{Message: "Error: missing or invalid 'filename' argument"}
 	}
 
 	content, ok := args["content"].(string)
 	if !ok {
-		return "", fmt.Errorf("Error: missing 'content' argument")
+		return "", ErrorResponse{Message: "missing 'content' argument"}
 	}
 
 	var info os.FileInfo
 	dir := path.Dir(filename)
 	if _, err = os.Stat(dir); os.IsNotExist(err) {
-		os.MkdirAll(dir, 0755)
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			return "", ErrorResponse{Message: fmt.Sprintf("error creating directory: %s", err)}
+		}
 	} else if err != nil {
-		return "", fmt.Errorf("Error checking directory: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error checking directory: %s", err)}
 	} else if info, err = os.Stat(dir); err != nil {
-		return "", fmt.Errorf("Error checking directory: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error checking directory: %s", err)}
 	} else if !info.IsDir() {
-		return "", fmt.Errorf("Error: %s is not a directory", dir)
+		return "", ErrorResponse{Message: fmt.Sprintf("error: %s is not a directory", dir)}
 	}
 
 	err = os.WriteFile(filename, []byte(content), 0644)
 	if err != nil {
-		return "", fmt.Errorf("Error writing file: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error writing file: %s", err)}
 	}
 	return "", nil
 }
