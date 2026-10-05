@@ -6,7 +6,7 @@ import (
 
 type ProviderConfig struct {
 	Name                string                 `yaml:"name"` // Optional: Human-readable name. Will default to the provider's key if empty.
-	Type                string                 `yaml:"type"` // e.g., "openai", "ollama"
+	Type                string                 `yaml:"type"` // e.g., "openai", "ollama", "strata"
 	BaseURL             string                 `yaml:"base_url"`
 	APIKey              string                 `yaml:"api_key"`
 	Models              []string               `yaml:"models"` // Optional: Hardcoded list of models.
