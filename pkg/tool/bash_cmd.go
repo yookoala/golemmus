@@ -49,13 +49,13 @@ func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 
 	command, ok := args["command"].(string)
 	if !ok || command == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'command' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'command' argument"}
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("Error executing bash command: %v\nOutput: %s", err, string(out))
+		return "", ErrorResponse{Message: fmt.Sprintf("error executing bash command: %v\nerror output: %s", err, out)}
 	}
 	return string(out), nil
 }

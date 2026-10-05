@@ -49,23 +49,23 @@ func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 
 	filename, ok := args["filename"].(string)
 	if !ok || filename == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'filename' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'filename' argument"}
 	}
 	text, ok := args["text"].(string)
 	if !ok {
-		return "", fmt.Errorf("Error: missing 'text' argument")
+		return "", ErrorResponse{Message: "missing 'text' argument"}
 	}
 
 	if err = os.MkdirAll(path.Dir(filename), 0755); err != nil {
-		return "", fmt.Errorf("Error creating directory: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error creating directory: %s", err)}
 	}
 	file, openErr := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if openErr != nil {
-		return "", fmt.Errorf("Error opening file: %s", openErr.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error opening file: %s", openErr)}
 	}
 	defer file.Close()
 	if _, err = file.WriteString(text); err != nil {
-		return "", fmt.Errorf("Error appending file: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error appending file: %s", err)}
 	}
 	return "", nil
 }

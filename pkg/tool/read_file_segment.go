@@ -51,24 +51,24 @@ func (t *ReadFileSegment) Use(ctx context.Context, input string) (any, error) {
 
 	filename, ok := args["filename"].(string)
 	if !ok || filename == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'filename' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'filename' argument"}
 	}
 	startingLine, ok := args["starting_line"].(float64)
 	if !ok || startingLine < 1 || startingLine != float64(int(startingLine)) {
-		return "", fmt.Errorf("Error: 'starting_line' must be a positive integer")
+		return "", ErrorResponse{Message: "'starting_line' must be a positive integer"}
 	}
 	numberOfLines := 0
 	if value, exists := args["number_of_lines"]; exists {
 		lines, ok := value.(float64)
 		if !ok || lines < 1 || lines != float64(int(lines)) {
-			return "", fmt.Errorf("Error: 'number_of_lines' must be a positive integer")
+			return "", ErrorResponse{Message: "'number_of_lines' must be a positive integer"}
 		}
 		numberOfLines = int(lines)
 	}
 
 	file, openErr := os.Open(filename)
 	if openErr != nil {
-		return "", fmt.Errorf("Error reading file: %s", openErr.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error reading file: %s", openErr)}
 	}
 	defer file.Close()
 
@@ -86,10 +86,10 @@ func (t *ReadFileSegment) Use(ctx context.Context, input string) (any, error) {
 		lines = append(lines, scanner.Text())
 	}
 	if err = scanner.Err(); err != nil {
-		return "", fmt.Errorf("Error reading file: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error reading file: %s", err)}
 	}
 	if len(lines) == 0 {
-		return "", fmt.Errorf("Error: starting line is beyond end of file")
+		return "", ErrorResponse{Message: "starting line is beyond end of file"}
 	}
 	return strings.Join(lines, "\n"), nil
 }

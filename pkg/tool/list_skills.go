@@ -55,7 +55,7 @@ func (t *ListSkills) Use(ctx context.Context, input string) (any, error) {
 		}
 		skills, err = DiscoverSkills(dirs...)
 		if err != nil {
-			return "", fmt.Errorf("Error listing skills: %s", err.Error())
+			return "", ErrorResponse{Message: fmt.Sprintf("error listing skills: %s", err)}
 		}
 	}
 

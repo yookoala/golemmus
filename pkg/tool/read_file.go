@@ -50,12 +50,12 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 
 	filename, ok := args["filename"].(string)
 	if !ok || filename == "" {
-		return "", fmt.Errorf("Error: missing or invalid 'filename' argument")
+		return "", ErrorResponse{Message: "missing or invalid 'filename' argument"}
 	}
 
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return "", fmt.Errorf("Error reading file: %s", err.Error())
+		return "", ErrorResponse{Message: fmt.Sprintf("error reading file: %s", err)}
 	}
 	return string(data), nil
 }
