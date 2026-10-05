@@ -37,6 +37,15 @@ func init() {
 		modelLoader:     LlamaServerLoadModel,
 		modelUnloader:   LlamaServerUnloadModel,
 	})
+	Index.Register(&commonProviderType{
+		c:               c,
+		id:              "strata",
+		pinger:          StrataPing,
+		modelIdsGetter:  StrataGetModelIds,
+		modelInfoGetter: StrataGetModelInfo,
+		modelLoader:     StrataLoadModel,
+		modelUnloader:   StrataUnloadModel,
+	})
 }
 
 // ProviderTypeIndex is an interface for managing a registry of provider types.

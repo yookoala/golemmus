@@ -41,6 +41,10 @@ func TestGlobalInitRegistration(t *testing.T) {
 	if _, exists := Index.Get("llama-server"); !exists {
 		t.Error("init() failed to register 'llama-server' provider")
 	}
+
+	if _, exists := Index.Get("strata"); !exists {
+		t.Error("init() failed to register 'strata' provider")
+	}
 }
 
 func TestBuiltInProviderPingsAreCallable(t *testing.T) {
@@ -48,6 +52,7 @@ func TestBuiltInProviderPingsAreCallable(t *testing.T) {
 		"ollama":       "/api/version",
 		"lmstudio":     "/models",
 		"llama-server": "/health",
+		"strata":       "/health",
 	}
 	for id, expectedPath := range paths {
 		t.Run(id, func(t *testing.T) {
