@@ -668,9 +668,7 @@ func (a *Agent) Run() {
 				// Execute tool
 				toolResult, err := a.tools.Use(ctx, toolName, choice.ToolCalls[0].FunctionCall.Arguments)
 				if err != nil {
-					toolResult = fmt.Sprintf("[Error executing tool: %v]", err)
-				} else if toolResult == "" {
-					toolResult = "[No output or error from tool. Success]"
+					a.logger.Log(ctx, slog.LevelError, "Error executing tool", "toolName", toolName, "err", err)
 				}
 
 				// Provide result to LLM
