@@ -1,0 +1,61 @@
+package tool
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/tmc/langchaingo/llms"
+)
+
+// DeleteFile deletes a file or directory.
+type DeleteFile struct{}
+
+// DeleteFileTool is an alias for DeleteFile.
+type DeleteFileTool = DeleteFile
+
+// NewDeleteFile creates a new DeleteFile tool instance.
+func NewDeleteFile() *DeleteFile {
+	return &DeleteFile{}
+}
+
+// Info returns the function calling schema for DeleteFile.
+func (t *DeleteFile) Info() llms.Tool {
+	return llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "delete_file",
+			Description: "Deletes a file or directory.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path": map[string]any{
+						"type":        "string",
+						"description": "The path to the file or directory to delete",
+					},
+				},
+				"required": []string{"path"},
+			},
+		},
+	}
+}
+
+// Use executes the delete_file tool.
+func (t *DeleteFile) Use(ctx context.Context, input string) (string, error) {
+	_ = ctx
+	args, err := parseArgs(input)
+	if err != nil {
+		return "", err
+	}
+
+	target, ok := args["path"].(string)
+	if !ok || target == "" {
+		return "", fmt.Errorf("Error: missing or invalid 'path' argument")
+	}
+
+	err = os.RemoveAll(target)
+	if err != nil {
+		return "", fmt.Errorf("Error deleting file/directory: %s", err.Error())
+	}
+	return "Successfully deleted: " + target, nil
+}

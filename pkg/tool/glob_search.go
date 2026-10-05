@@ -1,0 +1,68 @@
+package tool
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+
+	"github.com/tmc/langchaingo/llms"
+)
+
+// GlobSearch searches for file paths using a glob pattern.
+type GlobSearch struct{}
+
+// GlobSearchTool is an alias for GlobSearch.
+type GlobSearchTool = GlobSearch
+
+// NewGlobSearch creates a new GlobSearch tool instance.
+func NewGlobSearch() *GlobSearch {
+	return &GlobSearch{}
+}
+
+// Info returns the function calling schema for GlobSearch.
+func (t *GlobSearch) Info() llms.Tool {
+	return llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "glob_search",
+			Description: "Searches for file paths using a glob pattern.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"pattern": map[string]any{
+						"type":        "string",
+						"description": "The glob pattern to search for",
+					},
+				},
+				"required": []string{"pattern"},
+			},
+		},
+	}
+}
+
+// Use executes the glob_search tool.
+func (t *GlobSearch) Use(ctx context.Context, input string) (string, error) {
+	_ = ctx
+	args, err := parseArgs(input)
+	if err != nil {
+		return "", err
+	}
+
+	pattern, ok := args["pattern"].(string)
+	if !ok || pattern == "" {
+		return "", fmt.Errorf("Error: missing or invalid 'pattern' argument")
+	}
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return "", fmt.Errorf("Error searching files: %s", err.Error())
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("No files matched the pattern: %s", pattern)
+	}
+
+	res := ""
+	for _, match := range matches {
+		res += match + "\n"
+	}
+	return res, nil
+}

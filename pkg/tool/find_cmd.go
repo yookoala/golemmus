@@ -1,0 +1,68 @@
+package tool
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+
+	"github.com/tmc/langchaingo/llms"
+)
+
+// FindCmd executes a find command.
+type FindCmd struct{}
+
+// FindCmdTool is an alias for FindCmd.
+type FindCmdTool = FindCmd
+
+// NewFindCmd creates a new FindCmd tool instance.
+func NewFindCmd() *FindCmd {
+	return &FindCmd{}
+}
+
+// Info returns the function calling schema for FindCmd.
+func (t *FindCmd) Info() llms.Tool {
+	return llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "find_cmd",
+			Description: "Executes a find command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"args": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Arguments for the find command",
+					},
+				},
+				"required": []string{"args"},
+			},
+		},
+	}
+}
+
+// Use executes the find_cmd tool.
+func (t *FindCmd) Use(ctx context.Context, input string) (string, error) {
+	args, err := parseArgs(input)
+	if err != nil {
+		return "", err
+	}
+
+	argsInterface, ok := args["args"].([]interface{})
+	if !ok {
+		return "", fmt.Errorf("Error: missing or invalid 'args'")
+	}
+	var strArgs []string
+	for _, arg := range argsInterface {
+		if str, ok := arg.(string); ok {
+			strArgs = append(strArgs, str)
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, "find", strArgs...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("Error: %v\nOutput: %s", err, string(out))
+	}
+	return string(out), nil
+}

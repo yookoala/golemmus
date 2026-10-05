@@ -1,0 +1,71 @@
+package tool
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+
+	"github.com/tmc/langchaingo/llms"
+)
+
+// AppendFile appends text to a file, creating it if needed.
+type AppendFile struct{}
+
+// AppendFileTool is an alias for AppendFile.
+type AppendFileTool = AppendFile
+
+// NewAppendFile creates a new AppendFile tool instance.
+func NewAppendFile() *AppendFile {
+	return &AppendFile{}
+}
+
+// Info returns the function calling schema for AppendFile.
+func (t *AppendFile) Info() llms.Tool {
+	return llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "append_file",
+			Description: "Appends text to a file, creating it if needed.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename": map[string]any{"type": "string", "description": "The path to the file to append"},
+					"text":     map[string]any{"type": "string", "description": "The text to append"},
+				},
+				"required": []string{"filename", "text"},
+			},
+		},
+	}
+}
+
+// Use executes the append_file tool.
+func (t *AppendFile) Use(ctx context.Context, input string) (string, error) {
+	_ = ctx
+	args, err := parseArgs(input)
+	if err != nil {
+		return "", err
+	}
+
+	filename, ok := args["filename"].(string)
+	if !ok || filename == "" {
+		return "", fmt.Errorf("Error: missing or invalid 'filename' argument")
+	}
+	text, ok := args["text"].(string)
+	if !ok {
+		return "", fmt.Errorf("Error: missing 'text' argument")
+	}
+
+	if err = os.MkdirAll(path.Dir(filename), 0755); err != nil {
+		return "", fmt.Errorf("Error creating directory: %s", err.Error())
+	}
+	file, openErr := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if openErr != nil {
+		return "", fmt.Errorf("Error opening file: %s", openErr.Error())
+	}
+	defer file.Close()
+	if _, err = file.WriteString(text); err != nil {
+		return "", fmt.Errorf("Error appending file: %s", err.Error())
+	}
+	return "", nil
+}
