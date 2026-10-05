@@ -1,0 +1,68 @@
+package tool
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+
+	"github.com/tmc/langchaingo/llms"
+)
+
+// GrepCmd executes a grep command.
+type GrepCmd struct{}
+
+// GrepCmdTool is an alias for GrepCmd.
+type GrepCmdTool = GrepCmd
+
+// NewGrepCmd creates a new GrepCmd tool instance.
+func NewGrepCmd() *GrepCmd {
+	return &GrepCmd{}
+}
+
+// Info returns the function calling schema for GrepCmd.
+func (t *GrepCmd) Info() llms.Tool {
+	return llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "grep_cmd",
+			Description: "Executes a grep command.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"args": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Arguments for the grep command",
+					},
+				},
+				"required": []string{"args"},
+			},
+		},
+	}
+}
+
+// Use executes the grep_cmd tool.
+func (t *GrepCmd) Use(ctx context.Context, input string) (string, error) {
+	args, err := parseArgs(input)
+	if err != nil {
+		return "", err
+	}
+
+	argsInterface, ok := args["args"].([]interface{})
+	if !ok {
+		return "", fmt.Errorf("Error: missing or invalid 'args'")
+	}
+	var strArgs []string
+	for _, arg := range argsInterface {
+		if str, ok := arg.(string); ok {
+			strArgs = append(strArgs, str)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "grep", strArgs...)
+
+	out, err := cmd.CombinedOutput()
+	if err != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() != 1 {
+		return "", fmt.Errorf("Error: %v\nOutput: %s", err, string(out))
+	}
+	return string(out), nil
+}
