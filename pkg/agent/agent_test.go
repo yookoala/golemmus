@@ -11,6 +11,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/tool"
 )
 
 // In package agent, we can test Terminate logic by mocking the HTTP request / LLM.
@@ -368,4 +369,20 @@ func (m *MockProvider) UnloadModel(p *provider.ProviderConfig, model string) err
 		return m.unloadFunc(p, model)
 	}
 	return nil
+}
+
+func TestAgent_ToolsRegistry(t *testing.T) {
+	a := NewAgent()
+	if a.tools == nil {
+		t.Fatal("expected default tools registry to be initialized")
+	}
+	if len(a.tools.Tools()) == 0 {
+		t.Fatal("expected default tools to be present")
+	}
+
+	customReg := tool.NewRegistry(tool.NewReadFile())
+	a2 := NewAgent(WithTools(customReg))
+	if a2.tools != customReg {
+		t.Fatal("expected custom tools registry to be set")
+	}
 }
