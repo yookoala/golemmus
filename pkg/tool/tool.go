@@ -16,7 +16,8 @@ type Tool interface {
 	Use(ctx context.Context, input string) (string, error)
 }
 
-// AllTools returns new instances of all available default tools.
+// AllTools returns new instances of all available default tools except the skill-related,
+// tools that need to be initialized properly.
 func AllTools() []Tool {
 	return []Tool{
 		NewReadFile(),
@@ -29,8 +30,6 @@ func AllTools() []Tool {
 		NewGrepCmd(),
 		NewGlobSearch(),
 		NewBashCmd(),
-		NewListSkills(),
-		NewSkill(),
 	}
 }
 
