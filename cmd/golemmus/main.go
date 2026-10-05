@@ -18,6 +18,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -107,7 +108,7 @@ func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
-	skills, err := agent.ListSkills(
+	skills, err := tool.DiscoverSkills(
 		os.ExpandEnv("$HOME/.agents/skills"),
 		os.ExpandEnv("$HOME/.config/golemmus/skills"),
 		"skills",

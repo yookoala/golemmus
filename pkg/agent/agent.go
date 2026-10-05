@@ -16,6 +16,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/tool"
 )
 
 // ModelInfo represents a model and the provider it belongs to
@@ -44,7 +45,8 @@ type Agent struct {
 	db        *db.DB
 	logger    *slog.Logger
 	sysPrompt string
-	skills    SkillInfos
+	skills    tool.SkillInfos
+	tools     *tool.Registry
 	firstMsg  string
 
 	messages []llms.MessageContent
@@ -208,10 +210,19 @@ func WithFirstMessage(message string) AgentOption {
 }
 
 // WithSkills would apply a list of skills to an agent
-func WithSkills(skills SkillInfos) AgentOption {
+func WithSkills(skills tool.SkillInfos) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with skills", "id", a.id, "skills", skills)
 		a.skills = skills
+		return nil
+	}
+}
+
+// WithTools applies a custom tool registry to an agent.
+func WithTools(registry *tool.Registry) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with tools", "id", a.id)
+		a.tools = registry
 		return nil
 	}
 }
@@ -339,6 +350,13 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	}
 	if a.logger == nil {
 		a.logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	}
+	if a.tools == nil {
+		if a.skills != nil {
+			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.skills)...)
+		} else {
+			a.tools = tool.NewRegistry(tool.AllTools()...)
+		}
 	}
 	return
 }
@@ -564,7 +582,7 @@ func (a *Agent) Run() {
 
 				// Call GenerateContent with the streaming function option and tools
 				completion, err := llm.GenerateContent(ctx, a.messages,
-					llms.WithTools(fileTools),
+					llms.WithTools(a.tools.Info()),
 					llms.WithStreamingFunc(
 						func(ctx context.Context, chunk []byte) error {
 							text := string(chunk)
@@ -648,7 +666,7 @@ func (a *Agent) Run() {
 				a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing Tool: %s(%v)]", toolName, choice.ToolCalls[0].FunctionCall.Arguments), Phase: TurnPhaseExecutingTool, Detail: toolName})
 
 				// Execute tool
-				toolResult, err := executeTool(ctx, choice.ToolCalls[0])
+				toolResult, err := a.tools.Use(ctx, toolName, choice.ToolCalls[0].FunctionCall.Arguments)
 				if err != nil {
 					toolResult = fmt.Sprintf("[Error executing tool: %v]", err)
 				} else if toolResult == "" {
