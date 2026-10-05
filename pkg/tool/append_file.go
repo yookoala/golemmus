@@ -40,7 +40,7 @@ func (t *AppendFile) Info() llms.Tool {
 }
 
 // Use executes the append_file tool.
-func (t *AppendFile) Use(ctx context.Context, input string) (string, error) {
+func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {

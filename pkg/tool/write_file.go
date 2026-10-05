@@ -44,7 +44,7 @@ func (t *WriteFile) Info() llms.Tool {
 }
 
 // Use executes the write_file tool.
-func (t *WriteFile) Use(ctx context.Context, input string) (string, error) {
+func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {

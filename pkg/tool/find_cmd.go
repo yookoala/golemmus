@@ -42,7 +42,7 @@ func (t *FindCmd) Info() llms.Tool {
 }
 
 // Use executes the find_cmd tool.
-func (t *FindCmd) Use(ctx context.Context, input string) (string, error) {
+func (t *FindCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err

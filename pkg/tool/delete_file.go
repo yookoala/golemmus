@@ -41,7 +41,7 @@ func (t *DeleteFile) Info() llms.Tool {
 }
 
 // Use executes the delete_file tool.
-func (t *DeleteFile) Use(ctx context.Context, input string) (string, error) {
+func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {

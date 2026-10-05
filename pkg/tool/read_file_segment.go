@@ -42,7 +42,7 @@ func (t *ReadFileSegment) Info() llms.Tool {
 }
 
 // Use executes the read_file_segment tool.
-func (t *ReadFileSegment) Use(ctx context.Context, input string) (string, error) {
+func (t *ReadFileSegment) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {

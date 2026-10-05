@@ -48,7 +48,7 @@ description: Helpful skill description
 		if err != nil {
 			t.Fatalf("ls.Use failed: %v", err)
 		}
-		if !strings.Contains(out, "my-skill") || !strings.Contains(out, "Helpful skill description") {
+		if !strings.Contains(out.(string), "my-skill") || !strings.Contains(out.(string), "Helpful skill description") {
 			t.Errorf("unexpected output: %q", out)
 		}
 	})
@@ -78,7 +78,7 @@ description: Helpful skill description
 		if err != nil {
 			t.Fatalf("ls.Use failed: %v", err)
 		}
-		if !strings.Contains(out, "custom: Custom preloaded skill") {
+		if !strings.Contains(out.(string), "custom: Custom preloaded skill") {
 			t.Errorf("unexpected output: %q", out)
 		}
 	})

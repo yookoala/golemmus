@@ -41,7 +41,7 @@ func (t *GlobSearch) Info() llms.Tool {
 }
 
 // Use executes the glob_search tool.
-func (t *GlobSearch) Use(ctx context.Context, input string) (string, error) {
+func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
