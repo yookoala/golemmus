@@ -73,6 +73,9 @@ func TestFormatTerminalPhase(t *testing.T) {
 		{agent.TurnPhaseCheckingProvider, "", "[Checking provider reachability]"},
 		{agent.TurnPhaseProviderReachable, "", "[Provider reachable; active stream may still be stalled]"},
 		{agent.TurnPhaseProviderUnavailable, "connection refused", "[Provider unavailable: connection refused]"},
+		{agent.TurnPhaseCompacting, string(agent.CompactionStagePriorContext), "[Compacting prior context]"},
+		{agent.TurnPhaseCompacting, string(agent.CompactionStageRecentWork), "[Compacting recent work]"},
+		{agent.TurnPhaseCompacted, "", ""},
 		{agent.TurnPhaseCanceled, "context canceled", "[Turn canceled: context canceled]"},
 		{agent.TurnPhaseFailed, "bad response", "[Turn failed: bad response]"},
 		{agent.TurnPhaseStreamingText, "", ""},
@@ -93,10 +96,16 @@ func TestTerminalReceivingEndsOnlyOnEndEvent(t *testing.T) {
 	if !receiving.Load() {
 		t.Fatal("non-terminal ping diagnostic released the prompt")
 	}
-	if !finishTerminalEvent(&receiving, &agent.Event{Phase: agent.TurnPhaseFailed, End: true}) {
-		t.Fatal("terminal failure did not end the turn")
+	if finishTerminalEvent(&receiving, &agent.Event{Phase: agent.TurnPhaseCompacting}) {
+		t.Fatal("non-terminal compaction phase ended the operation")
+	}
+	if !receiving.Load() {
+		t.Fatal("compaction progress released the prompt")
+	}
+	if !finishTerminalEvent(&receiving, &agent.Event{Phase: agent.TurnPhaseCompacted, End: true}) {
+		t.Fatal("terminal compaction did not end the operation")
 	}
 	if receiving.Load() {
-		t.Fatal("terminal failure did not release the prompt")
+		t.Fatal("terminal compaction did not release the prompt")
 	}
 }

@@ -77,6 +77,35 @@ func TestStreamRejectsMissingFinishReason(t *testing.T) {
 	}
 }
 
+func TestOpenAICompactionRequestIsToolFreeAndTokenBounded(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload sasha.ChatCompletionRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if payload.MaxCompletionTokens != compactionSummaryTokenLimit {
+			t.Errorf("max completion tokens = %d, want %d", payload.MaxCompletionTokens, compactionSummaryTokenLimit)
+		}
+		if len(payload.Tools) != 0 {
+			t.Errorf("compaction request contains tools: %+v", payload.Tools)
+		}
+		if len(payload.Messages) != 2 || payload.Messages[0].Role != sasha.ChatMessageRoleSystem || payload.Messages[1].Role != sasha.ChatMessageRoleUser {
+			t.Errorf("compaction messages = %+v", payload.Messages)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(writer, `{"choices":[{"message":{"role":"assistant","content":"summary"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	generator := openAICompactionGenerator{model: NewCustomOpenAILLM("dummy", server.URL, "test")}
+	summary, err := generator.Generate(context.Background(), "private compaction system", "source transcript")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary != "summary" {
+		t.Fatalf("summary = %q", summary)
+	}
+}
+
 type recordingReadTool struct {
 	inputs  []string
 	fail    bool

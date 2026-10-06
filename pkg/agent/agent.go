@@ -83,6 +83,11 @@ type Agent struct {
 
 	// unfinishedToken is appended to incomplete messages
 	unfinishedToken string
+
+	historyMu             sync.RWMutex
+	lastUserIndex         int
+	historyVersion        uint64
+	conversationCompactor ConversationCompactor
 }
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
@@ -101,6 +106,8 @@ const (
 	TurnPhaseCheckingProvider    TurnPhase = "checking_provider"
 	TurnPhaseProviderReachable   TurnPhase = "provider_reachable"
 	TurnPhaseProviderUnavailable TurnPhase = "provider_unavailable"
+	TurnPhaseCompacting          TurnPhase = "compacting"
+	TurnPhaseCompacted           TurnPhase = "compacted"
 	TurnPhaseCompleted           TurnPhase = "completed"
 	TurnPhaseCanceled            TurnPhase = "canceled"
 	TurnPhaseFailed              TurnPhase = "failed"
@@ -228,6 +235,16 @@ func WithTools(registry *tool.Registry) AgentOption {
 	}
 }
 
+func WithConversationCompactor(compactor ConversationCompactor) AgentOption {
+	return func(a *Agent) error {
+		if compactor == nil {
+			return fmt.Errorf("conversation compactor cannot be nil")
+		}
+		a.conversationCompactor = compactor
+		return nil
+	}
+}
+
 // WithDB applies the database connection to the agent
 func WithDB(database *db.DB) AgentOption {
 	return func(a *Agent) error {
@@ -282,8 +299,16 @@ const (
 
 // Request represents a request to an agent
 type Request struct {
+	Kind    RequestKind
 	Content string
 }
+
+type RequestKind string
+
+const (
+	RequestKindUser    RequestKind = "user"
+	RequestKindCompact RequestKind = "compact"
+)
 
 type ActorType int
 
@@ -332,6 +357,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:                uuid.New(),
 		sysPrompt:         "You are a helpful assistant.",
+		lastUserIndex:     -1,
 		chRequests:        make(chan *Request),
 		chEvents:          make(chan *Event),
 		chDone:            make(chan int),
@@ -511,10 +537,33 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 }
 
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
+	a.historyMu.RLock()
+	defer a.historyMu.RUnlock()
 	if a.messages == nil {
 		return nil, fmt.Errorf("no history available")
 	}
-	return a.messages, nil
+	return cloneMessages(a.messages), nil
+}
+
+func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
+	a.historyMu.RLock()
+	defer a.historyMu.RUnlock()
+	return cloneMessages(a.messages), a.lastUserIndex, a.historyVersion
+}
+
+func (a *Agent) appendHistory(message llms.MessageContent) {
+	a.historyMu.Lock()
+	a.messages = append(a.messages, message)
+	a.historyVersion++
+	a.historyMu.Unlock()
+}
+
+func (a *Agent) appendUserPrompt(content string) {
+	a.historyMu.Lock()
+	a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman, content))
+	a.lastUserIndex = len(a.messages) - 1
+	a.historyVersion++
+	a.historyMu.Unlock()
 }
 
 // Run starts the agent's main loop, allowing it to interact with the user and
@@ -525,9 +574,13 @@ func (a *Agent) Run() {
 	// so it can respect SwitchActiveModel.
 
 	// Send the system prompt as the first message to the LLM.
+	a.historyMu.Lock()
 	a.messages = []llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
 	}
+	a.lastUserIndex = -1
+	a.historyVersion++
+	a.historyMu.Unlock()
 
 	// The main loop for passing user input to the LLM and
 	// pass responses from the LLM to the user.
@@ -536,14 +589,15 @@ func (a *Agent) Run() {
 		case <-a.chDone:
 			return
 		case i := <-a.chRequests:
+			if i.Kind == RequestKindCompact {
+				a.compactConversation()
+				continue
+			}
 			if i.Content == "" {
 				continue
 			}
 
-			a.messages = append(
-				a.messages,
-				llms.TextParts(llms.ChatMessageTypeHuman, i.Content),
-			)
+			a.appendUserPrompt(i.Content)
 
 			recoveryAttempts := 0
 			toolFailureAttempts := 0
@@ -591,7 +645,8 @@ func (a *Agent) Run() {
 				}()
 
 				// Call GenerateContent with the streaming function option and tools
-				completion, err := llm.GenerateContent(ctx, a.messages,
+				history, _, _ := a.historySnapshot()
+				completion, err := llm.GenerateContent(ctx, history,
 					llms.WithTools(a.tools.Info()),
 					llms.WithStreamingFunc(
 						func(ctx context.Context, chunk []byte) error {
@@ -633,7 +688,7 @@ func (a *Agent) Run() {
 						detail = "context canceled"
 						if fullResponse != "" {
 							fullResponse += a.unfinishedToken
-							a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
+							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
 					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, End: true})
@@ -666,7 +721,7 @@ func (a *Agent) Run() {
 						break
 					}
 					a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail})
-					a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman,
+					a.appendHistory(llms.TextParts(llms.ChatMessageTypeHuman,
 						"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
 					finishRequest()
 					continue
@@ -679,7 +734,7 @@ func (a *Agent) Run() {
 					assistant.Parts = append(assistant.Parts, call)
 				}
 				if len(assistant.Parts) > 0 {
-					a.messages = append(a.messages, assistant)
+					a.appendHistory(assistant)
 				}
 				if len(choice.ToolCalls) == 0 {
 					a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
@@ -703,7 +758,7 @@ func (a *Agent) Run() {
 						l.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
 						a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[Tool %s failed; call ID: %s: %s]", toolName, call.ID, toolErr), Detail: toolErr.Error()})
 					}
-					a.messages = append(a.messages, llms.MessageContent{
+					a.appendHistory(llms.MessageContent{
 						Role:  llms.ChatMessageTypeTool,
 						Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
 					})
@@ -730,6 +785,123 @@ func (a *Agent) Run() {
 			}
 		}
 	}
+}
+
+func (a *Agent) compactConversation() {
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.cancelMu.Lock()
+	a.cancelFunc = cancel
+	a.cancelMu.Unlock()
+	defer func() {
+		cancel()
+		a.cancelMu.Lock()
+		a.cancelFunc = nil
+		a.cancelMu.Unlock()
+	}()
+
+	history, lastUserIndex, version := a.historySnapshot()
+	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
+		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
+		return
+	}
+	originalSystem, input, err := segmentConversation(history, lastUserIndex)
+	if err != nil {
+		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		return
+	}
+	if len(input.BeforeLastUser) == 0 && len(input.AfterLastUser) == 0 {
+		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize")
+		return
+	}
+
+	a.ioLock.RLock()
+	compactor := a.conversationCompactor
+	var providerConfig *provider.ProviderConfig
+	model := a.activeModel
+	useDefaultCompactor := compactor == nil
+	if a.activeProviderCfg != nil {
+		configCopy := *a.activeProviderCfg
+		providerConfig = &configCopy
+	}
+	a.ioLock.RUnlock()
+	if compactor == nil {
+		if providerConfig == nil {
+			err = errors.New("active provider is not configured")
+		} else {
+			compactor = newLLMConversationCompactor(*providerConfig, model)
+		}
+	}
+	if err != nil {
+		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		return
+	}
+
+	activity := newInferenceActivity()
+	input.Progress = func(stage CompactionStage) {
+		activity.touch()
+		detail := string(stage)
+		content := "[Compacting recent work]"
+		if stage == CompactionStagePriorContext {
+			content = "[Compacting prior context]"
+		}
+		a.emitEvent(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})
+	}
+	monitorStop := make(chan struct{})
+	monitorExited := make(chan struct{})
+	if useDefaultCompactor && providerConfig != nil {
+		go func() {
+			defer close(monitorExited)
+			a.monitorInference(ctx, monitorStop, activity, providerConfig)
+		}()
+	} else {
+		close(monitorExited)
+	}
+	result, err := compactor.Compact(ctx, input)
+	close(monitorStop)
+	<-monitorExited
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		phase, content := TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]"
+		if errors.Is(err, context.Canceled) {
+			phase, content = TurnPhaseCanceled, "[Compaction canceled]"
+		}
+		a.emitCompactionEnd(phase, content, err.Error())
+		return
+	}
+
+	compacted, compactedLastUserIndex, err := assembleCompactedHistory(originalSystem, input, result)
+	if err != nil {
+		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		return
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+		a.emitCompactionEnd(TurnPhaseCanceled, "[Compaction canceled]", err.Error())
+		return
+	}
+
+	a.historyMu.Lock()
+	if a.historyVersion != version {
+		a.historyMu.Unlock()
+		err = errors.New("conversation changed while compaction was running")
+		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		return
+	}
+	a.messages = compacted
+	a.lastUserIndex = compactedLastUserIndex
+	a.historyVersion++
+	a.historyMu.Unlock()
+	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
+}
+
+func (a *Agent) emitCompactionEnd(phase TurnPhase, content, detail string) {
+	typeOfEvent := EventTypeOperation
+	if phase == TurnPhaseFailed || phase == TurnPhaseCanceled {
+		typeOfEvent = EventTypeError
+	}
+	a.emitEvent(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
 }
 
 func (a *Agent) validateToolCalls(choice *llms.ContentChoice) error {
@@ -984,18 +1156,26 @@ func (a *Agent) Terminate() {
 
 // Peek returns the last generated message, or an error if there's no history.
 func (a *Agent) Peek() (llms.MessageContent, error) {
+	a.historyMu.RLock()
+	defer a.historyMu.RUnlock()
 	if len(a.messages) == 0 {
 		return llms.MessageContent{}, fmt.Errorf("no messages to peek")
 	}
-	return a.messages[len(a.messages)-1], nil
+	return cloneMessages(a.messages[len(a.messages)-1:])[0], nil
 }
 
 // Pop removes and returns the last generated message from the state. Error if no history.
 func (a *Agent) Pop() (llms.MessageContent, error) {
+	a.historyMu.Lock()
+	defer a.historyMu.Unlock()
 	if len(a.messages) == 0 {
 		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
 	}
-	lastItem := a.messages[len(a.messages)-1]
+	lastItem := cloneMessages(a.messages[len(a.messages)-1:])[0]
 	a.messages = a.messages[:len(a.messages)-1]
+	if a.lastUserIndex >= len(a.messages) {
+		a.lastUserIndex = -1
+	}
+	a.historyVersion++
 	return lastItem, nil
 }

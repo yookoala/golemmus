@@ -183,6 +183,59 @@ func TestBasicStateModelSubmitAndEndEvent(t *testing.T) {
 	}
 }
 
+func TestBasicStateModelCompactCommandIsLocalAndKeepsTurnBusy(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.InputBox.SetValue(" /compact ")
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: " /compact "})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("expected compact request command")
+	}
+	result, ok := cmd().(agentSendResultMsg)
+	if !ok || result.err != nil {
+		t.Fatalf("compact request result = %#v", result)
+	}
+	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCompact || client.requests[0].Content != "" {
+		t.Fatalf("compact command sent wrong request: %#v", client.requests)
+	}
+	if !model.Receiving || model.InputBox.Value() != "" || strings.Contains(model.OutputBox.Content, "/compact") {
+		t.Fatalf("compact command was not local/busy: receiving=%t input=%q output=%q", model.Receiving, model.InputBox.Value(), model.OutputBox.Content)
+	}
+	updated, next := model.Update(component.InputSubmitMsg{Value: "another prompt"})
+	model = updated.(BasicStateModel)
+	if next != nil || len(client.requests) != 1 {
+		t.Fatal("new prompt should be rejected until compaction ends")
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Type:    agent.EventTypeOperation,
+		Phase:   agent.TurnPhaseCompacted,
+		Content: "[Conversation compacted]",
+		End:     true,
+	}})
+	model = updated.(BasicStateModel)
+	if model.Receiving || model.Sidebar.Status != "Ready" || !strings.Contains(model.OutputBox.Content, "Conversation compacted") {
+		t.Fatalf("terminal compact event did not unlock UI: receiving=%t status=%q output=%q", model.Receiving, model.Sidebar.Status, model.OutputBox.Content)
+	}
+}
+
+func TestBasicStateModelCompactingPhaseStatus(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseCompacting
+	model.TurnDetail = string(agent.CompactionStagePriorContext)
+	model.updateTurnStatus(time.Now())
+	if model.Sidebar.Status != "Compacting prior context" {
+		t.Fatalf("prior phase status = %q", model.Sidebar.Status)
+	}
+	model.TurnDetail = string(agent.CompactionStageRecentWork)
+	model.updateTurnStatus(time.Now())
+	if model.Sidebar.Status != "Compacting recent work" {
+		t.Fatalf("recent phase status = %q", model.Sidebar.Status)
+	}
+}
+
 func TestBasicStateModelCtrlCInterruptsOrQuits(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()

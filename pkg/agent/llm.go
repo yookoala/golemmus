@@ -93,8 +93,9 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 	}
 
 	req := sasha.ChatCompletionRequest{
-		Model:       w.model,
-		Temperature: float32(opts.Temperature),
+		Model:               w.model,
+		Temperature:         float32(opts.Temperature),
+		MaxCompletionTokens: opts.MaxTokens,
 	}
 	if req.Model == "" {
 		req.Model = sasha.GPT4o

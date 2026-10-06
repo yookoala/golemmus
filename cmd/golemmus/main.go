@@ -200,6 +200,16 @@ func formatTerminalPhase(event *agent.Event) string {
 		return "[Provider reachable; active stream may still be stalled]"
 	case agent.TurnPhaseProviderUnavailable:
 		return "[Provider unavailable: " + event.Detail + "]"
+	case agent.TurnPhaseCompacting:
+		if event.Detail == string(agent.CompactionStagePriorContext) {
+			return "[Compacting prior context]"
+		}
+		if event.Detail == string(agent.CompactionStageRecentWork) {
+			return "[Compacting recent work]"
+		}
+		return "[Compacting conversation]"
+	case agent.TurnPhaseCompacted:
+		return event.Content
 	case agent.TurnPhaseCanceled:
 		if event.Detail == "" {
 			return "[Turn canceled]"
