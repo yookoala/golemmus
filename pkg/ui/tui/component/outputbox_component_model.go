@@ -19,6 +19,9 @@ type OutputBoxCompModel struct {
 	Viewport          viewport.Model
 	Transcript        *transcript.Transcript
 	ItemRows          map[string]RowSpan
+	SelectedItemID    string
+	ExpandedItems     map[string]bool
+	CollapsedItems    map[string]bool
 	legacyGenerations map[string]string
 
 	activeTurnID string
@@ -63,6 +66,8 @@ func NewOutputBoxModel() OutputBoxCompModel {
 		Viewport:          viewport.New(80, 0),
 		Transcript:        transcript.New(),
 		ItemRows:          make(map[string]RowSpan),
+		ExpandedItems:     make(map[string]bool),
+		CollapsedItems:    make(map[string]bool),
 		turns:             make(map[string]bool),
 		openTurns:         make(map[string]bool),
 		generations:       make(map[generationKey]bool),
@@ -84,6 +89,9 @@ func (m *OutputBoxCompModel) SetSize(width, height int) {
 	m.refreshTranscript(wasAtBottom, currentOffset)
 	if !wasAtBottom && hasAnchor {
 		m.restoreScrollAnchor(anchor)
+	}
+	if m.SelectedItemID != "" {
+		m.ensureSelectedItemVisible()
 	}
 }
 
@@ -306,7 +314,7 @@ func (m *OutputBoxCompModel) ensureGeneration(turnID, generationID string) error
 }
 
 func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset int) {
-	rendered, err := RenderTranscript(m.Transcript.Snapshot(), max(1, m.Viewport.Width))
+	rendered, err := renderTranscriptWithState(m.Transcript.Snapshot(), max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, m.CollapsedItems)
 	if err != nil {
 		return
 	}
@@ -424,9 +432,104 @@ func phaseNotice(event *agent.Event) string {
 }
 
 func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
+	if key, ok := msg.(tea.KeyMsg); ok {
+		if key.Type == tea.KeyRunes && len(key.Runes) == 1 {
+			switch key.Runes[0] {
+			case 'j':
+				m.moveSelection(1)
+				return *m, nil
+			case 'k':
+				m.moveSelection(-1)
+				return *m, nil
+			}
+		}
+		if key.Type == tea.KeyEnter {
+			m.toggleSelectedItem()
+			return *m, nil
+		}
+	}
 	var cmd tea.Cmd
 	m.Viewport, cmd = m.Viewport.Update(msg)
 	return *m, cmd
+}
+
+func (m *OutputBoxCompModel) moveSelection(direction int) {
+	var selectable []string
+	for _, item := range m.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindReasoning || item.Kind == transcript.KindToolInvocation {
+			selectable = append(selectable, string(item.ID))
+		}
+	}
+	if len(selectable) == 0 {
+		m.SelectedItemID = ""
+		return
+	}
+	index := -1
+	for candidateIndex, itemID := range selectable {
+		if itemID == m.SelectedItemID {
+			index = candidateIndex
+			break
+		}
+	}
+	if index < 0 {
+		if direction > 0 {
+			index = 0
+		} else {
+			index = len(selectable) - 1
+		}
+	} else {
+		index = min(max(0, index+direction), len(selectable)-1)
+	}
+	if m.SelectedItemID != selectable[index] {
+		m.SelectedItemID = selectable[index]
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		m.ensureSelectedItemVisible()
+	}
+}
+
+func (m *OutputBoxCompModel) toggleSelectedItem() {
+	if m.SelectedItemID == "" {
+		return
+	}
+	for _, item := range m.Transcript.Snapshot().Items {
+		if string(item.ID) != m.SelectedItemID {
+			continue
+		}
+		switch item.Kind {
+		case transcript.KindReasoning:
+			if m.CollapsedItems[m.SelectedItemID] {
+				delete(m.CollapsedItems, m.SelectedItemID)
+			} else {
+				m.CollapsedItems[m.SelectedItemID] = true
+			}
+		case transcript.KindToolInvocation:
+			m.ExpandedItems[m.SelectedItemID] = !m.ExpandedItems[m.SelectedItemID]
+		default:
+			return
+		}
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		m.ensureSelectedItemVisible()
+		return
+	}
+}
+
+func (m *OutputBoxCompModel) ensureSelectedItemVisible() {
+	span, exists := m.ItemRows[m.SelectedItemID]
+	if !exists {
+		return
+	}
+	height := max(1, m.Viewport.Height)
+	top := m.Viewport.YOffset
+	bottom := top + height
+	if span.Start < top {
+		m.Viewport.SetYOffset(span.Start)
+	} else if span.End > bottom {
+		offset := span.End - height
+		if span.End-span.Start > height {
+			offset = span.Start
+		}
+		m.Viewport.SetYOffset(offset)
+	}
 }
 
 func (m OutputBoxCompModel) View() string {
