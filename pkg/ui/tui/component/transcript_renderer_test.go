@@ -47,11 +47,11 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	want := "> question\n\nThinking: thinking\n\nanswer\n\n[Executing tool: read_file; call ID: call-1]\n\n[Conversation compacted]"
+	want := "> question\n\nThinking: thinking\n\nanswer\n\n[Tool succeeded: read_file; call ID: call-1]\n\n[Conversation compacted]"
 	if visible != want {
 		t.Fatalf("rendered text = %q, want %q", visible, want)
 	}
-	if !strings.Contains(rendered.Content, "\x1b[37mThinking: ") || !strings.Contains(rendered.Content, "\x1b[93m[Executing tool:") {
+	if !strings.Contains(rendered.Content, "\x1b[37mThinking: ") || !strings.Contains(rendered.Content, "\x1b[93m[Tool succeeded:") {
 		t.Fatalf("renderer-owned styles missing: %q", rendered.Content)
 	}
 	if strings.Contains(rendered.Content, "file contents") {
