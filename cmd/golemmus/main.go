@@ -5,13 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 
-	"github.com/chzyer/readline"
 	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -33,19 +30,6 @@ func main() {
 		Use:   "golemmus",
 		Short: "Golemmus is an interactive LLM conversation agent",
 		Long:  `A fast and flexible terminal agent linking multiple LLM providers seamlessly.`,
-	}
-
-	var runCmd = &cobra.Command{
-		Use:   "run [message]",
-		Short: "Start the conversation agent terminal",
-		Long:  `Boot up the conversational terminal. If an argument is provided, it serves as the initial prompt message.`,
-		Run: func(cmd *cobra.Command, args []string) {
-			firstMessage := ""
-			if len(args) > 0 {
-				firstMessage = args[0]
-			}
-			runAgentCommand(firstMessage)
-		},
 	}
 
 	var systemPrompt string
@@ -72,7 +56,6 @@ func main() {
 		},
 	}
 
-	rootCmd.AddCommand(runCmd)
 	rootCmd.AddCommand(tuiCmd)
 	rootCmd.AddCommand(configCmd)
 
@@ -118,18 +101,6 @@ func runTUICommand(firstMessage, systemPrompt string) {
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
-}
-
-func runAgentCommand(firstMessage string) {
-	l := slog.Default()
-	a, firstMessage, err := setupAgent(firstMessage, l, true)
-	if err != nil {
-		l.Error(err.Error())
-		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
-		os.Exit(1)
-	}
-	go a.Run()
-	runTerminal(a, l, firstMessage)
 }
 
 func setupAgent(firstMessage string, l *slog.Logger, promptForModel bool) (*agent.Agent, string, error) {
@@ -253,149 +224,4 @@ func finishTerminalEvent(receiving *atomic.Bool, event *agent.Event) bool {
 	}
 	receiving.Store(false)
 	return true
-}
-
-func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
-	defer a.Exit()
-	fmt.Println("Enter your message (type 'exit' or 'quit' to quit):")
-
-	rl, err := readline.New("> ")
-	if err != nil {
-		l.Error(err.Error())
-		os.Exit(1)
-	}
-	defer rl.Close()
-
-	// Capture interrupt signals
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-	// Keep track of whether we are waiting for / receiving agent output
-	var receiving atomic.Bool
-
-	// Wait for interrupts in a separate goroutine
-	go func() {
-		for range sigCh {
-			if receiving.Load() {
-				// While communicating with LLM, interrupt just stops the generation
-				a.Terminate()
-			}
-			// When not receiving, we let readline handle the Ctrl+C
-			// naturally (it will return readline.ErrInterrupt).
-		}
-	}()
-
-	prevType, prevHasOutput := agent.EventTypeNeutral, false
-
-	// Main loop
-	for {
-		// Get request
-		var text string
-		var err error
-
-		if firstMsg != "" {
-			text = firstMsg
-			fmt.Printf("> %s\n\n", firstMsg)
-			firstMsg = "" // Clear firstMsg after sending it once
-		} else {
-			text, err = rl.Readline()
-			if err != nil {
-				if err == readline.ErrInterrupt || err.Error() == "EOF" {
-					break // Graceful exit on Ctrl+C or Ctrl+D
-				}
-				l.Error(err.Error())
-				os.Exit(1)
-			}
-
-			if text == "exit" || text == "quit" {
-				break
-			}
-			if text == "" {
-				continue
-			}
-		}
-
-		// Implement specific terminal commands
-		if text == "/model" {
-			err := a.SelectModelUI(os.Stdout, func(prompt string) (agent.Readline, error) {
-				return readline.New(prompt)
-			})
-			if err != nil {
-				l.Error("Model selection error", "error", err)
-			}
-			continue
-		}
-
-		receiving.Store(true)
-		if err := a.Send(&agent.Request{Content: text}); err != nil {
-			receiving.Store(false)
-			l.Error("Error sending request", "error", err)
-			fmt.Printf("\n\033[31m[Error sending request: %s]\033[0m\n", err)
-			continue
-		}
-
-		for {
-			// Wait and output the responses
-			o, err := a.Receive()
-			if err != nil {
-				// log the error and show some output to the user, but continue the loop to allow for further input.
-				l.Error(err.Error())
-				fmt.Printf("\n\033[31m[Error receiving response: %s]\033[0m\n", err.Error())
-				continue
-			}
-
-			// Add separation between different types of output, but only if there was previous output.
-			if prevType != o.Type && prevHasOutput {
-				fmt.Print("\n\n") // Add a newline to separate different types of output
-				//fmt.Printf("Switching output type from %s to %s", prevType, o.Type)
-				prevHasOutput = false
-			}
-			prevType = o.Type
-
-			phaseLine := formatTerminalPhase(o)
-			if phaseLine != "" {
-				fmt.Printf("\n%s\n", phaseLine)
-				prevHasOutput = false
-			}
-			terminalFailure := o.End && (o.Phase == agent.TurnPhaseFailed || o.Phase == agent.TurnPhaseCanceled)
-
-			if !terminalFailure {
-				switch o.Type {
-				case agent.EventTypeReasoning:
-					// Do not print empty / filler reasoning output if there was no previous output
-					// Note: for other output types, we may show animations of thinking if any character
-					// is received at all.
-					if prevHasOutput || (o.Content != "" && o.Content != "\n") {
-						if !prevHasOutput {
-							fmt.Printf("\033[37mThinking: ")
-						}
-						fmt.Printf("\033[38;5;245m%s\033[0m", o.Content)
-						prevHasOutput = true
-					}
-				case agent.EventTypeToolCallRequest:
-					// Ignore tool request calls in the output, as they are handled internally.
-					// TODO: log them if needed for debugging.
-				case agent.EventTypeToolCallResponse:
-					fmt.Printf("\033[93m%s\033[0m", o.Content)
-					if !prevHasOutput {
-						prevHasOutput = true
-					}
-				case agent.EventTypeError:
-					fmt.Printf("\n\033[31m%s\033[0m\n", o.Content)
-					prevHasOutput = true
-				default:
-					fmt.Print(o.Content)
-					if !prevHasOutput {
-						prevHasOutput = true
-					}
-				}
-			}
-			if finishTerminalEvent(&receiving, o) {
-				// Only unlock after the full output has been printed
-				// to avoid interleaving with user input.
-				fmt.Print("\n\n")
-				break
-			}
-		}
-	}
 }
