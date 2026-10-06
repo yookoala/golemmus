@@ -18,6 +18,24 @@ type Tool interface {
 	Use(ctx context.Context, input string) (any, error)
 }
 
+// SuccessResponse represents a successful execution result.
+type SuccessResponse struct {
+	Message string `json:"message"`
+}
+
+// String implements the fmt.Stringer interface for SuccessResponse.
+func (response SuccessResponse) String() string {
+	return response.Message
+}
+
+// MarshalJSON implements the json.Marshaler interface for SuccessResponse.
+func (response SuccessResponse) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	}{Status: "success", Message: response.Message})
+}
+
 type ErrorResponse struct {
 	Message string `json:"error"`
 }
