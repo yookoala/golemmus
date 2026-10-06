@@ -95,6 +95,59 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 	}
 }
 
+func TestRenderTranscriptWrapsWideUnicodeAndMultilineText(t *testing.T) {
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "界界界\nxy"); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := RenderTranscript(model.Snapshot(), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for row, line := range strings.Split(rendered.Content, "\n") {
+		if width := ansi.StringWidth(line); width > 4 {
+			t.Errorf("rendered row %d width = %d: %q", row, width, line)
+		}
+	}
+	if got := strings.ReplaceAll(ansi.Strip(rendered.Content), "\n", ""); got != ">界界界xy" {
+		t.Fatalf("wide/multiline content = %q", got)
+	}
+	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 0, End: 4}); got != want {
+		t.Fatalf("multiline prompt span = %+v, want %+v", got, want)
+	}
+}
+
+func TestRenderTranscriptOmitsEmptyItemsAndHandlesEmptySnapshot(t *testing.T) {
+	model := transcript.New()
+	if err := model.AddUserMessage("empty-prompt", "turn-1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("empty-answer", "turn-1", "generation-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishGeneration("turn-1", "generation-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := RenderTranscript(model.Snapshot(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rendered.Content != "" || len(rendered.ItemRows) != 0 {
+		t.Fatalf("empty items rendered content/spans: %q / %+v", rendered.Content, rendered.ItemRows)
+	}
+
+	empty, err := RenderTranscript(transcript.New().Snapshot(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Content != "" || len(empty.ItemRows) != 0 {
+		t.Fatalf("empty snapshot rendered content/spans: %q / %+v", empty.Content, empty.ItemRows)
+	}
+}
+
 func TestRenderTranscriptEscapesUntrustedTerminalSequencesAndDoesNotMutate(t *testing.T) {
 	model := transcript.New()
 	unsafeText := "safe\x1b[31mred\x1b[0m\x1b]52;c;clipboard\a end"
