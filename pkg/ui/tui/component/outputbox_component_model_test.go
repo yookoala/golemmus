@@ -1,9 +1,11 @@
 package component
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -109,6 +111,74 @@ func TestOutputBoxResizePreservesManualScrollItemAndRelativeRow(t *testing.T) {
 	wantOffset := after.Start + 1
 	if model.Viewport.YOffset != wantOffset {
 		t.Fatalf("resize moved viewport away from item row: offset=%d want=%d item=%+v", model.Viewport.YOffset, wantOffset, after)
+	}
+}
+
+func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "private reasoning"})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateSucceeded})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, State: agent.ToolCallStateStarted},
+	})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeOperation,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Result: "file contents", State: agent.ToolCallStateSucceeded},
+	})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseCompleted, End: true})
+	before := model.Transcript.Snapshot()
+
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if model.SelectedItemID != "reasoning" {
+		t.Fatalf("first selection = %q, want reasoning", model.SelectedItemID)
+	}
+	if !strings.Contains(ansi.Strip(model.Content), "* Thinking: private reasoning") {
+		t.Fatalf("selected reasoning is not visibly marked: %q", ansi.Strip(model.Content))
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(ansi.Strip(model.Content), "Thinking: [collapsed]") {
+		t.Fatalf("reasoning did not collapse: %q", ansi.Strip(model.Content))
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if model.SelectedItemID != "tool-2" {
+		t.Fatalf("second selection = %q, want tool item tool-2", model.SelectedItemID)
+	}
+	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
+		t.Fatalf("tool details should be collapsed initially: %q", model.Content)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	visible := ansi.Strip(model.Content)
+	if !strings.Contains(visible, `{"path":"a.txt"}`) || !strings.Contains(visible, "file contents") {
+		t.Fatalf("expanded tool details missing: %q", visible)
+	}
+	if got := model.Transcript.Snapshot(); !reflect.DeepEqual(got, before) {
+		t.Fatal("selection/expansion mutated transcript data")
+	}
+}
+
+func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(30, 8)
+	model.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	selectedID := model.SelectedItemID
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: strings.Repeat("answer ", 20)})
+	model.SetSize(12, 8)
+	if model.SelectedItemID != selectedID || model.ItemRows[string(selectedID)].End <= model.ItemRows[string(selectedID)].Start {
+		t.Fatalf("selection did not survive updates: selected=%q rows=%+v", model.SelectedItemID, model.ItemRows)
+	}
+}
+
+func TestOutputBoxNavigationHandlesEmptyTranscript(t *testing.T) {
+	model := NewOutputBoxModel()
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if model.SelectedItemID != "" {
+		t.Fatalf("empty transcript selected %q", model.SelectedItemID)
 	}
 }
 

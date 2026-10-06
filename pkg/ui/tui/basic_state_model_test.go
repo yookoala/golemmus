@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -187,6 +188,25 @@ func TestBasicStateModelSubmitAndEndEvent(t *testing.T) {
 	}
 	if !strings.Contains(model.OutputBox.Content, "done") {
 		t.Fatalf("expected agent event in output, got %q", model.OutputBox.Content)
+	}
+}
+
+func TestOutputFocusEnterDoesNotSubmitPrompt(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Focus = FocusOutputBox
+	model.OutputBox.Focused = true
+	model.OutputBox.AppendUserMessage("existing transcript")
+	before := model.OutputBox.Transcript.Snapshot()
+
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if cmd != nil || len(client.requests) != 0 {
+		t.Fatalf("Enter in output focus submitted a prompt: cmd=%v requests=%+v", cmd, client.requests)
+	}
+	if !reflect.DeepEqual(model.OutputBox.Transcript.Snapshot(), before) {
+		t.Fatal("output-focused Enter changed the transcript")
 	}
 }
 
