@@ -67,5 +67,5 @@ func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	if _, err = file.WriteString(text); err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error appending file: %s", err)}
 	}
-	return "", nil
+	return SuccessResponse{Message: "file appended"}, nil
 }

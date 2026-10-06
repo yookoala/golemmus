@@ -79,5 +79,5 @@ func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error writing file: %s", err)}
 	}
-	return "", nil
+	return SuccessResponse{Message: "file created"}, nil
 }
