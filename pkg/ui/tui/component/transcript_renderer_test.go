@@ -247,3 +247,36 @@ func TestRenderTranscriptRejectsInvalidWidthOrSnapshot(t *testing.T) {
 		t.Fatal("expected snapshot without required versioned data to be rejected")
 	}
 }
+
+func TestRenderTranscriptShowsExplicitToolLifecycleStates(t *testing.T) {
+	snapshot := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns:   []transcript.Turn{{ID: "turn-1", State: transcript.StateRunning}},
+		Generations: []transcript.Generation{{
+			ID: "generation-1", TurnID: "turn-1", State: transcript.StateSucceeded,
+		}},
+		Items: []transcript.Item{
+			{ID: "running", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateRunning, Tool: &transcript.ToolInvocation{CallID: "call-running", Name: "read_file"}},
+			{ID: "succeeded", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateSucceeded, Tool: &transcript.ToolInvocation{CallID: "call-succeeded", Name: "read_file"}},
+			{ID: "failed", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateFailed, Tool: &transcript.ToolInvocation{CallID: "call-failed", Name: "read_file", Error: "permission denied"}},
+			{ID: "canceled", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateCanceled, Tool: &transcript.ToolInvocation{CallID: "call-canceled", Name: "read_file"}},
+			{ID: "incomplete", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateIncomplete, Tool: &transcript.ToolInvocation{CallID: "call-incomplete", Name: "read_file"}},
+		},
+	}
+	rendered, err := RenderTranscript(snapshot, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := ansi.Strip(rendered.Content)
+	for _, expected := range []string{
+		"[Running tool: read_file; call ID: call-running]",
+		"[Tool succeeded: read_file; call ID: call-succeeded]",
+		"[Tool read_file failed; call ID: call-failed: permission denied]",
+		"[Tool read_file canceled; call ID: call-canceled]",
+		"[Tool read_file incomplete; call ID: call-incomplete]",
+	} {
+		if !strings.Contains(visible, expected) {
+			t.Errorf("render missing tool state %q: %q", expected, visible)
+		}
+	}
+}
