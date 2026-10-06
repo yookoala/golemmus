@@ -288,3 +288,20 @@ func TestRestoreRejectsInvalidSnapshot(t *testing.T) {
 		t.Fatal("expected malformed tool item without payload to be rejected")
 	}
 }
+
+func TestRestoreRejectsTerminalTextInActiveGeneration(t *testing.T) {
+	invalid := Snapshot{
+		Version: SnapshotVersion,
+		Turns:   []Turn{{ID: "turn-1", State: StateRunning}},
+		Generations: []Generation{{
+			ID: "generation-1", TurnID: "turn-1", State: StateRunning,
+		}},
+		Items: []Item{{
+			ID: "answer", TurnID: "turn-1", GenerationID: "generation-1",
+			Kind: KindAssistantText, State: StateSucceeded, Text: "answer",
+		}},
+	}
+	if _, err := Restore(invalid); err == nil {
+		t.Fatal("expected terminal text attached to an active generation to be rejected")
+	}
+}
