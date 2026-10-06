@@ -332,12 +332,26 @@ func BenchmarkRenderTranscriptStreaming(b *testing.B) {
 			for index := range chunks {
 				chunks[index] = fmt.Sprintf(" next small chunk %d", index)
 			}
-			b.ResetTimer()
-			for index := 0; index < b.N; index++ {
-				snapshot.Items[answerIndex].Text = baseAnswer + chunks[index%len(chunks)]
-				if _, err := renderTranscriptWithState(snapshot, width, "stream-answer", expandedItems, nil); err != nil {
-					b.Fatal(err)
-				}
+			for _, cacheMode := range []string{"uncached", "cached"} {
+				b.Run(cacheMode, func(b *testing.B) {
+					var cache *transcriptRenderCache
+					if cacheMode == "cached" {
+						cache = &transcriptRenderCache{}
+					}
+					b.ResetTimer()
+					for index := 0; index < b.N; index++ {
+						snapshot.Items[answerIndex].Text = baseAnswer + chunks[index%len(chunks)]
+						var err error
+						if cache == nil {
+							_, err = renderTranscriptWithState(snapshot, width, "stream-answer", expandedItems, nil)
+						} else {
+							_, err = renderTranscriptWithCache(snapshot, width, "stream-answer", expandedItems, nil, cache)
+						}
+						if err != nil {
+							b.Fatal(err)
+						}
+					}
+				})
 			}
 		})
 	}
