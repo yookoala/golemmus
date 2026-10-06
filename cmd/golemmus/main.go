@@ -48,6 +48,7 @@ func main() {
 		},
 	}
 
+	var systemPrompt string
 	var tuiCmd = &cobra.Command{
 		Use:   "tui [message]",
 		Short: "Start the conversation agent TUI",
@@ -57,9 +58,10 @@ func main() {
 			if len(args) > 0 {
 				firstMessage = strings.Join(args, " ")
 			}
-			runTUICommand(firstMessage)
+			runTUICommand(firstMessage, systemPrompt)
 		},
 	}
+	tuiCmd.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
 
 	var configCmd = &cobra.Command{
 		Use:   "config",
@@ -97,7 +99,7 @@ func configureFileLogger() (*os.File, error) {
 	return file, nil
 }
 
-func runTUICommand(firstMessage string) {
+func runTUICommand(firstMessage, systemPrompt string) {
 	l := slog.Default()
 	a, firstMessage, err := setupAgent(firstMessage, l, false)
 	if err != nil {
@@ -105,6 +107,7 @@ func runTUICommand(firstMessage string) {
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
 	}
+	agent.WithSystemPrompt(systemPrompt)(a)
 	go a.Run()
 	defer func() {
 		a.Terminate()
