@@ -84,7 +84,7 @@ func configureFileLogger() (*os.File, error) {
 
 func runTUICommand(firstMessage, systemPrompt string) {
 	l := slog.Default()
-	a, firstMessage, err := setupAgent(firstMessage, l, false)
+	a, firstMessage, err := setupAgent(firstMessage, l)
 	if err != nil {
 		l.Error("Agent initialization failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
@@ -103,7 +103,7 @@ func runTUICommand(firstMessage, systemPrompt string) {
 	}
 }
 
-func setupAgent(firstMessage string, l *slog.Logger, promptForModel bool) (*agent.Agent, string, error) {
+func setupAgent(firstMessage string, l *slog.Logger) (*agent.Agent, string, error) {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
@@ -178,9 +178,6 @@ func setupAgent(firstMessage string, l *slog.Logger, promptForModel bool) (*agen
 		lastSelection, _ := database.GetLastChoice("model")
 		if lastSelection != nil {
 			a.RestoreLastModel()
-		} else if promptForModel && firstMessage == "" {
-			// First run without cli prompt - Prompt the user right away
-			firstMessage = "/model"
 		}
 	}
 	return a, firstMessage, nil
