@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
@@ -34,6 +35,7 @@ type BasicStateModel struct {
 	TurnDetail            string
 	LastActivity          time.Time
 	StopConfirmationUntil time.Time
+	ActiveTurnID          string
 	ModelSelectorVisible  bool
 	ModelSelectorLoading  bool
 }
@@ -60,7 +62,8 @@ type agentEventMsg struct {
 }
 
 type agentSendResultMsg struct {
-	err error
+	turnID string
+	err    error
 }
 
 type modelDiscoveryMsg struct {
@@ -193,7 +196,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Sidebar.Active = false
 			m.Sidebar.Status = "Failed"
 			m.Sidebar.APIStatus = "Agent event channel failed"
-			m.OutputBox.AppendError(msg.err)
+			m.OutputBox.AppendErrorForTurn(m.ActiveTurnID, msg.err)
 			return m, nil
 		}
 		if msg.event == nil {
@@ -212,7 +215,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.StopConfirmationUntil = time.Time{}
 		}
 		m.updateTurnStatus(time.Now())
-		m.OutputBox.AppendEvent(msg.event)
+		if err := m.OutputBox.AppendEvent(msg.event); err != nil {
+			m.OutputBox.AppendErrorForTurn(msg.event.TurnID, err)
+		}
+		if msg.event.End && m.ActiveTurnID == msg.event.TurnID {
+			m.ActiveTurnID = ""
+		}
 		if m.Agent != nil {
 			return m, waitForAgentEvent(m.Agent)
 		}
@@ -224,7 +232,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Sidebar.Active = false
 			m.Sidebar.Status = "Failed"
 			m.Sidebar.APIStatus = "Request could not be sent"
-			m.OutputBox.AppendError(msg.err)
+			m.OutputBox.AppendErrorForTurn(msg.turnID, msg.err)
 			return m, nil
 		}
 		if m.Receiving {
@@ -386,24 +394,35 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 			m.OutputBox.AppendError(errors.New("agent is not configured"))
 			return m, nil
 		}
+		turnID := uuid.NewString()
+		if err := m.OutputBox.BeginTurn(turnID); err != nil {
+			m.OutputBox.AppendError(err)
+			return m, nil
+		}
+		m.ActiveTurnID = turnID
 		m.InputBox.SetValue("")
 		m.Receiving = true
 		m.TurnPhase = agent.TurnPhaseCompacting
 		m.TurnDetail = string(agent.CompactionStagePriorContext)
 		m.updateTurnStatus(time.Now())
-		return m, sendAgentRequest(m.Agent, "", agent.RequestKindCompact)
+		return m, sendAgentRequest(m.Agent, &agent.Request{Kind: agent.RequestKindCompact, TurnID: turnID})
 	}
 	if m.Agent == nil {
 		m.OutputBox.AppendError(errors.New("agent is not configured"))
 		return m, nil
 	}
 
-	m.OutputBox.AppendUserMessage(content)
+	turnID := uuid.NewString()
+	if err := m.OutputBox.AppendUserMessageForTurn("user:"+turnID, turnID, content); err != nil {
+		m.OutputBox.AppendError(err)
+		return m, nil
+	}
+	m.ActiveTurnID = turnID
 	m.InputBox.SetValue("")
 	m.Receiving = true
 	m.TurnPhase = agent.TurnPhaseConnecting
 	m.updateTurnStatus(m.LastActivity)
-	return m, sendAgentRequest(m.Agent, content)
+	return m, sendAgentRequest(m.Agent, &agent.Request{Content: content, TurnID: turnID})
 }
 
 func activityTick() tea.Cmd {
@@ -467,13 +486,9 @@ func waitForAgentEvent(agentClient AgentClient) tea.Cmd {
 	}
 }
 
-func sendAgentRequest(agentClient AgentClient, content string, kind ...agent.RequestKind) tea.Cmd {
+func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	return func() tea.Msg {
-		request := &agent.Request{Content: content}
-		if len(kind) > 0 {
-			request.Kind = kind[0]
-		}
-		return agentSendResultMsg{err: agentClient.Send(request)}
+		return agentSendResultMsg{turnID: request.TurnID, err: agentClient.Send(request)}
 	}
 }
 

@@ -88,8 +88,21 @@ func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text string) e
 	if err := t.validateNewIDs(itemID, turnID); err != nil {
 		return err
 	}
-	t.turns[turnID] = Turn{ID: turnID, State: StateRunning}
+	if err := t.StartTurn(turnID); err != nil {
+		return err
+	}
 	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text})
+	return nil
+}
+
+func (t *Transcript) StartTurn(turnID TurnID) error {
+	if turnID == "" {
+		return errors.New("turn ID cannot be empty")
+	}
+	if _, exists := t.turns[turnID]; exists {
+		return fmt.Errorf("turn ID %q already exists", turnID)
+	}
+	t.turns[turnID] = Turn{ID: turnID, State: StateRunning}
 	return nil
 }
 
@@ -191,10 +204,17 @@ func (t *Transcript) FinishTool(itemID ItemID, result, toolError string, outcome
 }
 
 func (t *Transcript) AddNotice(itemID ItemID, turnID TurnID, text string) error {
+	return t.AddNoticeWithState(itemID, turnID, text, StateSucceeded)
+}
+
+func (t *Transcript) AddNoticeWithState(itemID ItemID, turnID TurnID, text string, state State) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
-	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: StateSucceeded, Text: text})
+	if !isTerminalState(state) {
+		return fmt.Errorf("state %q is not a terminal outcome", state)
+	}
+	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: state, Text: text})
 	return nil
 }
 
@@ -345,9 +365,13 @@ func (s Snapshot) Validate() error {
 			}
 		}
 		switch item.Kind {
-		case KindUserMessage, KindNotice:
+		case KindUserMessage:
 			if item.GenerationID != "" || item.Tool != nil || item.State != StateSucceeded {
 				return fmt.Errorf("invalid %q item %q", item.Kind, item.ID)
+			}
+		case KindNotice:
+			if item.GenerationID != "" || item.Tool != nil || !isTerminalState(item.State) {
+				return fmt.Errorf("invalid notice item %q", item.ID)
 			}
 		case KindAssistantText, KindReasoning:
 			if item.GenerationID == "" || item.Tool != nil || item.State == StateRunning {
