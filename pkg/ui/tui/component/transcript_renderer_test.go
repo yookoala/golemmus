@@ -406,6 +406,12 @@ func TestTranscriptRenderCacheMatchesUncachedOutputAfterUpdates(t *testing.T) {
 	snapshot := model.Snapshot()
 	check(snapshot, 24, "", map[string]bool{"tool": true}, nil)
 
+	promptText := snapshot.Items[0].Text
+	snapshot.Items[0].Text = "\x1b[31m"
+	check(snapshot, 24, "", map[string]bool{"tool": true}, nil)
+	snapshot.Items[0].Text = promptText
+	check(snapshot, 24, "", map[string]bool{"tool": true}, nil)
+
 	snapshot.Items[0].Text = "updated prompt with wrapping"
 	check(snapshot, 24, "", map[string]bool{"tool": true}, nil)
 
