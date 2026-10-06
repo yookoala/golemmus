@@ -6,6 +6,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
@@ -23,6 +24,47 @@ func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
 	}
 	if strings.Contains(model.Content, "hidden") {
 		t.Fatalf("tool call request should not be rendered: %q", model.Content)
+	}
+}
+
+func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(80, 12)
+	model.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking "})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "carefully"})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "answer"})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateSucceeded})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, State: agent.ToolCallStateStarted},
+	})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeOperation,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Result: "file contents", State: agent.ToolCallStateSucceeded},
+	})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseCompleted, End: true})
+
+	snapshot := model.Transcript.Snapshot()
+	if len(snapshot.Items) != 4 {
+		t.Fatalf("transcript items = %+v", snapshot.Items)
+	}
+	if snapshot.Items[0].Kind != transcript.KindUserMessage || snapshot.Items[0].Text != "question" {
+		t.Fatalf("prompt item = %+v", snapshot.Items[0])
+	}
+	if snapshot.Items[1].Kind != transcript.KindReasoning || snapshot.Items[1].Text != "thinking carefully" || snapshot.Items[1].State != transcript.StateSucceeded {
+		t.Fatalf("reasoning item = %+v", snapshot.Items[1])
+	}
+	if snapshot.Items[2].Kind != transcript.KindAssistantText || snapshot.Items[2].Text != "answer" || snapshot.Items[2].State != transcript.StateSucceeded {
+		t.Fatalf("assistant item = %+v", snapshot.Items[2])
+	}
+	toolItem := snapshot.Items[3]
+	if toolItem.Kind != transcript.KindToolInvocation || toolItem.Tool.Arguments != `{"path":"a.txt"}` || toolItem.Tool.Result != "file contents" || toolItem.State != transcript.StateSucceeded {
+		t.Fatalf("tool item = %+v", toolItem)
+	}
+	if model.Content != model.TranscriptContent() {
+		t.Fatalf("Content is not the derived transcript rendering: %q / %q", model.Content, model.TranscriptContent())
 	}
 }
 
