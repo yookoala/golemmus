@@ -201,6 +201,42 @@ func TestRenderTranscriptSanitizesFailedToolMetadataAndControlBytes(t *testing.T
 			t.Errorf("untrusted terminal sequence %q survived rendering: %q", forbidden, rendered.Content)
 		}
 	}
+	if !strings.Contains(ansi.Strip(rendered.Content), "[Tool read_file failed; call ID: call: failure]") {
+		t.Fatalf("safe failed-tool details were lost: %q", rendered.Content)
+	}
+}
+
+func TestRenderTranscriptRemovesTabsAndOmitsSanitizedEmptyText(t *testing.T) {
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "left\tright"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("empty-answer", "turn-1", "generation-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("empty-answer", "\x1b[31m\x1b[0m"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishGeneration("turn-1", "generation-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderTranscript(model.Snapshot(), 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rendered.Content, "\t") {
+		t.Fatalf("tab survived rendering: %q", rendered.Content)
+	}
+	if strings.Contains(rendered.Content, "\x1b[31m\x1b[0m") || len(rendered.ItemRows) != 1 {
+		t.Fatalf("sanitized-empty text was rendered or assigned a span: %+v / %q", rendered.ItemRows, rendered.Content)
+	}
+	if rendered.Content != "> leftright" {
+		t.Fatalf("sanitized prompt = %q", rendered.Content)
+	}
 }
 
 func TestRenderTranscriptRejectsInvalidWidthOrSnapshot(t *testing.T) {
