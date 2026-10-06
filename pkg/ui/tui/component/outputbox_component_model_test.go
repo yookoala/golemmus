@@ -130,10 +130,11 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseCompleted, End: true})
 	before := model.Transcript.Snapshot()
+	reasoningID := string(before.Items[1].ID)
 
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if model.SelectedItemID != "reasoning" {
-		t.Fatalf("first selection = %q, want reasoning", model.SelectedItemID)
+	if model.SelectedItemID != reasoningID {
+		t.Fatalf("first selection = %q, want reasoning item %q", model.SelectedItemID, reasoningID)
 	}
 	if !strings.Contains(ansi.Strip(model.Content), "* Thinking: private reasoning") {
 		t.Fatalf("selected reasoning is not visibly marked: %q", ansi.Strip(model.Content))
@@ -143,8 +144,9 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 		t.Fatalf("reasoning did not collapse: %q", ansi.Strip(model.Content))
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if model.SelectedItemID != "tool-2" {
-		t.Fatalf("second selection = %q, want tool item tool-2", model.SelectedItemID)
+	toolID := string(before.Items[2].ID)
+	if model.SelectedItemID != toolID {
+		t.Fatalf("second selection = %q, want tool item %q", model.SelectedItemID, toolID)
 	}
 	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
 		t.Fatalf("tool details should be collapsed initially: %q", model.Content)
