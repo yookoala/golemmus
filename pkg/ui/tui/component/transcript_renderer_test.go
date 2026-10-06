@@ -342,3 +342,66 @@ func BenchmarkRenderTranscriptStreaming(b *testing.B) {
 		})
 	}
 }
+
+func TestTranscriptRenderCacheMatchesUncachedOutputAfterUpdates(t *testing.T) {
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("reasoning", "turn-1", "generation-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("reasoning", "inspect the files"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("answer", "turn-1", "generation-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("answer", "initial answer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"file.go"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishTool("tool", "first result\nsecond result", "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishGeneration("turn-1", "generation-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := &transcriptRenderCache{}
+	check := func(snapshot transcript.Snapshot, width int, selected string, expanded, collapsed map[string]bool) {
+		t.Helper()
+		cached, err := renderTranscriptWithCache(snapshot, width, selected, expanded, collapsed, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uncached, err := renderTranscriptWithState(snapshot, width, selected, expanded, collapsed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(cached, uncached) {
+			t.Fatalf("cached render differs from uncached render:\ncached:   %+v\nuncached: %+v", cached, uncached)
+		}
+	}
+
+	snapshot := model.Snapshot()
+	check(snapshot, 24, "", map[string]bool{"tool": true}, nil)
+
+	snapshot.Items[0].Text = "updated prompt with wrapping"
+	check(snapshot, 24, "", map[string]bool{"tool": true}, nil)
+
+	snapshot.Items[1].Text = "reasoning updated"
+	check(snapshot, 24, "reasoning", map[string]bool{"tool": true}, nil)
+	check(snapshot, 17, "reasoning", map[string]bool{"tool": true}, nil)
+	check(snapshot, 17, "reasoning", map[string]bool{"tool": false}, map[string]bool{"reasoning": true})
+
+	snapshot.Items[3].Tool.Result = "replacement result\nwith more output"
+	snapshot.Items[3].Tool.Error = "read failed"
+	snapshot.Items[3].State = transcript.StateFailed
+	check(snapshot, 17, "tool", map[string]bool{"tool": true}, map[string]bool{"reasoning": true})
+}
