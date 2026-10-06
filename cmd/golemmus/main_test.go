@@ -1,11 +1,67 @@
 package main
 
 import (
+	"encoding/json"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 )
+
+func TestFileLoggerAppendsToPrivateLog(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	for _, message := range []string{"first failure", "second failure"} {
+		file, err := configureFileLogger()
+		if err != nil {
+			t.Fatal(err)
+		}
+		slog.Error(message, "tool", "read_file")
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(home, ".local", "share", "golemmus", "golemmus.log")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected append-only logging, got %q", data)
+	}
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry["level"] != "ERROR" || entry["tool"] != "read_file" {
+			t.Fatalf("invalid log entry: %s", line)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("log permissions = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestFileLoggerReportsDirectoryFailure(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, ".local"), []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := configureFileLogger(); err == nil {
+		file.Close()
+		t.Fatal("expected a log directory error")
+	}
+}
 
 func TestFormatTerminalPhase(t *testing.T) {
 	tests := []struct {

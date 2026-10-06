@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -23,6 +22,13 @@ import (
 )
 
 func main() {
+	logFile, err := configureFileLogger()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error initializing file logging: %v\n", err)
+		os.Exit(1)
+	}
+	defer logFile.Close()
+
 	var rootCmd = &cobra.Command{
 		Use:   "golemmus",
 		Short: "Golemmus is an interactive LLM conversation agent",
@@ -74,9 +80,28 @@ func main() {
 	}
 }
 
-func runTUICommand(firstMessage string) {
-	a, _, firstMessage, err := setupAgent(firstMessage, os.Stderr, false)
+func configureFileLogger() (*os.File, error) {
+	home, err := os.UserHomeDir()
 	if err != nil {
+		return nil, err
+	}
+	directory := filepath.Join(home, ".local", "share", "golemmus")
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return nil, fmt.Errorf("create log directory: %w", err)
+	}
+	file, err := os.OpenFile(filepath.Join(directory, "golemmus.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open log file: %w", err)
+	}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(file, nil)))
+	return file, nil
+}
+
+func runTUICommand(firstMessage string) {
+	l := slog.Default()
+	a, firstMessage, err := setupAgent(firstMessage, l, false)
+	if err != nil {
+		l.Error("Agent initialization failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
 	}
@@ -86,25 +111,25 @@ func runTUICommand(firstMessage string) {
 		_ = a.Exit()
 	}()
 	if err := tui.Run(firstMessage, a); err != nil {
+		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
 }
 
 func runAgentCommand(firstMessage string) {
-	a, l, firstMessage, err := setupAgent(firstMessage, os.Stdout, true)
+	l := slog.Default()
+	a, firstMessage, err := setupAgent(firstMessage, l, true)
 	if err != nil {
 		l.Error(err.Error())
+		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
 	}
 	go a.Run()
 	runTerminal(a, l, firstMessage)
 }
 
-func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (*agent.Agent, *slog.Logger, string, error) {
-	l := slog.New(slog.NewJSONHandler(logOutput, nil))
-	slog.SetDefault(l)
-
+func setupAgent(firstMessage string, l *slog.Logger, promptForModel bool) (*agent.Agent, string, error) {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
@@ -114,7 +139,7 @@ func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (
 		"skills",
 	)
 	if err != nil {
-		return nil, l, firstMessage, fmt.Errorf("error listing skills: %w", err)
+		return nil, firstMessage, fmt.Errorf("error listing skills: %w", err)
 	}
 
 	configDir := os.ExpandEnv("$HOME/.config/golemmus")
@@ -126,14 +151,14 @@ func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (
 			// Fallback to legacy env loading
 			l.Warn("Config file not found, falling back to environment variables", "path", configPath)
 		} else {
-			return nil, l, firstMessage, fmt.Errorf("error loading config: %w", err)
+			return nil, firstMessage, fmt.Errorf("error loading config: %w", err)
 		}
 	} else {
 		// Load from yaml config
 		providerName := cfg.DefaultProvider
 		providerCfg, exists := cfg.Providers[providerName]
 		if !exists {
-			return nil, l, firstMessage, fmt.Errorf("provider %q not found in config", providerName)
+			return nil, firstMessage, fmt.Errorf("provider %q not found in config", providerName)
 		}
 
 		if providerCfg.Type != "openai" {
@@ -184,7 +209,7 @@ func setupAgent(firstMessage string, logOutput io.Writer, promptForModel bool) (
 			firstMessage = "/model"
 		}
 	}
-	return a, l, firstMessage, nil
+	return a, firstMessage, nil
 }
 
 func formatTerminalPhase(event *agent.Event) string {
@@ -352,6 +377,9 @@ func runTerminal(a *agent.Agent, l *slog.Logger, firstMsg string) {
 					if !prevHasOutput {
 						prevHasOutput = true
 					}
+				case agent.EventTypeError:
+					fmt.Printf("\n\033[31m%s\033[0m\n", o.Content)
+					prevHasOutput = true
 				default:
 					fmt.Print(o.Content)
 					if !prevHasOutput {

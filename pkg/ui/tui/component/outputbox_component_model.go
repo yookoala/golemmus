@@ -77,7 +77,7 @@ func (m *OutputBoxCompModel) AppendEvent(event *agent.Event) {
 	}
 
 	wasAtBottom := m.Viewport.AtBottom()
-	if m.hasOutput && m.lastType != event.Type {
+	if m.hasOutput && (m.lastType != event.Type || event.Type == agent.EventTypeError || event.Phase == agent.TurnPhaseFailed) {
 		m.Content += "\n\n"
 	}
 
@@ -89,8 +89,14 @@ func (m *OutputBoxCompModel) AppendEvent(event *agent.Event) {
 		m.Content += "\x1b[38;5;245m" + event.Content + "\x1b[0m"
 	case agent.EventTypeToolCallResponse:
 		m.Content += "\x1b[93m" + event.Content + "\x1b[0m"
+	case agent.EventTypeError:
+		m.Content += "\x1b[31m" + event.Content + "\x1b[0m"
 	default:
-		m.Content += event.Content
+		if event.Phase == agent.TurnPhaseFailed {
+			m.Content += "\x1b[31m" + event.Content + "\x1b[0m"
+		} else {
+			m.Content += event.Content
+		}
 	}
 
 	m.lastType = event.Type

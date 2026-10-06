@@ -1,0 +1,338 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	sasha "github.com/sashabaranov/go-openai"
+	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/tool"
+)
+
+func TestStreamAssemblesAllCallsAndContent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		for _, chunk := range []string{
+			`{"choices":[{"delta":{"content":"Reading.","reasoning_content":"private reasoning","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_","arguments":"{\"filename\":"}},{"index":1,"id":"call_b","type":"function","function":{"name":"read_file","arguments":"{\"filename\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"b\"}"}},{"index":0,"function":{"name":"file","arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		} {
+			fmt.Fprintf(writer, "data: %s\n\n", chunk)
+		}
+		fmt.Fprint(writer, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	var text, reasoning string
+	var metadata []StreamToolCallInfo
+	response, err := NewCustomOpenAILLM("dummy", server.URL, "test").GenerateContent(context.Background(), nil,
+		llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+			switch ctx.Value(StreamContextKey) {
+			case StreamContentTypeText:
+				text += string(chunk)
+			case StreamContentTypeReasoning:
+				reasoning += string(chunk)
+			case StreamContentTypeToolCall:
+				metadata = append(metadata, ctx.Value(StreamToolCallKey).(StreamToolCallInfo))
+			}
+			return nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice := response.Choices[0]
+	if choice.Content != "Reading." || text != choice.Content || reasoning != "private reasoning" || choice.StopReason != "tool_calls" {
+		t.Fatalf("incorrect response: %+v, text=%q, reasoning=%q", choice, text, reasoning)
+	}
+	if len(choice.ToolCalls) != 2 || len(metadata) != 4 {
+		t.Fatalf("lost streamed calls: %+v, metadata=%+v", choice.ToolCalls, metadata)
+	}
+	for index, filename := range []string{"a", "b"} {
+		call := choice.ToolCalls[index]
+		if call.FunctionCall.Name != "read_file" || call.FunctionCall.Arguments != fmt.Sprintf(`{"filename":%q}`, filename) {
+			t.Fatalf("incorrect call: %+v", call)
+		}
+	}
+}
+
+func TestStreamRejectsMissingFinishReason(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	_, err := NewCustomOpenAILLM("dummy", server.URL, "test").GenerateContent(context.Background(), nil,
+		llms.WithStreamingFunc(func(context.Context, []byte) error { return nil }))
+	if err == nil || !strings.Contains(err.Error(), "finish reason") {
+		t.Fatalf("expected incomplete stream error, got %v", err)
+	}
+}
+
+type recordingReadTool struct {
+	inputs  []string
+	fail    bool
+	started chan struct{}
+}
+
+func (stub *recordingReadTool) Info() llms.Tool {
+	return tool.NewReadFile().Info()
+}
+
+func (stub *recordingReadTool) Use(ctx context.Context, input string) (any, error) {
+	stub.inputs = append(stub.inputs, input)
+	if stub.started != nil {
+		close(stub.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if stub.fail {
+		return nil, tool.ErrorResponse{Message: "file not found"}
+	}
+	return "file contents", nil
+}
+
+func writeTestCompletion(writer http.ResponseWriter, delta map[string]any, reason string) {
+	writer.Header().Set("Content-Type", "text/event-stream")
+	encoded, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": delta, "finish_reason": reason}}})
+	fmt.Fprintf(writer, "data: %s\n\ndata: [DONE]\n\n", encoded)
+}
+
+func testCall(id, name, arguments string) map[string]any {
+	return map[string]any{"index": 0, "id": id, "type": "function", "function": map[string]any{"name": name, "arguments": arguments}}
+}
+
+func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, onEvent func(*Agent, *Event)) ([]*Event, []llms.MessageContent, string) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var logs bytes.Buffer
+	a := NewAgent(WithContext(ctx), WithTools(tool.NewRegistry(stub)),
+		WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))),
+		WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
+			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
+		}}))
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run() }()
+	defer func() {
+		cancel()
+		a.Exit()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("agent failed to stop")
+		}
+	}()
+	if err := a.Send(&Request{Content: "Read the requested files"}); err != nil {
+		t.Fatal(err)
+	}
+	var events []*Event
+	for {
+		select {
+		case event := <-a.chEvents:
+			events = append(events, event)
+			if onEvent != nil {
+				onEvent(a, event)
+			}
+			if event.End {
+				return events, a.messages, logs.String()
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for turn completion")
+		}
+	}
+}
+
+func TestAgentReplaysOnlyTextAndAllStructuredCalls(t *testing.T) {
+	stub := &recordingReadTool{}
+	var requests atomic.Int32
+	var replay sasha.ChatCompletionRequest
+	events, _, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		if requests.Add(1) == 1 {
+			second := testCall("call_b", "read_file", `{"filename":"b"}`)
+			second["index"] = 1
+			writeTestCompletion(writer, map[string]any{"content": "Reading files.", "reasoning_content": "private thought", "tool_calls": []any{
+				testCall("call_a", "read_file", `{"filename":"a"}`), second,
+			}}, "tool_calls")
+			return
+		}
+		if err := json.NewDecoder(request.Body).Decode(&replay); err != nil {
+			t.Error(err)
+		}
+		writeTestCompletion(writer, map[string]any{"content": "Done."}, "stop")
+	}, stub, nil)
+	if events[len(events)-1].Phase != TurnPhaseCompleted || len(stub.inputs) != 2 {
+		t.Fatalf("calls=%v, events=%+v", stub.inputs, events)
+	}
+	if len(replay.Messages) != 5 {
+		t.Fatalf("expected system, user, assistant, and two results: %+v", replay.Messages)
+	}
+	assistant := replay.Messages[2]
+	if assistant.Content != "Reading files." || len(assistant.ToolCalls) != 2 || assistant.ReasoningContent != "" {
+		t.Fatalf("contaminated assistant history: %+v", assistant)
+	}
+	for index, id := range []string{"call_a", "call_b"} {
+		if replay.Messages[index+3].Role != "tool" || replay.Messages[index+3].ToolCallID != id {
+			t.Fatalf("unmatched tool result: %+v", replay.Messages[index+3])
+		}
+	}
+}
+
+func TestAgentBoundsMalformedCallRecovery(t *testing.T) {
+	tests := []struct {
+		name   string
+		delta  map[string]any
+		reason string
+		want   string
+	}{
+		{"missing name", map[string]any{"tool_calls": []any{testCall("call_a", "", `{}`)}}, "tool_calls", "missing a function name"},
+		{"missing ID", map[string]any{"tool_calls": []any{testCall("", "read_file", `{}`)}}, "tool_calls", "missing or duplicate"},
+		{"duplicate ID", map[string]any{"tool_calls": []any{testCall("same", "read_file", `{}`), map[string]any{"index": 1, "id": "same", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{}`}}}}, "tool_calls", "missing or duplicate"},
+		{"unknown tool", map[string]any{"tool_calls": []any{testCall("call_a", "unknown", `{}`)}}, "tool_calls", "unknown tool"},
+		{"partial arguments", map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":`)}}, "tool_calls", "complete JSON object"},
+		{"no calls", map[string]any{}, "tool_calls", "no structured calls"},
+		{"bare arguments", map[string]any{"content": `{"filename":"docs/PLOT-01.md"}`}, "stop", "ordinary text"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			stub := &recordingReadTool{}
+			var requests atomic.Int32
+			events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+				requests.Add(1)
+				writeTestCompletion(writer, test.delta, test.reason)
+			}, stub, nil)
+			last := events[len(events)-1]
+			if requests.Load() != 3 || len(stub.inputs) != 0 || last.Phase != TurnPhaseFailed || !strings.Contains(last.Content, test.want) || !strings.Contains(logs, "Invalid model tool call") {
+				t.Fatalf("requests=%d, inputs=%v, last=%+v, logs=%s", requests.Load(), stub.inputs, last, logs)
+			}
+			for _, message := range history {
+				if message.Role == llms.ChatMessageTypeAI || message.Role == llms.ChatMessageTypeTool {
+					t.Fatalf("invalid call entered history: %+v", message)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentRecoversAndNormalizesToolName(t *testing.T) {
+	stub := &recordingReadTool{}
+	var requests atomic.Int32
+	events, _, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("bad", "", `{}`)}}, "tool_calls")
+		case 2:
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("good", "READ_FILE", `{"filename":"a"}`)}}, "tool_calls")
+		default:
+			writeTestCompletion(writer, map[string]any{"content": "Done."}, "stop")
+		}
+	}, stub, nil)
+	if len(stub.inputs) != 1 || events[len(events)-1].Phase != TurnPhaseCompleted {
+		t.Fatalf("failed to recover: inputs=%v, events=%+v", stub.inputs, events)
+	}
+}
+
+func TestAgentRejectsTruncatedCalls(t *testing.T) {
+	for _, reason := range []string{"length", "content_filter"} {
+		t.Run(reason, func(t *testing.T) {
+			stub := &recordingReadTool{}
+			events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":"a"}`)}}, reason)
+			}, stub, nil)
+			if len(stub.inputs) != 0 || len(history) != 2 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, reason) {
+				t.Fatalf("truncated call was accepted: inputs=%v, history=%+v", stub.inputs, history)
+			}
+		})
+	}
+}
+
+func TestAgentReportsAndBoundsToolErrors(t *testing.T) {
+	stub := &recordingReadTool{fail: true}
+	var requests atomic.Int32
+	events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		id := fmt.Sprintf("call_%d", requests.Add(1))
+		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read_file", `{"filename":"missing"}`)}}, "tool_calls")
+	}, stub, nil)
+	var visibleErrors int
+	for _, event := range events {
+		if event.Type == EventTypeError && strings.Contains(event.Content, "file not found") && strings.Contains(event.Content, "call_") {
+			visibleErrors++
+		}
+	}
+	if visibleErrors != 3 || len(stub.inputs) != 3 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, "Tool execution failed") {
+		t.Fatalf("tool errors not handled: visible=%d, calls=%v, logs=%s", visibleErrors, stub.inputs, logs)
+	}
+	result := history[len(history)-1].Parts[0].(llms.ToolCallResponse)
+	if !strings.Contains(result.Content, "file not found") {
+		t.Fatalf("missing error feedback: %+v", result)
+	}
+}
+
+func TestAgentLeavesOrdinaryJSONAnswersUntouched(t *testing.T) {
+	stub := &recordingReadTool{}
+	events, _, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		writeTestCompletion(writer, map[string]any{"content": `{"answer":42}`}, "stop")
+	}, stub, nil)
+	if events[len(events)-1].Phase != TurnPhaseCompleted {
+		t.Fatal("ordinary JSON was mistaken for a tool call")
+	}
+}
+
+func TestAgentCancellationDoesNotReplayArgumentsOrReasoning(t *testing.T) {
+	stub := &recordingReadTool{}
+	events, history, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private thought\",\"content\":\"partial text\",\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"filename\\\":\"}}]}}]}\n\n")
+		writer.(http.Flusher).Flush()
+		<-request.Context().Done()
+	}, stub, func(a *Agent, event *Event) {
+		if event.Type == EventTypeText && event.Content == "partial text" {
+			a.Terminate()
+		}
+	})
+	if events[len(events)-1].Phase != TurnPhaseCanceled || len(stub.inputs) != 0 {
+		t.Fatalf("cancellation failed: %+v", events)
+	}
+	last := history[len(history)-1].Parts[0].(llms.TextContent).Text
+	if last != "partial text[UNFINISHED]" {
+		t.Fatalf("contaminated cancellation history: %q", last)
+	}
+}
+
+func TestAgentCancellationDuringToolSkipsRemainingCalls(t *testing.T) {
+	stub := &recordingReadTool{started: make(chan struct{})}
+	events, history, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		second := testCall("call_b", "read_file", `{"filename":"b"}`)
+		second["index"] = 1
+		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":"a"}`), second}}, "tool_calls")
+	}, stub, func(a *Agent, event *Event) {
+		if event.Phase == TurnPhaseExecutingTool && strings.Contains(event.Content, "call_a") {
+			select {
+			case <-stub.started:
+				a.Terminate()
+			case <-time.After(time.Second):
+				t.Error("tool did not start")
+				a.Terminate()
+			}
+		}
+	})
+	if len(stub.inputs) != 1 || events[len(events)-1].Phase != TurnPhaseCanceled || len(history) != 5 {
+		t.Fatalf("canceled batch executed remaining calls: inputs=%v, history=%+v", stub.inputs, history)
+	}
+	for _, message := range history[3:] {
+		result := message.Parts[0].(llms.ToolCallResponse)
+		if !strings.Contains(result.Content, "context canceled") {
+			t.Fatalf("missing cancellation result: %+v", result)
+		}
+	}
+}
