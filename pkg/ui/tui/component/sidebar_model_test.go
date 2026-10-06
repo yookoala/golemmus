@@ -4,14 +4,15 @@ import "testing"
 
 func TestSidebarSpinnerAdvancesOnlyWhileActive(t *testing.T) {
 	model := NewSidebarModel()
+	initialView := model.spinner.View()
 	model.AdvanceSpinner()
-	if model.spinnerFrame != 0 {
-		t.Fatalf("inactive spinner frame = %d, want 0", model.spinnerFrame)
+	if got := model.spinner.View(); got != initialView {
+		t.Fatalf("inactive spinner view = %q, want %q", got, initialView)
 	}
 	model.Active = true
 	model.AdvanceSpinner()
-	if model.spinnerFrame != 1 {
-		t.Fatalf("active spinner frame = %d, want 1", model.spinnerFrame)
+	if got := model.spinner.View(); got == initialView {
+		t.Fatalf("active spinner view = %q, want it to advance from %q", got, initialView)
 	}
 }
 

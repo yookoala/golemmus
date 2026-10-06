@@ -4,10 +4,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/lipgloss"
 )
-
-var spinnerFrames = []string{"|", "/", "-", "\\"}
 
 var peekColors = []lipgloss.Color{
 	"#0F766E",
@@ -25,14 +24,14 @@ type SidebarCompModel struct {
 	Width     int
 	Height    int
 
-	spinnerFrame int
-	peekToken    string
-	peekColor    int
+	spinner   spinner.Model
+	peekToken string
+	peekColor int
 }
 
 func (m *SidebarCompModel) AdvanceSpinner() {
 	if m.Active {
-		m.spinnerFrame = (m.spinnerFrame + 1) % len(spinnerFrames)
+		m.spinner, _ = m.spinner.Update(m.spinner.Tick())
 	}
 }
 
@@ -51,6 +50,7 @@ func NewSidebarModel() SidebarCompModel {
 		Provider:  "-",
 		Model:     "-",
 		APIStatus: "-",
+		spinner:   spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(spinnerStyle)),
 	}
 }
 
@@ -86,7 +86,7 @@ func (m SidebarCompModel) statusView() string {
 	if !m.Active {
 		return m.Status
 	}
-	return spinnerStyle.Render(spinnerFrames[m.spinnerFrame]) + " " + m.Status
+	return m.spinner.View() + " " + m.Status
 }
 
 func (m SidebarCompModel) tokenPeekView() string {
