@@ -38,6 +38,19 @@ func TestOutputBoxRendersOnlyPhaseMilestones(t *testing.T) {
 	}
 }
 
+func TestOutputBoxSeparatesAndHighlightsFailures(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: "partial answer"})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseFailed, Content: "truncated response"})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "read_file (call_a): missing filename"})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "requesting correction 1/2"})
+	for _, expected := range []string{"\n\n\x1b[31mtruncated response", "\n\n\x1b[31mread_file (call_a): missing filename", "\n\n\x1b[31mrequesting correction 1/2"} {
+		if !strings.Contains(model.Content, expected) {
+			t.Errorf("missing visible failure %q: %q", expected, model.Content)
+		}
+	}
+}
+
 func TestOutputBoxFollowsBottomButPreservesManualScroll(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(40, 5)

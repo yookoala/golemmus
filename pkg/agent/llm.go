@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"sort"
 
 	sasha "github.com/sashabaranov/go-openai"
 	"github.com/tmc/langchaingo/llms"
@@ -60,7 +62,14 @@ type contextKeyType int
 // StreamContextKey is the context key for passing the stream content type.
 const (
 	StreamContextKey contextKeyType = iota
+	StreamToolCallKey
 )
+
+type StreamToolCallInfo struct {
+	Index int
+	ID    string
+	Name  string
+}
 
 // StreamContentType represents the type of content currently streaming.
 type StreamContentType int
@@ -120,9 +129,17 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 
 	// Convert tools
 	for _, t := range opts.Tools {
-		b, _ := json.Marshal(t.Function.Parameters)
+		if t.Function == nil {
+			return nil, errors.New("tool definition is missing its function")
+		}
+		b, err := json.Marshal(t.Function.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("encode schema for tool %q: %w", t.Function.Name, err)
+		}
 		var params interface{}
-		json.Unmarshal(b, &params)
+		if err := json.Unmarshal(b, &params); err != nil {
+			return nil, fmt.Errorf("decode schema for tool %q: %w", t.Function.Name, err)
+		}
 
 		req.Tools = append(req.Tools, sasha.Tool{
 			Type: sasha.ToolType(t.Type),
@@ -143,7 +160,9 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 		defer stream.Close()
 
 		var textResponse string
-		var toolCalls []sasha.ToolCall
+		toolCalls := make(map[int]*sasha.ToolCall)
+		var finishReason string
+		var reasoningResponse string
 
 		for {
 			resp, err := stream.Recv()
@@ -158,21 +177,23 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 				continue
 			}
 
-			delta := resp.Choices[0].Delta
+			choice := resp.Choices[0]
+			if choice.FinishReason != "" {
+				finishReason = string(choice.FinishReason)
+			}
+			delta := choice.Delta
 
 			// Handle tool calls
-			if len(delta.ToolCalls) > 0 {
-				tc := delta.ToolCalls[0]
+			for _, tc := range delta.ToolCalls {
 				idx := 0
 				if tc.Index != nil {
 					idx = *tc.Index
 				}
-
-				// ensure capacity
-				for len(toolCalls) <= idx {
-					toolCalls = append(toolCalls, sasha.ToolCall{
-						Type: sasha.ToolTypeFunction,
-					})
+				if idx < 0 {
+					return nil, fmt.Errorf("invalid streamed tool-call index: %d", idx)
+				}
+				if toolCalls[idx] == nil {
+					toolCalls[idx] = &sasha.ToolCall{Type: sasha.ToolTypeFunction}
 				}
 
 				if tc.ID != "" {
@@ -181,26 +202,28 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 				if tc.Function.Name != "" {
 					toolCalls[idx].Function.Name += tc.Function.Name
 				}
+				if tc.Type != "" {
+					toolCalls[idx].Type = tc.Type
+				}
 				if tc.Function.Arguments != "" {
 					toolCalls[idx].Function.Arguments += tc.Function.Arguments
 					// Inject tool call type into the context before calling the streaming function
 					ctxWithMeta := context.WithValue(ctx, StreamContextKey, StreamContentTypeToolCall)
+					ctxWithMeta = context.WithValue(ctxWithMeta, StreamToolCallKey, StreamToolCallInfo{Index: idx, ID: toolCalls[idx].ID, Name: toolCalls[idx].Function.Name})
 					if err := opts.StreamingFunc(ctxWithMeta, []byte(tc.Function.Arguments)); err != nil {
 						return nil, err
 					}
 				}
-				continue
 			}
 
 			// Handle reasoning content
 			if delta.ReasoningContent != "" {
+				reasoningResponse += delta.ReasoningContent
 				// Inject reasoning type into the context
 				ctxWithMeta := context.WithValue(ctx, StreamContextKey, StreamContentTypeReasoning)
 				if err := opts.StreamingFunc(ctxWithMeta, []byte(delta.ReasoningContent)); err != nil {
 					return nil, err
 				}
-				// Optionally, if you want it included in the final text response:
-				// textResponse += delta.ReasoningContent
 			}
 
 			// Handle regular text
@@ -214,10 +237,21 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 			}
 		}
 
-		respChoice := &llms.ContentChoice{
-			Content: textResponse,
+		if finishReason == "" {
+			return nil, errors.New("provider stream ended without a finish reason; response may be incomplete")
 		}
-		for _, tc := range toolCalls {
+		respChoice := &llms.ContentChoice{
+			Content:          textResponse,
+			StopReason:       finishReason,
+			ReasoningContent: reasoningResponse,
+		}
+		indexes := make([]int, 0, len(toolCalls))
+		for index := range toolCalls {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+		for _, index := range indexes {
+			tc := toolCalls[index]
 			respChoice.ToolCalls = append(respChoice.ToolCalls, llms.ToolCall{
 				ID:   tc.ID,
 				Type: string(tc.Type),
@@ -245,7 +279,9 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 
 	choice := resp.Choices[0]
 	respChoice := &llms.ContentChoice{
-		Content: choice.Message.Content,
+		Content:          choice.Message.Content,
+		StopReason:       string(choice.FinishReason),
+		ReasoningContent: choice.Message.ReasoningContent,
 	}
 	for _, tc := range choice.Message.ToolCalls {
 		respChoice.ToolCalls = append(respChoice.ToolCalls, llms.ToolCall{

@@ -2,11 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -259,6 +260,8 @@ func (c EventType) GoString() string {
 		return "EventType(ToolCallResponse)"
 	case EventTypeReasoning:
 		return "EventType(Reasoning)"
+	case EventTypeError:
+		return "EventType(Error)"
 	default:
 		return "EventType(Unknown)"
 	}
@@ -274,6 +277,7 @@ const (
 	EventTypeToolCallResponse
 	EventTypeReasoning
 	EventTypeOperation
+	EventTypeError
 )
 
 // Request represents a request to an agent
@@ -349,7 +353,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		a.ctx = context.Background()
 	}
 	if a.logger == nil {
-		a.logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
+		a.logger = slog.Default()
 	}
 	if a.tools == nil {
 		if a.skills != nil {
@@ -541,6 +545,8 @@ func (a *Agent) Run() {
 				llms.TextParts(llms.ChatMessageTypeHuman, i.Content),
 			)
 
+			recoveryAttempts := 0
+			toolFailureAttempts := 0
 			for {
 				var fullResponse string
 
@@ -551,15 +557,19 @@ func (a *Agent) Run() {
 				a.cancelMu.Lock()
 				a.cancelFunc = cancel
 				a.cancelMu.Unlock()
-
-				ctx, l := reqCtx, a.logger
-
-				if a.activeProviderCfg == nil {
-					a.ioLock.RUnlock()
+				finishRequest := func() {
 					cancel()
 					a.cancelMu.Lock()
 					a.cancelFunc = nil
 					a.cancelMu.Unlock()
+				}
+
+				ctx, l := reqCtx, a.logger
+
+				if a.activeProviderCfg == nil {
+					l.Error("Active provider is not configured")
+					a.ioLock.RUnlock()
+					finishRequest()
 					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, End: true})
 					break
 				}
@@ -586,9 +596,11 @@ func (a *Agent) Run() {
 					llms.WithStreamingFunc(
 						func(ctx context.Context, chunk []byte) error {
 							text := string(chunk)
-							fullResponse += text
 
 							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
+							if contentType == StreamContentTypeText {
+								fullResponse += text
+							}
 							eventType := EventTypeText
 							phase := TurnPhaseStreamingText
 
@@ -610,12 +622,8 @@ func (a *Agent) Run() {
 				close(monitorStop)
 				<-monitorExited
 
-				a.cancelMu.Lock()
-				a.cancelFunc = nil
-				a.cancelMu.Unlock()
-
 				if err != nil {
-					l.Error(err.Error())
+					l.Error("Model generation failed", "model", a.activeModel, "error", err)
 					phase := TurnPhaseFailed
 					content := fmt.Sprintf("[Error: %s]", err)
 					detail := err.Error()
@@ -629,63 +637,169 @@ func (a *Agent) Run() {
 						}
 					}
 					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, End: true})
+					finishRequest()
 					break // break inner loop, let user try again
 				}
 				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
+					l.Error("Model returned no choices", "model", a.activeModel)
 					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", End: true})
+					finishRequest()
 					break
 				}
 
 				choice := completion.Choices[0]
 
-				// Append normal text response if generated
-				if fullResponse != "" {
-					a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
-				}
-
-				// If no tools were called, we are done with this turn
-				if len(choice.ToolCalls) == 0 {
-					a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
+				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
+					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
+					l.Error("Incomplete model response", "model", a.activeModel, "finish_reason", choice.StopReason)
+					a.emitEvent(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
+					finishRequest()
 					break
 				}
-
-				// Add the tool call to history
-				a.messages = append(a.messages, llms.MessageContent{
-					Role: llms.ChatMessageTypeAI,
-					Parts: []llms.ContentPart{
-						llms.ToolCall{
-							ID:           choice.ToolCalls[0].ID,
-							Type:         choice.ToolCalls[0].Type,
-							FunctionCall: choice.ToolCalls[0].FunctionCall,
-						},
-					},
-				})
-
-				// Let user know execution is happening
-				toolName := choice.ToolCalls[0].FunctionCall.Name
-				a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing Tool: %s(%v)]", toolName, choice.ToolCalls[0].FunctionCall.Arguments), Phase: TurnPhaseExecutingTool, Detail: toolName})
-
-				// Execute tool
-				toolResult, err := a.tools.Use(ctx, toolName, choice.ToolCalls[0].FunctionCall.Arguments)
-				if err != nil {
-					a.logger.Log(ctx, slog.LevelError, "Error executing tool", "toolName", toolName, "err", err)
+				if err := a.validateToolCalls(choice); err != nil {
+					recoveryAttempts++
+					l.Error("Invalid model tool call", "model", a.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
+					detail := fmt.Sprintf("Invalid tool call: %s", err)
+					if recoveryAttempts > 2 {
+						a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", End: true})
+						finishRequest()
+						break
+					}
+					a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail})
+					a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman,
+						"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
+					finishRequest()
+					continue
 				}
-
-				// Provide result to LLM
-				a.messages = append(a.messages, llms.MessageContent{
-					Role: llms.ChatMessageTypeTool,
-					Parts: []llms.ContentPart{
-						llms.ToolCallResponse{
-							ToolCallID: choice.ToolCalls[0].ID,
-							Name:       choice.ToolCalls[0].FunctionCall.Name,
-							Content:    toolResult,
-						},
-					},
-				})
+				assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
+				if choice.Content != "" {
+					assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
+				}
+				for _, call := range choice.ToolCalls {
+					assistant.Parts = append(assistant.Parts, call)
+				}
+				if len(assistant.Parts) > 0 {
+					a.messages = append(a.messages, assistant)
+				}
+				if len(choice.ToolCalls) == 0 {
+					a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
+					finishRequest()
+					break
+				}
+				failedTools := false
+				for _, call := range choice.ToolCalls {
+					toolName := call.FunctionCall.Name
+					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing tool: %s; call ID: %s]", toolName, call.ID), Phase: TurnPhaseExecutingTool, Detail: toolName})
+					var toolResult string
+					toolErr := ctx.Err()
+					if toolErr == nil {
+						toolResult, toolErr = a.tools.UseWithDiagnostics(ctx, toolName, call.FunctionCall.Arguments)
+					} else {
+						encoded, _ := json.Marshal(map[string]string{"status": "error", "error": "tool skipped: " + toolErr.Error()})
+						toolResult = string(encoded)
+					}
+					if toolErr != nil {
+						failedTools = true
+						l.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
+						a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[Tool %s failed; call ID: %s: %s]", toolName, call.ID, toolErr), Detail: toolErr.Error()})
+					}
+					a.messages = append(a.messages, llms.MessageContent{
+						Role:  llms.ChatMessageTypeTool,
+						Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
+					})
+				}
+				if ctx.Err() != nil {
+					detail := ctx.Err().Error()
+					finishRequest()
+					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn canceled: " + detail + "]", Phase: TurnPhaseCanceled, Detail: detail, End: true})
+					break
+				}
+				finishRequest()
+				if failedTools {
+					toolFailureAttempts++
+				} else {
+					toolFailureAttempts = 0
+				}
+				if toolFailureAttempts >= 3 {
+					detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
+					l.Error("Tool recovery limit reached", "model", a.activeModel)
+					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
+					break
+				}
 				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 			}
 		}
 	}
+}
+
+func (a *Agent) validateToolCalls(choice *llms.ContentChoice) error {
+	if len(choice.ToolCalls) == 0 {
+		if choice.StopReason == "tool_calls" || choice.StopReason == "function_call" {
+			return errors.New("provider reported a tool call but supplied no structured calls")
+		}
+		if a.isToolArgumentText(choice.Content) {
+			return errors.New("provider returned tool-shaped arguments as ordinary text, without a structured tool name or call ID")
+		}
+		return nil
+	}
+	ids := make(map[string]bool)
+	for index := range choice.ToolCalls {
+		call := &choice.ToolCalls[index]
+		if strings.TrimSpace(call.ID) == "" || ids[call.ID] {
+			return fmt.Errorf("call %d has a missing or duplicate call ID", index+1)
+		}
+		ids[call.ID] = true
+		if call.Type != "function" || call.FunctionCall == nil || strings.TrimSpace(call.FunctionCall.Name) == "" {
+			return fmt.Errorf("call %q is missing a function name or has an unsupported type", call.ID)
+		}
+		if _, ok := a.tools.Get(call.FunctionCall.Name); !ok {
+			lower := strings.ToLower(call.FunctionCall.Name)
+			if _, ok := a.tools.Get(lower); !ok {
+				return fmt.Errorf("call %q names unknown tool %q", call.ID, call.FunctionCall.Name)
+			}
+			call.FunctionCall.Name = lower
+		}
+		var args map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args); err != nil || args == nil {
+			return fmt.Errorf("call %q (%s) arguments must be a complete JSON object", call.ID, call.FunctionCall.Name)
+		}
+	}
+	return nil
+}
+
+func (a *Agent) isToolArgumentText(content string) bool {
+	var args map[string]json.RawMessage
+	if json.Unmarshal([]byte(content), &args) != nil || len(args) == 0 {
+		return false
+	}
+	for _, info := range a.tools.Info() {
+		encoded, err := json.Marshal(info.Function.Parameters)
+		if err != nil {
+			continue
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		if json.Unmarshal(encoded, &schema) != nil || len(schema.Required) == 0 {
+			continue
+		}
+		matches := true
+		for key := range args {
+			if _, ok := schema.Properties[key]; !ok {
+				matches = false
+			}
+		}
+		for _, key := range schema.Required {
+			if _, ok := args[key]; !ok {
+				matches = false
+			}
+		}
+		if matches {
+			return true
+		}
+	}
+	return false
 }
 
 type inferenceActivity struct {

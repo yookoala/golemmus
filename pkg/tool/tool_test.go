@@ -94,6 +94,26 @@ func TestRegistryErrorResponse(t *testing.T) {
 	}
 }
 
+func TestRegistryDiagnosticsDistinguishErrorsFromFileContents(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		stub      resultTool
+		wantError bool
+	}{
+		{"error-shaped file contents", resultTool{output: `{"status":"error","error":"ordinary file contents"}`}, false},
+		{"handled input error", resultTool{err: tool.ErrorResponse{Message: "invalid input"}}, true},
+		{"ordinary execution error", resultTool{err: errors.New("execution failed")}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := tool.NewRegistry(test.stub)
+			output, err := registry.UseWithDiagnostics(context.Background(), "result", "{}")
+			if (err != nil) != test.wantError || !json.Valid([]byte(output)) {
+				t.Fatalf("diagnostics = %q, %v", output, err)
+			}
+		})
+	}
+}
+
 func TestRegistryHandlesToolInputErrors(t *testing.T) {
 	registry := tool.NewRegistry(tool.AllToolsWithSkills(nil)...)
 	for _, name := range []string{

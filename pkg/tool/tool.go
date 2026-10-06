@@ -129,6 +129,16 @@ func (r *Registry) Info() []llms.Tool {
 
 // Use executes the registered tool by name with the given input string.
 func (r *Registry) Use(ctx context.Context, name string, input string) (string, error) {
+	output, err := r.UseWithDiagnostics(ctx, name, input)
+	var response ErrorResponse
+	var responsePointer *ErrorResponse
+	if errors.As(err, &response) || (errors.As(err, &responsePointer) && responsePointer != nil) {
+		return output, nil
+	}
+	return output, err
+}
+
+func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input string) (string, error) {
 	t, ok := r.tools[name]
 	if !ok {
 		err := fmt.Errorf("Unknown tool: %s", name)
@@ -138,11 +148,11 @@ func (r *Registry) Use(ctx context.Context, name string, input string) (string, 
 	if err != nil {
 		var response ErrorResponse
 		if errors.As(err, &response) {
-			return formatErrorResponse(response), nil
+			return formatErrorResponse(response), response
 		}
 		var responsePointer *ErrorResponse
 		if errors.As(err, &responsePointer) && responsePointer != nil {
-			return formatErrorResponse(responsePointer), nil
+			return formatErrorResponse(responsePointer), responsePointer
 		}
 		return formatErrorResponse(err), err
 	}
