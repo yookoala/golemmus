@@ -49,16 +49,14 @@ func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
 
 func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 	transcript := New()
-	for _, turnID := range []string{"turn-1", "turn-2"} {
-		if err := transcript.AddUserMessage("prompt-"+turnID, turnID, turnID); err != nil {
-			t.Fatal(err)
-		}
+	if err := transcript.AddUserMessage("prompt-turn-1", "turn-1", "turn-1"); err != nil {
+		t.Fatal(err)
 	}
-	for _, generationID := range []string{"generation-1", "generation-2"} {
+	for _, generationID := range []GenerationID{"generation-1", "generation-2"} {
 		if err := transcript.StartGeneration("turn-1", generationID); err != nil {
 			t.Fatal(err)
 		}
-		itemID := "tool-" + generationID
+		itemID := ItemID("tool-" + string(generationID))
 		if err := transcript.StartTool(itemID, "turn-1", generationID, "call-1", "read_file", `{"path":"a.txt"}`); err != nil {
 			t.Fatal(err)
 		}
@@ -69,6 +67,9 @@ func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := transcript.AddUserMessage("prompt-turn-2", "turn-2", "turn-2"); err != nil {
+		t.Fatal(err)
+	}
 	if err := transcript.StartGeneration("turn-2", "generation-1"); err == nil {
 		t.Fatal("expected duplicate generation ID to be rejected across turns")
 	}
@@ -77,14 +78,59 @@ func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 	if len(items) != 4 {
 		t.Fatalf("item count = %d, want 4: %+v", len(items), items)
 	}
-	for index, item := range items[1:] {
+	for index, item := range items[1:3] {
 		if item.Tool == nil || item.Tool.CallID != "call-1" || item.Tool.Result != "contents" || item.State != StateSucceeded {
 			t.Fatalf("tool item %d = %+v", index, item)
 		}
-		wantGeneration := []string{"generation-1", "generation-2"}[index]
+		wantGeneration := []GenerationID{"generation-1", "generation-2"}[index]
 		if item.GenerationID != wantGeneration {
 			t.Errorf("tool item %d generation = %q, want %q", index, item.GenerationID, wantGeneration)
 		}
+	}
+}
+
+func TestTranscriptRejectsOverlappingGenerationsWithoutMutation(t *testing.T) {
+	transcript := New()
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	before := transcript.Snapshot()
+	if err := transcript.StartGeneration("turn-1", "generation-2"); err == nil {
+		t.Fatal("expected overlapping generation to be rejected")
+	}
+	if after := transcript.Snapshot(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("rejected overlapping generation mutated transcript:\nbefore: %+v\nafter:  %+v", before, after)
+	}
+}
+
+func TestSnapshotAllowsIDsContainingSeparators(t *testing.T) {
+	transcript := New()
+	for _, item := range []struct {
+		turnID       TurnID
+		generationID GenerationID
+		itemID       ItemID
+	}{
+		{turnID: "a\x00b", generationID: "c", itemID: "tool-1"},
+		{turnID: "a", generationID: "b\x00c", itemID: "tool-2"},
+	} {
+		if err := transcript.AddUserMessage(ItemID("prompt-"+string(item.turnID)), item.turnID, "request"); err != nil {
+			t.Fatal(err)
+		}
+		if err := transcript.StartGeneration(item.turnID, item.generationID); err != nil {
+			t.Fatal(err)
+		}
+		if err := transcript.StartTool(item.itemID, item.turnID, item.generationID, "same-call", "read_file", `{}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := transcript.FinishTool(item.itemID, "", "", StateSucceeded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Restore(transcript.Snapshot()); err != nil {
+		t.Fatalf("valid scoped tool-call IDs were rejected: %v", err)
 	}
 }
 
@@ -122,6 +168,36 @@ func TestFinishTurnSettlesOpenItemsWithoutInventingSuccess(t *testing.T) {
 	}
 }
 
+func TestSuccessfulTurnMarksOpenToolsIncomplete(t *testing.T) {
+	transcript := New()
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartTextRun("answer", "turn-1", "generation-1", KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.AppendText("answer", "answer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.FinishTurn("turn-1", StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := transcript.Snapshot()
+	if snapshot.Turns[0].State != StateSucceeded || snapshot.Generations[0].State != StateSucceeded {
+		t.Fatalf("successful turn/generation state = %+v / %+v", snapshot.Turns, snapshot.Generations)
+	}
+	if snapshot.Items[1].State != StateSucceeded || snapshot.Items[2].State != StateIncomplete {
+		t.Fatalf("successful turn settled open items incorrectly: %+v", snapshot.Items)
+	}
+}
+
 func TestReducerRejectsInvalidOperationsWithoutMutation(t *testing.T) {
 	transcript := New()
 	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
@@ -133,7 +209,7 @@ func TestReducerRejectsInvalidOperationsWithoutMutation(t *testing.T) {
 	before := transcript.Snapshot()
 
 	invalidOperations := []struct {
-		name string
+		name  string
 		apply func() error
 	}{
 		{"unknown text item", func() error { return transcript.AppendText("missing", "chunk") }},
