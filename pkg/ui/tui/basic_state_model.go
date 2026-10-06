@@ -327,6 +327,14 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider reachable"
 	case agent.TurnPhaseProviderUnavailable:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable"
+	case agent.TurnPhaseCompacting:
+		if m.TurnDetail == string(agent.CompactionStagePriorContext) {
+			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting prior context", "Active · "+elapsed.String()
+		} else {
+			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting recent work", "Active · "+elapsed.String()
+		}
+	case agent.TurnPhaseCompacted:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
 	case agent.TurnPhaseCompleted:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
 	case agent.TurnPhaseCanceled:
@@ -372,6 +380,18 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 		m.resize(m.GlobalState.ViewWidth, m.GlobalState.ViewHeight)
 		m.Focus = FocusModelSelector
 		return m, discoverModels(m.Agent, true)
+	}
+	if trimmedContent == "/compact" {
+		if m.Agent == nil {
+			m.OutputBox.AppendError(errors.New("agent is not configured"))
+			return m, nil
+		}
+		m.InputBox.SetValue("")
+		m.Receiving = true
+		m.TurnPhase = agent.TurnPhaseCompacting
+		m.TurnDetail = string(agent.CompactionStagePriorContext)
+		m.updateTurnStatus(time.Now())
+		return m, sendAgentRequest(m.Agent, "", agent.RequestKindCompact)
 	}
 	if m.Agent == nil {
 		m.OutputBox.AppendError(errors.New("agent is not configured"))
@@ -447,9 +467,13 @@ func waitForAgentEvent(agentClient AgentClient) tea.Cmd {
 	}
 }
 
-func sendAgentRequest(agentClient AgentClient, content string) tea.Cmd {
+func sendAgentRequest(agentClient AgentClient, content string, kind ...agent.RequestKind) tea.Cmd {
 	return func() tea.Msg {
-		return agentSendResultMsg{err: agentClient.Send(&agent.Request{Content: content})}
+		request := &agent.Request{Content: content}
+		if len(kind) > 0 {
+			request.Kind = kind[0]
+		}
+		return agentSendResultMsg{err: agentClient.Send(request)}
 	}
 }
 
