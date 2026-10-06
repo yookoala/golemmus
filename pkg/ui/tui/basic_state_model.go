@@ -340,8 +340,26 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.InputBox.Focus()
 		}
 		if m.Focus == FocusInputBox && (msg.String() == "up" || msg.String() == "down") {
-			m.navigatePromptHistory(msg.String())
-			return m, nil
+			if msg.String() == "up" && m.InputBox.CursorAtInputStart() {
+				m.navigatePromptHistory(msg.String())
+				m.InputBox.CursorToInputStart()
+				return m, nil
+			}
+			if msg.String() == "up" && m.InputBox.TextArea.Line() == 0 {
+				m.InputBox.CursorToLineStart()
+				return m, nil
+			}
+			if msg.String() == "down" && m.InputBox.CursorAtInputEnd() {
+				m.navigatePromptHistory(msg.String())
+				return m, nil
+			}
+			if msg.String() == "down" && m.InputBox.TextArea.Line() == m.InputBox.TextArea.LineCount()-1 {
+				m.InputBox.CursorToLineEnd()
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.InputBox, cmd = m.InputBox.Update(msg)
+			return m, cmd
 		}
 		if m.Focus == FocusInputBox {
 			m.resetPromptHistoryNavigation()

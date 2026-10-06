@@ -681,6 +681,7 @@ func TestPromptHistoryNavigationAndDraftRestoration(t *testing.T) {
 	model := NewBasicStateModel()
 	model.PromptHistory = []db.PromptHistory{{ID: 2, Content: "newest"}, {ID: 1, Content: "older"}}
 	model.SetInput("unsent draft")
+	model.InputBox.TextArea.CursorStart()
 
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyUp})
 	model = updated.(BasicStateModel)
@@ -699,13 +700,72 @@ func TestPromptHistoryNavigationAndDraftRestoration(t *testing.T) {
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	model = updated.(BasicStateModel)
-	if model.InputBox.Value() != "newest" || model.PromptHistoryIndex != 0 {
-		t.Fatal("Down should move toward newer prompts")
+	if model.InputBox.Value() != "older" || model.PromptHistoryIndex != 1 || !model.InputBox.CursorAtInputEnd() {
+		t.Fatal("Down on the last line should first move the cursor to the end")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "newest" || model.PromptHistoryIndex != 0 || !model.InputBox.CursorAtInputEnd() {
+		t.Fatal("Down at the end should move toward newer prompts")
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	model = updated.(BasicStateModel)
 	if model.InputBox.Value() != "unsent draft" || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" {
 		t.Fatal("Down past newest should restore the original draft and stop browsing")
+	}
+}
+
+func TestPromptHistoryArrowsNavigateMultilineInputAtBoundaries(t *testing.T) {
+	model := NewBasicStateModel()
+	model.PromptHistory = []db.PromptHistory{{ID: 2, Content: "newest\nprompt"}, {ID: 1, Content: "older\nprompt"}}
+	model.SetInput("first\nsecond\nthird")
+
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.TextArea.Line() != 1 || model.PromptHistoryIndex != -1 {
+		t.Fatalf("Up inside multiline input should move the cursor, got line=%d history index=%d", model.InputBox.TextArea.Line(), model.PromptHistoryIndex)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.TextArea.Line() != 0 || model.PromptHistoryIndex != -1 {
+		t.Fatalf("Up should reach the first line before snapping to its start, got line=%d history index=%d", model.InputBox.TextArea.Line(), model.PromptHistoryIndex)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if !model.InputBox.CursorAtInputStart() || model.PromptHistoryIndex != -1 {
+		t.Fatalf("Up on the first line should snap to the first character, got line=%d at start=%t", model.InputBox.TextArea.Line(), model.InputBox.CursorAtInputStart())
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "newest\nprompt" || model.PromptHistoryIndex != 0 || !model.InputBox.CursorAtInputStart() {
+		t.Fatalf("Up at the start should browse history and put the cursor at the beginning, got value=%q history index=%d", model.InputBox.Value(), model.PromptHistoryIndex)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "older\nprompt" || model.PromptHistoryIndex != 1 || !model.InputBox.CursorAtInputStart() {
+		t.Fatalf("Up at the start should browse to the older prompt, got value=%q history index=%d", model.InputBox.Value(), model.PromptHistoryIndex)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if model.InputBox.TextArea.Line() != 1 || model.InputBox.Value() != "older\nprompt" || model.PromptHistoryIndex != 1 {
+		t.Fatalf("Down inside recalled multiline input should move the cursor, got line=%d value=%q history index=%d", model.InputBox.TextArea.Line(), model.InputBox.Value(), model.PromptHistoryIndex)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if !model.InputBox.CursorAtInputEnd() || model.InputBox.Value() != "older\nprompt" || model.PromptHistoryIndex != 1 {
+		t.Fatalf("Down on the last line should snap to the last character, got value=%q history index=%d", model.InputBox.Value(), model.PromptHistoryIndex)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "newest\nprompt" || model.PromptHistoryIndex != 0 || !model.InputBox.CursorAtInputEnd() {
+		t.Fatalf("Down at the end should browse to the newer prompt and put the cursor at the end, got value=%q history index=%d", model.InputBox.Value(), model.PromptHistoryIndex)
 	}
 }
 
