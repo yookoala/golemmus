@@ -23,6 +23,7 @@ type OutputBoxCompModel struct {
 	ExpandedItems     map[string]bool
 	CollapsedItems    map[string]bool
 	legacyGenerations map[string]string
+	renderCache       transcriptRenderCache
 
 	activeTurnID string
 	nextID       uint64
@@ -314,7 +315,7 @@ func (m *OutputBoxCompModel) ensureGeneration(turnID, generationID string) error
 }
 
 func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset int) {
-	rendered, err := renderTranscriptWithState(m.Transcript.Snapshot(), max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, m.CollapsedItems)
+	rendered, err := renderTranscriptWithCache(m.Transcript.Snapshot(), max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, m.CollapsedItems, &m.renderCache)
 	if err != nil {
 		return
 	}
