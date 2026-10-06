@@ -74,6 +74,44 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	}
 }
 
+func TestOutputBoxCoalescesLegacyStreamingChunks(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.AppendUserMessage("question")
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "first "})
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "second"})
+
+	items := model.Transcript.Snapshot().Items
+	if len(items) != 2 || items[1].Kind != transcript.KindAssistantText || items[1].Text != "first second" {
+		t.Fatalf("legacy chunks did not coalesce into one run: %+v", items)
+	}
+}
+
+func TestOutputBoxResizePreservesManualScrollItemAndRelativeRow(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(20, 5)
+	model.AppendUserMessage("question")
+	for index := 0; index < 4; index++ {
+		if err := model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: strings.Repeat("long transcript row ", 4)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	items := model.Transcript.Snapshot().Items
+	anchorID := string(items[2].ID)
+	before := model.ItemRows[anchorID]
+	model.Viewport.SetYOffset(before.Start + 1)
+	if model.Viewport.YOffset != before.Start+1 {
+		t.Fatalf("could not position viewport within anchor item: offset=%d span=%+v", model.Viewport.YOffset, before)
+	}
+
+	model.SetSize(8, 5)
+	after := model.ItemRows[anchorID]
+	wantOffset := after.Start + 1
+	if model.Viewport.YOffset != wantOffset {
+		t.Fatalf("resize moved viewport away from item row: offset=%d want=%d item=%+v", model.Viewport.YOffset, wantOffset, after)
+	}
+}
+
 func TestOutputBoxRendersOnlyPhaseMilestones(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseNoRecentActivity, Detail: "12s"})
