@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 )
 
@@ -74,5 +75,21 @@ func TestOutputBoxFollowsBottomButPreservesManualScroll(t *testing.T) {
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: "latest output\n"})
 	if !model.Viewport.AtBottom() {
 		t.Fatal("expected viewport at bottom to follow newly appended output")
+	}
+}
+
+func TestOutputBoxWrapsLongANSIStyledOutput(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(8, 5)
+	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "abcdefghijklmnopq"})
+
+	for _, line := range strings.Split(model.Viewport.View(), "\n") {
+		if width := ansi.StringWidth(line); width > 8 {
+			t.Fatalf("expected wrapped line width <= 8, got %d: %q", width, line)
+		}
+	}
+	visibleOutput := strings.ReplaceAll(ansi.Strip(model.Viewport.View()), "\n", "")
+	if !strings.Contains(visibleOutput, "abcdefghijklmnopq") {
+		t.Fatalf("expected wrapped viewport to retain output, got %q", model.Viewport.View())
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 )
 
@@ -34,7 +35,7 @@ func (m *OutputBoxCompModel) SetSize(width, height int) {
 	m.Height = height
 	m.Viewport.Width = max(1, width)
 	m.Viewport.Height = max(1, height-1)
-	m.Viewport.SetContent(m.Content)
+	m.setViewportContent()
 	if wasAtBottom {
 		m.Viewport.GotoBottom()
 	} else {
@@ -154,12 +155,16 @@ func (m *OutputBoxCompModel) refreshContent() {
 
 func (m *OutputBoxCompModel) refreshContentAt(wasAtBottom bool) {
 	currentOffset := m.Viewport.YOffset
-	m.Viewport.SetContent(m.Content)
+	m.setViewportContent()
 	if wasAtBottom {
 		m.Viewport.GotoBottom()
 	} else {
 		m.Viewport.SetYOffset(currentOffset)
 	}
+}
+
+func (m *OutputBoxCompModel) setViewportContent() {
+	m.Viewport.SetContent(ansi.Wrap(m.Content, max(1, m.Viewport.Width), " "))
 }
 
 var outputTextStyle = lipgloss.NewStyle().
