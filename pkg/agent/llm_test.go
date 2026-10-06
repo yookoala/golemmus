@@ -139,7 +139,7 @@ func testCall(id, name, arguments string) map[string]any {
 	return map[string]any{"index": 0, "id": id, "type": "function", "function": map[string]any{"name": name, "arguments": arguments}}
 }
 
-func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, onEvent func(*Agent, *Event)) ([]*Event, []llms.MessageContent, string) {
+func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, onEvent func(*Agent, *Event), requestedTurnID ...string) ([]*Event, []llms.MessageContent, string) {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -162,7 +162,11 @@ func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, on
 			t.Error("agent failed to stop")
 		}
 	}()
-	if err := a.Send(&Request{Content: "Read the requested files"}); err != nil {
+	turnID := ""
+	if len(requestedTurnID) > 0 {
+		turnID = requestedTurnID[0]
+	}
+	if err := a.Send(&Request{Content: "Read the requested files", TurnID: turnID}); err != nil {
 		t.Fatal(err)
 	}
 	var events []*Event
@@ -199,7 +203,7 @@ func TestAgentReplaysOnlyTextAndAllStructuredCalls(t *testing.T) {
 			t.Error(err)
 		}
 		writeTestCompletion(writer, map[string]any{"content": "Done."}, "stop")
-	}, stub, nil)
+	}, stub, nil, "caller-turn")
 	if events[len(events)-1].Phase != TurnPhaseCompleted || len(stub.inputs) != 2 {
 		t.Fatalf("calls=%v, events=%+v", stub.inputs, events)
 	}
@@ -213,6 +217,69 @@ func TestAgentReplaysOnlyTextAndAllStructuredCalls(t *testing.T) {
 	for index, id := range []string{"call_a", "call_b"} {
 		if replay.Messages[index+3].Role != "tool" || replay.Messages[index+3].ToolCallID != id {
 			t.Fatalf("unmatched tool result: %+v", replay.Messages[index+3])
+		}
+	}
+	assertStructuredToolLifecycle(t, events, map[string]string{
+		"call_a": `{"filename":"a"}`,
+		"call_b": `{"filename":"b"}`,
+	})
+
+	generations := make(map[string]map[GenerationState]int)
+	endEvents := 0
+	for _, event := range events {
+		if event.TurnID != "caller-turn" {
+			t.Errorf("event turn ID = %q, want caller-turn: %+v", event.TurnID, event)
+		}
+		if event.GenerationID != "" && event.GenerationState != "" {
+			if generations[event.GenerationID] == nil {
+				generations[event.GenerationID] = make(map[GenerationState]int)
+			}
+			generations[event.GenerationID][event.GenerationState]++
+		}
+		if event.End {
+			endEvents++
+		}
+	}
+	if len(generations) != 2 || endEvents != 1 {
+		t.Fatalf("generation/turn lifecycle = %+v, end events=%d", generations, endEvents)
+	}
+	for generationID, states := range generations {
+		if states[GenerationStateStarted] != 1 || states[GenerationStateSucceeded] != 1 {
+			t.Errorf("generation %q lifecycle = %+v", generationID, states)
+		}
+	}
+}
+
+func assertStructuredToolLifecycle(t *testing.T, events []*Event, wantArguments map[string]string) {
+	t.Helper()
+	starts := make(map[string]ToolCallEvent)
+	finishes := make(map[string]ToolCallEvent)
+	for _, event := range events {
+		if event.ToolCall == nil {
+			continue
+		}
+		toolCall := *event.ToolCall
+		switch toolCall.State {
+		case ToolCallStateStarted:
+			starts[toolCall.CallID] = toolCall
+		case ToolCallStateSucceeded, ToolCallStateFailed, ToolCallStateCanceled, ToolCallStateIncomplete:
+			finishes[toolCall.CallID] = toolCall
+			if event.Content != "" {
+				t.Errorf("structured tool outcome leaked as legacy visible content: %+v", event)
+			}
+		default:
+			t.Errorf("unexpected tool-call state %q", toolCall.State)
+		}
+	}
+	if len(starts) != len(wantArguments) || len(finishes) != len(wantArguments) {
+		t.Fatalf("tool lifecycle starts=%+v finishes=%+v", starts, finishes)
+	}
+	for callID, arguments := range wantArguments {
+		if starts[callID].Name != "read_file" || starts[callID].Arguments != arguments {
+			t.Errorf("tool %q start metadata = %+v", callID, starts[callID])
+		}
+		if finishes[callID].State != ToolCallStateSucceeded || finishes[callID].Result != "file contents" || finishes[callID].Error != "" {
+			t.Errorf("tool %q result metadata = %+v", callID, finishes[callID])
 		}
 	}
 }
@@ -247,6 +314,11 @@ func TestAgentBoundsMalformedCallRecovery(t *testing.T) {
 			for _, message := range history {
 				if message.Role == llms.ChatMessageTypeAI || message.Role == llms.ChatMessageTypeTool {
 					t.Fatalf("invalid call entered history: %+v", message)
+				}
+			}
+			for _, event := range events {
+				if event.ToolCall != nil {
+					t.Fatalf("malformed call emitted validated tool metadata: %+v", event.ToolCall)
 				}
 			}
 		})
@@ -293,13 +365,17 @@ func TestAgentReportsAndBoundsToolErrors(t *testing.T) {
 		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read_file", `{"filename":"missing"}`)}}, "tool_calls")
 	}, stub, nil)
 	var visibleErrors int
+	var structuredFailures int
 	for _, event := range events {
 		if event.Type == EventTypeError && strings.Contains(event.Content, "file not found") && strings.Contains(event.Content, "call_") {
 			visibleErrors++
 		}
+		if event.ToolCall != nil && event.ToolCall.State == ToolCallStateFailed && event.ToolCall.Error == "file not found" && strings.Contains(event.ToolCall.Result, "file not found") {
+			structuredFailures++
+		}
 	}
-	if visibleErrors != 3 || len(stub.inputs) != 3 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, "Tool execution failed") {
-		t.Fatalf("tool errors not handled: visible=%d, calls=%v, logs=%s", visibleErrors, stub.inputs, logs)
+	if visibleErrors != 3 || structuredFailures != 3 || len(stub.inputs) != 3 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, "Tool execution failed") {
+		t.Fatalf("tool errors not handled: visible=%d structured=%d calls=%v logs=%s", visibleErrors, structuredFailures, stub.inputs, logs)
 	}
 	result := history[len(history)-1].Parts[0].(llms.ToolCallResponse)
 	if !strings.Contains(result.Content, "file not found") {
