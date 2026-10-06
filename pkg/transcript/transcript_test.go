@@ -1,0 +1,214 @@
+package transcript
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
+	transcript := New()
+	if err := transcript.AddUserMessage("prompt", "turn-1", "  prompt\n世界  "); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartTextRun("thinking", "turn-1", "generation-1", KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	for _, chunk := range []string{" think", "", "ing\n"} {
+		if err := transcript.AppendText("thinking", chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := transcript.StartTextRun("answer", "turn-1", "generation-1", KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.AppendText("answer", "\nanswer 世界 "); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.FinishGeneration("turn-1", "generation-1", StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	items := transcript.Snapshot().Items
+	if len(items) != 3 {
+		t.Fatalf("item count = %d, want 3: %+v", len(items), items)
+	}
+	if items[0].Kind != KindUserMessage || items[0].Text != "  prompt\n世界  " {
+		t.Fatalf("prompt was changed: %+v", items[0])
+	}
+	if items[1].Kind != KindReasoning || items[1].Text != " thinking\n" || items[1].State != StateSucceeded {
+		t.Fatalf("reasoning item = %+v", items[1])
+	}
+	if items[2].Kind != KindAssistantText || items[2].Text != "\nanswer 世界 " || items[2].State != StateSucceeded {
+		t.Fatalf("answer item = %+v", items[2])
+	}
+}
+
+func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
+	transcript := New()
+	for _, turnID := range []string{"turn-1", "turn-2"} {
+		if err := transcript.AddUserMessage("prompt-"+turnID, turnID, turnID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, generationID := range []string{"generation-1", "generation-2"} {
+		if err := transcript.StartGeneration("turn-1", generationID); err != nil {
+			t.Fatal(err)
+		}
+		itemID := "tool-" + generationID
+		if err := transcript.StartTool(itemID, "turn-1", generationID, "call-1", "read_file", `{"path":"a.txt"}`); err != nil {
+			t.Fatal(err)
+		}
+		if err := transcript.FinishTool(itemID, "contents", "", StateSucceeded); err != nil {
+			t.Fatal(err)
+		}
+		if err := transcript.FinishGeneration("turn-1", generationID, StateSucceeded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := transcript.StartGeneration("turn-2", "generation-1"); err == nil {
+		t.Fatal("expected duplicate generation ID to be rejected across turns")
+	}
+
+	items := transcript.Snapshot().Items
+	if len(items) != 4 {
+		t.Fatalf("item count = %d, want 4: %+v", len(items), items)
+	}
+	for index, item := range items[1:] {
+		if item.Tool == nil || item.Tool.CallID != "call-1" || item.Tool.Result != "contents" || item.State != StateSucceeded {
+			t.Fatalf("tool item %d = %+v", index, item)
+		}
+		wantGeneration := []string{"generation-1", "generation-2"}[index]
+		if item.GenerationID != wantGeneration {
+			t.Errorf("tool item %d generation = %q, want %q", index, item.GenerationID, wantGeneration)
+		}
+	}
+}
+
+func TestFinishTurnSettlesOpenItemsWithoutInventingSuccess(t *testing.T) {
+	for _, outcome := range []State{StateFailed, StateCanceled, StateIncomplete} {
+		t.Run(string(outcome), func(t *testing.T) {
+			transcript := New()
+			if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+				t.Fatal(err)
+			}
+			if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := transcript.StartTextRun("answer", "turn-1", "generation-1", KindAssistantText); err != nil {
+				t.Fatal(err)
+			}
+			if err := transcript.AppendText("answer", "partial"); err != nil {
+				t.Fatal(err)
+			}
+			if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`); err != nil {
+				t.Fatal(err)
+			}
+			if err := transcript.FinishTurn("turn-1", outcome); err != nil {
+				t.Fatal(err)
+			}
+
+			items := transcript.Snapshot().Items
+			if items[1].State != outcome || items[2].State != outcome {
+				t.Fatalf("open items not settled as %q: %+v", outcome, items)
+			}
+			if items[1].Text != "partial" || items[2].Tool.Result != "" {
+				t.Fatalf("settling changed item data: %+v", items)
+			}
+		})
+	}
+}
+
+func TestReducerRejectsInvalidOperationsWithoutMutation(t *testing.T) {
+	transcript := New()
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	before := transcript.Snapshot()
+
+	invalidOperations := []struct {
+		name string
+		apply func() error
+	}{
+		{"unknown text item", func() error { return transcript.AppendText("missing", "chunk") }},
+		{"duplicate item ID", func() error { return transcript.AddNotice("prompt", "turn-1", "notice") }},
+		{"unknown generation", func() error { return transcript.StartTextRun("answer", "turn-1", "missing", KindAssistantText) }},
+		{"unsupported text kind", func() error { return transcript.StartTextRun("notice", "turn-1", "generation-1", KindNotice) }},
+		{"invalid terminal outcome", func() error { return transcript.FinishGeneration("turn-1", "generation-1", StateRunning) }},
+	}
+	for _, operation := range invalidOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			if err := operation.apply(); err == nil {
+				t.Fatal("expected invalid operation to fail")
+			}
+			if after := transcript.Snapshot(); !reflect.DeepEqual(after, before) {
+				t.Fatalf("failed operation mutated transcript:\nbefore: %+v\nafter:  %+v", before, after)
+			}
+		})
+	}
+}
+
+func TestSnapshotIsDefensiveAndRoundTripsThroughJSON(t *testing.T) {
+	transcript := New()
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"a.txt"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.FinishTool("tool", "contents", "", StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.FinishGeneration("turn-1", "generation-1", StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := transcript.Snapshot()
+	snapshot.Items[0].Text = "changed"
+	snapshot.Items[1].Tool.Arguments = `{}`
+	if got := transcript.Snapshot().Items; got[0].Text != "request" || got[1].Tool.Arguments != `{"path":"a.txt"}` {
+		t.Fatalf("snapshot aliases internal transcript: %+v", got)
+	}
+
+	original := transcript.Snapshot()
+	encoded, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Snapshot
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Restore(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Snapshot(); !reflect.DeepEqual(got, original) {
+		t.Fatalf("round trip mismatch:\n got: %+v\nwant: %+v", got, original)
+	}
+	if err := decoded.Validate(); err != nil {
+		t.Fatalf("valid snapshot rejected: %v", err)
+	}
+}
+
+func TestRestoreRejectsInvalidSnapshot(t *testing.T) {
+	invalid := Snapshot{
+		Version: SnapshotVersion,
+		Turns:   []Turn{{ID: "turn-1", State: StateRunning}},
+		Items: []Item{{
+			ID: "item-1", TurnID: "turn-1", Kind: KindToolInvocation, State: StateRunning,
+		}},
+	}
+	if _, err := Restore(invalid); err == nil {
+		t.Fatal("expected malformed tool item without payload to be rejected")
+	}
+}
