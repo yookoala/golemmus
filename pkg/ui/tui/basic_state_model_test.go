@@ -162,6 +162,13 @@ func TestBasicStateModelSubmitAndEndEvent(t *testing.T) {
 	if len(client.requests) != 1 || client.requests[0].Content != "  hello agent  " {
 		t.Fatalf("expected submitted request, got %#v", client.requests)
 	}
+	if client.requests[0].TurnID == "" {
+		t.Fatal("submitted request must carry the transcript turn ID")
+	}
+	items := model.OutputBox.Transcript.Snapshot().Items
+	if len(items) != 1 || string(items[0].TurnID) != client.requests[0].TurnID || items[0].Text != "  hello agent  " {
+		t.Fatalf("submitted prompt and request turn do not correlate: request=%+v items=%+v", client.requests[0], items)
+	}
 	if model.InputBox.Value() != "" || !model.Receiving {
 		t.Fatal("accepted submission should clear input and mark generation active")
 	}
@@ -187,6 +194,8 @@ func TestBasicStateModelCompactCommandIsLocalAndKeepsTurnBusy(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
+	model.OutputBox.AppendUserMessage("previous prompt")
+	priorItems := model.OutputBox.Transcript.Snapshot().Items
 	model.InputBox.SetValue(" /compact ")
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: " /compact "})
 	model = updated.(BasicStateModel)
@@ -200,6 +209,9 @@ func TestBasicStateModelCompactCommandIsLocalAndKeepsTurnBusy(t *testing.T) {
 	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCompact || client.requests[0].Content != "" {
 		t.Fatalf("compact command sent wrong request: %#v", client.requests)
 	}
+	if client.requests[0].TurnID == "" {
+		t.Fatal("compact request must carry a turn ID")
+	}
 	if !model.Receiving || model.InputBox.Value() != "" || strings.Contains(model.OutputBox.Content, "/compact") {
 		t.Fatalf("compact command was not local/busy: receiving=%t input=%q output=%q", model.Receiving, model.InputBox.Value(), model.OutputBox.Content)
 	}
@@ -210,6 +222,7 @@ func TestBasicStateModelCompactCommandIsLocalAndKeepsTurnBusy(t *testing.T) {
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Type:    agent.EventTypeOperation,
+		TurnID:  client.requests[0].TurnID,
 		Phase:   agent.TurnPhaseCompacted,
 		Content: "[Conversation compacted]",
 		End:     true,
@@ -217,6 +230,10 @@ func TestBasicStateModelCompactCommandIsLocalAndKeepsTurnBusy(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if model.Receiving || model.Sidebar.Status != "Ready" || !strings.Contains(model.OutputBox.Content, "Conversation compacted") {
 		t.Fatalf("terminal compact event did not unlock UI: receiving=%t status=%q output=%q", model.Receiving, model.Sidebar.Status, model.OutputBox.Content)
+	}
+	items := model.OutputBox.Transcript.Snapshot().Items
+	if len(items) != len(priorItems)+1 || items[0] != priorItems[0] || items[len(items)-1].Text != "[Conversation compacted]" {
+		t.Fatalf("compaction changed prior transcript or omitted its notice: before=%+v after=%+v", priorItems, items)
 	}
 }
 
