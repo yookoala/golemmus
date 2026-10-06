@@ -88,6 +88,9 @@ type Agent struct {
 	lastUserIndex         int
 	historyVersion        uint64
 	conversationCompactor ConversationCompactor
+	eventContextMu        sync.RWMutex
+	eventTurnID           string
+	eventGenerationID     string
 }
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
@@ -147,10 +150,25 @@ func WithActorType(actorType ActorType) AgentOption {
 }
 
 func (a *Agent) emitEvent(event *Event) {
+	a.eventContextMu.RLock()
+	if event.TurnID == "" {
+		event.TurnID = a.eventTurnID
+	}
+	if event.GenerationID == "" {
+		event.GenerationID = a.eventGenerationID
+	}
+	a.eventContextMu.RUnlock()
 	event.ActorID = a.id
 	event.ActorType = a.agentType
 	event.OccurredAt = time.Now()
 	a.chEvents <- event
+}
+
+func (a *Agent) setEventContext(turnID, generationID string) {
+	a.eventContextMu.Lock()
+	a.eventTurnID = turnID
+	a.eventGenerationID = generationID
+	a.eventContextMu.Unlock()
 }
 
 // WithAppConfig applies the global app configuration to the agent
@@ -301,6 +319,7 @@ const (
 type Request struct {
 	Kind    RequestKind
 	Content string
+	TurnID  string
 }
 
 type RequestKind string
@@ -340,8 +359,12 @@ func (s ActorType) GoString() string {
 
 // Event represents an event from an agent to its caller (user or other agent).
 type Event struct {
-	ActorID   uuid.UUID
-	ActorType ActorType
+	ActorID         uuid.UUID
+	ActorType       ActorType
+	TurnID          string
+	GenerationID    string
+	GenerationState GenerationState
+	ToolCall        *ToolCallEvent
 
 	Content    string
 	Type       EventType
@@ -349,6 +372,35 @@ type Event struct {
 	Phase      TurnPhase
 	Detail     string
 	OccurredAt time.Time
+}
+
+type GenerationState string
+
+const (
+	GenerationStateStarted    GenerationState = "started"
+	GenerationStateSucceeded  GenerationState = "succeeded"
+	GenerationStateFailed     GenerationState = "failed"
+	GenerationStateCanceled   GenerationState = "canceled"
+	GenerationStateIncomplete GenerationState = "incomplete"
+)
+
+type ToolCallState string
+
+const (
+	ToolCallStateStarted    ToolCallState = "started"
+	ToolCallStateSucceeded  ToolCallState = "succeeded"
+	ToolCallStateFailed     ToolCallState = "failed"
+	ToolCallStateCanceled   ToolCallState = "canceled"
+	ToolCallStateIncomplete ToolCallState = "incomplete"
+)
+
+type ToolCallEvent struct {
+	CallID    string
+	Name      string
+	Arguments string
+	Result    string
+	Error     string
+	State     ToolCallState
 }
 
 // NewAgent creates a new Agent instance with the provided context, configuration,
@@ -589,6 +641,11 @@ func (a *Agent) Run() {
 		case <-a.chDone:
 			return
 		case i := <-a.chRequests:
+			turnID := i.TurnID
+			if turnID == "" {
+				turnID = uuid.NewString()
+			}
+			a.setEventContext(turnID, "")
 			if i.Kind == RequestKindCompact {
 				a.compactConversation()
 				continue
@@ -603,6 +660,9 @@ func (a *Agent) Run() {
 			toolFailureAttempts := 0
 			for {
 				var fullResponse string
+				generationID := uuid.NewString()
+				a.setEventContext(turnID, generationID)
+				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
 				// Generate on the fly using active configuration
 				a.ioLock.RLock()
@@ -624,7 +684,7 @@ func (a *Agent) Run() {
 					l.Error("Active provider is not configured")
 					a.ioLock.RUnlock()
 					finishRequest()
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, End: true})
+					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 					break
 				}
 
@@ -691,13 +751,17 @@ func (a *Agent) Run() {
 							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
-					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, End: true})
+					generationState := GenerationStateFailed
+					if phase == TurnPhaseCanceled {
+						generationState = GenerationStateCanceled
+					}
+					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, GenerationState: generationState, End: true})
 					finishRequest()
 					break // break inner loop, let user try again
 				}
 				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
 					l.Error("Model returned no choices", "model", a.activeModel)
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", End: true})
+					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
 					finishRequest()
 					break
 				}
@@ -707,7 +771,7 @@ func (a *Agent) Run() {
 				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
 					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
 					l.Error("Incomplete model response", "model", a.activeModel, "finish_reason", choice.StopReason)
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
+					a.emitEvent(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
 					finishRequest()
 					break
 				}
@@ -716,16 +780,17 @@ func (a *Agent) Run() {
 					l.Error("Invalid model tool call", "model", a.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
 					detail := fmt.Sprintf("Invalid tool call: %s", err)
 					if recoveryAttempts > 2 {
-						a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", End: true})
+						a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
 						finishRequest()
 						break
 					}
-					a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail})
+					a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
 					a.appendHistory(llms.TextParts(llms.ChatMessageTypeHuman,
 						"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
 					finishRequest()
 					continue
 				}
+				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
 				assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
 				if choice.Content != "" {
 					assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
@@ -744,7 +809,8 @@ func (a *Agent) Run() {
 				failedTools := false
 				for _, call := range choice.ToolCalls {
 					toolName := call.FunctionCall.Name
-					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing tool: %s; call ID: %s]", toolName, call.ID), Phase: TurnPhaseExecutingTool, Detail: toolName})
+					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, State: ToolCallStateStarted}
+					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing tool: %s; call ID: %s]", toolName, call.ID), Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
 					var toolResult string
 					toolErr := ctx.Err()
 					if toolErr == nil {
@@ -756,7 +822,19 @@ func (a *Agent) Run() {
 					if toolErr != nil {
 						failedTools = true
 						l.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
-						a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[Tool %s failed; call ID: %s: %s]", toolName, call.ID, toolErr), Detail: toolErr.Error()})
+						outcome := *callEvent
+						outcome.State = ToolCallStateFailed
+						if errors.Is(toolErr, context.Canceled) {
+							outcome.State = ToolCallStateCanceled
+						}
+						outcome.Result = toolResult
+						outcome.Error = toolErr.Error()
+						a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[Tool %s failed; call ID: %s: %s]", toolName, call.ID, toolErr), Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
+					} else {
+						outcome := *callEvent
+						outcome.State = ToolCallStateSucceeded
+						outcome.Result = toolResult
+						a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &outcome})
 					}
 					a.appendHistory(llms.MessageContent{
 						Role:  llms.ChatMessageTypeTool,
