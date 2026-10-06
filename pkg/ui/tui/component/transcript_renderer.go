@@ -19,11 +19,42 @@ type RenderedTranscript struct {
 	ItemRows map[string]RowSpan
 }
 
+type transcriptRenderCache struct {
+	items map[transcript.ItemID]transcriptRenderCacheEntry
+}
+
+type transcriptRenderCacheKey struct {
+	kind      transcript.Kind
+	state     transcript.State
+	text      string
+	tool      bool
+	callID    string
+	name      string
+	arguments string
+	result    string
+	error     string
+	width     int
+	selected  bool
+	expanded  bool
+	collapsed bool
+}
+
+type transcriptRenderCacheEntry struct {
+	key      transcriptRenderCacheKey
+	wrapped  string
+	visible  bool
+	rowCount int
+}
+
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
 	return renderTranscriptWithState(snapshot, width, "", nil, nil)
 }
 
 func renderTranscriptWithState(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool) (RenderedTranscript, error) {
+	return renderTranscriptWithCache(snapshot, width, selectedItemID, expandedItems, collapsedItems, nil)
+}
+
+func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache) (RenderedTranscript, error) {
 	if width <= 0 {
 		return RenderedTranscript{}, fmt.Errorf("render width must be positive")
 	}
@@ -37,25 +68,66 @@ func renderTranscriptWithState(snapshot transcript.Snapshot, width int, selected
 	visibleItemCount := 0
 	for _, item := range snapshot.Items {
 		itemID := string(item.ID)
-		text, visible := renderTranscriptItem(item, expandedItems[itemID], collapsedItems[itemID])
-		if !visible {
+		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
+		selected := itemID == selectedItemID
+		key := transcriptRenderCacheKeyFor(item, width, selected, expanded, collapsed)
+		entry, cached := transcriptRenderCacheEntry{}, false
+		if cache != nil {
+			entry, cached = cache.items[item.ID]
+		}
+		if !cached || entry.key != key {
+			text, visible := renderTranscriptItem(item, expanded, collapsed)
+			if visible {
+				if selected {
+					text = "* " + text
+				}
+				wrapped := ansi.Wrap(text, width, " ")
+				entry = transcriptRenderCacheEntry{
+					key:      key,
+					wrapped:  wrapped,
+					visible:  true,
+					rowCount: strings.Count(wrapped, "\n") + 1,
+				}
+			} else {
+				entry = transcriptRenderCacheEntry{key: key}
+			}
+			if cache != nil {
+				if cache.items == nil {
+					cache.items = make(map[transcript.ItemID]transcriptRenderCacheEntry)
+				}
+				cache.items[item.ID] = entry
+			}
+		}
+		if !entry.visible {
 			continue
 		}
-		if itemID == selectedItemID {
-			text = "* " + text
-		}
-		wrapped := ansi.Wrap(text, width, " ")
 		if visibleItemCount > 0 {
 			content.WriteString("\n\n")
 			row++
 		}
 		start := row
-		content.WriteString(wrapped)
-		row += strings.Count(wrapped, "\n") + 1
+		content.WriteString(entry.wrapped)
+		row += entry.rowCount
 		itemRows[string(item.ID)] = RowSpan{Start: start, End: row}
 		visibleItemCount++
 	}
 	return RenderedTranscript{Content: content.String(), ItemRows: itemRows}, nil
+}
+
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool) transcriptRenderCacheKey {
+	key := transcriptRenderCacheKey{
+		kind: item.Kind, state: item.State, text: item.Text, width: width,
+		selected: selected, expanded: expanded, collapsed: collapsed,
+	}
+	if item.Tool != nil {
+		key.tool = true
+		key.callID = item.Tool.CallID
+		key.name = item.Tool.Name
+		key.arguments = item.Tool.Arguments
+		key.result = item.Tool.Result
+		key.error = item.Tool.Error
+	}
+	return key
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool) (string, bool) {
