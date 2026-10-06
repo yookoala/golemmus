@@ -63,8 +63,14 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	if toolItem.Kind != transcript.KindToolInvocation || toolItem.Tool.Arguments != `{"path":"a.txt"}` || toolItem.Tool.Result != "file contents" || toolItem.State != transcript.StateSucceeded {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
-	if model.Content != model.TranscriptContent() {
-		t.Fatalf("Content is not the derived transcript rendering: %q / %q", model.Content, model.TranscriptContent())
+	visible := ansi.Strip(model.Content)
+	for _, expected := range []string{"> question", "Thinking: thinking carefully", "answer", "[Executing tool: read_file; call ID: call-1]"} {
+		if !strings.Contains(visible, expected) {
+			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
+		}
+	}
+	if strings.Contains(visible, "file contents") || strings.Contains(visible, `{"path":"a.txt"}`) {
+		t.Fatalf("tool payload should remain structured and not be rendered as raw text: %q", visible)
 	}
 }
 
