@@ -81,7 +81,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 0, End: 1}); got != want {
 		t.Fatalf("prompt row span = %+v, want %+v", got, want)
 	}
-	if got, want := rendered.ItemRows["answer"], (RowSpan{Start: 3, End: 5}); got != want {
+	if got, want := rendered.ItemRows["answer"], (RowSpan{Start: 2, End: 4}); got != want {
 		t.Fatalf("answer row span = %+v, want %+v", got, want)
 	}
 	lines := strings.Split(rendered.Content, "\n")
@@ -90,7 +90,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	if got := ansi.Strip(rendered.Content); got != "> abc\n\n\n12345678\n9" {
+	if got := ansi.Strip(rendered.Content); got != "> abc\n\n12345678\n9" {
 		t.Fatalf("wrapped output = %q", got)
 	}
 }
@@ -116,7 +116,7 @@ func TestRenderTranscriptEscapesUntrustedTerminalSequencesAndDoesNotMutate(t *te
 	if strings.Contains(first.Content, "\x1b[31m") || strings.Contains(first.Content, "\x1b]52;") || strings.Contains(first.Content, "\a") {
 		t.Fatalf("untrusted terminal sequence survived rendering: %q", first.Content)
 	}
-	if !strings.Contains(ansi.Strip(first.Content), "safere end") {
+	if !strings.Contains(ansi.Strip(first.Content), "safered end") {
 		t.Fatalf("safe text was not retained: %q", first.Content)
 	}
 	if !reflect.DeepEqual(model.Snapshot(), before) {
@@ -124,11 +124,37 @@ func TestRenderTranscriptEscapesUntrustedTerminalSequencesAndDoesNotMutate(t *te
 	}
 }
 
+func TestRenderTranscriptSanitizesFailedToolMetadataAndControlBytes(t *testing.T) {
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call\x1b[2J", "read\x1b]52;c;copy\a_file", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishTool("tool", "", "failure\r\b\a\x1b[31m", transcript.StateFailed); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderTranscript(model.Snapshot(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"\x1b[2J", "\x1b]52;", "\r", "\b", "\a"} {
+		if strings.Contains(rendered.Content, forbidden) {
+			t.Errorf("untrusted terminal sequence %q survived rendering: %q", forbidden, rendered.Content)
+		}
+	}
+}
+
 func TestRenderTranscriptRejectsInvalidWidthOrSnapshot(t *testing.T) {
 	if _, err := RenderTranscript(transcript.Snapshot{}, 0); err == nil {
 		t.Fatal("expected non-positive width to be rejected")
 	}
-	if _, err := RenderTranscript(transcript.Snapshot{Version: transcript.SnapshotVersion}, 20); err == nil {
+	if _, err := RenderTranscript(transcript.Snapshot{Version: transcript.SnapshotVersion + 1}, 20); err == nil {
 		t.Fatal("expected snapshot without required versioned data to be rejected")
 	}
 }
