@@ -1,6 +1,7 @@
 package component
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -278,5 +279,66 @@ func TestRenderTranscriptShowsExplicitToolLifecycleStates(t *testing.T) {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("render missing tool state %q: %q", expected, visible)
 		}
+	}
+}
+
+func BenchmarkRenderTranscriptStreaming(b *testing.B) {
+	for _, width := range []int{80, 120} {
+		b.Run(fmt.Sprintf("width-%d", width), func(b *testing.B) {
+			model := transcript.New()
+			expandedItems := make(map[string]bool, 40)
+			for turnIndex := 0; turnIndex < 40; turnIndex++ {
+				turnID := fmt.Sprintf("turn-%d", turnIndex)
+				generationID := fmt.Sprintf("generation-%d", turnIndex)
+				if err := model.AddUserMessage(transcript.ItemID("prompt-"+turnID), transcript.TurnID(turnID), "Summarize the current state and inspect the relevant files."); err != nil {
+					b.Fatal(err)
+				}
+				if err := model.StartGeneration(transcript.TurnID(turnID), transcript.GenerationID(generationID)); err != nil {
+					b.Fatal(err)
+				}
+				if err := model.StartTextRun(transcript.ItemID("answer-"+turnID), transcript.TurnID(turnID), transcript.GenerationID(generationID), transcript.KindAssistantText); err != nil {
+					b.Fatal(err)
+				}
+				if err := model.AppendText(transcript.ItemID("answer-"+turnID), "The inspected files are consistent, and the requested changes are complete.\n"); err != nil {
+					b.Fatal(err)
+				}
+				if err := model.StartTool(transcript.ItemID("tool-"+turnID), transcript.TurnID(turnID), transcript.GenerationID(generationID), "call-"+turnID, "read_file", `{"path":"pkg/ui/tui/component/transcript_renderer.go"}`); err != nil {
+					b.Fatal(err)
+				}
+				toolID := transcript.ItemID("tool-" + turnID)
+				if err := model.FinishTool(toolID, strings.Repeat("line of tool output with representative content\n", 12), "", transcript.StateSucceeded); err != nil {
+					b.Fatal(err)
+				}
+				expandedItems[string(toolID)] = true
+				if err := model.FinishGeneration(transcript.TurnID(turnID), transcript.GenerationID(generationID), transcript.StateSucceeded); err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			if err := model.AddUserMessage("stream-prompt", "stream-turn", "Continue the analysis."); err != nil {
+				b.Fatal(err)
+			}
+			if err := model.StartGeneration("stream-turn", "stream-generation"); err != nil {
+				b.Fatal(err)
+			}
+			if err := model.StartTextRun("stream-answer", "stream-turn", "stream-generation", transcript.KindAssistantText); err != nil {
+				b.Fatal(err)
+			}
+			snapshot := model.Snapshot()
+			answerIndex := len(snapshot.Items) - 1
+			baseAnswer := "The response is arriving in small chunks."
+			snapshot.Items[answerIndex].Text = baseAnswer
+			chunks := make([]string, 128)
+			for index := range chunks {
+				chunks[index] = fmt.Sprintf(" next small chunk %d", index)
+			}
+			b.ResetTimer()
+			for index := 0; index < b.N; index++ {
+				snapshot.Items[answerIndex].Text = baseAnswer + chunks[index%len(chunks)]
+				if _, err := renderTranscriptWithState(snapshot, width, "stream-answer", expandedItems, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
