@@ -1,6 +1,8 @@
 package component
 
 import (
+	"strings"
+
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
 	tea "github.com/charmbracelet/bubbletea"
@@ -67,6 +69,39 @@ func (m *InputBoxCompModel) Blur() {
 
 func (m InputBoxCompModel) Value() string {
 	return m.TextArea.Value()
+}
+
+func (m InputBoxCompModel) CursorAtInputStart() bool {
+	if m.TextArea.Line() != 0 {
+		return false
+	}
+	lineInfo := m.TextArea.LineInfo()
+	return lineInfo.StartColumn+lineInfo.ColumnOffset == 0
+}
+
+func (m InputBoxCompModel) CursorAtInputEnd() bool {
+	line := m.TextArea.Line()
+	lines := strings.Split(m.Value(), "\n")
+	if line != len(lines)-1 {
+		return false
+	}
+	lineInfo := m.TextArea.LineInfo()
+	return lineInfo.StartColumn+lineInfo.ColumnOffset == len([]rune(lines[line]))
+}
+
+func (m *InputBoxCompModel) CursorToLineStart() {
+	m.TextArea.CursorStart()
+}
+
+func (m *InputBoxCompModel) CursorToLineEnd() {
+	m.TextArea.CursorEnd()
+}
+
+func (m *InputBoxCompModel) CursorToInputStart() {
+	for m.TextArea.Line() > 0 {
+		m.TextArea.CursorUp()
+	}
+	m.TextArea.CursorStart()
 }
 
 func (m *InputBoxCompModel) SetSize(width, height int) {
