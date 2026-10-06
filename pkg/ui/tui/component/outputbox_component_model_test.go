@@ -1,6 +1,7 @@
 package component
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -173,6 +174,32 @@ func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
 	model.SetSize(12, 8)
 	if model.SelectedItemID != selectedID || model.ItemRows[string(selectedID)].End <= model.ItemRows[string(selectedID)].Start {
 		t.Fatalf("selection did not survive updates: selected=%q rows=%+v", model.SelectedItemID, model.ItemRows)
+	}
+}
+
+func TestOutputBoxSelectionScrollsSelectedItemIntoView(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(30, 5)
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 6; index++ {
+		generationID := fmt.Sprintf("generation-%d", index)
+		model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: generationID, GenerationState: agent.GenerationStateStarted})
+		model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: generationID, Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "reasoning"})
+		model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: generationID, GenerationState: agent.GenerationStateSucceeded})
+		if model.Transcript.Snapshot().Items[len(model.Transcript.Snapshot().Items)-1].ID == "" {
+			t.Fatalf("reasoning item %d was not created", index)
+		}
+	}
+	model.Viewport.SetYOffset(0)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	span := model.ItemRows[model.SelectedItemID]
+	top := model.Viewport.YOffset
+	bottom := top + model.Viewport.Height
+	if span.Start < top || span.End > bottom {
+		t.Fatalf("selected item is not in viewport: selection=%q span=%+v viewport=%d..%d", model.SelectedItemID, span, top, bottom)
 	}
 }
 
