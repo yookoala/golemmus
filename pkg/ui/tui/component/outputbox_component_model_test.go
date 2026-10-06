@@ -157,6 +157,19 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if !strings.Contains(visible, `{"path":"a.txt"}`) || !strings.Contains(visible, "file contents") {
 		t.Fatalf("expanded tool details missing: %q", visible)
 	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
+		t.Fatalf("second Enter did not collapse tool details: %q", model.Content)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if model.SelectedItemID != toolID {
+		t.Fatalf("selection moved past last inspectable item: %q", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if model.SelectedItemID != reasoningID {
+		t.Fatalf("selection moved before first inspectable item: %q", model.SelectedItemID)
+	}
 	if got := model.Transcript.Snapshot(); !reflect.DeepEqual(got, before) {
 		t.Fatal("selection/expansion mutated transcript data")
 	}
@@ -165,15 +178,20 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(30, 8)
-	model.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long prompt ", 8))
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	selectedID := model.SelectedItemID
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: strings.Repeat("answer ", 20)})
-	model.SetSize(12, 8)
+	model.SetSize(8, 5)
 	if model.SelectedItemID != selectedID || model.ItemRows[string(selectedID)].End <= model.ItemRows[string(selectedID)].Start {
 		t.Fatalf("selection did not survive updates: selected=%q rows=%+v", model.SelectedItemID, model.ItemRows)
+	}
+	span := model.ItemRows[string(selectedID)]
+	top, bottom := model.Viewport.YOffset, model.Viewport.YOffset+model.Viewport.Height
+	if span.Start < top || span.End > bottom {
+		t.Fatalf("resize hid selected item: span=%+v viewport=%d..%d", span, top, bottom)
 	}
 }
 
