@@ -67,7 +67,7 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"> question", "Thinking: thinking carefully", "answer", "[Executing tool: read_file; call ID: call-1]"} {
+	for _, expected := range []string{"> question", "Thinking: thinking carefully", "answer", "[Tool succeeded: read_file; call ID: call-1]"} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
