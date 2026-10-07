@@ -182,24 +182,22 @@ func TestToolInterfaceImplementations(t *testing.T) {
 		tool.NewGrepCmd(),
 		tool.NewGlobSearch(),
 		tool.NewBashCmd(),
-		tool.NewListSkills(),
-		tool.NewSkill(),
 	}
 
 	tools := tool.AllTools()
-	if len(tools) != 12 {
-		t.Fatalf("expected 12 default tools, got %d", len(tools))
+	if want, have := 10, len(tools); want != have {
+		t.Fatalf("expected %d default tools, got %d", want, have)
 	}
-	if len(tool.DefaultTools()) != 12 {
-		t.Fatalf("expected 12 DefaultTools, got %d", len(tool.DefaultTools()))
+	if want, have := 10, len(tool.DefaultTools()); want != have {
+		t.Fatalf("expected %d DefaultTools, got %d", want, have)
 	}
 }
 
 func TestRegistry(t *testing.T) {
 	reg := tool.NewRegistry(tool.AllTools()...)
 
-	if len(reg.Tools()) != 12 {
-		t.Errorf("expected 12 tools registered, got %d", len(reg.Tools()))
+	if want, have := 10, len(reg.Tools()); want != have {
+		t.Errorf("expected %d tools registered, got %d", want, have)
 	}
 
 	tl, ok := reg.Get("read_file")
@@ -208,8 +206,8 @@ func TestRegistry(t *testing.T) {
 	}
 
 	infos := reg.Info()
-	if len(infos) != 12 {
-		t.Errorf("expected 12 tool infos, got %d", len(infos))
+	if want, have := 10, len(infos); want != have {
+		t.Errorf("expected %d tool infos, got %d", want, have)
 	}
 
 	ctx := context.Background()
