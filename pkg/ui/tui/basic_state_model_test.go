@@ -350,14 +350,19 @@ func TestCancellationIntentSurvivesAlternateViewUntilActiveTurnEnds(t *testing.T
 			if !model.CancelRequested || client.terminated != 1 || model.Sidebar.Status != "Canceling" {
 				t.Fatalf("cancellation intent = %t terminated=%d status=%q", model.CancelRequested, client.terminated, model.Sidebar.Status)
 			}
+			updated, _ = model.Update(agentEventMsg{event: &agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseStreamingText, Content: "still streaming"}})
+			model = updated.(BasicStateModel)
+			if !model.CancelRequested || model.Sidebar.Status != "Canceling" {
+				t.Fatalf("active intermediate event overwrote cancellation: %+v", model.TurnState)
+			}
 
 			alternate := alternateTestState{GlobalState: model.GlobalState}
 			updated, _ = alternate.Update(activityTickMsg(time.Now()))
 			alternate = updated.(alternateTestState)
-			updated, _ = alternate.Update(agentEventMsg{event: &agent.Event{TurnID: "other-turn", Phase: agent.TurnPhaseStreamingText}})
+			updated, _ = alternate.Update(agentEventMsg{event: &agent.Event{TurnID: "other-turn", Phase: agent.TurnPhaseCompleted, End: true}})
 			alternate = updated.(alternateTestState)
 			if !alternate.Receiving || !alternate.CancelRequested {
-				t.Fatal("unrelated event cleared active cancellation intent")
+				t.Fatal("unrelated terminal event cleared active cancellation intent")
 			}
 			returned, _ := alternate.Update(returnToBasicTestMsg{})
 			model = returned.(BasicStateModel)
@@ -376,8 +381,9 @@ func TestCancellationIntentSurvivesAlternateViewUntilActiveTurnEnds(t *testing.T
 
 func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) {
 	client := &testAgentClient{}
+	database := newTestPromptDatabase(t)
 	model := NewBasicStateModel("startup prompt")
-	model.Agent = client
+	model.Database = database
 	model.InitialMessage = "startup prompt"
 	model.SetInput("unrelated draft")
 	model.Receiving = true
@@ -386,10 +392,17 @@ func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) 
 		t.Fatal(err)
 	}
 	initCommands := model.GlobalState.InitCommands()
-	startupMsg, ok := initCommands[len(initCommands)-1]().(initialPromptMsg)
-	if !ok {
-		t.Fatalf("startup command returned %T", initCommands[len(initCommands)-1]())
+	var startupMsg initialPromptMsg
+	for _, initCommand := range initCommands {
+		if msg, ok := initCommand().(initialPromptMsg); ok {
+			startupMsg = msg
+			break
+		}
 	}
+	if startupMsg.content == "" {
+		t.Fatal("initialization did not return a startup message")
+	}
+	model.Agent = client
 	alternate := alternateTestState{GlobalState: model.GlobalState}
 	updated, command := alternate.Update(startupMsg)
 	alternate = updated.(alternateTestState)
@@ -412,16 +425,40 @@ func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) 
 		t.Fatalf("turn completion command = %T, want batch", command())
 	}
 	var sendResult agentSendResultMsg
-	for _, batchCommand := range batch {
+	commands := []tea.Cmd(batch)
+	for len(commands) > 0 {
+		batchCommand := commands[0]
+		commands = commands[1:]
 		if batchCommand == nil {
 			continue
 		}
-		if result, ok := batchCommand().(agentSendResultMsg); ok {
+		result := batchCommand()
+		if nested, ok := result.(tea.BatchMsg); ok {
+			commands = append(commands, nested...)
+			continue
+		}
+		if result, ok := result.(agentSendResultMsg); ok {
 			sendResult = result
+			continue
+		}
+		if _, ok := result.(promptHistoryRecordMsg); ok {
+			updated, _ = alternate.Update(result)
+			alternate = updated.(alternateTestState)
 		}
 	}
 	if sendResult.err != nil || len(client.requests) != 1 || client.requests[0].Content != "startup prompt" {
 		t.Fatalf("startup request = %#v result=%+v", client.requests, sendResult)
+	}
+	items := alternate.Conversation.Transcript.Snapshot().Items
+	if len(items) < 2 || items[len(items)-1].Text != "startup prompt" {
+		t.Fatalf("startup prompt was not added to the shared conversation: %+v", items)
+	}
+	if len(alternate.PromptHistory) != 1 || alternate.PromptHistory[0].Content != "startup prompt" {
+		t.Fatalf("startup prompt was not merged into history: %+v", alternate.PromptHistory)
+	}
+	stored, err := database.ListPrompts()
+	if err != nil || len(stored) != 1 || stored[0].Content != "startup prompt" {
+		t.Fatalf("startup prompt was not persisted: prompts=%+v err=%v", stored, err)
 	}
 	if alternate.PromptDraft != "unrelated draft" {
 		t.Fatalf("startup submission discarded the unrelated draft: %q", alternate.PromptDraft)
@@ -862,6 +899,30 @@ func TestAcceptedCompactCommandStartsItsOwnUITurn(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if model.Receiving || model.ActiveTurnID != "" || model.Sidebar.Active {
 		t.Fatal("compaction terminal event did not close its UI operation turn")
+	}
+}
+
+func TestAcceptedCompactCommandClearsPriorCancellationIntent(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Receiving = true
+	model.ActiveTurnID = "active-turn"
+	model.CancelRequested = true
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: "compact-turn", Name: agent.CommandCompact, Status: agent.CommandStatusAccepted,
+		},
+	}})
+	model = updated.(BasicStateModel)
+	if !model.Receiving || model.ActiveTurnID != "compact-turn" || model.CancelRequested || model.Sidebar.Status == "Canceling" {
+		t.Fatalf("accepted compaction retained prior cancellation state: %+v", model.TurnState)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	model = updated.(BasicStateModel)
+	if !model.CancelRequested || client.terminated != 1 {
+		t.Fatalf("compaction turn could not be canceled: %+v terminated=%d", model.TurnState, client.terminated)
 	}
 }
 

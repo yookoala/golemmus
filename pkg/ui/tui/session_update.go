@@ -366,6 +366,7 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 		}
 		g.ActiveTurnID = command.RequestID
 		g.Receiving = true
+		g.CancelRequested = false
 		g.TurnPhase = agent.TurnPhaseCompacting
 		g.TurnDetail = string(agent.CompactionStagePriorContext)
 	}
