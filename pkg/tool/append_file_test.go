@@ -35,8 +35,12 @@ func TestAppendFile_Use(t *testing.T) {
 		if err != nil {
 			t.Fatalf("af.Use failed: %v", err)
 		}
-		if out != "" {
-			t.Errorf("expected empty string result on success, got %q", out)
+		response, ok := out.(tool.SuccessResponse)
+		if !ok {
+			t.Fatalf("expected SuccessResponse on success, got %T", out)
+		}
+		if response.Message == "" {
+			t.Error("expected non-empty success message")
 		}
 	}
 
