@@ -151,6 +151,8 @@ func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, on
 		WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
 			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
 		}}))
+	eventStream, unsubscribe := a.Subscribe()
+	defer unsubscribe()
 	done := make(chan struct{})
 	go func() { defer close(done); a.Run() }()
 	defer func() {
@@ -172,7 +174,10 @@ func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, on
 	var events []*Event
 	for {
 		select {
-		case event := <-a.chEvents:
+		case event := <-eventStream:
+			if event.Kind != EventKindTurn {
+				continue
+			}
 			events = append(events, event)
 			if onEvent != nil {
 				onEvent(a, event)
@@ -438,6 +443,118 @@ func TestAgentCancellationDuringToolSkipsRemainingCalls(t *testing.T) {
 		result := message.Parts[0].(llms.ToolCallResponse)
 		if !strings.Contains(result.Content, "context canceled") {
 			t.Fatalf("missing cancellation result: %+v", result)
+		}
+	}
+}
+
+func TestModelSwitchWaitsUntilActiveTurnCompletes(t *testing.T) {
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	release := make(chan struct{})
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch requestCount.Add(1) {
+		case 1:
+			close(firstStarted)
+			<-release
+		case 2:
+			close(secondStarted)
+		}
+		writeTestCompletion(writer, map[string]any{"content": "turn complete"}, "stop")
+	}))
+	defer server.Close()
+	releaseTurn := func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}
+	defer releaseTurn()
+	appConfig := &config.Config{
+		DefaultProvider: "provider-a",
+		Providers: map[string]provider.ProviderConfig{
+			"provider-a": {Name: "Provider A", BaseURL: server.URL, APIKey: "dummy", Model: "model-a", Models: []string{"model-a"}},
+			"provider-b": {Name: "Provider B", BaseURL: server.URL, APIKey: "dummy", Model: "model-b", Models: []string{"model-b"}},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := NewAgent(WithContext(ctx), WithAppConfig(appConfig))
+	a.chRequests = make(chan *Request, 1)
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.Run()
+	}()
+	defer func() {
+		cancel()
+		_ = a.Exit()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("agent did not stop")
+		}
+	}()
+
+	if err := a.Send(&Request{Content: "hold this turn"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("model request did not start")
+	}
+	if err := a.Send(&Request{Content: "queued after the switch"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Send(&Request{
+		Kind:    RequestKindCommand,
+		Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-b", "model-b"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event := <-events:
+			if event.Kind == EventKindCommand && event.Command != nil && event.Command.Status == CommandStatusPending {
+				goto switchQueued
+			}
+		case <-time.After(time.Second):
+			t.Fatal("model switch was not queued behind the active turn")
+		}
+	}
+
+switchQueued:
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a" {
+		t.Fatalf("model changed before the active turn completed: %+v", state)
+	}
+	releaseTurn()
+	turnEnds := 0
+	modelChanged := false
+	secondTurnStarted := false
+	for turnEnds < 2 || !modelChanged || !secondTurnStarted {
+		select {
+		case event := <-events:
+			if event.Kind == EventKindTurn && event.End {
+				turnEnds++
+			}
+			if event.Kind == EventKindModelState && event.ModelState != nil && event.ModelState.ProviderKey == "provider-b" && event.ModelState.ModelID == "model-b" {
+				modelChanged = true
+				if turnEnds == 0 {
+					t.Fatal("model state changed before the turn-end event")
+				}
+			}
+		case <-secondStarted:
+			secondTurnStarted = true
+			secondStarted = nil
+			if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" {
+				t.Fatalf("queued turn started before the pending switch: %+v", state)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("turn/switch did not finish: turnEnds=%d modelChanged=%t secondStarted=%t", turnEnds, modelChanged, secondTurnStarted)
 		}
 	}
 }

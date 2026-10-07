@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -18,10 +19,6 @@ type testAgentClient struct {
 	requests   []*agent.Request
 	events     []*agent.Event
 	terminated int
-	models     []agent.ModelInfo
-	listCalls  int
-	switchErr  error
-	switched   []agent.ModelInfo
 }
 
 func (a *testAgentClient) Send(request *agent.Request) error {
@@ -29,27 +26,16 @@ func (a *testAgentClient) Send(request *agent.Request) error {
 	return nil
 }
 
-func (a *testAgentClient) Receive() (*agent.Event, error) {
-	if len(a.events) == 0 {
-		return nil, nil
+func (a *testAgentClient) Subscribe() (<-chan *agent.Event, func()) {
+	events := make(chan *agent.Event, len(a.events))
+	for _, event := range a.events {
+		events <- event
 	}
-	event := a.events[0]
-	a.events = a.events[1:]
-	return event, nil
+	return events, func() {}
 }
 
 func (a *testAgentClient) Terminate() {
 	a.terminated++
-}
-
-func (a *testAgentClient) ListAllModels() []agent.ModelInfo {
-	a.listCalls++
-	return append([]agent.ModelInfo(nil), a.models...)
-}
-
-func (a *testAgentClient) SwitchActiveModel(providerKey, modelID string) error {
-	a.switched = append(a.switched, agent.ModelInfo{ProviderKey: providerKey, ID: modelID})
-	return a.switchErr
 }
 
 func TestNewBasicStateModel(t *testing.T) {
@@ -176,7 +162,8 @@ func TestBasicStateModelSubmitAndEndEvent(t *testing.T) {
 		t.Fatal("accepted submission should clear input and mark generation active")
 	}
 
-	updated, receiveCmd := model.Update(agentEventMsg{event: &agent.Event{
+	eventStream := make(chan *agent.Event)
+	updated, receiveCmd := model.Update(agentEventMsg{events: eventStream, event: &agent.Event{
 		Type:    agent.EventTypeText,
 		Content: "done",
 		End:     true,
@@ -212,50 +199,69 @@ func TestOutputFocusEnterDoesNotSubmitPrompt(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelCompactCommandIsLocalAndKeepsTurnBusy(t *testing.T) {
+func TestBasicStateModelCompactCommandRoutesWithoutChangingTurnState(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
+	model.Receiving = true
+	model.ActiveTurnID = "active-turn"
 	model.OutputBox.AppendUserMessage("previous prompt")
 	priorItems := model.OutputBox.Transcript.Snapshot().Items
-	model.InputBox.SetValue(" /compact ")
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: " /compact "})
 	model = updated.(BasicStateModel)
 	if cmd == nil {
-		t.Fatal("expected compact request command")
+		t.Fatal("expected compact command request")
 	}
 	result, ok := cmd().(agentSendResultMsg)
 	if !ok || result.err != nil {
-		t.Fatalf("compact request result = %#v", result)
+		t.Fatalf("compact command send result = %#v", result)
 	}
-	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCompact || client.requests[0].Content != "" {
+	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command.Name != agent.CommandCompact {
 		t.Fatalf("compact command sent wrong request: %#v", client.requests)
 	}
-	if client.requests[0].TurnID == "" {
-		t.Fatal("compact request must carry a turn ID")
+	if !model.Receiving || model.ActiveTurnID != "active-turn" || model.InputBox.Value() != "" {
+		t.Fatalf("command changed active turn state: receiving=%t turn=%q input=%q", model.Receiving, model.ActiveTurnID, model.InputBox.Value())
 	}
-	if !model.Receiving || model.InputBox.Value() != "" || strings.Contains(model.OutputBox.Content, "/compact") {
-		t.Fatalf("compact command was not local/busy: receiving=%t input=%q output=%q", model.Receiving, model.InputBox.Value(), model.OutputBox.Content)
+	if !reflect.DeepEqual(model.OutputBox.Transcript.Snapshot().Items, priorItems) {
+		t.Fatal("command payload was added to the conversation transcript")
 	}
-	updated, next := model.Update(component.InputSubmitMsg{Value: "another prompt"})
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Status: agent.CommandStatusRejected, Code: "busy", Message: "busy"}}})
 	model = updated.(BasicStateModel)
-	if next != nil || len(client.requests) != 1 {
-		t.Fatal("new prompt should be rejected until compaction ends")
+	if !model.Receiving || model.ActiveTurnID != "active-turn" {
+		t.Fatalf("busy command result changed active state: receiving=%t turn=%q", model.Receiving, model.ActiveTurnID)
 	}
+	if !strings.Contains(model.OutputBox.Content, "busy") {
+		t.Fatalf("busy command should be surfaced as a notice: %q", model.OutputBox.Content)
+	}
+}
+
+func TestAcceptedCompactCommandStartsItsOwnUITurn(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	updated, sendCmd := model.Update(component.InputSubmitMsg{Value: "/compact"})
+	model = updated.(BasicStateModel)
+	sendCmd()
+	if len(client.requests) != 1 || client.requests[0].ID == "" {
+		t.Fatal("compact command must carry a correlation ID")
+	}
+	requestID := client.requests[0].ID
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
-		Type:    agent.EventTypeOperation,
-		TurnID:  client.requests[0].TurnID,
-		Phase:   agent.TurnPhaseCompacted,
-		Content: "[Conversation compacted]",
-		End:     true,
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: requestID, Name: agent.CommandCompact, Status: agent.CommandStatusAccepted, Message: "compaction started",
+		},
 	}})
 	model = updated.(BasicStateModel)
-	if model.Receiving || model.Sidebar.Status != "Ready" || !strings.Contains(model.OutputBox.Content, "Conversation compacted") {
-		t.Fatalf("terminal compact event did not unlock UI: receiving=%t status=%q output=%q", model.Receiving, model.Sidebar.Status, model.OutputBox.Content)
+	if !model.Receiving || model.ActiveTurnID != requestID || !model.Sidebar.Active || model.TurnPhase != agent.TurnPhaseCompacting {
+		t.Fatalf("accepted compaction did not start a UI operation turn: receiving=%t turn=%q sidebar=%+v phase=%q", model.Receiving, model.ActiveTurnID, model.Sidebar, model.TurnPhase)
 	}
-	items := model.OutputBox.Transcript.Snapshot().Items
-	if len(items) != len(priorItems)+1 || items[0] != priorItems[0] || items[len(items)-1].Text != "[Conversation compacted]" {
-		t.Fatalf("compaction changed prior transcript or omitted its notice: before=%+v after=%+v", priorItems, items)
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: requestID, Phase: agent.TurnPhaseCompacted, End: true,
+	}})
+	model = updated.(BasicStateModel)
+	if model.Receiving || model.ActiveTurnID != "" || model.Sidebar.Active {
+		t.Fatal("compaction terminal event did not close its UI operation turn")
 	}
 }
 
@@ -425,8 +431,11 @@ func TestProviderPingDiagnosticDoesNotUnlockTurnAndStreamingRecoversStatus(t *te
 	}
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/model"})
 	model = updated.(BasicStateModel)
-	if cmd != nil || model.ModelSelectorVisible {
-		t.Fatal("model selection should remain disabled while the turn is active")
+	if cmd == nil || model.ModelSelectorVisible || !model.Receiving {
+		t.Fatal("model command should route while preserving the active turn")
+	}
+	if _, ok := cmd().(agentSendResultMsg); !ok {
+		t.Fatal("model command should send a typed request")
 	}
 	streamAt := time.Now()
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
@@ -487,168 +496,162 @@ func TestTurnFailureAndCancellationHaveDistinctTerminalStatuses(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelModelCommandDiscoversAsynchronously(t *testing.T) {
-	client := &testAgentClient{models: []agent.ModelInfo{{
-		ID: "model-a", ProviderKey: "provider-a", ProviderName: "Provider A", IsActive: true,
-	}}}
-	model := NewBasicStateModel()
-	model.Agent = client
-	model.InputBox.SetValue("  /model  ")
-
-	updated, cmd := model.Update(component.InputSubmitMsg{Value: model.InputBox.Value()})
-	model = updated.(BasicStateModel)
-	if cmd == nil {
-		t.Fatal("expected /model to return a discovery command")
-	}
-	if !model.ModelSelectorVisible || !model.ModelSelectorLoading || model.Focus != FocusModelSelector {
-		t.Fatal("/model should open the loading selector and move focus to it")
-	}
-	if client.listCalls != 0 {
-		t.Fatal("model discovery should not run inside Update")
-	}
-	if model.InputBox.Value() != "" || len(client.requests) != 0 || model.OutputBox.Content != "" {
-		t.Fatal("/model should clear input without sending a request or adding transcript content")
-	}
-
-	result := cmd()
-	msg, ok := result.(modelDiscoveryMsg)
-	if !ok {
-		t.Fatalf("expected discovery command to return modelDiscoveryMsg, got %T", result)
-	}
-	if !msg.forSelector || len(msg.models) != 1 || msg.models[0].ID != "model-a" {
-		t.Fatalf("expected selector discovery result for model-a, got %#v", msg)
-	}
-	if client.listCalls != 1 {
-		t.Fatalf("expected one model discovery call from the command, got %d", client.listCalls)
-	}
-	if len(client.requests) != 0 || model.OutputBox.Content != "" {
-		t.Fatal("running discovery should not send a request or add transcript content")
-	}
-}
-
-func TestBasicStateModelModelDiscoveryEmptyRestoresFocusWithError(t *testing.T) {
-	model := NewBasicStateModel()
-	model.ModelSelectorVisible = true
-	model.ModelSelectorLoading = true
-	model.Focus = FocusModelSelector
-
-	updated, _ := model.Update(modelDiscoveryMsg{forSelector: true})
-	model = updated.(BasicStateModel)
-	if model.ModelSelectorVisible || model.ModelSelectorLoading || model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatal("empty discovery should close the selector and restore input focus")
-	}
-	if !strings.Contains(model.OutputBox.Content, "no models are available") {
-		t.Fatalf("expected a useful empty-discovery error, got %q", model.OutputBox.Content)
-	}
-}
-
-func TestBasicStateModelModelSwitchSuccess(t *testing.T) {
+func TestBasicStateModelRoutesModelCommandToAgent(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
-	model.Sidebar.Provider = "Previous Provider"
-	model.Sidebar.Model = "previous-model"
-	model.ModelSelectorVisible = true
-	model.ModelSelectorLoading = false
-	model.Focus = FocusModelSelector
-	selected := agent.ModelInfo{ID: "model-b", ProviderKey: "provider-b", ProviderName: "Provider B"}
-
-	updated, cmd := model.Update(component.ModelSelectorSelectedMsg{Model: selected})
-	model = updated.(BasicStateModel)
-	if cmd == nil || len(client.switched) != 0 {
-		t.Fatal("selecting a model should defer the switch to the returned command")
-	}
-	result := cmd()
-	if _, ok := result.(modelSwitchResultMsg); !ok {
-		t.Fatalf("switch command should return modelSwitchResultMsg, got %T", result)
-	}
-	if len(client.switched) != 1 || client.switched[0].ProviderKey != "provider-b" || client.switched[0].ID != "model-b" {
-		t.Fatalf("expected switch to provider-b/model-b, got %#v", client.switched)
-	}
-
-	switchResult, ok := result.(modelSwitchResultMsg)
-	if !ok || switchResult.err != nil {
-		t.Fatalf("expected successful modelSwitchResultMsg, got %#v", result)
-	}
-	updated, _ = model.Update(switchResult)
-	model = updated.(BasicStateModel)
-	if model.Sidebar.Provider != "Provider B" || model.Sidebar.Model != "model-b" {
-		t.Fatalf("expected sidebar to show selected model, got %q/%q", model.Sidebar.Provider, model.Sidebar.Model)
-	}
-	if model.ModelSelectorVisible || model.ModelSelectorLoading || model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatal("successful switch should close the selector and restore input focus")
-	}
-	if !strings.Contains(model.OutputBox.Content, "Switched to model-b (Provider B)") {
-		t.Fatalf("expected switch status in output, got %q", model.OutputBox.Content)
-	}
-}
-
-func TestBasicStateModelModelSwitchFailureRetainsSidebar(t *testing.T) {
-	client := &testAgentClient{switchErr: errors.New("switch failed")}
-	model := NewBasicStateModel()
-	model.Agent = client
-	model.Sidebar.Provider = "Current Provider"
-	model.Sidebar.Model = "current-model"
-	model.ModelSelectorVisible = true
-	model.Focus = FocusModelSelector
-	selected := agent.ModelInfo{ID: "model-b", ProviderKey: "provider-b", ProviderName: "Provider B"}
-
-	updated, cmd := model.Update(component.ModelSelectorSelectedMsg{Model: selected})
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  /model  "})
 	model = updated.(BasicStateModel)
 	if cmd == nil {
-		t.Fatal("selecting a model should return a switch command")
+		t.Fatal("expected /model to return a command request")
 	}
-	result, ok := cmd().(modelSwitchResultMsg)
-	if !ok || result.err == nil || result.err.Error() != "switch failed" {
-		t.Fatalf("expected failed modelSwitchResultMsg, got %#v", result)
+	result, ok := cmd().(agentSendResultMsg)
+	if !ok || result.err != nil {
+		t.Fatalf("model command send result = %#v", result)
 	}
-	if len(client.switched) != 1 || client.switched[0].ProviderKey != "provider-b" || client.switched[0].ID != "model-b" {
-		t.Fatalf("expected switch to provider-b/model-b, got %#v", client.switched)
+	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command.Name != agent.CommandModel {
+		t.Fatalf("/model was not routed as an agent command: %#v", client.requests)
 	}
-	updated, _ = model.Update(result)
-	model = updated.(BasicStateModel)
-	if model.Sidebar.Provider != "Current Provider" || model.Sidebar.Model != "current-model" {
-		t.Fatalf("failed switch should retain sidebar metadata, got %q/%q", model.Sidebar.Provider, model.Sidebar.Model)
-	}
-	if model.ModelSelectorVisible || model.ModelSelectorLoading || model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatal("failed switch should close the selector and restore input focus")
-	}
-	if !strings.Contains(model.OutputBox.Content, "switch failed") {
-		t.Fatalf("expected switch error in output, got %q", model.OutputBox.Content)
+	if model.ModelSelectorVisible || model.InputBox.Value() != "" || model.OutputBox.Content != "" {
+		t.Fatal("TUI should wait for an agent selection event without showing local model data")
 	}
 }
 
-func TestBasicStateModelModelSelectionCancelRestoresFocus(t *testing.T) {
+func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
-	model.ModelSelectorVisible = true
-	model.Focus = FocusModelSelector
-
-	updated, _ := model.Update(component.ModelSelectorCanceledMsg{})
+	continuation := json.RawMessage(`{"version":1,"command":"model","correlation":"request-1","state":{}}`)
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+		Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Code: "selection_required", Message: "choose a model",
+	}}})
 	model = updated.(BasicStateModel)
-	if model.ModelSelectorVisible || model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatal("canceling selection should close the selector and restore input focus")
+	if len(model.OutputBox.Transcript.Snapshot().Items) != 0 {
+		t.Fatal("model-selection acknowledgement was projected into the conversation transcript")
 	}
-	if len(client.switched) != 0 {
-		t.Fatalf("canceling selection should not switch models, got %#v", client.switched)
+	selection := &agent.SelectionRequest{
+		Name: agent.CommandModel, CommandID: "request-1", Title: "Select model",
+		Options:      []agent.SelectionOption{{ID: "opaque-option", Label: "model-a", Description: "Provider A"}},
+		Continuation: continuation, Cancellable: true,
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: selection}})
+	model = updated.(BasicStateModel)
+	if !model.ModelSelectorVisible || model.Selection == nil || model.ModelSelector.Title != "Select model" {
+		t.Fatal("selection event should display the generic selector")
+	}
+	updated, cmd := model.Update(component.ModelSelectorSelectedMsg{OptionID: "opaque-option"})
+	model = updated.(BasicStateModel)
+	if cmd == nil || model.ModelSelectorVisible || model.Selection != nil {
+		t.Fatal("selection should close the selector and return the result")
+	}
+	result := cmd()
+	batch, ok := result.(tea.BatchMsg)
+	if ok {
+		for _, command := range batch {
+			if command != nil {
+				command()
+			}
+		}
+	} else if result != nil {
+		t.Fatalf("selection command returned %T, expected batched commands", result)
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("expected one selection continuation request, got %#v", client.requests)
+	}
+	request := client.requests[0]
+	if request.Kind != agent.RequestKindCommand || request.ID != "request-1" || request.Command.Name != agent.CommandModel || request.Command.Result.OptionID != "opaque-option" {
+		t.Fatalf("selection result was not correlated and typed: %#v", request)
+	}
+	if !reflect.DeepEqual(request.Command.Continuation, continuation) {
+		t.Fatalf("selection continuation changed: got %s want %s", request.Command.Continuation, continuation)
 	}
 }
 
-func TestBasicStateModelRejectsModelCommandWhileReceiving(t *testing.T) {
+func TestBasicStateModelSelectionCancelReturnsTypedResult(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Selection = &agent.SelectionRequest{Name: agent.CommandModel, CommandID: "request-2", Continuation: json.RawMessage(`{"version":1,"command":"model","correlation":"request-2"}`)}
+	model.ModelSelectorVisible = true
+	model.Focus = FocusModelSelector
+	updated, cmd := model.Update(component.ModelSelectorCanceledMsg{})
+	model = updated.(BasicStateModel)
+	if cmd == nil || len(client.requests) != 0 {
+		t.Fatal("cancel should be sent through the returned command")
+	}
+	result := cmd()
+	if batch, ok := result.(tea.BatchMsg); ok {
+		for _, command := range batch {
+			if command != nil {
+				command()
+			}
+		}
+	}
+	if len(client.requests) != 1 || !client.requests[0].Command.Result.Cancelled || client.requests[0].Command.Result.OptionID != "" {
+		t.Fatalf("cancel did not return a typed cancellation result: %#v", client.requests)
+	}
+}
+
+func TestPickerEscCancelsSelectionWithoutStoppingActiveTurn(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
 	model.Receiving = true
-	model.InputBox.SetValue("  /model  ")
-
-	updated, cmd := model.Update(component.InputSubmitMsg{Value: model.InputBox.Value()})
-	model = updated.(BasicStateModel)
-	if cmd != nil || model.ModelSelectorVisible || model.InputBox.Value() != "  /model  " {
-		t.Fatal("/model should be rejected without changing input while receiving")
+	model.ActiveTurnID = "active-turn"
+	model.Selection = &agent.SelectionRequest{
+		Name: agent.CommandModel, CommandID: "picker-1",
+		Continuation: json.RawMessage(`{"version":1,"command":"model","correlation":"picker-1"}`),
+		Cancellable:  true,
 	}
-	if len(client.requests) != 0 || model.OutputBox.Content != "" {
-		t.Fatal("rejected /model should not send a request or add transcript content")
+	model.ModelSelectorVisible = true
+	model.Focus = FocusModelSelector
+	model.ModelSelector = component.NewModelSelectorModel([]agent.SelectionOption{{ID: "one", Label: "One"}})
+	updated, cancelPicker := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if cancelPicker == nil {
+		t.Fatal("Esc should cancel the visible picker")
+	}
+	canceled, ok := cancelPicker().(component.ModelSelectorCanceledMsg)
+	if !ok {
+		t.Fatalf("Esc returned %T, want picker cancellation", cancelPicker())
+	}
+	updated, sendResult := model.Update(canceled)
+	model = updated.(BasicStateModel)
+	if sendResult == nil || !model.Receiving || model.ActiveTurnID != "active-turn" {
+		t.Fatal("picker cancellation changed active-turn state")
+	}
+	result := sendResult()
+	if batch, ok := result.(tea.BatchMsg); ok {
+		for _, command := range batch {
+			if command != nil {
+				command()
+			}
+		}
+	}
+	if len(client.requests) != 1 || !client.requests[0].Command.Result.Cancelled {
+		t.Fatalf("picker cancellation was not returned to the agent: %#v", client.requests)
+	}
+}
+
+func TestBasicStateModelRoutesCommandsWhileReceiving(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Receiving = true
+
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  /model  "})
+	model = updated.(BasicStateModel)
+	if cmd == nil || len(client.requests) != 0 {
+		t.Fatal("/model should be accepted asynchronously while receiving")
+	}
+	cmd()
+	if len(client.requests) != 1 || !model.Receiving || model.ModelSelectorVisible {
+		t.Fatal("/model request changed the active turn or opened a local selector")
+	}
+	updated, promptCmd := model.Update(component.InputSubmitMsg{Value: "new prompt"})
+	model = updated.(BasicStateModel)
+	if promptCmd != nil || len(client.requests) != 1 || !model.Receiving {
+		t.Fatal("ordinary prompt should remain blocked while receiving")
 	}
 }
 
@@ -664,16 +667,18 @@ func TestBasicStateModelModelCommandWithoutAgentShowsError(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelStartupDiscoverySetsSidebarMetadata(t *testing.T) {
-	model := NewBasicStateModel()
-	updated, _ := model.Update(modelDiscoveryMsg{
-		models: []agent.ModelInfo{{
-			ID: "startup-model", ProviderName: "Startup Provider", IsActive: true,
-		}},
-	})
-	model = updated.(BasicStateModel)
-	if model.Sidebar.Provider != "Startup Provider" || model.Sidebar.Model != "startup-model" {
-		t.Fatalf("expected startup discovery to populate sidebar metadata, got %q/%q", model.Sidebar.Provider, model.Sidebar.Model)
+func TestBasicStateModelModelStateEventSetsSidebarMetadata(t *testing.T) {
+	models := []BasicStateModel{NewBasicStateModel(), NewBasicStateModel()}
+	message := agentEventMsg{event: &agent.Event{
+		Kind:       agent.EventKindModelState,
+		ModelState: &agent.ModelState{ModelID: "startup-model", ProviderName: "Startup Provider"},
+	}}
+	for index := range models {
+		updated, _ := models[index].Update(message)
+		models[index] = updated.(BasicStateModel)
+		if models[index].Sidebar.Provider != "Startup Provider" || models[index].Sidebar.Model != "startup-model" {
+			t.Fatalf("UI %d did not reconcile model state: %q/%q", index, models[index].Sidebar.Provider, models[index].Sidebar.Model)
+		}
 	}
 }
 
@@ -845,8 +850,8 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 		model.Receiving = test.receiving
 		_, cmd := model.Update(component.InputSubmitMsg{Value: test.content})
 		if test.content == "/model" && cmd != nil {
-			if _, ok := cmd().(modelDiscoveryMsg); !ok {
-				t.Fatal("/model should only start local model discovery")
+			if _, ok := cmd().(agentSendResultMsg); !ok {
+				t.Fatal("/model should send a typed agent command")
 			}
 		} else if cmd != nil {
 			t.Fatalf("rejected prompt %q unexpectedly returned a command", test.content)

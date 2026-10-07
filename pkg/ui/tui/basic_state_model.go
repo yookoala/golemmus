@@ -16,10 +16,8 @@ import (
 
 type AgentClient interface {
 	Send(*agent.Request) error
-	Receive() (*agent.Event, error)
+	Subscribe() (<-chan *agent.Event, func())
 	Terminate()
-	ListAllModels() []agent.ModelInfo
-	SwitchActiveModel(providerKey, modelID string) error
 }
 
 type BasicStateModel struct {
@@ -39,7 +37,7 @@ type BasicStateModel struct {
 	StopConfirmationUntil time.Time
 	ActiveTurnID          string
 	ModelSelectorVisible  bool
-	ModelSelectorLoading  bool
+	Selection             *agent.SelectionRequest
 	Database              *db.DB
 	PromptHistory         []db.PromptHistory
 	PromptHistoryIndex    int
@@ -64,23 +62,15 @@ type initialPromptMsg struct {
 }
 
 type agentEventMsg struct {
-	event *agent.Event
-	err   error
-}
-
-type agentSendResultMsg struct {
-	turnID string
+	event  *agent.Event
+	events <-chan *agent.Event
 	err    error
 }
 
-type modelDiscoveryMsg struct {
-	models      []agent.ModelInfo
-	forSelector bool
-}
-
-type modelSwitchResultMsg struct {
-	model agent.ModelInfo
-	err   error
+type agentSendResultMsg struct {
+	turnID  string
+	command bool
+	err     error
 }
 
 type promptHistoryLoadMsg struct {
@@ -141,7 +131,6 @@ func (m BasicStateModel) Init() tea.Cmd {
 	}
 	if m.Agent != nil {
 		cmds = append(cmds, waitForAgentEvent(m.Agent))
-		cmds = append(cmds, discoverModels(m.Agent, false))
 	}
 	if m.InitialMessage != "" {
 		content := m.InitialMessage
@@ -192,58 +181,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.promptHistoryVersion++
 		m.mergePromptHistory([]db.PromptHistory{msg.prompt})
 		return m, nil
-	case modelDiscoveryMsg:
-		for _, model := range msg.models {
-			if model.IsActive {
-				m.Sidebar.Provider = model.ProviderName
-				m.Sidebar.Model = model.ID
-				break
-			}
-		}
-		if !msg.forSelector || !m.ModelSelectorVisible {
-			return m, nil
-		}
-		m.ModelSelectorLoading = false
-		if len(msg.models) == 0 {
-			m.ModelSelectorVisible = false
-			m.ModelSelector.LoadingMessage = ""
-			m.OutputBox.AppendError(errors.New("no models are available"))
-			return m.restoreInputFocus()
-		}
-		m.ModelSelector = component.NewModelSelectorModel(msg.models)
-		m.ModelSelector.Focus()
-		m.resize(m.GlobalState.ViewWidth, m.GlobalState.ViewHeight)
-		m.Focus = FocusModelSelector
-		return m, nil
 	case component.ModelSelectorSelectedMsg:
-		if !m.ModelSelectorVisible || m.ModelSelectorLoading {
+		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
-		m.ModelSelectorLoading = true
-		m.ModelSelector.Blur()
-		m.ModelSelector.LoadingMessage = "Switching model..."
-		return m, switchActiveModel(m.Agent, msg.Model)
+		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID})
 	case component.ModelSelectorCanceledMsg:
-		if !m.ModelSelectorVisible || m.ModelSelectorLoading {
+		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
-		m.ModelSelectorVisible = false
-		return m.restoreInputFocus()
-	case modelSwitchResultMsg:
-		m.ModelSelectorVisible = false
-		m.ModelSelectorLoading = false
-		m.ModelSelector.LoadingMessage = ""
-		if msg.err != nil {
-			m.OutputBox.AppendError(msg.err)
-			return m.restoreInputFocus()
-		}
-		m.Sidebar.Provider = msg.model.ProviderName
-		m.Sidebar.Model = msg.model.ID
-		m.OutputBox.AppendEvent(&agent.Event{
-			Type:    agent.EventTypeText,
-			Content: "Switched to " + msg.model.ID + " (" + msg.model.ProviderName + ")",
-		})
-		return m.restoreInputFocus()
+		return m.submitSelection(&agent.CommandUIResult{Cancelled: true})
 	case agentEventMsg:
 		if msg.err != nil {
 			m.Receiving = false
@@ -256,6 +203,33 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.event == nil {
 			return m, nil
+		}
+		if msg.event.Kind == agent.EventKindCommand {
+			m.handleCommandEvent(msg.event.Command)
+			waitCmd := waitForAgentEventStream(msg.events)
+			if m.Receiving {
+				return m, tea.Batch(waitCmd, activityTick())
+			}
+			return m, waitCmd
+		}
+		if msg.event.Kind == agent.EventKindSelection && msg.event.Selection != nil {
+			selection := *msg.event.Selection
+			m.Selection = &selection
+			m.ModelSelector = component.NewModelSelectorModel(selection.Options)
+			m.ModelSelector.Title = selection.Title
+			m.ModelSelector.Cancellable = selection.Cancellable
+			m.ModelSelectorVisible = true
+			m.Focus = FocusModelSelector
+			m.resize(m.GlobalState.ViewWidth, m.GlobalState.ViewHeight)
+			return m, waitForAgentEventStream(msg.events)
+		}
+		if msg.event.Kind == agent.EventKindModelState && msg.event.ModelState != nil {
+			m.Sidebar.Provider = msg.event.ModelState.ProviderName
+			m.Sidebar.Model = msg.event.ModelState.ModelID
+			return m, waitForAgentEventStream(msg.events)
+		}
+		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
+			return m, waitForAgentEventStream(msg.events)
 		}
 		m.TurnPhase = msg.event.Phase
 		m.TurnDetail = msg.event.Detail
@@ -277,11 +251,15 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ActiveTurnID = ""
 		}
 		if m.Agent != nil {
-			return m, waitForAgentEvent(m.Agent)
+			return m, waitForAgentEventStream(msg.events)
 		}
 		return m, nil
 	case agentSendResultMsg:
 		if msg.err != nil {
+			if msg.command {
+				m.OutputBox.AppendError(msg.err)
+				return m, nil
+			}
 			m.Receiving = false
 			m.TurnPhase = agent.TurnPhaseFailed
 			m.Sidebar.Active = false
@@ -305,6 +283,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		}
+		if m.ModelSelectorVisible {
+			var cmd tea.Cmd
+			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
+			return m, cmd
+		}
 		if msg.String() == "esc" && m.Receiving {
 			now := time.Now()
 			if m.stopConfirmationActive(now) {
@@ -319,14 +302,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.StopConfirmationUntil = now.Add(stopConfirmationWindow)
 			m.updateTurnStatus(now)
 			return m, nil
-		}
-		if m.ModelSelectorVisible {
-			if m.ModelSelectorLoading {
-				return m, nil
-			}
-			var cmd tea.Cmd
-			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
-			return m, cmd
 		}
 		if msg.String() == "tab" {
 			if m.Focus == FocusInputBox {
@@ -452,41 +427,24 @@ func (m BasicStateModel) currentToolDetail() string {
 func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	m.resetPromptHistoryNavigation()
 	trimmedContent := strings.TrimSpace(content)
-	if trimmedContent == "" || m.Receiving {
+	if trimmedContent == "" {
 		return m, nil
 	}
-	if trimmedContent == "/model" {
-		if m.Agent == nil {
-			m.OutputBox.AppendError(errors.New("agent is not configured"))
-			return m, nil
-		}
-		m.InputBox.SetValue("")
-		m.InputBox.Blur()
-		m.ModelSelectorVisible = true
-		m.ModelSelectorLoading = true
-		m.ModelSelector = component.NewModelSelectorModel(nil)
-		m.ModelSelector.LoadingMessage = "Loading models..."
-		m.resize(m.GlobalState.ViewWidth, m.GlobalState.ViewHeight)
-		m.Focus = FocusModelSelector
-		return m, discoverModels(m.Agent, true)
+	parsed, err := agent.ParseUserInput(content)
+	if err != nil {
+		m.OutputBox.AppendError(err)
+		return m, nil
 	}
-	if trimmedContent == "/compact" {
+	if parsed.Command != nil {
 		if m.Agent == nil {
 			m.OutputBox.AppendError(errors.New("agent is not configured"))
 			return m, nil
 		}
-		turnID := uuid.NewString()
-		if err := m.OutputBox.BeginTurn(turnID); err != nil {
-			m.OutputBox.AppendError(err)
-			return m, nil
-		}
-		m.ActiveTurnID = turnID
 		m.InputBox.SetValue("")
-		m.Receiving = true
-		m.TurnPhase = agent.TurnPhaseCompacting
-		m.TurnDetail = string(agent.CompactionStagePriorContext)
-		m.updateTurnStatus(time.Now())
-		return m, sendAgentRequest(m.Agent, &agent.Request{Kind: agent.RequestKindCompact, TurnID: turnID})
+		return m, sendAgentRequest(m.Agent, &agent.Request{Kind: agent.RequestKindCommand, ID: uuid.NewString(), Command: parsed.Command})
+	}
+	if m.Receiving {
+		return m, nil
 	}
 	if m.Agent == nil {
 		m.OutputBox.AppendError(errors.New("agent is not configured"))
@@ -494,7 +452,7 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	}
 
 	turnID := uuid.NewString()
-	if err := m.OutputBox.AppendUserMessageForTurn("user:"+turnID, turnID, content); err != nil {
+	if err := m.OutputBox.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text); err != nil {
 		m.OutputBox.AppendError(err)
 		return m, nil
 	}
@@ -503,7 +461,57 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	m.Receiving = true
 	m.TurnPhase = agent.TurnPhaseConnecting
 	m.updateTurnStatus(m.LastActivity)
-	return m, sendAgentRequest(m.Agent, &agent.Request{Content: content, TurnID: turnID})
+	sendCmd := sendAgentRequest(m.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
+	if m.Database != nil {
+		return m, tea.Batch(sendCmd, recordPrompt(m.Database, content))
+	}
+	return m, sendCmd
+}
+
+func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Model, tea.Cmd) {
+	selection := m.Selection
+	m.Selection = nil
+	m.ModelSelectorVisible = false
+	updated, focusCmd := m.restoreInputFocus()
+	model := updated.(BasicStateModel)
+	request := &agent.Request{
+		Kind: agent.RequestKindCommand,
+		ID:   selection.CommandID,
+		Command: &agent.UserCommand{
+			Name:         selection.Name,
+			Continuation: selection.Continuation,
+			Result:       result,
+		},
+	}
+	return model, tea.Batch(focusCmd, sendAgentRequest(model.Agent, request))
+}
+
+func (m *BasicStateModel) handleCommandEvent(command *agent.CommandEvent) {
+	if command == nil {
+		return
+	}
+	if command.Name == agent.CommandModel && command.Status == agent.CommandStatusAccepted && command.Code == "selection_required" {
+		return
+	}
+	if command.Name == agent.CommandCompact && command.Status == agent.CommandStatusAccepted {
+		if err := m.OutputBox.BeginTurn(command.RequestID); err != nil {
+			m.OutputBox.AppendError(err)
+			return
+		}
+		m.ActiveTurnID = command.RequestID
+		m.Receiving = true
+		m.TurnPhase = agent.TurnPhaseCompacting
+		m.TurnDetail = string(agent.CompactionStagePriorContext)
+		m.updateTurnStatus(time.Now())
+	}
+	switch command.Status {
+	case agent.CommandStatusRejected, agent.CommandStatusFailed:
+		m.OutputBox.AppendError(errors.New(command.Message))
+	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
+		if command.Message != "" {
+			m.OutputBox.AppendEvent(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message})
+		}
+	}
 }
 
 func (m *BasicStateModel) navigatePromptHistory(direction string) {
@@ -613,15 +621,26 @@ func (m BasicStateModel) View() string {
 }
 
 func waitForAgentEvent(agentClient AgentClient) tea.Cmd {
+	events, _ := agentClient.Subscribe()
+	return waitForAgentEventStream(events)
+}
+
+func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {
+	if events == nil {
+		return nil
+	}
 	return func() tea.Msg {
-		event, err := agentClient.Receive()
-		return agentEventMsg{event: event, err: err}
+		event, ok := <-events
+		if !ok {
+			return agentEventMsg{events: events, err: errors.New("agent event stream closed")}
+		}
+		return agentEventMsg{event: event, events: events}
 	}
 }
 
 func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	return func() tea.Msg {
-		return agentSendResultMsg{turnID: request.TurnID, err: agentClient.Send(request)}
+		return agentSendResultMsg{turnID: request.TurnID, command: request.Kind == agent.RequestKindCommand, err: agentClient.Send(request)}
 	}
 }
 
@@ -636,20 +655,5 @@ func recordPrompt(database *db.DB, content string) tea.Cmd {
 	return func() tea.Msg {
 		prompt, err := database.RecordPromptEntry(content)
 		return promptHistoryRecordMsg{prompt: prompt, err: err}
-	}
-}
-
-func discoverModels(agentClient AgentClient, forSelector bool) tea.Cmd {
-	return func() tea.Msg {
-		return modelDiscoveryMsg{models: agentClient.ListAllModels(), forSelector: forSelector}
-	}
-}
-
-func switchActiveModel(agentClient AgentClient, model agent.ModelInfo) tea.Cmd {
-	return func() tea.Msg {
-		return modelSwitchResultMsg{
-			model: model,
-			err:   agentClient.SwitchActiveModel(model.ProviderKey, model.ID),
-		}
 	}
 }

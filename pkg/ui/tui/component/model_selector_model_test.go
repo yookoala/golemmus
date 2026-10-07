@@ -9,10 +9,10 @@ import (
 )
 
 func TestModelSelectorNavigationAndSelection(t *testing.T) {
-	models := []agent.ModelInfo{
-		{ID: "first", ProviderName: "Local"},
-		{ID: "active", ProviderName: "Remote", IsActive: true},
-		{ID: "last", ProviderName: "Other"},
+	models := []agent.SelectionOption{
+		{ID: "first-id", Label: "first", Description: "Local"},
+		{ID: "active-id", Label: "active", Description: "Remote", Selected: true},
+		{ID: "last-id", Label: "last", Description: "Other"},
 	}
 	model := NewModelSelectorModel(models)
 	if model.selected != 1 {
@@ -44,13 +44,13 @@ func TestModelSelectorNavigationAndSelection(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected ModelSelectorSelectedMsg, got %T", cmd())
 	}
-	if msg.Model.ID != "first" {
-		t.Fatalf("expected selected model %q, got %q", "first", msg.Model.ID)
+	if msg.OptionID != "first-id" {
+		t.Fatalf("expected selected option %q, got %q", "first-id", msg.OptionID)
 	}
 }
 
 func TestModelSelectorCancel(t *testing.T) {
-	model := NewModelSelectorModel([]agent.ModelInfo{{ID: "only"}})
+	model := NewModelSelectorModel([]agent.SelectionOption{{ID: "only-id", Label: "only"}})
 	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if cmd == nil {
 		t.Fatal("expected Esc to emit cancellation")
@@ -60,10 +60,38 @@ func TestModelSelectorCancel(t *testing.T) {
 	}
 }
 
+func TestModelSelectorRespectsNonCancellableRequest(t *testing.T) {
+	model := NewModelSelectorModel([]agent.SelectionOption{{ID: "one", Label: "One"}})
+	model.Cancellable = false
+	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmd != nil {
+		t.Fatal("Esc canceled a non-cancellable selection")
+	}
+}
+
+func TestModelSelectorSkipsAndRejectsDisabledOptions(t *testing.T) {
+	model := NewModelSelectorModel([]agent.SelectionOption{
+		{ID: "disabled", Label: "Unavailable", Selected: true, Disabled: true},
+		{ID: "available", Label: "Available"},
+	})
+	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		t.Fatal("selector confirmed a disabled option")
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	_, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("selector did not allow the available option")
+	}
+	if selected, ok := cmd().(ModelSelectorSelectedMsg); !ok || selected.OptionID != "available" {
+		t.Fatalf("selected option = %#v", selected)
+	}
+}
+
 func TestModelSelectorRendersRowsAndActiveMarker(t *testing.T) {
-	model := NewModelSelectorModel([]agent.ModelInfo{
-		{ID: "alpha", ProviderName: "Local"},
-		{ID: "beta", ProviderName: "Remote", IsActive: true},
+	model := NewModelSelectorModel([]agent.SelectionOption{
+		{ID: "alpha-id", Label: "alpha", Description: "Local"},
+		{ID: "beta-id", Label: "beta", Description: "Remote", Selected: true},
 	})
 	view := model.View()
 	for _, expected := range []string{"alpha (Local)", "> beta (Remote) *"} {
@@ -91,7 +119,7 @@ func TestModelSelectorHandlesEmptyAndSingleItemLists(t *testing.T) {
 		t.Fatal("expected Enter on an empty selector to do nothing")
 	}
 
-	single := NewModelSelectorModel([]agent.ModelInfo{{ID: "only"}})
+	single := NewModelSelectorModel([]agent.SelectionOption{{ID: "only-id", Label: "only"}})
 	single, _ = single.Update(tea.KeyMsg{Type: tea.KeyDown})
 	single, _ = single.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	if single.selected != 0 {

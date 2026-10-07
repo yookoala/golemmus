@@ -60,14 +60,33 @@ type Agent struct {
 	// channels for communication between the agent and its caller (user or other agent).
 
 	// chRequests is the channel for receiving input messages from the caller.
-	chRequests chan *Request
+	chRequests               chan *Request
+	chCommands               chan *Request
+	commandWorkers           chan struct{}
+	modelSelectionMu         sync.Mutex
+	modelSelectionDispatchMu sync.Mutex
+	modelSelectionOrder      uint64
+	nextModelSelectionOrder  uint64
+	modelSelectionResults    map[uint64]modelSelectionCompletion
 
 	// chEvents is the channel for sending side effects (like chat response, tool calls
 	// or reasoning) to observer(s).
-	chEvents chan *Event
+	chEvents          chan *Event
+	eventMu           sync.RWMutex
+	eventSubscribers  map[uint64]*eventSubscriber
+	nextSubscriberID  uint64
+	legacyReceiveUsed atomic.Bool
 
 	// chDone is the channel for signaling that the agent has completed its operations and is ready to exit.
-	chDone chan int
+	chDone   chan int
+	exitOnce sync.Once
+
+	operationMu             sync.Mutex
+	operationActive         bool
+	operationDone           chan struct{}
+	pendingModelSwitch      *pendingModelSwitch
+	modelSelectionInFlight  int
+	modelSelectionsResolved chan struct{}
 
 	// ioLock is the RWMutex used to synchronize access to the
 	// ioLock of LLM outputs.
@@ -91,6 +110,38 @@ type Agent struct {
 	eventContextMu        sync.RWMutex
 	eventTurnID           string
 	eventGenerationID     string
+}
+
+type eventSubscriber struct {
+	events   chan *Event
+	done     chan struct{}
+	sendMu   sync.RWMutex
+	stopOnce sync.Once
+}
+
+func (s *eventSubscriber) publish(event *Event) bool {
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	select {
+	case <-s.done:
+		return true
+	default:
+	}
+	select {
+	case s.events <- event:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *eventSubscriber) stop() {
+	s.stopOnce.Do(func() {
+		s.sendMu.Lock()
+		close(s.done)
+		close(s.events)
+		s.sendMu.Unlock()
+	})
 }
 
 // AgentOption is an interface that defines a method for applying configuration changes to an agent.
@@ -150,18 +201,62 @@ func WithActorType(actorType ActorType) AgentOption {
 }
 
 func (a *Agent) emitEvent(event *Event) {
+	a.emitEventWithContext(event, true)
+}
+
+func (a *Agent) emitStandaloneEvent(event *Event) {
+	a.emitEventWithContext(event, false)
+}
+
+func (a *Agent) emitEventWithContext(event *Event, inheritContext bool) {
 	a.eventContextMu.RLock()
-	if event.TurnID == "" {
+	if inheritContext && event.TurnID == "" {
 		event.TurnID = a.eventTurnID
 	}
-	if event.GenerationID == "" {
+	if inheritContext && event.GenerationID == "" {
 		event.GenerationID = a.eventGenerationID
 	}
 	a.eventContextMu.RUnlock()
 	event.ActorID = a.id
 	event.ActorType = a.agentType
 	event.OccurredAt = time.Now()
-	a.chEvents <- event
+	if event.Kind == "" {
+		event.Kind = EventKindTurn
+	}
+	a.publishEvent(event)
+}
+
+func (a *Agent) publishEvent(event *Event) {
+	if a.legacyReceiveUsed.Load() {
+		select {
+		case a.chEvents <- event:
+		case <-a.chDone:
+			return
+		}
+	}
+	a.eventMu.RLock()
+	subscribers := make([]*eventSubscriber, 0, len(a.eventSubscribers))
+	for _, subscriber := range a.eventSubscribers {
+		subscribers = append(subscribers, subscriber)
+	}
+	a.eventMu.RUnlock()
+	for _, subscriber := range subscribers {
+		if !subscriber.publish(event) {
+			a.removeEventSubscriber(subscriber)
+		}
+	}
+}
+
+func (a *Agent) removeEventSubscriber(target *eventSubscriber) {
+	a.eventMu.Lock()
+	for id, subscriber := range a.eventSubscribers {
+		if subscriber == target {
+			delete(a.eventSubscribers, id)
+			break
+		}
+	}
+	a.eventMu.Unlock()
+	target.stop()
 }
 
 func (a *Agent) setEventContext(turnID, generationID string) {
@@ -317,16 +412,21 @@ const (
 
 // Request represents a request to an agent
 type Request struct {
-	Kind    RequestKind
-	Content string
-	TurnID  string
+	Kind                  RequestKind
+	Content               string
+	TurnID                string
+	ID                    string
+	Command               *UserCommand
+	modelSelectionOrder   uint64
+	modelSelectionTracked bool
+	modelSelectionAsync   bool
 }
 
 type RequestKind string
 
 const (
 	RequestKindUser    RequestKind = "user"
-	RequestKindCompact RequestKind = "compact"
+	RequestKindCommand RequestKind = "user_command"
 )
 
 type ActorType int
@@ -359,12 +459,16 @@ func (s ActorType) GoString() string {
 
 // Event represents an event from an agent to its caller (user or other agent).
 type Event struct {
+	Kind            EventKind
 	ActorID         uuid.UUID
 	ActorType       ActorType
 	TurnID          string
 	GenerationID    string
 	GenerationState GenerationState
 	ToolCall        *ToolCallEvent
+	Command         *CommandEvent
+	Selection       *SelectionRequest
+	ModelState      *ModelState
 
 	Content    string
 	Type       EventType
@@ -407,16 +511,21 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:                uuid.New(),
-		sysPrompt:         "You are a helpful assistant.",
-		lastUserIndex:     -1,
-		chRequests:        make(chan *Request),
-		chEvents:          make(chan *Event),
-		chDone:            make(chan int),
-		ioLock:            new(sync.RWMutex),
-		activeProviderKey: "default",
-		unfinishedToken:   "[UNFINISHED]",
-		monitorOptions:    DefaultTurnMonitorOptions(),
+		id:                      uuid.New(),
+		sysPrompt:               "You are a helpful assistant.",
+		lastUserIndex:           -1,
+		chRequests:              make(chan *Request),
+		chCommands:              make(chan *Request, 32),
+		commandWorkers:          make(chan struct{}, 4),
+		nextModelSelectionOrder: 1,
+		modelSelectionResults:   make(map[uint64]modelSelectionCompletion),
+		chEvents:                make(chan *Event, 128),
+		eventSubscribers:        make(map[uint64]*eventSubscriber),
+		chDone:                  make(chan int),
+		ioLock:                  new(sync.RWMutex),
+		activeProviderKey:       "default",
+		unfinishedToken:         "[UNFINISHED]",
+		monitorOptions:          DefaultTurnMonitorOptions(),
 	}
 
 	// Apply the provided configurations to the agent.
@@ -451,14 +560,20 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 
 // ListAllModels queries all active providers and groups models into a single list
 func (a *Agent) ListAllModels() []ModelInfo {
-	if a.appConfig == nil || len(a.appConfig.Providers) == 0 {
+	a.ioLock.RLock()
+	appConfig := a.appConfig
+	activeProviderKey := a.activeProviderKey
+	activeModel := a.activeModel
+	database := a.db
+	a.ioLock.RUnlock()
+	if appConfig == nil || len(appConfig.Providers) == 0 {
 		return nil
 	}
 
 	var results []ModelInfo
 
 	// Loop over providers to get models
-	for key, provConf := range a.appConfig.Providers {
+	for key, provConf := range appConfig.Providers {
 		// If models are hardcoded:
 		if len(provConf.Models) > 0 {
 			for _, m := range provConf.Models {
@@ -466,7 +581,7 @@ func (a *Agent) ListAllModels() []ModelInfo {
 					ID:           m,
 					ProviderKey:  key,
 					ProviderName: provConf.Name,
-					IsActive:     a.activeProviderKey == key && a.activeModel == m,
+					IsActive:     activeProviderKey == key && activeModel == m,
 				})
 			}
 		} else {
@@ -479,7 +594,7 @@ func (a *Agent) ListAllModels() []ModelInfo {
 							ID:           m,
 							ProviderKey:  key,
 							ProviderName: provConf.Name,
-							IsActive:     a.activeProviderKey == key && a.activeModel == m,
+							IsActive:     activeProviderKey == key && activeModel == m,
 						})
 					}
 					continue // move onto next provider
@@ -492,7 +607,7 @@ func (a *Agent) ListAllModels() []ModelInfo {
 					ID:           provConf.Model,
 					ProviderKey:  key,
 					ProviderName: provConf.Name,
-					IsActive:     a.activeProviderKey == key && a.activeModel == provConf.Model,
+					IsActive:     activeProviderKey == key && activeModel == provConf.Model,
 				})
 			}
 		}
@@ -500,8 +615,8 @@ func (a *Agent) ListAllModels() []ModelInfo {
 
 	// Sort by Usage Count first (if DB is present), then Alphabetically
 	var usageCounts map[string]int
-	if a.db != nil {
-		usageCounts, _ = a.db.GetChoiceCounts("model")
+	if database != nil {
+		usageCounts, _ = database.GetChoiceCounts("model")
 	}
 
 	sort.Slice(results, func(i, j int) bool {
@@ -534,15 +649,21 @@ func (a *Agent) RestoreLastModel() {
 	if a.db != nil {
 		lastSelection, err := a.db.GetLastChoice("model")
 		if err == nil && lastSelection != nil {
-			a.SwitchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
+			a.switchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
 		}
 	}
 }
 
 // SwitchActiveModel changes the active configuration settings
-func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
+func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 	a.ioLock.Lock()
 	defer a.ioLock.Unlock()
+	if a.appConfig == nil {
+		return fmt.Errorf("application configuration is not available")
+	}
+	if modelID == "" {
+		return fmt.Errorf("model ID is required")
+	}
 
 	// If switching to the same model on the same provider, do nothing
 	if a.activeProviderKey == providerKey && a.activeModel == modelID {
@@ -554,38 +675,103 @@ func (a *Agent) SwitchActiveModel(providerKey, modelID string) error {
 	if !exists {
 		return fmt.Errorf("provider %s not found", providerKey)
 	}
-
-	// Process unloading of previous model if self management is true
-	if a.activeProviderCfg != nil && a.activeModel != "" && a.activeProviderCfg.ModelSelfManagement {
-		if provType, ok := provider.Index.Get(a.activeProviderCfg.Type); ok {
-			err := provType.UnloadModel(a.activeProviderCfg, a.activeModel)
-			if err != nil {
-				a.logger.Warn("Failed to unload previous model", "provider", a.activeProviderCfg.Type, "model", a.activeModel, "error", err)
+	if len(newProvider.Models) > 0 {
+		available := false
+		for _, model := range newProvider.Models {
+			if model == modelID {
+				available = true
+				break
 			}
+		}
+		if !available {
+			return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
+		}
+	} else if newProvider.Model != modelID {
+		providerType, ok := provider.Index.Get(newProvider.Type)
+		if !ok {
+			return fmt.Errorf("provider type %q is not registered", newProvider.Type)
+		}
+		models, err := providerType.GetModelIds(&newProvider)
+		if err != nil {
+			return fmt.Errorf("list models for provider %s: %w", providerKey, err)
+		}
+		available := false
+		for _, model := range models {
+			if model == modelID {
+				available = true
+				break
+			}
+		}
+		if !available {
+			return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
 		}
 	}
 
-	// Process loading of new model if self management is true
+	var newProviderType provider.ProviderType
+	newModelLoaded := false
 	if newProvider.ModelSelfManagement {
-		if provType, ok := provider.Index.Get(newProvider.Type); ok {
-			err := provType.LoadModel(&newProvider, modelID)
-			if err != nil {
-				a.logger.Warn("Failed to load new model", "provider", newProvider.Type, "model", modelID, "error", err)
+		var ok bool
+		newProviderType, ok = provider.Index.Get(newProvider.Type)
+		if !ok {
+			return fmt.Errorf("provider type %q is not registered", newProvider.Type)
+		}
+		if err := newProviderType.LoadModel(&newProvider, modelID); err != nil {
+			return fmt.Errorf("load model %s for provider %s: %w", modelID, providerKey, err)
+		}
+		newModelLoaded = true
+	}
+
+	var previousProviderType provider.ProviderType
+	previousUnloaded := false
+	if a.activeProviderCfg != nil && a.activeModel != "" && a.activeProviderCfg.ModelSelfManagement {
+		var ok bool
+		previousProviderType, ok = provider.Index.Get(a.activeProviderCfg.Type)
+		if !ok {
+			if newModelLoaded {
+				_ = newProviderType.UnloadModel(&newProvider, modelID)
 			}
+			return fmt.Errorf("provider type %q is not registered", a.activeProviderCfg.Type)
+		}
+		if err := previousProviderType.UnloadModel(a.activeProviderCfg, a.activeModel); err != nil {
+			rollbackErr := error(nil)
+			if newModelLoaded {
+				rollbackErr = newProviderType.UnloadModel(&newProvider, modelID)
+			}
+			return errors.Join(fmt.Errorf("unload model %s for provider %s: %w", a.activeModel, a.activeProviderKey, err), rollbackErr)
+		}
+		previousUnloaded = true
+	}
+
+	if a.db != nil {
+		if err := a.db.RecordChoice("model", modelID, providerKey); err != nil {
+			var rollbackErr error
+			if previousUnloaded {
+				rollbackErr = previousProviderType.LoadModel(a.activeProviderCfg, a.activeModel)
+			}
+			if newModelLoaded {
+				rollbackErr = errors.Join(rollbackErr, newProviderType.UnloadModel(&newProvider, modelID))
+			}
+			return errors.Join(fmt.Errorf("record model choice: %w", err), rollbackErr)
 		}
 	}
 
 	a.activeProviderKey = providerKey
 	a.activeProviderCfg = &newProvider
 	a.activeModel = modelID
-
-	if a.db != nil {
-		if err := a.db.RecordChoice("model", modelID, providerKey); err != nil {
-			a.logger.Error("Failed to record model choice", "error", err)
-		}
-	}
-
 	return nil
+}
+
+func (a *Agent) ActiveModelState() ModelState {
+	a.ioLock.RLock()
+	defer a.ioLock.RUnlock()
+	state := ModelState{ProviderKey: a.activeProviderKey, ModelID: a.activeModel}
+	if a.activeProviderCfg != nil {
+		state.ProviderName = a.activeProviderCfg.Name
+	}
+	if state.ProviderName == "" {
+		state.ProviderName = state.ProviderKey
+	}
+	return state
 }
 
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
@@ -633,6 +819,7 @@ func (a *Agent) Run() {
 	a.lastUserIndex = -1
 	a.historyVersion++
 	a.historyMu.Unlock()
+	go a.runCommandLoop()
 
 	// The main loop for passing user input to the LLM and
 	// pass responses from the LLM to the user.
@@ -641,16 +828,16 @@ func (a *Agent) Run() {
 		case <-a.chDone:
 			return
 		case i := <-a.chRequests:
+			if !a.beginOperation() {
+				return
+			}
 			turnID := i.TurnID
 			if turnID == "" {
 				turnID = uuid.NewString()
 			}
 			a.setEventContext(turnID, "")
-			if i.Kind == RequestKindCompact {
-				a.compactConversation()
-				continue
-			}
 			if i.Content == "" {
+				a.finishOperation()
 				continue
 			}
 
@@ -861,6 +1048,7 @@ func (a *Agent) Run() {
 				}
 				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 			}
+			a.finishOperation()
 		}
 	}
 }
@@ -1199,6 +1387,7 @@ func channelClosed(ch <-chan struct{}) bool {
 
 // Receive waits for a message from the agent.
 func (a *Agent) Receive() (*Event, error) {
+	a.legacyReceiveUsed.Store(true)
 	select {
 	case <-a.chDone:
 		return nil, fmt.Errorf("agent is done")
@@ -1207,8 +1396,60 @@ func (a *Agent) Receive() (*Event, error) {
 	}
 }
 
+func (a *Agent) Subscribe() (<-chan *Event, func()) {
+	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
+	a.eventMu.Lock()
+	select {
+	case <-a.chDone:
+		a.eventMu.Unlock()
+		subscriber.stop()
+		return subscriber.events, func() {}
+	default:
+	}
+	a.nextSubscriberID++
+	id := a.nextSubscriberID
+	a.eventSubscribers[id] = subscriber
+	a.eventMu.Unlock()
+	state := a.ActiveModelState()
+	if state.ModelID != "" {
+		subscriber.publish(&Event{
+			Kind:       EventKindModelState,
+			ModelState: &state,
+			ActorID:    a.id,
+			ActorType:  a.agentType,
+			OccurredAt: time.Now(),
+		})
+	}
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			a.eventMu.Lock()
+			delete(a.eventSubscribers, id)
+			a.eventMu.Unlock()
+			subscriber.stop()
+		})
+	}
+	return subscriber.events, unsubscribe
+}
+
 // Send sends a message to the agent.
 func (a *Agent) Send(req *Request) error {
+	if req == nil {
+		return fmt.Errorf("request cannot be nil")
+	}
+	if req.Kind == RequestKindCommand {
+		if isFinalizedModelSelection(req) {
+			return a.sendFinalizedModelSelection(req)
+		}
+		select {
+		case <-a.chDone:
+			return fmt.Errorf("agent is done")
+		case a.chCommands <- req:
+			return nil
+		default:
+			return fmt.Errorf("agent command intake is busy")
+		}
+	}
 	select {
 	case <-a.chDone:
 		return fmt.Errorf("agent is done")
@@ -1219,7 +1460,19 @@ func (a *Agent) Send(req *Request) error {
 
 // Exit signals the agent to stop its main loop and exit gracefully.
 func (a *Agent) Exit() error {
-	close(a.chDone)
+	a.exitOnce.Do(func() {
+		close(a.chDone)
+		a.eventMu.Lock()
+		subscribers := make([]*eventSubscriber, 0, len(a.eventSubscribers))
+		for id, subscriber := range a.eventSubscribers {
+			subscribers = append(subscribers, subscriber)
+			delete(a.eventSubscribers, id)
+		}
+		a.eventMu.Unlock()
+		for _, subscriber := range subscribers {
+			subscriber.stop()
+		}
+	})
 	return nil
 }
 
