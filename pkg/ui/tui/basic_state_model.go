@@ -2,7 +2,6 @@ package tui
 
 import (
 	"errors"
-	"sort"
 	"strings"
 	"time"
 
@@ -21,29 +20,17 @@ type AgentClient interface {
 }
 
 type BasicStateModel struct {
-	Initialized           bool
-	GlobalState           GlobalState
+	GlobalState
 	Focus                 BasicStateFocus
-	MouseMode             bool
 	InputBox              component.InputBoxCompModel
 	OutputBox             component.OutputBoxCompModel
 	Sidebar               component.SidebarCompModel
 	ModelSelector         component.ModelSelectorModel
-	Agent                 AgentClient
-	InitialMessage        string
-	Receiving             bool
-	TurnPhase             agent.TurnPhase
-	TurnDetail            string
-	LastActivity          time.Time
 	StopConfirmationUntil time.Time
-	ActiveTurnID          string
 	ModelSelectorVisible  bool
 	Selection             *agent.SelectionRequest
-	Database              *db.DB
-	PromptHistory         []db.PromptHistory
 	PromptHistoryIndex    int
 	PromptHistoryDraft    string
-	promptHistoryVersion  uint64
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -96,20 +83,46 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 	if len(initialMessage) > 0 {
 		initMsg = initialMessage[0]
 	}
+	outputBox := component.NewOutputBoxModel()
+	global := GlobalState{
+		Database:     database,
+		Conversation: outputBox.Conversation,
+		PromptDraft:  initMsg,
+		runtime:      &sessionRuntime{},
+	}
 	return BasicStateModel{
+		GlobalState:        global,
 		Focus:              FocusInputBox,
 		InputBox:           component.NewInputBoxModel(initMsg),
-		OutputBox:          component.NewOutputBoxModel(),
+		OutputBox:          outputBox,
 		Sidebar:            component.NewSidebarModel(),
-		Database:           database,
 		PromptHistoryIndex: -1,
-		InitialMessage:     "",
 	}
+}
+
+func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
+	global.ensureRuntime()
+	global.ensureConversation()
+	model := BasicStateModel{
+		GlobalState:        global,
+		Focus:              FocusInputBox,
+		InputBox:           component.NewInputBoxModel(global.PromptDraft),
+		OutputBox:          component.NewOutputBoxModelWithConversation(global.Conversation),
+		Sidebar:            component.NewSidebarModel(),
+		PromptHistoryIndex: -1,
+	}
+	model.Sidebar.MouseMode = global.MouseMode
+	model.Sidebar.Provider = global.ProviderName
+	model.Sidebar.Model = global.ModelID
+	model.updateTurnStatus(time.Now())
+	model.resize(global.ViewWidth, global.ViewHeight)
+	return model
 }
 
 func (m *BasicStateModel) SetInput(text string) {
 	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue(text)
+	m.PromptDraft = text
 }
 
 func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) error {
@@ -120,6 +133,7 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 	m := NewBasicStateModelWithDB(database)
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
+	defer m.GlobalState.Close()
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	_, err := p.Run()
 	return err
@@ -127,62 +141,62 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 
 func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
-	if m.Database != nil {
-		cmds = append(cmds, loadPromptHistory(m.Database, m.promptHistoryVersion))
-	}
-	if m.Agent != nil {
-		cmds = append(cmds, waitForAgentEvent(m.Agent))
-	}
-	if m.InitialMessage != "" {
-		content := m.InitialMessage
-		cmds = append(cmds, func() tea.Msg { return initialPromptMsg{content: content} })
-	}
+	cmds = append(cmds, m.GlobalState.InitCommands()...)
 	return tea.Batch(cmds...)
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case activityTickMsg:
-		if !m.Receiving {
-			return m, nil
+	sessionUpdate := (&m.GlobalState).Update(msg)
+	if sessionUpdate.Handled {
+		if sessionUpdate.RefreshConversation {
+			m.OutputBox.Refresh()
 		}
-		m.Sidebar.AdvanceSpinner()
-		m.OutputBox.AdvanceToolSpinner()
-		m.updateTurnStatus(time.Time(msg))
-		return m, activityTick()
-	case tea.WindowSizeMsg:
-		m.GlobalState.ViewWidth = msg.Width
-		m.GlobalState.ViewHeight = msg.Height
-		m.resize(msg.Width, msg.Height)
-		m.Initialized = true
-		return m, nil
-	case initialPromptMsg:
-		return m.submit(msg.content)
+		m.Sidebar.MouseMode = m.MouseMode
+		m.Sidebar.Provider = m.ProviderName
+		m.Sidebar.Model = m.ModelID
+		if sessionUpdate.WindowSize {
+			windowSize := msg.(tea.WindowSizeMsg)
+			m.resize(windowSize.Width, windowSize.Height)
+		}
+		if sessionUpdate.ActivityTick {
+			m.Sidebar.AdvanceSpinner()
+			m.OutputBox.AdvanceToolSpinner()
+			m.updateTurnStatus(time.Time(msg.(activityTickMsg)))
+		}
+		if sessionUpdate.TokenPeek != "" {
+			m.Sidebar.SetTokenPeek(sessionUpdate.TokenPeek)
+		}
+		if sessionUpdate.Selection != nil {
+			m.Selection = sessionUpdate.Selection
+			m.ModelSelector = component.NewModelSelectorModel(sessionUpdate.Selection.Options)
+			m.ModelSelector.Title = sessionUpdate.Selection.Title
+			m.ModelSelector.Cancellable = sessionUpdate.Selection.Cancellable
+			m.ModelSelectorVisible = true
+			m.Focus = FocusModelSelector
+			m.resize(m.ViewWidth, m.ViewHeight)
+		}
+		switch msg := msg.(type) {
+		case agentEventMsg:
+			if msg.err != nil || (msg.event != nil && msg.event.End) {
+				m.StopConfirmationUntil = time.Time{}
+			}
+			m.updateTurnStatus(time.Now())
+		case agentSendResultMsg:
+			if msg.err != nil {
+				m.StopConfirmationUntil = time.Time{}
+			}
+			m.updateTurnStatus(time.Now())
+		}
+		if sessionUpdate.HasInitialPrompt {
+			model, command := m.submit(sessionUpdate.InitialPrompt)
+			return model, tea.Batch(sessionUpdate.Command, command)
+		}
+		return m, sessionUpdate.Command
+	}
+	switch msg := msg.(type) {
 	case component.InputSubmitMsg:
 		m.resetPromptHistoryNavigation()
 		return m.submit(msg.Value)
-	case promptHistoryLoadMsg:
-		if msg.err != nil {
-			if msg.version == m.promptHistoryVersion {
-				m.PromptHistory = nil
-			}
-			m.OutputBox.AppendError(msg.err)
-			return m, nil
-		}
-		if msg.version == m.promptHistoryVersion {
-			m.PromptHistory = msg.prompts
-		} else {
-			m.mergePromptHistory(msg.prompts)
-		}
-		return m, nil
-	case promptHistoryRecordMsg:
-		if msg.err != nil {
-			m.OutputBox.AppendError(msg.err)
-			return m, nil
-		}
-		m.promptHistoryVersion++
-		m.mergePromptHistory([]db.PromptHistory{msg.prompt})
-		return m, nil
 	case component.ModelSelectorSelectedMsg:
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
@@ -193,87 +207,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.submitSelection(&agent.CommandUIResult{Cancelled: true})
-	case agentEventMsg:
-		if msg.err != nil {
-			m.Receiving = false
-			m.TurnPhase = agent.TurnPhaseFailed
-			m.Sidebar.Active = false
-			m.Sidebar.Status = "Failed"
-			m.Sidebar.APIStatus = "Agent event channel failed"
-			m.OutputBox.AppendErrorForTurn(m.ActiveTurnID, msg.err)
-			return m, nil
-		}
-		if msg.event == nil {
-			return m, nil
-		}
-		if msg.event.Kind == agent.EventKindCommand {
-			m.handleCommandEvent(msg.event.Command)
-			waitCmd := waitForAgentEventStream(msg.events)
-			if m.Receiving {
-				return m, tea.Batch(waitCmd, activityTick())
-			}
-			return m, waitCmd
-		}
-		if msg.event.Kind == agent.EventKindSelection && msg.event.Selection != nil {
-			selection := *msg.event.Selection
-			m.Selection = &selection
-			m.ModelSelector = component.NewModelSelectorModel(selection.Options)
-			m.ModelSelector.Title = selection.Title
-			m.ModelSelector.Cancellable = selection.Cancellable
-			m.ModelSelectorVisible = true
-			m.Focus = FocusModelSelector
-			m.resize(m.GlobalState.ViewWidth, m.GlobalState.ViewHeight)
-			return m, waitForAgentEventStream(msg.events)
-		}
-		if msg.event.Kind == agent.EventKindModelState && msg.event.ModelState != nil {
-			m.Sidebar.Provider = msg.event.ModelState.ProviderName
-			m.Sidebar.Model = msg.event.ModelState.ModelID
-			return m, waitForAgentEventStream(msg.events)
-		}
-		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
-			return m, waitForAgentEventStream(msg.events)
-		}
-		m.TurnPhase = msg.event.Phase
-		m.TurnDetail = msg.event.Detail
-		if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
-			m.Sidebar.SetTokenPeek(msg.event.Content)
-		}
-		if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
-			m.LastActivity = msg.event.OccurredAt
-		}
-		if msg.event.End {
-			m.Receiving = false
-			m.StopConfirmationUntil = time.Time{}
-		}
-		m.updateTurnStatus(time.Now())
-		if err := m.OutputBox.AppendEvent(msg.event); err != nil {
-			m.OutputBox.AppendErrorForTurn(msg.event.TurnID, err)
-		}
-		if msg.event.End && m.ActiveTurnID == msg.event.TurnID {
-			m.ActiveTurnID = ""
-		}
-		if m.Agent != nil {
-			return m, waitForAgentEventStream(msg.events)
-		}
-		return m, nil
-	case agentSendResultMsg:
-		if msg.err != nil {
-			if msg.command {
-				m.OutputBox.AppendError(msg.err)
-				return m, nil
-			}
-			m.Receiving = false
-			m.TurnPhase = agent.TurnPhaseFailed
-			m.Sidebar.Active = false
-			m.Sidebar.Status = "Failed"
-			m.Sidebar.APIStatus = "Request could not be sent"
-			m.OutputBox.AppendErrorForTurn(msg.turnID, msg.err)
-			return m, nil
-		}
-		if m.Receiving {
-			return m, activityTick()
-		}
-		return m, nil
 	case tea.MouseMsg:
 		if !m.MouseMode || m.ModelSelectorVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
@@ -311,14 +244,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, tea.Quit
-		}
-		if msg.Type == tea.KeyCtrlP {
-			m.MouseMode = !m.MouseMode
-			m.Sidebar.MouseMode = m.MouseMode
-			if m.MouseMode {
-				return m, tea.EnableMouseCellMotion
-			}
-			return m, tea.DisableMouse
 		}
 		if m.ModelSelectorVisible {
 			var cmd tea.Cmd
@@ -371,6 +296,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			m.InputBox, cmd = m.InputBox.Update(msg)
+			m.PromptDraft = m.InputBox.Value()
 			return m, cmd
 		}
 		if m.Focus == FocusInputBox {
@@ -381,6 +307,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.Focus == FocusInputBox {
 		var cmd tea.Cmd
 		m.InputBox, cmd = m.InputBox.Update(msg)
+		m.PromptDraft = m.InputBox.Value()
 		return m, cmd
 	}
 	if m.Focus == FocusOutputBox {
@@ -398,6 +325,11 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	if m.stopConfirmationActive(now) {
 		m.Sidebar.Status = "Press again to stop the current response"
 		m.Sidebar.APIStatus = "Esc again within 2s"
+		return
+	}
+	if m.SessionError != "" && m.TurnPhase == agent.TurnPhaseFailed {
+		m.Sidebar.Status = "Failed"
+		m.Sidebar.APIStatus = m.SessionError
 		return
 	}
 	m.StopConfirmationUntil = time.Time{}
@@ -478,6 +410,7 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.InputBox.SetValue("")
+		m.PromptDraft = ""
 		return m, sendAgentRequest(m.Agent, &agent.Request{Kind: agent.RequestKindCommand, ID: uuid.NewString(), Command: parsed.Command})
 	}
 	if m.Receiving {
@@ -495,8 +428,10 @@ func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
 	}
 	m.ActiveTurnID = turnID
 	m.InputBox.SetValue("")
+	m.PromptDraft = ""
 	m.Receiving = true
 	m.TurnPhase = agent.TurnPhaseConnecting
+	m.SessionError = ""
 	m.updateTurnStatus(m.LastActivity)
 	sendCmd := sendAgentRequest(m.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
 	if m.Database != nil {
@@ -523,34 +458,6 @@ func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Mod
 	return model, tea.Batch(focusCmd, sendAgentRequest(model.Agent, request))
 }
 
-func (m *BasicStateModel) handleCommandEvent(command *agent.CommandEvent) {
-	if command == nil {
-		return
-	}
-	if command.Name == agent.CommandModel && command.Status == agent.CommandStatusAccepted && command.Code == "selection_required" {
-		return
-	}
-	if command.Name == agent.CommandCompact && command.Status == agent.CommandStatusAccepted {
-		if err := m.OutputBox.BeginTurn(command.RequestID); err != nil {
-			m.OutputBox.AppendError(err)
-			return
-		}
-		m.ActiveTurnID = command.RequestID
-		m.Receiving = true
-		m.TurnPhase = agent.TurnPhaseCompacting
-		m.TurnDetail = string(agent.CompactionStagePriorContext)
-		m.updateTurnStatus(time.Now())
-	}
-	switch command.Status {
-	case agent.CommandStatusRejected, agent.CommandStatusFailed:
-		m.OutputBox.AppendError(errors.New(command.Message))
-	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
-		if command.Message != "" {
-			m.OutputBox.AppendEvent(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message})
-		}
-	}
-}
-
 func (m *BasicStateModel) navigatePromptHistory(direction string) {
 	if direction == "up" {
 		if len(m.PromptHistory) == 0 {
@@ -563,6 +470,7 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 			m.PromptHistoryIndex++
 		}
 		m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
+		m.PromptDraft = m.InputBox.Value()
 		return
 	}
 
@@ -571,31 +479,13 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 	}
 	if m.PromptHistoryIndex == 0 {
 		m.InputBox.SetValue(m.PromptHistoryDraft)
+		m.PromptDraft = m.InputBox.Value()
 		m.resetPromptHistoryNavigation()
 		return
 	}
 	m.PromptHistoryIndex--
 	m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
-}
-
-func (m *BasicStateModel) mergePromptHistory(prompts []db.PromptHistory) {
-	byID := make(map[uint]db.PromptHistory, len(prompts)+len(m.PromptHistory))
-	for _, prompt := range prompts {
-		byID[prompt.ID] = prompt
-	}
-	for _, prompt := range m.PromptHistory {
-		byID[prompt.ID] = prompt
-	}
-	m.PromptHistory = make([]db.PromptHistory, 0, len(byID))
-	for _, prompt := range byID {
-		m.PromptHistory = append(m.PromptHistory, prompt)
-	}
-	sort.Slice(m.PromptHistory, func(i, j int) bool {
-		if m.PromptHistory[i].CreatedAt.Equal(m.PromptHistory[j].CreatedAt) {
-			return m.PromptHistory[i].ID > m.PromptHistory[j].ID
-		}
-		return m.PromptHistory[i].CreatedAt.After(m.PromptHistory[j].CreatedAt)
-	})
+	m.PromptDraft = m.InputBox.Value()
 }
 
 func (m *BasicStateModel) resetPromptHistoryNavigation() {
@@ -655,11 +545,6 @@ func (m BasicStateModel) View() string {
 	main := lipgloss.JoinVertical(lipgloss.Left, m.OutputBox.View(), m.InputBox.View())
 	view := lipgloss.JoinHorizontal(lipgloss.Top, main, m.Sidebar.View())
 	return strings.TrimRight(view, "\n")
-}
-
-func waitForAgentEvent(agentClient AgentClient) tea.Cmd {
-	events, _ := agentClient.Subscribe()
-	return waitForAgentEventStream(events)
 }
 
 func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {

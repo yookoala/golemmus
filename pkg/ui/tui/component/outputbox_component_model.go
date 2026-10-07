@@ -1,8 +1,6 @@
 package component
 
 import (
-	"fmt"
-
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
@@ -13,49 +11,19 @@ import (
 )
 
 type OutputBoxCompModel struct {
-	Content           string
-	Width             int
-	Height            int
-	Focused           bool
-	Viewport          viewport.Model
-	Transcript        *transcript.Transcript
-	ItemRows          map[string]RowSpan
-	SelectedItemID    string
-	ExpandedItems     map[string]bool
-	CollapsedItems    map[string]bool
-	legacyGenerations map[string]string
-	renderCache       transcriptRenderCache
-	toolSpinner       spinner.Model
-
-	activeTurnID string
-	nextID       uint64
-	turns        map[string]bool
-	openTurns    map[string]bool
-	generations  map[generationKey]bool
-	textRuns     map[runKey]transcript.ItemID
-	lastRunKind  map[runGroup]transcript.Kind
-	toolItems    map[toolKey]transcript.ItemID
-}
-
-type generationKey struct {
-	turnID       string
-	generationID string
-}
-
-type runGroup struct {
-	turnID       string
-	generationID string
-}
-
-type runKey struct {
-	group runGroup
-	kind  transcript.Kind
-}
-
-type toolKey struct {
-	turnID       string
-	generationID string
-	callID       string
+	Content        string
+	Width          int
+	Height         int
+	Focused        bool
+	Viewport       viewport.Model
+	Conversation   *ConversationModel
+	Transcript     *transcript.Transcript
+	ItemRows       map[string]RowSpan
+	SelectedItemID string
+	ExpandedItems  map[string]bool
+	CollapsedItems map[string]bool
+	renderCache    transcriptRenderCache
+	toolSpinner    spinner.Model
 }
 
 type scrollAnchor struct {
@@ -64,21 +32,22 @@ type scrollAnchor struct {
 }
 
 func NewOutputBoxModel() OutputBoxCompModel {
+	return NewOutputBoxModelWithConversation(NewConversationModel())
+}
+
+func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBoxCompModel {
+	if conversation == nil {
+		conversation = NewConversationModel()
+	}
 	return OutputBoxCompModel{
-		Width:             80,
-		Viewport:          viewport.New(80, 0),
-		Transcript:        transcript.New(),
-		ItemRows:          make(map[string]RowSpan),
-		ExpandedItems:     make(map[string]bool),
-		CollapsedItems:    make(map[string]bool),
-		turns:             make(map[string]bool),
-		openTurns:         make(map[string]bool),
-		generations:       make(map[generationKey]bool),
-		textRuns:          make(map[runKey]transcript.ItemID),
-		lastRunKind:       make(map[runGroup]transcript.Kind),
-		toolItems:         make(map[toolKey]transcript.ItemID),
-		legacyGenerations: make(map[string]string),
-		toolSpinner:       spinner.New(spinner.WithSpinner(spinner.Dot)),
+		Width:          80,
+		Viewport:       viewport.New(80, 0),
+		Conversation:   conversation,
+		Transcript:     conversation.Transcript,
+		ItemRows:       make(map[string]RowSpan),
+		ExpandedItems:  make(map[string]bool),
+		CollapsedItems: make(map[string]bool),
+		toolSpinner:    spinner.New(spinner.WithSpinner(spinner.Dot)),
 	}
 }
 
@@ -111,221 +80,41 @@ func (m *OutputBoxCompModel) SetSize(width, height int) {
 }
 
 func (m *OutputBoxCompModel) BeginTurn(turnID string) error {
-	if err := m.Transcript.StartTurn(transcript.TurnID(turnID)); err != nil {
-		return err
+	err := m.Conversation.BeginTurn(turnID)
+	if err == nil {
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}
-	m.turns[turnID] = true
-	m.openTurns[turnID] = true
-	m.activeTurnID = turnID
-	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-	return nil
+	return err
 }
 
 func (m *OutputBoxCompModel) AppendUserMessage(text string) {
-	turnID := m.newID("turn")
-	if err := m.AppendUserMessageForTurn(m.newID("user"), turnID, text); err != nil {
-		m.AppendError(err)
-	}
+	m.Conversation.AppendUserMessage(text)
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
 func (m *OutputBoxCompModel) AppendUserMessageForTurn(itemID, turnID, text string) error {
-	if err := m.Transcript.AddUserMessage(transcript.ItemID(itemID), transcript.TurnID(turnID), text); err != nil {
-		return err
+	err := m.Conversation.AppendUserMessageForTurn(itemID, turnID, text)
+	if err == nil {
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}
-	m.turns[turnID] = true
-	m.openTurns[turnID] = true
-	m.activeTurnID = turnID
-	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-	return nil
+	return err
 }
 
 func (m *OutputBoxCompModel) AppendEvent(event *agent.Event) error {
-	if event == nil {
-		return nil
-	}
-	turnID := event.TurnID
-	if turnID == "" {
-		turnID = m.activeTurnID
-	}
-	if turnID == "" || !m.turns[turnID] {
-		turnID = m.newID("turn")
-		if err := m.BeginTurn(turnID); err != nil {
-			return err
-		}
-	}
-	m.activeTurnID = turnID
 	wasAtBottom, currentOffset := m.Viewport.AtBottom(), m.Viewport.YOffset
-
-	generationID := event.GenerationID
-	if generationID == "" && isStreamingEvent(event) {
-		generationID = m.legacyGenerations[turnID]
-		if generationID == "" {
-			generationID = m.newID("generation")
-			m.legacyGenerations[turnID] = generationID
-		}
-	}
-	if generationID != "" && event.GenerationState == agent.GenerationStateStarted {
-		if err := m.startGeneration(turnID, generationID); err != nil {
-			return err
-		}
-	}
-	if generationID != "" && isTerminalGenerationState(event.GenerationState) {
-		key := generationKey{turnID: turnID, generationID: generationID}
-		if !m.generations[key] {
-			if err := m.startGeneration(turnID, generationID); err != nil {
-				return err
-			}
-		}
-		if err := m.Transcript.FinishGeneration(transcript.TurnID(turnID), transcript.GenerationID(generationID), transcriptStateForGeneration(event.GenerationState)); err != nil {
-			return err
-		}
-		m.generations[key] = false
-	}
-
-	if event.ToolCall != nil {
-		if err := m.applyToolEvent(turnID, generationID, event.ToolCall); err != nil {
-			return err
-		}
-	} else if event.Type != agent.EventTypeToolCallRequest {
-		if err := m.applyVisibleEvent(turnID, generationID, event); err != nil {
-			return err
-		}
-	}
-
-	if event.End {
-		outcome := transcriptStateForTurn(event.Phase)
-		if err := m.Transcript.FinishTurn(transcript.TurnID(turnID), outcome); err != nil {
-			return err
-		}
-		m.openTurns[turnID] = false
-		for key := range m.generations {
-			if key.turnID == turnID {
-				m.generations[key] = false
-			}
-		}
-		if m.activeTurnID == turnID {
-			m.activeTurnID = ""
-		}
-	}
+	err := m.Conversation.AppendEvent(event)
 	m.refreshTranscript(wasAtBottom, currentOffset)
-	return nil
+	return err
 }
 
 func (m *OutputBoxCompModel) AppendError(err error) {
-	m.AppendErrorForTurn("", err)
-}
-
-func (m *OutputBoxCompModel) AppendErrorForTurn(turnID string, err error) {
-	if err == nil {
-		return
-	}
-	if turnID == "" || !m.openTurns[turnID] {
-		turnID = m.newID("turn")
-		if m.BeginTurn(turnID) != nil {
-			return
-		}
-	}
-	_ = m.Transcript.AddNoticeWithState(transcript.ItemID(m.newID("notice")), transcript.TurnID(turnID), fmt.Sprintf("[Error: %s]", err), transcript.StateFailed)
-	if m.openTurns[turnID] {
-		_ = m.Transcript.FinishTurn(transcript.TurnID(turnID), transcript.StateFailed)
-		m.openTurns[turnID] = false
-	}
-	if m.activeTurnID == turnID {
-		m.activeTurnID = ""
-	}
+	m.Conversation.AppendError(err)
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
-func (m *OutputBoxCompModel) applyToolEvent(turnID, generationID string, call *agent.ToolCallEvent) error {
-	key := toolKey{turnID: turnID, generationID: generationID, callID: call.CallID}
-	itemID, exists := m.toolItems[key]
-	if call.State == agent.ToolCallStateStarted {
-		if !exists {
-			itemID = transcript.ItemID(m.newID("tool"))
-			if err := m.Transcript.StartTool(itemID, transcript.TurnID(turnID), transcript.GenerationID(generationID), call.CallID, call.Name, call.Arguments, call.Intent); err != nil {
-				return err
-			}
-			m.toolItems[key] = itemID
-			return nil
-		}
-		return fmt.Errorf("duplicate tool start for call %q", call.CallID)
-	}
-	if !exists {
-		return fmt.Errorf("tool outcome for unknown call %q", call.CallID)
-	}
-	return m.Transcript.FinishTool(itemID, call.Result, call.Error, transcriptStateForTool(call.State))
-}
-
-func (m *OutputBoxCompModel) applyVisibleEvent(turnID, generationID string, event *agent.Event) error {
-	if isStreamingEvent(event) {
-		kind := transcript.KindAssistantText
-		if event.Type == agent.EventTypeReasoning || event.Phase == agent.TurnPhaseStreamingReasoning {
-			kind = transcript.KindReasoning
-		}
-		if event.Content == "" || (kind == transcript.KindReasoning && event.Content == "\n" && m.lastRunKind[runGroup{turnID, generationID}] != kind) {
-			return nil
-		}
-		if generationID == "" {
-			generationID = m.newID("generation")
-		}
-		if err := m.ensureGeneration(turnID, generationID); err != nil {
-			return err
-		}
-		group := runGroup{turnID: turnID, generationID: generationID}
-		run := runKey{group: group, kind: kind}
-		itemID, exists := m.textRuns[run]
-		if !exists || m.lastRunKind[group] != kind {
-			itemID = transcript.ItemID(m.newID("text"))
-			if err := m.Transcript.StartTextRun(itemID, transcript.TurnID(turnID), transcript.GenerationID(generationID), kind); err != nil {
-				return err
-			}
-			m.textRuns[run] = itemID
-		}
-		if err := m.Transcript.AppendText(itemID, event.Content); err != nil {
-			return err
-		}
-		m.lastRunKind[group] = kind
-		return nil
-	}
-
-	content := event.Content
-	if content == "" {
-		content = phaseNotice(event)
-	}
-	if content == "" {
-		return nil
-	}
-	state := transcript.StateSucceeded
-	if event.Phase == agent.TurnPhaseFailed || event.Type == agent.EventTypeError {
-		state = transcript.StateFailed
-	} else if event.Phase == agent.TurnPhaseCanceled {
-		state = transcript.StateCanceled
-	}
-	return m.Transcript.AddNoticeWithState(transcript.ItemID(m.newID("notice")), transcript.TurnID(turnID), content, state)
-}
-
-func isStreamingEvent(event *agent.Event) bool {
-	return event.Phase == agent.TurnPhaseStreamingText || event.Phase == agent.TurnPhaseStreamingReasoning || event.Type == agent.EventTypeReasoning
-}
-
-func (m *OutputBoxCompModel) startGeneration(turnID, generationID string) error {
-	key := generationKey{turnID: turnID, generationID: generationID}
-	if m.generations[key] {
-		return fmt.Errorf("generation %q already started for turn %q", generationID, turnID)
-	}
-	if err := m.Transcript.StartGeneration(transcript.TurnID(turnID), transcript.GenerationID(generationID)); err != nil {
-		return err
-	}
-	m.generations[key] = true
-	return nil
-}
-
-func (m *OutputBoxCompModel) ensureGeneration(turnID, generationID string) error {
-	key := generationKey{turnID: turnID, generationID: generationID}
-	if m.generations[key] {
-		return nil
-	}
-	return m.startGeneration(turnID, generationID)
+func (m *OutputBoxCompModel) AppendErrorForTurn(turnID string, err error) {
+	m.Conversation.AppendErrorForTurn(turnID, err)
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
 func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset int) {
@@ -347,22 +136,8 @@ func (m *OutputBoxCompModel) setViewportContent() {
 	m.Viewport.SetContent(ansi.Wrap(m.Content, max(1, m.Viewport.Width), " "))
 }
 
-func (m *OutputBoxCompModel) newID(prefix string) string {
-	m.nextID++
-	return fmt.Sprintf("%s-%d", prefix, m.nextID)
-}
-
-func transcriptStateForGeneration(state agent.GenerationState) transcript.State {
-	switch state {
-	case agent.GenerationStateSucceeded:
-		return transcript.StateSucceeded
-	case agent.GenerationStateCanceled:
-		return transcript.StateCanceled
-	case agent.GenerationStateIncomplete:
-		return transcript.StateIncomplete
-	default:
-		return transcript.StateFailed
-	}
+func (m *OutputBoxCompModel) Refresh() {
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
 func (m *OutputBoxCompModel) captureScrollAnchor(offset int) (scrollAnchor, bool) {
@@ -394,56 +169,6 @@ func (m *OutputBoxCompModel) restoreScrollAnchor(anchor scrollAnchor) {
 	}
 	row := min(max(0, anchor.row), max(0, span.End-span.Start-1))
 	m.Viewport.SetYOffset(span.Start + row)
-}
-
-func transcriptStateForTool(state agent.ToolCallState) transcript.State {
-	switch state {
-	case agent.ToolCallStateSucceeded:
-		return transcript.StateSucceeded
-	case agent.ToolCallStateCanceled:
-		return transcript.StateCanceled
-	case agent.ToolCallStateIncomplete:
-		return transcript.StateIncomplete
-	default:
-		return transcript.StateFailed
-	}
-}
-
-func transcriptStateForTurn(phase agent.TurnPhase) transcript.State {
-	switch phase {
-	case agent.TurnPhaseFailed:
-		return transcript.StateFailed
-	case agent.TurnPhaseCanceled:
-		return transcript.StateCanceled
-	default:
-		return transcript.StateSucceeded
-	}
-}
-
-func isTerminalGenerationState(state agent.GenerationState) bool {
-	return state == agent.GenerationStateSucceeded || state == agent.GenerationStateFailed || state == agent.GenerationStateCanceled || state == agent.GenerationStateIncomplete
-}
-
-func phaseNotice(event *agent.Event) string {
-	switch event.Phase {
-	case agent.TurnPhaseNoRecentActivity:
-		return "[No activity for " + event.Detail + "]"
-	case agent.TurnPhaseCheckingProvider:
-		return "[Checking provider reachability]"
-	case agent.TurnPhaseProviderReachable:
-		return "[Provider reachable; active stream may still be stalled]"
-	case agent.TurnPhaseProviderUnavailable:
-		return "[Provider unavailable: " + event.Detail + "]"
-	case agent.TurnPhaseCanceled:
-		return "[Turn canceled]"
-	case agent.TurnPhaseFailed:
-		if event.Detail != "" {
-			return "[Turn failed: " + event.Detail + "]"
-		}
-		return "[Turn failed]"
-	default:
-		return ""
-	}
 }
 
 func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {

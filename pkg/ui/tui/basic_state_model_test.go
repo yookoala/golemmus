@@ -20,6 +20,8 @@ type testAgentClient struct {
 	requests   []*agent.Request
 	events     []*agent.Event
 	terminated int
+	subscribed int
+	canceled   int
 }
 
 func (a *testAgentClient) Send(request *agent.Request) error {
@@ -28,16 +30,37 @@ func (a *testAgentClient) Send(request *agent.Request) error {
 }
 
 func (a *testAgentClient) Subscribe() (<-chan *agent.Event, func()) {
+	a.subscribed++
 	events := make(chan *agent.Event, len(a.events))
 	for _, event := range a.events {
 		events <- event
 	}
-	return events, func() {}
+	return events, func() { a.canceled++ }
 }
 
 func (a *testAgentClient) Terminate() {
 	a.terminated++
 }
+
+type alternateTestState struct {
+	GlobalState
+	HandledMessages int
+}
+
+func (m alternateTestState) Init() tea.Cmd {
+	return tea.Batch(m.GlobalState.InitCommands()...)
+}
+
+func (m alternateTestState) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	effect := (&m.GlobalState).Update(msg)
+	if effect.Handled {
+		m.HandledMessages++
+		return m, effect.Command
+	}
+	return m, nil
+}
+
+func (m alternateTestState) View() string { return "alternate" }
 
 func TestNewBasicStateModel(t *testing.T) {
 	m := NewBasicStateModel()
@@ -90,6 +113,101 @@ func TestBasicStateModel_Update(t *testing.T) {
 	_, quitCmd := model.Update(ctrlCMsg)
 	if quitCmd == nil {
 		t.Fatalf("expected quitCmd on ctrl+c, got nil")
+	}
+}
+
+func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.InitialMessage = "startup prompt"
+	model.GlobalState.Initialized = true
+	model.GlobalState.ViewWidth = 100
+	model.GlobalState.ViewHeight = 30
+	model.SetInput("unsent draft")
+	model.PromptHistory = []db.PromptHistory{{ID: 7, Content: "previous prompt"}}
+	model.PromptHistoryVersion = 3
+	model.MouseMode = true
+	model.ProviderName = "provider-a"
+	model.ModelID = "model-a"
+	model.Receiving = true
+	model.ActiveTurnID = "turn-1"
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Conversation.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted}); err != nil {
+		t.Fatal(err)
+	}
+
+	initCommands := model.GlobalState.InitCommands()
+	if client.subscribed != 1 || len(initCommands) != 2 {
+		t.Fatalf("session initialization = subscriptions:%d commands:%d; want one subscription and stream/startup commands", client.subscribed, len(initCommands))
+	}
+	if message, ok := initCommands[1]().(initialPromptMsg); !ok || message.content != "startup prompt" {
+		t.Fatalf("initial prompt command = %#v", initCommands[1]())
+	}
+	if commands := model.GlobalState.InitCommands(); len(commands) != 0 {
+		t.Fatalf("repeated initialization returned %d session commands", len(commands))
+	}
+
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText,
+		Phase: agent.TurnPhaseStreamingText, Content: "first ",
+	}})
+	model = updated.(BasicStateModel)
+	alternate := alternateTestState{GlobalState: model.GlobalState}
+	updatedAlternate, _ := alternate.Update(agentEventMsg{event: &agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText,
+		Phase: agent.TurnPhaseStreamingText, Content: "second",
+	}})
+	alternate = updatedAlternate.(alternateTestState)
+	updatedAlternate, _ = alternate.Update(promptHistoryRecordMsg{prompt: db.PromptHistory{ID: 8, Content: "new prompt"}})
+	alternate = updatedAlternate.(alternateTestState)
+	updatedAlternate, _ = alternate.Update(promptHistoryLoadMsg{
+		prompts: []db.PromptHistory{{ID: 6, Content: "late prompt"}},
+		version: 2,
+	})
+	alternate = updatedAlternate.(alternateTestState)
+	if alternate.HandledMessages != 3 || !alternate.Receiving || alternate.ActiveTurnID != "turn-1" {
+		t.Fatalf("alternate view did not preserve and process active turn: %+v", alternate.TurnState)
+	}
+	if !alternate.runtime.activityTickScheduled {
+		t.Fatal("active turn lost its shared activity tick while another view was active")
+	}
+
+	returned := NewBasicStateModelFromGlobalState(alternate.GlobalState)
+	if !returned.Initialized || returned.ViewWidth != 100 || returned.ViewHeight != 30 {
+		t.Fatalf("window state was not restored: initialized=%t dimensions=%dx%d", returned.Initialized, returned.ViewWidth, returned.ViewHeight)
+	}
+	if returned.InputBox.Value() != "unsent draft" || returned.PromptDraft != "unsent draft" {
+		t.Fatalf("prompt draft was not restored: widget=%q shared=%q", returned.InputBox.Value(), returned.PromptDraft)
+	}
+	if len(returned.PromptHistory) != 3 || returned.PromptHistoryVersion != 4 {
+		t.Fatalf("prompt history was not restored: %+v", returned.PromptHistoryState)
+	}
+	for _, id := range []uint{6, 7, 8} {
+		found := false
+		for _, prompt := range returned.PromptHistory {
+			found = found || prompt.ID == id
+		}
+		if !found {
+			t.Fatalf("late prompt history load lost ID %d: %+v", id, returned.PromptHistory)
+		}
+	}
+	if returned.Agent != client || !returned.MouseMode || !returned.Sidebar.MouseMode || returned.Sidebar.Provider != "provider-a" || returned.Sidebar.Model != "model-a" {
+		t.Fatalf("session dependencies or sidebar identity were not restored: agent=%t mouse=%t sidebar=%+v", returned.Agent == client, returned.MouseMode, returned.Sidebar)
+	}
+	items := returned.Conversation.Transcript.Snapshot().Items
+	if len(items) != 2 || items[1].Text != "first second" || !strings.Contains(returned.OutputBox.Content, "first second") {
+		t.Fatalf("conversation did not survive view replacement: items=%+v output=%q", items, returned.OutputBox.Content)
+	}
+	if client.subscribed != 1 {
+		t.Fatalf("view reconstruction created another agent subscription: %d", client.subscribed)
+	}
+	returned.GlobalState.Close()
+	if client.canceled != 1 {
+		t.Fatalf("session cleanup canceled subscription %d times", client.canceled)
 	}
 }
 
@@ -1109,7 +1227,7 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := NewBasicStateModelWithDB(database)
-	staleLoad := loadPromptHistory(database, model.promptHistoryVersion)()
+	staleLoad := loadPromptHistory(database, model.PromptHistoryVersion)()
 	recordResult := recordPrompt(database, "submitted")()
 	updated, _ := model.Update(recordResult)
 	model = updated.(BasicStateModel)
