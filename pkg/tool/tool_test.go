@@ -21,6 +21,10 @@ func (stub resultTool) Info() llms.Tool {
 	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{Name: "result"}}
 }
 
+func (stub resultTool) Describe(context.Context, string) string {
+	return "Return a test result"
+}
+
 func (stub resultTool) Use(context.Context, string) (any, error) {
 	return stub.output, stub.err
 }
@@ -190,6 +194,41 @@ func TestToolInterfaceImplementations(t *testing.T) {
 	}
 	if want, have := 10, len(tool.DefaultTools()); want != have {
 		t.Fatalf("expected %d DefaultTools, got %d", want, have)
+	}
+}
+
+func TestToolDescriptions(t *testing.T) {
+	tests := []struct {
+		name         string
+		tool         tool.Tool
+		validInput   string
+		validWant    string
+		invalidInput string
+		invalidWant  string
+	}{
+		{"read file", tool.NewReadFile(), `{"filename":"notes.txt"}`, `Read file "notes.txt"`, `{}`, "Read file without filename"},
+		{"append file", tool.NewAppendFile(), `{"filename":"notes.txt","text":"hi"}`, `Append 2 bytes to file "notes.txt"`, `{}`, "Append file without filename"},
+		{"read file segment", tool.NewReadFileSegment(), `{"filename":"notes.txt","starting_line":3,"number_of_lines":2}`, `Read 2 lines from file "notes.txt" starting at line 3`, `{}`, "Read file segment without filename"},
+		{"write file", tool.NewWriteFile(), `{"filename":"notes.txt","content":"hello"}`, `Write 5 bytes into file "notes.txt"`, `{}`, "Write file without filename"},
+		{"delete file", tool.NewDeleteFile(), `{"path":"notes.txt"}`, `Delete file "notes.txt"`, `{}`, "Delete file without path"},
+		{"git command", tool.NewGitCmd(), `{"args":["status","--short"]}`, `Run git command "git status --short"`, `{}`, "Run git command without arguments"},
+		{"find command", tool.NewFindCmd(), `{"args":[".","-name","*.go"]}`, `Run find command "find . -name *.go"`, `{}`, "Run find command without arguments"},
+		{"grep command", tool.NewGrepCmd(), `{"args":["TODO","notes.txt"]}`, `Run grep command "grep TODO notes.txt"`, `{}`, "Run grep command without arguments"},
+		{"glob search", tool.NewGlobSearch(), `{"pattern":"*.go"}`, `Search files matching "*.go"`, `{}`, "Search files without pattern"},
+		{"bash command", tool.NewBashCmd(), `{"command":"pwd"}`, `Run bash command "pwd"`, `{}`, "Run bash command without command"},
+		{"list skills", tool.NewListSkills(), `{}`, "List available skills", `{`, "List available skills"},
+		{"skill", tool.NewSkill(), `{"name":"testing"}`, `Use skill "testing"`, `{}`, "Use skill without name"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := test.tool.Describe(context.Background(), test.validInput); got != test.validWant {
+				t.Errorf("Describe(%s) = %q, want %q", test.validInput, got, test.validWant)
+			}
+			if got := test.tool.Describe(context.Background(), test.invalidInput); got != test.invalidWant {
+				t.Errorf("Describe(%s) = %q, want %q", test.invalidInput, got, test.invalidWant)
+			}
+		})
 	}
 }
 

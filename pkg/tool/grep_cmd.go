@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -39,6 +40,16 @@ func (t *GrepCmd) Info() llms.Tool {
 			},
 		},
 	}
+}
+
+// Describe describes the intended grep_cmd call.
+func (t *GrepCmd) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	args, ok := describeStrings(describeArgs(input), "args")
+	if !ok {
+		return "Run grep command without arguments"
+	}
+	return fmt.Sprintf("Run grep command %q", "grep "+strings.Join(args, " "))
 }
 
 // Use executes the grep_cmd tool.

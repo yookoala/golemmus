@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -39,6 +40,16 @@ func (t *GitCmd) Info() llms.Tool {
 			},
 		},
 	}
+}
+
+// Describe describes the intended git_cmd call.
+func (t *GitCmd) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	args, ok := describeStrings(describeArgs(input), "args")
+	if !ok {
+		return "Run git command without arguments"
+	}
+	return fmt.Sprintf("Run git command %q", "git "+strings.Join(args, " "))
 }
 
 // Use executes the git_cmd tool.

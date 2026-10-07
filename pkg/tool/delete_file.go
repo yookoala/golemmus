@@ -40,6 +40,16 @@ func (t *DeleteFile) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended delete_file call.
+func (t *DeleteFile) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	target, ok := describeString(describeArgs(input), "path")
+	if !ok {
+		return "Delete file without path"
+	}
+	return fmt.Sprintf("Delete file %q", target)
+}
+
 // Use executes the delete_file tool.
 func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

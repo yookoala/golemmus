@@ -39,6 +39,21 @@ func (t *AppendFile) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended append_file call.
+func (t *AppendFile) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	args := describeArgs(input)
+	filename, ok := describeString(args, "filename")
+	if !ok {
+		return "Append file without filename"
+	}
+	text, ok := args["text"].(string)
+	if !ok {
+		return fmt.Sprintf("Append to file %q without text", filename)
+	}
+	return fmt.Sprintf("Append %d bytes to file %q", len(text), filename)
+}
+
 // Use executes the append_file tool.
 func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

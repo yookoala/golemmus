@@ -40,6 +40,16 @@ func (t *GlobSearch) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended glob_search call.
+func (t *GlobSearch) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	pattern, ok := describeString(describeArgs(input), "pattern")
+	if !ok {
+		return "Search files without pattern"
+	}
+	return fmt.Sprintf("Search files matching %q", pattern)
+}
+
 // Use executes the glob_search tool.
 func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

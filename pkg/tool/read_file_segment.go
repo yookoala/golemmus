@@ -41,6 +41,24 @@ func (t *ReadFileSegment) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended read_file_segment call.
+func (t *ReadFileSegment) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	args := describeArgs(input)
+	filename, ok := describeString(args, "filename")
+	if !ok {
+		return "Read file segment without filename"
+	}
+	startingLine, ok := args["starting_line"].(float64)
+	if !ok || startingLine < 1 || startingLine != float64(int(startingLine)) {
+		return fmt.Sprintf("Read file %q without starting line", filename)
+	}
+	if numberOfLines, exists := args["number_of_lines"].(float64); exists && numberOfLines >= 1 && numberOfLines == float64(int(numberOfLines)) {
+		return fmt.Sprintf("Read %d lines from file %q starting at line %d", int(numberOfLines), filename, int(startingLine))
+	}
+	return fmt.Sprintf("Read file %q starting at line %d", filename, int(startingLine))
+}
+
 // Use executes the read_file_segment tool.
 func (t *ReadFileSegment) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

@@ -40,6 +40,16 @@ func (t *BashCmd) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended bash_cmd call.
+func (t *BashCmd) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	command, ok := describeString(describeArgs(input), "command")
+	if !ok {
+		return "Run bash command without command"
+	}
+	return fmt.Sprintf("Run bash command %q", command)
+}
+
 // Use executes the bash_cmd tool.
 func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)

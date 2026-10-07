@@ -116,6 +116,10 @@ func (stub *recordingReadTool) Info() llms.Tool {
 	return tool.NewReadFile().Info()
 }
 
+func (stub *recordingReadTool) Describe(ctx context.Context, input string) string {
+	return tool.NewReadFile().Describe(ctx, input)
+}
+
 func (stub *recordingReadTool) Use(ctx context.Context, input string) (any, error) {
 	stub.inputs = append(stub.inputs, input)
 	if stub.started != nil {
