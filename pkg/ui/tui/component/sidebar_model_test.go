@@ -1,6 +1,21 @@
 package component
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestSidebarShowsMouseModeAndShortcut(t *testing.T) {
+	model := NewSidebarModel()
+	model.SetSize(24, 24)
+	if view := model.View(); !strings.Contains(view, "MOUSE") || !strings.Contains(view, "Off · Ctrl+P") {
+		t.Fatalf("mouse-off indicator missing: %q", view)
+	}
+	model.MouseMode = true
+	if view := model.View(); !strings.Contains(view, "On · Ctrl+P") {
+		t.Fatalf("mouse-on indicator missing: %q", view)
+	}
+}
 
 func TestSidebarSpinnerAdvancesOnlyWhileActive(t *testing.T) {
 	model := NewSidebarModel()

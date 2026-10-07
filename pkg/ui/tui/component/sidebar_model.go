@@ -21,6 +21,7 @@ type SidebarCompModel struct {
 	Model     string
 	APIStatus string
 	Active    bool
+	MouseMode bool
 	Width     int
 	Height    int
 
@@ -67,6 +68,9 @@ func (m SidebarCompModel) View() string {
 		sidebarLabel.Render("STATUS"),
 		m.statusView(),
 		"",
+		sidebarLabel.Render("MOUSE"),
+		m.mouseModeView(),
+		"",
 		sidebarLabel.Render("LATEST TOKEN"),
 		m.tokenPeekView(),
 		"",
@@ -80,6 +84,13 @@ func (m SidebarCompModel) View() string {
 		m.APIStatus,
 	)
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
+}
+
+func (m SidebarCompModel) mouseModeView() string {
+	if m.MouseMode {
+		return "On · Ctrl+P"
+	}
+	return "Off · Ctrl+P"
 }
 
 func (m SidebarCompModel) statusView() string {

@@ -24,6 +24,7 @@ type BasicStateModel struct {
 	Initialized           bool
 	GlobalState           GlobalState
 	Focus                 BasicStateFocus
+	MouseMode             bool
 	InputBox              component.InputBoxCompModel
 	OutputBox             component.OutputBoxCompModel
 	Sidebar               component.SidebarCompModel
@@ -273,6 +274,33 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, activityTick()
 		}
 		return m, nil
+	case tea.MouseMsg:
+		if !m.MouseMode || m.ModelSelectorVisible || msg.Action != tea.MouseActionPress {
+			return m, nil
+		}
+		if msg.X < 0 || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= m.OutputBox.Height+2 {
+			return m, nil
+		}
+		viewportOriginX, viewportOriginY := 1, 2
+		isWheel := tea.MouseEvent(msg).IsWheel()
+		if msg.Button != tea.MouseButtonLeft && !isWheel {
+			return m, nil
+		}
+		inViewport := msg.Y >= viewportOriginY && msg.Y < viewportOriginY+m.OutputBox.Viewport.Height && msg.X >= viewportOriginX && msg.X < viewportOriginX+m.OutputBox.Viewport.Width
+		if isWheel && !inViewport {
+			return m, nil
+		}
+		m.InputBox.Blur()
+		m.Focus = FocusOutputBox
+		m.OutputBox.Focused = true
+		if !inViewport {
+			return m, nil
+		}
+		msg.X -= viewportOriginX
+		msg.Y -= viewportOriginY
+		var cmd tea.Cmd
+		m.OutputBox, cmd = m.OutputBox.Update(msg)
+		return m, cmd
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			if m.Receiving {
@@ -283,6 +311,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, tea.Quit
+		}
+		if msg.Type == tea.KeyCtrlP {
+			m.MouseMode = !m.MouseMode
+			m.Sidebar.MouseMode = m.MouseMode
+			if m.MouseMode {
+				return m, tea.EnableMouseCellMotion
+			}
+			return m, tea.DisableMouse
 		}
 		if m.ModelSelectorVisible {
 			var cmd tea.Cmd
