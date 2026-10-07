@@ -64,7 +64,7 @@ func AllTools() []Tool {
 	return []Tool{
 		NewReadFile(),
 		NewAppendFile(),
-		NewReadFileSegment(),
+		NewEditFile(),
 		NewWriteFile(),
 		NewDeleteFile(),
 		NewGitCmd(),
@@ -80,7 +80,7 @@ func AllToolsWithSkills(skills SkillInfos) []Tool {
 	return []Tool{
 		NewReadFile(),
 		NewAppendFile(),
-		NewReadFileSegment(),
+		NewEditFile(),
 		NewWriteFile(),
 		NewDeleteFile(),
 		NewGitCmd(),

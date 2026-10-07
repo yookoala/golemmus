@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -24,8 +25,8 @@ func (t *ReadFile) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "read_file",
-			Description: "Reads the contents of a file.",
+			Name:        "read",
+			Description: "Reads a file, optionally limited to an inclusive one-based line range. Omitted bounds mean first line or EOF.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -33,6 +34,8 @@ func (t *ReadFile) Info() llms.Tool {
 						"type":        "string",
 						"description": "The path to the file to read",
 					},
+					"start_line": map[string]any{"type": "integer", "description": "First line to read (one-based); omit for line 1"},
+					"end_line":   map[string]any{"type": "integer", "description": "Last line to read (inclusive); omit for EOF"},
 				},
 				"required": []string{"filename"},
 			},
@@ -40,17 +43,29 @@ func (t *ReadFile) Info() llms.Tool {
 	}
 }
 
-// Describe describes the intended read_file call.
+// Describe describes the intended read call.
 func (t *ReadFile) Describe(ctx context.Context, input string) string {
 	_ = ctx
-	filename, ok := describeString(describeArgs(input), "filename")
+	args := describeArgs(input)
+	filename, ok := describeString(args, "filename")
 	if !ok {
 		return "Read file without filename"
+	}
+	start, hasStart := args["start_line"]
+	end, hasEnd := args["end_line"]
+	if hasStart && hasEnd {
+		return fmt.Sprintf("Read file %q from line %v through line %v", filename, start, end)
+	}
+	if hasStart {
+		return fmt.Sprintf("Read file %q starting at line %v", filename, start)
+	}
+	if hasEnd {
+		return fmt.Sprintf("Read file %q through line %v", filename, end)
 	}
 	return fmt.Sprintf("Read file %q", filename)
 }
 
-// Use executes the read_file tool.
+// Use executes the read tool.
 func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx
 	args, err := parseArgs(input)
@@ -62,10 +77,39 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	if !ok || filename == "" {
 		return "", ErrorResponse{Message: "missing or invalid 'filename' argument"}
 	}
+	startLine, endLine := 1, 0
+	for _, bound := range []struct {
+		name  string
+		value *int
+	}{{"start_line", &startLine}, {"end_line", &endLine}} {
+		if value, exists := args[bound.name]; exists {
+			number, valid := value.(float64)
+			if !valid || number < 1 || number != float64(int(number)) {
+				return "", ErrorResponse{Message: fmt.Sprintf("'%s' must be a positive integer", bound.name)}
+			}
+			*bound.value = int(number)
+		}
+	}
+	if endLine > 0 && endLine < startLine {
+		return "", ErrorResponse{Message: "'end_line' must not precede 'start_line'"}
+	}
 
 	data, err := os.ReadFile(filename)
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error reading file: %s", err)}
 	}
-	return string(data), nil
+	if _, hasStart := args["start_line"]; !hasStart && endLine == 0 {
+		return string(data), nil
+	}
+	lines := strings.SplitAfter(string(data), "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if startLine > len(lines) {
+		return "", ErrorResponse{Message: "starting line is beyond end of file"}
+	}
+	if endLine == 0 || endLine > len(lines) {
+		endLine = len(lines)
+	}
+	return strings.Join(lines[startLine-1:endLine], ""), nil
 }

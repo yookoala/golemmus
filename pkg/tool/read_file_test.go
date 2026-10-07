@@ -3,7 +3,9 @@ package tool_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -17,8 +19,39 @@ func TestReadFile_Interface(t *testing.T) {
 	if info.Type != "function" {
 		t.Errorf("expected type 'function', got %q", info.Type)
 	}
-	if info.Function == nil || info.Function.Name != "read_file" {
-		t.Errorf("expected function name 'read_file', got %v", info.Function)
+	if info.Function == nil || info.Function.Name != "read" {
+		t.Errorf("expected function name 'read', got %v", info.Function)
+	}
+}
+
+func TestReadFile_LineBounds(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "lines.txt")
+	content := "first\r\n" + strings.Repeat("x", 70000) + "\r\nlast"
+	if err := os.WriteFile(filename, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, bounds, want string
+		wantError          bool
+	}{
+		{"whole", "", content, false},
+		{"end only", `,"end_line":1`, "first\r\n", false},
+		{"start only", `,"start_line":3`, "last", false},
+		{"long line", `,"start_line":2,"end_line":2`, strings.Repeat("x", 70000) + "\r\n", false},
+		{"clamped end", `,"end_line":100`, content, false},
+		{"reversed", `,"start_line":3,"end_line":2`, "", true},
+		{"zero", `,"start_line":0`, "", true},
+		{"fraction", `,"end_line":1.5`, "", true},
+		{"null", `,"start_line":null`, "", true},
+		{"string", `,"end_line":"2"`, "", true},
+		{"beyond EOF", `,"start_line":4`, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := tool.NewReadFile().Use(context.Background(), fmt.Sprintf(`{"filename":%q%s}`, filename, test.bounds))
+			if (err != nil) != test.wantError || got != test.want {
+				t.Fatalf("read = %q, %v; want %q, error=%v", got, err, test.want, test.wantError)
+			}
+		})
 	}
 }
 

@@ -129,8 +129,8 @@ func TestRegistryHandlesToolInputErrors(t *testing.T) {
 		"glob_search",
 		"grep_cmd",
 		"list_skills",
-		"read_file",
-		"read_file_segment",
+		"read",
+		"edit_file",
 		"skill",
 		"write_file",
 	} {
@@ -178,7 +178,7 @@ func TestToolInterfaceImplementations(t *testing.T) {
 	var _ []tool.Tool = []tool.Tool{
 		tool.NewReadFile(),
 		tool.NewAppendFile(),
-		tool.NewReadFileSegment(),
+		tool.NewEditFile(),
 		tool.NewWriteFile(),
 		tool.NewDeleteFile(),
 		tool.NewGitCmd(),
@@ -208,7 +208,10 @@ func TestToolDescriptions(t *testing.T) {
 	}{
 		{"read file", tool.NewReadFile(), `{"filename":"notes.txt"}`, `Read file "notes.txt"`, `{}`, "Read file without filename"},
 		{"append file", tool.NewAppendFile(), `{"filename":"notes.txt","text":"hi"}`, `Append 2 bytes to file "notes.txt"`, `{}`, "Append file without filename"},
-		{"read file segment", tool.NewReadFileSegment(), `{"filename":"notes.txt","starting_line":3,"number_of_lines":2}`, `Read 2 lines from file "notes.txt" starting at line 3`, `{}`, "Read file segment without filename"},
+		{"bounded read", tool.NewReadFile(), `{"filename":"notes.txt","start_line":3,"end_line":4}`, `Read file "notes.txt" from line 3 through line 4`, `{}`, "Read file without filename"},
+		{"read start", tool.NewReadFile(), `{"filename":"notes.txt","start_line":3}`, `Read file "notes.txt" starting at line 3`, `{}`, "Read file without filename"},
+		{"read end", tool.NewReadFile(), `{"filename":"notes.txt","end_line":4}`, `Read file "notes.txt" through line 4`, `{}`, "Read file without filename"},
+		{"edit", tool.NewEditFile(), `{"filename":"notes.txt","patch":"patch"}`, `Edit file "notes.txt"`, `{}`, "Edit file without filename"},
 		{"write file", tool.NewWriteFile(), `{"filename":"notes.txt","content":"hello"}`, `Write 5 bytes into file "notes.txt"`, `{}`, "Write file without filename"},
 		{"delete file", tool.NewDeleteFile(), `{"path":"notes.txt"}`, `Delete file "notes.txt"`, `{}`, "Delete file without path"},
 		{"git command", tool.NewGitCmd(), `{"args":["status","--short"]}`, `Run git command "git status --short"`, `{}`, "Run git command without arguments"},
@@ -239,9 +242,17 @@ func TestRegistry(t *testing.T) {
 		t.Errorf("expected %d tools registered, got %d", want, have)
 	}
 
-	tl, ok := reg.Get("read_file")
+	tl, ok := reg.Get("read")
 	if !ok || tl == nil {
-		t.Fatalf("expected to get read_file tool")
+		t.Fatalf("expected to get read tool")
+	}
+	if edit, ok := reg.Get("edit_file"); !ok || edit == nil {
+		t.Fatal("expected edit_file tool")
+	}
+	for _, oldName := range []string{"read_file", "read_file_segment", "edit"} {
+		if _, ok := reg.Get(oldName); ok {
+			t.Fatalf("old tool %q remains registered", oldName)
+		}
 	}
 
 	infos := reg.Info()
@@ -257,9 +268,9 @@ func TestRegistry(t *testing.T) {
 		t.Fatalf("reg.Use write_file failed: %v", err)
 	}
 
-	out, err := reg.Use(ctx, "read_file", fmt.Sprintf(`{"filename":%q}`, filePath))
+	out, err := reg.Use(ctx, "read", fmt.Sprintf(`{"filename":%q}`, filePath))
 	if err != nil {
-		t.Fatalf("reg.Use read_file failed: %v", err)
+		t.Fatalf("reg.Use read failed: %v", err)
 	}
 	if out != "from registry" {
 		t.Errorf("got %q, want 'from registry'", out)

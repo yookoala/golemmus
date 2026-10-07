@@ -24,8 +24,8 @@ func TestStreamAssemblesAllCallsAndContent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "text/event-stream")
 		for _, chunk := range []string{
-			`{"choices":[{"delta":{"content":"Reading.","reasoning_content":"private reasoning","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_","arguments":"{\"filename\":"}},{"index":1,"id":"call_b","type":"function","function":{"name":"read_file","arguments":"{\"filename\":"}}]}}]}`,
-			`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"b\"}"}},{"index":0,"function":{"name":"file","arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`{"choices":[{"delta":{"content":"Reading.","reasoning_content":"private reasoning","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"re","arguments":"{\"filename\":"}},{"index":1,"id":"call_b","type":"function","function":{"name":"read","arguments":"{\"filename\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"b\"}"}},{"index":0,"function":{"name":"ad","arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}`,
 		} {
 			fmt.Fprintf(writer, "data: %s\n\n", chunk)
 		}
@@ -58,7 +58,7 @@ func TestStreamAssemblesAllCallsAndContent(t *testing.T) {
 	}
 	for index, filename := range []string{"a", "b"} {
 		call := choice.ToolCalls[index]
-		if call.FunctionCall.Name != "read_file" || call.FunctionCall.Arguments != fmt.Sprintf(`{"filename":%q}`, filename) {
+		if call.FunctionCall.Name != "read" || call.FunctionCall.Arguments != fmt.Sprintf(`{"filename":%q}`, filename) {
 			t.Fatalf("incorrect call: %+v", call)
 		}
 	}
@@ -203,10 +203,10 @@ func TestAgentReplaysOnlyTextAndAllStructuredCalls(t *testing.T) {
 	var replay sasha.ChatCompletionRequest
 	events, _, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
 		if requests.Add(1) == 1 {
-			second := testCall("call_b", "read_file", `{"filename":"b"}`)
+			second := testCall("call_b", "read", `{"filename":"b"}`)
 			second["index"] = 1
 			writeTestCompletion(writer, map[string]any{"content": "Reading files.", "reasoning_content": "private thought", "tool_calls": []any{
-				testCall("call_a", "read_file", `{"filename":"a"}`), second,
+				testCall("call_a", "read", `{"filename":"a"}`), second,
 			}}, "tool_calls")
 			return
 		}
@@ -288,7 +288,7 @@ func assertStructuredToolLifecycle(t *testing.T, events []*Event, wantArguments 
 	for callID, arguments := range wantArguments {
 		filename := map[string]string{"call_a": "a", "call_b": "b"}[callID]
 		wantIntent := fmt.Sprintf("Read file %q", filename)
-		if starts[callID].Name != "read_file" || starts[callID].Arguments != arguments || starts[callID].Intent != wantIntent {
+		if starts[callID].Name != "read" || starts[callID].Arguments != arguments || starts[callID].Intent != wantIntent {
 			t.Errorf("tool %q start metadata = %+v", callID, starts[callID])
 		}
 		if finishes[callID].State != ToolCallStateSucceeded || finishes[callID].Result != "file contents" || finishes[callID].Error != "" || finishes[callID].Intent != starts[callID].Intent {
@@ -305,10 +305,10 @@ func TestAgentBoundsMalformedCallRecovery(t *testing.T) {
 		want   string
 	}{
 		{"missing name", map[string]any{"tool_calls": []any{testCall("call_a", "", `{}`)}}, "tool_calls", "missing a function name"},
-		{"missing ID", map[string]any{"tool_calls": []any{testCall("", "read_file", `{}`)}}, "tool_calls", "missing or duplicate"},
-		{"duplicate ID", map[string]any{"tool_calls": []any{testCall("same", "read_file", `{}`), map[string]any{"index": 1, "id": "same", "type": "function", "function": map[string]any{"name": "read_file", "arguments": `{}`}}}}, "tool_calls", "missing or duplicate"},
+		{"missing ID", map[string]any{"tool_calls": []any{testCall("", "read", `{}`)}}, "tool_calls", "missing or duplicate"},
+		{"duplicate ID", map[string]any{"tool_calls": []any{testCall("same", "read", `{}`), map[string]any{"index": 1, "id": "same", "type": "function", "function": map[string]any{"name": "read", "arguments": `{}`}}}}, "tool_calls", "missing or duplicate"},
 		{"unknown tool", map[string]any{"tool_calls": []any{testCall("call_a", "unknown", `{}`)}}, "tool_calls", "unknown tool"},
-		{"partial arguments", map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":`)}}, "tool_calls", "complete JSON object"},
+		{"partial arguments", map[string]any{"tool_calls": []any{testCall("call_a", "read", `{"filename":`)}}, "tool_calls", "complete JSON object"},
 		{"no calls", map[string]any{}, "tool_calls", "no structured calls"},
 		{"bare arguments", map[string]any{"content": `{"filename":"docs/PLOT-01.md"}`}, "stop", "ordinary text"},
 	}
@@ -346,7 +346,7 @@ func TestAgentRecoversAndNormalizesToolName(t *testing.T) {
 		case 1:
 			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("bad", "", `{}`)}}, "tool_calls")
 		case 2:
-			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("good", "READ_FILE", `{"filename":"a"}`)}}, "tool_calls")
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("good", "READ", `{"filename":"a"}`)}}, "tool_calls")
 		default:
 			writeTestCompletion(writer, map[string]any{"content": "Done."}, "stop")
 		}
@@ -361,7 +361,7 @@ func TestAgentRejectsTruncatedCalls(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			stub := &recordingReadTool{}
 			events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
-				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":"a"}`)}}, reason)
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read", `{"filename":"a"}`)}}, reason)
 			}, stub, nil)
 			if len(stub.inputs) != 0 || len(stub.describeInputs) != 0 || len(history) != 2 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, reason) {
 				t.Fatalf("truncated call was accepted: inputs=%v, describe inputs=%v, history=%+v", stub.inputs, stub.describeInputs, history)
@@ -375,7 +375,7 @@ func TestAgentReportsAndBoundsToolErrors(t *testing.T) {
 	var requests atomic.Int32
 	events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
 		id := fmt.Sprintf("call_%d", requests.Add(1))
-		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read_file", `{"filename":"missing"}`)}}, "tool_calls")
+		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read", `{"filename":"missing"}`)}}, "tool_calls")
 	}, stub, nil)
 	var structuredFailures int
 	for _, event := range events {
@@ -409,7 +409,7 @@ func TestAgentCancellationDoesNotReplayArgumentsOrReasoning(t *testing.T) {
 	stub := &recordingReadTool{}
 	events, history, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private thought\",\"content\":\"partial text\",\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"filename\\\":\"}}]}}]}\n\n")
+		fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private thought\",\"content\":\"partial text\",\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"filename\\\":\"}}]}}]}\n\n")
 		writer.(http.Flusher).Flush()
 		<-request.Context().Done()
 	}, stub, func(a *Agent, event *Event) {
@@ -429,9 +429,9 @@ func TestAgentCancellationDoesNotReplayArgumentsOrReasoning(t *testing.T) {
 func TestAgentCancellationDuringToolSkipsRemainingCalls(t *testing.T) {
 	stub := &recordingReadTool{started: make(chan struct{})}
 	events, history, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
-		second := testCall("call_b", "read_file", `{"filename":"b"}`)
+		second := testCall("call_b", "read", `{"filename":"b"}`)
 		second["index"] = 1
-		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":"a"}`), second}}, "tool_calls")
+		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read", `{"filename":"a"}`), second}}, "tool_calls")
 	}, stub, func(a *Agent, event *Event) {
 		if event.Phase == TurnPhaseExecutingTool && event.ToolCall != nil && event.ToolCall.State == ToolCallStateStarted && event.ToolCall.CallID == "call_a" {
 			select {
