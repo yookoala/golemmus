@@ -19,6 +19,7 @@ import (
 type testAgentClient struct {
 	requests   []*agent.Request
 	events     []*agent.Event
+	sendErr    error
 	terminated int
 	subscribed int
 	canceled   int
@@ -26,7 +27,7 @@ type testAgentClient struct {
 
 func (a *testAgentClient) Send(request *agent.Request) error {
 	a.requests = append(a.requests, request)
-	return nil
+	return a.sendErr
 }
 
 func (a *testAgentClient) Subscribe() (<-chan *agent.Event, func()) {
@@ -47,6 +48,8 @@ type alternateTestState struct {
 	HandledMessages int
 }
 
+type returnToBasicTestMsg struct{}
+
 func (m alternateTestState) Init() tea.Cmd {
 	return tea.Batch(m.GlobalState.InitCommands()...)
 }
@@ -56,6 +59,10 @@ func (m alternateTestState) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if effect.Handled {
 		m.HandledMessages++
 		return m, effect.Command
+	}
+	if _, ok := msg.(returnToBasicTestMsg); ok {
+		model := NewBasicStateModelFromGlobalState(m.GlobalState)
+		return model, model.InputBox.Focus()
 	}
 	return m, nil
 }
@@ -127,6 +134,9 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 	model.SetInput("unsent draft")
 	model.PromptHistory = []db.PromptHistory{{ID: 7, Content: "previous prompt"}}
 	model.PromptHistoryVersion = 3
+	model.PromptHistoryIndex = 0
+	model.PromptHistoryDraft = "local navigation draft"
+	model.StopConfirmationUntil = time.Now().Add(time.Minute)
 	model.MouseMode = true
 	model.ProviderName = "provider-a"
 	model.ModelID = "model-a"
@@ -176,7 +186,17 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 		t.Fatal("active turn lost its shared activity tick while another view was active")
 	}
 
-	returned := NewBasicStateModelFromGlobalState(alternate.GlobalState)
+	returnedModel, entryCommand := alternate.Update(returnToBasicTestMsg{})
+	returned, ok := returnedModel.(BasicStateModel)
+	if !ok || entryCommand == nil {
+		t.Fatalf("view entry = %T command:%t; want BasicStateModel and local focus command", returnedModel, entryCommand != nil)
+	}
+	if returned.PromptHistoryIndex != -1 || returned.PromptHistoryDraft != "" || !returned.StopConfirmationUntil.IsZero() || returned.Focus != FocusInputBox {
+		t.Fatal("view entry retained local navigation, stop confirmation, or focus")
+	}
+	if returned.View() == "Starting..." || returned.View() == "" {
+		t.Fatal("view entry required Init or a fresh window-size message")
+	}
 	if !returned.Initialized || returned.ViewWidth != 100 || returned.ViewHeight != 30 {
 		t.Fatalf("window state was not restored: initialized=%t dimensions=%dx%d", returned.Initialized, returned.ViewWidth, returned.ViewHeight)
 	}
@@ -208,6 +228,274 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 	returned.GlobalState.Close()
 	if client.canceled != 1 {
 		t.Fatalf("session cleanup canceled subscription %d times", client.canceled)
+	}
+}
+
+func TestAlternateViewTerminalOutcomes(t *testing.T) {
+	tests := []struct {
+		name   string
+		msg    tea.Msg
+		phase  agent.TurnPhase
+		status string
+		detail string
+	}{
+		{"completion", agentEventMsg{event: &agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseCompleted, End: true}}, agent.TurnPhaseCompleted, "Ready", "-"},
+		{"send failure", agentSendResultMsg{turnID: "turn-1", err: errors.New("send failed")}, agent.TurnPhaseFailed, "Failed", "Request could not be sent"},
+		{"channel closure", agentEventMsg{err: errors.New("agent event stream closed")}, agent.TurnPhaseFailed, "Failed", "Agent event channel failed"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			model := NewBasicStateModel()
+			model.Receiving = true
+			model.ActiveTurnID = "turn-1"
+			model.CancelRequested = true
+			model.TurnPhase = agent.TurnPhaseStreamingText
+			if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+				t.Fatal(err)
+			}
+			alternate := alternateTestState{GlobalState: model.GlobalState}
+			updated, _ := alternate.Update(test.msg)
+			alternate = updated.(alternateTestState)
+			if alternate.Receiving || alternate.ActiveTurnID != "" || alternate.CancelRequested || alternate.TurnPhase != test.phase {
+				t.Fatalf("hidden terminal outcome = %+v", alternate.TurnState)
+			}
+			if alternate.ensureActivityTick() != nil {
+				t.Fatal("ended turn scheduled another activity tick")
+			}
+			updated, command := alternate.Update(activityTickMsg(time.Now()))
+			alternate = updated.(alternateTestState)
+			if command != nil || alternate.runtime.activityTickScheduled {
+				t.Fatal("late activity tick restarted an ended turn")
+			}
+			updated, _ = alternate.Update(returnToBasicTestMsg{})
+			returned := updated.(BasicStateModel)
+			if returned.Sidebar.Status != test.status || returned.Sidebar.APIStatus != test.detail {
+				t.Fatalf("returned sidebar = %+v", returned.Sidebar)
+			}
+			items := returned.Conversation.Transcript.Snapshot().Items
+			if test.phase == agent.TurnPhaseFailed && (len(items) != 2 || items[1].State != transcript.StateFailed) {
+				t.Fatalf("hidden failure was not rendered: %+v", items)
+			}
+		})
+	}
+}
+
+func TestAlternateViewToolAssemblyAndSessionUpdates(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Receiving = true
+	model.ActiveTurnID = "turn-1"
+	if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseExecutingTool,
+		GenerationState: agent.GenerationStateStarted,
+		ToolCall:        &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", State: agent.ToolCallStateStarted},
+	}})
+	model = updated.(BasicStateModel)
+	alternate := alternateTestState{GlobalState: model.GlobalState}
+	if alternate.ensureActivityTick() != nil {
+		t.Fatal("view transition scheduled a duplicate tick")
+	}
+	updated, _ = alternate.Update(agentEventMsg{event: &agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", State: agent.ToolCallStateSucceeded, Result: "file contents"},
+	}})
+	alternate = updated.(alternateTestState)
+	updated, mouseCommand := alternate.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	alternate = updated.(alternateTestState)
+	if mouseCommand == nil || !alternate.MouseMode {
+		t.Fatal("hidden view did not enable mouse tracking")
+	}
+	updated, _ = alternate.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindModelState, ModelState: &agent.ModelState{ProviderName: "provider-b", ModelID: "model-b"},
+	}})
+	alternate = updated.(alternateTestState)
+	updated, _ = alternate.Update(tea.WindowSizeMsg{Width: 90, Height: 25})
+	alternate = updated.(alternateTestState)
+	updated, tickCommand := alternate.Update(activityTickMsg(time.Now()))
+	alternate = updated.(alternateTestState)
+	if tickCommand == nil || alternate.ensureActivityTick() != nil {
+		t.Fatal("hidden activity tick did not schedule exactly one successor")
+	}
+	updated, _ = alternate.Update(returnToBasicTestMsg{})
+	returned := updated.(BasicStateModel)
+	items := returned.Conversation.Transcript.Snapshot().Items
+	if len(items) != 2 || items[1].Kind != transcript.KindToolInvocation || items[1].State != transcript.StateSucceeded || !strings.Contains(returned.OutputBox.Content, "read_file") {
+		t.Fatalf("tool outcome lost correlation on return: %+v", items)
+	}
+	if !returned.Sidebar.MouseMode || returned.Sidebar.Provider != "provider-b" || returned.Sidebar.Model != "model-b" || returned.ViewWidth != 90 || returned.ViewHeight != 25 {
+		t.Fatalf("hidden session updates were not restored: %+v", returned.GlobalState)
+	}
+}
+
+func TestCancellationIntentSurvivesAlternateViewUntilActiveTurnEnds(t *testing.T) {
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyCtrlC}, {Type: tea.KeyEsc}} {
+		name := key.String()
+		t.Run(name, func(t *testing.T) {
+			client := &testAgentClient{}
+			model := NewBasicStateModel()
+			model.Agent = client
+			model.Receiving = true
+			model.ActiveTurnID = "turn-1"
+			model.TurnPhase = agent.TurnPhaseStreamingText
+			if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+				t.Fatal(err)
+			}
+			if key.Type == tea.KeyEsc {
+				model.StopConfirmationUntil = time.Now().Add(time.Minute)
+			}
+			updated, _ := model.Update(key)
+			model = updated.(BasicStateModel)
+			if !model.CancelRequested || client.terminated != 1 || model.Sidebar.Status != "Canceling" {
+				t.Fatalf("cancellation intent = %t terminated=%d status=%q", model.CancelRequested, client.terminated, model.Sidebar.Status)
+			}
+
+			alternate := alternateTestState{GlobalState: model.GlobalState}
+			updated, _ = alternate.Update(activityTickMsg(time.Now()))
+			alternate = updated.(alternateTestState)
+			updated, _ = alternate.Update(agentEventMsg{event: &agent.Event{TurnID: "other-turn", Phase: agent.TurnPhaseStreamingText}})
+			alternate = updated.(alternateTestState)
+			if !alternate.Receiving || !alternate.CancelRequested {
+				t.Fatal("unrelated event cleared active cancellation intent")
+			}
+			returned, _ := alternate.Update(returnToBasicTestMsg{})
+			model = returned.(BasicStateModel)
+			if model.Sidebar.Status != "Canceling" || model.Sidebar.APIStatus != "Stopping current response" {
+				t.Fatalf("canceling state did not survive view return: %+v", model.Sidebar)
+			}
+
+			updated, _ = model.Update(agentEventMsg{event: &agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseCanceled, End: true}})
+			model = updated.(BasicStateModel)
+			if model.CancelRequested || model.Receiving || model.Sidebar.Status != "Canceled" {
+				t.Fatalf("terminal event did not clear cancellation: %+v", model.TurnState)
+			}
+		})
+	}
+}
+
+func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel("startup prompt")
+	model.Agent = client
+	model.InitialMessage = "startup prompt"
+	model.SetInput("unrelated draft")
+	model.Receiving = true
+	model.ActiveTurnID = "busy-turn"
+	if err := model.Conversation.AppendUserMessageForTurn("user-busy", "busy-turn", "current question"); err != nil {
+		t.Fatal(err)
+	}
+	initCommands := model.GlobalState.InitCommands()
+	startupMsg, ok := initCommands[len(initCommands)-1]().(initialPromptMsg)
+	if !ok {
+		t.Fatalf("startup command returned %T", initCommands[len(initCommands)-1]())
+	}
+	alternate := alternateTestState{GlobalState: model.GlobalState}
+	updated, command := alternate.Update(startupMsg)
+	alternate = updated.(alternateTestState)
+	if command != nil || len(client.requests) != 0 || !alternate.runtime.hasPendingInitialMessage {
+		t.Fatal("busy session should retain startup input without submitting it")
+	}
+
+	closedEvents := make(chan *agent.Event)
+	close(closedEvents)
+	alternate.runtime.activityTickScheduled = true
+	updated, command = alternate.Update(agentEventMsg{events: closedEvents, event: &agent.Event{
+		TurnID: "busy-turn", Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	alternate = updated.(alternateTestState)
+	if command == nil || !alternate.Receiving || alternate.ActiveTurnID == "busy-turn" || !alternate.runtime.initialMessageConsumed || alternate.runtime.hasPendingInitialMessage {
+		t.Fatalf("startup should start a new turn when the active turn ends: command=%t receiving=%t consumed=%t pending=%t active=%q", command != nil, alternate.Receiving, alternate.runtime.initialMessageConsumed, alternate.runtime.hasPendingInitialMessage, alternate.ActiveTurnID)
+	}
+	batch, ok := command().(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("turn completion command = %T, want batch", command())
+	}
+	var sendResult agentSendResultMsg
+	for _, batchCommand := range batch {
+		if batchCommand == nil {
+			continue
+		}
+		if result, ok := batchCommand().(agentSendResultMsg); ok {
+			sendResult = result
+		}
+	}
+	if sendResult.err != nil || len(client.requests) != 1 || client.requests[0].Content != "startup prompt" {
+		t.Fatalf("startup request = %#v result=%+v", client.requests, sendResult)
+	}
+	if alternate.PromptDraft != "unrelated draft" {
+		t.Fatalf("startup submission discarded the unrelated draft: %q", alternate.PromptDraft)
+	}
+	updated, duplicateCommand := alternate.Update(startupMsg)
+	alternate = updated.(alternateTestState)
+	if duplicateCommand != nil || len(client.requests) != 1 {
+		t.Fatal("duplicate startup delivery submitted a second request")
+	}
+	returned, _ := alternate.Update(returnToBasicTestMsg{})
+	model = returned.(BasicStateModel)
+	if model.InputBox.Value() != "unrelated draft" || model.PromptDraft != "unrelated draft" {
+		t.Fatalf("view return did not preserve unrelated draft: widget=%q shared=%q", model.InputBox.Value(), model.PromptDraft)
+	}
+}
+
+func TestStartupPromptErrorsAreVisibleAndNotRetried(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		content string
+		agent   AgentClient
+	}{
+		{name: "invalid input", content: "/unknown"},
+		{name: "missing agent", content: "startup prompt"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			model := NewBasicStateModel()
+			model.Agent = test.agent
+			alternate := alternateTestState{GlobalState: model.GlobalState}
+			updated, _ := alternate.Update(initialPromptMsg{content: test.content})
+			alternate = updated.(alternateTestState)
+			if !alternate.runtime.initialMessageConsumed || alternate.runtime.hasPendingInitialMessage {
+				t.Fatal("invalid startup was not consumed after reporting its error")
+			}
+			items := alternate.Conversation.Transcript.Snapshot().Items
+			if len(items) == 0 || items[len(items)-1].State != transcript.StateFailed {
+				t.Fatalf("startup error was not recorded in shared conversation: %+v", items)
+			}
+			updated, command := alternate.Update(initialPromptMsg{content: test.content})
+			alternate = updated.(alternateTestState)
+			if command != nil || alternate.Conversation.Transcript.Snapshot().Items[len(items)-1].ID != items[len(items)-1].ID {
+				t.Fatal("repeated startup delivery was not ignored")
+			}
+		})
+	}
+}
+
+func TestStartupSendFailureIsVisibleAndNotRetried(t *testing.T) {
+	client := &testAgentClient{sendErr: errors.New("send failed")}
+	model := NewBasicStateModel()
+	model.Agent = client
+	alternate := alternateTestState{GlobalState: model.GlobalState}
+	updated, command := alternate.Update(initialPromptMsg{content: "startup prompt"})
+	alternate = updated.(alternateTestState)
+	if command == nil {
+		t.Fatal("startup should return a request command")
+	}
+	result, ok := command().(agentSendResultMsg)
+	if !ok || result.err == nil {
+		t.Fatalf("startup send result = %#v", result)
+	}
+	updated, _ = alternate.Update(result)
+	alternate = updated.(alternateTestState)
+	if alternate.Receiving || !alternate.runtime.initialMessageConsumed || alternate.runtime.hasPendingInitialMessage {
+		t.Fatal("failed startup send should remain consumed and close its turn")
+	}
+	items := alternate.Conversation.Transcript.Snapshot().Items
+	if len(items) < 2 || items[len(items)-1].State != transcript.StateFailed || !strings.Contains(items[len(items)-1].Text, "send failed") {
+		t.Fatalf("startup send failure was not visible: %+v", items)
+	}
+	updated, duplicateCommand := alternate.Update(initialPromptMsg{content: "startup prompt"})
+	alternate = updated.(alternateTestState)
+	if duplicateCommand != nil || len(client.requests) != 1 {
+		t.Fatal("failed startup request was automatically retried")
 	}
 }
 

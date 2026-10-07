@@ -61,6 +61,9 @@ type TurnState struct {
 	// Receiving indicates that the agent is currently processing a turn.
 	Receiving bool
 
+	// CancelRequested records session-wide user intent to stop the active turn.
+	CancelRequested bool
+
 	// ActiveTurnID identifies the turn whose events are currently being received.
 	ActiveTurnID string
 
