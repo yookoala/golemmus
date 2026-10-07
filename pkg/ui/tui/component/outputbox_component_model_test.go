@@ -109,6 +109,28 @@ func TestOutputBoxCoalescesLegacyStreamingChunks(t *testing.T) {
 	}
 }
 
+func TestConversationModelKeepsStreamingAssemblyAcrossOutputViews(t *testing.T) {
+	conversation := NewConversationModel()
+	firstView := NewOutputBoxModelWithConversation(conversation)
+	if err := firstView.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	firstView.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	if err := firstView.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "first "}); err != nil {
+		t.Fatal(err)
+	}
+
+	secondView := NewOutputBoxModelWithConversation(conversation)
+	if err := secondView.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "second"}); err != nil {
+		t.Fatal(err)
+	}
+
+	items := conversation.Transcript.Snapshot().Items
+	if len(items) != 2 || items[1].Kind != transcript.KindAssistantText || items[1].Text != "first second" {
+		t.Fatalf("stream assembly did not survive replacing the output view: %+v", items)
+	}
+}
+
 func TestOutputBoxResizePreservesManualScrollItemAndRelativeRow(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(20, 5)
