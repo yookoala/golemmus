@@ -25,7 +25,7 @@ func (t *FindCmd) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "find_cmd",
+			Name:        "find",
 			Description: "Executes a find command.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -42,7 +42,7 @@ func (t *FindCmd) Info() llms.Tool {
 	}
 }
 
-// Describe describes the intended find_cmd call.
+// Describe describes the intended find call.
 func (t *FindCmd) Describe(ctx context.Context, input string) string {
 	_ = ctx
 	args, ok := describeStrings(describeArgs(input), "args")
@@ -52,7 +52,7 @@ func (t *FindCmd) Describe(ctx context.Context, input string) string {
 	return fmt.Sprintf("Run find command %q", "find "+strings.Join(args, " "))
 }
 
-// Use executes the find_cmd tool.
+// Use executes the find tool.
 func (t *FindCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {

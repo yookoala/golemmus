@@ -19,8 +19,8 @@ func TestGrepCmd_Interface(t *testing.T) {
 	if info.Type != "function" {
 		t.Errorf("expected type 'function', got %q", info.Type)
 	}
-	if info.Function == nil || info.Function.Name != "grep_cmd" {
-		t.Errorf("expected function name 'grep_cmd', got %v", info.Function)
+	if info.Function == nil || info.Function.Name != "grep" {
+		t.Errorf("expected function name 'grep', got %v", info.Function)
 	}
 }
 
