@@ -47,6 +47,7 @@ type ToolInvocation struct {
 	CallID    string `json:"call_id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	Intent    string `json:"intent,omitempty"`
 	Result    string `json:"result,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
@@ -156,7 +157,7 @@ func (t *Transcript) AppendText(itemID ItemID, chunk string) error {
 	return nil
 }
 
-func (t *Transcript) StartTool(itemID ItemID, turnID TurnID, generationID GenerationID, callID, name, arguments string) error {
+func (t *Transcript) StartTool(itemID ItemID, turnID TurnID, generationID GenerationID, callID, name, arguments string, intents ...string) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
@@ -171,13 +172,17 @@ func (t *Transcript) StartTool(itemID ItemID, turnID TurnID, generationID Genera
 			return fmt.Errorf("tool call ID %q already exists in generation %q", callID, generationID)
 		}
 	}
+	intent := ""
+	if len(intents) > 0 {
+		intent = intents[0]
+	}
 	t.appendItem(Item{
 		ID:           itemID,
 		TurnID:       turnID,
 		GenerationID: generationID,
 		Kind:         KindToolInvocation,
 		State:        StateRunning,
-		Tool:         &ToolInvocation{CallID: callID, Name: name, Arguments: arguments},
+		Tool:         &ToolInvocation{CallID: callID, Name: name, Arguments: arguments, Intent: intent},
 	})
 	return nil
 }

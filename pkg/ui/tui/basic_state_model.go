@@ -146,6 +146,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.Sidebar.AdvanceSpinner()
+		m.OutputBox.AdvanceToolSpinner()
 		m.updateTurnStatus(time.Time(msg))
 		return m, activityTick()
 	case tea.WindowSizeMsg:

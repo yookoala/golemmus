@@ -502,6 +502,7 @@ type ToolCallEvent struct {
 	CallID    string
 	Name      string
 	Arguments string
+	Intent    string
 	Result    string
 	Error     string
 	State     ToolCallState
@@ -996,8 +997,12 @@ func (a *Agent) Run() {
 				failedTools := false
 				for _, call := range choice.ToolCalls {
 					toolName := call.FunctionCall.Name
-					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, State: ToolCallStateStarted}
-					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Content: fmt.Sprintf("[Executing tool: %s; call ID: %s]", toolName, call.ID), Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
+					intent := fmt.Sprintf("Use tool %q", toolName)
+					if registeredTool, ok := a.tools.Get(toolName); ok {
+						intent = registeredTool.Describe(ctx, call.FunctionCall.Arguments)
+					}
+					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
+					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
 					var toolResult string
 					toolErr := ctx.Err()
 					if toolErr == nil {
@@ -1016,7 +1021,7 @@ func (a *Agent) Run() {
 						}
 						outcome.Result = toolResult
 						outcome.Error = toolErr.Error()
-						a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[Tool %s failed; call ID: %s: %s]", toolName, call.ID, toolErr), Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
+						a.emitEvent(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
 					} else {
 						outcome := *callEvent
 						outcome.State = ToolCallStateSucceeded

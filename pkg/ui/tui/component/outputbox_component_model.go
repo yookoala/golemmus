@@ -3,6 +3,7 @@ package component
 import (
 	"fmt"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -24,6 +25,7 @@ type OutputBoxCompModel struct {
 	CollapsedItems    map[string]bool
 	legacyGenerations map[string]string
 	renderCache       transcriptRenderCache
+	toolSpinner       spinner.Model
 
 	activeTurnID string
 	nextID       uint64
@@ -76,6 +78,18 @@ func NewOutputBoxModel() OutputBoxCompModel {
 		lastRunKind:       make(map[runGroup]transcript.Kind),
 		toolItems:         make(map[toolKey]transcript.ItemID),
 		legacyGenerations: make(map[string]string),
+		toolSpinner:       spinner.New(spinner.WithSpinner(spinner.Dot)),
+	}
+}
+
+// AdvanceToolSpinner refreshes running tool notices with the next dot-spinner frame.
+func (m *OutputBoxCompModel) AdvanceToolSpinner() {
+	for _, item := range m.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindToolInvocation && item.State == transcript.StateRunning {
+			m.toolSpinner, _ = m.toolSpinner.Update(m.toolSpinner.Tick())
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return
+		}
 	}
 }
 
@@ -228,7 +242,7 @@ func (m *OutputBoxCompModel) applyToolEvent(turnID, generationID string, call *a
 	if call.State == agent.ToolCallStateStarted {
 		if !exists {
 			itemID = transcript.ItemID(m.newID("tool"))
-			if err := m.Transcript.StartTool(itemID, transcript.TurnID(turnID), transcript.GenerationID(generationID), call.CallID, call.Name, call.Arguments); err != nil {
+			if err := m.Transcript.StartTool(itemID, transcript.TurnID(turnID), transcript.GenerationID(generationID), call.CallID, call.Name, call.Arguments, call.Intent); err != nil {
 				return err
 			}
 			m.toolItems[key] = itemID
@@ -315,7 +329,7 @@ func (m *OutputBoxCompModel) ensureGeneration(turnID, generationID string) error
 }
 
 func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset int) {
-	rendered, err := renderTranscriptWithCache(m.Transcript.Snapshot(), max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, m.CollapsedItems, &m.renderCache)
+	rendered, err := renderTranscriptWithCacheAndRunner(m.Transcript.Snapshot(), max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, m.CollapsedItems, &m.renderCache, m.toolSpinner.View())
 	if err != nil {
 		return
 	}

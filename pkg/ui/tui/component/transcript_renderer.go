@@ -31,6 +31,7 @@ type transcriptRenderCacheKey struct {
 	callID    string
 	name      string
 	arguments string
+	intent    string
 	result    string
 	error     string
 	width     int
@@ -55,6 +56,10 @@ func renderTranscriptWithState(snapshot transcript.Snapshot, width int, selected
 }
 
 func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache) (RenderedTranscript, error) {
+	return renderTranscriptWithCacheAndRunner(snapshot, width, selectedItemID, expandedItems, collapsedItems, cache, "[runner]")
+}
+
+func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, runner string) (RenderedTranscript, error) {
 	if width <= 0 {
 		return RenderedTranscript{}, fmt.Errorf("render width must be positive")
 	}
@@ -70,13 +75,13 @@ func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, selected
 		itemID := string(item.ID)
 		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
 		selected := itemID == selectedItemID
-		key := transcriptRenderCacheKeyFor(item, width, selected, expanded, collapsed)
+		key := transcriptRenderCacheKeyFor(item, width, selected, expanded, collapsed, runner)
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
 		}
 		if !cached || entry.key != key {
-			text, visible := renderTranscriptItem(item, expanded, collapsed)
+			text, visible := renderTranscriptItem(item, expanded, collapsed, runner)
 			if visible {
 				if selected {
 					text = "* " + text
@@ -114,7 +119,7 @@ func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, selected
 	return RenderedTranscript{Content: content.String(), ItemRows: itemRows}, nil
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool) transcriptRenderCacheKey {
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool, runner string) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, text: item.Text, width: width,
 		selected: selected, expanded: expanded, collapsed: collapsed,
@@ -124,13 +129,17 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expa
 		key.callID = item.Tool.CallID
 		key.name = item.Tool.Name
 		key.arguments = item.Tool.Arguments
+		key.intent = item.Tool.Intent
 		key.result = item.Tool.Result
 		key.error = item.Tool.Error
+		if item.State == transcript.StateRunning {
+			key.text = runner
+		}
 	}
 	return key
 }
 
-func renderTranscriptItem(item transcript.Item, expanded, collapsed bool) (string, bool) {
+func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {
 	switch item.Kind {
 	case transcript.KindUserMessage:
 		text := safeTranscriptText(item.Text)
@@ -151,7 +160,7 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool) (strin
 		if item.Tool == nil {
 			return "", false
 		}
-		summary := toolSummary(item)
+		summary := toolSummary(item, runner)
 		if expanded {
 			lines := []string{summary, "Arguments:", safeTranscriptText(item.Tool.Arguments)}
 			if item.Tool.Result != "" {
@@ -162,10 +171,14 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool) (strin
 			}
 			return strings.Join(lines, "\n"), true
 		}
-		if item.State == transcript.StateFailed || item.State == transcript.StateCanceled || item.State == transcript.StateIncomplete {
+		switch item.State {
+		case transcript.StateRunning:
+			return "\x1b[93m" + summary + "\x1b[0m", true
+		case transcript.StateSucceeded:
+			return "\x1b[32m" + summary + "\x1b[0m", true
+		default:
 			return "\x1b[31m" + summary + "\x1b[0m", true
 		}
-		return "\x1b[93m" + summary + "\x1b[0m", true
 	case transcript.KindNotice:
 		text := safeTranscriptText(item.Text)
 		if strings.TrimSpace(text) == "" {
@@ -180,26 +193,33 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool) (strin
 	}
 }
 
-func toolSummary(item transcript.Item) string {
-	name := safeTranscriptText(item.Tool.Name)
-	callID := safeTranscriptText(item.Tool.CallID)
+func toolSummary(item transcript.Item, runner string) string {
+	intent := safeTranscriptText(item.Tool.Intent)
+	if strings.TrimSpace(intent) == "" {
+		name := safeTranscriptText(item.Tool.Name)
+		if name == "" {
+			intent = "Use tool"
+		} else {
+			intent = "Use tool " + name
+		}
+	}
 	switch item.State {
 	case transcript.StateRunning:
-		return fmt.Sprintf("[Running tool: %s; call ID: %s]", name, callID)
+		return runner + "  " + intent
 	case transcript.StateSucceeded:
-		return fmt.Sprintf("[Tool succeeded: %s; call ID: %s]", name, callID)
+		return "✅  " + intent
 	case transcript.StateFailed:
-		message := fmt.Sprintf("[Tool %s failed; call ID: %s", name, callID)
+		message := "❌  " + intent
 		if item.Tool.Error != "" {
 			message += ": " + safeTranscriptText(item.Tool.Error)
 		}
-		return message + "]"
+		return message
 	case transcript.StateCanceled:
-		return fmt.Sprintf("[Tool %s canceled; call ID: %s]", name, callID)
+		return "❌  " + intent + " (canceled)"
 	case transcript.StateIncomplete:
-		return fmt.Sprintf("[Tool %s incomplete; call ID: %s]", name, callID)
+		return "❌  " + intent + " (incomplete)"
 	default:
-		return fmt.Sprintf("[Tool: %s; call ID: %s]", name, callID)
+		return intent
 	}
 }
 
