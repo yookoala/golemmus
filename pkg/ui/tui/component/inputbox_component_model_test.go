@@ -34,6 +34,21 @@ func TestInputBoxCtrlJInsertsNewline(t *testing.T) {
 	}
 }
 
+func TestInputBoxCtrlPIsNoLongerPreviousLine(t *testing.T) {
+	model := NewInputBoxModel("first\nsecond")
+	if model.TextArea.Line() != 1 {
+		t.Fatalf("initial cursor line = %d, want 1", model.TextArea.Line())
+	}
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	if updated.TextArea.Line() != 1 {
+		t.Fatalf("Ctrl+P moved cursor to line %d; it should be reserved for mouse mode", updated.TextArea.Line())
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if updated.TextArea.Line() != 0 {
+		t.Fatalf("Up moved cursor to line %d, want 0", updated.TextArea.Line())
+	}
+}
+
 func TestInputBoxRegistersNewlineShortcuts(t *testing.T) {
 	model := NewInputBoxModel()
 	keys := model.TextArea.KeyMap.InsertNewline.Keys()

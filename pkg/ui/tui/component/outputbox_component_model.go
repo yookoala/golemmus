@@ -447,6 +447,10 @@ func phaseNotice(event *agent.Event) string {
 }
 
 func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
+	if mouse, ok := msg.(tea.MouseMsg); ok && mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
+		m.selectItemAtRow(m.Viewport.YOffset + mouse.Y)
+		return *m, nil
+	}
 	if key, ok := msg.(tea.KeyMsg); ok {
 		if key.Type == tea.KeyRunes && len(key.Runes) == 1 {
 			switch key.Runes[0] {
@@ -466,6 +470,32 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 	var cmd tea.Cmd
 	m.Viewport, cmd = m.Viewport.Update(msg)
 	return *m, cmd
+}
+
+func (m *OutputBoxCompModel) selectItemAtRow(row int) {
+	for itemID, span := range m.ItemRows {
+		if row < span.Start || row >= span.End {
+			continue
+		}
+		selectable := false
+		for _, item := range m.Transcript.Snapshot().Items {
+			if string(item.ID) == itemID && (item.Kind == transcript.KindReasoning || item.Kind == transcript.KindToolInvocation) {
+				selectable = true
+				break
+			}
+		}
+		if !selectable {
+			return
+		}
+		if m.SelectedItemID == itemID {
+			m.toggleSelectedItem()
+			return
+		}
+		m.SelectedItemID = itemID
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		m.ensureSelectedItemVisible()
+		return
+	}
 }
 
 func (m *OutputBoxCompModel) moveSelection(direction int) {

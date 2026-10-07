@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -122,6 +123,199 @@ func TestBasicStateModelFocusRoutesScrollingOnlyToOutput(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if model.Focus != FocusInputBox || !model.InputBox.Focused {
 		t.Fatal("Tab should return focus to input")
+	}
+}
+
+func TestBasicStateModelCtrlPTogglesMouseModeAndEnterStillSubmits(t *testing.T) {
+	model := NewBasicStateModel()
+	model.InputBox.SetValue("draft")
+	updated, enableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if !model.MouseMode || !model.Sidebar.MouseMode || enableCmd == nil || enableCmd() == nil {
+		t.Fatalf("Ctrl+P did not enable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, enableCmd)
+	}
+	if model.InputBox.Value() != "draft" {
+		t.Fatalf("toggle changed prompt draft to %q", model.InputBox.Value())
+	}
+	updated, disableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.MouseMode || model.Sidebar.MouseMode || disableCmd == nil || disableCmd() == nil {
+		t.Fatalf("Ctrl+P did not disable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, disableCmd)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = updated.(BasicStateModel)
+	updated, enableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if !model.MouseMode || enableCmd == nil || enableCmd() == nil {
+		t.Fatal("Ctrl+P should toggle mouse mode while output has focus")
+	}
+	updated, disableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.MouseMode || disableCmd == nil || disableCmd() == nil {
+		t.Fatal("Ctrl+P should disable mouse mode while output has focus")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = updated.(BasicStateModel)
+
+	updated, submitCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if submitCmd == nil {
+		t.Fatal("Enter stopped submitting after mouse-mode toggle")
+	}
+	if submitted, ok := submitCmd().(component.InputSubmitMsg); !ok || submitted.Value != "draft" {
+		t.Fatalf("Enter result = %#v; want draft submission", submitCmd())
+	}
+}
+
+func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
+	model.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read", Arguments: `{"path":"a.txt"}`, Intent: "Read file", State: agent.ToolCallStateStarted},
+	})
+	model.MouseMode = true
+	model.Sidebar.MouseMode = true
+	model.OutputBox.Viewport.SetYOffset(0)
+	var reasoningID string
+	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindReasoning {
+			reasoningID = string(item.ID)
+			break
+		}
+	}
+	if reasoningID == "" {
+		t.Fatal("reasoning item missing")
+	}
+	span := model.OutputBox.ItemRows[reasoningID]
+	row := span.Start + 2
+	click := tea.MouseMsg{X: 2, Y: row, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+	updated, _ = model.Update(click)
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusOutputBox || model.InputBox.Focused || model.OutputBox.SelectedItemID != reasoningID {
+		t.Fatalf("output click did not focus/select item: focus=%v selected=%q", model.Focus, model.OutputBox.SelectedItemID)
+	}
+	updated, _ = model.Update(click)
+	model = updated.(BasicStateModel)
+	if !model.OutputBox.CollapsedItems[reasoningID] {
+		t.Fatal("second click on selected reasoning item did not collapse it")
+	}
+
+	model.Focus = FocusInputBox
+	model.InputBox.Focused = true
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusOutputBox || model.OutputBox.SelectedItemID != reasoningID {
+		t.Fatal("clicking the output title should focus it without changing selection")
+	}
+	var toolID string
+	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindToolInvocation {
+			toolID = string(item.ID)
+			break
+		}
+	}
+	if toolID == "" {
+		t.Fatal("tool item missing")
+	}
+	toolSpan := model.OutputBox.ItemRows[toolID]
+	toolClick := tea.MouseMsg{X: 2, Y: toolSpan.Start - model.OutputBox.Viewport.YOffset + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+	updated, _ = model.Update(toolClick)
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(toolClick)
+	model = updated.(BasicStateModel)
+	if model.OutputBox.SelectedItemID != toolID || !model.OutputBox.ExpandedItems[toolID] {
+		t.Fatal("repeated click on tool row did not select and expand it")
+	}
+
+	model.Focus = FocusInputBox
+	model.InputBox.Focused = true
+	updated, _ = model.Update(tea.MouseMsg{X: model.OutputBox.Width + 2, Y: row, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusInputBox {
+		t.Fatal("click outside output panel changed focus")
+	}
+	model.MouseMode = false
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: toolClick.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusInputBox || model.OutputBox.SelectedItemID != toolID {
+		t.Fatal("mouse event changed output while mouse mode was off")
+	}
+}
+
+func TestBasicStateModelMouseWheelScrollsOutput(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	model.OutputBox.AppendUserMessage(strings.Repeat("scroll line\n", 40))
+	model.MouseMode = true
+	model.Sidebar.MouseMode = true
+	before := model.OutputBox.Viewport.YOffset
+	if before == 0 {
+		t.Fatal("test output did not overflow viewport")
+	}
+	updated, _ = model.Update(tea.MouseMsg{X: 4, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.Viewport.YOffset >= before {
+		t.Fatalf("wheel up offset = %d, want less than %d", model.OutputBox.Viewport.YOffset, before)
+	}
+}
+
+func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long transcript ", 300))
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "inspect this item"})
+	model.MouseMode = true
+	model.Sidebar.MouseMode = true
+	var reasoningID string
+	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindReasoning {
+			reasoningID = string(item.ID)
+			break
+		}
+	}
+	if reasoningID == "" {
+		t.Fatal("reasoning item missing")
+	}
+	model.OutputBox.Viewport.SetYOffset(model.OutputBox.ItemRows[reasoningID].Start)
+	span := model.OutputBox.ItemRows[reasoningID]
+	visibleRow := span.Start - model.OutputBox.Viewport.YOffset
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.SelectedItemID != reasoningID {
+		t.Fatal("scrolled viewport click did not select reasoning row")
+	}
+
+	updated, _ = model.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	model = updated.(BasicStateModel)
+	span = model.OutputBox.ItemRows[reasoningID]
+	visibleRow = span.Start - model.OutputBox.Viewport.YOffset
+	if visibleRow < 0 || visibleRow >= model.OutputBox.Viewport.Height {
+		t.Fatalf("selected reasoning row not visible after resize: row=%d viewport=%+v", visibleRow, model.OutputBox.Viewport)
+	}
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if !model.OutputBox.CollapsedItems[reasoningID] {
+		t.Fatal("resized viewport click did not toggle selected reasoning row")
+	}
+	updated, _ = model.Update(tea.WindowSizeMsg{Width: 30, Height: 18})
+	model = updated.(BasicStateModel)
+	span = model.OutputBox.ItemRows[reasoningID]
+	visibleRow = span.Start - model.OutputBox.Viewport.YOffset
+	if visibleRow < 0 || visibleRow >= model.OutputBox.Viewport.Height {
+		t.Fatalf("selected reasoning row not visible at narrow size: row=%d viewport=%+v", visibleRow, model.OutputBox.Viewport)
+	}
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.CollapsedItems[reasoningID] {
+		t.Fatal("narrow viewport click did not toggle selected reasoning row")
 	}
 }
 

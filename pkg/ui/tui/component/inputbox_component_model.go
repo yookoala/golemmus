@@ -27,6 +27,7 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea.Placeholder = "Type a prompt or command"
 	textArea.Prompt = "> "
 	textArea.ShowLineNumbers = false
+	textArea.KeyMap.LinePrevious = key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "previous line"))
 	textArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j"))
 	textArea.Focus()
 
