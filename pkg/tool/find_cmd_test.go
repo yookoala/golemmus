@@ -19,8 +19,8 @@ func TestFindCmd_Interface(t *testing.T) {
 	if info.Type != "function" {
 		t.Errorf("expected type 'function', got %q", info.Type)
 	}
-	if info.Function == nil || info.Function.Name != "find_cmd" {
-		t.Errorf("expected function name 'find_cmd', got %v", info.Function)
+	if info.Function == nil || info.Function.Name != "find" {
+		t.Errorf("expected function name 'find', got %v", info.Function)
 	}
 }
 

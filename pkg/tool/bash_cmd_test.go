@@ -16,8 +16,8 @@ func TestBashCmd_Interface(t *testing.T) {
 	if info.Type != "function" {
 		t.Errorf("expected type 'function', got %q", info.Type)
 	}
-	if info.Function == nil || info.Function.Name != "bash_cmd" {
-		t.Errorf("expected function name 'bash_cmd', got %v", info.Function)
+	if info.Function == nil || info.Function.Name != "bash" {
+		t.Errorf("expected function name 'bash', got %v", info.Function)
 	}
 }
 

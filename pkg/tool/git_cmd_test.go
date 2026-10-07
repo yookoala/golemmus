@@ -16,8 +16,8 @@ func TestGitCmd_Interface(t *testing.T) {
 	if info.Type != "function" {
 		t.Errorf("expected type 'function', got %q", info.Type)
 	}
-	if info.Function == nil || info.Function.Name != "git_cmd" {
-		t.Errorf("expected function name 'git_cmd', got %v", info.Function)
+	if info.Function == nil || info.Function.Name != "git" {
+		t.Errorf("expected function name 'git', got %v", info.Function)
 	}
 }
 

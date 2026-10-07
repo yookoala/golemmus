@@ -122,12 +122,12 @@ func TestRegistryHandlesToolInputErrors(t *testing.T) {
 	registry := tool.NewRegistry(tool.AllToolsWithSkills(nil)...)
 	for _, name := range []string{
 		"append_file",
-		"bash_cmd",
+		"bash",
 		"delete_file",
-		"find_cmd",
-		"git_cmd",
+		"find",
+		"git",
 		"glob_search",
-		"grep_cmd",
+		"grep",
 		"list_skills",
 		"read",
 		"edit_file",

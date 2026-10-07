@@ -25,7 +25,7 @@ func (t *GitCmd) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "git_cmd",
+			Name:        "git",
 			Description: "Executes a git command.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -42,7 +42,7 @@ func (t *GitCmd) Info() llms.Tool {
 	}
 }
 
-// Describe describes the intended git_cmd call.
+// Describe describes the intended git call.
 func (t *GitCmd) Describe(ctx context.Context, input string) string {
 	_ = ctx
 	args, ok := describeStrings(describeArgs(input), "args")
@@ -52,7 +52,7 @@ func (t *GitCmd) Describe(ctx context.Context, input string) string {
 	return fmt.Sprintf("Run git command %q", "git "+strings.Join(args, " "))
 }
 
-// Use executes the git_cmd tool.
+// Use executes the git tool.
 func (t *GitCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {

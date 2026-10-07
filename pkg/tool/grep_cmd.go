@@ -25,7 +25,7 @@ func (t *GrepCmd) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "grep_cmd",
+			Name:        "grep",
 			Description: "Executes a grep command.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -42,7 +42,7 @@ func (t *GrepCmd) Info() llms.Tool {
 	}
 }
 
-// Describe describes the intended grep_cmd call.
+// Describe describes the intended grep call.
 func (t *GrepCmd) Describe(ctx context.Context, input string) string {
 	_ = ctx
 	args, ok := describeStrings(describeArgs(input), "args")
@@ -52,7 +52,7 @@ func (t *GrepCmd) Describe(ctx context.Context, input string) string {
 	return fmt.Sprintf("Run grep command %q", "grep "+strings.Join(args, " "))
 }
 
-// Use executes the grep_cmd tool.
+// Use executes the grep tool.
 func (t *GrepCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {

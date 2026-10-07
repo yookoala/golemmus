@@ -24,7 +24,7 @@ func (t *BashCmd) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "bash_cmd",
+			Name:        "bash",
 			Description: "Executes a bash shell command.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -40,7 +40,7 @@ func (t *BashCmd) Info() llms.Tool {
 	}
 }
 
-// Describe describes the intended bash_cmd call.
+// Describe describes the intended bash call.
 func (t *BashCmd) Describe(ctx context.Context, input string) string {
 	_ = ctx
 	command, ok := describeString(describeArgs(input), "command")
@@ -50,7 +50,7 @@ func (t *BashCmd) Describe(ctx context.Context, input string) string {
 	return fmt.Sprintf("Run bash command %q", command)
 }
 
-// Use executes the bash_cmd tool.
+// Use executes the bash tool.
 func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 	args, err := parseArgs(input)
 	if err != nil {
