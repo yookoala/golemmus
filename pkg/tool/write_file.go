@@ -43,6 +43,21 @@ func (t *WriteFile) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended write_file call.
+func (t *WriteFile) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	args := describeArgs(input)
+	filename, ok := describeString(args, "filename")
+	if !ok {
+		return "Write file without filename"
+	}
+	content, ok := args["content"].(string)
+	if !ok {
+		return fmt.Sprintf("Write file %q without content", filename)
+	}
+	return fmt.Sprintf("Write %d bytes into file %q", len(content), filename)
+}
+
 // Use executes the write_file tool.
 func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

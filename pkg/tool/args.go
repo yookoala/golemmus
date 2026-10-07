@@ -22,3 +22,33 @@ func parseArgs(input string) (map[string]interface{}, error) {
 	}
 	return args, nil
 }
+
+// describeArgs extracts usable arguments without returning an input error.
+func describeArgs(input string) map[string]interface{} {
+	args, err := parseArgs(input)
+	if err != nil {
+		return map[string]interface{}{}
+	}
+	return args
+}
+
+func describeString(args map[string]interface{}, name string) (string, bool) {
+	value, ok := args[name].(string)
+	return value, ok && value != ""
+}
+
+func describeStrings(args map[string]interface{}, name string) ([]string, bool) {
+	values, ok := args[name].([]interface{})
+	if !ok || len(values) == 0 {
+		return nil, false
+	}
+	strings := make([]string, 0, len(values))
+	for _, value := range values {
+		stringValue, ok := value.(string)
+		if !ok {
+			continue
+		}
+		strings = append(strings, stringValue)
+	}
+	return strings, len(strings) > 0
+}

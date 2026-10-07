@@ -40,6 +40,16 @@ func (t *ReadFile) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended read_file call.
+func (t *ReadFile) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	filename, ok := describeString(describeArgs(input), "filename")
+	if !ok {
+		return "Read file without filename"
+	}
+	return fmt.Sprintf("Read file %q", filename)
+}
+
 // Use executes the read_file tool.
 func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

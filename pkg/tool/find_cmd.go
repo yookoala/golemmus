@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -39,6 +40,16 @@ func (t *FindCmd) Info() llms.Tool {
 			},
 		},
 	}
+}
+
+// Describe describes the intended find_cmd call.
+func (t *FindCmd) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	args, ok := describeStrings(describeArgs(input), "args")
+	if !ok {
+		return "Run find command without arguments"
+	}
+	return fmt.Sprintf("Run find command %q", "find "+strings.Join(args, " "))
 }
 
 // Use executes the find_cmd tool.

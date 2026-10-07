@@ -45,6 +45,16 @@ func (t *Skill) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended skill call.
+func (t *Skill) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	name, ok := describeString(describeArgs(input), "name")
+	if !ok {
+		return "Use skill without name"
+	}
+	return fmt.Sprintf("Use skill %q", name)
+}
+
 // Use executes the skill tool.
 func (t *Skill) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

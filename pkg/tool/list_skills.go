@@ -39,6 +39,13 @@ func (t *ListSkills) Info() llms.Tool {
 	}
 }
 
+// Describe describes the intended list_skills call.
+func (t *ListSkills) Describe(ctx context.Context, input string) string {
+	_ = ctx
+	_ = input
+	return "List available skills"
+}
+
 // Use executes the list_skills tool.
 func (t *ListSkills) Use(ctx context.Context, input string) (any, error) {
 	_ = ctx

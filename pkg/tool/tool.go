@@ -16,6 +16,12 @@ type Tool interface {
 
 	// Use executes the tool with the given input string (JSON-encoded arguments).
 	Use(ctx context.Context, input string) (any, error)
+
+	// Describe the intention of a certain input in human understandable text.
+	//
+	// Always returns a human-readable description of the tool's intended use for the given input.
+	// Even when the input has problem, it should try to describe, with what is provided, the intention.
+	Describe(ctx context.Context, input string) string
 }
 
 // SuccessResponse represents a successful execution result.
