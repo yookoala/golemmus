@@ -3,8 +3,10 @@ package tui
 import (
 	"errors"
 	"sort"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -16,6 +18,9 @@ type sessionRuntime struct {
 	subscriptionStarted      bool
 	historyLoadStarted       bool
 	initialMessageDispatched bool
+	initialMessageConsumed   bool
+	pendingInitialMessage    string
+	hasPendingInitialMessage bool
 	activityTickScheduled    bool
 }
 
@@ -25,10 +30,16 @@ type SessionUpdate struct {
 	RefreshConversation bool
 	ActivityTick        bool
 	WindowSize          bool
-	InitialPrompt       string
-	HasInitialPrompt    bool
+	ClearPromptDraft    bool
 	Selection           *agent.SelectionRequest
 	TokenPeek           string
+}
+
+type promptSubmission struct {
+	Command          tea.Cmd
+	Refresh          bool
+	ClearPromptDraft bool
+	Attempted        bool
 }
 
 func (g *GlobalState) ensureRuntime() *sessionRuntime {
@@ -91,8 +102,19 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 	case initialPromptMsg:
 		effect.Handled = true
-		effect.InitialPrompt = msg.content
-		effect.HasInitialPrompt = true
+		runtime := g.ensureRuntime()
+		if !runtime.initialMessageConsumed && !runtime.hasPendingInitialMessage {
+			runtime.pendingInitialMessage = msg.content
+			runtime.hasPendingInitialMessage = true
+		}
+		g.appendSubmission(&effect, g.submitPendingInitialMessage())
+	case component.InputSubmitMsg:
+		effect.Handled = true
+		g.PromptDraft = msg.Value
+		submission := g.submitPrompt(msg.Value, true)
+		effect.Command = submission.Command
+		effect.RefreshConversation = submission.Refresh
+		effect.ClearPromptDraft = submission.ClearPromptDraft
 	case promptHistoryLoadMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -126,24 +148,35 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if msg.command {
 				g.Conversation.AppendError(msg.err)
 			} else {
-				g.Receiving = false
-				g.TurnPhase = agent.TurnPhaseFailed
-				g.SessionError = "Request could not be sent"
+				if msg.turnID == g.ActiveTurnID {
+					g.Receiving = false
+					g.CancelRequested = false
+					g.TurnPhase = agent.TurnPhaseFailed
+					g.SessionError = "Request could not be sent"
+					g.ActiveTurnID = ""
+				}
 				g.Conversation.AppendErrorForTurn(msg.turnID, msg.err)
 			}
 			effect.RefreshConversation = true
+			if !msg.command && !g.Receiving {
+				g.appendSubmission(&effect, g.submitPendingInitialMessage())
+			}
 			return effect
 		}
 		effect.Command = g.ensureActivityTick()
 	case agentEventMsg:
 		effect.Handled = true
 		if msg.err != nil {
+			failedTurnID := g.ActiveTurnID
 			g.Receiving = false
+			g.ActiveTurnID = ""
+			g.CancelRequested = false
 			g.TurnPhase = agent.TurnPhaseFailed
 			g.SessionError = "Agent event channel failed"
 			g.ensureConversation()
-			g.Conversation.AppendErrorForTurn(g.ActiveTurnID, msg.err)
+			g.Conversation.AppendErrorForTurn(failedTurnID, msg.err)
 			effect.RefreshConversation = true
+			g.appendSubmission(&effect, g.submitPendingInitialMessage())
 			return effect
 		}
 		if msg.event == nil {
@@ -173,26 +206,33 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			return effect
 		}
 		g.ensureConversation()
-		g.TurnPhase = msg.event.Phase
-		g.TurnDetail = msg.event.Detail
-		if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
-			effect.TokenPeek = msg.event.Content
-		}
-		if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
-			g.LastActivity = msg.event.OccurredAt
-		}
-		if msg.event.End {
-			g.Receiving = false
-			g.SessionError = ""
+		activeEvent := g.ActiveTurnID == "" || msg.event.TurnID == "" || msg.event.TurnID == g.ActiveTurnID
+		if activeEvent {
+			g.TurnPhase = msg.event.Phase
+			g.TurnDetail = msg.event.Detail
+			if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
+				effect.TokenPeek = msg.event.Content
+			}
+			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
+				g.LastActivity = msg.event.OccurredAt
+			}
+			if msg.event.End {
+				g.Receiving = false
+				g.CancelRequested = false
+				g.SessionError = ""
+			}
 		}
 		if err := g.Conversation.AppendEvent(msg.event); err != nil {
 			g.Conversation.AppendErrorForTurn(msg.event.TurnID, err)
 		}
-		if msg.event.End && g.ActiveTurnID == msg.event.TurnID {
+		if msg.event.End && g.ActiveTurnID != "" && (g.ActiveTurnID == msg.event.TurnID || msg.event.TurnID == "") {
 			g.ActiveTurnID = ""
 		}
 		effect.RefreshConversation = true
 		effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
+		if msg.event.End && activeEvent && !g.Receiving {
+			g.appendSubmission(&effect, g.submitPendingInitialMessage())
+		}
 	case tea.KeyMsg:
 		if msg.Type == tea.KeyCtrlP {
 			g.MouseMode = !g.MouseMode
@@ -205,6 +245,91 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 	}
 	return effect
+}
+
+func (g *GlobalState) requestCancellation() {
+	if !g.Receiving || g.CancelRequested {
+		return
+	}
+	g.CancelRequested = true
+	if g.Agent != nil {
+		g.Agent.Terminate()
+	}
+}
+
+func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) promptSubmission {
+	if strings.TrimSpace(content) == "" {
+		return promptSubmission{Attempted: true}
+	}
+	parsed, err := agent.ParseUserInput(content)
+	if err != nil {
+		g.ensureConversation()
+		g.Conversation.AppendError(err)
+		return promptSubmission{Attempted: true, Refresh: true}
+	}
+	if parsed.Command != nil {
+		if g.Agent == nil {
+			g.ensureConversation()
+			g.Conversation.AppendError(errors.New("agent is not configured"))
+			return promptSubmission{Attempted: true, Refresh: true}
+		}
+		if clearPromptDraft {
+			g.PromptDraft = ""
+		}
+		return promptSubmission{
+			Command:          sendAgentRequest(g.Agent, &agent.Request{Kind: agent.RequestKindCommand, ID: uuid.NewString(), Command: parsed.Command}),
+			ClearPromptDraft: clearPromptDraft,
+			Attempted:        true,
+		}
+	}
+	if g.Receiving {
+		return promptSubmission{}
+	}
+	if g.Agent == nil {
+		g.ensureConversation()
+		g.Conversation.AppendError(errors.New("agent is not configured"))
+		return promptSubmission{Attempted: true, Refresh: true}
+	}
+
+	turnID := uuid.NewString()
+	g.ensureConversation()
+	if err := g.Conversation.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text); err != nil {
+		g.Conversation.AppendError(err)
+		return promptSubmission{Attempted: true, Refresh: true}
+	}
+	g.ActiveTurnID = turnID
+	g.Receiving = true
+	g.CancelRequested = false
+	g.TurnPhase = agent.TurnPhaseConnecting
+	g.SessionError = ""
+	if clearPromptDraft {
+		g.PromptDraft = ""
+	}
+	command := sendAgentRequest(g.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
+	if g.Database != nil {
+		command = tea.Batch(command, recordPrompt(g.Database, content))
+	}
+	return promptSubmission{Command: command, Refresh: true, ClearPromptDraft: clearPromptDraft, Attempted: true}
+}
+
+func (g *GlobalState) submitPendingInitialMessage() promptSubmission {
+	runtime := g.ensureRuntime()
+	if runtime.initialMessageConsumed || !runtime.hasPendingInitialMessage || g.Receiving {
+		return promptSubmission{}
+	}
+	submission := g.submitPrompt(runtime.pendingInitialMessage, false)
+	if submission.Attempted {
+		runtime.initialMessageConsumed = true
+		runtime.hasPendingInitialMessage = false
+		runtime.pendingInitialMessage = ""
+	}
+	return submission
+}
+
+func (g *GlobalState) appendSubmission(effect *SessionUpdate, submission promptSubmission) {
+	effect.Command = tea.Batch(effect.Command, submission.Command)
+	effect.RefreshConversation = effect.RefreshConversation || submission.Refresh
+	effect.ClearPromptDraft = effect.ClearPromptDraft || submission.ClearPromptDraft
 }
 
 func (g *GlobalState) waitForNextEvent(events <-chan *agent.Event) tea.Cmd {

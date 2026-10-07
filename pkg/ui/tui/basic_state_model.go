@@ -7,7 +7,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -151,6 +150,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.RefreshConversation {
 			m.OutputBox.Refresh()
 		}
+		if _, ok := msg.(component.InputSubmitMsg); ok {
+			m.resetPromptHistoryNavigation()
+		}
+		if sessionUpdate.ClearPromptDraft {
+			m.InputBox.SetValue("")
+		}
 		m.Sidebar.MouseMode = m.MouseMode
 		m.Sidebar.Provider = m.ProviderName
 		m.Sidebar.Model = m.ModelID
@@ -176,6 +181,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		switch msg := msg.(type) {
+		case component.InputSubmitMsg:
+			m.updateTurnStatus(time.Now())
 		case agentEventMsg:
 			if msg.err != nil || (msg.event != nil && msg.event.End) {
 				m.StopConfirmationUntil = time.Time{}
@@ -187,16 +194,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.updateTurnStatus(time.Now())
 		}
-		if sessionUpdate.HasInitialPrompt {
-			model, command := m.submit(sessionUpdate.InitialPrompt)
-			return model, tea.Batch(sessionUpdate.Command, command)
-		}
 		return m, sessionUpdate.Command
 	}
 	switch msg := msg.(type) {
-	case component.InputSubmitMsg:
-		m.resetPromptHistoryNavigation()
-		return m.submit(msg.Value)
 	case component.ModelSelectorSelectedMsg:
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
@@ -237,10 +237,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			if m.Receiving {
-				m.Sidebar.Status = "Canceling"
-				if m.Agent != nil {
-					m.Agent.Terminate()
-				}
+				m.GlobalState.requestCancellation()
+				m.updateTurnStatus(time.Now())
 				return m, nil
 			}
 			return m, tea.Quit
@@ -254,11 +252,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			now := time.Now()
 			if m.stopConfirmationActive(now) {
 				m.StopConfirmationUntil = time.Time{}
-				m.Sidebar.Status = "Canceling"
-				m.Sidebar.APIStatus = "Stopping current response"
-				if m.Agent != nil {
-					m.Agent.Terminate()
-				}
+				m.GlobalState.requestCancellation()
+				m.updateTurnStatus(now)
 				return m, nil
 			}
 			m.StopConfirmationUntil = now.Add(stopConfirmationWindow)
@@ -327,6 +322,11 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		m.Sidebar.APIStatus = "Esc again within 2s"
 		return
 	}
+	if m.Receiving && m.CancelRequested {
+		m.Sidebar.Status = "Canceling"
+		m.Sidebar.APIStatus = "Stopping current response"
+		return
+	}
 	if m.SessionError != "" && m.TurnPhase == agent.TurnPhaseFailed {
 		m.Sidebar.Status = "Failed"
 		m.Sidebar.APIStatus = m.SessionError
@@ -391,53 +391,6 @@ func (m BasicStateModel) currentToolDetail() string {
 		return m.TurnDetail
 	}
 	return "tool"
-}
-
-func (m BasicStateModel) submit(content string) (tea.Model, tea.Cmd) {
-	m.resetPromptHistoryNavigation()
-	trimmedContent := strings.TrimSpace(content)
-	if trimmedContent == "" {
-		return m, nil
-	}
-	parsed, err := agent.ParseUserInput(content)
-	if err != nil {
-		m.OutputBox.AppendError(err)
-		return m, nil
-	}
-	if parsed.Command != nil {
-		if m.Agent == nil {
-			m.OutputBox.AppendError(errors.New("agent is not configured"))
-			return m, nil
-		}
-		m.InputBox.SetValue("")
-		m.PromptDraft = ""
-		return m, sendAgentRequest(m.Agent, &agent.Request{Kind: agent.RequestKindCommand, ID: uuid.NewString(), Command: parsed.Command})
-	}
-	if m.Receiving {
-		return m, nil
-	}
-	if m.Agent == nil {
-		m.OutputBox.AppendError(errors.New("agent is not configured"))
-		return m, nil
-	}
-
-	turnID := uuid.NewString()
-	if err := m.OutputBox.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text); err != nil {
-		m.OutputBox.AppendError(err)
-		return m, nil
-	}
-	m.ActiveTurnID = turnID
-	m.InputBox.SetValue("")
-	m.PromptDraft = ""
-	m.Receiving = true
-	m.TurnPhase = agent.TurnPhaseConnecting
-	m.SessionError = ""
-	m.updateTurnStatus(m.LastActivity)
-	sendCmd := sendAgentRequest(m.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
-	if m.Database != nil {
-		return m, tea.Batch(sendCmd, recordPrompt(m.Database, content))
-	}
-	return m, sendCmd
 }
 
 func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Model, tea.Cmd) {
