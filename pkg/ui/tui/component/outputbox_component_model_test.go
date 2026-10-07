@@ -41,11 +41,11 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateSucceeded})
 	model.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
-		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, State: agent.ToolCallStateStarted},
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Intent: `Read file "a.txt"`, State: agent.ToolCallStateStarted},
 	})
 	model.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeOperation,
-		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Result: "file contents", State: agent.ToolCallStateSucceeded},
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Intent: `Read file "a.txt"`, Result: "file contents", State: agent.ToolCallStateSucceeded},
 	})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseCompleted, End: true})
 
@@ -63,17 +63,37 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("assistant item = %+v", snapshot.Items[2])
 	}
 	toolItem := snapshot.Items[3]
-	if toolItem.Kind != transcript.KindToolInvocation || toolItem.Tool.Arguments != `{"path":"a.txt"}` || toolItem.Tool.Result != "file contents" || toolItem.State != transcript.StateSucceeded {
+	if toolItem.Kind != transcript.KindToolInvocation || toolItem.Tool.Arguments != `{"path":"a.txt"}` || toolItem.Tool.Intent != `Read file "a.txt"` || toolItem.Tool.Result != "file contents" || toolItem.State != transcript.StateSucceeded {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"> question", "Thinking: thinking carefully", "answer", "[Tool succeeded: read_file; call ID: call-1]"} {
+	for _, expected := range []string{"> question", "Thinking: thinking carefully", "answer", `✅  Read file "a.txt"`} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
 	}
 	if strings.Contains(visible, "file contents") || strings.Contains(visible, `{"path":"a.txt"}`) {
 		t.Fatalf("tool payload should remain structured and not be rendered as raw text: %q", visible)
+	}
+}
+
+func TestOutputBoxAnimatesRunningToolWithDotSpinner(t *testing.T) {
+	model := NewOutputBoxModel()
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Intent: `Read file "a.txt"`, State: agent.ToolCallStateStarted},
+	})
+	initialFrame := model.toolSpinner.View()
+	if !strings.Contains(model.Content, initialFrame) || strings.Contains(model.Content, "[runner]") {
+		t.Fatalf("running tool did not render dot spinner: %q", model.Content)
+	}
+	model.AdvanceToolSpinner()
+	if nextFrame := model.toolSpinner.View(); nextFrame == initialFrame || !strings.Contains(model.Content, nextFrame) {
+		t.Fatalf("running tool spinner did not advance: before=%q after=%q content=%q", initialFrame, nextFrame, model.Content)
 	}
 }
 
@@ -123,11 +143,11 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateSucceeded})
 	model.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
-		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, State: agent.ToolCallStateStarted},
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Intent: `Read file "a.txt"`, State: agent.ToolCallStateStarted},
 	})
 	model.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeOperation,
-		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Result: "file contents", State: agent.ToolCallStateSucceeded},
+		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`, Intent: `Read file "a.txt"`, Result: "file contents", State: agent.ToolCallStateSucceeded},
 	})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Phase: agent.TurnPhaseCompleted, End: true})
 	before := model.Transcript.Snapshot()

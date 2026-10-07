@@ -107,9 +107,10 @@ func TestOpenAICompactionRequestIsToolFreeAndTokenBounded(t *testing.T) {
 }
 
 type recordingReadTool struct {
-	inputs  []string
-	fail    bool
-	started chan struct{}
+	inputs         []string
+	describeInputs []string
+	fail           bool
+	started        chan struct{}
 }
 
 func (stub *recordingReadTool) Info() llms.Tool {
@@ -117,6 +118,7 @@ func (stub *recordingReadTool) Info() llms.Tool {
 }
 
 func (stub *recordingReadTool) Describe(ctx context.Context, input string) string {
+	stub.describeInputs = append(stub.describeInputs, input)
 	return tool.NewReadFile().Describe(ctx, input)
 }
 
@@ -284,10 +286,12 @@ func assertStructuredToolLifecycle(t *testing.T, events []*Event, wantArguments 
 		t.Fatalf("tool lifecycle starts=%+v finishes=%+v", starts, finishes)
 	}
 	for callID, arguments := range wantArguments {
-		if starts[callID].Name != "read_file" || starts[callID].Arguments != arguments {
+		filename := map[string]string{"call_a": "a", "call_b": "b"}[callID]
+		wantIntent := fmt.Sprintf("Read file %q", filename)
+		if starts[callID].Name != "read_file" || starts[callID].Arguments != arguments || starts[callID].Intent != wantIntent {
 			t.Errorf("tool %q start metadata = %+v", callID, starts[callID])
 		}
-		if finishes[callID].State != ToolCallStateSucceeded || finishes[callID].Result != "file contents" || finishes[callID].Error != "" {
+		if finishes[callID].State != ToolCallStateSucceeded || finishes[callID].Result != "file contents" || finishes[callID].Error != "" || finishes[callID].Intent != starts[callID].Intent {
 			t.Errorf("tool %q result metadata = %+v", callID, finishes[callID])
 		}
 	}
@@ -317,8 +321,8 @@ func TestAgentBoundsMalformedCallRecovery(t *testing.T) {
 				writeTestCompletion(writer, test.delta, test.reason)
 			}, stub, nil)
 			last := events[len(events)-1]
-			if requests.Load() != 3 || len(stub.inputs) != 0 || last.Phase != TurnPhaseFailed || !strings.Contains(last.Content, test.want) || !strings.Contains(logs, "Invalid model tool call") {
-				t.Fatalf("requests=%d, inputs=%v, last=%+v, logs=%s", requests.Load(), stub.inputs, last, logs)
+			if requests.Load() != 3 || len(stub.inputs) != 0 || len(stub.describeInputs) != 0 || last.Phase != TurnPhaseFailed || !strings.Contains(last.Content, test.want) || !strings.Contains(logs, "Invalid model tool call") {
+				t.Fatalf("requests=%d, inputs=%v, describe inputs=%v, last=%+v, logs=%s", requests.Load(), stub.inputs, stub.describeInputs, last, logs)
 			}
 			for _, message := range history {
 				if message.Role == llms.ChatMessageTypeAI || message.Role == llms.ChatMessageTypeTool {
@@ -347,7 +351,7 @@ func TestAgentRecoversAndNormalizesToolName(t *testing.T) {
 			writeTestCompletion(writer, map[string]any{"content": "Done."}, "stop")
 		}
 	}, stub, nil)
-	if len(stub.inputs) != 1 || events[len(events)-1].Phase != TurnPhaseCompleted {
+	if len(stub.inputs) != 1 || len(stub.describeInputs) != 1 || stub.describeInputs[0] != `{"filename":"a"}` || events[len(events)-1].Phase != TurnPhaseCompleted {
 		t.Fatalf("failed to recover: inputs=%v, events=%+v", stub.inputs, events)
 	}
 }
@@ -359,8 +363,8 @@ func TestAgentRejectsTruncatedCalls(t *testing.T) {
 			events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
 				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":"a"}`)}}, reason)
 			}, stub, nil)
-			if len(stub.inputs) != 0 || len(history) != 2 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, reason) {
-				t.Fatalf("truncated call was accepted: inputs=%v, history=%+v", stub.inputs, history)
+			if len(stub.inputs) != 0 || len(stub.describeInputs) != 0 || len(history) != 2 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, reason) {
+				t.Fatalf("truncated call was accepted: inputs=%v, describe inputs=%v, history=%+v", stub.inputs, stub.describeInputs, history)
 			}
 		})
 	}
@@ -373,18 +377,17 @@ func TestAgentReportsAndBoundsToolErrors(t *testing.T) {
 		id := fmt.Sprintf("call_%d", requests.Add(1))
 		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read_file", `{"filename":"missing"}`)}}, "tool_calls")
 	}, stub, nil)
-	var visibleErrors int
 	var structuredFailures int
 	for _, event := range events {
-		if event.Type == EventTypeError && strings.Contains(event.Content, "file not found") && strings.Contains(event.Content, "call_") {
-			visibleErrors++
-		}
 		if event.ToolCall != nil && event.ToolCall.State == ToolCallStateFailed && event.ToolCall.Error == "file not found" && strings.Contains(event.ToolCall.Result, "file not found") {
 			structuredFailures++
+			if event.Content != "" || event.ToolCall.Intent != `Read file "missing"` {
+				t.Errorf("tool failure duplicated or lost intent: %+v", event)
+			}
 		}
 	}
-	if visibleErrors != 3 || structuredFailures != 3 || len(stub.inputs) != 3 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, "Tool execution failed") {
-		t.Fatalf("tool errors not handled: visible=%d structured=%d calls=%v logs=%s", visibleErrors, structuredFailures, stub.inputs, logs)
+	if structuredFailures != 3 || len(stub.inputs) != 3 || len(stub.describeInputs) != 3 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, "Tool execution failed") {
+		t.Fatalf("tool errors not handled: structured=%d calls=%v descriptions=%v logs=%s", structuredFailures, stub.inputs, stub.describeInputs, logs)
 	}
 	result := history[len(history)-1].Parts[0].(llms.ToolCallResponse)
 	if !strings.Contains(result.Content, "file not found") {
@@ -430,7 +433,7 @@ func TestAgentCancellationDuringToolSkipsRemainingCalls(t *testing.T) {
 		second["index"] = 1
 		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call_a", "read_file", `{"filename":"a"}`), second}}, "tool_calls")
 	}, stub, func(a *Agent, event *Event) {
-		if event.Phase == TurnPhaseExecutingTool && strings.Contains(event.Content, "call_a") {
+		if event.Phase == TurnPhaseExecutingTool && event.ToolCall != nil && event.ToolCall.State == ToolCallStateStarted && event.ToolCall.CallID == "call_a" {
 			select {
 			case <-stub.started:
 				a.Terminate()
@@ -442,6 +445,21 @@ func TestAgentCancellationDuringToolSkipsRemainingCalls(t *testing.T) {
 	})
 	if len(stub.inputs) != 1 || events[len(events)-1].Phase != TurnPhaseCanceled || len(history) != 5 {
 		t.Fatalf("canceled batch executed remaining calls: inputs=%v, history=%+v", stub.inputs, history)
+	}
+	var startedIntent, canceledIntent string
+	for _, event := range events {
+		if event.ToolCall == nil || event.ToolCall.CallID != "call_a" {
+			continue
+		}
+		switch event.ToolCall.State {
+		case ToolCallStateStarted:
+			startedIntent = event.ToolCall.Intent
+		case ToolCallStateCanceled:
+			canceledIntent = event.ToolCall.Intent
+		}
+	}
+	if startedIntent != `Read file "a"` || canceledIntent != startedIntent {
+		t.Fatalf("canceled tool intent changed: started=%q canceled=%q", startedIntent, canceledIntent)
 	}
 	for _, message := range history[3:] {
 		result := message.Parts[0].(llms.ToolCallResponse)

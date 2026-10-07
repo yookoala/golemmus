@@ -57,7 +57,7 @@ func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 		itemID := ItemID("tool-" + string(generationID))
-		if err := transcript.StartTool(itemID, "turn-1", generationID, "call-1", "read_file", `{"path":"a.txt"}`); err != nil {
+		if err := transcript.StartTool(itemID, "turn-1", generationID, "call-1", "read_file", `{"path":"a.txt"}`, `Read file "a.txt"`); err != nil {
 			t.Fatal(err)
 		}
 		if err := transcript.FinishTool(itemID, "contents", "", StateSucceeded); err != nil {
@@ -86,6 +86,22 @@ func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 		if item.GenerationID != wantGeneration {
 			t.Errorf("tool item %d generation = %q, want %q", index, item.GenerationID, wantGeneration)
 		}
+	}
+}
+
+func TestStartToolAllowsOmittedIntentForCompatibility(t *testing.T) {
+	transcript := New()
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	if intent := transcript.Snapshot().Items[1].Tool.Intent; intent != "" {
+		t.Fatalf("omitted intent = %q, want empty", intent)
 	}
 }
 
@@ -122,7 +138,7 @@ func TestSnapshotAllowsIDsContainingSeparators(t *testing.T) {
 		if err := transcript.StartGeneration(item.turnID, item.generationID); err != nil {
 			t.Fatal(err)
 		}
-		if err := transcript.StartTool(item.itemID, item.turnID, item.generationID, "same-call", "read_file", `{}`); err != nil {
+		if err := transcript.StartTool(item.itemID, item.turnID, item.generationID, "same-call", "read_file", `{}`, "Read file"); err != nil {
 			t.Fatal(err)
 		}
 		if err := transcript.FinishTool(item.itemID, "", "", StateSucceeded); err != nil {
@@ -150,7 +166,7 @@ func TestFinishTurnSettlesOpenItemsWithoutInventingSuccess(t *testing.T) {
 			if err := transcript.AppendText("answer", "partial"); err != nil {
 				t.Fatal(err)
 			}
-			if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`); err != nil {
+			if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`, "Read file"); err != nil {
 				t.Fatal(err)
 			}
 			if err := transcript.FinishTurn("turn-1", outcome); err != nil {
@@ -182,7 +198,7 @@ func TestSuccessfulTurnMarksOpenToolsIncomplete(t *testing.T) {
 	if err := transcript.AppendText("answer", "answer"); err != nil {
 		t.Fatal(err)
 	}
-	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`); err != nil {
+	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`, "Read file"); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.FinishTurn("turn-1", StateSucceeded); err != nil {
@@ -238,7 +254,7 @@ func TestSnapshotIsDefensiveAndRoundTripsThroughJSON(t *testing.T) {
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"a.txt"}`); err != nil {
+	if err := transcript.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"a.txt"}`, `Read file "a.txt"`); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.FinishTool("tool", "contents", "", StateSucceeded); err != nil {
@@ -251,7 +267,8 @@ func TestSnapshotIsDefensiveAndRoundTripsThroughJSON(t *testing.T) {
 	snapshot := transcript.Snapshot()
 	snapshot.Items[0].Text = "changed"
 	snapshot.Items[1].Tool.Arguments = `{}`
-	if got := transcript.Snapshot().Items; got[0].Text != "request" || got[1].Tool.Arguments != `{"path":"a.txt"}` {
+	snapshot.Items[1].Tool.Intent = "changed"
+	if got := transcript.Snapshot().Items; got[0].Text != "request" || got[1].Tool.Arguments != `{"path":"a.txt"}` || got[1].Tool.Intent != `Read file "a.txt"` {
 		t.Fatalf("snapshot aliases internal transcript: %+v", got)
 	}
 
@@ -273,6 +290,20 @@ func TestSnapshotIsDefensiveAndRoundTripsThroughJSON(t *testing.T) {
 	}
 	if err := decoded.Validate(); err != nil {
 		t.Fatalf("valid snapshot rejected: %v", err)
+	}
+
+	legacy := original
+	legacy.Items[1].Tool.Intent = ""
+	legacyData, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyDecoded Snapshot
+	if err := json.Unmarshal(legacyData, &legacyDecoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(legacyDecoded); err != nil {
+		t.Fatalf("legacy snapshot without tool intent rejected: %v", err)
 	}
 }
 

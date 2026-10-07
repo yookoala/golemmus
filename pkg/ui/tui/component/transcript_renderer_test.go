@@ -33,7 +33,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 	if err := model.FinishGeneration("turn-1", "generation-1", transcript.StateSucceeded); err != nil {
 		t.Fatal(err)
 	}
-	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"filename":"a"}`); err != nil {
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"filename":"a"}`, `Read file "a"`); err != nil {
 		t.Fatal(err)
 	}
 	if err := model.FinishTool("tool", "file contents", "", transcript.StateSucceeded); err != nil {
@@ -48,11 +48,11 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	want := "> question\n\nThinking: thinking\n\nanswer\n\n[Tool succeeded: read_file; call ID: call-1]\n\n[Conversation compacted]"
+	want := "> question\n\nThinking: thinking\n\nanswer\n\n✅  Read file \"a\"\n\n[Conversation compacted]"
 	if visible != want {
 		t.Fatalf("rendered text = %q, want %q", visible, want)
 	}
-	if !strings.Contains(rendered.Content, "\x1b[37mThinking: ") || !strings.Contains(rendered.Content, "\x1b[93m[Tool succeeded:") {
+	if !strings.Contains(rendered.Content, "\x1b[37mThinking: ") || !strings.Contains(rendered.Content, "\x1b[32m✅  ") {
 		t.Fatalf("renderer-owned styles missing: %q", rendered.Content)
 	}
 	if strings.Contains(rendered.Content, "file contents") {
@@ -186,7 +186,7 @@ func TestRenderTranscriptSanitizesFailedToolMetadataAndControlBytes(t *testing.T
 	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := model.StartTool("tool", "turn-1", "generation-1", "call\x1b[2J", "read\x1b]52;c;copy\a_file", `{}`); err != nil {
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call\x1b[2J", "read\x1b]52;c;copy\a_file", `{}`, "Read\x1b[31m file"); err != nil {
 		t.Fatal(err)
 	}
 	if err := model.FinishTool("tool", "", "failure\r\b\a\x1b[31m", transcript.StateFailed); err != nil {
@@ -202,7 +202,7 @@ func TestRenderTranscriptSanitizesFailedToolMetadataAndControlBytes(t *testing.T
 			t.Errorf("untrusted terminal sequence %q survived rendering: %q", forbidden, rendered.Content)
 		}
 	}
-	if !strings.Contains(ansi.Strip(rendered.Content), "[Tool read_file failed; call ID: call: failure]") {
+	if !strings.Contains(ansi.Strip(rendered.Content), "❌  Read file: failure") {
 		t.Fatalf("safe failed-tool details were lost: %q", rendered.Content)
 	}
 }
@@ -257,11 +257,12 @@ func TestRenderTranscriptShowsExplicitToolLifecycleStates(t *testing.T) {
 			ID: "generation-1", TurnID: "turn-1", State: transcript.StateSucceeded,
 		}},
 		Items: []transcript.Item{
-			{ID: "running", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateRunning, Tool: &transcript.ToolInvocation{CallID: "call-running", Name: "read_file"}},
-			{ID: "succeeded", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateSucceeded, Tool: &transcript.ToolInvocation{CallID: "call-succeeded", Name: "read_file"}},
-			{ID: "failed", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateFailed, Tool: &transcript.ToolInvocation{CallID: "call-failed", Name: "read_file", Error: "permission denied"}},
-			{ID: "canceled", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateCanceled, Tool: &transcript.ToolInvocation{CallID: "call-canceled", Name: "read_file"}},
-			{ID: "incomplete", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateIncomplete, Tool: &transcript.ToolInvocation{CallID: "call-incomplete", Name: "read_file"}},
+			{ID: "running", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateRunning, Tool: &transcript.ToolInvocation{CallID: "call-running", Name: "read_file", Intent: `Read file "running.txt"`}},
+			{ID: "succeeded", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateSucceeded, Tool: &transcript.ToolInvocation{CallID: "call-succeeded", Name: "read_file", Intent: `Read file "done.txt"`}},
+			{ID: "failed", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateFailed, Tool: &transcript.ToolInvocation{CallID: "call-failed", Name: "read_file", Intent: `Read file "private.txt"`, Error: "permission denied"}},
+			{ID: "canceled", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateCanceled, Tool: &transcript.ToolInvocation{CallID: "call-canceled", Name: "read_file", Intent: `Read file "cancel.txt"`}},
+			{ID: "incomplete", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateIncomplete, Tool: &transcript.ToolInvocation{CallID: "call-incomplete", Name: "read_file", Intent: `Read file "partial.txt"`}},
+			{ID: "legacy", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateSucceeded, Tool: &transcript.ToolInvocation{CallID: "call-legacy", Name: "read_file"}},
 		},
 	}
 	rendered, err := RenderTranscript(snapshot, 100)
@@ -270,14 +271,20 @@ func TestRenderTranscriptShowsExplicitToolLifecycleStates(t *testing.T) {
 	}
 	visible := ansi.Strip(rendered.Content)
 	for _, expected := range []string{
-		"[Running tool: read_file; call ID: call-running]",
-		"[Tool succeeded: read_file; call ID: call-succeeded]",
-		"[Tool read_file failed; call ID: call-failed: permission denied]",
-		"[Tool read_file canceled; call ID: call-canceled]",
-		"[Tool read_file incomplete; call ID: call-incomplete]",
+		`[runner]  Read file "running.txt"`,
+		`✅  Read file "done.txt"`,
+		`❌  Read file "private.txt": permission denied`,
+		`❌  Read file "cancel.txt" (canceled)`,
+		`❌  Read file "partial.txt" (incomplete)`,
+		"Use tool read_file",
 	} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("render missing tool state %q: %q", expected, visible)
+		}
+	}
+	for _, style := range []string{"\x1b[93m[runner]", "\x1b[32m✅", "\x1b[31m❌"} {
+		if !strings.Contains(rendered.Content, style) {
+			t.Errorf("render missing state style %q: %q", style, rendered.Content)
 		}
 	}
 }
@@ -302,7 +309,7 @@ func BenchmarkRenderTranscriptStreaming(b *testing.B) {
 				if err := model.AppendText(transcript.ItemID("answer-"+turnID), "The inspected files are consistent, and the requested changes are complete.\n"); err != nil {
 					b.Fatal(err)
 				}
-				if err := model.StartTool(transcript.ItemID("tool-"+turnID), transcript.TurnID(turnID), transcript.GenerationID(generationID), "call-"+turnID, "read_file", `{"path":"pkg/ui/tui/component/transcript_renderer.go"}`); err != nil {
+				if err := model.StartTool(transcript.ItemID("tool-"+turnID), transcript.TurnID(turnID), transcript.GenerationID(generationID), "call-"+turnID, "read_file", `{"path":"pkg/ui/tui/component/transcript_renderer.go"}`, "Read transcript renderer"); err != nil {
 					b.Fatal(err)
 				}
 				toolID := transcript.ItemID("tool-" + turnID)
@@ -377,7 +384,7 @@ func TestTranscriptRenderCacheMatchesUncachedOutputAfterUpdates(t *testing.T) {
 	if err := model.AppendText("answer", "initial answer"); err != nil {
 		t.Fatal(err)
 	}
-	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"file.go"}`); err != nil {
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"file.go"}`, "Read file"); err != nil {
 		t.Fatal(err)
 	}
 	if err := model.FinishTool("tool", "first result\nsecond result", "", transcript.StateSucceeded); err != nil {
@@ -423,5 +430,7 @@ func TestTranscriptRenderCacheMatchesUncachedOutputAfterUpdates(t *testing.T) {
 	snapshot.Items[3].Tool.Result = "replacement result\nwith more output"
 	snapshot.Items[3].Tool.Error = "read failed"
 	snapshot.Items[3].State = transcript.StateFailed
+	check(snapshot, 17, "tool", map[string]bool{"tool": true}, map[string]bool{"reasoning": true})
+	snapshot.Items[3].Tool.Intent = "Updated read intent"
 	check(snapshot, 17, "tool", map[string]bool{"tool": true}, map[string]bool{"reasoning": true})
 }
