@@ -27,6 +27,8 @@ func (c *fixedConversationCompactor) Compact(_ context.Context, input Compaction
 
 func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 	t.Helper()
+	eventStream, unsubscribe := a.Subscribe()
+	defer unsubscribe()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -35,7 +37,10 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 	var events []*Event
 	for {
 		select {
-		case event := <-a.chEvents:
+		case event := <-eventStream:
+			if event.Kind != EventKindTurn {
+				continue
+			}
 			events = append(events, event)
 			if event.End {
 				<-done

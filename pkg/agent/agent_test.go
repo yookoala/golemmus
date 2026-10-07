@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
@@ -34,7 +37,7 @@ func TestAgentTermination(t *testing.T) {
 
 	a := NewAgent(WithAppConfig(appConfig), WithUnfinishedToken("[CANCELLED]"))
 
-	err := a.SwitchActiveModel("test", "dummy-model")
+	err := a.switchActiveModel("test", "dummy-model")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -161,20 +164,8 @@ func TestMonitorDiscardsPingResultAfterNewActivity(t *testing.T) {
 		IdleWarningAfter:    5 * time.Millisecond,
 		MinimumPingInterval: time.Second,
 	}))
-	events := make(chan *Event, 4)
-	readerStop := make(chan struct{})
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for {
-			select {
-			case <-readerStop:
-				return
-			case event := <-a.chEvents:
-				events <- event
-			}
-		}
-	}()
+	eventStream, unsubscribe := a.Subscribe()
+	defer unsubscribe()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stopped := make(chan struct{})
@@ -188,8 +179,10 @@ func TestMonitorDiscardsPingResultAfterNewActivity(t *testing.T) {
 	var phases []TurnPhase
 	for len(phases) < 2 {
 		select {
-		case event := <-events:
-			phases = append(phases, event.Phase)
+		case event := <-eventStream:
+			if event.Kind == EventKindTurn {
+				phases = append(phases, event.Phase)
+			}
 		case <-time.After(time.Second):
 			t.Fatal("timed out waiting for inactivity and ping-start phases")
 		}
@@ -213,12 +206,10 @@ func TestMonitorDiscardsPingResultAfterNewActivity(t *testing.T) {
 		t.Fatalf("ping called %d times, want exactly once", got)
 	}
 	select {
-	case event := <-events:
+	case event := <-eventStream:
 		t.Fatalf("stale ping result emitted phase %q after new activity", event.Phase)
 	default:
 	}
-	close(readerStop)
-	<-readerDone
 }
 
 func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
@@ -232,20 +223,8 @@ func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
 		IdleWarningAfter:    5 * time.Millisecond,
 		MinimumPingInterval: time.Second,
 	}))
-	events := make(chan *Event, 3)
-	readerStop := make(chan struct{})
-	readerDone := make(chan struct{})
-	go func() {
-		defer close(readerDone)
-		for {
-			select {
-			case <-readerStop:
-				return
-			case event := <-a.chEvents:
-				events <- event
-			}
-		}
-	}()
+	eventStream, unsubscribe := a.Subscribe()
+	defer unsubscribe()
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
@@ -254,7 +233,7 @@ func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
 	var unavailable *Event
 	for unavailable == nil {
 		select {
-		case event := <-events:
+		case event := <-eventStream:
 			if event.Phase == TurnPhaseProviderUnavailable {
 				unavailable = event
 			}
@@ -270,8 +249,6 @@ func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
 	if unavailable.End || unavailable.Detail != "probe failed" {
 		t.Fatalf("provider failure event = %+v, want non-terminal diagnostic", unavailable)
 	}
-	close(readerStop)
-	<-readerDone
 }
 
 func TestAgentModelSelfManagementBoundaries(t *testing.T) {
@@ -296,10 +273,12 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 		Providers: map[string]provider.ProviderConfig{
 			"test1": {
 				Type:                "mock",
+				Models:              []string{"modelA"},
 				ModelSelfManagement: true,
 			},
 			"test2": {
 				Type:                "mock",
+				Models:              []string{"modelB"},
 				ModelSelfManagement: false,
 			},
 		},
@@ -308,7 +287,7 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	a := NewAgent(WithAppConfig(appConfig))
 
 	// Switch to test1
-	err := a.SwitchActiveModel("test1", "modelA")
+	err := a.switchActiveModel("test1", "modelA")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -318,7 +297,7 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	}
 
 	// Switch to same model on same provider
-	err = a.SwitchActiveModel("test1", "modelA")
+	err = a.switchActiveModel("test1", "modelA")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -327,7 +306,7 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	}
 
 	// Switch to test2 (no self management)
-	err = a.SwitchActiveModel("test2", "modelB")
+	err = a.switchActiveModel("test2", "modelB")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -340,8 +319,102 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	}
 }
 
+func TestAgentModelSwitchFailureKeepsPreviousState(t *testing.T) {
+	loadFailure := errors.New("load failed")
+	unloadFailure := errors.New("unload failed")
+	provider.Index.Register(&MockProvider{
+		id: "switch-failure",
+		loadFunc: func(*provider.ProviderConfig, string) error {
+			return loadFailure
+		},
+		unloadFunc: func(*provider.ProviderConfig, string) error {
+			return unloadFailure
+		},
+	})
+	appConfig := &config.Config{
+		DefaultProvider: "managed",
+		Providers: map[string]provider.ProviderConfig{
+			"managed": {Type: "switch-failure", Model: "old", Models: []string{"old", "new"}, ModelSelfManagement: true},
+			"other":   {Model: "other", Models: []string{"other"}},
+		},
+	}
+	a := NewAgent(WithAppConfig(appConfig))
+	if err := a.switchActiveModel("managed", "new"); !errors.Is(err, loadFailure) {
+		t.Fatalf("load failure = %v, want %v", err, loadFailure)
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "managed" || state.ModelID != "old" {
+		t.Fatalf("failed load changed active model state: %+v", state)
+	}
+	if err := a.switchActiveModel("other", "other"); !errors.Is(err, unloadFailure) {
+		t.Fatalf("unload failure = %v, want %v", err, unloadFailure)
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "managed" || state.ModelID != "old" {
+		t.Fatalf("failed unload changed active model state: %+v", state)
+	}
+}
+
+func TestModelChoicePersistsOnlyAfterSuccessfulSwitch(t *testing.T) {
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "models.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	switchFailure := errors.New("load failed")
+	provider.Index.Register(&MockProvider{
+		id: "persist-switch",
+		loadFunc: func(*provider.ProviderConfig, string) error {
+			return switchFailure
+		},
+	})
+	a := NewAgent(
+		WithDB(database),
+		WithAppConfig(&config.Config{
+			DefaultProvider: "managed",
+			Providers: map[string]provider.ProviderConfig{
+				"managed": {Type: "persist-switch", Model: "old", Models: []string{"old", "new"}, ModelSelfManagement: true},
+			},
+		}),
+	)
+	if err := a.switchActiveModel("managed", "new"); !errors.Is(err, switchFailure) {
+		t.Fatalf("switch error = %v, want %v", err, switchFailure)
+	}
+	choice, err := database.GetLastChoice("model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if choice != nil {
+		t.Fatalf("failed model switch was persisted: %+v", choice)
+	}
+}
+
+func TestSlowEventSubscriberIsClosedWithoutBlockingOtherSubscribers(t *testing.T) {
+	a := NewAgent()
+	slowEvents, unsubscribeSlow := a.Subscribe()
+	defer unsubscribeSlow()
+	fastEvents, unsubscribeFast := a.Subscribe()
+	defer unsubscribeFast()
+	for index := 0; index < 129; index++ {
+		a.emitStandaloneEvent(&Event{Content: fmt.Sprint(index)})
+		select {
+		case event := <-fastEvents:
+			if event.Content != fmt.Sprint(index) {
+				t.Fatalf("fast subscriber event %d = %q", index, event.Content)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("slow subscriber blocked event delivery to another UI")
+		}
+	}
+	queued := 0
+	for range slowEvents {
+		queued++
+	}
+	if queued != 128 {
+		t.Fatalf("slow subscriber retained %d queued events, want 128 before disconnection", queued)
+	}
+}
+
 type MockProvider struct {
 	id         string
+	modelsFunc func(p *provider.ProviderConfig) ([]string, error)
 	loadFunc   func(p *provider.ProviderConfig, model string) error
 	unloadFunc func(p *provider.ProviderConfig, model string) error
 	pingFunc   func(p *provider.ProviderConfig) error
@@ -354,7 +427,12 @@ func (m *MockProvider) Ping(p *provider.ProviderConfig) error {
 	}
 	return nil
 }
-func (m *MockProvider) GetModelIds(p *provider.ProviderConfig) ([]string, error) { return nil, nil }
+func (m *MockProvider) GetModelIds(p *provider.ProviderConfig) ([]string, error) {
+	if m.modelsFunc != nil {
+		return m.modelsFunc(p)
+	}
+	return nil, nil
+}
 func (m *MockProvider) GetModelInfo(p *provider.ProviderConfig, model string) (*provider.ProviderModelInfo, error) {
 	return nil, nil
 }

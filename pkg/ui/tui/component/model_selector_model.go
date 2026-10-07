@@ -16,32 +16,36 @@ const (
 )
 
 type ModelSelectorSelectedMsg struct {
-	Model agent.ModelInfo
+	OptionID string
 }
 
 type ModelSelectorCanceledMsg struct{}
 
 type ModelSelectorModel struct {
-	Models         []agent.ModelInfo
+	Options        []agent.SelectionOption
 	Width          int
 	Height         int
 	Focused        bool
 	LoadingMessage string
+	Title          string
+	Cancellable    bool
 
 	selected int
 	first    int
 }
 
-func NewModelSelectorModel(models []agent.ModelInfo) ModelSelectorModel {
-	items := append([]agent.ModelInfo(nil), models...)
+func NewModelSelectorModel(options []agent.SelectionOption) ModelSelectorModel {
+	items := append([]agent.SelectionOption(nil), options...)
 	model := ModelSelectorModel{
-		Models:  items,
-		Width:   modelSelectorDefaultWidth,
-		Height:  modelSelectorDefaultHeight,
-		Focused: true,
+		Options:     items,
+		Width:       modelSelectorDefaultWidth,
+		Height:      modelSelectorDefaultHeight,
+		Focused:     true,
+		Title:       "Select an option",
+		Cancellable: true,
 	}
 	for i, entry := range items {
-		if entry.IsActive {
+		if entry.Selected {
 			model.selected = i
 			break
 		}
@@ -68,13 +72,15 @@ func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
 	case "down", "j":
 		m.move(1)
 	case "enter":
-		if len(m.Models) == 0 {
+		if len(m.Options) == 0 || m.Options[m.selected].Disabled {
 			return m, nil
 		}
-		entry := m.Models[m.selected]
-		return m, func() tea.Msg { return ModelSelectorSelectedMsg{Model: entry} }
+		optionID := m.Options[m.selected].ID
+		return m, func() tea.Msg { return ModelSelectorSelectedMsg{OptionID: optionID} }
 	case "esc":
-		return m, func() tea.Msg { return ModelSelectorCanceledMsg{} }
+		if m.Cancellable {
+			return m, func() tea.Msg { return ModelSelectorCanceledMsg{} }
+		}
 	}
 	return m, nil
 }
@@ -97,22 +103,24 @@ func (m ModelSelectorModel) View() string {
 	innerWidth := max(1, m.Width-2)
 	innerHeight := max(1, m.Height-2)
 	visibleRows := max(0, innerHeight-1)
-	end := min(len(m.Models), m.first+visibleRows)
-	lines := []string{modelSelectorTitle.Render("SELECT MODEL")}
+	end := min(len(m.Options), m.first+visibleRows)
+	lines := []string{modelSelectorTitle.Render(strings.ToUpper(m.Title))}
 	if m.LoadingMessage != "" {
 		lines = append(lines, m.LoadingMessage)
 	} else {
 		for i := m.first; i < end; i++ {
-			entry := m.Models[i]
+			entry := m.Options[i]
 			marker := "  "
 			if i == m.selected && m.Focused {
 				marker = "> "
 			}
-			active := " "
-			if entry.IsActive {
-				active = " *"
+			row := marker + entry.Label
+			if entry.Description != "" {
+				row += " (" + entry.Description + ")"
 			}
-			row := marker + entry.ID + " (" + entry.ProviderName + ")" + active
+			if entry.Selected {
+				row += " *"
+			}
 			if i == m.selected && m.Focused {
 				row = modelSelectorSelected.Render(row)
 			}
@@ -127,10 +135,15 @@ func (m ModelSelectorModel) View() string {
 }
 
 func (m *ModelSelectorModel) move(delta int) {
-	if len(m.Models) == 0 {
+	if len(m.Options) == 0 {
 		return
 	}
-	m.selected = min(max(0, m.selected+delta), len(m.Models)-1)
+	for i := m.selected + delta; i >= 0 && i < len(m.Options); i += delta {
+		if !m.Options[i].Disabled {
+			m.selected = i
+			break
+		}
+	}
 	m.keepSelectionVisible()
 }
 
