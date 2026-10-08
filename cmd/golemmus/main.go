@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,7 @@ func main() {
 	var simInterval time.Duration
 	var simMinParagraphs int
 	var simMaxParagraphs int
+	var resume bool
 	var tuiCmd = &cobra.Command{
 		Use:   "tui [message]",
 		Short: "Start the conversation agent TUI",
@@ -48,7 +50,7 @@ func main() {
 			if len(args) > 0 {
 				firstMessage = strings.Join(args, " ")
 			}
-			runTUICommandWithMode(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs)
+			runTUICommandWithMode(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, resume)
 		},
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			if !simStream {
@@ -63,6 +65,7 @@ func main() {
 	tuiCmd.Flags().DurationVar(&simInterval, "sim-interval", tui.DefaultSimInterval, "Delay between simulation chunks")
 	tuiCmd.Flags().IntVar(&simMinParagraphs, "sim-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
 	tuiCmd.Flags().IntVar(&simMaxParagraphs, "sim-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
+	tuiCmd.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
 
 	var configCmd = &cobra.Command{
 		Use:   "config",
@@ -75,11 +78,103 @@ func main() {
 
 	rootCmd.AddCommand(tuiCmd)
 	rootCmd.AddCommand(configCmd)
+	rootCmd.AddCommand(newSessionCommand())
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
+}
+
+func newSessionCommand() *cobra.Command {
+	var olderThan string
+	var directory string
+	prune := &cobra.Command{
+		Use:   "prune",
+		Short: "Delete expired conversation sessions",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			retention, err := sessionRetention(olderThan)
+			if err != nil {
+				return err
+			}
+			database, err := setupDb(slog.Default())
+			if err != nil {
+				return err
+			}
+			defer func() {
+				sqlDB, _ := database.DB.DB()
+				if sqlDB != nil {
+					_ = sqlDB.Close()
+				}
+			}()
+			count, err := database.PruneConversationSessions(retention, directory)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Pruned %d conversation sessions.\n", count)
+			return nil
+		},
+	}
+	prune.Flags().StringVar(&olderThan, "older-than", "", "Delete sessions older than this duration")
+	prune.Flags().StringVar(&directory, "directory", "", "Restrict pruning to this directory")
+
+	var from, to string
+	migrate := &cobra.Command{
+		Use:   "migrate",
+		Short: "Move conversation sessions between directories",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if from == "" || to == "" {
+				return fmt.Errorf("--from and --to are required")
+			}
+			database, err := setupDb(slog.Default())
+			if err != nil {
+				return err
+			}
+			defer func() {
+				sqlDB, _ := database.DB.DB()
+				if sqlDB != nil {
+					_ = sqlDB.Close()
+				}
+			}()
+			count, err := database.MigrateConversationSessions(from, to)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Migrated %d conversation sessions.\n", count)
+			return nil
+		},
+	}
+	migrate.Flags().StringVar(&from, "from", "", "Source directory")
+	migrate.Flags().StringVar(&to, "to", "", "Destination directory")
+	session := &cobra.Command{Use: "session", Short: "Manage conversation sessions", Args: cobra.NoArgs}
+	session.AddCommand(prune, migrate)
+	return session
+}
+
+func sessionRetention(value string) (time.Duration, error) {
+	if value == "" {
+		cfg, err := loadAppConfig(slog.Default())
+		if err == nil && cfg != nil {
+			policy, policyErr := cfg.SessionPolicy()
+			if policyErr != nil {
+				return 0, policyErr
+			}
+			return policy.Retention, nil
+		}
+		return config.DefaultSessionPolicy().Retention, nil
+	}
+	if strings.HasSuffix(value, "d") {
+		days, err := strconv.ParseInt(strings.TrimSuffix(value, "d"), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		value = strconv.FormatInt(days*24, 10) + "h"
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 {
+		return 0, fmt.Errorf("--older-than must be a positive duration")
+	}
+	return duration, nil
 }
 
 func configureFileLogger() (*os.File, error) {
@@ -100,7 +195,7 @@ func configureFileLogger() (*os.File, error) {
 }
 
 func runTUICommand(firstMessage, systemPrompt string) {
-	runTUICommandWithMode(firstMessage, systemPrompt, false, 0, 0, tui.DefaultSimMinParagraphs, tui.DefaultSimMaxParagraphs)
+	runTUICommandWithMode(firstMessage, systemPrompt, false, 0, 0, tui.DefaultSimMinParagraphs, tui.DefaultSimMaxParagraphs, false)
 }
 
 func validateSimParagraphLimits(minimum, maximum int) error {
@@ -113,11 +208,15 @@ func validateSimParagraphLimits(minimum, maximum int) error {
 	return nil
 }
 
-func runTUICommandWithMode(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int) {
-	runTUICommandWithRunner(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run)
+func runTUICommandWithMode(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, resume bool) {
+	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume)
 }
 
 func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
+	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, false)
+}
+
+func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool) {
 	if simStream {
 		prompt := firstMessage
 		if prompt == "" {
@@ -179,12 +278,34 @@ func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, 
 		os.Exit(1)
 	}
 	agent.WithSystemPrompt(systemPrompt)(a)
+	directory, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
+		return
+	}
+	var restored *db.ConversationSession
+	if resume {
+		session, resumeErr := database.FindNewestAvailableConversationSession(directory)
+		if resumeErr != nil {
+			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
+		} else if resumeErr = a.RestoreHistory(session.History); resumeErr != nil {
+			fmt.Fprintf(os.Stderr, "Session cannot be restored; starting fresh: %v\n", resumeErr)
+		} else {
+			restored = &session
+		}
+	}
+	a.InitializeHistory()
 	go a.Run()
 	defer func() {
 		a.Terminate()
 		_ = a.Exit()
 	}()
-	if err := runTUI(firstMessage, a, database); err != nil {
+	if restored != nil {
+		err = tui.RunWithRestoredSession(firstMessage, a, database, directory, *restored)
+	} else {
+		err = tui.RunWithSession(firstMessage, a, database, directory)
+	}
+	if err != nil {
 		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return

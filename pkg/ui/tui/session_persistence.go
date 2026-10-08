@@ -1,0 +1,128 @@
+package tui
+
+import (
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+)
+
+const sessionLeaseTTL = 30 * time.Second
+
+type historySnapshotClient interface {
+	EncodeHistory() ([]byte, error)
+}
+
+type SessionCoordinator struct {
+	database   *db.DB
+	directory  string
+	leaseToken string
+	sessionID  string
+	history    historySnapshotClient
+	mu         sync.Mutex
+}
+
+func NewSessionCoordinator(database *db.DB, directory string, history historySnapshotClient, conversation *component.ConversationModel) (*SessionCoordinator, error) {
+	if database == nil || history == nil || conversation == nil {
+		return nil, fmt.Errorf("database, history client, and conversation are required")
+	}
+	snapshot, err := sessionSnapshot(history, conversation)
+	if err != nil {
+		return nil, err
+	}
+	session, err := database.CreateConversationSession(directory, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	coordinator := &SessionCoordinator{database: database, directory: directory, leaseToken: uuid.NewString(), sessionID: session.ID, history: history}
+	if _, err := database.LeaseConversationSession(session.ID, directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
+		return nil, err
+	}
+	return coordinator, nil
+}
+
+func RestoreSessionCoordinator(database *db.DB, directory string, session db.ConversationSession, history historySnapshotClient) (*SessionCoordinator, error) {
+	if database == nil || history == nil {
+		return nil, fmt.Errorf("database and history client are required")
+	}
+	coordinator := &SessionCoordinator{database: database, directory: directory, leaseToken: uuid.NewString(), sessionID: session.ID, history: history}
+	if _, err := database.LeaseConversationSession(session.ID, directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
+		return nil, err
+	}
+	return coordinator, nil
+}
+
+func restoreConversation(data []byte) (*component.ConversationModel, error) {
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return nil, fmt.Errorf("decode transcript: %w", err)
+	}
+	normalized, err := transcript.NormalizeInterrupted(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return component.RestoreConversationModel(normalized)
+}
+
+func (s *SessionCoordinator) Save(conversation *component.ConversationModel) error {
+	if s == nil || conversation == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot, err := sessionSnapshot(s.history, conversation)
+	if err != nil {
+		return err
+	}
+	return s.database.SaveConversationSession(s.sessionID, snapshot)
+}
+
+func (s *SessionCoordinator) Heartbeat() error {
+	if s == nil {
+		return nil
+	}
+	return s.database.RenewConversationSessionLease(s.sessionID, s.leaseToken, sessionLeaseTTL)
+}
+
+func (s *SessionCoordinator) Close() error {
+	if s == nil {
+		return nil
+	}
+	return s.database.ReleaseConversationSessionLease(s.sessionID, s.leaseToken)
+}
+
+func (s *SessionCoordinator) ID() string {
+	if s == nil {
+		return ""
+	}
+	return s.sessionID
+}
+
+func sessionSnapshot(history historySnapshotClient, conversation *component.ConversationModel) (db.SessionSnapshot, error) {
+	historyData, err := history.EncodeHistory()
+	if err != nil {
+		return db.SessionSnapshot{}, fmt.Errorf("encode agent history: %w", err)
+	}
+	transcriptData, err := json.Marshal(conversation.Transcript.Snapshot())
+	if err != nil {
+		return db.SessionSnapshot{}, fmt.Errorf("encode transcript: %w", err)
+	}
+	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Preview: sessionPreview(conversation.Transcript.Snapshot())}, nil
+}
+
+func sessionPreview(snapshot transcript.Snapshot) string {
+	for _, item := range snapshot.Items {
+		if item.Kind == transcript.KindUserMessage {
+			if len(item.Text) > 80 {
+				return item.Text[:80]
+			}
+			return item.Text
+		}
+	}
+	return "New conversation"
+}
