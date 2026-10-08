@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -33,6 +34,9 @@ func main() {
 	}
 
 	var systemPrompt string
+	var syntheticStream bool
+	var syntheticSeed int64
+	var syntheticInterval time.Duration
 	var tuiCmd = &cobra.Command{
 		Use:   "tui [message]",
 		Short: "Start the conversation agent TUI",
@@ -42,10 +46,13 @@ func main() {
 			if len(args) > 0 {
 				firstMessage = strings.Join(args, " ")
 			}
-			runTUICommand(firstMessage, systemPrompt)
+			runTUICommandWithMode(firstMessage, systemPrompt, syntheticStream, syntheticSeed, syntheticInterval)
 		},
 	}
 	tuiCmd.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
+	tuiCmd.Flags().BoolVar(&syntheticStream, "synthetic-stream", false, "Stream deterministic synthetic words without an AI provider")
+	tuiCmd.Flags().Int64Var(&syntheticSeed, "synthetic-seed", tui.DefaultSyntheticSeed, "Seed for synthetic stream output")
+	tuiCmd.Flags().DurationVar(&syntheticInterval, "synthetic-interval", tui.DefaultSyntheticInterval, "Delay between synthetic stream chunks")
 
 	var configCmd = &cobra.Command{
 		Use:   "config",
@@ -83,6 +90,26 @@ func configureFileLogger() (*os.File, error) {
 }
 
 func runTUICommand(firstMessage, systemPrompt string) {
+	runTUICommandWithMode(firstMessage, systemPrompt, false, 0, 0)
+}
+
+func runTUICommandWithMode(firstMessage, systemPrompt string, syntheticStream bool, syntheticSeed int64, syntheticInterval time.Duration) {
+	runTUICommandWithRunner(firstMessage, systemPrompt, syntheticStream, syntheticSeed, syntheticInterval, tui.Run)
+}
+
+func runTUICommandWithRunner(firstMessage, systemPrompt string, syntheticStream bool, syntheticSeed int64, syntheticInterval time.Duration, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
+	if syntheticStream {
+		prompt := firstMessage
+		if prompt == "" {
+			prompt = "synthetic stream"
+		}
+		client := tui.NewSyntheticAgentClient(tui.SyntheticAgentConfig{Seed: syntheticSeed, Interval: syntheticInterval})
+		if err := runTUI(prompt, client); err != nil {
+			slog.Error("TUI failed", "error", err)
+			fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
+		}
+		return
+	}
 	l := slog.Default()
 	database, err := setupDb(l)
 	if err != nil {
@@ -102,7 +129,7 @@ func runTUICommand(firstMessage, systemPrompt string) {
 		a.Terminate()
 		_ = a.Exit()
 	}()
-	if err := tui.Run(firstMessage, a, database); err != nil {
+	if err := runTUI(firstMessage, a, database); err != nil {
 		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
