@@ -26,14 +26,15 @@ type sessionRuntime struct {
 }
 
 type SessionUpdate struct {
-	Handled             bool
-	Command             tea.Cmd
-	RefreshConversation bool
-	ActivityTick        bool
-	WindowSize          bool
-	ClearPromptDraft    bool
-	Selection           *agent.SelectionRequest
-	TokenPeek           string
+	Handled              bool
+	Command              tea.Cmd
+	RefreshConversation  bool
+	ActivityTick         bool
+	WindowSize           bool
+	ClearPromptDraft     bool
+	Selection            *agent.SelectionRequest
+	TokenPeek            string
+	RestoredConversation *component.ConversationModel
 }
 
 type promptSubmission struct {
@@ -211,6 +212,34 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.event.Kind == agent.EventKindModelState && msg.event.ModelState != nil {
 			g.ProviderName = msg.event.ModelState.ProviderName
 			g.ModelID = msg.event.ModelState.ModelID
+			effect.Command = g.waitForNextEvent(msg.events)
+			return effect
+		}
+		if msg.event.Kind == agent.EventKindSession && msg.event.Session != nil {
+			conversation, restoreErr := restoreConversation(msg.event.Session.Transcript)
+			if restoreErr != nil {
+				g.SessionError = "Conversation session restore failed"
+			} else {
+				if g.Session != nil {
+					_ = g.Session.Close()
+					history, ok := g.Agent.(historySnapshotClient)
+					if !ok {
+						g.SessionError = "Conversation session restore failed"
+						effect.Command = g.waitForNextEvent(msg.events)
+						return effect
+					}
+					coordinator, coordinatorErr := RestoreSessionCoordinator(g.Database, g.Session.directory, *msg.event.Session, history)
+					if coordinatorErr != nil {
+						g.SessionError = "Conversation session restore failed"
+						effect.Command = g.waitForNextEvent(msg.events)
+						return effect
+					}
+					g.Session = coordinator
+				}
+				g.Conversation = conversation
+				effect.RestoredConversation = conversation
+				effect.RefreshConversation = true
+			}
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
