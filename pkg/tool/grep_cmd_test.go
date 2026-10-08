@@ -37,7 +37,8 @@ func TestGrepCmd_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gc.Use match failed: %v", err)
 	}
-	if !strings.Contains(out.(string), "target line") {
+	response, ok := out.(tool.SuccessResponse)
+	if !ok || !strings.Contains(response.Stdout, "target line") {
 		t.Errorf("expected match in output, got %q", out)
 	}
 
@@ -46,7 +47,8 @@ func TestGrepCmd_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gc.Use no match returned unexpected error: %v", err)
 	}
-	if strings.TrimSpace(noMatchOut.(string)) != "" {
+	noMatchResponse, ok := noMatchOut.(tool.SuccessResponse)
+	if !ok || noMatchResponse.Stdout != "" || noMatchResponse.Stderr != "" {
 		t.Errorf("expected empty output for no match, got %q", noMatchOut)
 	}
 }

@@ -26,7 +26,9 @@ type Tool interface {
 
 // SuccessResponse represents a successful execution result.
 type SuccessResponse struct {
-	Message string `json:"message"`
+	Message string `json:"message,omitempty"`
+	Stdout  string `json:"stdout,omitempty"`
+	Stderr  string `json:"stderr,omitempty"`
 }
 
 // String implements the fmt.Stringer interface for SuccessResponse.
@@ -38,23 +40,33 @@ func (response SuccessResponse) String() string {
 func (response SuccessResponse) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Status  string `json:"status"`
-		Message string `json:"message"`
-	}{Status: "success", Message: response.Message})
+		Message string `json:"message,omitempty"`
+		Stdout  string `json:"stdout,omitempty"`
+		Stderr  string `json:"stderr,omitempty"`
+	}{Status: "success", Message: response.Message, Stdout: response.Stdout, Stderr: response.Stderr})
 }
 
 type ErrorResponse struct {
 	Message string `json:"error"`
+	Stdout  string `json:"stdout,omitempty"`
+	Stderr  string `json:"stderr,omitempty"`
 }
 
 func (response ErrorResponse) Error() string {
 	return response.Message
 }
 
-func formatErrorResponse(err error) string {
-	encoded, _ := json.Marshal(struct {
+func (response ErrorResponse) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
 		Status string `json:"status"`
 		Error  string `json:"error"`
-	}{Status: "error", Error: err.Error()})
+		Stdout string `json:"stdout,omitempty"`
+		Stderr string `json:"stderr,omitempty"`
+	}{Status: "error", Error: response.Message, Stdout: response.Stdout, Stderr: response.Stderr})
+}
+
+func formatErrorResponse(err error) string {
+	encoded, _ := json.Marshal(ErrorResponse{Message: err.Error()})
 	return string(encoded)
 }
 
@@ -174,11 +186,13 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 	if err != nil {
 		var response ErrorResponse
 		if errors.As(err, &response) {
-			return formatErrorResponse(response), response
+			encoded, _ := json.Marshal(response)
+			return string(encoded), response
 		}
 		var responsePointer *ErrorResponse
 		if errors.As(err, &responsePointer) && responsePointer != nil {
-			return formatErrorResponse(responsePointer), responsePointer
+			encoded, _ := json.Marshal(responsePointer)
+			return string(encoded), responsePointer
 		}
 		return formatErrorResponse(err), err
 	}

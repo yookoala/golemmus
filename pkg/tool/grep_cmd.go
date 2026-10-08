@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -70,10 +71,12 @@ func (t *GrepCmd) Use(ctx context.Context, input string) (any, error) {
 		}
 	}
 	cmd := exec.CommandContext(ctx, "grep", strArgs...)
-
-	out, err := cmd.CombinedOutput()
-	if err != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() != 1 {
-		return "", ErrorResponse{Message: fmt.Sprintf("error: %v\nOutput: %s", err, out)}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if err != nil && (cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1) {
+		return "", ErrorResponse{Message: fmt.Sprintf("error: %v", err), Stdout: stdout.String(), Stderr: stderr.String()}
 	}
-	return string(out), nil
+	return SuccessResponse{Stdout: stdout.String(), Stderr: stderr.String()}, nil
 }

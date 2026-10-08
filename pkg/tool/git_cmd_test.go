@@ -29,7 +29,8 @@ func TestGitCmd_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gc.Use failed: %v", err)
 	}
-	if !strings.Contains(out.(string), "git version") {
+	response, ok := out.(tool.SuccessResponse)
+	if !ok || !strings.Contains(response.Stdout, "git version") {
 		t.Errorf("gc.Use output = %q, expected git version", out)
 	}
 }
