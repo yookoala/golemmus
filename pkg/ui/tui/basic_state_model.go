@@ -256,7 +256,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
-		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID})
+		action := "resume"
+		if m.Selection.Interaction == "confirm_delete" {
+			action = "confirm_delete"
+		}
+		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID, Action: action})
+	case component.ModelSelectorDeleteMsg:
+		if !m.ModelSelectorVisible || m.Selection == nil || m.Selection.Interaction != "session_manager" {
+			return m, nil
+		}
+		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID, Action: "request_delete"})
 	case component.ModelSelectorCanceledMsg:
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil

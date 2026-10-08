@@ -21,6 +21,10 @@ type ModelSelectorSelectedMsg struct {
 
 type ModelSelectorCanceledMsg struct{}
 
+type ModelSelectorDeleteMsg struct {
+	OptionID string
+}
+
 type ModelSelectorModel struct {
 	Options        []agent.SelectionOption
 	Width          int
@@ -77,6 +81,12 @@ func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
 		}
 		optionID := m.Options[m.selected].ID
 		return m, func() tea.Msg { return ModelSelectorSelectedMsg{OptionID: optionID} }
+	case "delete", "backspace":
+		if len(m.Options) == 0 || m.Options[m.selected].Disabled {
+			return m, nil
+		}
+		optionID := m.Options[m.selected].ID
+		return m, func() tea.Msg { return ModelSelectorDeleteMsg{OptionID: optionID} }
 	case "esc":
 		if m.Cancellable {
 			return m, func() tea.Msg { return ModelSelectorCanceledMsg{} }
