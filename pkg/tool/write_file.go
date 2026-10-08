@@ -27,7 +27,7 @@ func (t *WriteFile) Info() llms.Tool {
 		Type: "function",
 		Function: &llms.FunctionDefinition{
 			Name:        "write_file",
-			Description: "Writes content to a file.",
+			Description: "Writes content to a file. Always emit 'filename' field before 'content' when invoking this tool",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
