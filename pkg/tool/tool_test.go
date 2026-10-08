@@ -58,6 +58,41 @@ func TestRegistryOutput(t *testing.T) {
 	}
 }
 
+func TestResponseJSON(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{"empty success", tool.SuccessResponse{}, `{"status":"success"}`},
+		{"message success", tool.SuccessResponse{Message: "file created"}, `{"status":"success","message":"file created"}`},
+		{"command success", tool.SuccessResponse{Stdout: "matched.txt\n"}, `{"status":"success","stdout":"matched.txt\n"}`},
+		{"escaped message", tool.SuccessResponse{Message: "quoted \"path\"\n"}, `{"status":"success","message":"quoted \"path\"\n"}`},
+		{"empty error streams", tool.ErrorResponse{Message: "failed"}, `{"status":"error","error":"failed"}`},
+		{"error with streams", tool.ErrorResponse{Message: "failed", Stdout: "partial", Stderr: "diagnostic"}, `{"status":"error","error":"failed","stdout":"partial","stderr":"diagnostic"}`},
+		{"escaped error", tool.ErrorResponse{Message: "quoted \"path\"\n"}, `{"status":"error","error":"quoted \"path\"\n"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			encoded, err := json.Marshal(test.value)
+			if err != nil || string(encoded) != test.want {
+				t.Fatalf("Marshal() = %s, %v; want %s", encoded, err, test.want)
+			}
+		})
+	}
+}
+
+func TestRegistryEmptyCommandOutputIsJSON(t *testing.T) {
+	registry := tool.NewRegistry(tool.NewBashCmd())
+	output, err := registry.Use(context.Background(), "bash", `{"command":":"}`)
+	if err != nil {
+		t.Fatalf("Use() error = %v", err)
+	}
+	if output != `{"status":"success"}` || !json.Valid([]byte(output)) {
+		t.Fatalf("Use() = %q; want nonempty success JSON", output)
+	}
+}
+
 func TestRegistryErrorResponse(t *testing.T) {
 	message := "invalid \"path\"\ntry again"
 	response := tool.ErrorResponse{Message: message}

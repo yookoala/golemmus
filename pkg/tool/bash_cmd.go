@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -62,10 +63,12 @@ func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: "missing or invalid 'command' argument"}
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
-
-	out, err := cmd.CombinedOutput()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
 	if err != nil {
-		return "", ErrorResponse{Message: fmt.Sprintf("error executing bash command: %v\nerror output: %s", err, out)}
+		return "", ErrorResponse{Message: fmt.Sprintf("error executing bash command: %v", err), Stdout: stdout.String(), Stderr: stderr.String()}
 	}
-	return string(out), nil
+	return SuccessResponse{Stdout: stdout.String(), Stderr: stderr.String()}, nil
 }

@@ -29,8 +29,30 @@ func TestBashCmd_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bc.Use failed: %v", err)
 	}
-	if strings.TrimSpace(out.(string)) != "hello bash" {
-		t.Errorf("bc.Use output = %q, want 'hello bash'", out)
+	response, ok := out.(tool.SuccessResponse)
+	if !ok || strings.TrimSpace(response.Stdout) != "hello bash" {
+		t.Errorf("bc.Use output = %#v, want stdout 'hello bash'", out)
+	}
+}
+
+func TestBashCmd_SeparateStreamsAndFailureOutput(t *testing.T) {
+	command := tool.NewBashCmd()
+	out, err := command.Use(context.Background(), `{"command":"printf 'out'; printf 'err' >&2"}`)
+	if err != nil {
+		t.Fatalf("Use() error = %v", err)
+	}
+	response := out.(tool.SuccessResponse)
+	if response.Stdout != "out" || response.Stderr != "err" || response.Message != "" {
+		t.Fatalf("unexpected success response: %#v", response)
+	}
+
+	_, err = command.Use(context.Background(), `{"command":"printf 'partial'; printf 'diagnostic' >&2; exit 42"}`)
+	responseError, ok := err.(tool.ErrorResponse)
+	if !ok {
+		t.Fatalf("error = %T; want tool.ErrorResponse", err)
+	}
+	if !strings.Contains(responseError.Message, "exit status 42") || responseError.Stdout != "partial" || responseError.Stderr != "diagnostic" {
+		t.Fatalf("unexpected failure response: %#v", responseError)
 	}
 }
 

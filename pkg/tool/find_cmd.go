@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -71,9 +72,12 @@ func (t *FindCmd) Use(ctx context.Context, input string) (any, error) {
 	}
 
 	cmd := exec.CommandContext(ctx, "find", strArgs...)
-	out, err := cmd.CombinedOutput()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
 	if err != nil {
-		return "", ErrorResponse{Message: fmt.Sprintf("error: %v\noutput: %s", err, out)}
+		return "", ErrorResponse{Message: fmt.Sprintf("error: %v", err), Stdout: stdout.String(), Stderr: stderr.String()}
 	}
-	return string(out), nil
+	return SuccessResponse{Stdout: stdout.String(), Stderr: stderr.String()}, nil
 }
