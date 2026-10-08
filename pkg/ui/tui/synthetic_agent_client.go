@@ -36,6 +36,27 @@ var defaultSyntheticTraditionalChineseWords = []string{
 	"鍵盤操作", "輸出內容", "畫面更新", "段落結尾", "使用者體驗", "執行測試",
 }
 
+var syntheticToolExamples = []agent.ToolCallEvent{
+	{
+		Name:      "search",
+		Arguments: `{"query":"terminal layout"}`,
+		Intent:    "Search synthetic notes for terminal layout",
+		Result:    "Found three synthetic notes about terminal layout.",
+	},
+	{
+		Name:      "read_file",
+		Arguments: `{"path":"sample.txt"}`,
+		Intent:    "Read the synthetic sample file",
+		Result:    "Synthetic sample content for output rendering.",
+	},
+	{
+		Name:      "list_directory",
+		Arguments: `{"path":"./examples"}`,
+		Intent:    "List the synthetic examples directory",
+		Result:    "sample.txt\nnotes.md\n",
+	},
+}
+
 // SyntheticAgentConfig controls a reproducible stream used to exercise the TUI.
 type SyntheticAgentConfig struct {
 	Seed     int64
@@ -172,11 +193,15 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 		Phase:           agent.TurnPhaseStreamingText,
 	}) {
 		if ctx.Err() != nil {
-			c.publishTerminal(turnID, generationID)
+			c.publishTerminal(turnID, generationID, false)
 		}
 		return
 	}
 
+	generationOpen := true
+	toolStage := 0
+	toolCallNumber := 0
+	var toolCall *agent.ToolCallEvent
 	ticker := time.NewTicker(c.config.Interval)
 	ticks := ticker.C
 	if c.config.ticks != nil {
@@ -188,11 +213,73 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 	for {
 		select {
 		case <-ctx.Done():
-			c.publishTerminal(turnID, generationID)
+			c.publishTerminal(turnID, generationID, generationOpen)
 			return
 		case <-c.subscriptionContext.Done():
 			return
 		case <-ticks:
+			if toolStage > 0 {
+				var event *agent.Event
+				switch toolStage {
+				case 1:
+					event = &agent.Event{
+						Kind:            agent.EventKindTurn,
+						TurnID:          turnID,
+						GenerationID:    generationID,
+						GenerationState: agent.GenerationStateSucceeded,
+					}
+				case 2:
+					event = &agent.Event{
+						Kind:         agent.EventKindTurn,
+						TurnID:       turnID,
+						GenerationID: generationID,
+						Type:         agent.EventTypeToolCallResponse,
+						Phase:        agent.TurnPhaseExecutingTool,
+						Detail:       toolCall.Name,
+						ToolCall:     toolCall,
+					}
+				case 3:
+					completedToolCall := *toolCall
+					completedToolCall.State = agent.ToolCallStateSucceeded
+					event = &agent.Event{
+						Kind:         agent.EventKindTurn,
+						TurnID:       turnID,
+						GenerationID: generationID,
+						Type:         agent.EventTypeOperation,
+						Phase:        agent.TurnPhaseExecutingTool,
+						Detail:       toolCall.Name,
+						ToolCall:     &completedToolCall,
+					}
+				case 4:
+					generationID = c.nextStreamGenerationID()
+					event = &agent.Event{
+						Kind:            agent.EventKindTurn,
+						TurnID:          turnID,
+						GenerationID:    generationID,
+						GenerationState: agent.GenerationStateStarted,
+						Phase:           agent.TurnPhaseStreamingText,
+					}
+				}
+				if !c.publish(ctx, event) {
+					if ctx.Err() != nil {
+						c.publishTerminal(turnID, generationID, generationOpen)
+					}
+					return
+				}
+				if toolStage == 1 {
+					generationOpen = false
+				}
+				if toolStage == 4 {
+					generationOpen = true
+				}
+				toolStage++
+				if toolStage == 5 {
+					toolStage = 0
+					toolCall = nil
+				}
+				continue
+			}
+
 			chunk := c.nextChunk()
 			if !c.publish(ctx, &agent.Event{
 				Kind:         agent.EventKindTurn,
@@ -203,12 +290,41 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 				Phase:        agent.TurnPhaseStreamingText,
 			}) {
 				if ctx.Err() != nil {
-					c.publishTerminal(turnID, generationID)
+					c.publishTerminal(turnID, generationID, generationOpen)
 				}
 				return
 			}
+			if strings.HasSuffix(chunk, "\n\n") && c.shouldEmitSyntheticTool() {
+				toolCallNumber++
+				toolCall = c.nextSyntheticToolCall(toolCallNumber)
+				toolStage = 1
+			}
 		}
 	}
+}
+
+func (c *SyntheticAgentClient) nextStreamGenerationID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nextGeneration++
+	generationID := fmt.Sprintf("synthetic-generation-%d", c.nextGeneration)
+	c.activeGenerationID = generationID
+	return generationID
+}
+
+func (c *SyntheticAgentClient) shouldEmitSyntheticTool() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.random.Intn(3) == 0
+}
+
+func (c *SyntheticAgentClient) nextSyntheticToolCall(number int) *agent.ToolCallEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	call := syntheticToolExamples[c.random.Intn(len(syntheticToolExamples))]
+	call.CallID = fmt.Sprintf("synthetic-tool-%d", number)
+	call.State = agent.ToolCallStateStarted
+	return &call
 }
 
 func (c *SyntheticAgentClient) publish(ctx context.Context, event *agent.Event) bool {
@@ -229,7 +345,7 @@ func (c *SyntheticAgentClient) publish(ctx context.Context, event *agent.Event) 
 	}
 }
 
-func (c *SyntheticAgentClient) publishTerminal(turnID, generationID string) {
+func (c *SyntheticAgentClient) publishTerminal(turnID, generationID string, generationOpen bool) {
 	c.mu.Lock()
 	subscriptionContext := c.subscriptionContext
 	events := c.events
@@ -241,13 +357,27 @@ func (c *SyntheticAgentClient) publishTerminal(turnID, generationID string) {
 	case events <- &agent.Event{
 		Kind:            agent.EventKindTurn,
 		TurnID:          turnID,
-		GenerationID:    generationID,
-		GenerationState: agent.GenerationStateCanceled,
+		GenerationID:    generationIDIfOpen(generationID, generationOpen),
+		GenerationState: generationStateIfOpen(generationOpen),
 		Phase:           agent.TurnPhaseCanceled,
 		End:             true,
 	}:
 	case <-subscriptionContext.Done():
 	}
+}
+
+func generationIDIfOpen(generationID string, generationOpen bool) string {
+	if !generationOpen {
+		return ""
+	}
+	return generationID
+}
+
+func generationStateIfOpen(generationOpen bool) agent.GenerationState {
+	if !generationOpen {
+		return ""
+	}
+	return agent.GenerationStateCanceled
 }
 
 func (c *SyntheticAgentClient) nextChunk() string {

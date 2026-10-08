@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -70,6 +71,82 @@ func TestSyntheticAgentClientAlternatesEnglishAndTraditionalChineseParagraphs(t 
 	if allSameLength {
 		t.Fatalf("paragraph lengths did not vary: %v", paragraphLengths)
 	}
+}
+
+func TestSyntheticAgentClientEmitsToolBetweenParagraphs(t *testing.T) {
+	ticks := make(chan time.Time)
+	client := NewSyntheticAgentClient(SyntheticAgentConfig{Seed: 417, ticks: ticks})
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{TurnID: "tool-turn"}); err != nil {
+		t.Fatal(err)
+	}
+
+	conversation := component.NewConversationModel()
+	if err := conversation.AppendUserMessageForTurn("user:tool-turn", "tool-turn", "show synthetic tools"); err != nil {
+		t.Fatal(err)
+	}
+	started := receiveSyntheticEvent(t, events)
+	if err := conversation.AppendEvent(started); err != nil {
+		t.Fatal(err)
+	}
+	paragraphEnded := false
+	toolStartSeen := false
+	toolResultSeen := false
+	toolCallID := ""
+	for range 1000 {
+		ticks <- time.Time{}
+		event := receiveSyntheticEvent(t, events)
+		if err := conversation.AppendEvent(event); err != nil {
+			t.Fatalf("append synthetic event %+v: %v", event, err)
+		}
+		switch {
+		case event.Type == agent.EventTypeText:
+			paragraphEnded = strings.HasSuffix(event.Content, "\n\n")
+		case event.GenerationState == agent.GenerationStateSucceeded:
+			if !paragraphEnded {
+				t.Fatal("text generation ended before a paragraph boundary")
+			}
+		case event.ToolCall != nil && event.ToolCall.State == agent.ToolCallStateStarted:
+			if !paragraphEnded {
+				t.Fatal("fake tool call did not occur after a paragraph break")
+			}
+			if toolStartSeen || event.Type != agent.EventTypeToolCallResponse || event.Phase != agent.TurnPhaseExecutingTool {
+				t.Fatalf("unexpected fake tool start event: %+v", event)
+			}
+			toolStartSeen = true
+			toolCallID = event.ToolCall.CallID
+		case event.ToolCall != nil && event.ToolCall.State == agent.ToolCallStateSucceeded:
+			if !toolStartSeen || event.Type != agent.EventTypeOperation || event.ToolCall.CallID != toolCallID || event.ToolCall.Result == "" {
+				t.Fatalf("unexpected fake tool result event: %+v", event)
+			}
+			toolResultSeen = true
+		case event.GenerationState == agent.GenerationStateStarted && toolResultSeen:
+			if event.GenerationID == started.GenerationID {
+				t.Fatalf("text generation was not restarted after tool call: %+v", event)
+			}
+			items := conversation.Transcript.Snapshot().Items
+			foundSucceededTool := false
+			for _, item := range items {
+				if item.Kind == transcript.KindToolInvocation && item.Tool.CallID == toolCallID && item.Tool.Result != "" && item.State == transcript.StateSucceeded {
+					foundSucceededTool = true
+					break
+				}
+			}
+			if !foundSucceededTool {
+				t.Fatalf("completed fake tool missing from transcript: %+v", items)
+			}
+			client.Terminate()
+			for {
+				terminal := receiveSyntheticEvent(t, events)
+				if terminal.End {
+					break
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("seeded stream did not emit a fake tool within 1000 chunks")
 }
 
 func containsTraditionalChineseRune(text string) bool {
