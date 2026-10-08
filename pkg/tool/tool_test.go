@@ -166,7 +166,6 @@ func TestRegistryHandlesToolInputErrors(t *testing.T) {
 		"list_skills",
 		"read",
 		"edit_file",
-		"replace_in_file",
 		"skill",
 		"write_file",
 	} {
@@ -215,7 +214,6 @@ func TestToolInterfaceImplementations(t *testing.T) {
 		tool.NewReadFile(),
 		tool.NewAppendFile(),
 		tool.NewEditFile(),
-		tool.NewReplaceInFile(),
 		tool.NewWriteFile(),
 		tool.NewDeleteFile(),
 		tool.NewGitCmd(),
@@ -226,10 +224,10 @@ func TestToolInterfaceImplementations(t *testing.T) {
 	}
 
 	tools := tool.AllTools()
-	if want, have := 11, len(tools); want != have {
+	if want, have := 10, len(tools); want != have {
 		t.Fatalf("expected %d default tools, got %d", want, have)
 	}
-	if want, have := 11, len(tool.DefaultTools()); want != have {
+	if want, have := 10, len(tool.DefaultTools()); want != have {
 		t.Fatalf("expected %d DefaultTools, got %d", want, have)
 	}
 }
@@ -248,8 +246,7 @@ func TestToolDescriptions(t *testing.T) {
 		{"bounded read", tool.NewReadFile(), `{"filename":"notes.txt","start_line":3,"end_line":4}`, `Read file "notes.txt" from line 3 through line 4`, `{}`, "Read file without filename"},
 		{"read start", tool.NewReadFile(), `{"filename":"notes.txt","start_line":3}`, `Read file "notes.txt" starting at line 3`, `{}`, "Read file without filename"},
 		{"read end", tool.NewReadFile(), `{"filename":"notes.txt","end_line":4}`, `Read file "notes.txt" through line 4`, `{}`, "Read file without filename"},
-		{"edit", tool.NewEditFile(), `{"filename":"notes.txt","patch":"patch"}`, `Edit file "notes.txt"`, `{}`, "Edit file without filename"},
-		{"replace in file", tool.NewReplaceInFile(), `{"filename":"notes.txt","old_text":"old","new_text":"new"}`, `Replace 3 bytes with 3 bytes in file "notes.txt"`, `{}`, "Replace text in file without filename"},
+		{"edit", tool.NewEditFile(), `{"filename":"notes.txt","old_text":"old","new_text":"new"}`, `Replace 3 bytes with 3 bytes in file "notes.txt"`, `{}`, "Edit file without filename"},
 		{"write file", tool.NewWriteFile(), `{"filename":"notes.txt","content":"hello"}`, `Write 5 bytes into file "notes.txt"`, `{}`, "Write file without filename"},
 		{"delete file", tool.NewDeleteFile(), `{"path":"notes.txt"}`, `Delete file "notes.txt"`, `{}`, "Delete file without path"},
 		{"git command", tool.NewGitCmd(), `{"args":["status","--short"]}`, `Run git command "git status --short"`, `{}`, "Run git command without arguments"},
@@ -276,7 +273,7 @@ func TestToolDescriptions(t *testing.T) {
 func TestRegistry(t *testing.T) {
 	reg := tool.NewRegistry(tool.AllTools()...)
 
-	if want, have := 11, len(reg.Tools()); want != have {
+	if want, have := 10, len(reg.Tools()); want != have {
 		t.Errorf("expected %d tools registered, got %d", want, have)
 	}
 
@@ -287,17 +284,14 @@ func TestRegistry(t *testing.T) {
 	if edit, ok := reg.Get("edit_file"); !ok || edit == nil {
 		t.Fatal("expected edit_file tool")
 	}
-	if replacer, ok := reg.Get("replace_in_file"); !ok || replacer == nil {
-		t.Fatal("expected replace_in_file tool")
-	}
-	for _, oldName := range []string{"read_file", "read_file_segment", "edit"} {
+	for _, oldName := range []string{"read_file", "read_file_segment", "edit", "replace_in_file"} {
 		if _, ok := reg.Get(oldName); ok {
 			t.Fatalf("old tool %q remains registered", oldName)
 		}
 	}
 
 	infos := reg.Info()
-	if want, have := 11, len(infos); want != have {
+	if want, have := 10, len(infos); want != have {
 		t.Errorf("expected %d tool infos, got %d", want, have)
 	}
 
