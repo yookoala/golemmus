@@ -33,7 +33,7 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 			t.Errorf("view row %d width = %d, want at most %d: %q", row, width, full.ViewWidth, line)
 		}
 	}
-	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "Mouse Peek Help [F1]") {
+	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "Mouse  Peek  Help [F1]") {
 		t.Fatalf("full-screen status bar missing: %q", full.View())
 	}
 
@@ -96,7 +96,7 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	full = updated.(FullScreenOutputStateModel)
-	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "Mouse Peek Help [F1]") {
+	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "Mouse  Peek  Help [F1]") {
 		t.Fatalf("Ctrl+E did not update shared mouse state: mouse=%t command:%t view=%q", full.MouseMode, command != nil, full.View())
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
@@ -259,7 +259,7 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 	}
 	bar := ansi.Strip(full.statusBar())
 	rightColumn := ansi.Cut(bar, left+center, full.ViewWidth)
-	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || strings.TrimSpace(rightColumn) != "Mouse Peek Help [F1]" || !strings.HasSuffix(rightColumn, "Mouse Peek Help [F1]") {
+	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || strings.TrimSpace(rightColumn) != "Mouse  Peek  Help [F1]" || !strings.HasSuffix(rightColumn, "Mouse  Peek  Help [F1]") {
 		t.Fatalf("unexpected status bar segments: %q", bar)
 	}
 	if fullScreenStatusBarStyle.GetBackground() != lipgloss.Color("#4A4A4A") {
