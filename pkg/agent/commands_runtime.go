@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -141,6 +140,7 @@ type sessionSelectionState struct {
 	Directory       string
 	SessionIDs      map[string]struct{}
 	PermittedAction string
+	Token           string
 }
 
 func (a *Agent) handleSessionsCommand(request *Request) {
@@ -160,23 +160,17 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_unavailable", "conversation storage is unavailable")
 		return
 	}
-	directory, err := os.Getwd()
-	if err != nil {
-		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", err.Error())
+	if a.sessionDirectory == "" {
+		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", "startup directory is unavailable")
 		return
 	}
-	canonicalDirectory, err := db.CanonicalDirectory(directory)
-	if err != nil {
-		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", err.Error())
-		return
-	}
-	sessions, err := a.db.ListConversationSessions(canonicalDirectory)
+	sessions, err := a.db.ListConversationSessions(a.sessionDirectory)
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_error", err.Error())
 		return
 	}
 	now := time.Now()
-	state := sessionSelectionState{Directory: canonicalDirectory, SessionIDs: make(map[string]struct{}, len(sessions)), PermittedAction: "list"}
+	state := sessionSelectionState{Directory: a.sessionDirectory, SessionIDs: make(map[string]struct{}, len(sessions)), PermittedAction: "list", Token: uuid.NewString()}
 	options := make([]SelectionOption, 0, len(sessions))
 	for _, session := range sessions {
 		state.SessionIDs[session.ID] = struct{}{}
@@ -188,7 +182,8 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		options = append(options, SelectionOption{ID: session.ID, Label: session.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil})
 	}
 	a.replaceSessionSelections(request.ID, state)
-	continuation, err := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: request.ID}).Marshal()
+	tokenState, _ := json.Marshal(state.Token)
+	continuation, err := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: request.ID, State: tokenState}).Marshal()
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
 		return
@@ -204,12 +199,13 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		return
 	}
 	continuation, err := ParseCommandContinuation(command.Continuation, CommandSessions)
-	if err != nil || continuation.Correlation != request.ID || command.Result.Validate() != nil {
+	var token string
+	if err != nil || continuation.Correlation != request.ID || json.Unmarshal(continuation.State, &token) != nil || command.Result.Validate() != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "invalid session selection")
 		return
 	}
-	state, ok := a.takeSessionSelection(request.ID)
-	if !ok {
+	state, ok := a.takeSessionSelection(request.ID, token)
+	if !ok || a.db == nil || state.Directory != a.sessionDirectory {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session selection is no longer pending")
 		return
 	}
@@ -222,7 +218,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		return
 	}
 	session, err := a.db.GetConversationSession(command.Result.OptionID, state.Directory)
-	if err != nil || ValidateConversationSession(session, time.Now()) != nil {
+	if err != nil || session.Directory != state.Directory || ValidateConversationSession(session, time.Now()) != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
 		return
 	}
@@ -233,8 +229,10 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			return
 		}
 		correlation := uuid.NewString()
-		a.storeSessionSelection(correlation, sessionSelectionState{Directory: state.Directory, SessionIDs: map[string]struct{}{session.ID: {}}, PermittedAction: "confirm_delete"})
-		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation}).Marshal()
+		confirmationState := sessionSelectionState{Directory: state.Directory, SessionIDs: map[string]struct{}{session.ID: {}}, PermittedAction: "confirm_delete", Token: uuid.NewString()}
+		a.storeSessionSelection(correlation, confirmationState)
+		tokenState, _ := json.Marshal(confirmationState.Token)
+		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation, State: tokenState}).Marshal()
 		identity := fmt.Sprintf("Session %s, last updated %s: %s", session.ID, session.UpdatedAt.Local().Format(time.DateTime), session.Preview)
 		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: identity, Options: []SelectionOption{{ID: session.ID, Label: "Delete " + session.ID, Description: identity}}, Continuation: confirmation, Cancellable: true}})
 	case "confirm_delete":
@@ -288,10 +286,13 @@ func (a *Agent) replaceSessionSelections(correlation string, state sessionSelect
 	a.sessionSelectionMu.Unlock()
 }
 
-func (a *Agent) takeSessionSelection(correlation string) (sessionSelectionState, bool) {
+func (a *Agent) takeSessionSelection(correlation, token string) (sessionSelectionState, bool) {
 	a.sessionSelectionMu.Lock()
 	defer a.sessionSelectionMu.Unlock()
 	state, ok := a.pendingSessionSelections[correlation]
+	if !ok || state.Token != token {
+		return sessionSelectionState{}, false
+	}
 	delete(a.pendingSessionSelections, correlation)
 	return state, ok
 }

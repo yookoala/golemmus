@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -392,6 +393,330 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 	if _, err := database.GetConversationSession(session.ID, "."); !errors.Is(err, db.ErrSessionNotFound) {
 		t.Fatalf("confirmed deletion did not remove session: %v", err)
+	}
+}
+
+func TestSessionCommandsKeepStartupDirectoryAfterWorkingDirectoryChange(t *testing.T) {
+	startup := t.TempDir()
+	other := t.TempDir()
+	t.Chdir(startup)
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	a := newCommandTestAgent(WithDB(database))
+	a.InitializeHistory()
+	history, err := a.EncodeHistory()
+	if err != nil {
+		t.Fatalf("encode history: %v", err)
+	}
+	transcriptData, err := json.Marshal(transcript.New().Snapshot())
+	if err != nil {
+		t.Fatalf("encode transcript: %v", err)
+	}
+	initial, err := database.CreateConversationSession(startup, db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "startup session"})
+	if err != nil {
+		t.Fatalf("create startup session: %v", err)
+	}
+	if _, err := database.CreateConversationSession(other, db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "other session"}); err != nil {
+		t.Fatalf("create other session: %v", err)
+	}
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	t.Chdir(other)
+	a.handleUserCommand(&Request{ID: "startup-list", Command: &UserCommand{Name: CommandSessions}})
+	selection := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil
+	}).Selection
+	if len(selection.Options) != 1 || selection.Options[0].ID != initial.ID {
+		t.Fatalf("list after working-directory change = %+v, want only startup session %s", selection.Options, initial.ID)
+	}
+}
+
+type sessionCommandFixture struct {
+	client    *Agent
+	database  *db.DB
+	directory string
+	snapshot  db.SessionSnapshot
+	events    <-chan *Event
+}
+
+func newSessionCommandFixture(t *testing.T) sessionCommandFixture {
+	t.Helper()
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve startup directory: %v", err)
+	}
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatalf("get SQL database: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	client := newCommandTestAgent(WithDB(database), WithSessionDirectory(directory))
+	client.InitializeHistory()
+	history, err := client.EncodeHistory()
+	if err != nil {
+		t.Fatalf("encode history: %v", err)
+	}
+	transcriptData, err := json.Marshal(transcript.New().Snapshot())
+	if err != nil {
+		t.Fatalf("encode transcript: %v", err)
+	}
+	events, unsubscribe := client.Subscribe()
+	t.Cleanup(unsubscribe)
+	return sessionCommandFixture{client: client, database: database, directory: directory, snapshot: db.SessionSnapshot{History: history, Transcript: transcriptData}, events: events}
+}
+
+func (fixture sessionCommandFixture) create(t *testing.T, directory, preview string) db.ConversationSession {
+	t.Helper()
+	snapshot := fixture.snapshot
+	snapshot.Preview = preview
+	session, err := fixture.database.CreateConversationSession(directory, snapshot)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	return session
+}
+
+func (fixture sessionCommandFixture) list(t *testing.T, correlation string) *SelectionRequest {
+	t.Helper()
+	fixture.client.handleUserCommand(&Request{ID: correlation, Command: &UserCommand{Name: CommandSessions}})
+	return receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == correlation
+	}).Selection
+}
+
+func (fixture sessionCommandFixture) reply(t *testing.T, selection *SelectionRequest, result CommandUIResult) *CommandEvent {
+	t.Helper()
+	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &result}})
+	return receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == selection.CommandID
+	}).Command
+}
+
+func (fixture sessionCommandFixture) requestDelete(t *testing.T, selection *SelectionRequest, id string) *SelectionRequest {
+	t.Helper()
+	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: id, Action: "request_delete"}}})
+	return receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
+	}).Selection
+}
+
+func TestSessionSelectionReplacementRejectsReusedCorrelation(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "target")
+	original := fixture.list(t, "reused-correlation")
+	replacement := fixture.list(t, original.CommandID)
+	rejected := fixture.reply(t, original, CommandUIResult{OptionID: target.ID, Action: "resume"})
+	if rejected.Status != CommandStatusRejected || rejected.Code != "invalid_continuation" {
+		t.Fatalf("replaced selection with reused correlation = %+v, want invalid_continuation", rejected)
+	}
+	if canceled := fixture.reply(t, replacement, CommandUIResult{Cancelled: true}); canceled.Status != CommandStatusCanceled {
+		t.Fatalf("old replay consumed the replacement selection: %+v", canceled)
+	}
+}
+
+func TestSessionSelectionRejectsSubstitutedAuthority(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		confirmation bool
+		code         string
+	}{
+		{name: "outside_list_id", code: "unknown_option"},
+		{name: "new_list_id", code: "unknown_option"},
+		{name: "confirmation_id", confirmation: true, code: "unknown_option"},
+		{name: "directory_state", code: "invalid_continuation"},
+		{name: "pending_directory", code: "invalid_continuation"},
+		{name: "correlation", code: "invalid_continuation"},
+		{name: "token", code: "invalid_continuation"},
+		{name: "original_list_token", confirmation: true, code: "invalid_continuation"},
+		{name: "confirm_from_list", code: "invalid_action"},
+		{name: "resume_from_confirmation", confirmation: true, code: "invalid_action"},
+		{name: "unknown_list_action", code: "invalid_continuation"},
+		{name: "unknown_confirmation_action", confirmation: true, code: "invalid_continuation"},
+		{name: "empty_action", code: "invalid_action"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newSessionCommandFixture(t)
+			target := fixture.create(t, fixture.directory, "target")
+			other := fixture.create(t, fixture.directory, "other")
+			selection := fixture.list(t, "authority-list")
+			original := selection
+			result := CommandUIResult{OptionID: target.ID, Action: "request_delete"}
+			if test.confirmation {
+				selection = fixture.requestDelete(t, selection, target.ID)
+				result.Action = "confirm_delete"
+			}
+			continuation, err := ParseCommandContinuation(selection.Continuation, CommandSessions)
+			if err != nil {
+				t.Fatalf("parse selection continuation: %v", err)
+			}
+			switch test.name {
+			case "outside_list_id":
+				result.OptionID = fixture.create(t, t.TempDir(), "outside").ID
+			case "new_list_id":
+				result.OptionID = fixture.create(t, fixture.directory, "not offered").ID
+			case "confirmation_id":
+				result.OptionID = other.ID
+			case "directory_state":
+				continuation.State, err = json.Marshal(map[string]string{"directory": t.TempDir(), "action": "confirm_delete"})
+			case "pending_directory":
+				state := fixture.client.pendingSessionSelections[selection.CommandID]
+				state.Directory = t.TempDir()
+				fixture.client.pendingSessionSelections[selection.CommandID] = state
+			case "correlation":
+				continuation.Correlation = "substituted-correlation"
+			case "token":
+				continuation.State, err = json.Marshal("substituted-token")
+			case "original_list_token":
+				issued, parseErr := ParseCommandContinuation(original.Continuation, CommandSessions)
+				if parseErr != nil {
+					t.Fatalf("parse original list: %v", parseErr)
+				}
+				continuation.State = issued.State
+			case "confirm_from_list":
+				result.Action = "confirm_delete"
+			case "resume_from_confirmation":
+				result.Action = "resume"
+			case "unknown_list_action", "unknown_confirmation_action":
+				result.Action = "erase_everything"
+			case "empty_action":
+				result.Action = ""
+			}
+			if err != nil {
+				t.Fatalf("marshal substituted state: %v", err)
+			}
+			selection.Continuation, err = continuation.Marshal()
+			if err != nil {
+				t.Fatalf("marshal substituted continuation: %v", err)
+			}
+			rejected := fixture.reply(t, selection, result)
+			if rejected.Status != CommandStatusRejected || rejected.Code != test.code {
+				t.Fatalf("substituted selection = %+v, want rejection with %s", rejected, test.code)
+			}
+			for _, expected := range []db.ConversationSession{target, other} {
+				got, err := fixture.database.GetConversationSession(expected.ID, fixture.directory)
+				if err != nil || got.LeaseToken != "" {
+					t.Fatalf("rejected action modified a session: %+v, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSessionSelectionRechecksEligibilityAtActionBoundaries(t *testing.T) {
+	for _, boundary := range []string{"request_delete", "confirm_delete", "resume"} {
+		for _, mutation := range []string{"directory", "lease", "history", "transcript", "version"} {
+			t.Run(boundary+"/"+mutation, func(t *testing.T) {
+				fixture := newSessionCommandFixture(t)
+				target := fixture.create(t, fixture.directory, "target")
+				selection := fixture.list(t, "eligibility-list")
+				if boundary == "confirm_delete" {
+					selection = fixture.requestDelete(t, selection, target.ID)
+				}
+				changes := make(map[string]any)
+				switch mutation {
+				case "directory":
+					changes["directory"] = t.TempDir()
+				case "lease":
+					if _, err := fixture.database.LeaseConversationSession(target.ID, fixture.directory, "other-owner", time.Hour); err != nil {
+						t.Fatalf("acquire competing lease: %v", err)
+					}
+				case "history", "transcript":
+					changes[mutation] = []byte("corrupt")
+				case "version":
+					changes["version"] = db.ConversationSessionVersion + 1
+				}
+				if len(changes) != 0 {
+					if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumns(changes).Error; err != nil {
+						t.Fatalf("change session eligibility: %v", err)
+					}
+				}
+				rejected := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: boundary})
+				if rejected.Status != CommandStatusRejected || rejected.Code != "session_unavailable" {
+					t.Fatalf("changed session eligibility = %+v, want session_unavailable", rejected)
+				}
+				var remaining int64
+				if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).Count(&remaining).Error; err != nil || remaining != 1 {
+					t.Fatalf("ineligible session was deleted: remaining = %d, err = %v", remaining, err)
+				}
+			})
+		}
+	}
+}
+
+func TestSessionSelectionCancellationAndReplay(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "target")
+	selection := fixture.list(t, "cancel-list")
+	if canceled := fixture.reply(t, selection, CommandUIResult{Cancelled: true}); canceled.Status != CommandStatusCanceled {
+		t.Fatalf("list cancellation = %+v, want canceled", canceled)
+	}
+	if replay := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: "resume"}); replay.Code != "invalid_continuation" {
+		t.Fatalf("canceled list replay = %+v, want invalid_continuation", replay)
+	}
+}
+
+func TestSessionSelectionDeleteAfterWorkingDirectoryChanges(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "startup target")
+	otherDirectory := t.TempDir()
+	other := fixture.create(t, otherDirectory, "other directory target")
+	selection := fixture.list(t, "startup-delete")
+	t.Chdir(otherDirectory)
+	confirmation := fixture.requestDelete(t, selection, target.ID)
+	if !strings.Contains(confirmation.Description, target.ID) || !strings.Contains(confirmation.Description, target.Preview) || !strings.Contains(confirmation.Description, target.UpdatedAt.Local().Format(time.DateTime)) {
+		t.Fatalf("confirmation does not identify its session: %+v", confirmation)
+	}
+	if original := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: "confirm_delete"}); original.Code != "invalid_continuation" {
+		t.Fatalf("original list authorized confirmation: %+v", original)
+	}
+	t.Chdir(t.TempDir())
+	if deleted := fixture.reply(t, confirmation, CommandUIResult{OptionID: target.ID, Action: "confirm_delete"}); deleted.Status != CommandStatusSucceeded {
+		t.Fatalf("delete after cwd changes = %+v, want success", deleted)
+	}
+	if replay := fixture.reply(t, confirmation, CommandUIResult{OptionID: target.ID, Action: "confirm_delete"}); replay.Code != "invalid_continuation" {
+		t.Fatalf("successful confirmation was reusable: %+v", replay)
+	}
+	if _, err := fixture.database.GetConversationSession(target.ID, fixture.directory); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("confirmed startup session was not deleted: %v", err)
+	}
+	if _, err := fixture.database.GetConversationSession(other.ID, otherDirectory); err != nil {
+		t.Fatalf("deletion affected the new working directory: %v", err)
+	}
+}
+
+func TestSessionCommandsUseCanonicalStartupAlias(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "startup target")
+	alias := filepath.Join(t.TempDir(), "startup-alias")
+	if err := os.Symlink(fixture.directory, alias); err != nil {
+		t.Fatalf("create startup alias: %v", err)
+	}
+	canonical, err := db.CanonicalDirectory(alias)
+	if err != nil {
+		t.Fatalf("resolve startup alias: %v", err)
+	}
+	fixture.client = newCommandTestAgent(WithDB(fixture.database), WithSessionDirectory(canonical))
+	events, unsubscribe := fixture.client.Subscribe()
+	fixture.events = events
+	t.Cleanup(unsubscribe)
+	otherDirectory := t.TempDir()
+	_ = fixture.create(t, otherDirectory, "other target")
+	if err := os.Remove(alias); err != nil {
+		t.Fatalf("remove original startup alias: %v", err)
+	}
+	if err := os.Symlink(otherDirectory, alias); err != nil {
+		t.Fatalf("redirect startup alias: %v", err)
+	}
+	t.Chdir(alias)
+	selection := fixture.list(t, "canonical-alias-list")
+	if len(selection.Options) != 1 || selection.Options[0].ID != target.ID {
+		t.Fatalf("redirected alias changed startup scope: %+v", selection.Options)
 	}
 }
 

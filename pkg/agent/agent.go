@@ -41,14 +41,15 @@ type Agent struct {
 
 	// basic fields for the agent
 
-	ctx       context.Context
-	appConfig *config.Config
-	db        *db.DB
-	logger    *slog.Logger
-	sysPrompt string
-	skills    tool.SkillInfos
-	tools     *tool.Registry
-	firstMsg  string
+	ctx              context.Context
+	appConfig        *config.Config
+	db               *db.DB
+	logger           *slog.Logger
+	sysPrompt        string
+	skills           tool.SkillInfos
+	tools            *tool.Registry
+	firstMsg         string
+	sessionDirectory string
 
 	messages []llms.MessageContent
 
@@ -369,6 +370,13 @@ func WithDB(database *db.DB) AgentOption {
 	}
 }
 
+func WithSessionDirectory(canonicalDirectory string) AgentOption {
+	return func(a *Agent) error {
+		a.sessionDirectory = canonicalDirectory
+		return nil
+	}
+}
+
 // EventType specifies the type of communication from an agent to its caller (user or other agent).
 type EventType int
 
@@ -547,6 +555,14 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	}
 	if a.logger == nil {
 		a.logger = slog.Default()
+	}
+	if a.db != nil && a.sessionDirectory == "" {
+		directory, err := db.CanonicalDirectory(".")
+		if err != nil {
+			a.logger.Error("Failed to resolve session directory", "error", err)
+		} else {
+			a.sessionDirectory = directory
+		}
 	}
 	if a.tools == nil {
 		if a.skills != nil {
