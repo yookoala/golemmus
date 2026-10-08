@@ -93,6 +93,7 @@ const (
 	EventKindCommand    EventKind = "command"
 	EventKindSelection  EventKind = "selection"
 	EventKindModelState EventKind = "model_state"
+	EventKindSession    EventKind = "session"
 )
 
 type ParsedUserInput struct {

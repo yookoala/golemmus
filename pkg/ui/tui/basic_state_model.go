@@ -198,6 +198,10 @@ func (m BasicStateModel) Init() tea.Cmd {
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
+		if sessionUpdate.RestoredConversation != nil {
+			m.Conversation = sessionUpdate.RestoredConversation
+			m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
+		}
 		if sessionUpdate.RefreshConversation {
 			m.persistSession()
 		}

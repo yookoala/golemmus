@@ -234,6 +234,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
 			return
 		}
+		a.emitStandaloneEvent(&Event{Kind: EventKindSession, Session: &session})
 		a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session restored")
 	}
 }

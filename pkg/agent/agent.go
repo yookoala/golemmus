@@ -469,6 +469,7 @@ type Event struct {
 	Command         *CommandEvent
 	Selection       *SelectionRequest
 	ModelState      *ModelState
+	Session         *db.ConversationSession
 
 	Content    string
 	Type       EventType
