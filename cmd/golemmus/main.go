@@ -291,10 +291,8 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 				if agent.ValidateConversationSession(session, time.Now()) != nil {
 					continue
 				}
-				if resumeErr = a.RestoreHistory(session.History); resumeErr == nil {
-					restored = &session
-					break
-				}
+				restored = &session
+				break
 			}
 		}
 		if restored == nil {

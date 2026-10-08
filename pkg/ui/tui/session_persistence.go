@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -67,7 +68,30 @@ func AdoptRestoredSessionCoordinator(database *db.DB, directory string, session 
 	if directory != session.Directory {
 		return nil, fmt.Errorf("restored session does not belong to the startup directory")
 	}
+	current, err := database.GetConversationSession(session.ID, directory)
+	if err != nil {
+		return nil, err
+	}
+	if current.LeaseToken != leaseToken || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
+		return nil, db.ErrSessionOwnershipLost
+	}
 	return &SessionCoordinator{database: database, directory: directory, leaseToken: leaseToken, sessionID: session.ID, history: history}, nil
+}
+
+func prepareSessionHandoff(database *db.DB, directory string, client AgentClient, handoff *agent.SessionRestoreHandoff) (*component.ConversationModel, *SessionCoordinator, error) {
+	history, ok := client.(historySnapshotClient)
+	if !ok || handoff == nil {
+		return nil, nil, errors.New("agent client does not support session restoration")
+	}
+	conversation, err := component.RestoreConversationModel(handoff.Transcript())
+	if err != nil {
+		return nil, nil, err
+	}
+	coordinator, err := AdoptRestoredSessionCoordinator(database, directory, handoff.Session(), handoff.LeaseToken(), history)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conversation, coordinator, nil
 }
 
 func restoreConversation(data []byte) (*component.ConversationModel, error) {

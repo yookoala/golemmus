@@ -11,10 +11,12 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"gorm.io/gorm"
 )
 
 type testAgentClient struct {
@@ -1597,6 +1599,260 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if len(model.PromptHistory) != 2 {
 		t.Fatalf("load containing the recorded row duplicated it: %#v", model.PromptHistory)
+	}
+}
+
+type sessionRestoreTestClient struct {
+	*agent.Agent
+	requests []*agent.Request
+}
+
+func (client *sessionRestoreTestClient) Send(request *agent.Request) error {
+	client.requests = append(client.requests, request)
+	return nil
+}
+
+func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, db.ConversationSession, *agent.SessionRestoreHandoff) {
+	t.Helper()
+	database := newTestPromptDatabase(t)
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve startup directory: %v", err)
+	}
+	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
+	client.InitializeHistory()
+	t.Cleanup(func() { _ = client.Exit() })
+	model := NewBasicStateModelWithDB(database)
+	model.Agent = client
+	previous, err := NewSessionCoordinator(database, directory, client, model.Conversation)
+	if err != nil {
+		t.Fatalf("create active coordinator: %v", err)
+	}
+	model.Session = previous
+	targetHistory, err := agent.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "saved system prompt"), llms.TextParts(llms.ChatMessageTypeHuman, "saved user prompt")}, 1)
+	if err != nil {
+		t.Fatalf("encode target history: %v", err)
+	}
+	targetConversation := component.NewConversationModel()
+	if err := targetConversation.AppendUserMessageForTurn("saved-user", "saved-turn", "saved user prompt"); err != nil {
+		t.Fatalf("create target transcript: %v", err)
+	}
+	transcriptData, err := json.Marshal(targetConversation.Transcript.Snapshot())
+	if err != nil {
+		t.Fatalf("encode target transcript: %v", err)
+	}
+	target, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: targetHistory, Transcript: transcriptData, Preview: "saved target"})
+	if err != nil {
+		t.Fatalf("create restore target: %v", err)
+	}
+	handoff, err := client.PrepareSessionRestore(target.ID)
+	if err != nil {
+		t.Fatalf("prepare restore: %v", err)
+	}
+	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
+	return model, client, target, handoff
+}
+
+func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
+	model, client, target, handoff := newSessionRestoreViewFixture(t)
+	previous := model.Session
+	model.SetInput("stale draft")
+	model.ModelSelectorVisible = true
+	model.Selection = &agent.SelectionRequest{CommandID: "stale selection"}
+	model.Receiving = true
+	model.CancelRequested = true
+	model.ActiveTurnID = "stale turn"
+	model.TurnPhase = agent.TurnPhaseExecutingTool
+	model.TurnDetail = "stale tool"
+	model.LastActivity = time.Now()
+	model.LatestToken = "stale token"
+	model.Sidebar.SetTokenPeek("stale token")
+	model.StopConfirmationUntil = time.Now().Add(time.Hour)
+	model.PromptHistoryIndex = 1
+	model.PromptHistoryDraft = "stale history draft"
+	model.Initialized = true
+	model.ViewWidth = 100
+	model.ViewHeight = 30
+	leased := handoff.Session()
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	model = updated.(BasicStateModel)
+	current, err := client.EncodeHistory()
+	if err != nil || string(current) != string(target.History) {
+		t.Fatalf("view did not acknowledge target history: %s, %v", current, err)
+	}
+	if model.Session.ID() != target.ID || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
+		t.Fatalf("restore did not install and reset the basic view: %+v", model.GlobalState)
+	}
+	old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
+	if err != nil || old.LeaseToken != "" {
+		t.Fatalf("previous lease was not released after acknowledgment: %+v, %v", old, err)
+	}
+	if strings.Count(model.OutputBox.Content, "[Session interrupted]") != 1 {
+		t.Fatalf("normalized transcript was not installed exactly once: %q", model.OutputBox.Content)
+	}
+}
+
+func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) {
+	model, client, target, handoff := newSessionRestoreViewFixture(t)
+	model.Initialized = true
+	model.ViewWidth = 100
+	model.ViewHeight = 30
+	model.PromptDraft = "stale draft"
+	model.Receiving = true
+	model.CancelRequested = true
+	model.ActiveTurnID = "stale turn"
+	model.LatestToken = "stale token"
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	full.HelpVisible = true
+	full.peekActive = true
+	full.peekFrame = 1
+	full.peekColorIndex = 2
+	leased := handoff.Session()
+	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	full = updated.(FullScreenOutputStateModel)
+	current, err := client.EncodeHistory()
+	if err != nil || string(current) != string(target.History) || full.Session.ID() != target.ID || full.OutputBox.Conversation != full.Conversation {
+		t.Fatalf("full-screen view did not install acquired aggregate: %s, %v", current, err)
+	}
+	if full.TurnState != (TurnState{}) || full.LatestToken != "" || full.PromptDraft != "" || full.HelpVisible || full.peekActive || full.peekFrame != 0 || full.peekColorIndex != 0 {
+		t.Fatalf("full-screen restore retained transient state: %+v", full)
+	}
+	returned := full.returnToBasic(nil)
+	if returned.InputBox.Value() != "" || returned.ModelSelectorVisible || returned.Selection != nil {
+		t.Fatal("returning to basic view revived transient restore state")
+	}
+	if strings.Count(full.OutputBox.Content, "[Session interrupted]") != 1 {
+		t.Fatalf("full-screen transcript normalization count changed: %q", full.OutputBox.Content)
+	}
+}
+
+func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
+	for _, fullScreen := range []bool{false, true} {
+		for _, boundary := range []string{"history_client", "directory", "lease", "renewal", "rejection"} {
+			name := "basic/" + boundary
+			if fullScreen {
+				name = "full_screen/" + boundary
+			}
+			t.Run(name, func(t *testing.T) {
+				model, client, target, handoff := newSessionRestoreViewFixture(t)
+				original, err := client.EncodeHistory()
+				if err != nil {
+					t.Fatalf("encode original history: %v", err)
+				}
+				previous := model.Session
+				conversation := model.Conversation
+				model.PromptDraft = "preserve draft"
+				model.ActiveTurnID = "preserve turn"
+				model.LatestToken = "preserve token"
+				switch boundary {
+				case "history_client":
+					model.Agent = &testAgentClient{}
+				case "directory":
+					model.Session.directory = t.TempDir()
+				case "lease":
+					if err := model.Database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
+						t.Fatalf("expire prepared lease: %v", err)
+					}
+				case "renewal":
+					failed := false
+					if err := model.Database.Callback().Update().Before("gorm:update").Register("test:fail_commit_renewal", func(tx *gorm.DB) {
+						if !failed {
+							failed = true
+							tx.AddError(errors.New("injected renewal failure"))
+						}
+					}); err != nil {
+						t.Fatalf("register renewal failure: %v", err)
+					}
+				case "rejection":
+					handoff.Reject(errors.New("handoff canceled before adoption"))
+				}
+				leased := handoff.Session()
+				message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}}
+				var global GlobalState
+				if fullScreen {
+					full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+					updated, _ := full.Update(message)
+					global = updated.(FullScreenOutputStateModel).GlobalState
+				} else {
+					updated, _ := model.Update(message)
+					global = updated.(BasicStateModel).GlobalState
+				}
+				current, err := client.EncodeHistory()
+				if err != nil || string(current) != string(original) || global.Session != previous || global.Conversation != conversation || global.PromptDraft != "preserve draft" || global.ActiveTurnID != "preserve turn" || global.LatestToken != "preserve token" {
+					t.Fatalf("failed adoption changed current aggregate: %+v, history %s, %v", global, current, err)
+				}
+				if global.SessionError != "Conversation session restore failed" {
+					t.Fatalf("failed adoption was not visible: %q", global.SessionError)
+				}
+				old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
+				if err != nil || old.LeaseToken != previous.leaseToken {
+					t.Fatalf("failed adoption released original lease: %+v, %v", old, err)
+				}
+				remaining, err := model.Database.GetConversationSession(target.ID, target.Directory)
+				if err != nil || remaining.LeaseToken != "" {
+					t.Fatalf("failed adoption retained target lease: %+v, %v", remaining, err)
+				}
+			})
+		}
+	}
+}
+
+func executeSessionRestoreTestCommand(command tea.Cmd) {
+	if command == nil {
+		return
+	}
+	if batch, ok := command().(tea.BatchMsg); ok {
+		for _, nested := range batch {
+			executeSessionRestoreTestCommand(nested)
+		}
+	}
+}
+
+func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) {
+	for _, fullScreen := range []bool{false, true} {
+		name := "basic"
+		if fullScreen {
+			name = "full_screen"
+		}
+		t.Run(name, func(t *testing.T) {
+			model, client, target, handoff := newSessionRestoreViewFixture(t)
+			model.ensureRuntime().restorePending = true
+			model.InitialMessage = "new startup prompt"
+			commands := model.GlobalState.InitCommands()
+			startup := commands[len(commands)-1]()
+			updated, pendingCommand := model.Update(startup)
+			model = updated.(BasicStateModel)
+			if pendingCommand != nil || len(client.requests) != 0 {
+				t.Fatal("startup prompt dispatched before restore completed")
+			}
+			events := make(chan *agent.Event, 1)
+			events <- nil
+			leased := handoff.Session()
+			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}, events: events}
+			var installed tea.Model
+			var dispatch tea.Cmd
+			if fullScreen {
+				full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+				installed, dispatch = full.Update(message)
+			} else {
+				installed, dispatch = model.Update(message)
+			}
+			executeSessionRestoreTestCommand(dispatch)
+			if len(client.requests) != 1 || client.requests[0].Content != "new startup prompt" {
+				t.Fatalf("restore dispatched wrong work: %+v", client.requests)
+			}
+			installed, duplicate := installed.Update(startup)
+			if duplicate != nil {
+				t.Fatal("duplicate startup message dispatched work")
+			}
+			_, _ = installed.Update(message)
+			if len(client.requests) != 1 {
+				t.Fatal("replayed handoff dispatched the startup prompt again")
+			}
+			if _, err := model.Database.GetConversationSession(target.ID, target.Directory); err != nil {
+				t.Fatalf("startup restore lost its target session: %v", err)
+			}
+		})
 	}
 }
 

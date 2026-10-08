@@ -162,24 +162,29 @@ func RunWithSession(initialMessage string, agentClient AgentClient, database *db
 }
 
 func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string, session db.ConversationSession) error {
-	history, ok := agentClient.(historySnapshotClient)
+	restorer, ok := agentClient.(interface {
+		PrepareSessionRestore(string) (*agent.SessionRestoreHandoff, error)
+	})
 	if !ok {
-		return errors.New("agent client does not support session history snapshots")
+		return errors.New("agent client does not support acknowledged session restoration")
 	}
-	conversation, err := restoreConversation(session.Transcript)
+	handoff, err := restorer.PrepareSessionRestore(session.ID)
 	if err != nil {
 		return err
 	}
+	defer handoff.Reject(errors.New("startup restore did not complete"))
 	m := NewBasicStateModelWithDB(database)
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
-	m.Conversation = conversation
-	m.OutputBox = component.NewOutputBoxModelWithConversation(conversation)
-	coordinator, err := RestoreSessionCoordinator(database, directory, session, history)
+	conversation, coordinator, err := prepareSessionHandoff(database, directory, agentClient, handoff)
 	if err != nil {
 		return err
 	}
-	m.Session = coordinator
+	effect := SessionUpdate{RestoreHandoff: handoff, RestoredConversation: conversation, RestoredSession: coordinator}
+	m.applySessionRestore(&effect)
+	if err := handoff.Wait(); err != nil {
+		return err
+	}
 	defer m.GlobalState.Close()
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	_, err = p.Run()
@@ -198,9 +203,8 @@ func (m BasicStateModel) Init() tea.Cmd {
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
-		if sessionUpdate.RestoredConversation != nil {
-			m.Conversation = sessionUpdate.RestoredConversation
-			m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
+		if sessionUpdate.RestoreHandoff != nil {
+			m.applySessionRestore(&sessionUpdate)
 		}
 		if sessionUpdate.RefreshConversation {
 			m.GlobalState.persistSession()
@@ -384,6 +388,22 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
+	m.GlobalState.completeSessionRestore(effect, func() {
+		m.InputBox = component.NewInputBoxModel()
+		m.OutputBox = component.NewOutputBoxModelWithConversation(effect.RestoredConversation)
+		m.Sidebar = component.NewSidebarModel()
+		m.ModelSelector = component.NewModelSelectorModel(nil)
+		m.ModelSelectorVisible = false
+		m.Selection = nil
+		m.StopConfirmationUntil = time.Time{}
+		m.Focus = FocusInputBox
+		m.PromptHistoryIndex = -1
+		m.PromptHistoryDraft = ""
+		m.resize(m.ViewWidth, m.ViewHeight)
+	})
 }
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {

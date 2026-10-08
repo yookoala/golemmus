@@ -254,20 +254,21 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			a.emitCommandEvent(request, CommandStatusRejected, "busy", "session restore is unavailable while the agent is busy")
 			return
 		}
-		defer a.finishOperation()
-		leaseToken := uuid.NewString()
-		leased, leaseErr := a.db.LeaseConversationSession(session.ID, state.Directory, leaseToken, 30*time.Second)
-		if leaseErr != nil {
-			a.emitCommandEvent(request, CommandStatusFailed, "lease_failed", leaseErr.Error())
-			return
-		}
-		if err := a.RestoreHistory(leased.History); err != nil {
-			_ = a.db.ReleaseConversationSessionLease(leased.ID, leaseToken)
-			a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
-			return
-		}
-		a.emitStandaloneEvent(&Event{Kind: EventKindSession, Session: &leased, SessionLeaseToken: leaseToken})
-		a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session restored")
+		a.emitCommandEvent(request, CommandStatusAccepted, "restore_pending", "restoring conversation session")
+		go func() {
+			handoff, err := a.prepareSessionRestore(session.ID)
+			if err != nil {
+				a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
+				return
+			}
+			leased := handoff.Session()
+			a.emitStandaloneEvent(&Event{Kind: EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff})
+			if err := handoff.Wait(); err != nil {
+				a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
+				return
+			}
+			a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session restored")
+		}()
 	default:
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "unknown session selection action")
 	}
