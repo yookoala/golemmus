@@ -204,19 +204,19 @@ func (m FullScreenOutputStateModel) statusSegment(width int) string {
 }
 
 func (m FullScreenOutputStateModel) activityCell() string {
-	if m.TokenPeekVisible {
-		color := lipgloss.Color("#6B7280")
-		if m.peekActive {
-			color = fullScreenPeekColors[m.peekColorIndex]
-		}
-		frame := strings.TrimSpace(fullScreenPeekFrames[m.peekFrame])
-		return fullScreenStatusBarStyle.Foreground(color).Render(frame)
-	}
 	global := m.GlobalState
 	switch {
 	case global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed:
 		return fullScreenStatusErrorStyle.Render("✕")
 	case fullScreenTurnIsActive(global):
+		if m.TokenPeekVisible {
+			color := lipgloss.Color("#6B7280")
+			if m.peekActive {
+				color = fullScreenPeekColors[m.peekColorIndex]
+			}
+			frame := strings.TrimSpace(fullScreenPeekFrames[m.peekFrame])
+			return fullScreenStatusBarStyle.Foreground(color).Render(frame)
+		}
 		return fullScreenStatusActiveStyle.Blink(true).Render("●")
 	case fullScreenTurnIsReady(global):
 		return fullScreenStatusReadyStyle.Render("✓")
