@@ -41,8 +41,8 @@ func NewSessionCoordinator(database *db.DB, directory string, history historySna
 	if err != nil {
 		return nil, err
 	}
-	coordinator := &SessionCoordinator{database: database, directory: directory, leaseToken: uuid.NewString(), sessionID: session.ID, history: history}
-	if _, err := database.LeaseConversationSession(session.ID, directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
+	coordinator := &SessionCoordinator{database: database, directory: session.Directory, leaseToken: uuid.NewString(), sessionID: session.ID, history: history}
+	if _, err := database.LeaseConversationSession(session.ID, session.Directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
 		return nil, err
 	}
 	return coordinator, nil
@@ -52,16 +52,20 @@ func RestoreSessionCoordinator(database *db.DB, directory string, session db.Con
 	if database == nil || history == nil {
 		return nil, fmt.Errorf("database and history client are required")
 	}
-	coordinator := &SessionCoordinator{database: database, directory: directory, leaseToken: uuid.NewString(), sessionID: session.ID, history: history}
-	if _, err := database.LeaseConversationSession(session.ID, directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
+	leaseToken := uuid.NewString()
+	leased, err := database.LeaseConversationSession(session.ID, directory, leaseToken, sessionLeaseTTL)
+	if err != nil {
 		return nil, err
 	}
-	return coordinator, nil
+	return &SessionCoordinator{database: database, directory: leased.Directory, leaseToken: leaseToken, sessionID: leased.ID, history: history}, nil
 }
 
 func AdoptRestoredSessionCoordinator(database *db.DB, directory string, session db.ConversationSession, leaseToken string, history historySnapshotClient) (*SessionCoordinator, error) {
 	if database == nil || history == nil || leaseToken == "" {
 		return nil, fmt.Errorf("database, history client, and lease token are required")
+	}
+	if directory != session.Directory {
+		return nil, fmt.Errorf("restored session does not belong to the startup directory")
 	}
 	return &SessionCoordinator{database: database, directory: directory, leaseToken: leaseToken, sessionID: session.ID, history: history}, nil
 }

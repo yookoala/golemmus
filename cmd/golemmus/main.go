@@ -271,18 +271,18 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 	})
 	defer backupScheduler.Stop()
 
-	a, firstMessage, err := setupAgent(firstMessage, database, cfg, l)
+	directory, err := db.CanonicalDirectory(".")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
+		return
+	}
+	a, firstMessage, err := setupAgent(firstMessage, directory, database, cfg, l)
 	if err != nil {
 		l.Error("Agent initialization failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
 	}
 	agent.WithSystemPrompt(systemPrompt)(a)
-	directory, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
-		return
-	}
 	var restored *db.ConversationSession
 	if resume {
 		sessions, resumeErr := database.ListConversationSessions(directory)
@@ -348,7 +348,7 @@ func loadAppConfig(l *slog.Logger) (*config.Config, error) {
 	return cfg, nil
 }
 
-func setupAgent(firstMessage string, database *db.DB, cfg *config.Config, l *slog.Logger) (*agent.Agent, string, error) {
+func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Config, l *slog.Logger) (*agent.Agent, string, error) {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
@@ -385,6 +385,7 @@ func setupAgent(firstMessage string, database *db.DB, cfg *config.Config, l *slo
 		agent.WithAppConfig(cfg), // Attach the global config to agent state
 		agent.WithLogger(l),
 		agent.WithSkills(skills),
+		agent.WithSessionDirectory(directory),
 	}
 
 	if database != nil {

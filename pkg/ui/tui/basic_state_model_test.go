@@ -3,6 +3,7 @@ package tui
 import (
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1596,6 +1597,74 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if len(model.PromptHistory) != 2 {
 		t.Fatalf("load containing the recorded row duplicated it: %#v", model.PromptHistory)
+	}
+}
+
+func TestSessionCoordinatorKeepsCanonicalStartupDirectory(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		name := "new"
+		if restore {
+			name = "restored"
+		}
+		t.Run(name, func(t *testing.T) {
+			database := newTestPromptDatabase(t)
+			directory, err := db.CanonicalDirectory(t.TempDir())
+			if err != nil {
+				t.Fatalf("resolve startup directory: %v", err)
+			}
+			alias := filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(directory, alias); err != nil {
+				t.Fatalf("create startup alias: %v", err)
+			}
+			history := agent.NewAgent()
+			history.InitializeHistory()
+			conversation := component.NewConversationModel()
+			var coordinator *SessionCoordinator
+			if restore {
+				snapshot, err := sessionSnapshot(history, conversation)
+				if err != nil {
+					t.Fatalf("encode session: %v", err)
+				}
+				session, err := database.CreateConversationSession(directory, snapshot)
+				if err != nil {
+					t.Fatalf("create restore target: %v", err)
+				}
+				coordinator, err = RestoreSessionCoordinator(database, alias, session, history)
+				if err != nil {
+					t.Fatalf("restore coordinator: %v", err)
+				}
+			} else {
+				coordinator, err = NewSessionCoordinator(database, alias, history, conversation)
+				if err != nil {
+					t.Fatalf("create coordinator: %v", err)
+				}
+			}
+			defer coordinator.Close()
+			if coordinator.directory != directory {
+				t.Fatalf("coordinator directory = %q, want %q", coordinator.directory, directory)
+			}
+			other := t.TempDir()
+			if err := os.Remove(alias); err != nil {
+				t.Fatalf("remove original alias: %v", err)
+			}
+			if err := os.Symlink(other, alias); err != nil {
+				t.Fatalf("redirect startup alias: %v", err)
+			}
+			t.Chdir(other)
+			if err := coordinator.Save(conversation); err != nil {
+				t.Fatalf("save after alias and working-directory change: %v", err)
+			}
+			session, err := database.GetConversationSession(coordinator.ID(), directory)
+			if err != nil || session.Directory != directory {
+				t.Fatalf("coordinator changed session directory: %+v, %v", session, err)
+			}
+			if _, err := AdoptRestoredSessionCoordinator(database, other, session, coordinator.leaseToken, history); err == nil {
+				t.Fatal("adopted a session from a substituted directory")
+			}
+			if adopted, err := AdoptRestoredSessionCoordinator(database, directory, session, coordinator.leaseToken, history); err != nil || adopted.directory != directory {
+				t.Fatalf("adopt canonical session = %+v, %v", adopted, err)
+			}
+		})
 	}
 }
 
