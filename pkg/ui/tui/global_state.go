@@ -43,6 +43,9 @@ type GlobalState struct {
 	// SessionError describes the latest session-level failure shown by views.
 	SessionError string
 
+	// LatestToken is the most recent nonempty streaming chunk for view status displays.
+	LatestToken string
+
 	// Conversation stores transcript data and event-assembly state across views.
 	Conversation *component.ConversationModel
 

@@ -211,6 +211,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.TurnPhase = msg.event.Phase
 			g.TurnDetail = msg.event.Detail
 			if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
+				g.LatestToken = msg.event.Content
 				effect.TokenPeek = msg.event.Content
 			}
 			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
@@ -302,6 +303,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	g.CancelRequested = false
 	g.TurnPhase = agent.TurnPhaseConnecting
 	g.SessionError = ""
+	g.LatestToken = ""
 	if clearPromptDraft {
 		g.PromptDraft = ""
 	}
@@ -369,6 +371,7 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 		g.CancelRequested = false
 		g.TurnPhase = agent.TurnPhaseCompacting
 		g.TurnDetail = string(agent.CompactionStagePriorContext)
+		g.LatestToken = ""
 	}
 	switch command.Status {
 	case agent.CommandStatusRejected, agent.CommandStatusFailed:

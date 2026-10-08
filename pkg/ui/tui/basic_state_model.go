@@ -113,6 +113,7 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	model.Sidebar.MouseMode = global.MouseMode
 	model.Sidebar.Provider = global.ProviderName
 	model.Sidebar.Model = global.ModelID
+	model.Sidebar.SetTokenPeek(global.LatestToken)
 	model.updateTurnStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
@@ -247,6 +248,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
 			return m, cmd
+		}
+		if msg.String() == "ctrl+f" {
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}
 		if msg.String() == "esc" && m.Receiving {
 			now := time.Now()
