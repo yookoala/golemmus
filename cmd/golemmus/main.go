@@ -136,13 +136,43 @@ func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, 
 		return
 	}
 	l := slog.Default()
+	cfg, err := loadAppConfig(l)
+	if err != nil {
+		l.Error("Failed to load configuration", "error", err)
+		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
+		return
+	}
+	backupPolicy := config.DefaultBackupPolicy()
+	if cfg != nil {
+		backupPolicy, err = cfg.BackupPolicy()
+		if err != nil {
+			l.Error("Invalid backup configuration", "error", err)
+			fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
+			return
+		}
+	}
 	database, err := setupDb(l)
 	if err != nil {
 		l.Error("Failed to setup database", "error", err)
 		fmt.Fprintf(os.Stderr, "Error setting up database: %v\n", err)
 		os.Exit(1)
 	}
-	a, firstMessage, err := setupAgent(firstMessage, database, l)
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		l.Error("Failed to access database connection", "error", err)
+		fmt.Fprintf(os.Stderr, "Error setting up database: %v\n", err)
+		return
+	}
+	defer sqlDB.Close()
+	backupScheduler := db.StartBackupScheduler(database, db.BackupOptions{
+		Directory: filepath.Join(golemmusDataDir(), "backups"),
+		Keep:      backupPolicy.Keep,
+	}, backupPolicy.Interval, func(backupErr error) {
+		l.Warn("Database backup failed", "error", backupErr)
+	})
+	defer backupScheduler.Stop()
+
+	a, firstMessage, err := setupAgent(firstMessage, database, cfg, l)
 	if err != nil {
 		l.Error("Agent initialization failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
@@ -163,7 +193,7 @@ func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, 
 
 func setupDb(l *slog.Logger) (database *db.DB, err error) {
 	// Initialize the Database in XDG_DATA_HOME or fallback to $HOME/.local/share/golemmus
-	dbDir := os.ExpandEnv("$HOME/.local/share/golemmus")
+	dbDir := golemmusDataDir()
 	if err = os.MkdirAll(dbDir, 0755); err != nil {
 		l.Error("Failed to create db directory", "error", err)
 		return
@@ -173,7 +203,24 @@ func setupDb(l *slog.Logger) (database *db.DB, err error) {
 	return db.InitDB(dbPath)
 }
 
-func setupAgent(firstMessage string, database *db.DB, l *slog.Logger) (*agent.Agent, string, error) {
+func golemmusDataDir() string {
+	return os.ExpandEnv("$HOME/.local/share/golemmus")
+}
+
+func loadAppConfig(l *slog.Logger) (*config.Config, error) {
+	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
+	cfg, err := config.Load(configPath)
+	if os.IsNotExist(err) {
+		l.Warn("Config file not found, falling back to environment variables", "path", configPath)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	return cfg, nil
+}
+
+func setupAgent(firstMessage string, database *db.DB, cfg *config.Config, l *slog.Logger) (*agent.Agent, string, error) {
 	// Gather agent environment:
 	// $HOME/.config/golemmus/skills
 	// $PWD/skills
@@ -186,18 +233,7 @@ func setupAgent(firstMessage string, database *db.DB, l *slog.Logger) (*agent.Ag
 		return nil, firstMessage, fmt.Errorf("error listing skills: %w", err)
 	}
 
-	configDir := os.ExpandEnv("$HOME/.config/golemmus")
-	configPath := filepath.Join(configDir, "config.yaml")
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// Fallback to legacy env loading
-			l.Warn("Config file not found, falling back to environment variables", "path", configPath)
-		} else {
-			return nil, firstMessage, fmt.Errorf("error loading config: %w", err)
-		}
-	} else {
+	if cfg != nil {
 		// Load from yaml config
 		providerName := cfg.DefaultProvider
 		providerCfg, exists := cfg.Providers[providerName]
