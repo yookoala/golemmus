@@ -87,6 +87,7 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 	model.Initialized = true
 	model.ViewWidth = 80
 	model.ViewHeight = 24
+	events := make(chan *agent.Event, 1)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 	selection := &agent.SelectionRequest{
 		Name:        agent.CommandModel,
@@ -96,12 +97,23 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 		Cancellable: true,
 	}
 
-	updated, command := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: selection}})
+	updated, command := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: selection}, events: events})
 	returned, ok := updated.(BasicStateModel)
-	if !ok || command != nil {
-		t.Fatalf("selection event = %T command:%t, want basic selector without a nil-stream command", updated, command != nil)
+	if !ok || command == nil {
+		t.Fatalf("selection event = %T command:%t, want basic selector and stream-read command", updated, command != nil)
 	}
 	if !returned.ModelSelectorVisible || returned.Selection == nil || returned.Selection.CommandID != selection.CommandID || returned.ModelSelector.Title != selection.Title || returned.Focus != FocusModelSelector {
 		t.Fatalf("selection was not restored to basic mode: %+v", returned)
+	}
+
+	events <- &agent.Event{TurnID: "selection-turn", Phase: agent.TurnPhaseStreamingText, Content: "continued stream"}
+	next, ok := command().(agentEventMsg)
+	if !ok || next.event == nil || next.event.Content != "continued stream" {
+		t.Fatalf("selection continuation = %#v, want next stream event", command())
+	}
+	updated, _ = returned.Update(next)
+	returned = updated.(BasicStateModel)
+	if returned.LatestToken != "continued stream" || !strings.Contains(returned.OutputBox.Content, "continued stream") {
+		t.Fatalf("continued stream was lost after selection return: token=%q output=%q", returned.LatestToken, returned.OutputBox.Content)
 	}
 }
