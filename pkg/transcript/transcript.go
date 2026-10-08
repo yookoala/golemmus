@@ -72,10 +72,12 @@ type Snapshot struct {
 }
 
 type Transcript struct {
-	turns       map[TurnID]Turn
-	generations map[GenerationID]Generation
-	items       []Item
-	itemIndex   map[ItemID]int
+	turns          map[TurnID]Turn
+	generations    map[GenerationID]Generation
+	items          []Item
+	itemIndex      map[ItemID]int
+	subscribers    map[uint64]func(Snapshot)
+	nextSubscriber uint64
 }
 
 func New() *Transcript {
@@ -83,6 +85,23 @@ func New() *Transcript {
 		turns:       make(map[TurnID]Turn),
 		generations: make(map[GenerationID]Generation),
 		itemIndex:   make(map[ItemID]int),
+	}
+}
+
+func (t *Transcript) Subscribe(listener func(Snapshot)) func() {
+	if t.subscribers == nil {
+		t.subscribers = make(map[uint64]func(Snapshot))
+	}
+	t.nextSubscriber++
+	id := t.nextSubscriber
+	t.subscribers[id] = listener
+	listener(t.Snapshot())
+	return func() { delete(t.subscribers, id) }
+}
+
+func (t *Transcript) publishMutation() {
+	for _, listener := range t.subscribers {
+		listener(t.Snapshot())
 	}
 }
 
@@ -94,6 +113,7 @@ func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text string) e
 		return err
 	}
 	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text})
+	t.publishMutation()
 	return nil
 }
 
@@ -105,6 +125,7 @@ func (t *Transcript) StartTurn(turnID TurnID) error {
 		return fmt.Errorf("turn ID %q already exists", turnID)
 	}
 	t.turns[turnID] = Turn{ID: turnID, State: StateRunning}
+	t.publishMutation()
 	return nil
 }
 
@@ -125,6 +146,7 @@ func (t *Transcript) StartGeneration(turnID TurnID, generationID GenerationID) e
 		return fmt.Errorf("generation ID %q already exists", generationID)
 	}
 	t.generations[generationID] = Generation{ID: generationID, TurnID: turnID, State: StateRunning}
+	t.publishMutation()
 	return nil
 }
 
@@ -139,6 +161,7 @@ func (t *Transcript) StartTextRun(itemID ItemID, turnID TurnID, generationID Gen
 		return err
 	}
 	t.appendItem(Item{ID: itemID, TurnID: turnID, GenerationID: generationID, Kind: kind, State: StateStreaming})
+	t.publishMutation()
 	return nil
 }
 
@@ -155,6 +178,7 @@ func (t *Transcript) AppendText(itemID ItemID, chunk string) error {
 		return fmt.Errorf("text item %q is not streaming", itemID)
 	}
 	item.Text += chunk
+	t.publishMutation()
 	return nil
 }
 
@@ -185,6 +209,7 @@ func (t *Transcript) StartTool(itemID ItemID, turnID TurnID, generationID Genera
 		State:        StateRunning,
 		Tool:         &ToolInvocation{CallID: callID, Name: name, Arguments: arguments, Intent: intent},
 	})
+	t.publishMutation()
 	return nil
 }
 
@@ -206,6 +231,7 @@ func (t *Transcript) FinishTool(itemID ItemID, result, toolError string, outcome
 	item.Tool.Result = result
 	item.Tool.Error = toolError
 	item.State = outcome
+	t.publishMutation()
 	return nil
 }
 
@@ -221,6 +247,7 @@ func (t *Transcript) AddNoticeWithState(itemID ItemID, turnID TurnID, text strin
 		return fmt.Errorf("state %q is not a terminal outcome", state)
 	}
 	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: state, Text: text})
+	t.publishMutation()
 	return nil
 }
 
@@ -243,6 +270,7 @@ func (t *Transcript) FinishGeneration(turnID TurnID, generationID GenerationID, 
 			item.State = outcome
 		}
 	}
+	t.publishMutation()
 	return nil
 }
 
@@ -276,6 +304,7 @@ func (t *Transcript) FinishTurn(turnID TurnID, outcome State) error {
 			}
 		}
 	}
+	t.publishMutation()
 	return nil
 }
 

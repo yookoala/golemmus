@@ -109,6 +109,8 @@ type Agent struct {
 	historyMu             sync.RWMutex
 	lastUserIndex         int
 	historyVersion        uint64
+	historySubscribers    map[uint64]func(HistoryMutation)
+	nextHistorySubscriber uint64
 	conversationCompactor ConversationCompactor
 	eventContextMu        sync.RWMutex
 	eventTurnID           string
@@ -815,7 +817,9 @@ func (a *Agent) RestoreHistory(data []byte) error {
 	a.messages = messages
 	a.lastUserIndex = lastUserIndex
 	a.historyVersion++
+	publish := a.historyPublicationLocked()
 	a.historyMu.Unlock()
+	publish()
 	return nil
 }
 
@@ -826,8 +830,8 @@ func (a *Agent) EncodeHistory() ([]byte, error) {
 
 func (a *Agent) InitializeHistory() {
 	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
 	if len(a.messages) != 0 {
+		a.historyMu.Unlock()
 		return
 	}
 	a.messages = []llms.MessageContent{
@@ -835,6 +839,9 @@ func (a *Agent) InitializeHistory() {
 	}
 	a.lastUserIndex = -1
 	a.historyVersion++
+	publish := a.historyPublicationLocked()
+	a.historyMu.Unlock()
+	publish()
 }
 
 func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
@@ -847,7 +854,9 @@ func (a *Agent) appendHistory(message llms.MessageContent) {
 	a.historyMu.Lock()
 	a.messages = append(a.messages, message)
 	a.historyVersion++
+	publish := a.historyPublicationLocked()
 	a.historyMu.Unlock()
+	publish()
 }
 
 func (a *Agent) appendUserPrompt(content string) {
@@ -855,7 +864,9 @@ func (a *Agent) appendUserPrompt(content string) {
 	a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman, content))
 	a.lastUserIndex = len(a.messages) - 1
 	a.historyVersion++
+	publish := a.historyPublicationLocked()
 	a.historyMu.Unlock()
+	publish()
 }
 
 // Run starts the agent's main loop, allowing it to interact with the user and
@@ -1210,7 +1221,9 @@ func (a *Agent) compactConversation() {
 	a.messages = compacted
 	a.lastUserIndex = compactedLastUserIndex
 	a.historyVersion++
+	publish := a.historyPublicationLocked()
 	a.historyMu.Unlock()
+	publish()
 	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
 }
 
@@ -1550,8 +1563,8 @@ func (a *Agent) Peek() (llms.MessageContent, error) {
 // Pop removes and returns the last generated message from the state. Error if no history.
 func (a *Agent) Pop() (llms.MessageContent, error) {
 	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
 	if len(a.messages) == 0 {
+		a.historyMu.Unlock()
 		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
 	}
 	lastItem := cloneMessages(a.messages[len(a.messages)-1:])[0]
@@ -1560,5 +1573,8 @@ func (a *Agent) Pop() (llms.MessageContent, error) {
 		a.lastUserIndex = -1
 	}
 	a.historyVersion++
+	publish := a.historyPublicationLocked()
+	a.historyMu.Unlock()
+	publish()
 	return lastItem, nil
 }

@@ -73,7 +73,6 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.peekActive = false
 		}
 		if sessionUpdate.RefreshConversation {
-			m.GlobalState.persistSession()
 			m.OutputBox.Refresh()
 		}
 		if sessionUpdate.WindowSize {
@@ -217,6 +216,8 @@ func (m FullScreenOutputStateModel) statusSegment(width int) string {
 func (m FullScreenOutputStateModel) activityCell() string {
 	global := m.GlobalState
 	switch {
+	case persistenceWarningText(global.SessionError) != "":
+		return fullScreenStatusErrorStyle.Render("!")
 	case global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed:
 		return fullScreenStatusErrorStyle.Render("✕")
 	case fullScreenTurnIsActive(global):
@@ -289,6 +290,9 @@ func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
 }
 
 func compactFullScreenTurnStatus(global GlobalState) string {
+	if warning := persistenceWarningText(global.SessionError); warning != "" {
+		return warning
+	}
 	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
 		return "Failed"
 	}
@@ -397,6 +401,9 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 }
 
 func fullScreenTurnStatus(global GlobalState) string {
+	if warning := persistenceWarningText(global.SessionError); warning != "" {
+		return warning
+	}
 	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
 		return "Failed"
 	}

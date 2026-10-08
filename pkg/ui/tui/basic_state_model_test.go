@@ -1728,7 +1728,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) 
 
 func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 	for _, fullScreen := range []bool{false, true} {
-		for _, boundary := range []string{"history_client", "directory", "lease", "renewal", "rejection"} {
+		for _, boundary := range []string{"history_client", "directory", "lease", "renewal", "previous_save", "rejection"} {
 			name := "basic/" + boundary
 			if fullScreen {
 				name = "full_screen/" + boundary
@@ -1763,6 +1763,16 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 					}); err != nil {
 						t.Fatalf("register renewal failure: %v", err)
 					}
+				case "previous_save":
+					updates := 0
+					if err := model.Database.Callback().Update().Before("gorm:update").Register("test:fail_previous_save", func(tx *gorm.DB) {
+						updates++
+						if updates == 2 {
+							tx.AddError(errors.New("injected previous-session save failure"))
+						}
+					}); err != nil {
+						t.Fatal(err)
+					}
 				case "rejection":
 					handoff.Reject(errors.New("handoff canceled before adoption"))
 				}
@@ -1781,7 +1791,11 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 				if err != nil || string(current) != string(original) || global.Session != previous || global.Conversation != conversation || global.PromptDraft != "preserve draft" || global.ActiveTurnID != "preserve turn" || global.LatestToken != "preserve token" {
 					t.Fatalf("failed adoption changed current aggregate: %+v, history %s, %v", global, current, err)
 				}
-				if global.SessionError != "Conversation session restore failed" {
+				warning := "Conversation session restore failed"
+				if boundary == "previous_save" {
+					warning = "Conversation autosave failed"
+				}
+				if global.SessionError != warning {
 					t.Fatalf("failed adoption was not visible: %q", global.SessionError)
 				}
 				old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
@@ -1851,6 +1865,234 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			}
 			if _, err := model.Database.GetConversationSession(target.ID, target.Directory); err != nil {
 				t.Fatalf("startup restore lost its target session: %v", err)
+			}
+		})
+	}
+}
+
+func newSessionPersistenceViewFixture(t *testing.T, fullScreen bool) (tea.Model, *sessionRestoreTestClient, *db.DB) {
+	t.Helper()
+	database := newTestPromptDatabase(t)
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
+	client.InitializeHistory()
+	t.Cleanup(func() { _ = client.Exit() })
+	model := NewBasicStateModelWithDB(database)
+	model.Agent = client
+	model.Session, err = NewSessionCoordinator(database, directory, client, model.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { model.GlobalState.Close() })
+	var view tea.Model = model
+	if fullScreen {
+		view = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	}
+	view, _ = view.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+	return view, client, database
+}
+
+func sessionPersistenceTestGlobal(view tea.Model) GlobalState {
+	if model, ok := view.(BasicStateModel); ok {
+		return model.GlobalState
+	}
+	return view.(FullScreenOutputStateModel).GlobalState
+}
+
+func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
+	for _, fullScreen := range []bool{false, true} {
+		name := "basic"
+		if fullScreen {
+			name = "full_screen"
+		}
+		t.Run(name, func(t *testing.T) {
+			view, client, database := newSessionPersistenceViewFixture(t, fullScreen)
+			global := sessionPersistenceTestGlobal(view)
+			history, err := agent.EncodeHistory([]llms.MessageContent{
+				llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+				llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
+				llms.TextParts(llms.ChatMessageTypeAI, "partial answer"),
+			}, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.RestoreHistory(history); err != nil {
+				t.Fatal(err)
+			}
+			if err := global.Conversation.AppendUserMessageForTurn("user", "turn", "prompt"); err != nil {
+				t.Fatal(err)
+			}
+			model := global.Conversation.Transcript
+			for _, mutate := range []func() error{
+				func() error { return model.StartGeneration("turn", "generation") },
+				func() error { return model.StartTextRun("text", "turn", "generation", transcript.KindAssistantText) },
+				func() error { return model.AppendText("text", "partial answer") },
+				func() error { return model.StartTool("tool", "turn", "generation", "call", "lookup", `{}`) },
+				func() error { return model.FinishTool("tool", "result", "", transcript.StateSucceeded) },
+				func() error { return model.FinishGeneration("turn", "generation", transcript.StateSucceeded) },
+				func() error { return model.FinishTurn("turn", transcript.StateSucceeded) },
+			} {
+				if err := mutate(); err != nil {
+					t.Fatal(err)
+				}
+				saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+				var persisted transcript.Snapshot
+				if err != nil || json.Unmarshal(saved.Transcript, &persisted) != nil || !reflect.DeepEqual(persisted, model.Snapshot()) || string(saved.History) != string(history) {
+					t.Fatalf("mutation did not persist a complete aggregate: %+v, %v", saved, err)
+				}
+			}
+			if _, err := client.Pop(); err != nil {
+				t.Fatal(err)
+			}
+			current, _ := client.EncodeHistory()
+			global.Session.receiveHistory(agent.HistoryMutation{Version: 1, Data: history})
+			saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+			if err != nil || string(saved.History) != string(current) || saved.Preview != "prompt" {
+				t.Fatalf("edit or stale notification changed the persisted aggregate: %+v, %v", saved, err)
+			}
+		})
+	}
+}
+
+func TestSessionPersistenceFailuresRemainNonfatal(t *testing.T) {
+	for _, fullScreen := range []bool{false, true} {
+		for _, failure := range []string{"write", "ownership"} {
+			name := "basic/" + failure
+			if fullScreen {
+				name = "full_screen/" + failure
+			}
+			t.Run(name, func(t *testing.T) {
+				view, client, database := newSessionPersistenceViewFixture(t, fullScreen)
+				global := sessionPersistenceTestGlobal(view)
+				if failure == "ownership" {
+					if err := database.Model(&db.ConversationSession{}).Where("id = ?", global.Session.ID()).UpdateColumns(map[string]any{
+						"lease_token": "new-owner", "lease_expires_at": time.Now().Add(time.Hour),
+					}).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				writes := 0
+				if err := database.Callback().Update().Before("gorm:update").Register("test:session_save", func(tx *gorm.DB) {
+					writes++
+					if failure == "write" {
+						tx.AddError(errors.New("injected autosave failure"))
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				view, _ = view.Update(component.InputSubmitMsg{Value: "prompt"})
+				global = sessionPersistenceTestGlobal(view)
+				countAfterFailure := writes
+				history, err := agent.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "prompt")}, 1)
+				if err != nil || client.RestoreHistory(history) != nil {
+					t.Fatalf("history mutation failed: %v", err)
+				}
+				model := global.Conversation.Transcript
+				turn := transcript.TurnID(global.ActiveTurnID)
+				if err := model.StartGeneration(turn, "generation"); err != nil {
+					t.Fatal(err)
+				}
+				if err := model.StartTextRun("text", turn, "generation", transcript.KindAssistantText); err != nil {
+					t.Fatal(err)
+				}
+				if err := model.AppendText("text", "partial answer"); err != nil {
+					t.Fatal(err)
+				}
+				view, _ = view.Update(waitForSessionPersistence(global.Session)())
+				warning := "Conversation autosave failed"
+				visibleWarning := "Autosave failed"
+				if failure == "ownership" {
+					warning = "Conversation session lease ownership lost"
+					visibleWarning = "Lease lost"
+				}
+				global = sessionPersistenceTestGlobal(view)
+				if !global.Receiving || global.SessionError != warning || !strings.Contains(view.View(), visibleWarning) || model.Snapshot().Items[1].Text != "partial answer" || model.Snapshot().Turns[0].State != transcript.StateRunning {
+					t.Fatalf("write failure discarded partial state or was not visible: %+v, %+v", global, model.Snapshot())
+				}
+				view, _ = view.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+				if sessionPersistenceTestGlobal(view).SessionError != warning {
+					t.Fatal("ordinary UI update cleared the persistence warning")
+				}
+				if failure == "ownership" {
+					_ = global.Session.Save(global.Conversation)
+					_ = global.Session.Heartbeat()
+					global.Close()
+					if !global.Session.OwnershipLost() || writes != countAfterFailure {
+						t.Fatalf("stale coordinator kept writing: writes = %d, want %d", writes, countAfterFailure)
+					}
+					current, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+					if err != nil || current.LeaseToken != "new-owner" {
+						t.Fatalf("stale shutdown changed replacement ownership: %+v, %v", current, err)
+					}
+					return
+				}
+				if err := database.Callback().Update().Remove("test:session_save"); err != nil {
+					t.Fatal(err)
+				}
+				if err := model.AppendText("text", " and more"); err != nil {
+					t.Fatal(err)
+				}
+				view, _ = view.Update(waitForSessionPersistence(global.Session)())
+				saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+				var snapshot transcript.Snapshot
+				if err != nil || json.Unmarshal(saved.Transcript, &snapshot) != nil || snapshot.Items[1].Text != "partial answer and more" || string(saved.History) != string(history) || sessionPersistenceTestGlobal(view).SessionError != "" {
+					t.Fatalf("recovery did not save retained partial content: %+v, %v", saved, err)
+				}
+			})
+		}
+	}
+}
+
+func TestSessionShutdownUsesFinalCoordinatorAfterSwitch(t *testing.T) {
+	for _, fullScreen := range []bool{false, true} {
+		name := "basic"
+		if fullScreen {
+			name = "full_screen"
+		}
+		t.Run(name, func(t *testing.T) {
+			initial, client, target, handoff := newSessionRestoreViewFixture(t)
+			originalHistory, err := client.EncodeHistory()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := initial.Session
+			var view tea.Model = initial
+			if fullScreen {
+				view = NewFullScreenOutputStateModel(initial.GlobalState, initial.OutputBox)
+			}
+			view, _ = view.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, SessionHandoff: handoff}})
+			global := sessionPersistenceTestGlobal(view)
+			if global.Session.ID() != target.ID {
+				t.Fatal("switch did not install target coordinator")
+			}
+			if err := global.Conversation.AppendUserMessageForTurn("fresh-user", "fresh-turn", "after switch"); err != nil {
+				t.Fatal(err)
+			}
+			savedHistory, err := client.EncodeHistory()
+			if err != nil {
+				t.Fatal(err)
+			}
+			global.Session.mu.Lock()
+			global.Session.snapshot.Preview = "final shutdown snapshot"
+			global.Session.mu.Unlock()
+			closeFinalSessionModel(view, &initial.GlobalState)
+			current, err := initial.Database.GetConversationSession(target.ID, target.Directory)
+			if err != nil || current.LeaseToken != "" || current.Preview != "final shutdown snapshot" || string(current.History) != string(savedHistory) {
+				t.Fatalf("shutdown did not save/release the final coordinator: %+v, %v", current, err)
+			}
+			previous, err := initial.Database.GetConversationSession(old.ID(), target.Directory)
+			if err != nil || previous.LeaseToken != "" || string(previous.History) != string(originalHistory) {
+				t.Fatalf("restore publication contaminated the previous session: %+v, %v", previous, err)
+			}
+			if _, err := client.Pop(); err != nil {
+				t.Fatal(err)
+			}
+			afterClose, err := initial.Database.GetConversationSession(target.ID, target.Directory)
+			if err != nil || string(afterClose.History) != string(current.History) {
+				t.Fatalf("closed coordinator kept observing mutations: %+v, %v", afterClose, err)
 			}
 		})
 	}

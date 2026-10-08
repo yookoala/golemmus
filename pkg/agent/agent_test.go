@@ -126,6 +126,86 @@ func TestHistorySnapshotRoundTripAndRunPreservesRestore(t *testing.T) {
 	}
 }
 
+func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
+	client := NewAgent()
+	var mutations []HistoryMutation
+	cancel := client.SubscribeHistory(func(mutation HistoryMutation) {
+		mutations = append(mutations, mutation)
+	})
+	if len(mutations) != 1 || mutations[0].Err == nil {
+		t.Fatal("uninitialized history did not report its encoding error")
+	}
+	mutations = nil
+	client.InitializeHistory()
+	defer client.SubscribeHistory(func(mutation HistoryMutation) { mutation.Data[0] = '!' })()
+	client.appendUserPrompt("question")
+	client.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, "partial answer"))
+	if len(mutations) != 3 {
+		t.Fatalf("mutation count = %d, want 3", len(mutations))
+	}
+	for index, mutation := range mutations {
+		messages, _, err := DecodeHistory(mutation.Data)
+		if mutation.Err != nil || err != nil || len(messages) != index+1 || mutation.Version != uint64(index+1) {
+			t.Fatalf("mutation %d = %#v, decode error = %v", index, mutation, err)
+		}
+	}
+	mutations[2].Data[0] = '!'
+	if _, err := client.EncodeHistory(); err != nil {
+		t.Fatalf("subscriber changed live history: %v", err)
+	}
+	cancel()
+	client.appendUserPrompt("next question")
+	if len(mutations) != 3 {
+		t.Fatal("canceled subscriber received another mutation")
+	}
+	var edited HistoryMutation
+	defer client.SubscribeHistory(func(mutation HistoryMutation) { edited = mutation })()
+	if _, err := client.Pop(); err != nil {
+		t.Fatal(err)
+	}
+	if edited.Version != 5 {
+		t.Fatalf("edit version = %d, want 5", edited.Version)
+	}
+	if err := client.RestoreHistory(mutations[0].Data); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, err := DecodeHistory(edited.Data)
+	if err != nil || len(messages) != 1 || edited.Version != 6 {
+		t.Fatalf("restore mutation = %#v, decode error = %v", edited, err)
+	}
+}
+
+func TestHistoryMutationSnapshotsIncludeToolUpdates(t *testing.T) {
+	client := NewAgent()
+	client.InitializeHistory()
+	var mutations []HistoryMutation
+	defer client.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
+	client.appendUserPrompt("use a tool")
+	client.appendHistory(llms.MessageContent{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+		llms.ToolCall{ID: "call", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{}`}},
+	}})
+	client.appendHistory(llms.MessageContent{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
+		llms.ToolCallResponse{ToolCallID: "call", Name: "lookup", Content: "tool result"},
+	}})
+	if len(mutations) != 4 {
+		t.Fatalf("mutation count = %d, want 4", len(mutations))
+	}
+	for index, mutation := range mutations {
+		messages, lastUser, err := DecodeHistory(mutation.Data)
+		if err != nil || mutation.Err != nil || len(messages) != index+1 || (index > 0 && lastUser != 1) {
+			t.Fatalf("tool mutation %d = %#v, %v", index, mutation, err)
+		}
+	}
+	messages, _, _ := DecodeHistory(mutations[2].Data)
+	if messages[2].Parts[0].(llms.ToolCall).FunctionCall.Name != "lookup" {
+		t.Fatal("tool call was not published")
+	}
+	messages, _, _ = DecodeHistory(mutations[3].Data)
+	if messages[3].Parts[0].(llms.ToolCallResponse).Content != "tool result" {
+		t.Fatal("tool result was not published")
+	}
+}
+
 func TestAgentGenerationErrorEndsTurn(t *testing.T) {
 	appConfig := &config.Config{
 		DefaultProvider: "test",

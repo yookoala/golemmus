@@ -26,6 +26,31 @@ type sessionRuntime struct {
 	activityTickScheduled    bool
 	restorePending           bool
 	lastSessionHandoff       *agent.SessionRestoreHandoff
+	persistenceSession       *SessionCoordinator
+}
+
+type sessionPersistenceMsg struct {
+	session *SessionCoordinator
+}
+
+func waitForSessionPersistence(session *SessionCoordinator) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case <-session.changed:
+			return sessionPersistenceMsg{session: session}
+		case <-session.done:
+			return sessionPersistenceMsg{session: session}
+		}
+	}
+}
+
+func (g *GlobalState) watchSessionPersistence() tea.Cmd {
+	runtime := g.ensureRuntime()
+	if g.Session == nil || runtime.persistenceSession == g.Session {
+		return nil
+	}
+	runtime.persistenceSession = g.Session
+	return waitForSessionPersistence(g.Session)
 }
 
 type SessionUpdate struct {
@@ -74,6 +99,9 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 		runtime.subscriptionStarted = true
 		commands = append(commands, waitForAgentEventStream(runtime.events))
 	}
+	if command := g.watchSessionPersistence(); command != nil {
+		commands = append(commands, command)
+	}
 	if !runtime.initialMessageDispatched {
 		runtime.initialMessageDispatched = true
 		if g.InitialMessage != "" {
@@ -100,17 +128,47 @@ func (g *GlobalState) persistSession() {
 		return
 	}
 	if err := g.Session.Save(g.Conversation); err != nil {
-		slog.Error("conversation autosave failed", "error", err)
 		g.SessionError = "Conversation autosave failed"
-		if g.Conversation != nil {
-			g.Conversation.AppendError(err)
+	}
+	g.refreshPersistenceError()
+}
+
+func persistenceWarningText(sessionError string) string {
+	switch sessionError {
+	case "Conversation autosave failed", "Conversation session lease renewal failed":
+		return "Autosave failed"
+	case "Conversation session lease ownership lost":
+		return "Lease lost"
+	default:
+		return ""
+	}
+}
+
+func (g *GlobalState) refreshPersistenceError() {
+	if g.Session == nil {
+		return
+	}
+	if err := g.Session.Error(); err != nil {
+		g.SessionError = "Conversation autosave failed"
+		if errors.Is(err, db.ErrSessionOwnershipLost) {
+			g.SessionError = "Conversation session lease ownership lost"
 		}
+	} else if g.SessionError == "Conversation autosave failed" || g.SessionError == "Conversation session lease renewal failed" || g.SessionError == "Conversation session lease ownership lost" {
+		g.SessionError = ""
 	}
 }
 
 func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
+	defer g.refreshPersistenceError()
 	effect := SessionUpdate{}
 	switch msg := msg.(type) {
+	case sessionPersistenceMsg:
+		effect.Handled = true
+		if msg.session == g.Session {
+			effect.Command = waitForSessionPersistence(g.Session)
+		} else {
+			effect.Command = g.watchSessionPersistence()
+		}
 	case tea.WindowSizeMsg:
 		g.ViewWidth, g.ViewHeight = msg.Width, msg.Height
 		g.Initialized = true
@@ -322,6 +380,11 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView func()) {
 	previous := g.Session
 	if err := effect.RestoreHandoff.Commit(func() error {
+		if previous != nil {
+			if err := previous.StopObserving(); err != nil {
+				return err
+			}
+		}
 		g.Session = effect.RestoredSession
 		g.Conversation = effect.RestoredConversation
 		g.TurnState = TurnState{}
@@ -334,12 +397,15 @@ func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView 
 		g.ensureRuntime().restorePending = false
 		g.SessionError = "Conversation session restore failed"
 		effect.RestoredConversation = nil
+		g.refreshPersistenceError()
 		return
 	}
 	runtime := g.ensureRuntime()
 	runtime.restorePending = false
 	runtime.lastSessionHandoff = effect.RestoreHandoff
 	runtime.activityTickScheduled = false
+	g.Session.Observe(g.Conversation)
+	g.refreshPersistenceError()
 	if previous != nil {
 		if err := previous.Close(); err != nil {
 			slog.Warn("previous conversation lease release failed", "error", err)
