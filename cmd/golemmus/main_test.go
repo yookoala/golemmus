@@ -19,7 +19,7 @@ func TestSyntheticTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	called := false
-	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, 10, 20, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
 		called = true
 		if prompt != "synthetic stream" {
 			t.Errorf("synthetic prompt = %q, want default harness prompt", prompt)
@@ -38,6 +38,27 @@ func TestSyntheticTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	databasePath := filepath.Join(home, ".local", "share", "golemmus", "golemmus.db")
 	if _, err := os.Stat(databasePath); !os.IsNotExist(err) {
 		t.Fatalf("synthetic startup created a database: err=%v", err)
+	}
+}
+
+func TestValidateSyntheticParagraphLimits(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		minimum   int
+		maximum   int
+		wantError bool
+	}{
+		{name: "valid bounds", minimum: 10, maximum: 20},
+		{name: "equal bounds", minimum: 4, maximum: 4},
+		{name: "minimum below one", minimum: 0, maximum: 20, wantError: true},
+		{name: "maximum below minimum", minimum: 10, maximum: 9, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateSyntheticParagraphLimits(test.minimum, test.maximum)
+			if (err != nil) != test.wantError {
+				t.Fatalf("validation error = %v, wantError %t", err, test.wantError)
+			}
+		})
 	}
 }
 

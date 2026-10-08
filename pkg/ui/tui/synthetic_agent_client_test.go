@@ -149,6 +149,83 @@ func TestSyntheticAgentClientEmitsToolBetweenParagraphs(t *testing.T) {
 	t.Fatal("seeded stream did not emit a fake tool within 1000 chunks")
 }
 
+func TestSyntheticAgentClientCompletesBoundedSegmentAndAcceptsNextPrompt(t *testing.T) {
+	if DefaultSyntheticMinParagraphs != 10 || DefaultSyntheticMaxParagraphs != 20 {
+		t.Fatalf("default paragraph bounds = %d..%d, want 10..20", DefaultSyntheticMinParagraphs, DefaultSyntheticMaxParagraphs)
+	}
+	ticks := make(chan time.Time)
+	client := NewSyntheticAgentClient(SyntheticAgentConfig{
+		Seed:          417,
+		MinParagraphs: 2,
+		MaxParagraphs: 3,
+		ticks:         ticks,
+	})
+	events, cancel := client.Subscribe()
+	defer cancel()
+
+	paragraphCount := completeSyntheticSegment(t, client, events, ticks, "first-segment")
+	if paragraphCount < 2 || paragraphCount > 3 {
+		t.Fatalf("segment contained %d paragraphs, want 2..3", paragraphCount)
+	}
+	if err := client.Send(&agent.Request{TurnID: "second-segment"}); err != nil {
+		t.Fatalf("send next prompt after completed segment: %v", err)
+	}
+	started := receiveSyntheticEvent(t, events)
+	if started.TurnID != "second-segment" || started.GenerationState != agent.GenerationStateStarted {
+		t.Fatalf("next prompt did not start a new generation: %+v", started)
+	}
+	client.Terminate()
+	terminal := receiveSyntheticEvent(t, events)
+	if terminal.TurnID != "second-segment" || terminal.GenerationState != agent.GenerationStateCanceled || !terminal.End {
+		t.Fatalf("interrupted next segment did not end as canceled: %+v", terminal)
+	}
+}
+
+func completeSyntheticSegment(t *testing.T, client *SyntheticAgentClient, events <-chan *agent.Event, ticks chan<- time.Time, turnID string) int {
+	t.Helper()
+	if err := client.Send(&agent.Request{TurnID: turnID}); err != nil {
+		t.Fatal(err)
+	}
+	started := receiveSyntheticEvent(t, events)
+	if started.TurnID != turnID || started.GenerationState != agent.GenerationStateStarted {
+		t.Fatalf("unexpected generation start: %+v", started)
+	}
+	segmentEvents := []*agent.Event{started}
+	for {
+		ticks <- time.Time{}
+		event := receiveSyntheticEvent(t, events)
+		segmentEvents = append(segmentEvents, event)
+		if event.End {
+			break
+		}
+	}
+
+	paragraphCount := 0
+	lastParagraphEvent := -1
+	for index, event := range segmentEvents {
+		if event.Type == agent.EventTypeText && strings.HasSuffix(event.Content, "\n\n") {
+			paragraphCount++
+			lastParagraphEvent = index
+		}
+	}
+	if paragraphCount < client.config.MinParagraphs || paragraphCount > client.config.MaxParagraphs {
+		t.Fatalf("segment contained %d paragraphs, want %d..%d", paragraphCount, client.config.MinParagraphs, client.config.MaxParagraphs)
+	}
+	for _, event := range segmentEvents[lastParagraphEvent+1:] {
+		if event.ToolCall != nil {
+			t.Fatalf("last paragraph was followed by a fake tool event: %+v", event)
+		}
+	}
+	if len(segmentEvents) < 2 || segmentEvents[len(segmentEvents)-2].GenerationState != agent.GenerationStateSucceeded {
+		t.Fatalf("final text generation was not marked successful before turn completion: %+v", segmentEvents[len(segmentEvents)-2:])
+	}
+	terminal := segmentEvents[len(segmentEvents)-1]
+	if terminal.Phase != agent.TurnPhaseCompleted || !terminal.End {
+		t.Fatalf("bounded segment did not finish as a completed turn: %+v", terminal)
+	}
+	return paragraphCount
+}
+
 func containsTraditionalChineseRune(text string) bool {
 	for _, character := range text {
 		if unicode.Is(unicode.Han, character) {

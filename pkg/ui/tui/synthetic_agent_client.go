@@ -15,6 +15,8 @@ import (
 const (
 	DefaultSyntheticSeed           int64 = 20261008
 	DefaultSyntheticInterval             = 25 * time.Millisecond
+	DefaultSyntheticMinParagraphs        = 10
+	DefaultSyntheticMaxParagraphs        = 20
 	minimumSyntheticParagraphWords       = 24
 	maximumSyntheticParagraphWords       = 40
 )
@@ -59,9 +61,11 @@ var syntheticToolExamples = []agent.ToolCallEvent{
 
 // SyntheticAgentConfig controls a reproducible stream used to exercise the TUI.
 type SyntheticAgentConfig struct {
-	Seed     int64
-	Interval time.Duration
-	Words    []string
+	Seed          int64
+	Interval      time.Duration
+	MinParagraphs int
+	MaxParagraphs int
+	Words         []string
 
 	// ticks is a test seam. A nil channel uses a real ticker.
 	ticks <-chan time.Time
@@ -96,6 +100,15 @@ func NewSyntheticAgentClient(config SyntheticAgentConfig) *SyntheticAgentClient 
 	}
 	if config.Interval <= 0 {
 		config.Interval = DefaultSyntheticInterval
+	}
+	if config.MinParagraphs <= 0 {
+		config.MinParagraphs = DefaultSyntheticMinParagraphs
+	}
+	if config.MaxParagraphs <= 0 {
+		config.MaxParagraphs = DefaultSyntheticMaxParagraphs
+	}
+	if config.MaxParagraphs < config.MinParagraphs {
+		config.MaxParagraphs = config.MinParagraphs
 	}
 	if len(config.Words) == 0 {
 		config.Words = append([]string(nil), defaultSyntheticWords...)
@@ -155,13 +168,14 @@ func (c *SyntheticAgentClient) Send(request *agent.Request) error {
 	if turnID == "" {
 		return errors.New("synthetic agent request has no turn ID")
 	}
+	paragraphCount := c.config.MinParagraphs + c.random.Intn(c.config.MaxParagraphs-c.config.MinParagraphs+1)
 	c.nextGeneration++
 	generationID := fmt.Sprintf("synthetic-generation-%d", c.nextGeneration)
 	generationContext, cancelGeneration := context.WithCancel(c.subscriptionContext)
 	c.activeGenerationID = generationID
 	c.cancelGeneration = cancelGeneration
 	c.workers.Add(1)
-	go c.stream(generationContext, turnID, generationID)
+	go c.stream(generationContext, turnID, generationID, paragraphCount)
 	return nil
 }
 
@@ -174,7 +188,7 @@ func (c *SyntheticAgentClient) Terminate() {
 	}
 }
 
-func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID string) {
+func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {
 	defer c.workers.Done()
 	defer func() {
 		c.mu.Lock()
@@ -200,7 +214,9 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 
 	generationOpen := true
 	toolStage := 0
+	completionStage := 0
 	toolCallNumber := 0
+	paragraphsRemaining := paragraphCount
 	var toolCall *agent.ToolCallEvent
 	ticker := time.NewTicker(c.config.Interval)
 	ticks := ticker.C
@@ -218,6 +234,40 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 		case <-c.subscriptionContext.Done():
 			return
 		case <-ticks:
+			if completionStage > 0 {
+				var event *agent.Event
+				switch completionStage {
+				case 1:
+					event = &agent.Event{
+						Kind:            agent.EventKindTurn,
+						TurnID:          turnID,
+						GenerationID:    generationID,
+						Type:            agent.EventTypeOperation,
+						GenerationState: agent.GenerationStateSucceeded,
+					}
+				case 2:
+					c.finishActiveGeneration(generationID)
+					event = &agent.Event{
+						Kind:   agent.EventKindTurn,
+						TurnID: turnID,
+						Type:   agent.EventTypeOperation,
+						Phase:  agent.TurnPhaseCompleted,
+						End:    true,
+					}
+				}
+				if !c.publish(ctx, event) {
+					if ctx.Err() != nil {
+						c.publishTerminal(turnID, generationID, generationOpen)
+					}
+					return
+				}
+				if completionStage == 1 {
+					generationOpen = false
+					completionStage = 2
+					continue
+				}
+				return
+			}
 			if toolStage > 0 {
 				var event *agent.Event
 				switch toolStage {
@@ -294,12 +344,29 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 				}
 				return
 			}
-			if strings.HasSuffix(chunk, "\n\n") && c.shouldEmitSyntheticTool() {
-				toolCallNumber++
-				toolCall = c.nextSyntheticToolCall(toolCallNumber)
-				toolStage = 1
+			if strings.HasSuffix(chunk, "\n\n") {
+				paragraphsRemaining--
+				if paragraphsRemaining > 0 && c.shouldEmitSyntheticTool() {
+					toolCallNumber++
+					toolCall = c.nextSyntheticToolCall(toolCallNumber)
+					toolStage = 1
+					continue
+				}
+				if paragraphsRemaining == 0 {
+					completionStage = 1
+					continue
+				}
 			}
 		}
+	}
+}
+
+func (c *SyntheticAgentClient) finishActiveGeneration(generationID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activeGenerationID == generationID {
+		c.activeGenerationID = ""
+		c.cancelGeneration = nil
 	}
 }
 
