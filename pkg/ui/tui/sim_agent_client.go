@@ -13,15 +13,15 @@ import (
 )
 
 const (
-	DefaultSyntheticSeed           int64 = 20261008
-	DefaultSyntheticInterval             = 25 * time.Millisecond
-	DefaultSyntheticMinParagraphs        = 10
-	DefaultSyntheticMaxParagraphs        = 20
-	minimumSyntheticParagraphWords       = 24
-	maximumSyntheticParagraphWords       = 40
+	DefaultSimSeed           int64 = 20261008
+	DefaultSimInterval             = 25 * time.Millisecond
+	DefaultSimMinParagraphs        = 10
+	DefaultSimMaxParagraphs        = 20
+	minimumSimParagraphWords       = 24
+	maximumSimParagraphWords       = 40
 )
 
-var defaultSyntheticWords = []string{
+var defaultSimWords = []string{
 	"amber", "birch", "cobalt", "delta", "ember", "fjord", "garden",
 	"harbor", "island", "juniper", "kinetic", "lantern", "meadow", "north",
 	"orbit", "prairie", "quartz", "river", "signal", "timber", "upland",
@@ -30,7 +30,7 @@ var defaultSyntheticWords = []string{
 	"\x1b[31mcontrol\x1b[0m",
 }
 
-var defaultSyntheticTraditionalChineseWords = []string{
+var defaultSimTraditionalChineseWords = []string{
 	"終端畫面", "持續更新", "隨機段落", "穩定輸出", "測試介面", "保持捲動",
 	"完整文字", "畫面寬度", "快速回應", "清楚閱讀", "保留位置", "重新排版",
 	"繁體中文", "隨機種子", "文字串流", "狀態列", "段落切換", "方便驗證",
@@ -38,29 +38,29 @@ var defaultSyntheticTraditionalChineseWords = []string{
 	"鍵盤操作", "輸出內容", "畫面更新", "段落結尾", "使用者體驗", "執行測試",
 }
 
-var syntheticToolExamples = []agent.ToolCallEvent{
+var simToolExamples = []agent.ToolCallEvent{
 	{
 		Name:      "search",
 		Arguments: `{"query":"terminal layout"}`,
-		Intent:    "Search synthetic notes for terminal layout",
-		Result:    "Found three synthetic notes about terminal layout.",
+		Intent:    "Search simulation notes for terminal layout",
+		Result:    "Found three simulation notes about terminal layout.",
 	},
 	{
 		Name:      "read_file",
 		Arguments: `{"path":"sample.txt"}`,
-		Intent:    "Read the synthetic sample file",
-		Result:    "Synthetic sample content for output rendering.",
+		Intent:    "Read the simulation sample file",
+		Result:    "Simulation sample content for output rendering.",
 	},
 	{
 		Name:      "list_directory",
 		Arguments: `{"path":"./examples"}`,
-		Intent:    "List the synthetic examples directory",
+		Intent:    "List the simulation examples directory",
 		Result:    "sample.txt\nnotes.md\n",
 	},
 }
 
-// SyntheticAgentConfig controls a reproducible stream used to exercise the TUI.
-type SyntheticAgentConfig struct {
+// SimAgentConfig controls a reproducible simulation used to exercise the TUI.
+type SimAgentConfig struct {
 	Seed          int64
 	Interval      time.Duration
 	MinParagraphs int
@@ -71,11 +71,11 @@ type SyntheticAgentConfig struct {
 	ticks <-chan time.Time
 }
 
-// SyntheticAgentClient produces ordinary agent events without an AI provider.
-type SyntheticAgentClient struct {
+// SimAgentClient produces ordinary agent events for a simulation without an AI provider.
+type SimAgentClient struct {
 	mu sync.Mutex
 
-	config SyntheticAgentConfig
+	config SimAgentConfig
 	random *rand.Rand
 
 	events              chan *agent.Event
@@ -94,24 +94,24 @@ type SyntheticAgentClient struct {
 	workers sync.WaitGroup
 }
 
-func NewSyntheticAgentClient(config SyntheticAgentConfig) *SyntheticAgentClient {
+func NewSimAgentClient(config SimAgentConfig) *SimAgentClient {
 	if config.Seed == 0 {
-		config.Seed = DefaultSyntheticSeed
+		config.Seed = DefaultSimSeed
 	}
 	if config.Interval <= 0 {
-		config.Interval = DefaultSyntheticInterval
+		config.Interval = DefaultSimInterval
 	}
 	if config.MinParagraphs <= 0 {
-		config.MinParagraphs = DefaultSyntheticMinParagraphs
+		config.MinParagraphs = DefaultSimMinParagraphs
 	}
 	if config.MaxParagraphs <= 0 {
-		config.MaxParagraphs = DefaultSyntheticMaxParagraphs
+		config.MaxParagraphs = DefaultSimMaxParagraphs
 	}
 	if config.MaxParagraphs < config.MinParagraphs {
 		config.MaxParagraphs = config.MinParagraphs
 	}
 	if len(config.Words) == 0 {
-		config.Words = append([]string(nil), defaultSyntheticWords...)
+		config.Words = append([]string(nil), defaultSimWords...)
 	} else {
 		config.Words = append([]string(nil), config.Words...)
 	}
@@ -122,18 +122,18 @@ func NewSyntheticAgentClient(config SyntheticAgentConfig) *SyntheticAgentClient 
 		}
 	}
 	if len(words) == 0 {
-		words = append(words, defaultSyntheticWords...)
+		words = append(words, defaultSimWords...)
 	}
 	config.Words = words
 	random := rand.New(rand.NewSource(config.Seed))
-	return &SyntheticAgentClient{
+	return &SimAgentClient{
 		config:                      config,
 		random:                      random,
 		traditionalChineseParagraph: random.Intn(2) == 1,
 	}
 }
 
-func (c *SyntheticAgentClient) Subscribe() (<-chan *agent.Event, func()) {
+func (c *SimAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	c.mu.Lock()
 	if c.events != nil {
 		events := c.events
@@ -148,29 +148,29 @@ func (c *SyntheticAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	return events, c.cancelSubscriptionAndWait
 }
 
-func (c *SyntheticAgentClient) Send(request *agent.Request) error {
+func (c *SimAgentClient) Send(request *agent.Request) error {
 	if request == nil {
-		return errors.New("synthetic agent requires a request")
+		return errors.New("simulation agent requires a request")
 	}
 	if request.Kind == agent.RequestKindCommand {
-		return errors.New("commands are unavailable in synthetic stream mode")
+		return errors.New("commands are unavailable in simulation mode")
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.events == nil || c.subscriptionClosed {
-		return errors.New("synthetic agent is not subscribed")
+		return errors.New("simulation agent is not subscribed")
 	}
 	if c.cancelGeneration != nil {
-		return errors.New("synthetic agent is already streaming")
+		return errors.New("simulation agent is already streaming")
 	}
 	turnID := request.TurnID
 	if turnID == "" {
-		return errors.New("synthetic agent request has no turn ID")
+		return errors.New("simulation agent request has no turn ID")
 	}
 	paragraphCount := c.config.MinParagraphs + c.random.Intn(c.config.MaxParagraphs-c.config.MinParagraphs+1)
 	c.nextGeneration++
-	generationID := fmt.Sprintf("synthetic-generation-%d", c.nextGeneration)
+	generationID := fmt.Sprintf("sim-generation-%d", c.nextGeneration)
 	generationContext, cancelGeneration := context.WithCancel(c.subscriptionContext)
 	c.activeGenerationID = generationID
 	c.cancelGeneration = cancelGeneration
@@ -179,7 +179,7 @@ func (c *SyntheticAgentClient) Send(request *agent.Request) error {
 	return nil
 }
 
-func (c *SyntheticAgentClient) Terminate() {
+func (c *SimAgentClient) Terminate() {
 	c.mu.Lock()
 	cancel := c.cancelGeneration
 	c.mu.Unlock()
@@ -188,7 +188,7 @@ func (c *SyntheticAgentClient) Terminate() {
 	}
 }
 
-func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {
+func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {
 	defer c.workers.Done()
 	defer func() {
 		c.mu.Lock()
@@ -346,9 +346,9 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 			}
 			if strings.HasSuffix(chunk, "\n\n") {
 				paragraphsRemaining--
-				if paragraphsRemaining > 0 && c.shouldEmitSyntheticTool() {
+				if paragraphsRemaining > 0 && c.shouldEmitSimTool() {
 					toolCallNumber++
-					toolCall = c.nextSyntheticToolCall(toolCallNumber)
+					toolCall = c.nextSimToolCall(toolCallNumber)
 					toolStage = 1
 					continue
 				}
@@ -361,7 +361,7 @@ func (c *SyntheticAgentClient) stream(ctx context.Context, turnID, generationID 
 	}
 }
 
-func (c *SyntheticAgentClient) finishActiveGeneration(generationID string) {
+func (c *SimAgentClient) finishActiveGeneration(generationID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.activeGenerationID == generationID {
@@ -370,31 +370,31 @@ func (c *SyntheticAgentClient) finishActiveGeneration(generationID string) {
 	}
 }
 
-func (c *SyntheticAgentClient) nextStreamGenerationID() string {
+func (c *SimAgentClient) nextStreamGenerationID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nextGeneration++
-	generationID := fmt.Sprintf("synthetic-generation-%d", c.nextGeneration)
+	generationID := fmt.Sprintf("sim-generation-%d", c.nextGeneration)
 	c.activeGenerationID = generationID
 	return generationID
 }
 
-func (c *SyntheticAgentClient) shouldEmitSyntheticTool() bool {
+func (c *SimAgentClient) shouldEmitSimTool() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.random.Intn(3) == 0
 }
 
-func (c *SyntheticAgentClient) nextSyntheticToolCall(number int) *agent.ToolCallEvent {
+func (c *SimAgentClient) nextSimToolCall(number int) *agent.ToolCallEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	call := syntheticToolExamples[c.random.Intn(len(syntheticToolExamples))]
-	call.CallID = fmt.Sprintf("synthetic-tool-%d", number)
+	call := simToolExamples[c.random.Intn(len(simToolExamples))]
+	call.CallID = fmt.Sprintf("sim-tool-%d", number)
 	call.State = agent.ToolCallStateStarted
 	return &call
 }
 
-func (c *SyntheticAgentClient) publish(ctx context.Context, event *agent.Event) bool {
+func (c *SimAgentClient) publish(ctx context.Context, event *agent.Event) bool {
 	c.mu.Lock()
 	events := c.events
 	subscriptionContext := c.subscriptionContext
@@ -412,7 +412,7 @@ func (c *SyntheticAgentClient) publish(ctx context.Context, event *agent.Event) 
 	}
 }
 
-func (c *SyntheticAgentClient) publishTerminal(turnID, generationID string, generationOpen bool) {
+func (c *SimAgentClient) publishTerminal(turnID, generationID string, generationOpen bool) {
 	c.mu.Lock()
 	subscriptionContext := c.subscriptionContext
 	events := c.events
@@ -447,16 +447,16 @@ func generationStateIfOpen(generationOpen bool) agent.GenerationState {
 	return agent.GenerationStateCanceled
 }
 
-func (c *SyntheticAgentClient) nextChunk() string {
+func (c *SimAgentClient) nextChunk() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.paragraphWordsRemaining == 0 {
-		c.paragraphWordsRemaining = minimumSyntheticParagraphWords + c.random.Intn(maximumSyntheticParagraphWords-minimumSyntheticParagraphWords+1)
+		c.paragraphWordsRemaining = minimumSimParagraphWords + c.random.Intn(maximumSimParagraphWords-minimumSimParagraphWords+1)
 	}
 
 	var chunk string
 	if c.traditionalChineseParagraph {
-		chunk = defaultSyntheticTraditionalChineseWords[c.random.Intn(len(defaultSyntheticTraditionalChineseWords))]
+		chunk = defaultSimTraditionalChineseWords[c.random.Intn(len(defaultSimTraditionalChineseWords))]
 	} else {
 		chunk = c.config.Words[c.random.Intn(len(c.config.Words))]
 	}
@@ -482,7 +482,7 @@ func (c *SyntheticAgentClient) nextChunk() string {
 	return chunk + " "
 }
 
-func (c *SyntheticAgentClient) cancelSubscriptionAndWait() {
+func (c *SimAgentClient) cancelSubscriptionAndWait() {
 	c.mu.Lock()
 	if c.subscriptionClosed {
 		done := c.subscriptionDone
