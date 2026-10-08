@@ -8,9 +8,38 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
+
+func TestSyntheticTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	called := false
+	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+		called = true
+		if prompt != "synthetic stream" {
+			t.Errorf("synthetic prompt = %q, want default harness prompt", prompt)
+		}
+		if _, ok := client.(*tui.SyntheticAgentClient); !ok {
+			t.Errorf("client type = %T, want synthetic client", client)
+		}
+		if len(databases) != 0 {
+			t.Errorf("synthetic startup received %d databases, want none", len(databases))
+		}
+		return nil
+	})
+	if !called {
+		t.Fatal("synthetic startup did not invoke TUI runner")
+	}
+	databasePath := filepath.Join(home, ".local", "share", "golemmus", "golemmus.db")
+	if _, err := os.Stat(databasePath); !os.IsNotExist(err) {
+		t.Fatalf("synthetic startup created a database: err=%v", err)
+	}
+}
 
 func TestFileLoggerAppendsToPrivateLog(t *testing.T) {
 	home := t.TempDir()
