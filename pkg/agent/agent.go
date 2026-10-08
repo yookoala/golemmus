@@ -784,6 +784,24 @@ func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
 	return cloneMessages(a.messages), nil
 }
 
+func (a *Agent) RestoreHistory(data []byte) error {
+	messages, lastUserIndex, err := DecodeHistory(data)
+	if err != nil {
+		return err
+	}
+	a.historyMu.Lock()
+	a.messages = messages
+	a.lastUserIndex = lastUserIndex
+	a.historyVersion++
+	a.historyMu.Unlock()
+	return nil
+}
+
+func (a *Agent) EncodeHistory() ([]byte, error) {
+	messages, lastUserIndex, _ := a.historySnapshot()
+	return EncodeHistory(messages, lastUserIndex)
+}
+
 func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
 	a.historyMu.RLock()
 	defer a.historyMu.RUnlock()
@@ -812,13 +830,15 @@ func (a *Agent) Run() {
 	// but created lazily below inside the loop using current configs,
 	// so it can respect SwitchActiveModel.
 
-	// Send the system prompt as the first message to the LLM.
+	// Start fresh only when restoration has not already supplied a history.
 	a.historyMu.Lock()
-	a.messages = []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
+	if len(a.messages) == 0 {
+		a.messages = []llms.MessageContent{
+			llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
+		}
+		a.lastUserIndex = -1
+		a.historyVersion++
 	}
-	a.lastUserIndex = -1
-	a.historyVersion++
 	a.historyMu.Unlock()
 	go a.runCommandLoop()
 

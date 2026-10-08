@@ -92,6 +92,40 @@ func TestAgentTermination(t *testing.T) {
 	}
 }
 
+func TestHistorySnapshotRoundTripAndRunPreservesRestore(t *testing.T) {
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "question"),
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.ToolCall{ID: "call-1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{"query":"x"}`}}}},
+		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "call-1", Name: "lookup", Content: "result"}}},
+	}
+	encoded, err := EncodeHistory(messages, 1)
+	if err != nil {
+		t.Fatalf("encode history: %v", err)
+	}
+	a := NewAgent()
+	if err := a.RestoreHistory(encoded); err != nil {
+		t.Fatalf("restore history: %v", err)
+	}
+	go a.Run()
+	defer a.Exit()
+	deadline := time.After(time.Second)
+	for {
+		history, historyErr := a.GetHistory()
+		if historyErr == nil && len(history) == len(messages) {
+			if history[1].Parts[0].(llms.TextContent).Text != "question" || history[2].Parts[0].(llms.ToolCall).ID != "call-1" {
+				t.Fatalf("restored history changed: %#v", history)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("restored history was not retained: %v", historyErr)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
 func TestAgentGenerationErrorEndsTurn(t *testing.T) {
 	appConfig := &config.Config{
 		DefaultProvider: "test",

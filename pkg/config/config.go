@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -13,6 +15,7 @@ type Config struct {
 	DefaultProvider string                             `yaml:"default_provider"`
 	Providers       map[string]provider.ProviderConfig `yaml:"providers"`
 	Database        DatabaseConfig                     `yaml:"database"`
+	Session         SessionConfig                      `yaml:"session"`
 }
 
 type DatabaseConfig struct {
@@ -20,13 +23,51 @@ type DatabaseConfig struct {
 	BackupKeep     *int   `yaml:"backup_keep"`
 }
 
+type SessionConfig struct {
+	Retention string `yaml:"retention"`
+}
+
 type BackupPolicy struct {
 	Interval time.Duration
 	Keep     int
 }
 
+type SessionPolicy struct {
+	Retention time.Duration
+}
+
 func DefaultBackupPolicy() BackupPolicy {
 	return BackupPolicy{Interval: 24 * time.Hour, Keep: 7}
+}
+
+func DefaultSessionPolicy() SessionPolicy {
+	return SessionPolicy{Retention: 30 * 24 * time.Hour}
+}
+
+func (cfg Config) SessionPolicy() (SessionPolicy, error) {
+	retentionValue := cfg.Session.Retention
+	if retentionValue == "" {
+		retentionValue = "30d"
+	}
+	retention, err := parseSessionDuration(retentionValue)
+	if err != nil {
+		return SessionPolicy{}, fmt.Errorf("session.retention must be a duration: %w", err)
+	}
+	if retention <= 0 {
+		return SessionPolicy{}, fmt.Errorf("session.retention must be positive")
+	}
+	return SessionPolicy{Retention: retention}, nil
+}
+
+func parseSessionDuration(value string) (time.Duration, error) {
+	if strings.HasSuffix(value, "d") {
+		days, err := strconv.ParseInt(strings.TrimSuffix(value, "d"), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(value)
 }
 
 func (cfg Config) BackupPolicy() (BackupPolicy, error) {
@@ -62,11 +103,17 @@ func Load(path string) (*Config, error) {
 	expanded := os.ExpandEnv(string(data))
 
 	defaultKeep := DefaultBackupPolicy().Keep
-	cfg := Config{Database: DatabaseConfig{BackupInterval: DefaultBackupPolicy().Interval.String(), BackupKeep: &defaultKeep}}
+	cfg := Config{
+		Database: DatabaseConfig{BackupInterval: DefaultBackupPolicy().Interval.String(), BackupKeep: &defaultKeep},
+		Session:  SessionConfig{Retention: "30d"},
+	}
 	if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
 		return nil, err
 	}
 	if _, err := cfg.BackupPolicy(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.SessionPolicy(); err != nil {
 		return nil, err
 	}
 

@@ -60,3 +60,45 @@ func TestLoadBackupPolicyDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("disabled policy = %#v, err = %v", policy, err)
 	}
 }
+
+func TestLoadSessionRetentionDefaultsAndValidation(t *testing.T) {
+	writeConfig := func(t *testing.T, content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		return path
+	}
+
+	cfg, err := Load(writeConfig(t, "providers: {}\n"))
+	if err != nil {
+		t.Fatalf("load default config: %v", err)
+	}
+	policy, err := cfg.SessionPolicy()
+	if err != nil {
+		t.Fatalf("read default session policy: %v", err)
+	}
+	if policy.Retention != 30*24*time.Hour {
+		t.Fatalf("default retention = %s, want 30 days", policy.Retention)
+	}
+
+	cfg, err = Load(writeConfig(t, "session:\n  retention: 12h\n"))
+	if err != nil {
+		t.Fatalf("load overridden session config: %v", err)
+	}
+	policy, err = cfg.SessionPolicy()
+	if err != nil || policy.Retention != 12*time.Hour {
+		t.Fatalf("overridden session policy = %#v, err = %v", policy, err)
+	}
+
+	for _, content := range []string{
+		"session:\n  retention: not-a-duration\n",
+		"session:\n  retention: 0s\n",
+		"session:\n  retention: -1d\n",
+	} {
+		if _, err := Load(writeConfig(t, content)); err == nil {
+			t.Fatalf("Load(%q) succeeded, want validation error", content)
+		}
+	}
+}

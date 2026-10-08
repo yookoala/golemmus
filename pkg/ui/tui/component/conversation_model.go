@@ -2,6 +2,8 @@ package component
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -51,6 +53,48 @@ func NewConversationModel() *ConversationModel {
 		lastRunKind:       make(map[runGroup]transcript.Kind),
 		toolItems:         make(map[toolKey]transcript.ItemID),
 		legacyGenerations: make(map[string]string),
+	}
+}
+
+func RestoreConversationModel(snapshot transcript.Snapshot) (*ConversationModel, error) {
+	transcriptModel, err := transcript.Restore(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	model := NewConversationModel()
+	model.Transcript = transcriptModel
+	for _, turn := range snapshot.Turns {
+		model.turns[string(turn.ID)] = true
+		model.openTurns[string(turn.ID)] = turn.State == transcript.StateRunning
+		model.advanceID(string(turn.ID))
+	}
+	for _, generation := range snapshot.Generations {
+		key := generationKey{turnID: string(generation.TurnID), generationID: string(generation.ID)}
+		model.generations[key] = generation.State == transcript.StateRunning
+		model.advanceID(string(generation.ID))
+	}
+	for _, item := range snapshot.Items {
+		model.advanceID(string(item.ID))
+		if item.Kind == transcript.KindToolInvocation && item.Tool != nil {
+			model.toolItems[toolKey{turnID: string(item.TurnID), generationID: string(item.GenerationID), callID: item.Tool.CallID}] = item.ID
+		}
+		if item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning {
+			group := runGroup{turnID: string(item.TurnID), generationID: string(item.GenerationID)}
+			model.textRuns[runKey{group: group, kind: item.Kind}] = item.ID
+			model.lastRunKind[group] = item.Kind
+		}
+	}
+	return model, nil
+}
+
+func (m *ConversationModel) advanceID(value string) {
+	parts := strings.Split(value, "-")
+	if len(parts) != 2 {
+		return
+	}
+	parsed, err := strconv.ParseUint(parts[1], 10, 64)
+	if err == nil && parsed > m.nextID {
+		m.nextID = parsed
 	}
 }
 
