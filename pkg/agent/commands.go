@@ -33,6 +33,7 @@ type CommandContinuation struct {
 type CommandUIResult struct {
 	OptionID  string `json:"option_id,omitempty"`
 	Cancelled bool   `json:"cancelled,omitempty"`
+	Action    string `json:"action,omitempty"`
 }
 
 type CommandStatus string
@@ -177,8 +178,11 @@ func ParseCommandContinuation(data json.RawMessage, command CommandName) (Comman
 }
 
 func (r CommandUIResult) Validate() error {
-	if r.Cancelled && r.OptionID != "" {
+	if r.Cancelled && (r.OptionID != "" || r.Action != "") {
 		return fmt.Errorf("selection result cannot contain both an option and cancellation")
+	}
+	if r.Action != "" && r.Action != "resume" && r.Action != "request_delete" && r.Action != "confirm_delete" {
+		return fmt.Errorf("unknown selection action %q", r.Action)
 	}
 	if !r.Cancelled && r.OptionID == "" {
 		return fmt.Errorf("selection result requires an option or cancellation")

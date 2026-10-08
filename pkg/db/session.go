@@ -120,6 +120,24 @@ func (db *DB) GetConversationSession(id, directory string) (ConversationSession,
 	return session, err
 }
 
+func (db *DB) DeleteConversationSession(id, directory string) error {
+	canonical, err := CanonicalDirectory(directory)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	result := db.Where("id = ? AND directory = ?", id, canonical).
+		Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now).
+		Delete(&ConversationSession{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
 func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
 	if leaseToken == "" || ttl <= 0 {
 		return ConversationSession{}, errors.New("lease token and positive TTL are required")

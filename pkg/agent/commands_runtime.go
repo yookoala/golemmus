@@ -141,8 +141,16 @@ type sessionSelectionState struct {
 }
 
 func (a *Agent) handleSessionsCommand(request *Request) {
-	if len(request.Command.Arguments) != 0 || len(request.Command.Continuation) != 0 || request.Command.Result != nil {
+	if len(request.Command.Arguments) != 0 {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /sessions")
+		return
+	}
+	if len(request.Command.Continuation) != 0 {
+		a.finishSessionsSelection(request)
+		return
+	}
+	if request.Command.Result != nil {
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_result", "selection result requires continuation metadata")
 		return
 	}
 	if a.db == nil {
@@ -183,6 +191,60 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 	}
 	a.emitCommandEvent(request, CommandStatusAccepted, "selection_required", "choose a conversation session")
 	a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "session_manager", CommandID: request.ID, Title: "Conversation sessions", Options: options, Continuation: continuation, Cancellable: true}})
+}
+
+func (a *Agent) finishSessionsSelection(request *Request) {
+	command := request.Command
+	if command.Result == nil {
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session continuation requires a result")
+		return
+	}
+	continuation, err := ParseCommandContinuation(command.Continuation, CommandSessions)
+	if err != nil || continuation.Correlation != request.ID || command.Result.Validate() != nil {
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "invalid session selection")
+		return
+	}
+	if command.Result.Cancelled {
+		a.emitCommandEvent(request, CommandStatusCanceled, "", "session selection canceled")
+		return
+	}
+	var state sessionSelectionState
+	if json.Unmarshal(continuation.State, &state) != nil || !containsSessionID(state.SessionIDs, command.Result.OptionID) {
+		a.emitCommandEvent(request, CommandStatusRejected, "unknown_option", "selected session is unavailable")
+		return
+	}
+	session, err := a.db.GetConversationSession(command.Result.OptionID, state.Directory)
+	if err != nil || (session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(time.Now())) {
+		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
+		return
+	}
+	switch command.Result.Action {
+	case "request_delete":
+		correlation := uuid.NewString()
+		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation, State: continuation.State}).Marshal()
+		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: session.Preview, Options: []SelectionOption{{ID: session.ID, Label: "Delete", Description: session.Preview}}, Continuation: confirmation, Cancellable: true}})
+	case "confirm_delete":
+		if err := a.db.DeleteConversationSession(session.ID, state.Directory); err != nil {
+			a.emitCommandEvent(request, CommandStatusFailed, "delete_failed", err.Error())
+			return
+		}
+		a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session deleted")
+	default:
+		if err := a.RestoreHistory(session.History); err != nil {
+			a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
+			return
+		}
+		a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session restored")
+	}
+}
+
+func containsSessionID(ids []string, id string) bool {
+	for _, candidate := range ids {
+		if candidate == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) handleCompactCommand(request *Request) {
