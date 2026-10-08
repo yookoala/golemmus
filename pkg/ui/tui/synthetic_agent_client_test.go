@@ -336,7 +336,8 @@ func TestSyntheticAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	event := receiveSyntheticEvent(t, events)
 	updated, _ = full.Update(agentEventMsg{event: event, events: events})
 	full = updated.(FullScreenOutputStateModel)
-	if !strings.Contains(ansi.Strip(full.View()), "wide界") || !strings.Contains(ansi.Strip(full.View()), "Stream") {
+	peekFrame := strings.TrimSpace(fullScreenPeekFrames[full.peekFrame])
+	if !strings.Contains(ansi.Strip(full.View()), "wide界") || !strings.Contains(ansi.Strip(full.View()), peekFrame) || hasANSIBlink(full.statusSegment(full.ViewWidth)) || !strings.Contains(ansi.Strip(full.View()), "Stre") {
 		t.Fatalf("full-screen view did not render ongoing synthetic output: %q", full.View())
 	}
 	if !full.OutputBox.Viewport.AtBottom() {
