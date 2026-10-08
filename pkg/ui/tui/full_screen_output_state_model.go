@@ -271,7 +271,7 @@ func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
 		peekStyle = fullScreenStatusActiveStyle
 	}
 	return ansi.Truncate(
-		mouseStyle.Render("Mouse")+fullScreenStatusBarStyle.Render(" ")+peekStyle.Render("Peek")+fullScreenStatusBarStyle.Render(" Help [F1]"),
+		mouseStyle.Render("Mouse")+fullScreenStatusBarStyle.Render("  ")+peekStyle.Render("Peek")+fullScreenStatusBarStyle.Render("  Help [F1]"),
 		width,
 		"",
 	)
