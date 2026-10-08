@@ -2,6 +2,7 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -43,17 +44,43 @@ func (t *WriteFile) Info() llms.Tool {
 	}
 }
 
+func (t *WriteFile) summerizeInputString(input string) string {
+	args, err := parseArgs(input)
+	if err != nil {
+		return fmt.Sprintf("(Error parsing input as JSON: %s)", err)
+	}
+	if content, ok := args["content"]; ok {
+		if contentStr, ok := content.(string); ok && contentStr != "" {
+			args["content"] = fmt.Sprintf("...(%d bytes string)...", len(contentStr))
+		}
+	}
+
+	// Convert back to JSON string
+	res, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Sprintf("(Error marshaling input as JSON: %s)", err)
+	}
+	return string(res)
+}
+
 // Describe describes the intended write_file call.
 func (t *WriteFile) Describe(ctx context.Context, input string) string {
 	_ = ctx
 	args := describeArgs(input)
+
+	// Get all keys in args
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+
 	filename, ok := describeString(args, "filename")
 	if !ok {
-		return "Write file without filename"
+		return fmt.Sprintf("Write file without filename. Raw request input:\n%s", t.summerizeInputString(input))
 	}
 	content, ok := args["content"].(string)
 	if !ok {
-		return fmt.Sprintf("Write file %q without content", filename)
+		return fmt.Sprintf("Write file %q without content. Available variables: %v", filename, keys)
 	}
 	return fmt.Sprintf("Write %d bytes into file %q", len(content), filename)
 }
