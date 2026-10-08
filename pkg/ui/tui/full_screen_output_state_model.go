@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -14,11 +15,19 @@ import (
 // FullScreenOutputStateModel presents the transcript without the prompt and sidebar.
 type FullScreenOutputStateModel struct {
 	GlobalState
-	OutputBox component.OutputBoxCompModel
+	OutputBox      component.OutputBoxCompModel
+	HelpVisible    bool
+	activityActive bool
+	activityFrame  int
+	activityColor  int
 }
 
 func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBoxCompModel) FullScreenOutputStateModel {
-	model := FullScreenOutputStateModel{GlobalState: global, OutputBox: output}
+	model := FullScreenOutputStateModel{
+		GlobalState:    global,
+		OutputBox:      output,
+		activityActive: global.LatestToken != "",
+	}
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
 }
@@ -26,8 +35,33 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 func (m FullScreenOutputStateModel) Init() tea.Cmd { return nil }
 
 func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if key, ok := msg.(tea.KeyMsg); ok {
+		if m.HelpVisible {
+			switch key.String() {
+			case "esc", "f1":
+				m.HelpVisible = false
+				return m, nil
+			case "q", "ctrl+c":
+				return m.returnToBasic(nil), nil
+			default:
+				return m, nil
+			}
+		}
+		if key.Type == tea.KeyCtrlP {
+			m.TokenPeekVisible = !m.TokenPeekVisible
+			return m, nil
+		}
+	}
+	previousToken := m.LatestToken
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
+		if sessionUpdate.TokenPeek != "" {
+			m.activityActive = true
+			m.activityFrame = (m.activityFrame + 1) % len(fullScreenActivityFrames)
+			m.activityColor = (m.activityColor + 1) % len(fullScreenActivityColors)
+		} else if previousToken != "" && m.LatestToken == "" {
+			m.activityActive = false
+		}
 		if sessionUpdate.RefreshConversation {
 			m.OutputBox.Refresh()
 		}
@@ -51,6 +85,11 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "esc", "q", "ctrl+c":
 		return m.returnToBasic(nil), nil
+	case "f1":
+		m.HelpVisible = !m.HelpVisible
+		return m, nil
+	}
+	switch key.String() {
 	case "up", "k":
 		m.scroll(-1)
 	case "down", "j":
@@ -85,7 +124,11 @@ func (m FullScreenOutputStateModel) View() string {
 	for len(visible) < m.contentHeight() {
 		visible = append(visible, "")
 	}
-	return strings.Join(append(visible, m.statusBar()), "\n")
+	view := strings.Join(append(visible, m.statusBar()), "\n")
+	if m.HelpVisible {
+		return m.overlayHelp(view)
+	}
+	return view
 }
 
 func (m *FullScreenOutputStateModel) resize(width, height int) {
@@ -105,19 +148,153 @@ func (m FullScreenOutputStateModel) contentHeight() int {
 }
 
 func (m FullScreenOutputStateModel) statusBar() string {
+	leftWidth, centerWidth, rightWidth := fullScreenStatusColumnWidths(m.ViewWidth)
+	return fullScreenStatusColumn(leftWidth, lipgloss.Left, m.statusSegment(leftWidth)) +
+		fullScreenStatusColumn(centerWidth, lipgloss.Center, ansi.Truncate(m.scrollPercent(), centerWidth, "")) +
+		fullScreenStatusColumn(rightWidth, lipgloss.Left, m.mouseHelpSegment(rightWidth))
+}
+
+var fullScreenActivityFrames = spinner.Dot.Frames
+
+var fullScreenActivityColors = []lipgloss.Color{"#2DD4BF", "#60A5FA", "#C084FC", "#FB923C"}
+
+var fullScreenStatusBarStyle = lipgloss.NewStyle().
+	Background(lipgloss.Color("#303030")).
+	Foreground(lipgloss.Color("#F5F5F5"))
+
+func fullScreenStatusColumn(width int, alignment lipgloss.Position, content string) string {
+	if width <= 0 {
+		return ""
+	}
+	return fullScreenStatusBarStyle.Width(width).Align(alignment).Render(ansi.Truncate(content, width, ""))
+}
+
+func fullScreenStatusColumnWidths(width int) (int, int, int) {
+	if width <= 0 {
+		return 0, 0, 0
+	}
+	left := width / 3
+	center := width / 3
+	return left, center, width - left - center
+}
+
+func (m FullScreenOutputStateModel) statusSegment(width int) string {
 	status := fullScreenTurnStatus(m.GlobalState)
-	token := component.FormatTokenPeek(m.LatestToken)
-	if token != "" {
-		status += " [" + token + "]"
+	if m.TokenPeekVisible && width >= ansi.StringWidth(status)+2 {
+		return ansi.Truncate(
+			m.activityCell()+fullScreenStatusBarStyle.Render(" "+status),
+			width,
+			"",
+		)
 	}
-	status += " | " + m.scrollPercent() + " | Esc/q/^C back | Mouse: "
+	if ansi.StringWidth(status) > width {
+		status = compactFullScreenTurnStatus(m.GlobalState)
+	}
+	return fullScreenStatusBarStyle.Render(ansi.Truncate(status, width, ""))
+}
+
+func (m FullScreenOutputStateModel) activityCell() string {
+	color := lipgloss.Color("#6B7280")
+	if m.activityActive {
+		color = fullScreenActivityColors[m.activityColor]
+	}
+	frame := strings.TrimSpace(fullScreenActivityFrames[m.activityFrame])
+	return fullScreenStatusBarStyle.Foreground(color).Render(frame)
+}
+
+func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
+	mode := "Off"
 	if m.MouseMode {
-		status += "On ^P"
-	} else {
-		status += "Off ^P"
+		mode = "On"
 	}
-	status = ansi.Truncate(status, max(0, m.ViewWidth), "")
-	return lipgloss.NewStyle().Reverse(true).Width(max(0, m.ViewWidth)).Render(status)
+	peek := "On"
+	if !m.TokenPeekVisible {
+		peek = "Off"
+	}
+	full := "Mouse: " + mode + " ^E | Peek: " + peek + " ^P | F1 Help"
+	if ansi.StringWidth(full) <= width {
+		return full
+	}
+	compact := "M:" + mode + " ^E P:" + peek + " ^P F1"
+	if ansi.StringWidth(compact) <= width {
+		return compact
+	}
+	return ansi.Truncate("M:"+mode+" ^E", width, "")
+}
+
+func compactFullScreenTurnStatus(global GlobalState) string {
+	if global.Receiving && global.CancelRequested {
+		return "Cancel"
+	}
+	switch global.TurnPhase {
+	case agent.TurnPhaseConnecting:
+		return "Connect"
+	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
+		return "Stream"
+	case agent.TurnPhaseStreamingToolCall, agent.TurnPhaseExecutingTool:
+		return "Tool"
+	case agent.TurnPhaseWaitingForModel, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderReachable, agent.TurnPhaseProviderUnavailable:
+		return "Wait"
+	case agent.TurnPhaseCompacting:
+		return "Compact"
+	case agent.TurnPhaseCanceled:
+		return "Canceled"
+	case agent.TurnPhaseFailed:
+		return "Failed"
+	default:
+		return "Ready"
+	}
+}
+
+func (m FullScreenOutputStateModel) overlayHelp(view string) string {
+	modal := m.helpModal()
+	if modal == "" || m.contentHeight() <= 0 {
+		return view
+	}
+	modalWidth, modalHeight := lipgloss.Width(modal), lipgloss.Height(modal)
+	if modalWidth > m.ViewWidth || modalHeight > m.contentHeight() {
+		return view
+	}
+	left := max(0, (m.ViewWidth-modalWidth)/2)
+	top := max(0, (m.contentHeight()-modalHeight)/2)
+	lines := strings.Split(view, "\n")
+	for index, modalLine := range strings.Split(modal, "\n") {
+		row := top + index
+		if row >= len(lines)-1 {
+			break
+		}
+		prefix := ansi.Cut(lines[row], 0, left)
+		prefix += strings.Repeat(" ", max(0, left-ansi.StringWidth(prefix)))
+		suffix := ansi.Cut(lines[row], left+modalWidth, m.ViewWidth)
+		lines[row] = prefix + modalLine + suffix
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m FullScreenOutputStateModel) helpModal() string {
+	innerWidth := min(46, max(1, m.ViewWidth-4))
+	style := lipgloss.NewStyle().
+		Width(innerWidth).
+		Padding(0, 1).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("#94A3B8")).
+		Background(lipgloss.Color("#1F1F1F")).
+		Foreground(lipgloss.Color("#F5F5F5"))
+	for _, lines := range [][]string{
+		{"FULL-SCREEN KEYS", "", "Esc           Close help", "q Ctrl+C       Return to basic", "Ctrl+P        Toggle peek", "Ctrl+E        Toggle mouse", "F1            Close help", "Up/k Down/j   Scroll", "PgUp/PgDn Home/End  Page / boundary"},
+		{"FULL-SCREEN KEYS", "Esc close", "q/Ctrl+C return", "Ctrl+P peek", "Ctrl+E mouse", "F1 close"},
+		{"F1 closes help"},
+	} {
+		content := make([]string, len(lines))
+		for index, line := range lines {
+			content[index] = ansi.Truncate(line, innerWidth, "")
+		}
+		modal := style.Render(strings.Join(content, "\n"))
+		if lipgloss.Height(modal) <= m.contentHeight() {
+			return modal
+		}
+	}
+	return ""
 }
 
 func (m FullScreenOutputStateModel) scrollPercent() string {

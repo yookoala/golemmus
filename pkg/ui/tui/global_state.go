@@ -31,6 +31,9 @@ type GlobalState struct {
 	// MouseMode indicates whether the TUI has enabled terminal mouse tracking.
 	MouseMode bool
 
+	// TokenPeekVisible indicates whether views should present latest-token activity.
+	TokenPeekVisible bool
+
 	// ProviderName is the provider currently reported by the agent.
 	ProviderName string
 

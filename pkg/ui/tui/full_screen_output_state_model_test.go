@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
 )
 
@@ -31,7 +33,7 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 			t.Errorf("view row %d width = %d, want at most %d: %q", row, width, full.ViewWidth, line)
 		}
 	}
-	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "Esc/q/^C back") {
+	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "F1") {
 		t.Fatalf("full-screen status bar missing: %q", full.View())
 	}
 
@@ -69,16 +71,145 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 
 	updated, _ = full.Update(agentEventMsg{event: &agent.Event{
 		Phase:   agent.TurnPhaseStreamingText,
-		Content: "latest token",
+		Content: "\x1b[31munsafe token\x1b[0m",
 	}})
 	full = updated.(FullScreenOutputStateModel)
-	if full.LatestToken != "latest token" || !strings.Contains(ansi.Strip(full.View()), "Streaming [latest token]") {
+	status := ansi.Strip(full.statusBar())
+	if full.LatestToken != "\x1b[31munsafe token\x1b[0m" || !full.activityActive || full.activityColor == 0 || full.activityFrame == 0 || !strings.Contains(status, "⣽ Streaming") || strings.Contains(status, "unsafe token") {
 		t.Fatalf("streaming status/token was not retained: state=%q view=%q", full.LatestToken, full.View())
 	}
 	updated, command := full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	full = updated.(FullScreenOutputStateModel)
-	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "Mouse: On ^P") {
-		t.Fatalf("Ctrl+P did not update shared mouse state: mouse=%t command:%t view=%q", full.MouseMode, command != nil, full.View())
+	if full.TokenPeekVisible || full.MouseMode || command != nil || strings.Contains(ansi.Strip(full.View()), "⣽ Streaming") {
+		t.Fatalf("Ctrl+P did not hide token peeking: visible=%t mouse=%t command:%t view=%q", full.TokenPeekVisible, full.MouseMode, command != nil, full.View())
+	}
+	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
+	full = updated.(FullScreenOutputStateModel)
+	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "M:On ^E P:Off ^P F1") {
+		t.Fatalf("Ctrl+E did not update shared mouse state: mouse=%t command:%t view=%q", full.MouseMode, command != nil, full.View())
+	}
+	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	full = updated.(FullScreenOutputStateModel)
+	if !full.TokenPeekVisible || !full.MouseMode || command != nil {
+		t.Fatalf("Ctrl+P did not restore peeking: visible=%t mouse=%t command:%t", full.TokenPeekVisible, full.MouseMode, command != nil)
+	}
+	updated, _ = full.Update(agentEventMsg{event: &agent.Event{Phase: agent.TurnPhaseStreamingText, Content: "next"}})
+	full = updated.(FullScreenOutputStateModel)
+	if full.activityFrame != 2 || !strings.Contains(ansi.Strip(full.statusSegment(full.ViewWidth)), "⣻") {
+		t.Fatalf("second stream chunk did not advance Bubble Tea's Braille frame: frame=%d status=%q", full.activityFrame, full.statusSegment(full.ViewWidth))
+	}
+}
+
+func TestFullScreenStatusSegmentRestoresBackgroundAfterActivityCell(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	model := NewBasicStateModel()
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+
+	segment := full.statusSegment(20)
+	want := full.activityCell() + fullScreenStatusBarStyle.Render(" Streaming")
+	if !strings.Contains(segment, want) {
+		t.Fatalf("status text does not restore the bar background after activity: %q", segment)
+	}
+}
+
+func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth = 90
+	model.ViewHeight = 14
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	model.OutputBox.AppendUserMessage(strings.Repeat("transcript line ", 16))
+	model.resize(model.ViewWidth, model.ViewHeight)
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+
+	left, center, right := fullScreenStatusColumnWidths(full.ViewWidth)
+	if left != 30 || center != 30 || right != 30 {
+		t.Fatalf("status widths = %d,%d,%d, want equal thirds", left, center, right)
+	}
+	bar := ansi.Strip(full.statusBar())
+	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || !strings.Contains(ansi.Cut(bar, left+center, full.ViewWidth), "M:Off ^E P:On ^P F1") {
+		t.Fatalf("unexpected status bar segments: %q", bar)
+	}
+	if fullScreenStatusBarStyle.GetBackground() != lipgloss.Color("#303030") {
+		t.Fatalf("status segment lacks dark-grey ANSI styling: %q", full.statusSegment(left))
+	}
+	if strings.Contains(full.statusBar(), "[7m") {
+		t.Fatalf("status bar uses inverse styling: %q", full.statusBar())
+	}
+	updated, _ := full.Update(tea.WindowSizeMsg{Width: 61, Height: 14})
+	full = updated.(FullScreenOutputStateModel)
+	updated, _ = full.Update(agentEventMsg{event: &agent.Event{Phase: agent.TurnPhaseStreamingText, Content: "resized stream"}})
+	full = updated.(FullScreenOutputStateModel)
+	left, center, right = fullScreenStatusColumnWidths(full.ViewWidth)
+	if left != 20 || center != 20 || right != 21 || ansi.StringWidth(ansi.Strip(full.statusBar())) != full.ViewWidth || !full.activityActive || full.activityColor == 0 {
+		t.Fatalf("resized streaming bar is invalid: widths=%d,%d,%d bar=%q", left, center, right, full.statusBar())
+	}
+
+	offsetBeforeHelp := full.OutputBox.Viewport.YOffset
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+	full = updated.(FullScreenOutputStateModel)
+	help := ansi.Strip(full.View())
+	if !full.HelpVisible || !strings.Contains(help, "FULL-SCREEN KEYS") || !strings.Contains(help, "Esc") || !strings.Contains(help, "q Ctrl+C") || !strings.Contains(help, "Ctrl+P") || !strings.Contains(help, "Ctrl+E") || !strings.Contains(help, "F1") || !strings.Contains(help, "Up/k Down/j") || !strings.Contains(help, "PgUp/PgDn Home/End") {
+		t.Fatalf("F1 did not open help: %q", full.View())
+	}
+	if full.OutputBox.Viewport.YOffset != offsetBeforeHelp || full.MouseMode {
+		t.Fatalf("opening help changed local output state: offset=%d mouse=%t", full.OutputBox.Viewport.YOffset, full.MouseMode)
+	}
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+	full = updated.(FullScreenOutputStateModel)
+	if full.HelpVisible {
+		t.Fatal("F1 did not close help")
+	}
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+	full = updated.(FullScreenOutputStateModel)
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	full = updated.(FullScreenOutputStateModel)
+	if full.HelpVisible {
+		t.Fatal("Esc did not close help")
+	}
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyCtrlC}, {Type: tea.KeyRunes, Runes: []rune{'q'}}} {
+		updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+		full = updated.(FullScreenOutputStateModel)
+		updated, command := full.Update(key)
+		if _, ok := updated.(BasicStateModel); !ok || command != nil {
+			t.Fatalf("%s from help = %T command:%t, want basic model and no command", key.String(), updated, command != nil)
+		}
+		full = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	}
+}
+
+func TestFullScreenOutputStatusBarFitsNarrowAndOneRowWindows(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth = 18
+	model.ViewHeight = 3
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	for _, size := range []tea.WindowSizeMsg{{Width: 18, Height: 3}, {Width: 3, Height: 1}, {Width: 0, Height: 0}} {
+		updated, _ := full.Update(size)
+		full = updated.(FullScreenOutputStateModel)
+		view := ansi.Strip(full.View())
+		if size.Width == 0 || size.Height == 0 {
+			if view != "" {
+				t.Fatalf("zero-sized view = %q, want empty", view)
+			}
+			continue
+		}
+		for row, line := range strings.Split(view, "\n") {
+			if width := ansi.StringWidth(line); width > size.Width {
+				t.Errorf("%dx%d row %d width = %d, want <= %d: %q", size.Width, size.Height, row, width, size.Width, line)
+			}
+		}
+		if size.Height == 1 && strings.Contains(view, "\n") {
+			t.Fatalf("one-row view has transcript rows: %q", view)
+		}
 	}
 }
 

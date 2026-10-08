@@ -236,6 +236,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 	case tea.KeyMsg:
 		if msg.Type == tea.KeyCtrlP {
+			g.TokenPeekVisible = !g.TokenPeekVisible
+			effect.Handled = true
+		} else if msg.Type == tea.KeyCtrlE {
 			g.MouseMode = !g.MouseMode
 			effect.Handled = true
 			if g.MouseMode {
