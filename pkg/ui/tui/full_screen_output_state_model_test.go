@@ -48,7 +48,12 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 }
 
 func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
 	model := NewBasicStateModel()
+	model.Receiving = true
 	model.Initialized = true
 	model.ViewWidth = 80
 	model.ViewHeight = 4
@@ -75,13 +80,19 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 	}})
 	full = updated.(FullScreenOutputStateModel)
 	status := ansi.Strip(full.statusBar())
-	if full.LatestToken != "\x1b[31munsafe token\x1b[0m" || !full.activityActive || full.activityColor == 0 || full.activityFrame == 0 || !strings.Contains(status, "⣽ Streaming") || strings.Contains(status, "unsafe token") {
-		t.Fatalf("streaming status/token was not retained: state=%q view=%q", full.LatestToken, full.View())
+	latestTokenRetained := full.LatestToken == "\x1b[31munsafe token\x1b[0m"
+	initialPeekFrame := full.peekFrame
+	peekFrame := strings.TrimSpace(fullScreenPeekFrames[full.peekFrame])
+	statusVisible := strings.Contains(status, peekFrame+" Streaming")
+	peekBlinking := hasANSIBlink(full.statusSegment(full.ViewWidth))
+	tokenHidden := !strings.Contains(status, "unsafe token")
+	if !latestTokenRetained || !statusVisible || peekBlinking || !tokenHidden {
+		t.Fatalf("streaming status/token peek was not retained: latest=%t status=%t blink=%t token-hidden=%t state=%q view=%q", latestTokenRetained, statusVisible, peekBlinking, tokenHidden, full.LatestToken, full.View())
 	}
 	updated, command := full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	full = updated.(FullScreenOutputStateModel)
-	if full.TokenPeekVisible || full.MouseMode || command != nil || strings.Contains(ansi.Strip(full.View()), "⣽ Streaming") {
-		t.Fatalf("Ctrl+P did not hide token peeking: visible=%t mouse=%t command:%t view=%q", full.TokenPeekVisible, full.MouseMode, command != nil, full.View())
+	if full.TokenPeekVisible || full.MouseMode || command != nil || !strings.Contains(ansi.Strip(full.statusSegment(full.ViewWidth)), "● Streaming") || !hasANSIBlink(full.statusSegment(full.ViewWidth)) {
+		t.Fatalf("Ctrl+P changed active indication: visible=%t mouse=%t command:%t view=%q", full.TokenPeekVisible, full.MouseMode, command != nil, full.View())
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	full = updated.(FullScreenOutputStateModel)
@@ -95,9 +106,123 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 	}
 	updated, _ = full.Update(agentEventMsg{event: &agent.Event{Phase: agent.TurnPhaseStreamingText, Content: "next"}})
 	full = updated.(FullScreenOutputStateModel)
-	if full.activityFrame != 2 || !strings.Contains(ansi.Strip(full.statusSegment(full.ViewWidth)), "⣻") {
-		t.Fatalf("second stream chunk did not advance Bubble Tea's Braille frame: frame=%d status=%q", full.activityFrame, full.statusSegment(full.ViewWidth))
+	peekFrame = strings.TrimSpace(fullScreenPeekFrames[full.peekFrame])
+	if full.peekFrame == initialPeekFrame || !strings.Contains(ansi.Strip(full.statusSegment(full.ViewWidth)), peekFrame+" Streaming") || hasANSIBlink(full.statusSegment(full.ViewWidth)) {
+		t.Fatalf("active phase lost peek animation: status=%q", full.statusSegment(full.ViewWidth))
 	}
+}
+
+func TestFullScreenStatusIndicatorFollowsTurnPhases(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	activePhases := []agent.TurnPhase{
+		agent.TurnPhaseConnecting,
+		agent.TurnPhaseStreamingText,
+		agent.TurnPhaseStreamingReasoning,
+		agent.TurnPhaseStreamingToolCall,
+		agent.TurnPhaseExecutingTool,
+		agent.TurnPhaseWaitingForModel,
+		agent.TurnPhaseCheckingProvider,
+		agent.TurnPhaseProviderReachable,
+		agent.TurnPhaseProviderUnavailable,
+		agent.TurnPhaseCompacting,
+	}
+	for _, phase := range activePhases {
+		model := NewBasicStateModel()
+		model.Receiving = true
+		model.TurnPhase = phase
+		model.TokenPeekVisible = false
+		full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+		indicator := full.activityCell()
+		if !strings.Contains(ansi.Strip(indicator), "●") || !hasANSIBlink(indicator) || ansi.StringWidth(indicator) != 1 {
+			t.Errorf("phase %q indicator = %q, want one-cell blinking dot", phase, indicator)
+		}
+		if !strings.Contains(ansi.Strip(full.statusSegment(30)), "●") {
+			t.Errorf("phase %q lost active indicator with peek disabled", phase)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		phase      agent.TurnPhase
+		receiving  bool
+		cancel     bool
+		sessionErr string
+		wantGlyph  string
+		wantStatus string
+		wantBlink  bool
+		wantColor  string
+	}{
+		{name: "canceling", phase: agent.TurnPhaseStreamingText, receiving: true, cancel: true, wantGlyph: "●", wantStatus: "Canceling", wantBlink: true, wantColor: "38;2;245;245;245;"},
+		{name: "stalled", phase: agent.TurnPhaseNoRecentActivity, receiving: true, wantStatus: "No activity"},
+		{name: "inactive provider diagnostic", phase: agent.TurnPhaseProviderUnavailable, wantStatus: "Waiting for model"},
+		{name: "ready", phase: agent.TurnPhaseCompleted, wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
+		{name: "compacted ready", phase: agent.TurnPhaseCompacted, wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
+		{name: "initial ready", wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
+		{name: "canceled", phase: agent.TurnPhaseCanceled, wantStatus: "Canceled"},
+		{name: "failed phase", phase: agent.TurnPhaseFailed, wantGlyph: "✕", wantStatus: "Failed", wantColor: "38;2;248;113;113;"},
+		{name: "session error wins", phase: agent.TurnPhaseStreamingText, receiving: true, sessionErr: "stream failed", wantGlyph: "✕", wantStatus: "Failed", wantColor: "38;2;248;113;113;"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			model := NewBasicStateModel()
+			model.Receiving = test.receiving
+			model.CancelRequested = test.cancel
+			model.SessionError = test.sessionErr
+			model.TurnPhase = test.phase
+			model.TokenPeekVisible = false
+			full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+			indicator := full.activityCell()
+			if ansi.Strip(indicator) != test.wantGlyph || hasANSIBlink(indicator) != test.wantBlink {
+				t.Errorf("indicator = %q, want glyph %q blink=%t", indicator, test.wantGlyph, test.wantBlink)
+			}
+			wantWidth := 0
+			if test.wantGlyph != "" {
+				wantWidth = 1
+			}
+			if width := ansi.StringWidth(indicator); width != wantWidth {
+				t.Errorf("indicator width = %d, want %d cells", width, wantWidth)
+			}
+			segment := full.statusSegment(30)
+			if !strings.Contains(ansi.Strip(segment), test.wantStatus) {
+				t.Errorf("status segment %q missing %q", ansi.Strip(segment), test.wantStatus)
+			}
+			if test.wantGlyph != "" && !strings.Contains(indicator, test.wantColor) {
+				t.Errorf("indicator %q missing expected style for %q", indicator, test.wantGlyph)
+			}
+		})
+	}
+}
+
+func TestFullScreenStatusIndicatorStopsBlinkingOnCompletion(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	model := NewBasicStateModel()
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	model.TokenPeekVisible = false
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	if !hasANSIBlink(full.activityCell()) {
+		t.Fatal("streaming indicator is not blinking before completion")
+	}
+
+	updated, _ := full.Update(agentEventMsg{event: &agent.Event{
+		Phase: agent.TurnPhaseCompleted,
+		End:   true,
+	}})
+	full = updated.(FullScreenOutputStateModel)
+	indicator := full.activityCell()
+	if full.Receiving || ansi.Strip(indicator) != "✓" || hasANSIBlink(indicator) {
+		t.Fatalf("completion did not settle indicator: receiving=%t indicator=%q", full.Receiving, indicator)
+	}
+}
+
+func hasANSIBlink(text string) bool {
+	return strings.Contains(text, "\x1b[5m") || strings.Contains(text, "\x1b[5;") || strings.Contains(text, ";5m") || strings.Contains(text, ";5;")
 }
 
 func TestFullScreenStatusSegmentRestoresBackgroundAfterActivityCell(t *testing.T) {
@@ -111,7 +236,7 @@ func TestFullScreenStatusSegmentRestoresBackgroundAfterActivityCell(t *testing.T
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 
 	segment := full.statusSegment(20)
-	want := full.activityCell() + fullScreenStatusBarStyle.Render(" Streaming")
+	want := full.activityCell() + fullScreenStatusBarStyle.Render(" ") + fullScreenStatusBarStyle.Render("Streaming")
 	if !strings.Contains(segment, want) {
 		t.Fatalf("status text does not restore the bar background after activity: %q", segment)
 	}
@@ -158,12 +283,13 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 	if strings.Contains(full.statusBar(), "[7m") {
 		t.Fatalf("status bar uses inverse styling: %q", full.statusBar())
 	}
+	full.TokenPeekVisible = false
 	updated, _ := full.Update(tea.WindowSizeMsg{Width: 61, Height: 14})
 	full = updated.(FullScreenOutputStateModel)
 	updated, _ = full.Update(agentEventMsg{event: &agent.Event{Phase: agent.TurnPhaseStreamingText, Content: "resized stream"}})
 	full = updated.(FullScreenOutputStateModel)
 	left, center, right = fullScreenStatusColumnWidths(full.ViewWidth)
-	if left != 20 || center != 20 || right != 21 || ansi.StringWidth(ansi.Strip(full.statusBar())) != full.ViewWidth || !full.activityActive || full.activityColor == 0 {
+	if left != 20 || center != 20 || right != 21 || ansi.StringWidth(ansi.Strip(full.statusBar())) != full.ViewWidth || !strings.Contains(ansi.Strip(full.statusSegment(left)), "●") || !hasANSIBlink(full.statusSegment(left)) {
 		t.Fatalf("resized streaming bar is invalid: widths=%d,%d,%d bar=%q", left, center, right, full.statusBar())
 	}
 

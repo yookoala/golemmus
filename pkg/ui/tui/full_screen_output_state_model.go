@@ -17,16 +17,16 @@ type FullScreenOutputStateModel struct {
 	GlobalState
 	OutputBox      component.OutputBoxCompModel
 	HelpVisible    bool
-	activityActive bool
-	activityFrame  int
-	activityColor  int
+	peekActive     bool
+	peekFrame      int
+	peekColorIndex int
 }
 
 func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBoxCompModel) FullScreenOutputStateModel {
 	model := FullScreenOutputStateModel{
-		GlobalState:    global,
-		OutputBox:      output,
-		activityActive: global.LatestToken != "",
+		GlobalState: global,
+		OutputBox:   output,
+		peekActive:  global.LatestToken != "",
 	}
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
@@ -56,11 +56,11 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
 		if sessionUpdate.TokenPeek != "" {
-			m.activityActive = true
-			m.activityFrame = (m.activityFrame + 1) % len(fullScreenActivityFrames)
-			m.activityColor = (m.activityColor + 1) % len(fullScreenActivityColors)
+			m.peekActive = true
+			m.peekFrame = (m.peekFrame + 1) % len(fullScreenPeekFrames)
+			m.peekColorIndex = (m.peekColorIndex + 1) % len(fullScreenPeekColors)
 		} else if previousToken != "" && m.LatestToken == "" {
-			m.activityActive = false
+			m.peekActive = false
 		}
 		if sessionUpdate.RefreshConversation {
 			m.OutputBox.Refresh()
@@ -154,10 +154,6 @@ func (m FullScreenOutputStateModel) statusBar() string {
 		fullScreenStatusColumn(rightWidth, lipgloss.Right, m.mouseHelpSegment(rightWidth))
 }
 
-var fullScreenActivityFrames = spinner.Dot.Frames
-
-var fullScreenActivityColors = []lipgloss.Color{"#2DD4BF", "#60A5FA", "#C084FC", "#FB923C"}
-
 var fullScreenStatusBarStyle = lipgloss.NewStyle().
 	Background(lipgloss.Color("#4A4A4A")).
 	Foreground(lipgloss.Color("#F5F5F5"))
@@ -165,6 +161,14 @@ var fullScreenStatusBarStyle = lipgloss.NewStyle().
 var fullScreenStatusActiveStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#F5F5F5"))
 
 var fullScreenStatusInactiveStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#9CA3AF"))
+
+var fullScreenStatusErrorStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#F87171"))
+
+var fullScreenStatusReadyStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#4ADE80"))
+
+var fullScreenPeekFrames = spinner.Dot.Frames
+
+var fullScreenPeekColors = []lipgloss.Color{"#2DD4BF", "#60A5FA", "#C084FC", "#FB923C"}
 
 func fullScreenStatusColumn(width int, alignment lipgloss.Position, content string) string {
 	if width <= 0 {
@@ -183,27 +187,78 @@ func fullScreenStatusColumnWidths(width int) (int, int, int) {
 }
 
 func (m FullScreenOutputStateModel) statusSegment(width int) string {
-	status := fullScreenTurnStatus(m.GlobalState)
-	if m.TokenPeekVisible && width >= ansi.StringWidth(status)+2 {
-		return ansi.Truncate(
-			m.activityCell()+fullScreenStatusBarStyle.Render(" "+status),
-			width,
-			"",
-		)
+	if width <= 0 {
+		return ""
 	}
-	if ansi.StringWidth(status) > width {
+	status := fullScreenTurnStatus(m.GlobalState)
+	indicator := m.activityCell()
+	prefix := indicator
+	if indicator != "" && ansi.StringWidth(prefix) < width {
+		prefix += fullScreenStatusBarStyle.Render(" ")
+	}
+	statusWidth := max(0, width-ansi.StringWidth(prefix))
+	if ansi.StringWidth(status) > statusWidth {
 		status = compactFullScreenTurnStatus(m.GlobalState)
 	}
-	return fullScreenStatusBarStyle.Render(ansi.Truncate(status, width, ""))
+	return prefix + fullScreenStatusBarStyle.Render(ansi.Truncate(status, statusWidth, ""))
 }
 
 func (m FullScreenOutputStateModel) activityCell() string {
-	color := lipgloss.Color("#6B7280")
-	if m.activityActive {
-		color = fullScreenActivityColors[m.activityColor]
+	if m.TokenPeekVisible {
+		color := lipgloss.Color("#6B7280")
+		if m.peekActive {
+			color = fullScreenPeekColors[m.peekColorIndex]
+		}
+		frame := strings.TrimSpace(fullScreenPeekFrames[m.peekFrame])
+		return fullScreenStatusBarStyle.Foreground(color).Render(frame)
 	}
-	frame := strings.TrimSpace(fullScreenActivityFrames[m.activityFrame])
-	return fullScreenStatusBarStyle.Foreground(color).Render(frame)
+	global := m.GlobalState
+	switch {
+	case global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed:
+		return fullScreenStatusErrorStyle.Render("✕")
+	case fullScreenTurnIsActive(global):
+		return fullScreenStatusActiveStyle.Blink(true).Render("●")
+	case fullScreenTurnIsReady(global):
+		return fullScreenStatusReadyStyle.Render("✓")
+	default:
+		return ""
+	}
+}
+
+func fullScreenTurnIsActive(global GlobalState) bool {
+	if !global.Receiving {
+		return false
+	}
+	if global.CancelRequested {
+		return true
+	}
+	switch global.TurnPhase {
+	case agent.TurnPhaseConnecting,
+		agent.TurnPhaseStreamingText,
+		agent.TurnPhaseStreamingReasoning,
+		agent.TurnPhaseStreamingToolCall,
+		agent.TurnPhaseExecutingTool,
+		agent.TurnPhaseWaitingForModel,
+		agent.TurnPhaseCheckingProvider,
+		agent.TurnPhaseProviderReachable,
+		agent.TurnPhaseProviderUnavailable,
+		agent.TurnPhaseCompacting:
+		return true
+	default:
+		return false
+	}
+}
+
+func fullScreenTurnIsReady(global GlobalState) bool {
+	if global.Receiving || global.CancelRequested || global.SessionError != "" {
+		return false
+	}
+	switch global.TurnPhase {
+	case "", agent.TurnPhaseCompleted, agent.TurnPhaseCompacted:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
@@ -223,6 +278,9 @@ func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
 }
 
 func compactFullScreenTurnStatus(global GlobalState) string {
+	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
+		return "Failed"
+	}
 	if global.Receiving && global.CancelRequested {
 		return "Cancel"
 	}
@@ -237,6 +295,8 @@ func compactFullScreenTurnStatus(global GlobalState) string {
 		return "Wait"
 	case agent.TurnPhaseCompacting:
 		return "Compact"
+	case agent.TurnPhaseNoRecentActivity:
+		return "No activity"
 	case agent.TurnPhaseCanceled:
 		return "Canceled"
 	case agent.TurnPhaseFailed:
@@ -326,11 +386,11 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 }
 
 func fullScreenTurnStatus(global GlobalState) string {
+	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
+		return "Failed"
+	}
 	if global.Receiving && global.CancelRequested {
 		return "Canceling"
-	}
-	if global.SessionError != "" && global.TurnPhase == agent.TurnPhaseFailed {
-		return "Failed"
 	}
 	switch global.TurnPhase {
 	case agent.TurnPhaseConnecting:
@@ -345,11 +405,18 @@ func fullScreenTurnStatus(global GlobalState) string {
 		return "Waiting for model"
 	case agent.TurnPhaseCompacting:
 		return "Compacting"
+	case agent.TurnPhaseNoRecentActivity:
+		return "No activity"
 	case agent.TurnPhaseCanceled:
 		return "Canceled"
 	case agent.TurnPhaseFailed:
 		return "Failed"
+	case agent.TurnPhaseCompleted, agent.TurnPhaseCompacted:
+		return "Ready"
 	default:
+		if global.Receiving {
+			return "Waiting for model"
+		}
 		return "Ready"
 	}
 }
