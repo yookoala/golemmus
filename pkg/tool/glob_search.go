@@ -25,7 +25,7 @@ func (t *GlobSearch) Info() llms.Tool {
 		Type: "function",
 		Function: &llms.FunctionDefinition{
 			Name:        "glob_search",
-			Description: "Searches for file paths using a glob pattern.",
+			Description: "Searches for file paths using a glob pattern. To search files in all subdirectories, use '**/filename*'.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
