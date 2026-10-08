@@ -150,6 +150,7 @@ func TestFullScreenStatusIndicatorFollowsTurnPhases(t *testing.T) {
 		receiving  bool
 		cancel     bool
 		sessionErr string
+		peek       bool
 		wantGlyph  string
 		wantStatus string
 		wantBlink  bool
@@ -160,10 +161,14 @@ func TestFullScreenStatusIndicatorFollowsTurnPhases(t *testing.T) {
 		{name: "inactive provider diagnostic", phase: agent.TurnPhaseProviderUnavailable, wantStatus: "Waiting for model"},
 		{name: "ready", phase: agent.TurnPhaseCompleted, wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
 		{name: "compacted ready", phase: agent.TurnPhaseCompacted, wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
+		{name: "ready while peeking", phase: agent.TurnPhaseCompleted, peek: true, wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
 		{name: "initial ready", wantGlyph: "✓", wantStatus: "Ready", wantColor: "38;2;73;222;128;"},
 		{name: "canceled", phase: agent.TurnPhaseCanceled, wantStatus: "Canceled"},
 		{name: "failed phase", phase: agent.TurnPhaseFailed, wantGlyph: "✕", wantStatus: "Failed", wantColor: "38;2;248;113;113;"},
+		{name: "failed while peeking", phase: agent.TurnPhaseFailed, peek: true, wantGlyph: "✕", wantStatus: "Failed", wantColor: "38;2;248;113;113;"},
 		{name: "session error wins", phase: agent.TurnPhaseStreamingText, receiving: true, sessionErr: "stream failed", wantGlyph: "✕", wantStatus: "Failed", wantColor: "38;2;248;113;113;"},
+		{name: "session error while peeking", phase: agent.TurnPhaseStreamingText, receiving: true, sessionErr: "stream failed", peek: true, wantGlyph: "✕", wantStatus: "Failed", wantColor: "38;2;248;113;113;"},
+		{name: "inactive while peeking", phase: agent.TurnPhaseNoRecentActivity, receiving: true, peek: true, wantStatus: "No activity"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -172,7 +177,10 @@ func TestFullScreenStatusIndicatorFollowsTurnPhases(t *testing.T) {
 			model.CancelRequested = test.cancel
 			model.SessionError = test.sessionErr
 			model.TurnPhase = test.phase
-			model.TokenPeekVisible = false
+			model.TokenPeekVisible = test.peek
+			if test.peek {
+				model.LatestToken = "latest token"
+			}
 			full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 			indicator := full.activityCell()
 			if ansi.Strip(indicator) != test.wantGlyph || hasANSIBlink(indicator) != test.wantBlink {
