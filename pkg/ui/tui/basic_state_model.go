@@ -398,7 +398,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		m.Sidebar.APIStatus = "Stopping current response"
 		return
 	}
-	if m.SessionError != "" && m.TurnPhase == agent.TurnPhaseFailed {
+	if m.SessionError != "" {
 		m.Sidebar.Status = "Failed"
 		m.Sidebar.APIStatus = m.SessionError
 		return

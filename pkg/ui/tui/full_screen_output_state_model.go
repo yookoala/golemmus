@@ -55,6 +55,11 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	previousToken := m.LatestToken
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
+		if sessionUpdate.RestoredConversation != nil {
+			m.Conversation = sessionUpdate.RestoredConversation
+			m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
+			m.resize(m.ViewWidth, m.ViewHeight)
+		}
 		if sessionUpdate.TokenPeek != "" {
 			m.peekActive = true
 			m.peekFrame = (m.peekFrame + 1) % len(fullScreenPeekFrames)

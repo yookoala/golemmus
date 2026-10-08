@@ -187,7 +187,7 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		}
 		options = append(options, SelectionOption{ID: session.ID, Label: session.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil})
 	}
-	a.storeSessionSelection(request.ID, state)
+	a.replaceSessionSelections(request.ID, state)
 	continuation, err := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: request.ID}).Marshal()
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
@@ -235,7 +235,8 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		correlation := uuid.NewString()
 		a.storeSessionSelection(correlation, sessionSelectionState{Directory: state.Directory, SessionIDs: map[string]struct{}{session.ID: {}}, PermittedAction: "confirm_delete"})
 		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation}).Marshal()
-		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: session.Preview, Options: []SelectionOption{{ID: session.ID, Label: "Delete", Description: session.Preview}}, Continuation: confirmation, Cancellable: true}})
+		identity := fmt.Sprintf("Session %s, last updated %s: %s", session.ID, session.UpdatedAt.Local().Format(time.DateTime), session.Preview)
+		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: identity, Options: []SelectionOption{{ID: session.ID, Label: "Delete " + session.ID, Description: identity}}, Continuation: confirmation, Cancellable: true}})
 	case "confirm_delete":
 		if state.PermittedAction != "confirm_delete" {
 			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session deletion confirmation is not permitted")
@@ -276,6 +277,13 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 
 func (a *Agent) storeSessionSelection(correlation string, state sessionSelectionState) {
 	a.sessionSelectionMu.Lock()
+	a.pendingSessionSelections[correlation] = state
+	a.sessionSelectionMu.Unlock()
+}
+
+func (a *Agent) replaceSessionSelections(correlation string, state sessionSelectionState) {
+	a.sessionSelectionMu.Lock()
+	clear(a.pendingSessionSelections)
 	a.pendingSessionSelections[correlation] = state
 	a.sessionSelectionMu.Unlock()
 }
