@@ -66,6 +66,8 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	a.lastUserIndex = 3
 	a.historyVersion++
 	a.historyMu.Unlock()
+	var mutations []HistoryMutation
+	defer a.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
 	events := runCompactionAndCollectEvents(t, a)
 	if len(events) != 3 || events[0].Phase != TurnPhaseCompacting || events[1].Phase != TurnPhaseCompacting || events[2].Phase != TurnPhaseCompacted || !events[2].End {
 		t.Fatalf("unexpected compaction events: %+v", events)
@@ -79,6 +81,10 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	}
 	if len(compactor.input.BeforeLastUser) != 2 || len(compactor.input.AfterLastUser) != 1 {
 		t.Fatalf("compactor received wrong segments: before=%d after=%d", len(compactor.input.BeforeLastUser), len(compactor.input.AfterLastUser))
+	}
+	encoded, err := a.EncodeHistory()
+	if err != nil || len(mutations) != 2 || mutations[1].Err != nil || string(mutations[1].Data) != string(encoded) {
+		t.Fatalf("compaction did not publish the replaced history: %+v, %v", mutations, err)
 	}
 }
 

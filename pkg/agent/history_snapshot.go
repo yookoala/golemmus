@@ -9,6 +9,50 @@ import (
 
 const HistorySnapshotVersion = 1
 
+type HistoryMutation struct {
+	Version uint64
+	Data    []byte
+	Err     error
+}
+
+func (a *Agent) SubscribeHistory(listener func(HistoryMutation)) func() {
+	a.historyMu.Lock()
+	if a.historySubscribers == nil {
+		a.historySubscribers = make(map[uint64]func(HistoryMutation))
+	}
+	a.nextHistorySubscriber++
+	id := a.nextHistorySubscriber
+	a.historySubscribers[id] = listener
+	data, err := EncodeHistory(a.messages, a.lastUserIndex)
+	mutation := HistoryMutation{Version: a.historyVersion, Data: data, Err: err}
+	a.historyMu.Unlock()
+	listener(mutation)
+	return func() {
+		a.historyMu.Lock()
+		delete(a.historySubscribers, id)
+		a.historyMu.Unlock()
+	}
+}
+
+func (a *Agent) historyPublicationLocked() func() {
+	if len(a.historySubscribers) == 0 {
+		return func() {}
+	}
+	data, err := EncodeHistory(a.messages, a.lastUserIndex)
+	mutation := HistoryMutation{Version: a.historyVersion, Data: data, Err: err}
+	listeners := make([]func(HistoryMutation), 0, len(a.historySubscribers))
+	for _, listener := range a.historySubscribers {
+		listeners = append(listeners, listener)
+	}
+	return func() {
+		for _, listener := range listeners {
+			copy := mutation
+			copy.Data = append([]byte(nil), mutation.Data...)
+			listener(copy)
+		}
+	}
+}
+
 type HistorySnapshot struct {
 	Version       int                      `json:"version"`
 	Messages      []historySnapshotMessage `json:"messages"`

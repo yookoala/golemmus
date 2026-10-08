@@ -136,9 +136,11 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 	m := NewBasicStateModelWithDB(database)
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
-	defer m.GlobalState.Close()
+	var finalModel tea.Model
+	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err := p.Run()
+	var err error
+	finalModel, err = p.Run()
 	return err
 }
 
@@ -155,9 +157,10 @@ func RunWithSession(initialMessage string, agentClient AgentClient, database *db
 		return err
 	}
 	m.Session = coordinator
-	defer m.GlobalState.Close()
+	var finalModel tea.Model
+	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err = p.Run()
+	finalModel, err = p.Run()
 	return err
 }
 
@@ -185,10 +188,26 @@ func RunWithRestoredSession(initialMessage string, agentClient AgentClient, data
 	if err := handoff.Wait(); err != nil {
 		return err
 	}
-	defer m.GlobalState.Close()
+	var finalModel tea.Model
+	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err = p.Run()
+	finalModel, err = p.Run()
 	return err
+}
+
+func closeFinalSessionModel(final tea.Model, fallback *GlobalState) {
+	switch model := final.(type) {
+	case BasicStateModel:
+		model.GlobalState.Close()
+	case *BasicStateModel:
+		model.GlobalState.Close()
+	case FullScreenOutputStateModel:
+		model.GlobalState.Close()
+	case *FullScreenOutputStateModel:
+		model.GlobalState.Close()
+	default:
+		fallback.Close()
+	}
 }
 
 func (m BasicStateModel) Init() tea.Cmd {
@@ -205,9 +224,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if sessionUpdate.Handled {
 		if sessionUpdate.RestoreHandoff != nil {
 			m.applySessionRestore(&sessionUpdate)
-		}
-		if sessionUpdate.RefreshConversation {
-			m.GlobalState.persistSession()
 		}
 		if sessionUpdate.RefreshConversation {
 			m.OutputBox.Refresh()
@@ -244,6 +260,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		switch msg := msg.(type) {
+		case sessionPersistenceMsg, sessionHeartbeatMsg:
+			m.updateTurnStatus(time.Now())
 		case component.InputSubmitMsg:
 			m.updateTurnStatus(time.Now())
 		case agentEventMsg:
@@ -408,6 +426,11 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.Active = m.Receiving
+	if warning := persistenceWarningText(m.SessionError); warning != "" {
+		m.Sidebar.Status = "Save warning"
+		m.Sidebar.APIStatus = warning
+		return
+	}
 	if m.stopConfirmationActive(now) {
 		m.Sidebar.Status = "Press again to stop the current response"
 		m.Sidebar.APIStatus = "Esc again within 2s"

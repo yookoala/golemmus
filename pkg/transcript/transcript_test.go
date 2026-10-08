@@ -6,6 +6,56 @@ import (
 	"testing"
 )
 
+func TestTranscriptPublishesIndependentMutationSnapshots(t *testing.T) {
+	model := New()
+	var snapshots []Snapshot
+	cancel := model.Subscribe(func(snapshot Snapshot) { snapshots = append(snapshots, snapshot) })
+	defer model.Subscribe(func(snapshot Snapshot) {
+		for index := range snapshot.Items {
+			snapshot.Items[index].Text = "changed by observer"
+			if snapshot.Items[index].Tool != nil {
+				snapshot.Items[index].Tool.Result = "changed by observer"
+			}
+		}
+	})()
+	for _, mutate := range []func() error{
+		func() error { return model.AddUserMessage("user", "turn", "prompt") },
+		func() error { return model.StartGeneration("turn", "generation") },
+		func() error { return model.StartTextRun("text", "turn", "generation", KindAssistantText) },
+		func() error { return model.AppendText("text", "partial text") },
+		func() error { return model.StartTool("tool", "turn", "generation", "call", "lookup", `{}`) },
+		func() error { return model.FinishTool("tool", "tool result", "", StateSucceeded) },
+		func() error { return model.AddNotice("notice", "turn", "notice") },
+		func() error { return model.FinishGeneration("turn", "generation", StateSucceeded) },
+		func() error { return model.FinishTurn("turn", StateSucceeded) },
+	} {
+		before := len(snapshots)
+		if err := mutate(); err != nil {
+			t.Fatal(err)
+		}
+		if len(snapshots) <= before {
+			t.Fatal("transcript mutation was not published")
+		}
+	}
+	for index, snapshot := range snapshots {
+		if err := snapshot.Validate(); err != nil {
+			t.Fatalf("snapshot %d is invalid: %v", index, err)
+		}
+	}
+	if len(snapshots[0].Items) != 0 || snapshots[5].Items[1].Text != "partial text" || snapshots[7].Items[2].Tool.Result != "tool result" {
+		t.Fatalf("earlier snapshots changed: %+v", snapshots)
+	}
+	final := snapshots[len(snapshots)-1]
+	if final.Items[0].Text != "prompt" || final.Items[1].Text != "partial text" || final.Items[2].Tool.Result != "tool result" || final.Turns[0].State != StateSucceeded {
+		t.Fatalf("observer changed transcript data: %+v", final)
+	}
+	cancel()
+	count := len(snapshots)
+	if err := model.StartTurn("next"); err != nil || len(snapshots) != count {
+		t.Fatalf("canceled observer was called: %v", err)
+	}
+}
+
 func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
 	transcript := New()
 	if err := transcript.AddUserMessage("prompt", "turn-1", "  prompt\n世界  "); err != nil {

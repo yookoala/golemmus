@@ -527,6 +527,8 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	if err != nil {
 		t.Fatalf("encode original history: %v", err)
 	}
+	var mutations []HistoryMutation
+	defer fixture.client.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
 	selection := fixture.list(t, "restore-handoff")
 	finished := make(chan struct{})
 	var handoff *SessionRestoreHandoff
@@ -552,6 +554,15 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	current, err := fixture.client.EncodeHistory()
 	if err != nil || string(current) != string(original) {
 		t.Fatalf("restore changed history before UI acknowledgment: %s, %v; want %s", current, err, original)
+	}
+	if len(mutations) != 1 || string(mutations[0].Data) != string(original) {
+		t.Fatal("restore published target history before acknowledgment")
+	}
+	if err := handoff.Commit(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(mutations) != 2 || mutations[1].Err != nil || string(mutations[1].Data) != string(targetHistory) {
+		t.Fatalf("acknowledged restore did not publish target history: %+v", mutations)
 	}
 }
 
