@@ -24,6 +24,8 @@ type sessionRuntime struct {
 	pendingInitialMessage    string
 	hasPendingInitialMessage bool
 	activityTickScheduled    bool
+	restorePending           bool
+	lastSessionHandoff       *agent.SessionRestoreHandoff
 }
 
 type SessionUpdate struct {
@@ -36,6 +38,8 @@ type SessionUpdate struct {
 	Selection            *agent.SelectionRequest
 	TokenPeek            string
 	RestoredConversation *component.ConversationModel
+	RestoredSession      *SessionCoordinator
+	RestoreHandoff       *agent.SessionRestoreHandoff
 }
 
 type promptSubmission struct {
@@ -210,6 +214,20 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			return effect
 		}
 		if msg.event.Kind == agent.EventKindCommand {
+			command := msg.event.Command
+			if command != nil && command.Name == agent.CommandSessions {
+				if command.Code == "restore_pending" {
+					g.ensureRuntime().restorePending = true
+					effect.Command = g.waitForNextEvent(msg.events)
+					return effect
+				}
+				if command.Code == "restore_failed" {
+					g.ensureRuntime().restorePending = false
+					g.SessionError = "Conversation session restore failed"
+					effect.Command = g.waitForNextEvent(msg.events)
+					return effect
+				}
+			}
 			g.handleCommandEvent(msg.event.Command)
 			effect.RefreshConversation = true
 			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
@@ -227,41 +245,28 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
-		if msg.event.Kind == agent.EventKindSession && msg.event.Session != nil {
-			conversation, restoreErr := restoreConversation(msg.event.Session.Transcript)
-			if restoreErr != nil {
-				g.SessionError = "Conversation session restore failed"
-			} else {
-				if g.Session != nil && msg.event.SessionLeaseToken != "" {
-					history, ok := g.Agent.(historySnapshotClient)
-					if !ok {
-						g.SessionError = "Conversation session restore failed"
-						effect.Command = g.waitForNextEvent(msg.events)
-						return effect
-					}
-					coordinator, coordinatorErr := AdoptRestoredSessionCoordinator(g.Database, g.Session.directory, *msg.event.Session, msg.event.SessionLeaseToken, history)
-					if coordinatorErr != nil {
-						g.SessionError = "Conversation session restore failed"
-						effect.Command = g.waitForNextEvent(msg.events)
-						return effect
-					}
-					previous := g.Session
-					g.Session = coordinator
-					_ = previous.Close()
-				}
-				g.Conversation = conversation
-				g.Receiving = false
-				g.CancelRequested = false
-				g.ActiveTurnID = ""
-				g.TurnPhase = ""
-				g.TurnDetail = ""
-				g.LastActivity = time.Time{}
-				g.LatestToken = ""
-				g.PromptDraft = ""
-				effect.RestoredConversation = conversation
-				effect.RefreshConversation = true
-			}
+		if msg.event.Kind == agent.EventKindSession {
 			effect.Command = g.waitForNextEvent(msg.events)
+			handoff := msg.event.SessionHandoff
+			if handoff != nil && handoff == g.ensureRuntime().lastSessionHandoff {
+				return effect
+			}
+			var directory string
+			if g.Session != nil {
+				directory = g.Session.directory
+			}
+			conversation, coordinator, err := prepareSessionHandoff(g.Database, directory, g.Agent, handoff)
+			if err != nil {
+				if handoff != nil {
+					handoff.Reject(err)
+				}
+				g.ensureRuntime().restorePending = false
+				g.SessionError = "Conversation session restore failed"
+				return effect
+			}
+			effect.RestoreHandoff = handoff
+			effect.RestoredConversation = conversation
+			effect.RestoredSession = coordinator
 			return effect
 		}
 		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
@@ -314,6 +319,36 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 	return effect
 }
 
+func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView func()) {
+	previous := g.Session
+	if err := effect.RestoreHandoff.Commit(func() error {
+		g.Session = effect.RestoredSession
+		g.Conversation = effect.RestoredConversation
+		g.TurnState = TurnState{}
+		g.LatestToken = ""
+		g.PromptDraft = ""
+		g.SessionError = ""
+		installView()
+		return nil
+	}); err != nil {
+		g.ensureRuntime().restorePending = false
+		g.SessionError = "Conversation session restore failed"
+		effect.RestoredConversation = nil
+		return
+	}
+	runtime := g.ensureRuntime()
+	runtime.restorePending = false
+	runtime.lastSessionHandoff = effect.RestoreHandoff
+	runtime.activityTickScheduled = false
+	if previous != nil {
+		if err := previous.Close(); err != nil {
+			slog.Warn("previous conversation lease release failed", "error", err)
+		}
+	}
+	effect.RefreshConversation = true
+	g.appendSubmission(effect, g.submitPendingInitialMessage())
+}
+
 func (g *GlobalState) requestCancellation() {
 	if !g.Receiving || g.CancelRequested {
 		return
@@ -325,6 +360,9 @@ func (g *GlobalState) requestCancellation() {
 }
 
 func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) promptSubmission {
+	if g.ensureRuntime().restorePending {
+		return promptSubmission{}
+	}
 	if strings.TrimSpace(content) == "" {
 		return promptSubmission{Attempted: true}
 	}
@@ -388,7 +426,7 @@ func (g *GlobalState) clearSessionErrorIfRecoverable() {
 
 func (g *GlobalState) submitPendingInitialMessage() promptSubmission {
 	runtime := g.ensureRuntime()
-	if runtime.initialMessageConsumed || !runtime.hasPendingInitialMessage || g.Receiving {
+	if runtime.initialMessageConsumed || !runtime.hasPendingInitialMessage || g.Receiving || runtime.restorePending {
 		return promptSubmission{}
 	}
 	submission := g.submitPrompt(runtime.pendingInitialMessage, false)

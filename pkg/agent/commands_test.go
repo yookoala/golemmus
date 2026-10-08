@@ -17,6 +17,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/transcript"
+	"gorm.io/gorm"
 )
 
 func TestParseUserInput(t *testing.T) {
@@ -441,7 +442,7 @@ type sessionCommandFixture struct {
 	events    <-chan *Event
 }
 
-func newSessionCommandFixture(t *testing.T) sessionCommandFixture {
+func newSessionCommandFixture(t *testing.T, options ...AgentOption) sessionCommandFixture {
 	t.Helper()
 	directory, err := db.CanonicalDirectory(t.TempDir())
 	if err != nil {
@@ -456,7 +457,8 @@ func newSessionCommandFixture(t *testing.T) sessionCommandFixture {
 		t.Fatalf("get SQL database: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	client := newCommandTestAgent(WithDB(database), WithSessionDirectory(directory))
+	options = append([]AgentOption{WithDB(database), WithSessionDirectory(directory)}, options...)
+	client := newCommandTestAgent(options...)
 	client.InitializeHistory()
 	history, err := client.EncodeHistory()
 	if err != nil {
@@ -504,6 +506,322 @@ func (fixture sessionCommandFixture) requestDelete(t *testing.T, selection *Sele
 	return receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
+}
+
+func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	archived := newCommandTestAgent()
+	archived.InitializeHistory()
+	archived.appendUserPrompt("saved target prompt")
+	targetHistory, err := archived.EncodeHistory()
+	if err != nil {
+		t.Fatalf("encode target history: %v", err)
+	}
+	snapshot := fixture.snapshot
+	snapshot.History = targetHistory
+	target, err := fixture.database.CreateConversationSession(fixture.directory, snapshot)
+	if err != nil {
+		t.Fatalf("create target session: %v", err)
+	}
+	original, err := fixture.client.EncodeHistory()
+	if err != nil {
+		t.Fatalf("encode original history: %v", err)
+	}
+	selection := fixture.list(t, "restore-handoff")
+	finished := make(chan struct{})
+	var handoff *SessionRestoreHandoff
+	go func() {
+		defer close(finished)
+		fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
+	}()
+	t.Cleanup(func() {
+		_ = fixture.client.Exit()
+		if handoff != nil {
+			_ = handoff.Wait()
+		}
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Error("restore handler did not stop")
+		}
+	})
+	event := receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindSession && event.Session != nil
+	})
+	handoff = event.SessionHandoff
+	current, err := fixture.client.EncodeHistory()
+	if err != nil || string(current) != string(original) {
+		t.Fatalf("restore changed history before UI acknowledgment: %s, %v; want %s", current, err, original)
+	}
+}
+
+func TestSessionRestoreRejectsBusyOperation(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "target")
+	selection := fixture.list(t, "busy-restore")
+	if !fixture.client.tryBeginCommandOperation() {
+		t.Fatal("establish active operation")
+	}
+	defer fixture.client.finishOperation()
+	rejected := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: "resume"})
+	if rejected.Status != CommandStatusRejected || rejected.Code != "busy" {
+		t.Fatalf("busy restore = %+v, want rejection", rejected)
+	}
+	if handoff, err := fixture.client.PrepareSessionRestore(target.ID); handoff != nil || !errors.Is(err, ErrSessionRestoreBusy) {
+		t.Fatalf("busy startup restore = %+v, %v", handoff, err)
+	}
+	got, err := fixture.database.GetConversationSession(target.ID, fixture.directory)
+	if err != nil || got.LeaseToken != "" {
+		t.Fatalf("busy rejection acquired a target lease: %+v, %v", got, err)
+	}
+}
+
+func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
+	for _, boundary := range []string{"acquisition", "history", "transcript", "normalization", "version", "adoption", "ownership", "expired", "directory", "context", "shutdown"} {
+		t.Run(boundary, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fixture := newSessionCommandFixture(t, WithContext(ctx))
+			previous := fixture.create(t, fixture.directory, "previous")
+			if _, err := fixture.database.LeaseConversationSession(previous.ID, fixture.directory, "previous-owner", time.Hour); err != nil {
+				t.Fatalf("lease previous session: %v", err)
+			}
+			original, err := fixture.client.EncodeHistory()
+			if err != nil {
+				t.Fatalf("encode original history: %v", err)
+			}
+			target := fixture.create(t, fixture.directory, "target")
+			changes := make(map[string]any)
+			switch boundary {
+			case "acquisition":
+				if _, err := fixture.database.LeaseConversationSession(target.ID, fixture.directory, "other-owner", time.Hour); err != nil {
+					t.Fatalf("lease competing target: %v", err)
+				}
+			case "history", "transcript":
+				changes[boundary] = []byte("corrupt")
+			case "normalization":
+				changes["transcript"] = []byte("{}")
+			case "version":
+				changes["version"] = db.ConversationSessionVersion + 1
+			}
+			if len(changes) != 0 {
+				if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumns(changes).Error; err != nil {
+					t.Fatalf("inject preparation failure: %v", err)
+				}
+			}
+			handoff, restoreErr := fixture.client.PrepareSessionRestore(target.ID)
+			if handoff != nil {
+				t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
+				install := func() error { return nil }
+				switch boundary {
+				case "adoption":
+					install = func() error { return errors.New("injected adoption failure") }
+				case "ownership":
+					if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("lease_token", "other-owner").Error; err != nil {
+						t.Fatalf("replace target lease: %v", err)
+					}
+				case "expired":
+					if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
+						t.Fatalf("expire target lease: %v", err)
+					}
+				case "directory":
+					if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("directory", t.TempDir()).Error; err != nil {
+						t.Fatalf("move target session: %v", err)
+					}
+				case "context":
+					cancel()
+				case "shutdown":
+					_ = fixture.client.Exit()
+				default:
+					t.Fatal("invalid aggregate was prepared successfully")
+				}
+				restoreErr = handoff.Commit(install)
+				if err := handoff.Wait(); err == nil {
+					t.Fatal("failed handoff was acknowledged successfully")
+				}
+			}
+			if restoreErr == nil {
+				t.Fatal("injected restore failure was accepted")
+			}
+			current, err := fixture.client.EncodeHistory()
+			if err != nil || string(current) != string(original) {
+				t.Fatalf("failed restore changed original history: %s, %v", current, err)
+			}
+			old, err := fixture.database.GetConversationSession(previous.ID, fixture.directory)
+			if err != nil || old.LeaseToken != "previous-owner" {
+				t.Fatalf("failed restore released previous lease: %+v, %v", old, err)
+			}
+			var got db.ConversationSession
+			if err := fixture.database.Where("id = ?", target.ID).First(&got).Error; err != nil {
+				t.Fatalf("get target after failure: %v", err)
+			}
+			expectedOwner := ""
+			if boundary == "acquisition" || boundary == "ownership" {
+				expectedOwner = "other-owner"
+			}
+			if got.LeaseToken != expectedOwner {
+				t.Fatalf("target owner after failure = %q, want %q", got.LeaseToken, expectedOwner)
+			}
+			if !fixture.client.tryBeginCommandOperation() {
+				t.Fatal("failed restore retained idle-operation boundary")
+			}
+			fixture.client.finishOperation()
+		})
+	}
+}
+
+func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "listed snapshot")
+	selection := fixture.list(t, "acquired-restore")
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "acquired system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "acquired prompt"),
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "partial response"}, llms.ToolCall{ID: "saved-tool", Type: "function", FunctionCall: &llms.FunctionCall{Name: "must-not-restart", Arguments: "{}"}}}},
+	}
+	history, err := EncodeHistory(messages, 1)
+	if err != nil {
+		t.Fatalf("encode acquired history: %v", err)
+	}
+	partial := transcript.New()
+	if err := partial.AddUserMessage("saved-user", "saved-turn", "acquired prompt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := partial.StartGeneration("saved-turn", "saved-generation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := partial.StartTextRun("saved-text", "saved-turn", "saved-generation", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := partial.AppendText("saved-text", "partial acquired text"); err != nil {
+		t.Fatal(err)
+	}
+	transcriptData, err := json.Marshal(partial.Snapshot())
+	if err != nil {
+		t.Fatalf("encode acquired transcript: %v", err)
+	}
+	queries := 0
+	if err := fixture.database.Callback().Query().Before("gorm:query").Register("test:replace_acquired_aggregate", func(tx *gorm.DB) {
+		if tx.Statement.Table != "conversation_sessions" {
+			return
+		}
+		queries++
+		if queries == 2 {
+			if err := tx.Session(&gorm.Session{NewDB: true}).Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumns(map[string]any{"history": history, "transcript": transcriptData, "preview": "acquired snapshot"}).Error; err != nil {
+				tx.AddError(err)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("register acquisition barrier: %v", err)
+	}
+	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
+	event := receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindSession && event.SessionHandoff != nil
+	})
+	handoff := event.SessionHandoff
+	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
+	if fixture.client.tryBeginCommandOperation() {
+		fixture.client.finishOperation()
+		t.Fatal("restore released idle boundary before acknowledgment")
+	}
+	acquired := handoff.Session()
+	if string(acquired.History) != string(history) || acquired.Preview != "acquired snapshot" {
+		t.Fatalf("restore prepared listing instead of acquired aggregate: %+v", acquired)
+	}
+	normalized := handoff.Transcript()
+	if normalized.Turns[0].State != transcript.StateIncomplete || normalized.Generations[0].State != transcript.StateIncomplete || len(normalized.Items) != 3 || normalized.Items[2].Text != "[Session interrupted]" {
+		t.Fatalf("acquired transcript was not normalized: %+v", normalized)
+	}
+	if err := handoff.Commit(func() error {
+		if fixture.client.tryBeginCommandOperation() {
+			fixture.client.finishOperation()
+			t.Error("idle boundary released during adoption")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("commit acquired aggregate: %v", err)
+	}
+	if err := handoff.Wait(); err != nil {
+		t.Fatalf("wait for acquired handoff: %v", err)
+	}
+	current, err := fixture.client.EncodeHistory()
+	if err != nil || string(current) != string(history) {
+		t.Fatalf("history installed from wrong aggregate: %s, %v", current, err)
+	}
+	completed := receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.Status == CommandStatusSucceeded
+	})
+	if completed.Command.RequestID != selection.CommandID {
+		t.Fatalf("acknowledged wrong restore request: %+v", completed.Command)
+	}
+	if err := handoff.Commit(func() error { t.Error("replayed handoff called installer"); return nil }); err == nil {
+		t.Fatal("replayed restore handoff was accepted")
+	}
+	if !fixture.client.tryBeginCommandOperation() {
+		t.Fatal("successful restore retained idle boundary")
+	}
+	fixture.client.finishOperation()
+}
+
+func TestSessionRestoreDoesNotRestartSavedProviderOrToolWork(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	history, err := EncodeHistory([]llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "saved system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "saved prompt"),
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "partial saved response"}, llms.ToolCall{ID: "unfinished-tool", Type: "function", FunctionCall: &llms.FunctionCall{Name: "must-not-restart", Arguments: "{}"}}}},
+	}, 1)
+	if err != nil {
+		t.Fatalf("encode unfinished history: %v", err)
+	}
+	snapshot := fixture.snapshot
+	snapshot.History = history
+	target, err := fixture.database.CreateConversationSession(fixture.directory, snapshot)
+	if err != nil {
+		t.Fatalf("create unfinished target: %v", err)
+	}
+	handoff, err := fixture.client.PrepareSessionRestore(target.ID)
+	if err != nil {
+		t.Fatalf("prepare unfinished target: %v", err)
+	}
+	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
+	if err := handoff.Commit(func() error { return nil }); err != nil {
+		t.Fatalf("commit unfinished target: %v", err)
+	}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		fixture.client.Run()
+	}()
+	t.Cleanup(func() {
+		fixture.client.Terminate()
+		_ = fixture.client.Exit()
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Error("restored agent did not stop")
+		}
+	})
+	if err := fixture.client.Send(&Request{Kind: RequestKindCommand, ID: "restored-startup-barrier", Command: &UserCommand{Name: CommandSessions}}); err != nil {
+		t.Fatalf("send startup barrier: %v", err)
+	}
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case event := <-fixture.events:
+			if event.Kind == EventKindTurn || event.ToolCall != nil || event.GenerationState != "" {
+				t.Fatalf("saved work restarted after restore: %+v", event)
+			}
+			if event.Kind == EventKindSelection {
+				current, err := fixture.client.EncodeHistory()
+				if err != nil || string(current) != string(history) {
+					t.Fatalf("startup mutated saved history: %s, %v", current, err)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("restored agent did not process the startup barrier")
+		}
+	}
 }
 
 func TestSessionSelectionReplacementRejectsReusedCorrelation(t *testing.T) {
