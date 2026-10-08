@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 )
 
 type ItemID string
@@ -413,6 +414,49 @@ func Restore(snapshot Snapshot) (*Transcript, error) {
 		transcript.appendItem(cloneItem(item))
 	}
 	return transcript, nil
+}
+
+func NormalizeInterrupted(snapshot Snapshot) (Snapshot, error) {
+	if err := snapshot.Validate(); err != nil {
+		return Snapshot{}, err
+	}
+	interrupted := false
+	var noticeTurnID TurnID
+	for turnIndex := range snapshot.Turns {
+		if snapshot.Turns[turnIndex].State == StateRunning {
+			interrupted = true
+			noticeTurnID = snapshot.Turns[turnIndex].ID
+			snapshot.Turns[turnIndex].State = StateIncomplete
+		}
+	}
+	for generationIndex := range snapshot.Generations {
+		if snapshot.Generations[generationIndex].State == StateRunning {
+			snapshot.Generations[generationIndex].State = StateIncomplete
+		}
+	}
+	for itemIndex := range snapshot.Items {
+		item := &snapshot.Items[itemIndex]
+		if item.State == StateRunning || item.State == StateStreaming {
+			item.State = StateIncomplete
+		}
+	}
+	if interrupted {
+		itemID := ItemID("session-interrupted")
+		for index := 1; containsItemID(snapshot.Items, itemID); index++ {
+			itemID = ItemID("session-interrupted-" + strconv.Itoa(index))
+		}
+		snapshot.Items = append(snapshot.Items, Item{ID: itemID, TurnID: noticeTurnID, Kind: KindNotice, State: StateIncomplete, Text: "[Session interrupted]"})
+	}
+	return snapshot, snapshot.Validate()
+}
+
+func containsItemID(items []Item, itemID ItemID) bool {
+	for _, item := range items {
+		if item.ID == itemID {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *Transcript) validateNewIDs(itemID ItemID, turnID TurnID) error {
