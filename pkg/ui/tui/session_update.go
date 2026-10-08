@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/google/uuid"
@@ -78,6 +79,12 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 }
 
 func (g *GlobalState) Close() {
+	if g.Session != nil {
+		if err := g.Session.Save(g.Conversation); err != nil {
+			g.SessionError = "Conversation autosave failed"
+		}
+		_ = g.Session.Close()
+	}
 	if g.runtime != nil && g.runtime.cancelSubscription != nil {
 		g.runtime.cancelSubscription()
 		g.runtime.cancelSubscription = nil
@@ -100,6 +107,12 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.ActivityTick = true
 			effect.Command = g.ensureActivityTick()
 		}
+	case sessionHeartbeatMsg:
+		effect.Handled = true
+		if err := g.Session.Heartbeat(); err != nil {
+			g.SessionError = "Conversation session lease renewal failed"
+		}
+		effect.Command = sessionHeartbeat()
 	case initialPromptMsg:
 		effect.Handled = true
 		runtime := g.ensureRuntime()
@@ -354,6 +367,10 @@ func (g *GlobalState) ensureActivityTick() tea.Cmd {
 	}
 	runtime.activityTickScheduled = true
 	return activityTick()
+}
+
+func sessionHeartbeat() tea.Cmd {
+	return tea.Tick(sessionLeaseTTL/3, func(now time.Time) tea.Msg { return sessionHeartbeatMsg(now) })
 }
 
 func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {

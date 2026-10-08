@@ -9,8 +9,9 @@ import (
 type CommandName string
 
 const (
-	CommandModel   CommandName = "model"
-	CommandCompact CommandName = "compact"
+	CommandModel    CommandName = "model"
+	CommandCompact  CommandName = "compact"
+	CommandSessions CommandName = "sessions"
 )
 
 const CommandContinuationVersion = 1
@@ -124,6 +125,10 @@ func ParseUserInput(input string) (ParsedUserInput, error) {
 	case CommandCompact:
 		if len(fields) != 1 {
 			return ParsedUserInput{}, fmt.Errorf("usage: /compact")
+		}
+	case CommandSessions:
+		if len(fields) != 1 {
+			return ParsedUserInput{}, fmt.Errorf("usage: /sessions")
 		}
 	default:
 		return ParsedUserInput{}, fmt.Errorf("unknown command %q", fields[0])

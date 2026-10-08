@@ -802,6 +802,19 @@ func (a *Agent) EncodeHistory() ([]byte, error) {
 	return EncodeHistory(messages, lastUserIndex)
 }
 
+func (a *Agent) InitializeHistory() {
+	a.historyMu.Lock()
+	defer a.historyMu.Unlock()
+	if len(a.messages) != 0 {
+		return
+	}
+	a.messages = []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
+	}
+	a.lastUserIndex = -1
+	a.historyVersion++
+}
+
 func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
 	a.historyMu.RLock()
 	defer a.historyMu.RUnlock()
@@ -831,15 +844,7 @@ func (a *Agent) Run() {
 	// so it can respect SwitchActiveModel.
 
 	// Start fresh only when restoration has not already supplied a history.
-	a.historyMu.Lock()
-	if len(a.messages) == 0 {
-		a.messages = []llms.MessageContent{
-			llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
-		}
-		a.lastUserIndex = -1
-		a.historyVersion++
-	}
-	a.historyMu.Unlock()
+	a.InitializeHistory()
 	go a.runCommandLoop()
 
 	// The main loop for passing user input to the LLM and

@@ -52,6 +52,9 @@ type GlobalState struct {
 	// Conversation stores transcript data and event-assembly state across views.
 	Conversation *component.ConversationModel
 
+	// Session persists conversation state for normal interactive TUI runs.
+	Session *SessionCoordinator
+
 	// TurnState contains progress data for the currently active agent turn.
 	TurnState
 

@@ -72,6 +72,7 @@ type promptHistoryRecordMsg struct {
 }
 
 type activityTickMsg time.Time
+type sessionHeartbeatMsg time.Time
 
 func NewBasicStateModel(initialMessage ...string) BasicStateModel {
 	return NewBasicStateModelWithDB(nil, initialMessage...)
@@ -141,15 +142,65 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 	return err
 }
 
+func RunWithSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string) error {
+	m := NewBasicStateModelWithDB(database)
+	m.Agent = agentClient
+	m.InitialMessage = initialMessage
+	history, ok := agentClient.(historySnapshotClient)
+	if !ok {
+		return errors.New("agent client does not support session history snapshots")
+	}
+	coordinator, err := NewSessionCoordinator(database, directory, history, m.Conversation)
+	if err != nil {
+		return err
+	}
+	m.Session = coordinator
+	defer m.GlobalState.Close()
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	_, err = p.Run()
+	return err
+}
+
+func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string, session db.ConversationSession) error {
+	history, ok := agentClient.(historySnapshotClient)
+	if !ok {
+		return errors.New("agent client does not support session history snapshots")
+	}
+	conversation, err := restoreConversation(session.Transcript)
+	if err != nil {
+		return err
+	}
+	m := NewBasicStateModelWithDB(database)
+	m.Agent = agentClient
+	m.InitialMessage = initialMessage
+	m.Conversation = conversation
+	m.OutputBox = component.NewOutputBoxModelWithConversation(conversation)
+	coordinator, err := RestoreSessionCoordinator(database, directory, session, history)
+	if err != nil {
+		return err
+	}
+	m.Session = coordinator
+	defer m.GlobalState.Close()
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	_, err = p.Run()
+	return err
+}
+
 func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
 	cmds = append(cmds, m.GlobalState.InitCommands()...)
+	if m.Session != nil {
+		cmds = append(cmds, sessionHeartbeat())
+	}
 	return tea.Batch(cmds...)
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
+		if sessionUpdate.RefreshConversation {
+			m.persistSession()
+		}
 		if sessionUpdate.RefreshConversation {
 			m.OutputBox.Refresh()
 		}
@@ -320,6 +371,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *BasicStateModel) persistSession() {
+	if m.Session == nil {
+		return
+	}
+	if err := m.Session.Save(m.Conversation); err != nil {
+		m.SessionError = "Conversation autosave failed"
+		m.Conversation.AppendError(err)
+	}
 }
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {

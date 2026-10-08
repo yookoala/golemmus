@@ -3,6 +3,8 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -126,9 +128,61 @@ func (a *Agent) handleUserCommand(request *Request) {
 		a.handleCompactCommand(request)
 	case CommandModel:
 		a.handleModelCommand(request)
+	case CommandSessions:
+		a.handleSessionsCommand(request)
 	default:
 		a.emitCommandEvent(request, CommandStatusRejected, "unknown_command", fmt.Sprintf("unknown command %q", command.Name))
 	}
+}
+
+type sessionSelectionState struct {
+	Directory  string   `json:"directory"`
+	SessionIDs []string `json:"session_ids"`
+}
+
+func (a *Agent) handleSessionsCommand(request *Request) {
+	if len(request.Command.Arguments) != 0 || len(request.Command.Continuation) != 0 || request.Command.Result != nil {
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /sessions")
+		return
+	}
+	if a.db == nil {
+		a.emitCommandEvent(request, CommandStatusFailed, "sessions_unavailable", "conversation storage is unavailable")
+		return
+	}
+	directory, err := os.Getwd()
+	if err != nil {
+		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", err.Error())
+		return
+	}
+	sessions, err := a.db.ListConversationSessions(directory)
+	if err != nil {
+		a.emitCommandEvent(request, CommandStatusFailed, "sessions_error", err.Error())
+		return
+	}
+	now := time.Now()
+	state := sessionSelectionState{Directory: directory, SessionIDs: make([]string, 0, len(sessions))}
+	options := make([]SelectionOption, 0, len(sessions))
+	for _, session := range sessions {
+		state.SessionIDs = append(state.SessionIDs, session.ID)
+		live := session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(now)
+		description := session.Preview
+		if live {
+			description += " (active session)"
+		}
+		options = append(options, SelectionOption{ID: session.ID, Label: session.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: live})
+	}
+	stateJSON, err := json.Marshal(state)
+	if err != nil {
+		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
+		return
+	}
+	continuation, err := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: request.ID, State: stateJSON}).Marshal()
+	if err != nil {
+		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
+		return
+	}
+	a.emitCommandEvent(request, CommandStatusAccepted, "selection_required", "choose a conversation session")
+	a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "session_manager", CommandID: request.ID, Title: "Conversation sessions", Options: options, Continuation: continuation, Cancellable: true}})
 }
 
 func (a *Agent) handleCompactCommand(request *Request) {
