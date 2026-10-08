@@ -34,11 +34,11 @@ func main() {
 	}
 
 	var systemPrompt string
-	var syntheticStream bool
-	var syntheticSeed int64
-	var syntheticInterval time.Duration
-	var syntheticMinParagraphs int
-	var syntheticMaxParagraphs int
+	var simStream bool
+	var simSeed int64
+	var simInterval time.Duration
+	var simMinParagraphs int
+	var simMaxParagraphs int
 	var tuiCmd = &cobra.Command{
 		Use:   "tui [message]",
 		Short: "Start the conversation agent TUI",
@@ -48,21 +48,21 @@ func main() {
 			if len(args) > 0 {
 				firstMessage = strings.Join(args, " ")
 			}
-			runTUICommandWithMode(firstMessage, systemPrompt, syntheticStream, syntheticSeed, syntheticInterval, syntheticMinParagraphs, syntheticMaxParagraphs)
+			runTUICommandWithMode(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs)
 		},
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			if !syntheticStream {
+			if !simStream {
 				return nil
 			}
-			return validateSyntheticParagraphLimits(syntheticMinParagraphs, syntheticMaxParagraphs)
+			return validateSimParagraphLimits(simMinParagraphs, simMaxParagraphs)
 		},
 	}
 	tuiCmd.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
-	tuiCmd.Flags().BoolVar(&syntheticStream, "synthetic-stream", false, "Stream deterministic synthetic words without an AI provider")
-	tuiCmd.Flags().Int64Var(&syntheticSeed, "synthetic-seed", tui.DefaultSyntheticSeed, "Seed for synthetic stream output")
-	tuiCmd.Flags().DurationVar(&syntheticInterval, "synthetic-interval", tui.DefaultSyntheticInterval, "Delay between synthetic stream chunks")
-	tuiCmd.Flags().IntVar(&syntheticMinParagraphs, "synthetic-min-paragraphs", tui.DefaultSyntheticMinParagraphs, "Minimum paragraphs per synthetic response")
-	tuiCmd.Flags().IntVar(&syntheticMaxParagraphs, "synthetic-max-paragraphs", tui.DefaultSyntheticMaxParagraphs, "Maximum paragraphs per synthetic response")
+	tuiCmd.Flags().BoolVar(&simStream, "sim-stream", false, "Run a deterministic simulation stream without an AI provider")
+	tuiCmd.Flags().Int64Var(&simSeed, "sim-seed", tui.DefaultSimSeed, "Seed for simulation output")
+	tuiCmd.Flags().DurationVar(&simInterval, "sim-interval", tui.DefaultSimInterval, "Delay between simulation chunks")
+	tuiCmd.Flags().IntVar(&simMinParagraphs, "sim-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
+	tuiCmd.Flags().IntVar(&simMaxParagraphs, "sim-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
 
 	var configCmd = &cobra.Command{
 		Use:   "config",
@@ -100,34 +100,34 @@ func configureFileLogger() (*os.File, error) {
 }
 
 func runTUICommand(firstMessage, systemPrompt string) {
-	runTUICommandWithMode(firstMessage, systemPrompt, false, 0, 0, tui.DefaultSyntheticMinParagraphs, tui.DefaultSyntheticMaxParagraphs)
+	runTUICommandWithMode(firstMessage, systemPrompt, false, 0, 0, tui.DefaultSimMinParagraphs, tui.DefaultSimMaxParagraphs)
 }
 
-func validateSyntheticParagraphLimits(minimum, maximum int) error {
+func validateSimParagraphLimits(minimum, maximum int) error {
 	if minimum < 1 {
-		return fmt.Errorf("--synthetic-min-paragraphs must be at least 1")
+		return fmt.Errorf("--sim-min-paragraphs must be at least 1")
 	}
 	if maximum < minimum {
-		return fmt.Errorf("--synthetic-max-paragraphs must be greater than or equal to --synthetic-min-paragraphs")
+		return fmt.Errorf("--sim-max-paragraphs must be greater than or equal to --sim-min-paragraphs")
 	}
 	return nil
 }
 
-func runTUICommandWithMode(firstMessage, systemPrompt string, syntheticStream bool, syntheticSeed int64, syntheticInterval time.Duration, syntheticMinParagraphs, syntheticMaxParagraphs int) {
-	runTUICommandWithRunner(firstMessage, systemPrompt, syntheticStream, syntheticSeed, syntheticInterval, syntheticMinParagraphs, syntheticMaxParagraphs, tui.Run)
+func runTUICommandWithMode(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int) {
+	runTUICommandWithRunner(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run)
 }
 
-func runTUICommandWithRunner(firstMessage, systemPrompt string, syntheticStream bool, syntheticSeed int64, syntheticInterval time.Duration, syntheticMinParagraphs, syntheticMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
-	if syntheticStream {
+func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
+	if simStream {
 		prompt := firstMessage
 		if prompt == "" {
-			prompt = "synthetic stream"
+			prompt = "simulation stream"
 		}
-		client := tui.NewSyntheticAgentClient(tui.SyntheticAgentConfig{
-			Seed:          syntheticSeed,
-			Interval:      syntheticInterval,
-			MinParagraphs: syntheticMinParagraphs,
-			MaxParagraphs: syntheticMaxParagraphs,
+		client := tui.NewSimAgentClient(tui.SimAgentConfig{
+			Seed:          simSeed,
+			Interval:      simInterval,
+			MinParagraphs: simMinParagraphs,
+			MaxParagraphs: simMaxParagraphs,
 		})
 		if err := runTUI(prompt, client); err != nil {
 			slog.Error("TUI failed", "error", err)

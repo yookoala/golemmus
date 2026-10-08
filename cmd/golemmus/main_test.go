@@ -15,33 +15,33 @@ import (
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
-func TestSyntheticTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
+func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	called := false
 	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, 10, 20, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
 		called = true
-		if prompt != "synthetic stream" {
-			t.Errorf("synthetic prompt = %q, want default harness prompt", prompt)
+		if prompt != "simulation stream" {
+			t.Errorf("simulation prompt = %q, want default harness prompt", prompt)
 		}
-		if _, ok := client.(*tui.SyntheticAgentClient); !ok {
-			t.Errorf("client type = %T, want synthetic client", client)
+		if _, ok := client.(*tui.SimAgentClient); !ok {
+			t.Errorf("client type = %T, want simulation client", client)
 		}
 		if len(databases) != 0 {
-			t.Errorf("synthetic startup received %d databases, want none", len(databases))
+			t.Errorf("simulation startup received %d databases, want none", len(databases))
 		}
 		return nil
 	})
 	if !called {
-		t.Fatal("synthetic startup did not invoke TUI runner")
+		t.Fatal("simulation startup did not invoke TUI runner")
 	}
 	databasePath := filepath.Join(home, ".local", "share", "golemmus", "golemmus.db")
 	if _, err := os.Stat(databasePath); !os.IsNotExist(err) {
-		t.Fatalf("synthetic startup created a database: err=%v", err)
+		t.Fatalf("simulation startup created a database: err=%v", err)
 	}
 }
 
-func TestValidateSyntheticParagraphLimits(t *testing.T) {
+func TestValidateSimParagraphLimits(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		minimum   int
@@ -54,7 +54,7 @@ func TestValidateSyntheticParagraphLimits(t *testing.T) {
 		{name: "maximum below minimum", minimum: 10, maximum: 9, wantError: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			err := validateSyntheticParagraphLimits(test.minimum, test.maximum)
+			err := validateSimParagraphLimits(test.minimum, test.maximum)
 			if (err != nil) != test.wantError {
 				t.Fatalf("validation error = %v, wantError %t", err, test.wantError)
 			}
