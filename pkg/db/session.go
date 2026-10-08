@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	ErrSessionNotFound = errors.New("conversation session not found")
-	ErrSessionLeased   = errors.New("conversation session is currently leased")
+	ErrSessionNotFound      = errors.New("conversation session not found")
+	ErrSessionLeased        = errors.New("conversation session is currently leased")
+	ErrSessionOwnershipLost = errors.New("conversation session lease ownership lost")
 )
 
 const ConversationSessionVersion = 1
@@ -78,21 +79,27 @@ func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapsh
 	return session, nil
 }
 
-func (db *DB) SaveConversationSession(id string, snapshot SessionSnapshot) error {
+func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSnapshot) error {
 	if err := validateSessionSnapshot(snapshot); err != nil {
 		return err
 	}
-	result := db.Model(&ConversationSession{}).Where("id = ?", id).Updates(map[string]any{
-		"history":    append([]byte(nil), snapshot.History...),
-		"transcript": append([]byte(nil), snapshot.Transcript...),
-		"preview":    snapshot.Preview,
-		"version":    ConversationSessionVersion,
-	})
+	if leaseToken == "" {
+		return ErrSessionOwnershipLost
+	}
+	now := time.Now()
+	result := db.Model(&ConversationSession{}).
+		Where("id = ? AND lease_token = ? AND lease_expires_at > ?", id, leaseToken, now).
+		Updates(map[string]any{
+			"history":    append([]byte(nil), snapshot.History...),
+			"transcript": append([]byte(nil), snapshot.Transcript...),
+			"preview":    snapshot.Preview,
+			"version":    ConversationSessionVersion,
+		})
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return ErrSessionNotFound
+		return sessionOwnershipError(db, id)
 	}
 	return nil
 }
@@ -173,13 +180,16 @@ func (db *DB) RenewConversationSessionLease(id, leaseToken string, ttl time.Dura
 	if leaseToken == "" || ttl <= 0 {
 		return errors.New("lease token and positive TTL are required")
 	}
-	expiresAt := time.Now().Add(ttl)
-	result := db.Model(&ConversationSession{}).Where("id = ? AND lease_token = ?", id, leaseToken).Updates(map[string]any{"lease_expires_at": expiresAt})
+	now := time.Now()
+	expiresAt := now.Add(ttl)
+	result := db.Model(&ConversationSession{}).
+		Where("id = ? AND lease_token = ? AND lease_expires_at > ?", id, leaseToken, now).
+		Updates(map[string]any{"lease_expires_at": expiresAt})
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return ErrSessionNotFound
+		return sessionOwnershipError(db, id)
 	}
 	return nil
 }
@@ -223,16 +233,21 @@ func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (in
 	if from == to {
 		return 0, errors.New("source and destination directories must differ")
 	}
-	now := time.Now()
-	var liveCount int64
-	if err := db.Model(&ConversationSession{}).Where("directory = ? AND lease_token <> '' AND lease_expires_at > ?", from, now).Count(&liveCount).Error; err != nil {
-		return 0, err
-	}
-	if liveCount > 0 {
-		return 0, ErrSessionLeased
-	}
-	result := db.Model(&ConversationSession{}).Where("directory = ?", from).Update("directory", to)
-	return result.RowsAffected, result.Error
+	var moved int64
+	err = db.Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		var liveCount int64
+		if err := tx.Model(&ConversationSession{}).Where("directory = ? AND lease_token <> '' AND lease_expires_at > ?", from, now).Count(&liveCount).Error; err != nil {
+			return err
+		}
+		if liveCount > 0 {
+			return ErrSessionLeased
+		}
+		result := tx.Model(&ConversationSession{}).Where("directory = ?", from).Update("directory", to)
+		moved = result.RowsAffected
+		return result.Error
+	})
+	return moved, err
 }
 
 func (db *DB) FindNewestAvailableConversationSession(directory string) (ConversationSession, error) {
@@ -254,4 +269,15 @@ func validateSessionSnapshot(snapshot SessionSnapshot) error {
 		return errors.New("session history and transcript are required")
 	}
 	return nil
+}
+
+func sessionOwnershipError(db *DB, id string) error {
+	var count int64
+	if err := db.Model(&ConversationSession{}).Where("id = ?", id).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrSessionNotFound
+	}
+	return ErrSessionOwnershipLost
 }

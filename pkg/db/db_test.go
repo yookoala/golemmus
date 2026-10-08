@@ -173,6 +173,9 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	if _, err := database.CreateConversationSession(otherDirectory, SessionSnapshot{History: []byte("other history"), Transcript: []byte("other transcript"), Preview: "other"}); err != nil {
 		t.Fatalf("create other session: %v", err)
 	}
+	if _, err := database.LeaseConversationSession(first.ID, directory, "owner", time.Hour); err != nil {
+		t.Fatalf("lease first session: %v", err)
+	}
 	if err := database.Model(&ConversationSession{}).Where("id IN ?", []string{first.ID, second.ID}).Update("updated_at", "2026-10-04 12:00:00").Error; err != nil {
 		t.Fatalf("set equal timestamps: %v", err)
 	}
@@ -186,12 +189,42 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	if len(sessions) != 2 || sessions[0].ID != expectedIDs[0] || sessions[1].ID != expectedIDs[1] {
 		t.Fatalf("sessions = %#v, want descending IDs for equal timestamps", sessions)
 	}
-	if err := database.SaveConversationSession(first.ID, SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
+	if err := database.SaveConversationSession(first.ID, "owner", SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
 	got, err := database.GetConversationSession(first.ID, directory)
 	if err != nil || string(got.History) != "changed history" || got.Preview != "changed" {
 		t.Fatalf("get saved session = %#v, err = %v", got, err)
+	}
+}
+
+func TestConversationSessionExpiredOwnerCannotSaveOrRenew(t *testing.T) {
+	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	directory := t.TempDir()
+	session, err := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "original"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := database.LeaseConversationSession(session.ID, directory, "stale-owner", time.Millisecond); err != nil {
+		t.Fatalf("lease session: %v", err)
+	}
+	if err := database.Model(&ConversationSession{}).Where("id = ?", session.ID).Update("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	if _, err := database.LeaseConversationSession(session.ID, directory, "new-owner", time.Hour); err != nil {
+		t.Fatalf("acquire replacement lease: %v", err)
+	}
+	if err := database.SaveConversationSession(session.ID, "stale-owner", SessionSnapshot{History: []byte("stale"), Transcript: []byte("stale"), Preview: "stale"}); !errors.Is(err, ErrSessionOwnershipLost) {
+		t.Fatalf("stale save error = %v, want ErrSessionOwnershipLost", err)
+	}
+	if err := database.RenewConversationSessionLease(session.ID, "stale-owner", time.Hour); !errors.Is(err, ErrSessionOwnershipLost) {
+		t.Fatalf("stale renewal error = %v, want ErrSessionOwnershipLost", err)
+	}
+	if err := database.SaveConversationSession(session.ID, "new-owner", SessionSnapshot{History: []byte("fresh"), Transcript: []byte("fresh"), Preview: "fresh"}); err != nil {
+		t.Fatalf("new owner save: %v", err)
 	}
 }
 

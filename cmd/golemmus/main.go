@@ -285,13 +285,20 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 	}
 	var restored *db.ConversationSession
 	if resume {
-		session, resumeErr := database.FindNewestAvailableConversationSession(directory)
-		if resumeErr != nil {
+		sessions, resumeErr := database.ListConversationSessions(directory)
+		if resumeErr == nil {
+			for _, session := range sessions {
+				if agent.ValidateConversationSession(session, time.Now()) != nil {
+					continue
+				}
+				if resumeErr = a.RestoreHistory(session.History); resumeErr == nil {
+					restored = &session
+					break
+				}
+			}
+		}
+		if restored == nil {
 			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
-		} else if resumeErr = a.RestoreHistory(session.History); resumeErr != nil {
-			fmt.Fprintf(os.Stderr, "Session cannot be restored; starting fresh: %v\n", resumeErr)
-		} else {
-			restored = &session
 		}
 	}
 	a.InitializeHistory()

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 type modelSelectionState struct {
@@ -136,8 +138,9 @@ func (a *Agent) handleUserCommand(request *Request) {
 }
 
 type sessionSelectionState struct {
-	Directory  string   `json:"directory"`
-	SessionIDs []string `json:"session_ids"`
+	Directory       string
+	SessionIDs      map[string]struct{}
+	PermittedAction string
 }
 
 func (a *Agent) handleSessionsCommand(request *Request) {
@@ -162,29 +165,30 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", err.Error())
 		return
 	}
-	sessions, err := a.db.ListConversationSessions(directory)
+	canonicalDirectory, err := db.CanonicalDirectory(directory)
+	if err != nil {
+		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", err.Error())
+		return
+	}
+	sessions, err := a.db.ListConversationSessions(canonicalDirectory)
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_error", err.Error())
 		return
 	}
 	now := time.Now()
-	state := sessionSelectionState{Directory: directory, SessionIDs: make([]string, 0, len(sessions))}
+	state := sessionSelectionState{Directory: canonicalDirectory, SessionIDs: make(map[string]struct{}, len(sessions)), PermittedAction: "list"}
 	options := make([]SelectionOption, 0, len(sessions))
 	for _, session := range sessions {
-		state.SessionIDs = append(state.SessionIDs, session.ID)
-		live := session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(now)
+		state.SessionIDs[session.ID] = struct{}{}
+		eligibilityErr := ValidateConversationSession(session, now)
 		description := session.Preview
-		if live {
-			description += " (active session)"
+		if eligibilityErr != nil {
+			description += " (" + eligibilityErr.Error() + ")"
 		}
-		options = append(options, SelectionOption{ID: session.ID, Label: session.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: live})
+		options = append(options, SelectionOption{ID: session.ID, Label: session.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil})
 	}
-	stateJSON, err := json.Marshal(state)
-	if err != nil {
-		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
-		return
-	}
-	continuation, err := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: request.ID, State: stateJSON}).Marshal()
+	a.storeSessionSelection(request.ID, state)
+	continuation, err := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: request.ID}).Marshal()
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
 		return
@@ -204,48 +208,104 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "invalid session selection")
 		return
 	}
+	state, ok := a.takeSessionSelection(request.ID)
+	if !ok {
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session selection is no longer pending")
+		return
+	}
 	if command.Result.Cancelled {
 		a.emitCommandEvent(request, CommandStatusCanceled, "", "session selection canceled")
 		return
 	}
-	var state sessionSelectionState
-	if json.Unmarshal(continuation.State, &state) != nil || !containsSessionID(state.SessionIDs, command.Result.OptionID) {
+	if _, ok := state.SessionIDs[command.Result.OptionID]; !ok {
 		a.emitCommandEvent(request, CommandStatusRejected, "unknown_option", "selected session is unavailable")
 		return
 	}
 	session, err := a.db.GetConversationSession(command.Result.OptionID, state.Directory)
-	if err != nil || (session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(time.Now())) {
+	if err != nil || ValidateConversationSession(session, time.Now()) != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
 		return
 	}
 	switch command.Result.Action {
 	case "request_delete":
+		if state.PermittedAction != "list" {
+			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session selection action is not permitted")
+			return
+		}
 		correlation := uuid.NewString()
-		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation, State: continuation.State}).Marshal()
+		a.storeSessionSelection(correlation, sessionSelectionState{Directory: state.Directory, SessionIDs: map[string]struct{}{session.ID: {}}, PermittedAction: "confirm_delete"})
+		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation}).Marshal()
 		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: session.Preview, Options: []SelectionOption{{ID: session.ID, Label: "Delete", Description: session.Preview}}, Continuation: confirmation, Cancellable: true}})
 	case "confirm_delete":
+		if state.PermittedAction != "confirm_delete" {
+			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session deletion confirmation is not permitted")
+			return
+		}
 		if err := a.db.DeleteConversationSession(session.ID, state.Directory); err != nil {
 			a.emitCommandEvent(request, CommandStatusFailed, "delete_failed", err.Error())
 			return
 		}
 		a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session deleted")
-	default:
-		if err := a.RestoreHistory(session.History); err != nil {
+	case "resume":
+		if state.PermittedAction != "list" {
+			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session selection action is not permitted")
+			return
+		}
+		if !a.tryBeginCommandOperation() {
+			a.emitCommandEvent(request, CommandStatusRejected, "busy", "session restore is unavailable while the agent is busy")
+			return
+		}
+		defer a.finishOperation()
+		leaseToken := uuid.NewString()
+		leased, leaseErr := a.db.LeaseConversationSession(session.ID, state.Directory, leaseToken, 30*time.Second)
+		if leaseErr != nil {
+			a.emitCommandEvent(request, CommandStatusFailed, "lease_failed", leaseErr.Error())
+			return
+		}
+		if err := a.RestoreHistory(leased.History); err != nil {
+			_ = a.db.ReleaseConversationSessionLease(leased.ID, leaseToken)
 			a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
 			return
 		}
-		a.emitStandaloneEvent(&Event{Kind: EventKindSession, Session: &session})
+		a.emitStandaloneEvent(&Event{Kind: EventKindSession, Session: &leased, SessionLeaseToken: leaseToken})
 		a.emitCommandEvent(request, CommandStatusSucceeded, "", "conversation session restored")
+	default:
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "unknown session selection action")
 	}
 }
 
-func containsSessionID(ids []string, id string) bool {
-	for _, candidate := range ids {
-		if candidate == id {
-			return true
-		}
+func (a *Agent) storeSessionSelection(correlation string, state sessionSelectionState) {
+	a.sessionSelectionMu.Lock()
+	a.pendingSessionSelections[correlation] = state
+	a.sessionSelectionMu.Unlock()
+}
+
+func (a *Agent) takeSessionSelection(correlation string) (sessionSelectionState, bool) {
+	a.sessionSelectionMu.Lock()
+	defer a.sessionSelectionMu.Unlock()
+	state, ok := a.pendingSessionSelections[correlation]
+	delete(a.pendingSessionSelections, correlation)
+	return state, ok
+}
+
+func ValidateConversationSession(session db.ConversationSession, now time.Time) error {
+	if session.Version != db.ConversationSessionVersion {
+		return fmt.Errorf("incompatible session version")
 	}
-	return false
+	if session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(now) {
+		return fmt.Errorf("active session")
+	}
+	if _, _, err := DecodeHistory(session.History); err != nil {
+		return fmt.Errorf("corrupt session history")
+	}
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(session.Transcript, &snapshot); err != nil {
+		return fmt.Errorf("corrupt session transcript")
+	}
+	if _, err := transcript.NormalizeInterrupted(snapshot); err != nil {
+		return fmt.Errorf("corrupt session transcript")
+	}
+	return nil
 }
 
 func (a *Agent) handleCompactCommand(request *Request) {
