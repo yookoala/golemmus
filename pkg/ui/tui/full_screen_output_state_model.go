@@ -63,6 +63,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.peekActive = false
 		}
 		if sessionUpdate.RefreshConversation {
+			m.GlobalState.persistSession()
 			m.OutputBox.Refresh()
 		}
 		if sessionUpdate.WindowSize {

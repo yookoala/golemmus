@@ -68,6 +68,8 @@ type Agent struct {
 	modelSelectionOrder      uint64
 	nextModelSelectionOrder  uint64
 	modelSelectionResults    map[uint64]modelSelectionCompletion
+	sessionSelectionMu       sync.Mutex
+	pendingSessionSelections map[string]sessionSelectionState
 
 	// chEvents is the channel for sending side effects (like chat response, tool calls
 	// or reasoning) to observer(s).
@@ -459,17 +461,18 @@ func (s ActorType) GoString() string {
 
 // Event represents an event from an agent to its caller (user or other agent).
 type Event struct {
-	Kind            EventKind
-	ActorID         uuid.UUID
-	ActorType       ActorType
-	TurnID          string
-	GenerationID    string
-	GenerationState GenerationState
-	ToolCall        *ToolCallEvent
-	Command         *CommandEvent
-	Selection       *SelectionRequest
-	ModelState      *ModelState
-	Session         *db.ConversationSession
+	Kind              EventKind
+	ActorID           uuid.UUID
+	ActorType         ActorType
+	TurnID            string
+	GenerationID      string
+	GenerationState   GenerationState
+	ToolCall          *ToolCallEvent
+	Command           *CommandEvent
+	Selection         *SelectionRequest
+	ModelState        *ModelState
+	Session           *db.ConversationSession
+	SessionLeaseToken string
 
 	Content    string
 	Type       EventType
@@ -513,21 +516,22 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:                      uuid.New(),
-		sysPrompt:               "You are a helpful assistant.",
-		lastUserIndex:           -1,
-		chRequests:              make(chan *Request),
-		chCommands:              make(chan *Request, 32),
-		commandWorkers:          make(chan struct{}, 4),
-		nextModelSelectionOrder: 1,
-		modelSelectionResults:   make(map[uint64]modelSelectionCompletion),
-		chEvents:                make(chan *Event, 128),
-		eventSubscribers:        make(map[uint64]*eventSubscriber),
-		chDone:                  make(chan int),
-		ioLock:                  new(sync.RWMutex),
-		activeProviderKey:       "default",
-		unfinishedToken:         "[UNFINISHED]",
-		monitorOptions:          DefaultTurnMonitorOptions(),
+		id:                       uuid.New(),
+		sysPrompt:                "You are a helpful assistant.",
+		lastUserIndex:            -1,
+		chRequests:               make(chan *Request),
+		chCommands:               make(chan *Request, 32),
+		commandWorkers:           make(chan struct{}, 4),
+		nextModelSelectionOrder:  1,
+		modelSelectionResults:    make(map[uint64]modelSelectionCompletion),
+		pendingSessionSelections: make(map[string]sessionSelectionState),
+		chEvents:                 make(chan *Event, 128),
+		eventSubscribers:         make(map[uint64]*eventSubscriber),
+		chDone:                   make(chan int),
+		ioLock:                   new(sync.RWMutex),
+		activeProviderKey:        "default",
+		unfinishedToken:          "[UNFINISHED]",
+		monitorOptions:           DefaultTurnMonitorOptions(),
 	}
 
 	// Apply the provided configurations to the agent.

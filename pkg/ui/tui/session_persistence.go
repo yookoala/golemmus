@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ type SessionCoordinator struct {
 	leaseToken string
 	sessionID  string
 	history    historySnapshotClient
+	lostLease  bool
 	mu         sync.Mutex
 }
 
@@ -57,6 +59,13 @@ func RestoreSessionCoordinator(database *db.DB, directory string, session db.Con
 	return coordinator, nil
 }
 
+func AdoptRestoredSessionCoordinator(database *db.DB, directory string, session db.ConversationSession, leaseToken string, history historySnapshotClient) (*SessionCoordinator, error) {
+	if database == nil || history == nil || leaseToken == "" {
+		return nil, fmt.Errorf("database, history client, and lease token are required")
+	}
+	return &SessionCoordinator{database: database, directory: directory, leaseToken: leaseToken, sessionID: session.ID, history: history}, nil
+}
+
 func restoreConversation(data []byte) (*component.ConversationModel, error) {
 	var snapshot transcript.Snapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
@@ -75,18 +84,34 @@ func (s *SessionCoordinator) Save(conversation *component.ConversationModel) err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lostLease {
+		return db.ErrSessionOwnershipLost
+	}
 	snapshot, err := sessionSnapshot(s.history, conversation)
 	if err != nil {
 		return err
 	}
-	return s.database.SaveConversationSession(s.sessionID, snapshot)
+	err = s.database.SaveConversationSession(s.sessionID, s.leaseToken, snapshot)
+	if errors.Is(err, db.ErrSessionOwnershipLost) {
+		s.lostLease = true
+	}
+	return err
 }
 
 func (s *SessionCoordinator) Heartbeat() error {
 	if s == nil {
 		return nil
 	}
-	return s.database.RenewConversationSessionLease(s.sessionID, s.leaseToken, sessionLeaseTTL)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lostLease {
+		return db.ErrSessionOwnershipLost
+	}
+	err := s.database.RenewConversationSessionLease(s.sessionID, s.leaseToken, sessionLeaseTTL)
+	if errors.Is(err, db.ErrSessionOwnershipLost) {
+		s.lostLease = true
+	}
+	return err
 }
 
 func (s *SessionCoordinator) Close() error {
@@ -101,6 +126,15 @@ func (s *SessionCoordinator) ID() string {
 		return ""
 	}
 	return s.sessionID
+}
+
+func (s *SessionCoordinator) OwnershipLost() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lostLease
 }
 
 func sessionSnapshot(history historySnapshotClient, conversation *component.ConversationModel) (db.SessionSnapshot, error) {

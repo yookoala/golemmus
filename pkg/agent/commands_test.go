@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -11,7 +12,9 @@ import (
 
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 func TestParseUserInput(t *testing.T) {
@@ -285,6 +288,67 @@ func TestModelContinuationRejectsDisabledOption(t *testing.T) {
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "disabled_option" {
 		t.Fatalf("disabled model option was not rejected: %+v", event.Command)
+	}
+}
+
+func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	a := newCommandTestAgent(WithDB(database))
+	a.InitializeHistory()
+	history, err := a.EncodeHistory()
+	if err != nil {
+		t.Fatalf("encode history: %v", err)
+	}
+	transcriptData, err := json.Marshal(transcript.New().Snapshot())
+	if err != nil {
+		t.Fatalf("encode transcript: %v", err)
+	}
+	session, err := database.CreateConversationSession(".", db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "delete target"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+
+	issueList := func(requestID string) *SelectionRequest {
+		a.handleUserCommand(&Request{ID: requestID, Command: &UserCommand{Name: CommandSessions}})
+		return receiveEvent(t, events, func(event *Event) bool {
+			return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == requestID
+		}).Selection
+	}
+	list := issueList("list-direct-confirm")
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	rejected := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == list.CommandID
+	})
+	if rejected.Command.Code != "invalid_action" {
+		t.Fatalf("direct list confirmation = %+v, want invalid_action", rejected.Command)
+	}
+	if _, err := database.GetConversationSession(session.ID, "."); err != nil {
+		t.Fatalf("direct confirmation deleted session: %v", err)
+	}
+
+	list = issueList("list-request-delete")
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "request_delete"}}})
+	confirmation := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
+	}).Selection
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{Cancelled: true}}})
+	receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID && event.Command.Status == CommandStatusCanceled
+	})
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	replay := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
+	})
+	if replay.Command.Code != "invalid_continuation" {
+		t.Fatalf("replayed confirmation = %+v, want invalid_continuation", replay.Command)
+	}
+	if _, err := database.GetConversationSession(session.ID, "."); err != nil {
+		t.Fatalf("replayed confirmation deleted session: %v", err)
 	}
 }
 

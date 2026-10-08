@@ -203,7 +203,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
 		}
 		if sessionUpdate.RefreshConversation {
-			m.persistSession()
+			m.GlobalState.persistSession()
 		}
 		if sessionUpdate.RefreshConversation {
 			m.OutputBox.Refresh()
@@ -384,16 +384,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
-}
-
-func (m *BasicStateModel) persistSession() {
-	if m.Session == nil {
-		return
-	}
-	if err := m.Session.Save(m.Conversation); err != nil {
-		m.SessionError = "Conversation autosave failed"
-		m.Conversation.AppendError(err)
-	}
 }
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {

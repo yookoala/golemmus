@@ -81,14 +81,24 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 
 func (g *GlobalState) Close() {
 	if g.Session != nil {
-		if err := g.Session.Save(g.Conversation); err != nil {
-			g.SessionError = "Conversation autosave failed"
-		}
+		g.persistSession()
 		_ = g.Session.Close()
 	}
 	if g.runtime != nil && g.runtime.cancelSubscription != nil {
 		g.runtime.cancelSubscription()
 		g.runtime.cancelSubscription = nil
+	}
+}
+
+func (g *GlobalState) persistSession() {
+	if g.Session == nil {
+		return
+	}
+	if err := g.Session.Save(g.Conversation); err != nil {
+		g.SessionError = "Conversation autosave failed"
+		if g.Conversation != nil {
+			g.Conversation.AppendError(err)
+		}
 	}
 }
 
@@ -220,21 +230,22 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if restoreErr != nil {
 				g.SessionError = "Conversation session restore failed"
 			} else {
-				if g.Session != nil {
-					_ = g.Session.Close()
+				if g.Session != nil && msg.event.SessionLeaseToken != "" {
 					history, ok := g.Agent.(historySnapshotClient)
 					if !ok {
 						g.SessionError = "Conversation session restore failed"
 						effect.Command = g.waitForNextEvent(msg.events)
 						return effect
 					}
-					coordinator, coordinatorErr := RestoreSessionCoordinator(g.Database, g.Session.directory, *msg.event.Session, history)
+					coordinator, coordinatorErr := AdoptRestoredSessionCoordinator(g.Database, g.Session.directory, *msg.event.Session, msg.event.SessionLeaseToken, history)
 					if coordinatorErr != nil {
 						g.SessionError = "Conversation session restore failed"
 						effect.Command = g.waitForNextEvent(msg.events)
 						return effect
 					}
+					previous := g.Session
 					g.Session = coordinator
+					_ = previous.Close()
 				}
 				g.Conversation = conversation
 				effect.RestoredConversation = conversation
@@ -262,7 +273,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if msg.event.End {
 				g.Receiving = false
 				g.CancelRequested = false
-				g.SessionError = ""
+				g.clearSessionErrorIfRecoverable()
 			}
 		}
 		if err := g.Conversation.AppendEvent(msg.event); err != nil {
@@ -347,7 +358,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	g.Receiving = true
 	g.CancelRequested = false
 	g.TurnPhase = agent.TurnPhaseConnecting
-	g.SessionError = ""
+	g.clearSessionErrorIfRecoverable()
 	g.LatestToken = ""
 	if clearPromptDraft {
 		g.PromptDraft = ""
@@ -357,6 +368,12 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		command = tea.Batch(command, recordPrompt(g.Database, content))
 	}
 	return promptSubmission{Command: command, Refresh: true, ClearPromptDraft: clearPromptDraft, Attempted: true}
+}
+
+func (g *GlobalState) clearSessionErrorIfRecoverable() {
+	if g.Session == nil || !g.Session.OwnershipLost() {
+		g.SessionError = ""
+	}
 }
 
 func (g *GlobalState) submitPendingInitialMessage() promptSubmission {
