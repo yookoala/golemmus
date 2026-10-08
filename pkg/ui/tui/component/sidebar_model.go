@@ -16,14 +16,15 @@ var peekColors = []lipgloss.Color{
 }
 
 type SidebarCompModel struct {
-	Status    string
-	Provider  string
-	Model     string
-	APIStatus string
-	Active    bool
-	MouseMode bool
-	Width     int
-	Height    int
+	Status           string
+	Provider         string
+	Model            string
+	APIStatus        string
+	Active           bool
+	MouseMode        bool
+	TokenPeekVisible bool
+	Width            int
+	Height           int
 
 	spinner   spinner.Model
 	peekToken string
@@ -47,11 +48,12 @@ func (m *SidebarCompModel) SetTokenPeek(token string) {
 
 func NewSidebarModel() SidebarCompModel {
 	return SidebarCompModel{
-		Status:    "Ready",
-		Provider:  "-",
-		Model:     "-",
-		APIStatus: "-",
-		spinner:   spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(spinnerStyle)),
+		Status:           "Ready",
+		Provider:         "-",
+		Model:            "-",
+		APIStatus:        "-",
+		TokenPeekVisible: true,
+		spinner:          spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(spinnerStyle)),
 	}
 }
 
@@ -88,9 +90,9 @@ func (m SidebarCompModel) View() string {
 
 func (m SidebarCompModel) mouseModeView() string {
 	if m.MouseMode {
-		return "On · Ctrl+P"
+		return "On · Ctrl+E"
 	}
-	return "Off · Ctrl+P"
+	return "Off · Ctrl+E"
 }
 
 func (m SidebarCompModel) statusView() string {
@@ -101,7 +103,7 @@ func (m SidebarCompModel) statusView() string {
 }
 
 func (m SidebarCompModel) tokenPeekView() string {
-	if m.peekToken == "" {
+	if !m.TokenPeekVisible || m.peekToken == "" {
 		return "-"
 	}
 	token := m.peekToken

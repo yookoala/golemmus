@@ -84,10 +84,11 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 	}
 	outputBox := component.NewOutputBoxModel()
 	global := GlobalState{
-		Database:     database,
-		Conversation: outputBox.Conversation,
-		PromptDraft:  initMsg,
-		runtime:      &sessionRuntime{},
+		Database:         database,
+		Conversation:     outputBox.Conversation,
+		PromptDraft:      initMsg,
+		TokenPeekVisible: true,
+		runtime:          &sessionRuntime{},
 	}
 	return BasicStateModel{
 		GlobalState:        global,
@@ -111,6 +112,7 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		PromptHistoryIndex: -1,
 	}
 	model.Sidebar.MouseMode = global.MouseMode
+	model.Sidebar.TokenPeekVisible = global.TokenPeekVisible
 	model.Sidebar.Provider = global.ProviderName
 	model.Sidebar.Model = global.ModelID
 	model.Sidebar.SetTokenPeek(global.LatestToken)
@@ -158,6 +160,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.InputBox.SetValue("")
 		}
 		m.Sidebar.MouseMode = m.MouseMode
+		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 		m.Sidebar.Provider = m.ProviderName
 		m.Sidebar.Model = m.ModelID
 		if sessionUpdate.WindowSize {

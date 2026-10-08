@@ -41,7 +41,7 @@ func TestInputBoxCtrlPIsNoLongerPreviousLine(t *testing.T) {
 	}
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	if updated.TextArea.Line() != 1 {
-		t.Fatalf("Ctrl+P moved cursor to line %d; it should be reserved for mouse mode", updated.TextArea.Line())
+		t.Fatalf("Ctrl+P moved cursor to line %d; it should be reserved for token peeking", updated.TextArea.Line())
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
 	if updated.TextArea.Line() != 0 {

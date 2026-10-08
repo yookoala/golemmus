@@ -8,11 +8,11 @@ import (
 func TestSidebarShowsMouseModeAndShortcut(t *testing.T) {
 	model := NewSidebarModel()
 	model.SetSize(24, 24)
-	if view := model.View(); !strings.Contains(view, "MOUSE") || !strings.Contains(view, "Off · Ctrl+P") {
+	if view := model.View(); !strings.Contains(view, "MOUSE") || !strings.Contains(view, "Off · Ctrl+E") {
 		t.Fatalf("mouse-off indicator missing: %q", view)
 	}
 	model.MouseMode = true
-	if view := model.View(); !strings.Contains(view, "On · Ctrl+P") {
+	if view := model.View(); !strings.Contains(view, "On · Ctrl+E") {
 		t.Fatalf("mouse-on indicator missing: %q", view)
 	}
 }

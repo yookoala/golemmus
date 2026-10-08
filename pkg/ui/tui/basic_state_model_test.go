@@ -302,7 +302,7 @@ func TestAlternateViewToolAssemblyAndSessionUpdates(t *testing.T) {
 		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read_file", State: agent.ToolCallStateSucceeded, Result: "file contents"},
 	}})
 	alternate = updated.(alternateTestState)
-	updated, mouseCommand := alternate.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, mouseCommand := alternate.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	alternate = updated.(alternateTestState)
 	if mouseCommand == nil || !alternate.MouseMode {
 		t.Fatal("hidden view did not enable mouse tracking")
@@ -569,33 +569,38 @@ func TestBasicStateModelFocusRoutesScrollingOnlyToOutput(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelCtrlPTogglesMouseModeAndEnterStillSubmits(t *testing.T) {
+func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) {
 	model := NewBasicStateModel()
 	model.InputBox.SetValue("draft")
-	updated, enableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, peekCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.TokenPeekVisible || model.Sidebar.TokenPeekVisible || peekCmd != nil {
+		t.Fatalf("Ctrl+P did not disable token peeking: visible=%t sidebar=%t command:%t", model.TokenPeekVisible, model.Sidebar.TokenPeekVisible, peekCmd != nil)
+	}
+	updated, enableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
 	if !model.MouseMode || !model.Sidebar.MouseMode || enableCmd == nil || enableCmd() == nil {
-		t.Fatalf("Ctrl+P did not enable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, enableCmd)
+		t.Fatalf("Ctrl+E did not enable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, enableCmd)
 	}
 	if model.InputBox.Value() != "draft" {
 		t.Fatalf("toggle changed prompt draft to %q", model.InputBox.Value())
 	}
-	updated, disableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, disableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
 	if model.MouseMode || model.Sidebar.MouseMode || disableCmd == nil || disableCmd() == nil {
-		t.Fatalf("Ctrl+P did not disable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, disableCmd)
+		t.Fatalf("Ctrl+E did not disable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, disableCmd)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(BasicStateModel)
-	updated, enableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, enableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
 	if !model.MouseMode || enableCmd == nil || enableCmd() == nil {
-		t.Fatal("Ctrl+P should toggle mouse mode while output has focus")
+		t.Fatal("Ctrl+E should toggle mouse mode while output has focus")
 	}
-	updated, disableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, disableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
 	if model.MouseMode || disableCmd == nil || disableCmd() == nil {
-		t.Fatal("Ctrl+P should disable mouse mode while output has focus")
+		t.Fatal("Ctrl+E should disable mouse mode while output has focus")
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(BasicStateModel)
