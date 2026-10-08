@@ -37,7 +37,7 @@ func (m *SidebarCompModel) AdvanceSpinner() {
 }
 
 func (m *SidebarCompModel) SetTokenPeek(token string) {
-	peek := formatTokenPeek(token)
+	peek := FormatTokenPeek(token)
 	if peek == "" {
 		return
 	}
@@ -111,7 +111,7 @@ func (m SidebarCompModel) tokenPeekView() string {
 	return lipgloss.NewStyle().Foreground(peekColors[m.peekColor]).Render("[" + token + "]")
 }
 
-func formatTokenPeek(token string) string {
+func FormatTokenPeek(token string) string {
 	token = strings.NewReplacer("\n", "\\n", "\r", "\\r", "\t", "\\t").Replace(token)
 	if token == "" {
 		return ""
