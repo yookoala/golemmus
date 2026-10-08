@@ -151,7 +151,7 @@ func (m FullScreenOutputStateModel) statusBar() string {
 	leftWidth, centerWidth, rightWidth := fullScreenStatusColumnWidths(m.ViewWidth)
 	return fullScreenStatusColumn(leftWidth, lipgloss.Left, m.statusSegment(leftWidth)) +
 		fullScreenStatusColumn(centerWidth, lipgloss.Center, ansi.Truncate(m.scrollPercent(), centerWidth, "")) +
-		fullScreenStatusColumn(rightWidth, lipgloss.Left, m.mouseHelpSegment(rightWidth))
+		fullScreenStatusColumn(rightWidth, lipgloss.Right, m.mouseHelpSegment(rightWidth))
 }
 
 var fullScreenActivityFrames = spinner.Dot.Frames
@@ -159,8 +159,12 @@ var fullScreenActivityFrames = spinner.Dot.Frames
 var fullScreenActivityColors = []lipgloss.Color{"#2DD4BF", "#60A5FA", "#C084FC", "#FB923C"}
 
 var fullScreenStatusBarStyle = lipgloss.NewStyle().
-	Background(lipgloss.Color("#303030")).
+	Background(lipgloss.Color("#4A4A4A")).
 	Foreground(lipgloss.Color("#F5F5F5"))
+
+var fullScreenStatusActiveStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#F5F5F5"))
+
+var fullScreenStatusInactiveStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#9CA3AF"))
 
 func fullScreenStatusColumn(width int, alignment lipgloss.Position, content string) string {
 	if width <= 0 {
@@ -203,23 +207,19 @@ func (m FullScreenOutputStateModel) activityCell() string {
 }
 
 func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
-	mode := "Off"
+	mouseStyle := fullScreenStatusInactiveStyle
 	if m.MouseMode {
-		mode = "On"
+		mouseStyle = fullScreenStatusActiveStyle
 	}
-	peek := "On"
-	if !m.TokenPeekVisible {
-		peek = "Off"
+	peekStyle := fullScreenStatusInactiveStyle
+	if m.TokenPeekVisible {
+		peekStyle = fullScreenStatusActiveStyle
 	}
-	full := "Mouse: " + mode + " ^E | Peek: " + peek + " ^P | F1 Help"
-	if ansi.StringWidth(full) <= width {
-		return full
-	}
-	compact := "M:" + mode + " ^E P:" + peek + " ^P F1"
-	if ansi.StringWidth(compact) <= width {
-		return compact
-	}
-	return ansi.Truncate("M:"+mode+" ^E", width, "")
+	return ansi.Truncate(
+		mouseStyle.Render("Mouse")+fullScreenStatusBarStyle.Render(" ")+peekStyle.Render("Peek")+fullScreenStatusBarStyle.Render(" Help [F1]"),
+		width,
+		"",
+	)
 }
 
 func compactFullScreenTurnStatus(global GlobalState) string {

@@ -33,7 +33,7 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 			t.Errorf("view row %d width = %d, want at most %d: %q", row, width, full.ViewWidth, line)
 		}
 	}
-	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "F1") {
+	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "Mouse Peek Help [F1]") {
 		t.Fatalf("full-screen status bar missing: %q", full.View())
 	}
 
@@ -85,7 +85,7 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	full = updated.(FullScreenOutputStateModel)
-	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "M:On ^E P:Off ^P F1") {
+	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "Mouse Peek Help [F1]") {
 		t.Fatalf("Ctrl+E did not update shared mouse state: mouse=%t command:%t view=%q", full.MouseMode, command != nil, full.View())
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
@@ -133,12 +133,28 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 		t.Fatalf("status widths = %d,%d,%d, want equal thirds", left, center, right)
 	}
 	bar := ansi.Strip(full.statusBar())
-	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || !strings.Contains(ansi.Cut(bar, left+center, full.ViewWidth), "M:Off ^E P:On ^P F1") {
+	rightColumn := ansi.Cut(bar, left+center, full.ViewWidth)
+	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || strings.TrimSpace(rightColumn) != "Mouse Peek Help [F1]" || !strings.HasSuffix(rightColumn, "Mouse Peek Help [F1]") {
 		t.Fatalf("unexpected status bar segments: %q", bar)
 	}
-	if fullScreenStatusBarStyle.GetBackground() != lipgloss.Color("#303030") {
+	if fullScreenStatusBarStyle.GetBackground() != lipgloss.Color("#4A4A4A") {
 		t.Fatalf("status segment lacks dark-grey ANSI styling: %q", full.statusSegment(left))
 	}
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+	rightModes := full.mouseHelpSegment(right)
+	if !strings.Contains(rightModes, fullScreenStatusInactiveStyle.Render("Mouse")) || !strings.Contains(rightModes, fullScreenStatusActiveStyle.Render("Peek")) {
+		t.Fatalf("unexpected inactive/active mode colors: %q", rightModes)
+	}
+	full.MouseMode = true
+	full.TokenPeekVisible = false
+	rightModes = full.mouseHelpSegment(right)
+	if !strings.Contains(rightModes, fullScreenStatusActiveStyle.Render("Mouse")) || !strings.Contains(rightModes, fullScreenStatusInactiveStyle.Render("Peek")) {
+		t.Fatalf("unexpected active/inactive mode colors: %q", rightModes)
+	}
+	full.MouseMode = false
+	full.TokenPeekVisible = true
 	if strings.Contains(full.statusBar(), "[7m") {
 		t.Fatalf("status bar uses inverse styling: %q", full.statusBar())
 	}
