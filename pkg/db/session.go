@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,6 +19,13 @@ var (
 )
 
 const ConversationSessionVersion = 1
+
+const (
+	sessionWriteAttempts   = 6
+	sessionWriteRetryDelay = 10 * time.Millisecond
+	sqliteBusy             = 5
+	sqliteLocked           = 6
+)
 
 type ConversationSession struct {
 	ID             string     `gorm:"primaryKey"`
@@ -153,10 +161,11 @@ func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl tim
 	if err != nil {
 		return ConversationSession{}, err
 	}
-	now := time.Now()
-	expiresAt := now.Add(ttl)
 	var session ConversationSession
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err = db.sessionWriteTransaction(func(tx *gorm.DB) error {
+		now := time.Now()
+		expiresAt := now.Add(ttl)
+		session = ConversationSession{}
 		if err := tx.Where("id = ? AND directory = ?", id, canonical).First(&session).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSessionNotFound
@@ -171,8 +180,6 @@ func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl tim
 	if err != nil {
 		return ConversationSession{}, err
 	}
-	session.LeaseToken = leaseToken
-	session.LeaseExpiresAt = &expiresAt
 	return session, nil
 }
 
@@ -234,7 +241,7 @@ func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (in
 		return 0, errors.New("source and destination directories must differ")
 	}
 	var moved int64
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err = db.sessionWriteTransaction(func(tx *gorm.DB) error {
 		now := time.Now()
 		var liveCount int64
 		if err := tx.Model(&ConversationSession{}).Where("directory = ? AND lease_token <> '' AND lease_expires_at > ?", from, now).Count(&liveCount).Error; err != nil {
@@ -243,11 +250,76 @@ func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (in
 		if liveCount > 0 {
 			return ErrSessionLeased
 		}
-		result := tx.Model(&ConversationSession{}).Where("directory = ?", from).Update("directory", to)
+		result := tx.Model(&ConversationSession{}).Where("directory = ?", from).UpdateColumn("directory", to)
 		moved = result.RowsAffected
 		return result.Error
 	})
-	return moved, err
+	if err != nil {
+		return 0, err
+	}
+	return moved, nil
+}
+
+func (db *DB) sessionWriteTransaction(work func(*gorm.DB) error) error {
+	return db.Connection(func(conn *gorm.DB) error {
+		conn = conn.Session(&gorm.Session{NewDB: true, SkipDefaultTransaction: true})
+		var busyTimeout int
+		if err := conn.Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error; err != nil {
+			return err
+		}
+		if err := conn.Exec("PRAGMA busy_timeout = 0").Error; err != nil {
+			return err
+		}
+		cleanup := conn.WithContext(context.WithoutCancel(conn.Statement.Context))
+		defer cleanup.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout))
+		for attempt := 0; attempt < sessionWriteAttempts; attempt++ {
+			err := func() error {
+				if err := conn.Statement.Context.Err(); err != nil {
+					return err
+				}
+				if err := conn.Exec("BEGIN IMMEDIATE").Error; err != nil {
+					return err
+				}
+				committed := false
+				defer func() {
+					if !committed {
+						cleanup.Exec("ROLLBACK")
+					}
+				}()
+				if err := work(conn); err != nil {
+					return err
+				}
+				if err := conn.Statement.Context.Err(); err != nil {
+					return err
+				}
+				if err := conn.Exec("COMMIT").Error; err != nil {
+					return err
+				}
+				committed = true
+				return nil
+			}()
+			if !isSessionLockContention(err) || attempt == sessionWriteAttempts-1 {
+				return err
+			}
+			timer := time.NewTimer(sessionWriteRetryDelay << attempt)
+			select {
+			case <-conn.Statement.Context.Done():
+				timer.Stop()
+				return conn.Statement.Context.Err()
+			case <-timer.C:
+			}
+		}
+		return nil
+	})
+}
+
+func isSessionLockContention(err error) bool {
+	var sqliteError interface{ Code() int }
+	if !errors.As(err, &sqliteError) {
+		return false
+	}
+	code := sqliteError.Code() & 0xff
+	return code == sqliteBusy || code == sqliteLocked
 }
 
 func (db *DB) FindNewestAvailableConversationSession(directory string) (ConversationSession, error) {

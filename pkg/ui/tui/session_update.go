@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -95,6 +96,7 @@ func (g *GlobalState) persistSession() {
 		return
 	}
 	if err := g.Session.Save(g.Conversation); err != nil {
+		slog.Error("conversation autosave failed", "error", err)
 		g.SessionError = "Conversation autosave failed"
 		if g.Conversation != nil {
 			g.Conversation.AppendError(err)
@@ -248,6 +250,14 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 					_ = previous.Close()
 				}
 				g.Conversation = conversation
+				g.Receiving = false
+				g.CancelRequested = false
+				g.ActiveTurnID = ""
+				g.TurnPhase = ""
+				g.TurnDetail = ""
+				g.LastActivity = time.Time{}
+				g.LatestToken = ""
+				g.PromptDraft = ""
 				effect.RestoredConversation = conversation
 				effect.RefreshConversation = true
 			}
@@ -371,7 +381,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 }
 
 func (g *GlobalState) clearSessionErrorIfRecoverable() {
-	if g.Session == nil || !g.Session.OwnershipLost() {
+	if g.SessionError != "Conversation autosave failed" && g.SessionError != "Conversation session lease renewal failed" && (g.Session == nil || !g.Session.OwnershipLost()) {
 		g.SessionError = ""
 	}
 }

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -349,6 +350,48 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 	if _, err := database.GetConversationSession(session.ID, "."); err != nil {
 		t.Fatalf("replayed confirmation deleted session: %v", err)
+	}
+
+	list = issueList("list-replaced-confirmation")
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "request_delete"}}})
+	confirmation = receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
+	}).Selection
+	if !strings.Contains(confirmation.Description, session.ID) || !strings.Contains(confirmation.Options[0].Label, session.ID) {
+		t.Fatalf("confirmation does not identify its session: %+v", confirmation)
+	}
+	_ = issueList("replacement-list")
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	replaced := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
+	})
+	if replaced.Command.Code != "invalid_continuation" {
+		t.Fatalf("replaced confirmation = %+v, want invalid_continuation", replaced.Command)
+	}
+
+	list = issueList("list-unknown-action")
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "erase_everything"}}})
+	unknownAction := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == list.CommandID
+	})
+	if unknownAction.Command.Status != CommandStatusRejected {
+		t.Fatalf("unknown action = %+v, want rejection", unknownAction.Command)
+	}
+
+	list = issueList("list-confirm-delete")
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "request_delete"}}})
+	confirmation = receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
+	}).Selection
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	deleted := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
+	})
+	if deleted.Command.Status != CommandStatusSucceeded {
+		t.Fatalf("confirmed deletion = %+v, want success", deleted.Command)
+	}
+	if _, err := database.GetConversationSession(session.ID, "."); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("confirmed deletion did not remove session: %v", err)
 	}
 }
 
