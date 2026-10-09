@@ -861,6 +861,7 @@ func (a *Agent) appendHistory(message llms.MessageContent) {
 
 func (a *Agent) appendUserPrompt(content string) {
 	a.historyMu.Lock()
+	a.appendInterruptedToolResultsLocked()
 	a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman, content))
 	a.lastUserIndex = len(a.messages) - 1
 	a.historyVersion++

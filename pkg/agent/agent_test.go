@@ -206,6 +206,48 @@ func TestHistoryMutationSnapshotsIncludeToolUpdates(t *testing.T) {
 	}
 }
 
+func TestFreshPromptClosesInterruptedToolResults(t *testing.T) {
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "saved prompt"),
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ToolCall{ID: "done", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{}`}},
+			llms.ToolCall{ID: "first", Type: "function", FunctionCall: &llms.FunctionCall{Name: "read", Arguments: `{}`}},
+			llms.ToolCall{ID: "second", Type: "function", FunctionCall: &llms.FunctionCall{Name: "write", Arguments: `{}`}},
+		}},
+		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "done", Name: "lookup", Content: "completed result"}}},
+	}
+	data, err := EncodeHistory(messages, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewAgent()
+	if err := client.RestoreHistory(data); err != nil {
+		t.Fatal(err)
+	}
+	var mutations []HistoryMutation
+	defer client.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
+	client.appendUserPrompt("fresh prompt")
+	current, lastUser, err := DecodeHistory(mutations[1].Data)
+	if err != nil || len(current) != len(messages)+3 || lastUser != len(current)-1 {
+		t.Fatalf("fresh prompt did not close missing results: %+v, %v", current, err)
+	}
+	for index, id := range []string{"first", "second"} {
+		result := current[len(messages)+index].Parts[0].(llms.ToolCallResponse)
+		if result.ToolCallID != id || !strings.Contains(result.Content, "interrupted") || !strings.Contains(result.Content, "not restarted") {
+			t.Fatalf("missing result was not marked interrupted: %+v", result)
+		}
+	}
+	if current[3].Parts[0].(llms.ToolCallResponse).Content != "completed result" || string(mutations[0].Data) != string(data) {
+		t.Fatal("restore or fresh prompt changed completed history")
+	}
+	client.appendUserPrompt("next prompt")
+	current, _, err = DecodeHistory(mutations[2].Data)
+	if err != nil || len(current) != len(messages)+4 {
+		t.Fatalf("interrupted results were duplicated: %+v, %v", current, err)
+	}
+}
+
 func TestAgentGenerationErrorEndsTurn(t *testing.T) {
 	appConfig := &config.Config{
 		DefaultProvider: "test",

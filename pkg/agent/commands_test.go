@@ -508,6 +508,63 @@ func (fixture sessionCommandFixture) requestDelete(t *testing.T, selection *Sele
 	}).Selection
 }
 
+func TestSessionSelectorDisablesIneligibleEntriesAndRejectsActions(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	eligible := fixture.create(t, fixture.directory, "eligible")
+	invalid := make(map[string]db.ConversationSession)
+	for _, reason := range []string{"history", "transcript", "version", "live_lease"} {
+		session := fixture.create(t, fixture.directory, reason)
+		changes := make(map[string]any)
+		switch reason {
+		case "history":
+			changes["history"] = []byte(`{"invalid":true}`)
+		case "transcript":
+			changes["transcript"] = []byte(`{"invalid":true}`)
+		case "version":
+			changes["version"] = db.ConversationSessionVersion + 1
+		case "live_lease":
+			changes["lease_token"], changes["lease_expires_at"] = "active-owner", time.Now().Add(time.Hour)
+		}
+		if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", session.ID).UpdateColumns(changes).Error; err != nil {
+			t.Fatal(err)
+		}
+		current, err := fixture.database.GetConversationSession(session.ID, fixture.directory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		invalid[session.ID] = current
+	}
+	selection := fixture.list(t, "disabled-entries")
+	if len(selection.Options) != len(invalid)+1 {
+		t.Fatalf("selector entries = %+v", selection.Options)
+	}
+	for _, option := range selection.Options {
+		if option.ID == eligible.ID {
+			if option.Disabled {
+				t.Fatal("eligible entry was disabled")
+			}
+			continue
+		}
+		session, exists := invalid[option.ID]
+		if !exists || !option.Disabled || !strings.HasPrefix(option.Description, session.Preview+" (") || !strings.HasSuffix(option.Description, ")") {
+			t.Fatalf("ineligible entry lacked a disabled action and explanation: %+v", option)
+		}
+	}
+	for id, before := range invalid {
+		for _, action := range []string{"resume", "request_delete", "confirm_delete"} {
+			selection := fixture.list(t, "disabled-"+action)
+			result := fixture.reply(t, selection, CommandUIResult{OptionID: id, Action: action})
+			if result.Status == CommandStatusAccepted || result.Status == CommandStatusSucceeded || result.Code == "" {
+				t.Fatalf("ineligible %s action was not rejected: %+v", action, result)
+			}
+			after, err := fixture.database.GetConversationSession(id, fixture.directory)
+			if err != nil || after.Version != before.Version || after.LeaseToken != before.LeaseToken || !after.UpdatedAt.Equal(before.UpdatedAt) || string(after.History) != string(before.History) || string(after.Transcript) != string(before.Transcript) {
+				t.Fatalf("ineligible %s action mutated a session: %+v, %v", action, after, err)
+			}
+		}
+	}
+}
+
 func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
 	archived := newCommandTestAgent()

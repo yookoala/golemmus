@@ -1,19 +1,30 @@
 package tui
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	sasha "github.com/sashabaranov/go-openai"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"gorm.io/gorm"
@@ -2095,6 +2106,364 @@ func TestSessionShutdownUsesFinalCoordinatorAfterSwitch(t *testing.T) {
 				t.Fatalf("closed coordinator kept observing mutations: %+v, %v", afterClose, err)
 			}
 		})
+	}
+}
+
+type crashRecoveryTool struct {
+	calls   atomic.Int32
+	started chan struct{}
+}
+
+func (stub *crashRecoveryTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{
+		Name: "crash_tool", Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+	}}
+}
+
+func (stub *crashRecoveryTool) Describe(context.Context, string) string {
+	return "Crash recovery test tool"
+}
+
+func (stub *crashRecoveryTool) Use(ctx context.Context, input string) (any, error) {
+	stub.calls.Add(1)
+	if stub.started != nil {
+		close(stub.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return "unexpected saved tool restart", nil
+}
+
+func writeCrashTestStream(writer http.ResponseWriter, delta map[string]any, reason string) error {
+	writer.Header().Set("Content-Type", "text/event-stream")
+	data, err := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": delta, "finish_reason": reason}}})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(writer, "data: %s\n\n", data)
+	return err
+}
+
+func TestSessionCrashRecoveryWorker(t *testing.T) {
+	mode := os.Getenv("GOLEMMUS_TEST_CRASH_MODE")
+	if mode == "" {
+		return
+	}
+	stub := &crashRecoveryTool{started: make(chan struct{})}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if mode == "tool" {
+			if err := writeCrashTestStream(writer, map[string]any{"content": "Starting saved tool.", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "saved-call", "type": "function", "function": map[string]any{"name": "crash_tool", "arguments": `{}`},
+			}}}, "tool_calls"); err != nil {
+				t.Error(err)
+			}
+			_, _ = fmt.Fprint(writer, "data: [DONE]\n\n")
+			return
+		}
+		if err := writeCrashTestStream(writer, map[string]any{"content": "Partial text before crash."}, ""); err != nil {
+			t.Error(err)
+		}
+		writer.(http.Flusher).Flush()
+		<-request.Context().Done()
+	}))
+	database, err := db.InitDB(os.Getenv("GOLEMMUS_TEST_CRASH_DATABASE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := os.Getenv("GOLEMMUS_TEST_CRASH_DIRECTORY")
+	client := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
+		agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
+			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
+		}}))
+	client.InitializeHistory()
+	model := NewBasicStateModelWithDB(database)
+	model.Agent = client
+	model.Session, err = NewSessionCoordinator(database, directory, client, model.Conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Conversation.AppendUserMessageForTurn("crash-user", "crash-turn", "original crash prompt"); err != nil {
+		t.Fatal(err)
+	}
+	model.ActiveTurnID, model.Receiving = "crash-turn", true
+	var view tea.Model = model
+	if os.Getenv("GOLEMMUS_TEST_CRASH_VIEW") == "full_screen" {
+		view = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	}
+	events, _ := client.Subscribe()
+	go client.Run()
+	if err := client.Send(&agent.Request{TurnID: "crash-turn", Content: "original crash prompt"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			view, _ = view.Update(agentEventMsg{event: event, events: events})
+			ready := mode == "text" && event.Phase == agent.TurnPhaseStreamingText && event.Content == "Partial text before crash."
+			if mode == "tool" && event.ToolCall != nil && event.ToolCall.State == agent.ToolCallStateStarted {
+				select {
+				case <-stub.started:
+					ready = true
+				case <-deadline:
+					t.Fatal("tool did not begin execution")
+				}
+			}
+			if ready {
+				global := sessionPersistenceTestGlobal(view)
+				if err := global.Session.Error(); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.NewEncoder(os.Stdout).Encode(global.Session.ID()); err != nil {
+					t.Fatal(err)
+				}
+				select {}
+			}
+		case <-deadline:
+			t.Fatal("worker did not persist active text or tool execution")
+		}
+	}
+}
+
+func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testing.T) {
+	for _, mode := range []string{"text", "tool"} {
+		for _, viewName := range []string{"basic", "full_screen"} {
+			t.Run(mode+"/"+viewName, func(t *testing.T) {
+				directory, err := db.CanonicalDirectory(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(t.TempDir(), "crash.db")
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSessionCrashRecoveryWorker$", "-test.timeout=15s")
+				command.Env = append(os.Environ(), "GOLEMMUS_TEST_CRASH_MODE="+mode, "GOLEMMUS_TEST_CRASH_VIEW="+viewName,
+					"GOLEMMUS_TEST_CRASH_DATABASE="+path, "GOLEMMUS_TEST_CRASH_DIRECTORY="+directory)
+				var stderr bytes.Buffer
+				command.Stderr = &stderr
+				stdout, err := command.StdoutPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := command.Start(); err != nil {
+					t.Fatal(err)
+				}
+				waited := false
+				stop := func() {
+					if !waited {
+						_ = command.Process.Kill()
+						_ = command.Wait()
+						waited = true
+					}
+				}
+				t.Cleanup(stop)
+				var id string
+				ready := make(chan error, 1)
+				go func() { ready <- json.NewDecoder(stdout).Decode(&id) }()
+				select {
+				case err := <-ready:
+					if err != nil {
+						stop()
+						t.Fatalf("crash worker failed: %v\n%s", err, stderr.String())
+					}
+				case <-ctx.Done():
+					stop()
+					t.Fatalf("crash worker timed out: %s", stderr.String())
+				}
+				if err := command.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				if err := command.Wait(); err == nil {
+					t.Fatal("worker exited cleanly instead of being killed")
+				}
+				waited = true
+				database, err := db.InitDB(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sqlDB, err := database.DB.DB()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = sqlDB.Close() })
+				saved, err := database.GetConversationSession(id, directory)
+				if err != nil || saved.LeaseToken == "" || saved.LeaseExpiresAt == nil || !saved.LeaseExpiresAt.After(time.Now()) {
+					t.Fatalf("killed worker did not retain its live lease and aggregate: %+v, %v", saved, err)
+				}
+				var before transcript.Snapshot
+				if err := json.Unmarshal(saved.Transcript, &before); err != nil || len(before.Turns) != 1 || before.Turns[0].State != transcript.StateRunning {
+					t.Fatalf("worker did not die during an active turn: %+v, %v", before, err)
+				}
+				if _, err := database.LeaseConversationSession(id, directory, "premature-owner", time.Minute); !errors.Is(err, db.ErrSessionLeased) {
+					t.Fatalf("crashed lease was reclaimed before expiry: %v", err)
+				}
+				if err := database.Model(&db.ConversationSession{}).Where("id = ?", id).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
+					t.Fatal(err)
+				}
+				requests := make(chan sasha.ChatCompletionRequest, 2)
+				var requestCount atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					var body sasha.ChatCompletionRequest
+					if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					requestCount.Add(1)
+					requests <- body
+					pending := make(map[string]bool)
+					for _, message := range body.Messages {
+						if message.Role == "tool" {
+							delete(pending, message.ToolCallID)
+							continue
+						}
+						if len(pending) != 0 {
+							writer.Header().Set("Content-Type", "application/json")
+							writer.WriteHeader(http.StatusBadRequest)
+							_ = json.NewEncoder(writer).Encode(map[string]any{"error": map[string]any{"message": "tool calls require results before the next message"}})
+							return
+						}
+						for _, call := range message.ToolCalls {
+							pending[call.ID] = true
+						}
+					}
+					if err := writeCrashTestStream(writer, map[string]any{"content": "Fresh response."}, "stop"); err != nil {
+						t.Error(err)
+					}
+					_, _ = fmt.Fprint(writer, "data: [DONE]\n\n")
+				}))
+				defer server.Close()
+				stub := &crashRecoveryTool{}
+				client := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
+					agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
+						"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
+					}}))
+				defer func() { client.Terminate(); _ = client.Exit() }()
+				var view tea.Model
+				for restore := 0; restore < 2; restore++ {
+					handoff, err := client.PrepareSessionRestore(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					model := NewBasicStateModelWithDB(database)
+					model.Agent = client
+					conversation, coordinator, err := prepareSessionHandoff(database, directory, client, handoff)
+					if err != nil {
+						handoff.Reject(err)
+						t.Fatal(err)
+					}
+					effect := SessionUpdate{RestoreHandoff: handoff, RestoredConversation: conversation, RestoredSession: coordinator}
+					model.applySessionRestore(&effect)
+					if err := handoff.Wait(); err != nil {
+						t.Fatal(err)
+					}
+					view = model
+					if viewName == "full_screen" {
+						view = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+					}
+					view, _ = view.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+					global := sessionPersistenceTestGlobal(view)
+					snapshot := global.Conversation.Transcript.Snapshot()
+					if len(snapshot.Turns) != 1 || snapshot.Turns[0].State != transcript.StateIncomplete || strings.Count(view.View(), "[Session interrupted]") != 1 {
+						t.Fatalf("repeated restore did not normalize exactly once: %+v\n%s", snapshot, view.View())
+					}
+					for index, generation := range before.Generations {
+						if generation.State == transcript.StateRunning && snapshot.Generations[index].State != transcript.StateIncomplete {
+							t.Fatalf("running generation was not marked incomplete: %+v", snapshot.Generations)
+						}
+					}
+					found := false
+					for _, item := range snapshot.Items {
+						if mode == "text" && item.Kind == transcript.KindAssistantText {
+							found = item.State == transcript.StateIncomplete && item.Text == "Partial text before crash."
+						}
+						if mode == "tool" && item.Kind == transcript.KindToolInvocation {
+							found = item.State == transcript.StateIncomplete && item.Tool != nil && item.Tool.CallID == "saved-call" && item.Tool.Name == "crash_tool" && item.Tool.Arguments == `{}`
+						}
+					}
+					current, err := client.EncodeHistory()
+					if !found || err != nil || string(current) != string(saved.History) {
+						t.Fatalf("crash restore lost partial state or changed saved context: %+v, %v", snapshot, err)
+					}
+					if restore == 0 {
+						global.Close()
+					}
+				}
+				t.Cleanup(func() { global := sessionPersistenceTestGlobal(view); global.Close() })
+				events, unsubscribe := client.Subscribe()
+				defer unsubscribe()
+				done := make(chan struct{})
+				go func() { defer close(done); client.Run() }()
+				defer func() {
+					client.Terminate()
+					_ = client.Exit()
+					select {
+					case <-done:
+					case <-time.After(time.Second):
+						t.Error("restored agent did not stop")
+					}
+				}()
+				if err := client.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "crash-startup-barrier", Command: &agent.UserCommand{Name: agent.CommandSessions}}); err != nil {
+					t.Fatal(err)
+				}
+				deadline := time.After(5 * time.Second)
+			startup:
+				for {
+					select {
+					case event := <-events:
+						if event.Kind == agent.EventKindTurn {
+							t.Fatalf("saved work restarted before a fresh prompt: %+v", event)
+						}
+						if event.Kind == agent.EventKindSelection {
+							break startup
+						}
+					case <-deadline:
+						t.Fatal("restored agent did not reach its startup barrier")
+					}
+				}
+				if requestCount.Load() != 0 || stub.calls.Load() != 0 {
+					t.Fatal("restore restarted saved provider or tool work")
+				}
+				if viewName == "full_screen" {
+					view, _ = view.Update(tea.KeyMsg{Type: tea.KeyEsc})
+				}
+				var send tea.Cmd
+				view, send = view.Update(component.InputSubmitMsg{Value: "fresh prompt after crash"})
+				executeSessionRestoreTestCommand(send)
+			completion:
+				for {
+					select {
+					case event := <-events:
+						view, _ = view.Update(agentEventMsg{event: event, events: events})
+						if event.End {
+							if event.Phase != agent.TurnPhaseCompleted {
+								t.Fatalf("fresh turn failed: %+v", event)
+							}
+							break completion
+						}
+					case <-deadline:
+						t.Fatal("fresh prompt after crash did not complete")
+					}
+				}
+				body := <-requests
+				history, _, err := agent.DecodeHistory(saved.History)
+				expectedMessages := len(history) + 1
+				if mode == "tool" {
+					expectedMessages++
+					result := body.Messages[len(history)]
+					if result.Role != "tool" || result.ToolCallID != "saved-call" || !strings.Contains(result.Content, "interrupted") {
+						t.Fatalf("saved tool was not closed as interrupted: %+v", result)
+					}
+				}
+				if err != nil || len(body.Messages) != expectedMessages || body.Messages[len(body.Messages)-1].Content != "fresh prompt after crash" || requestCount.Load() != 1 || stub.calls.Load() != 0 {
+					t.Fatalf("fresh provider request did not use restored context exactly once: %+v, %v", body, err)
+				}
+				if body.Messages[1].Content != "original crash prompt" {
+					t.Fatalf("fresh request lost the original prompt: %+v", body.Messages)
+				}
+				if mode == "tool" && (len(body.Messages[2].ToolCalls) != 1 || body.Messages[2].ToolCalls[0].ID != "saved-call") {
+					t.Fatalf("fresh request lost the saved structured tool context: %+v", body.Messages)
+				}
+			})
+		}
 	}
 }
 

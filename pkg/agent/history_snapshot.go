@@ -53,6 +53,36 @@ func (a *Agent) historyPublicationLocked() func() {
 	}
 }
 
+func (a *Agent) appendInterruptedToolResultsLocked() {
+	pending := make(map[string]llms.ToolCall)
+	var order []string
+	for _, message := range a.messages {
+		for _, part := range message.Parts {
+			switch value := part.(type) {
+			case llms.ToolCall:
+				if value.FunctionCall != nil {
+					pending[value.ID] = value
+					order = append(order, value.ID)
+				}
+			case llms.ToolCallResponse:
+				delete(pending, value.ToolCallID)
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	content, _ := json.Marshal(map[string]string{"error": "Tool execution was interrupted; the saved call was not restarted."})
+	for _, id := range order {
+		if call, exists := pending[id]; exists {
+			a.messages = append(a.messages, llms.MessageContent{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
+				llms.ToolCallResponse{ToolCallID: id, Name: call.FunctionCall.Name, Content: string(content)},
+			}})
+			delete(pending, id)
+		}
+	}
+}
+
 type HistorySnapshot struct {
 	Version       int                      `json:"version"`
 	Messages      []historySnapshotMessage `json:"messages"`

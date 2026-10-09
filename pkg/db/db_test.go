@@ -680,6 +680,89 @@ func waitSessionTestSignal(t *testing.T, signal <-chan struct{}, description str
 	}
 }
 
+func TestConversationSessionPruningAndAcquisitionOrderings(t *testing.T) {
+	for _, acquireFirst := range []bool{true, false} {
+		name := "prune_first"
+		if acquireFirst {
+			name = "acquisition_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sessions.db")
+			first, second := openSessionTestDB(t, path), openSessionTestDB(t, path)
+			directory := t.TempDir()
+			target, err := first.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "old"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			aged := time.Now().Add(-48 * time.Hour)
+			if err := first.Model(&ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("updated_at", aged).Error; err != nil {
+				t.Fatal(err)
+			}
+			paused, release := make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(release) })
+			defer resume()
+			pause := sync.OnceFunc(func() { close(paused); <-release })
+			type outcome struct {
+				pruned int64
+				err    error
+			}
+			result := make(chan outcome, 1)
+			if acquireFirst {
+				if err := first.Callback().Delete().Before("gorm:delete").Register("test:pause_prune", func(tx *gorm.DB) { pause() }); err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					count, err := first.PruneConversationSessions(24*time.Hour, directory)
+					result <- outcome{pruned: count, err: err}
+				}()
+				waitSessionTestSignal(t, paused, "prune before its delete")
+				if _, err := second.LeaseConversationSession(target.ID, directory, "owner", time.Hour); err != nil {
+					t.Fatal(err)
+				}
+				if err := second.Model(&ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("updated_at", aged).Error; err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := first.Callback().Raw().Before("gorm:raw").Register("test:pause_acquisition", func(tx *gorm.DB) {
+					if tx.Statement.SQL.String() == "BEGIN IMMEDIATE" {
+						pause()
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				go func() {
+					_, err := first.LeaseConversationSession(target.ID, directory, "owner", time.Hour)
+					result <- outcome{err: err}
+				}()
+				waitSessionTestSignal(t, paused, "acquisition before its write lock")
+				if count, err := second.PruneConversationSessions(24*time.Hour, directory); err != nil || count != 1 {
+					t.Fatalf("prune before acquisition = %d, %v", count, err)
+				}
+			}
+			resume()
+			select {
+			case got := <-result:
+				if acquireFirst && (got.err != nil || got.pruned != 0) {
+					t.Fatalf("prune deleted a concurrently acquired lease: %+v", got)
+				}
+				if !acquireFirst && !errors.Is(got.err, ErrSessionNotFound) {
+					t.Fatalf("acquisition resurrected a pruned session: %+v", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("competing maintenance operation did not finish")
+			}
+			current, err := second.GetConversationSession(target.ID, directory)
+			if acquireFirst {
+				if err != nil || current.LeaseToken != "owner" || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) || !current.UpdatedAt.Equal(aged) || string(current.History) != string(target.History) || string(current.Transcript) != string(target.Transcript) {
+					t.Fatalf("prune changed the acquired aggregate: %+v, %v", current, err)
+				}
+			} else if !errors.Is(err, ErrSessionNotFound) {
+				t.Fatalf("pruned session survived competing acquisition: %+v, %v", current, err)
+			}
+		})
+	}
+}
+
 func TestConversationSessionLeasesPruningAndMigration(t *testing.T) {
 	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
 	if err != nil {

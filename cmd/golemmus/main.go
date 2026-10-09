@@ -285,16 +285,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 	agent.WithSystemPrompt(systemPrompt)(a)
 	var restored *db.ConversationSession
 	if resume {
-		sessions, resumeErr := database.ListConversationSessions(directory)
-		if resumeErr == nil {
-			for _, session := range sessions {
-				if agent.ValidateConversationSession(session, time.Now()) != nil {
-					continue
-				}
-				restored = &session
-				break
-			}
-		}
+		restored, _ = newestResumableSession(database, directory)
 		if restored == nil {
 			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
 		}
@@ -315,6 +306,19 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
+}
+
+func newestResumableSession(database *db.DB, directory string) (*db.ConversationSession, error) {
+	sessions, err := database.ListConversationSessions(directory)
+	if err != nil {
+		return nil, err
+	}
+	for _, session := range sessions {
+		if agent.ValidateConversationSession(session, time.Now()) == nil {
+			return &session, nil
+		}
+	}
+	return nil, nil
 }
 
 func setupDb(l *slog.Logger) (database *db.DB, err error) {
