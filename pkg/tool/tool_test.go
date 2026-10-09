@@ -247,7 +247,7 @@ func TestToolDescriptions(t *testing.T) {
 		{"read start", tool.NewReadFile(), `{"filename":"notes.txt","start_line":3}`, `Read file "notes.txt" starting at line 3`, `{}`, "Read file without filename"},
 		{"read end", tool.NewReadFile(), `{"filename":"notes.txt","end_line":4}`, `Read file "notes.txt" through line 4`, `{}`, "Read file without filename"},
 		{"edit", tool.NewEditFile(), `{"filename":"notes.txt","old_text":"old","new_text":"new"}`, `Replace 3 bytes with 3 bytes in file "notes.txt"`, `{}`, "Edit file without filename"},
-		{"write file", tool.NewWriteFile(), `{"filename":"notes.txt","content":"hello"}`, `Write 5 bytes into file "notes.txt"`, `{}`, "Write file without filename"},
+		{"write file", tool.NewWriteFile(), `{"filename":"notes.txt","content":"hello"}`, `Write 5 bytes into file "notes.txt"`, `{}`, "Write file without filename. Raw request input: {}"},
 		{"delete file", tool.NewDeleteFile(), `{"path":"notes.txt"}`, `Delete file "notes.txt"`, `{}`, "Delete file without path"},
 		{"git command", tool.NewGitCmd(), `{"args":["status","--short"]}`, `Run git command "git status --short"`, `{}`, "Run git command without arguments"},
 		{"find command", tool.NewFindCmd(), `{"args":[".","-name","*.go"]}`, `Run find command "find . -name *.go"`, `{}`, "Run find command without arguments"},

@@ -76,7 +76,7 @@ func (t *WriteFile) Describe(ctx context.Context, input string) string {
 
 	filename, ok := describeString(args, "filename")
 	if !ok {
-		return fmt.Sprintf("Write file without filename. Raw request input:\n%s", t.summerizeInputString(input))
+		return fmt.Sprintf("Write file without filename. Raw request input: %s", t.summerizeInputString(input))
 	}
 	content, ok := args["content"].(string)
 	if !ok {
