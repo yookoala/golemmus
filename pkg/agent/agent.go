@@ -58,8 +58,6 @@ type Agent struct {
 	// triggers a turn by itself.
 	firstMsg string
 
-	messages []llms.MessageContent
-
 	// Provider tracking
 	activeProviderKey string
 	activeProviderCfg *provider.ProviderConfig
@@ -109,14 +107,15 @@ type Agent struct {
 	lastPingAt   time.Time
 	pingInFlight atomic.Bool
 
-	historyMu             sync.RWMutex
-	lastUserIndex         int
-	historyVersion        uint64
-	historySubscribers    map[uint64]func(HistoryMutation)
-	nextHistorySubscriber uint64
-	eventContextMu        sync.RWMutex
-	eventTurnID           string
-	eventGenerationID     string
+	// history owns the mutable model-history state: the message slice, the
+	// last-user index, the mutation version, and the mutation subscribers. No
+	// history mutation happens outside it; Agent keeps forwarding methods so
+	// existing callers are unchanged.
+	history *ConversationHistory
+
+	eventContextMu    sync.RWMutex
+	eventTurnID       string
+	eventGenerationID string
 }
 
 type eventSubscriber struct {
@@ -574,7 +573,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		id:                       uuid.New(),
 		definition:               defaultAgentDefinition(),
 		dependencies:             agentDependencies{Logger: slog.Default()},
-		lastUserIndex:            -1,
+		history:                  newConversationHistory(),
 		chRequests:               make(chan *Request),
 		chCommands:               make(chan *Request, 32),
 		commandWorkers:           make(chan struct{}, 4),
@@ -903,80 +902,47 @@ func (a *Agent) ActiveModelState() ModelState {
 	return state
 }
 
+// GetHistory returns a clone of the conversation history. The messages live in
+// the history owner; this forwarding method keeps the agent's reader API.
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
-	a.historyMu.RLock()
-	defer a.historyMu.RUnlock()
-	if a.messages == nil {
-		return nil, fmt.Errorf("no history available")
-	}
-	return cloneMessages(a.messages), nil
+	return a.history.Messages()
 }
 
+// RestoreHistory installs saved history through the owner. The saved messages
+// are kept exactly as they were saved: no system prompt is added and no saved
+// tool call is repaired.
 func (a *Agent) RestoreHistory(data []byte) error {
-	messages, lastUserIndex, err := DecodeHistory(data)
-	if err != nil {
-		return err
-	}
-	a.historyMu.Lock()
-	a.messages = messages
-	a.lastUserIndex = lastUserIndex
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
-	return nil
+	return a.history.Restore(data)
 }
 
+// EncodeHistory encodes the current history in the saved snapshot format.
 func (a *Agent) EncodeHistory() ([]byte, error) {
-	messages, lastUserIndex, _ := a.historySnapshot()
-	return EncodeHistory(messages, lastUserIndex)
+	return a.history.Encode()
+}
+
+// SubscribeHistory registers a history-mutation listener and returns its
+// unsubscribe. ConversationHistory.Subscribe states the delivery contract.
+func (a *Agent) SubscribeHistory(listener func(HistoryMutation)) func() {
+	return a.history.Subscribe(listener)
 }
 
 // InitializeHistory builds a fresh history from the definition. It is a no-op
 // once a history exists, whether initialized or restored, so it never adds a
-// second system message.
+// second system message. The definition is read as a copy, so the owner never
+// holds the agent's own skill map.
 func (a *Agent) InitializeHistory() {
-	policy := a.policy()
-
-	a.historyMu.Lock()
-	if len(a.messages) != 0 {
-		a.historyMu.Unlock()
-		return
-	}
-	a.messages = []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", policy.SystemPrompt, policy.Skills)),
-	}
-	a.lastUserIndex = -1
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
+	a.history.Initialize(a.Definition())
 }
 
-func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
-	a.historyMu.RLock()
-	defer a.historyMu.RUnlock()
-	return cloneMessages(a.messages), a.lastUserIndex, a.historyVersion
-}
-
+// appendHistory adds one generated message to the history through the owner.
 func (a *Agent) appendHistory(message llms.MessageContent) {
-	a.historyMu.Lock()
-	a.messages = append(a.messages, message)
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
+	a.history.Append(message)
 }
 
+// appendUserPrompt records an explicit user prompt through the owner, closing
+// tool calls that were left unresolved at that boundary.
 func (a *Agent) appendUserPrompt(content string) {
-	a.historyMu.Lock()
-	a.appendInterruptedToolResultsLocked()
-	a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman, content))
-	a.lastUserIndex = len(a.messages) - 1
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
+	a.history.AppendUserPrompt(content)
 }
 
 // Run starts the agent's main loop, allowing it to interact with the user and
@@ -1061,7 +1027,7 @@ func (a *Agent) Run() {
 				}()
 
 				// Call GenerateContent with the streaming function option and tools
-				history, _, _ := a.historySnapshot()
+				history, _, _ := a.history.Snapshot()
 				completion, err := llm.GenerateContent(ctx, history,
 					llms.WithTools(a.dependencies.Tools.Info()),
 					llms.WithStreamingFunc(
@@ -1238,7 +1204,7 @@ func (a *Agent) compactConversation() {
 		a.cancelMu.Unlock()
 	}()
 
-	history, lastUserIndex, version := a.historySnapshot()
+	history, lastUserIndex, version := a.history.Snapshot()
 	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
 		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
 		return
@@ -1321,19 +1287,16 @@ func (a *Agent) compactConversation() {
 		return
 	}
 
-	a.historyMu.Lock()
-	if a.historyVersion != version {
-		a.historyMu.Unlock()
-		err = errors.New("conversation changed while compaction was running")
+	// The replacement is a compare-and-replace against the version the compaction
+	// read. A conversation that moved on while the compactor ran is reported and
+	// left untouched.
+	if err := a.history.Replace(version, compacted, compactedLastUserIndex); err != nil {
+		if errors.Is(err, ErrHistoryVersionConflict) {
+			err = errors.New("conversation changed while compaction was running")
+		}
 		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
 	}
-	a.messages = compacted
-	a.lastUserIndex = compactedLastUserIndex
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
 	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
 }
 
@@ -1662,29 +1625,10 @@ func (a *Agent) Terminate() {
 
 // Peek returns the last generated message, or an error if there's no history.
 func (a *Agent) Peek() (llms.MessageContent, error) {
-	a.historyMu.RLock()
-	defer a.historyMu.RUnlock()
-	if len(a.messages) == 0 {
-		return llms.MessageContent{}, fmt.Errorf("no messages to peek")
-	}
-	return cloneMessages(a.messages[len(a.messages)-1:])[0], nil
+	return a.history.Peek()
 }
 
 // Pop removes and returns the last generated message from the state. Error if no history.
 func (a *Agent) Pop() (llms.MessageContent, error) {
-	a.historyMu.Lock()
-	if len(a.messages) == 0 {
-		a.historyMu.Unlock()
-		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
-	}
-	lastItem := cloneMessages(a.messages[len(a.messages)-1:])[0]
-	a.messages = a.messages[:len(a.messages)-1]
-	if a.lastUserIndex >= len(a.messages) {
-		a.lastUserIndex = -1
-	}
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
-	return lastItem, nil
+	return a.history.Pop()
 }

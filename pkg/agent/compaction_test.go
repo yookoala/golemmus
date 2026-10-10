@@ -55,17 +55,13 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	compactor := &fixedConversationCompactor{result: CompactionResult{PriorContext: "prior summary", PostPromptWork: "work summary"}}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.historyMu.Lock()
-	a.messages = []llms.MessageContent{
+	seedHistory(a, []llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "original system and skills"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
 		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: " latest prompt \n"}}},
 		llms.TextParts(llms.ChatMessageTypeAI, "latest response"),
-	}
-	a.lastUserIndex = 3
-	a.historyVersion++
-	a.historyMu.Unlock()
+	}, 3)
 	var mutations []HistoryMutation
 	defer a.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
 	events := runCompactionAndCollectEvents(t, a)
@@ -91,16 +87,12 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 func TestAgentCompactionFailurePreservesHistory(t *testing.T) {
 	compactor := &fixedConversationCompactor{err: errors.New("compaction provider failed")}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.historyMu.Lock()
-	a.messages = []llms.MessageContent{
+	seedHistory(a, []llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "work"),
-	}
-	a.lastUserIndex = 2
-	a.historyVersion++
-	a.historyMu.Unlock()
+	}, 2)
 	before, _ := a.GetHistory()
 	events := runCompactionAndCollectEvents(t, a)
 	if events[len(events)-1].Phase != TurnPhaseFailed || !events[len(events)-1].End {
@@ -114,6 +106,60 @@ func TestAgentCompactionFailurePreservesHistory(t *testing.T) {
 		if before[i].Role != after[i].Role || before[i].Parts[0].(llms.TextContent).Text != after[i].Parts[0].(llms.TextContent).Text {
 			t.Fatalf("failed compaction changed message %d", i)
 		}
+	}
+}
+
+func TestAgentCompactionCommitRejectsAConversationThatMovedOn(t *testing.T) {
+	compactor := &gatedCompactor{started: make(chan struct{}), release: make(chan struct{})}
+	defer func() {
+		select {
+		case <-compactor.release:
+		default:
+			close(compactor.release)
+		}
+	}()
+	a := NewAgent(WithConversationCompactor(compactor))
+	seedHistory(a, []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
+		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
+	}, 3)
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	var recorder mutationRecorder
+	defer a.SubscribeHistory(recorder.record)()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.compactConversation()
+	}()
+	select {
+	case <-compactor.started:
+	case <-time.After(time.Second):
+		t.Fatal("compaction did not start")
+	}
+
+	a.appendUserPrompt("a new prompt arrived during compaction")
+	deliveries := recorder.count()
+	close(compactor.release)
+
+	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindTurn && event.End })
+	if event.Phase != TurnPhaseFailed || !strings.Contains(event.Detail, "conversation changed while compaction was running") {
+		t.Fatalf("stale compaction commit = %+v", event)
+	}
+	<-done
+
+	history, err := a.GetHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 5 || history[3].Parts[0].(llms.TextContent).Text != "latest prompt" || history[4].Parts[0].(llms.TextContent).Text != "a new prompt arrived during compaction" {
+		t.Fatalf("a rejected compaction commit changed the conversation: %+v", history)
+	}
+	if got := recorder.count(); got != deliveries {
+		t.Fatalf("a rejected compaction commit published %d extra mutations", got-deliveries)
 	}
 }
 
