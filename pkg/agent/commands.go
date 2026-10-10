@@ -28,11 +28,6 @@ type CommandUIResult struct {
 	Action    string `json:"action,omitempty"`
 }
 
-type pendingModelSwitch struct {
-	RequestID string
-	Model     ModelInfo
-}
-
 type ParsedUserInput struct {
 	Text    string
 	Command *UserCommand

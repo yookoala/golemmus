@@ -29,10 +29,15 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 	t.Helper()
 	eventStream, unsubscribe := a.Subscribe()
 	defer unsubscribe()
+	operation, ok := a.tryAcquireOperation()
+	if !ok {
+		t.Fatal("compaction could not take the operation boundary")
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.compactConversation(a.emitter("", ""))
+		a.compactConversation(operation, a.emitter("", ""))
+		operation.finish()
 	}()
 	var events []*Event
 	for {
@@ -130,10 +135,15 @@ func TestAgentCompactionCommitRejectsAConversationThatMovedOn(t *testing.T) {
 	var recorder mutationRecorder
 	defer a.SubscribeHistory(recorder.record)()
 
+	operation, ok := a.tryAcquireOperation()
+	if !ok {
+		t.Fatal("compaction could not take the operation boundary")
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.compactConversation(a.emitter("", ""))
+		a.compactConversation(operation, a.emitter("", ""))
+		operation.finish()
 	}()
 	select {
 	case <-compactor.started:

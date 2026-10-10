@@ -19,6 +19,7 @@ const sessionRestoreLeaseTTL = 30 * time.Second
 
 type SessionRestoreHandoff struct {
 	client        *Agent
+	operation     *OperationHandle
 	session       session.Session
 	lease         session.Lease
 	messages      []llms.MessageContent
@@ -30,14 +31,18 @@ type SessionRestoreHandoff struct {
 	err           error
 }
 
+// PrepareSessionRestore takes the operation boundary for the restore and hands
+// it to the returned handoff, which holds it until the installation is
+// acknowledged or rejected.
 func (a *Agent) PrepareSessionRestore(id string) (*SessionRestoreHandoff, error) {
-	if !a.tryBeginCommandOperation() {
+	operation, ok := a.tryAcquireOperation()
+	if !ok {
 		return nil, ErrSessionRestoreBusy
 	}
-	return a.prepareSessionRestore(id)
+	return a.prepareSessionRestore(id, operation)
 }
 
-func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff, err error) {
+func (a *Agent) prepareSessionRestore(id string, operation *OperationHandle) (handoff *SessionRestoreHandoff, err error) {
 	var lease session.Lease
 	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	defer func() {
@@ -45,7 +50,7 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 			if lease != "" {
 				_ = a.dependencies.Sessions.ReleaseLease(context.Background(), id, lease)
 			}
-			a.finishOperation()
+			operation.finish()
 		}
 	}()
 	if a.dependencies.Sessions == nil || a.dependencies.SessionDirectory == "" || a.isShuttingDown() {
@@ -75,7 +80,7 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 	if err != nil {
 		return nil, err
 	}
-	handoff = &SessionRestoreHandoff{client: a, session: leased, lease: lease, messages: messages, lastUserIndex: lastUserIndex, transcript: restored, done: make(chan struct{})}
+	handoff = &SessionRestoreHandoff{client: a, operation: operation, session: leased, lease: lease, messages: messages, lastUserIndex: lastUserIndex, transcript: restored, done: make(chan struct{})}
 	go handoff.monitor()
 	return handoff, nil
 }
@@ -109,7 +114,7 @@ func (handoff *SessionRestoreHandoff) Commit(install func() error) error {
 	err := handoff.commit(install)
 	handoff.resolve(err)
 	handoff.mu.Unlock()
-	handoff.client.finishOperation()
+	handoff.operation.finish()
 	close(handoff.done)
 	return err
 }
@@ -118,7 +123,7 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if install == nil || handoff.client.isShuttingDown() {
 		return errors.New("session restore handoff cannot be installed")
 	}
-	if err := handoff.client.dependencies.Context.Err(); err != nil {
+	if err := handoff.operation.Context().Err(); err != nil {
 		return err
 	}
 	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
@@ -150,7 +155,7 @@ func (handoff *SessionRestoreHandoff) Reject(err error) {
 	}
 	handoff.resolve(err)
 	handoff.mu.Unlock()
-	handoff.client.finishOperation()
+	handoff.operation.finish()
 	close(handoff.done)
 }
 
@@ -177,8 +182,8 @@ func (handoff *SessionRestoreHandoff) monitor() {
 	case <-handoff.done:
 	case <-handoff.client.chDone:
 		handoff.Reject(errors.New("agent stopped during session restore"))
-	case <-handoff.client.dependencies.Context.Done():
-		handoff.Reject(handoff.client.dependencies.Context.Err())
+	case <-handoff.operation.Context().Done():
+		handoff.Reject(handoff.operation.Context().Err())
 	case <-timer.C:
 		handoff.Reject(errors.New("session restore handoff timed out"))
 	}
