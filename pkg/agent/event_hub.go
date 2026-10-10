@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 )
@@ -49,21 +50,22 @@ func (s *eventSubscriber) stop() {
 
 // EventHub owns subscriber registration, per-subscriber queues, the legacy
 // Receive compatibility queue, ordered dispatch, and closure. It is the single
-// ordering authority: it assigns each event's Sequence and enqueues it under
-// the same hub lock, so one subscriber never sees a larger sequence before a
-// smaller one from the same hub.
+// ordering authority: one hub-wide sequence counter is shared by all streams,
+// and the sequence is stamped on each delivery copy under the same hub lock
+// that enqueues it, so every stream sees monotonic, gapless order.
 //
 // Every delivery is a per-consumer copy (Event.Clone): one subscriber editing
 // its event cannot change another subscriber's event or the producer's
-// original. The opaque SessionHandoff capability pointer is shared across the
-// copies because local consumers rely on its identity; it is a credential,
-// not payload data.
+// original, and publishing never mutates the producer's event. The opaque
+// SessionHandoff capability pointer is shared across the copies because local
+// consumers rely on its identity; it is a credential, not payload data.
 //
 // The hub is not durable. It promises no replay, no lossless recording, and
 // no terminal delivery after a subscriber is disconnected or the hub is
 // closed; consumers observe closure through the closed channel or a Receive
-// error rather than a silently implied completion. Execution results remain a
-// separate contract.
+// error rather than a silently implied completion. Closing the hub also
+// releases a parked legacy receiver, independent of the agent's done signal.
+// Execution results remain a separate contract.
 type EventHub struct {
 	mu               sync.Mutex
 	subscribers      map[uint64]*eventSubscriber
@@ -80,22 +82,32 @@ type EventHub struct {
 
 	// done is the owning agent's shutdown signal; delivery observes it.
 	done <-chan int
+
+	// logger reports overflow disconnections to the producer side.
+	logger *slog.Logger
 }
 
-func newEventHub(done <-chan int) *EventHub {
+// newEventHub builds a hub whose delivery observes the given shutdown signal.
+// A nil logger falls back to slog.Default().
+func newEventHub(done <-chan int, logger *slog.Logger) *EventHub {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &EventHub{
 		subscribers: make(map[uint64]*eventSubscriber),
 		legacy:      make(chan *Event, eventQueueCapacity),
 		done:        done,
+		logger:      logger,
 	}
 }
 
-// publish stamps the next sequence and enqueues a copy to every consumer
-// under the same hub lock, so one consumer never sees a larger sequence
-// before a smaller one from the same hub. All enqueues are non-blocking: an
-// overflowing subscriber or a full legacy queue disconnects that consumer
-// without delaying the producer, the shutdown path, or the other consumers.
-// Publishing after close delivers to nobody.
+// publish stamps the next hub sequence onto each delivery copy and enqueues
+// it under the same hub lock, so every consumer sees monotonic, gapless order
+// from the one hub-wide counter. The producer's own event is never mutated.
+// All enqueues are non-blocking: an overflowing subscriber or a full legacy
+// queue disconnects that consumer (logged at Warn) without delaying the
+// producer, the shutdown path, or the other consumers. Publishing after
+// close delivers to nobody.
 //
 // Delivery policy (labeled change): the legacy Receive queue used to block
 // the producer when its consumer fell behind, which could indefinitely stall
@@ -109,23 +121,31 @@ func (h *EventHub) publish(event *Event) {
 		return
 	}
 	h.sequence++
-	event.Sequence = h.sequence
+	sequence := h.sequence
 	if h.legacyUsed.Load() && !h.legacyDisconnected.Load() {
+		delivery := event.Clone()
+		delivery.Sequence = sequence
 		select {
-		case h.legacy <- event.Clone():
+		case h.legacy <- delivery:
 		default:
 			h.legacyDisconnected.Store(true)
+			h.logger.Warn("legacy event receiver disconnected after queue overflow", "consumer", "legacy", "sequence", sequence)
 		}
 	}
 	var overflowed []*eventSubscriber
+	var overflowedIDs []uint64
 	for id, subscriber := range h.subscribers {
-		if !subscriber.publish(event.Clone()) {
+		delivery := event.Clone()
+		delivery.Sequence = sequence
+		if !subscriber.publish(delivery) {
 			overflowed = append(overflowed, subscriber)
+			overflowedIDs = append(overflowedIDs, id)
 			delete(h.subscribers, id)
 		}
 	}
 	h.mu.Unlock()
-	for _, subscriber := range overflowed {
+	for index, subscriber := range overflowed {
+		h.logger.Warn("event subscriber disconnected after queue overflow", "subscriber_id", overflowedIDs[index], "sequence", sequence)
 		subscriber.stop()
 	}
 }
@@ -153,8 +173,9 @@ func (h *EventHub) subscribe(initial func() *Event) (<-chan *Event, func()) {
 			h.mu.Lock()
 			if _, active := h.subscribers[id]; active {
 				h.sequence++
-				event.Sequence = h.sequence
-				subscriber.publish(event)
+				delivery := event.Clone()
+				delivery.Sequence = h.sequence
+				subscriber.publish(delivery)
 			}
 			h.mu.Unlock()
 		}
@@ -174,15 +195,30 @@ func (h *EventHub) subscribe(initial func() *Event) (<-chan *Event, func()) {
 
 // receive delivers from the legacy compatibility queue. The first call marks
 // the hub as having a legacy consumer. When the legacy queue overflowed and
-// the consumer was disconnected, receive drains what is still queued and
-// then reports the disconnection as an error; it never blocks forever on an
-// abandoned queue, and it never silently implies completion. After the agent
-// is done, receive reports closure.
+// the consumer was disconnected, receive drains what is still queued and then
+// reports the disconnection as an error; when the hub is closed it drains the
+// remaining buffered events and reports closure. It never blocks forever on
+// an abandoned or closed queue, and it never silently implies completion.
+// After the agent is done, receive reports closure.
 func (h *EventHub) receive() (*Event, error) {
 	h.legacyUsed.Store(true)
+	h.mu.Lock()
+	closed := h.closed
+	h.mu.Unlock()
+	if closed {
+		// Receiving from the closed legacy queue never blocks: it drains the
+		// buffered events and then reports closure.
+		if event, ok := <-h.legacy; ok {
+			return event, nil
+		}
+		return nil, fmt.Errorf("event hub is closed")
+	}
 	if h.legacyDisconnected.Load() {
 		select {
-		case event := <-h.legacy:
+		case event, ok := <-h.legacy:
+			if !ok {
+				return nil, fmt.Errorf("event hub is closed")
+			}
 			return event, nil
 		default:
 			return nil, fmt.Errorf("legacy event receiver disconnected after queue overflow")
@@ -191,14 +227,19 @@ func (h *EventHub) receive() (*Event, error) {
 	select {
 	case <-h.done:
 		return nil, fmt.Errorf("agent is done")
-	case event := <-h.legacy:
+	case event, ok := <-h.legacy:
+		if !ok {
+			return nil, fmt.Errorf("event hub is closed")
+		}
 		return event, nil
 	}
 }
 
-// close disconnects every subscriber exactly once and marks the hub closed;
-// later subscribes return closed channels and later publishes deliver to
-// nobody.
+// close disconnects every subscriber exactly once, marks the hub closed, and
+// releases a parked legacy receiver: the legacy queue is closed under the hub
+// lock, so a consumer waiting in receive wakes and reports closure even when
+// the agent's done signal is not closed. Later subscribes return closed
+// channels and later publishes deliver to nobody.
 func (h *EventHub) close() {
 	h.mu.Lock()
 	if h.closed {
@@ -206,6 +247,7 @@ func (h *EventHub) close() {
 		return
 	}
 	h.closed = true
+	close(h.legacy)
 	subscribers := make([]*eventSubscriber, 0, len(h.subscribers))
 	for id, subscriber := range h.subscribers {
 		subscribers = append(subscribers, subscriber)

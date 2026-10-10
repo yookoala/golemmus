@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -327,7 +328,10 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			// capability; the local adapter asserts it back to its concrete
 			// type. Pointer identity is preserved across delivery, so the
 			// duplicate-event check below still works.
-			handoff, _ := msg.event.SessionHandoff.(*agent.SessionRestoreHandoff)
+			handoff, ok := msg.event.SessionHandoff.(*agent.SessionRestoreHandoff)
+			if !ok && msg.event.SessionHandoff != nil {
+				slog.Warn("session event carried an unrecognized restore handoff capability", "capability_type", fmt.Sprintf("%T", msg.event.SessionHandoff))
+			}
 			if handoff != nil && handoff == g.ensureRuntime().lastSessionHandoff {
 				return effect
 			}

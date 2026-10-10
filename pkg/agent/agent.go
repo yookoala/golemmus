@@ -335,7 +335,6 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		ioLock:                   new(sync.RWMutex),
 		activeProviderKey:        DefaultProviderKey,
 	}
-	a.events = newEventHub(a.chDone)
 
 	// Apply the provided configurations to the agent. The safe default logger is
 	// resolved before any option runs, so a rejected option is always reported
@@ -345,6 +344,10 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			a.dependencies.Logger.Error("Failed to apply agent config", "error", err)
 		}
 	}
+
+	// The event hub reports delivery disconnections through the agent's
+	// resolved logger.
+	a.events = newEventHub(a.chDone, a.dependencies.Logger)
 
 	// Ensure some of the dependencies exists for agent to proper function.
 	// a.dependencies.Logger needs no fallback: NewAgent seeds the process default
@@ -1273,8 +1276,12 @@ func channelClosed(ch <-chan struct{}) bool {
 	}
 }
 
-// Receive waits for a message from the agent. It is the legacy compatibility
-// consumer; EventHub.receive states the delivery and closure semantics.
+// Receive waits for a message from the agent.
+//
+// Deprecated: Receive is the legacy compatibility consumer of the hub's
+// bounded legacy queue; EventHub.receive states the delivery and closure
+// semantics. Prefer Subscribe. Receive is scheduled to be removed alongside
+// the child 016 adapter work that retires the local compatibility layer.
 func (a *Agent) Receive() (*Event, error) {
 	return a.events.receive()
 }
