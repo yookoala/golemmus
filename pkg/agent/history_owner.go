@@ -193,11 +193,16 @@ func (h *ConversationHistory) Pop() (llms.MessageContent, error) {
 }
 
 // Subscribe registers a mutation listener and returns its unsubscribe. The
-// listener receives the current snapshot first, then one delivery per
-// mutation, each carrying the version of the snapshot it encodes. The initial
-// delivery and every later delivery are made after the lock is released, so a
-// listener may read or mutate the owner, or unsubscribe itself, without
-// deadlocking. Unsubscribing is idempotent.
+// listener is delivered the current snapshot, then one delivery per mutation,
+// each carrying the version of the snapshot it encodes. Deliveries run after the
+// lock is released, so a listener may read or mutate the owner without
+// deadlocking, and deliveries to one listener may arrive concurrently and out of
+// order when mutations come from several goroutines: the initial snapshot can
+// even arrive after a later mutation. A listener must therefore be thread-safe
+// and must track the highest version it has accepted, ignoring every delivery at
+// or below it, the way the session coordinator does. The returned unsubscribe is
+// available once Subscribe returns and is idempotent; a listener cannot
+// unsubscribe itself during its initial delivery, only from a later one.
 func (h *ConversationHistory) Subscribe(listener func(HistoryMutation)) func() {
 	h.mu.Lock()
 	if h.subscribers == nil {
