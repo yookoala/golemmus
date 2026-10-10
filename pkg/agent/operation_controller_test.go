@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -40,6 +41,19 @@ func awaitTestIdle(t *testing.T, controller *OperationController, message string
 	}
 }
 
+// assertNotReady waits a short negative window and fails if something that must
+// stay blocked becomes ready. The window asserts a persistent invariant rather
+// than measuring a duration: a heavily loaded machine can only reduce the
+// sensitivity of the check, it cannot make it fail on its own.
+func assertNotReady[T any](t *testing.T, ready <-chan T, message string) {
+	t.Helper()
+	select {
+	case unexpected := <-ready:
+		t.Fatalf("%s: %v", message, unexpected)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
 func TestOperationCompletionWaitsForInFlightSelection(t *testing.T) {
 	// Turn-versus-selection, turn first: the turn completes while a model
 	// selection is still being validated, so its handle keeps the boundary
@@ -52,11 +66,7 @@ func TestOperationCompletionWaitsForInFlightSelection(t *testing.T) {
 		turn.finish()
 		close(finished)
 	}()
-	select {
-	case <-finished:
-		t.Fatal("the operation boundary closed while a model selection was in flight")
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, finished, "the operation boundary closed while a model selection was in flight")
 	if _, ok := controller.tryAcquire(); ok {
 		t.Fatal("a new operation started while the completing turn held the selection barrier")
 	}
@@ -80,11 +90,7 @@ func TestShutdownCleanupDoesNotWaitForAnUnreachableSelectionReservation(t *testi
 		controller.awaitIdle()
 		close(idle)
 	}()
-	select {
-	case <-idle:
-		t.Fatal("cleanup completed while a selection reservation was reachable")
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, idle, "cleanup completed while a selection reservation was reachable")
 	controller.requestStop()
 	select {
 	case <-idle:
@@ -115,11 +121,7 @@ func TestOperationControllerExcludesMutatingOperations(t *testing.T) {
 		}
 		blocked <- err
 	}()
-	select {
-	case err := <-blocked:
-		t.Fatalf("a second operation waited into an active boundary: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, blocked, "a second operation waited into an active boundary")
 	first.finish()
 	select {
 	case err := <-blocked:
@@ -244,11 +246,7 @@ func TestSelectionBarrierBlocksAndOpensForReservations(t *testing.T) {
 	if resolved := controller.resolveSelection(first); !resolved {
 		t.Fatal("the first reservation resolve was refused")
 	}
-	select {
-	case <-waiter:
-		t.Fatal("the barrier opened while a reservation was still in flight")
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, waiter, "the barrier opened while a reservation was still in flight")
 	if resolved := controller.resolveSelection(second); !resolved {
 		t.Fatal("the last reservation resolve was refused")
 	}
@@ -313,19 +311,15 @@ func TestOperationControllerAppliesPendingInstallBeforeNextOperation(t *testing.
 	controller, applied := newTestOperationController()
 	active := mustAcquireTestOperation(t, controller)
 
-	disposition, superseded, handle := controller.queueModelSwitch(&pendingModelSwitch{RequestID: "first", Model: ModelInfo{ProviderKey: "provider-a", ID: "model-a"}})
-	if disposition != modelSwitchQueued || superseded != nil || handle != nil {
-		t.Fatalf("first queued install = %d, superseded %+v, handle %v", disposition, superseded, handle)
+	disposition, superseded := controller.queueModelSwitch(&pendingModelSwitch{RequestID: "first", Model: ModelInfo{ProviderKey: "provider-a", ID: "model-a"}}, nil)
+	if disposition != modelSwitchQueued || superseded != nil {
+		t.Fatalf("first queued install = %d, superseded %+v", disposition, superseded)
 	}
-	disposition, superseded, handle = controller.queueModelSwitch(&pendingModelSwitch{RequestID: "second", Model: ModelInfo{ProviderKey: "provider-b", ID: "model-b"}})
-	if disposition != modelSwitchQueued || superseded == nil || superseded.RequestID != "first" || handle != nil {
-		t.Fatalf("newest install did not supersede the older one: %d, %+v, %v", disposition, superseded, handle)
+	disposition, superseded = controller.queueModelSwitch(&pendingModelSwitch{RequestID: "second", Model: ModelInfo{ProviderKey: "provider-b", ID: "model-b"}}, nil)
+	if disposition != modelSwitchQueued || superseded == nil || superseded.RequestID != "first" {
+		t.Fatalf("newest install did not supersede the older one: %d, %+v", disposition, superseded)
 	}
-	select {
-	case pending := <-applied:
-		t.Fatalf("a pending install ran before the active operation completed: %+v", pending)
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, applied, "a pending install ran before the active operation completed")
 
 	active.finish()
 	select {
@@ -347,22 +341,61 @@ func TestOperationControllerIdleInstallHoldsTheBoundary(t *testing.T) {
 		startedOnce.Do(func() { close(started) })
 		<-release
 	})
-	pending := &pendingModelSwitch{RequestID: "only", Model: ModelInfo{ProviderKey: "provider-a", ID: "model-a"}}
-	disposition, superseded, handle := controller.queueModelSwitch(pending)
-	if disposition != modelSwitchStarted || superseded != nil || handle == nil {
-		t.Fatalf("idle install = %d, superseded %+v, handle %v", disposition, superseded, handle)
+	disposition, superseded := controller.queueModelSwitch(&pendingModelSwitch{RequestID: "only", Model: ModelInfo{ProviderKey: "provider-a", ID: "model-a"}}, nil)
+	if disposition != modelSwitchStarted || superseded != nil {
+		t.Fatalf("idle install = %d, superseded %+v", disposition, superseded)
 	}
-	go controller.runInstall(pending, handle)
 	select {
 	case <-started:
 	case <-time.After(time.Second):
-		t.Fatal("the idle install never ran")
+		t.Fatal("the controller did not start the idle install")
 	}
 	if _, ok := controller.tryAcquire(); ok {
 		t.Fatal("an install operation did not hold the boundary while it ran")
 	}
 	close(release)
 	awaitTestIdle(t, controller, "the install operation left the controller busy")
+}
+
+// TestIdleModelInstallLaunchIsOwnedByTheController pins the shape that makes a
+// leaked install impossible: queueModelSwitch publishes the accepted outcome,
+// starts the install, and releases the boundary it took, all without the caller
+// holding a handle or launching anything.
+func TestIdleModelInstallLaunchIsOwnedByTheController(t *testing.T) {
+	var acceptedPublished atomic.Bool
+	installObserved := make(chan bool, 1)
+	applied := make(chan *pendingModelSwitch, 4)
+	controller := newOperationController(context.Background(), func(pending *pendingModelSwitch) {
+		// The install must not begin before the accepted outcome was published.
+		installObserved <- acceptedPublished.Load()
+		applied <- pending
+	})
+	disposition, superseded := controller.queueModelSwitch(&pendingModelSwitch{RequestID: "only", Model: ModelInfo{ProviderKey: "provider-a", ID: "model-a"}}, func() {
+		// Publishing is not instantaneous, so the ordering guarantee must not
+		// depend on the accepted callback being fast.
+		time.Sleep(20 * time.Millisecond)
+		acceptedPublished.Store(true)
+	})
+	if disposition != modelSwitchStarted || superseded != nil {
+		t.Fatalf("idle install = %d, superseded %+v", disposition, superseded)
+	}
+	select {
+	case observed := <-installObserved:
+		if !observed {
+			t.Fatal("the install started before the accepted outcome was published")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the controller did not run the install it started")
+	}
+	select {
+	case pending := <-applied:
+		if pending.RequestID != "only" {
+			t.Fatalf("the wrong install ran: %+v", pending)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the controller did not run the install it started")
+	}
+	awaitTestIdle(t, controller, "the install the controller started never released the boundary")
 }
 
 func TestModelInstallExecutorRunsOutsideControllerLocks(t *testing.T) {
@@ -381,12 +414,14 @@ func TestModelInstallExecutorRunsOutsideControllerLocks(t *testing.T) {
 		}
 		close(applied)
 	})
-	pending := &pendingModelSwitch{RequestID: "install", Model: ModelInfo{ID: "model-a"}}
-	disposition, _, handle := controller.queueModelSwitch(pending)
+	disposition, _ := controller.queueModelSwitch(&pendingModelSwitch{RequestID: "install", Model: ModelInfo{ID: "model-a"}}, func() {
+		if _, ok := controller.tryAcquire(); ok {
+			applied <- errors.New("the accepted callback ran without the install boundary")
+		}
+	})
 	if disposition != modelSwitchStarted {
 		t.Fatalf("install disposition = %d, want started", disposition)
 	}
-	go controller.runInstall(pending, handle)
 	select {
 	case err := <-applied:
 		if err != nil {
@@ -464,11 +499,7 @@ func TestOperationControllerShutdownIsDistinctFromCleanup(t *testing.T) {
 		controller.awaitIdle()
 		close(idle)
 	}()
-	select {
-	case <-idle:
-		t.Fatal("cleanup completed while an operation was still active")
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, idle, "cleanup completed while an operation was still active")
 	active.finish()
 	select {
 	case <-idle:
@@ -493,11 +524,7 @@ func TestOperationControllerWaitsForInFlightSelectionBeforeCleanup(t *testing.T)
 		controller.awaitIdle()
 		close(idle)
 	}()
-	select {
-	case <-idle:
-		t.Fatal("cleanup completed while a selection was in flight")
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, idle, "cleanup completed while a selection was in flight")
 	controller.resolveSelection(token)
 	select {
 	case <-idle:

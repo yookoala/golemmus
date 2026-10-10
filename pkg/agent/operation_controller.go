@@ -98,6 +98,9 @@ type OperationController struct {
 // context operation handles derive from, and applySwitch is the executor that
 // installs a pending model switch outside the controller lock.
 func newOperationController(root context.Context, applySwitch func(*pendingModelSwitch)) *OperationController {
+	// invariant: NewAgent always supplies the agent's resolved root context and a
+	// real executor; the root fallback only covers a controller built directly by
+	// a test.
 	if root == nil {
 		root = context.Background()
 	}
@@ -147,6 +150,10 @@ func (c *OperationController) requestStop() {
 // join path that separates cleanup-complete from a stop request, and it is driven
 // by the controller's own state rather than by a consumer draining events or
 // commands.
+//
+// It joins only what holds the operation boundary. Discovery workers started by
+// startModelDiscovery hold no boundary and are not joined here; joining the
+// request, command, and discovery workers is child 014's dispatcher territory.
 func (c *OperationController) awaitIdle() {
 	c.mu.Lock()
 	if c.idleLocked() {
@@ -183,12 +190,14 @@ func (c *OperationController) notifyIdleLocked() {
 }
 
 // acquire waits for the operation boundary and returns the handle that owns it.
-// It waits out the active operation, then the selection barrier, then any
-// pending model install, applying each pending install through the executor
+// It blocks: it waits out the active operation, then the selection barrier, then
+// any pending model install, applying each pending install through the executor
 // outside the controller lock. It returns ErrOperationStopped when the agent is
-// stopping, or ctx's error when the wait is canceled; a canceled wait leaves
-// the controller exactly as it was.
+// stopping, or ctx's error when the wait is canceled; a canceled wait leaves the
+// controller exactly as it was.
 func (c *OperationController) acquire(ctx context.Context) (*OperationHandle, error) {
+	// invariant: callers pass a live context; nil falls back to the controller's
+	// root rather than inventing an uncancellable operation.
 	if ctx == nil {
 		ctx = c.root
 	}
@@ -201,6 +210,9 @@ func (c *OperationController) acquire(ctx context.Context) (*OperationHandle, er
 		if c.active {
 			done := c.done
 			c.mu.Unlock()
+			// invariant: active is true only while done is non-nil, so this arm is
+			// a broken controller, not a stop. It is reported as stopped because a
+			// corrupt slot can no longer hand the boundary to anyone.
 			if done == nil {
 				return nil, ErrOperationStopped
 			}
@@ -225,6 +237,13 @@ func (c *OperationController) acquire(ctx context.Context) (*OperationHandle, er
 				return nil, ctx.Err()
 			}
 		}
+		// invariant: pendingSwitch != nil implies active is true, because
+		// queueModelSwitch only parks an install behind an operation it made take
+		// the boundary, and complete applies or discards it before releasing that
+		// boundary. So this arm is not reachable through the current callers. It
+		// stays as the state machine's own guarantee: a pending install is never
+		// carried past a boundary acquisition, which is what keeps a new operation
+		// from starting on a model a selection already replaced.
 		if c.pendingSwitch != nil {
 			pending := c.pendingSwitch
 			c.pendingSwitch = nil
@@ -315,43 +334,66 @@ func (c *OperationController) resolveSelection(token uint64) bool {
 	return true
 }
 
-// queueModelSwitch records one model-install request. It returns what happened,
-// the install it superseded (if any), and, when it took the boundary, the
-// handle that owns the install operation. Command events for the outcome are
-// the agent's to publish, outside this lock.
-func (c *OperationController) queueModelSwitch(pending *pendingModelSwitch) (modelSwitchDisposition, *pendingModelSwitch, *OperationHandle) {
+// queueModelSwitch records one model-install request and, when the agent is
+// idle, starts the install operation itself: it publishes the accepted outcome
+// through onAccepted, then runs the install executor in its own goroutine and
+// completes the handle it created. A caller cannot take the install boundary and
+// then fail to run or release it, because it never receives that handle.
+//
+// onAccepted is invoked after the controller lock is released, so event
+// publication and provider work never happen under it, and it runs before the
+// install executor, so the accepted outcome is published before the install's
+// own result events. invariant: callers pass a non-nil onAccepted; the guard
+// below only covers a controller built directly by a test. The return values are
+// the disposition and the install this one superseded, if any.
+//
+// invariant: pendingSwitch != nil implies active is true. An install is parked
+// only behind an operation that already holds the boundary, and complete drains
+// or discards it before releasing that boundary.
+func (c *OperationController) queueModelSwitch(pending *pendingModelSwitch, onAccepted func()) (modelSwitchDisposition, *pendingModelSwitch) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.stoppedLocked() {
-		return modelSwitchStopped, nil, nil
+		c.mu.Unlock()
+		return modelSwitchStopped, nil
 	}
 	if c.active {
 		previous := c.pendingSwitch
 		c.pendingSwitch = pending
-		return modelSwitchQueued, previous, nil
+		c.mu.Unlock()
+		return modelSwitchQueued, previous
 	}
-	return modelSwitchStarted, nil, c.startLocked()
+	handle := c.startLocked()
+	c.mu.Unlock()
+	if onAccepted != nil {
+		onAccepted()
+	}
+	go c.runInstall(pending, handle)
+	return modelSwitchStarted, nil
 }
 
-// runInstall applies one install that queueModelSwitch started for it. It runs
-// the executor outside the controller lock and then completes the handle the
-// controller handed back, so the install holds the operation boundary for its
-// whole duration.
+// runInstall applies one install the controller started: it runs the executor
+// outside the controller lock and then completes the handle the controller
+// created, so the install holds the operation boundary for its whole duration.
 func (c *OperationController) runInstall(pending *pendingModelSwitch, handle *OperationHandle) {
 	c.applySwitch(pending)
 	handle.finish()
 }
 
-// complete closes the operation slot a handle acquired. It is exactly-once for
-// that slot: once the generation it carries is no longer the active slot, the
-// release is a no-op, so a late or duplicated release cannot finish a newer
-// operation. Before closing, it applies any install queued against this
-// operation and waits out any selection barrier, as the operation boundary is
-// held until the agent is genuinely idle.
-func (c *OperationController) complete(generation uint64, handle *OperationHandle) {
+// complete closes the operation slot the handle acquired. It is exactly-once for
+// that slot: once the generation the handle carries is no longer the active
+// slot, the release is a no-op, so a late or duplicated release cannot finish a
+// newer operation.
+//
+// It is not a cheap release: before closing, it applies any model install queued
+// against this operation and waits out any selection barrier, so the operation
+// boundary is held until the agent is genuinely idle.
+//
+// invariant: pendingSwitch != nil implies active is true, which is why the
+// install arm below runs while this slot is still the active one.
+func (c *OperationController) complete(handle *OperationHandle) {
 	for {
 		c.mu.Lock()
-		if !c.active || c.generation != generation {
+		if !c.active || c.generation != handle.generation {
 			c.mu.Unlock()
 			handle.cancel()
 			return
@@ -428,6 +470,10 @@ func (h *OperationHandle) Generation() uint64 {
 // exactly-once for the slot it acquired: a repeated finish, and a finish of a
 // handle whose slot an earlier completion already closed, complete nothing and
 // cannot touch a newer operation.
+//
+// It is not a cheap release: finish may apply a queued model install and wait out
+// the selection barrier before returning, so callers must not treat it as a
+// non-blocking handoff or run it while holding a lock another worker needs.
 func (h *OperationHandle) finish() {
-	h.controller.complete(h.generation, h)
+	h.controller.complete(h)
 }
