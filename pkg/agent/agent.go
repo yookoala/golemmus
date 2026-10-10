@@ -109,10 +109,6 @@ type Agent struct {
 	// history mutation happens outside it; Agent keeps forwarding methods so
 	// existing callers are unchanged.
 	history *ConversationHistory
-
-	eventContextMu    sync.RWMutex
-	eventTurnID       string
-	eventGenerationID string
 }
 
 // AgentOption applies one configuration change to an agent. Each option writes
@@ -161,39 +157,6 @@ func WithActorType(actorType ActorType) AgentOption {
 		a.updateDefinition(func(definition *AgentDefinition) { definition.ActorRole = actorType })
 		return nil
 	}
-}
-
-func (a *Agent) emitEvent(event *Event) {
-	a.emitEventWithContext(event, true)
-}
-
-func (a *Agent) emitStandaloneEvent(event *Event) {
-	a.emitEventWithContext(event, false)
-}
-
-func (a *Agent) emitEventWithContext(event *Event, inheritContext bool) {
-	a.eventContextMu.RLock()
-	if inheritContext && event.TurnID == "" {
-		event.TurnID = a.eventTurnID
-	}
-	if inheritContext && event.GenerationID == "" {
-		event.GenerationID = a.eventGenerationID
-	}
-	a.eventContextMu.RUnlock()
-	event.ActorID = a.id
-	event.ActorType = a.policy().ActorRole
-	event.OccurredAt = time.Now()
-	if event.Kind == "" {
-		event.Kind = EventKindTurn
-	}
-	a.events.publish(event)
-}
-
-func (a *Agent) setEventContext(turnID, generationID string) {
-	a.eventContextMu.Lock()
-	a.eventTurnID = turnID
-	a.eventGenerationID = generationID
-	a.eventContextMu.Unlock()
 }
 
 // WithAppConfig applies the global app configuration to the agent
@@ -757,7 +720,7 @@ func (a *Agent) Run() {
 			if turnID == "" {
 				turnID = uuid.NewString()
 			}
-			a.setEventContext(turnID, "")
+			turn := a.emitter(turnID, "")
 			if i.Content == "" {
 				a.finishOperation()
 				continue
@@ -770,8 +733,8 @@ func (a *Agent) Run() {
 			for {
 				var fullResponse string
 				generationID := uuid.NewString()
-				a.setEventContext(turnID, generationID)
-				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
+				generation := turn.generation(generationID)
+				generation.emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
 				// Generate on the fly using active configuration
 				a.ioLock.RLock()
@@ -793,7 +756,7 @@ func (a *Agent) Run() {
 					l.Error("Active provider is not configured")
 					a.ioLock.RUnlock()
 					finishRequest()
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
+					generation.emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 					break
 				}
 
@@ -804,13 +767,13 @@ func (a *Agent) Run() {
 					a.activeModel,
 				)
 				a.ioLock.RUnlock()
-				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
+				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 				activity := newInferenceActivity()
 				monitorStop := make(chan struct{})
 				monitorExited := make(chan struct{})
 				go func() {
 					defer close(monitorExited)
-					a.monitorInference(ctx, monitorStop, activity, &providerConfig)
+					a.monitorInference(ctx, monitorStop, activity, &providerConfig, generation)
 				}()
 
 				// Call GenerateContent with the streaming function option and tools
@@ -838,7 +801,7 @@ func (a *Agent) Run() {
 							}
 
 							activity.touch()
-							a.emitEvent(&Event{Type: eventType, Content: text, Phase: phase})
+							generation.emit(&Event{Type: eventType, Content: text, Phase: phase})
 							return nil
 						},
 					),
@@ -864,13 +827,13 @@ func (a *Agent) Run() {
 					if phase == TurnPhaseCanceled {
 						generationState = GenerationStateCanceled
 					}
-					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, GenerationState: generationState, End: true})
+					generation.emit(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, GenerationState: generationState, End: true})
 					finishRequest()
 					break // break inner loop, let user try again
 				}
 				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
 					l.Error("Model returned no choices", "model", a.activeModel)
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
+					generation.emit(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
 					finishRequest()
 					break
 				}
@@ -880,7 +843,7 @@ func (a *Agent) Run() {
 				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
 					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
 					l.Error("Incomplete model response", "model", a.activeModel, "finish_reason", choice.StopReason)
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
+					generation.emit(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
 					finishRequest()
 					break
 				}
@@ -889,17 +852,17 @@ func (a *Agent) Run() {
 					l.Error("Invalid model tool call", "model", a.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
 					detail := fmt.Sprintf("Invalid tool call: %s", err)
 					if recoveryAttempts > 2 {
-						a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
+						generation.emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
 						finishRequest()
 						break
 					}
-					a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
+					generation.emit(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
 					a.appendHistory(llms.TextParts(llms.ChatMessageTypeHuman,
 						"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
 					finishRequest()
 					continue
 				}
-				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
+				generation.emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
 				assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
 				if choice.Content != "" {
 					assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
@@ -911,7 +874,7 @@ func (a *Agent) Run() {
 					a.appendHistory(assistant)
 				}
 				if len(choice.ToolCalls) == 0 {
-					a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
+					generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 					finishRequest()
 					break
 				}
@@ -923,7 +886,7 @@ func (a *Agent) Run() {
 						intent = registeredTool.Describe(ctx, call.FunctionCall.Arguments)
 					}
 					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
-					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
+					generation.emit(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
 					var toolResult string
 					toolErr := ctx.Err()
 					if toolErr == nil {
@@ -942,12 +905,12 @@ func (a *Agent) Run() {
 						}
 						outcome.Result = toolResult
 						outcome.Error = toolErr.Error()
-						a.emitEvent(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
+						generation.emit(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
 					} else {
 						outcome := *callEvent
 						outcome.State = ToolCallStateSucceeded
 						outcome.Result = toolResult
-						a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &outcome})
+						generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &outcome})
 					}
 					a.appendHistory(llms.MessageContent{
 						Role:  llms.ChatMessageTypeTool,
@@ -957,7 +920,7 @@ func (a *Agent) Run() {
 				if ctx.Err() != nil {
 					detail := ctx.Err().Error()
 					finishRequest()
-					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn canceled: " + detail + "]", Phase: TurnPhaseCanceled, Detail: detail, End: true})
+					generation.emit(&Event{Type: EventTypeError, Content: "[Turn canceled: " + detail + "]", Phase: TurnPhaseCanceled, Detail: detail, End: true})
 					break
 				}
 				finishRequest()
@@ -969,17 +932,17 @@ func (a *Agent) Run() {
 				if toolFailureAttempts >= 3 {
 					detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
 					l.Error("Tool recovery limit reached", "model", a.activeModel)
-					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
+					generation.emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
 					break
 				}
-				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
+				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 			}
 			a.finishOperation()
 		}
 	}
 }
 
-func (a *Agent) compactConversation() {
+func (a *Agent) compactConversation(emitter EventEmitter) {
 	ctx, cancel := context.WithCancel(a.dependencies.Context)
 	a.cancelMu.Lock()
 	a.cancelFunc = cancel
@@ -993,16 +956,16 @@ func (a *Agent) compactConversation() {
 
 	history, lastUserIndex, version := a.history.Snapshot()
 	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
-		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
+		a.emitCompactionEnd(emitter, TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
 		return
 	}
 	originalSystem, input, err := segmentConversation(history, lastUserIndex)
 	if err != nil {
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
 	}
 	if len(input.BeforeLastUser) == 0 && len(input.AfterLastUser) == 0 {
-		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize")
+		a.emitCompactionEnd(emitter, TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize")
 		return
 	}
 
@@ -1024,7 +987,7 @@ func (a *Agent) compactConversation() {
 		}
 	}
 	if err != nil {
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
 	}
 
@@ -1036,14 +999,14 @@ func (a *Agent) compactConversation() {
 		if stage == CompactionStagePriorContext {
 			content = "[Compacting prior context]"
 		}
-		a.emitEvent(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})
+		emitter.emit(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})
 	}
 	monitorStop := make(chan struct{})
 	monitorExited := make(chan struct{})
 	if useDefaultCompactor && providerConfig != nil {
 		go func() {
 			defer close(monitorExited)
-			a.monitorInference(ctx, monitorStop, activity, providerConfig)
+			a.monitorInference(ctx, monitorStop, activity, providerConfig, emitter)
 		}()
 	} else {
 		close(monitorExited)
@@ -1059,18 +1022,18 @@ func (a *Agent) compactConversation() {
 		if errors.Is(err, context.Canceled) {
 			phase, content = TurnPhaseCanceled, "[Compaction canceled]"
 		}
-		a.emitCompactionEnd(phase, content, err.Error())
+		a.emitCompactionEnd(emitter, phase, content, err.Error())
 		return
 	}
 
 	compacted, compactedLastUserIndex, err := assembleCompactedHistory(originalSystem, input, result)
 	if err != nil {
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
-		a.emitCompactionEnd(TurnPhaseCanceled, "[Compaction canceled]", err.Error())
+		a.emitCompactionEnd(emitter, TurnPhaseCanceled, "[Compaction canceled]", err.Error())
 		return
 	}
 
@@ -1081,18 +1044,18 @@ func (a *Agent) compactConversation() {
 		if errors.Is(err, ErrHistoryVersionConflict) {
 			err = errors.New("conversation changed while compaction was running")
 		}
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
+		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
 	}
-	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
+	a.emitCompactionEnd(emitter, TurnPhaseCompacted, "[Conversation compacted]", "")
 }
 
-func (a *Agent) emitCompactionEnd(phase TurnPhase, content, detail string) {
+func (a *Agent) emitCompactionEnd(emitter EventEmitter, phase TurnPhase, content, detail string) {
 	typeOfEvent := EventTypeOperation
 	if phase == TurnPhaseFailed || phase == TurnPhaseCanceled {
 		typeOfEvent = EventTypeError
 	}
-	a.emitEvent(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
+	emitter.emit(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
 }
 
 func (a *Agent) validateToolCalls(choice *llms.ContentChoice) error {
@@ -1203,7 +1166,7 @@ func (activity *inferenceActivity) emitIfUnchanged(version uint64, emit func()) 
 	return true
 }
 
-func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig) {
+func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig, emitter EventEmitter) {
 	options := a.policy().Monitor
 	timer := time.NewTimer(options.IdleWarningAfter)
 	defer timer.Stop()
@@ -1226,7 +1189,7 @@ func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, a
 				return
 			}
 			version, lastActivity := activity.snapshot()
-			a.emitEvent(&Event{
+			emitter.emit(&Event{
 				Type:   EventTypeOperation,
 				Phase:  TurnPhaseNoRecentActivity,
 				Detail: time.Since(lastActivity).Round(time.Second).String(),
@@ -1246,7 +1209,7 @@ func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, a
 			if !a.reserveProviderPing(time.Now(), options.MinimumPingInterval) {
 				return
 			}
-			a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCheckingProvider})
+			emitter.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCheckingProvider})
 			result := make(chan error, 1)
 			// ProviderType.Ping has no context; built-in clients bound this request with a 10-second timeout.
 			go func() {
@@ -1268,7 +1231,7 @@ func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, a
 					if pingErr != nil {
 						phase, detail = TurnPhaseProviderUnavailable, pingErr.Error()
 					}
-					a.emitEvent(&Event{Type: EventTypeOperation, Phase: phase, Detail: detail})
+					emitter.emit(&Event{Type: EventTypeOperation, Phase: phase, Detail: detail})
 				})
 				return
 			}

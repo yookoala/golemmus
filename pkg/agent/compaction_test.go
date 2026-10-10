@@ -32,7 +32,7 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.compactConversation()
+		a.compactConversation(a.emitter("", ""))
 	}()
 	var events []*Event
 	for {
@@ -133,7 +133,7 @@ func TestAgentCompactionCommitRejectsAConversationThatMovedOn(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.compactConversation()
+		a.compactConversation(a.emitter("", ""))
 	}()
 	select {
 	case <-compactor.started:
