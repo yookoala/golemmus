@@ -217,6 +217,90 @@ func TestConversationHistoryKeepsCallerHandlesOutOfTheStoredHistory(t *testing.T
 	}
 }
 
+// savedConversationMessages builds a saved-shaped conversation the caller keeps
+// a live handle on: its own slice, its own parts, and its own tool-call pointer.
+func savedConversationMessages() []llms.MessageContent {
+	return []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "saved system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "saved prompt"),
+		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
+			llms.ToolCall{ID: "saved-call", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{"query":"saved"}`}},
+		}},
+	}
+}
+
+// editCallerConversation changes the caller's own copy everywhere the owner must
+// not be reachable through it: a slice element, a message's parts, and a field
+// behind a pointer the caller still holds.
+func editCallerConversation(messages []llms.MessageContent) {
+	messages[0] = llms.TextParts(llms.ChatMessageTypeSystem, "caller edit")
+	messages[1].Parts[0] = llms.TextContent{Text: "caller edit"}
+	messages[2].Parts[0].(llms.ToolCall).FunctionCall.Arguments = `{"query":"caller edit"}`
+}
+
+func assertSavedConversationIntact(t *testing.T, messages []llms.MessageContent, source string) {
+	t.Helper()
+	if len(messages) != 3 {
+		t.Fatalf("%s: installed history has %d messages, want 3", source, len(messages))
+	}
+	if got := messages[0].Parts[0].(llms.TextContent).Text; got != "saved system" {
+		t.Fatalf("%s: the installed system message changed: %q", source, got)
+	}
+	if got := messages[1].Parts[0].(llms.TextContent).Text; got != "saved prompt" {
+		t.Fatalf("%s: an installed message aliases the caller's parts: %q", source, got)
+	}
+	if got := messages[2].Parts[0].(llms.ToolCall).FunctionCall.Arguments; got != `{"query":"saved"}` {
+		t.Fatalf("%s: an installed tool call aliases the caller's tool call: %q", source, got)
+	}
+}
+
+// TestConversationHistoryInstallKeepsTheCallersSliceOutOfTheStoredHistory pins the
+// clone an install makes. The session-restore handoff is the real hazard: it
+// commits handoff.messages and keeps its own decoded copy until the caller
+// releases it.
+func TestConversationHistoryInstallKeepsTheCallersSliceOutOfTheStoredHistory(t *testing.T) {
+	history := newConversationHistory()
+	installed := savedConversationMessages()
+	history.Install(installed, 1)
+	editCallerConversation(installed)
+
+	snapshot, lastUserIndex, _ := history.Snapshot()
+	if lastUserIndex != 1 {
+		t.Fatalf("Snapshot last user index = %d, want the installed index", lastUserIndex)
+	}
+	assertSavedConversationIntact(t, snapshot, "Snapshot")
+
+	messages, err := history.Messages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSavedConversationIntact(t, messages, "Messages")
+
+	encoded, err := history.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, lastUserIndex, err := DecodeHistory(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lastUserIndex != 1 {
+		t.Fatalf("published last user index = %d, want the installed index", lastUserIndex)
+	}
+	assertSavedConversationIntact(t, decoded, "Encode")
+
+	// The agent-side install is the session-restore commit call itself.
+	a := NewAgent()
+	handoffMessages := savedConversationMessages()
+	seedHistory(a, handoffMessages, 1)
+	editCallerConversation(handoffMessages)
+	stored, err := a.GetHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSavedConversationIntact(t, stored, "Agent.GetHistory")
+}
+
 func TestConversationHistoryReentrantListenersDoNotDeadlock(t *testing.T) {
 	history := newConversationHistory()
 	var (
@@ -253,6 +337,8 @@ func TestConversationHistoryReentrantListenersDoNotDeadlock(t *testing.T) {
 }
 
 func TestConversationHistoryUnsubscribeDuringDeliveryStopsFurtherMutations(t *testing.T) {
+	// Unsubscribing from a delivery after the initial one is supported; the
+	// initial delivery has no unsubscribe handle yet, as Subscribe documents.
 	history := newConversationHistory()
 	history.Initialize(testHistoryDefinition())
 	recorder := &mutationRecorder{}
