@@ -175,6 +175,85 @@ func TestWithAppConfigRecordsDefaultModelIdentity(t *testing.T) {
 	}
 }
 
+// TestWithAppConfigOrderingComposesOneActiveModel pins the ordering of repeated
+// WithAppConfig options. Before the extraction each option wrote the active model
+// directly, so a later configuration naming a provider that does not exist left
+// the agent holding a model, and a provider-config copy, taken from the
+// superseded configuration: the agent kept describing a model its current
+// configuration no longer offered. The composition now derives the active-model
+// state from the last configuration, so a superseded identity is reported as
+// unavailable instead of being carried over.
+func TestWithAppConfigOrderingComposesOneActiveModel(t *testing.T) {
+	first := &config.Config{
+		DefaultProvider: "provider-a",
+		Providers: map[string]provider.ProviderConfig{
+			"provider-a": {Name: "Provider A", Model: "model-a"},
+		},
+	}
+	second := &config.Config{
+		DefaultProvider: "provider-b",
+		Providers: map[string]provider.ProviderConfig{
+			"provider-b": {Name: "Provider B", Model: "model-b"},
+		},
+	}
+
+	// valid -> valid: the last configuration owns both the policy identity and the
+	// seeded runtime state.
+	a := NewAgent(WithAppConfig(first), WithAppConfig(second))
+	if got := a.Definition().DefaultModel; got != (model.Ref{ProviderKey: "provider-b", ID: "model-b"}) {
+		t.Fatalf("default model = %+v, want the last configured identity", got)
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" || state.ProviderName != "Provider B" {
+		t.Fatalf("active model state = %+v, want the last configured provider", state)
+	}
+	if a.dependencies.AppConfig != second {
+		t.Fatal("a superseded application configuration stayed installed")
+	}
+
+	// valid -> provider that does not exist: the agent reports the superseding
+	// configuration instead of keeping the earlier model.
+	broken := &config.Config{
+		DefaultProvider: "missing",
+		Providers:       map[string]provider.ProviderConfig{"other": {Name: "Other", Model: "model-c"}},
+	}
+	superseded := NewAgent(WithAppConfig(first), WithAppConfig(broken))
+	if got := superseded.Definition().DefaultModel; got != (model.Ref{ProviderKey: "missing"}) {
+		t.Fatalf("default model = %+v, want only the last configured provider key", got)
+	}
+	// ActiveModelState falls back to the provider key when no provider
+	// configuration is installed, which is how the absent model stays observable.
+	if state := superseded.ActiveModelState(); state.ProviderKey != "missing" || state.ModelID != "" || state.ProviderName != "missing" {
+		t.Fatalf("active model state = %+v, want no model carried over from the superseded configuration", state)
+	}
+	if superseded.dependencies.AppConfig != broken {
+		t.Fatal("a superseded application configuration survived the last option")
+	}
+}
+
+// TestComposedConfigurationReportsEachProblemOnce keeps one misconfiguration from
+// producing two diagnostics: an empty default provider is a single root cause,
+// not both a definition problem and a dependency problem.
+func TestComposedConfigurationReportsEachProblemOnce(t *testing.T) {
+	logs := captureDefaultLogger(t)
+	NewAgent(WithAppConfig(&config.Config{
+		DefaultProvider: "",
+		Providers:       map[string]provider.ProviderConfig{"other": {Name: "Other", Model: "model-x"}},
+	}))
+	if definitions, dependencies := strings.Count(logs.String(), "Invalid agent definition"), strings.Count(logs.String(), "Invalid agent dependencies"); definitions != 1 || dependencies != 0 {
+		t.Fatalf("empty default provider reported %d definition and %d dependency problems, want one report: %q", definitions, dependencies, logs.String())
+	}
+
+	// A named but absent provider is still reported, once, as a dependency problem.
+	logs.Reset()
+	NewAgent(WithAppConfig(&config.Config{
+		DefaultProvider: "missing",
+		Providers:       map[string]provider.ProviderConfig{"other": {Name: "Other", Model: "model-y"}},
+	}))
+	if definitions, dependencies := strings.Count(logs.String(), "Invalid agent definition"), strings.Count(logs.String(), "Invalid agent dependencies"); definitions != 0 || dependencies != 1 {
+		t.Fatalf("missing provider reported %d definition and %d dependency problems, want one report: %q", definitions, dependencies, logs.String())
+	}
+}
+
 func TestAgentDefinitionCopiesCallerSkills(t *testing.T) {
 	skills := tool.SkillInfos{
 		"alpha": {Name: "alpha", Description: "first skill", Path: "/skills/alpha"},

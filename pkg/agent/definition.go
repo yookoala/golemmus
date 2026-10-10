@@ -25,7 +25,8 @@ const (
 // and the policy says which default set that registry is built from.
 type ToolPolicy struct {
 	// SkillTools reports whether the skill tools (list_skills and skill) belong
-	// to the capability set because the definition configures skills.
+	// to the capability set because the definition configures skills. WithSkills
+	// sets it together with AgentDefinition.Skills in one controlled update.
 	SkillTools bool
 	// CustomRegistry reports whether the caller supplied an instantiated tool
 	// registry instead of letting the agent build the default set from this
@@ -109,12 +110,13 @@ func defaultAgentDefinition() AgentDefinition {
 // every reported value.
 func (d AgentDefinition) validate() []error {
 	var problems []error
-	if d.Monitor.IdleWarningAfter <= 0 || d.Monitor.PingDelayAfterIdle < 0 || d.Monitor.MinimumPingInterval <= 0 {
-		problems = append(problems, errors.New("invalid turn monitor timing policy"))
+	if err := d.Monitor.validate(); err != nil {
+		problems = append(problems, err)
 	}
-	if d.ToolPolicy.SkillTools && d.Skills == nil {
-		problems = append(problems, errors.New("skill tool capability has no configured skills"))
-	}
+	// Invariant, not a reported problem: ToolPolicy.SkillTools and Skills are set
+	// together in the single controlled update WithSkills performs, so a skill
+	// capability with no descriptors cannot be composed through the public
+	// options.
 	if d.DefaultModel.ProviderKey == "" {
 		problems = append(problems, errors.New("default model has no provider key"))
 	}
@@ -125,7 +127,8 @@ func (d AgentDefinition) validate() []error {
 // injected through options separately from the definition, so a definition stays
 // a value that can be copied, compared, and reported.
 type agentDependencies struct {
-	// Logger is never nil: NewAgent resolves one before any option runs.
+	// Logger is never nil: NewAgent seeds the process default before any option
+	// runs, and WithLogger refuses to store nil.
 	Logger *slog.Logger
 
 	// Context is the root context every generation derives from.
@@ -154,9 +157,13 @@ type agentDependencies struct {
 // validate reports the problems in a composed dependency set that the agent can
 // report but not repair: the affected feature stays unavailable, exactly as it
 // was before the composition existed.
-func (deps agentDependencies) validate() []error {
+//
+// The composed definition is part of the report so one root cause is diagnosed
+// once: when the definition already reported a default model with no provider
+// key, the dependency check does not repeat the same missing-provider problem.
+func (deps agentDependencies) validate(definition AgentDefinition) []error {
 	var problems []error
-	if deps.AppConfig != nil {
+	if deps.AppConfig != nil && definition.DefaultModel.ProviderKey != "" {
 		if _, ok := deps.AppConfig.Providers[deps.AppConfig.DefaultProvider]; !ok {
 			problems = append(problems, fmt.Errorf("default provider %q is not configured", deps.AppConfig.DefaultProvider))
 		}
