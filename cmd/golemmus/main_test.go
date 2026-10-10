@@ -14,6 +14,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -21,16 +22,16 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	called := false
-	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, 10, 20, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, 10, 20, func(text string, client tui.AgentClient, stores ...prompt.HistoryStore) error {
 		called = true
-		if prompt != "simulation stream" {
-			t.Errorf("simulation prompt = %q, want default harness prompt", prompt)
+		if text != "simulation stream" {
+			t.Errorf("simulation prompt = %q, want default harness prompt", text)
 		}
 		if _, ok := client.(*tui.SimAgentClient); !ok {
 			t.Errorf("client type = %T, want simulation client", client)
 		}
-		if len(databases) != 0 {
-			t.Errorf("simulation startup received %d databases, want none", len(databases))
+		if len(stores) != 0 {
+			t.Errorf("simulation startup received %d prompt stores, want none", len(stores))
 		}
 		return nil
 	})

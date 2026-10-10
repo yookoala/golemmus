@@ -52,23 +52,6 @@ func InitDB(dbPath string) (*DB, error) {
 	return &DB{DB: database}, nil
 }
 
-func (db *DB) RecordPrompt(content string) error {
-	_, err := db.RecordPromptEntry(content)
-	return err
-}
-
-func (db *DB) RecordPromptEntry(content string) (PromptHistory, error) {
-	prompt := PromptHistory{Content: content}
-	err := db.Create(&prompt).Error
-	return prompt, err
-}
-
-func (db *DB) ListPrompts() ([]PromptHistory, error) {
-	var prompts []PromptHistory
-	err := db.Order("created_at desc, id desc").Find(&prompts).Error
-	return prompts, err
-}
-
 // RecordChoice saves a selection choice to history
 func (db *DB) RecordChoice(choiceKey, choiceID, provider string) error {
 	choice := UserChoice{
