@@ -77,13 +77,10 @@ type Agent struct {
 	sessionSelectionMu       sync.Mutex
 	pendingSessionSelections map[string]sessionSelectionState
 
-	// chEvents is the channel for sending side effects (like chat response, tool calls
-	// or reasoning) to observer(s).
-	chEvents          chan *Event
-	eventMu           sync.RWMutex
-	eventSubscribers  map[uint64]*eventSubscriber
-	nextSubscriberID  uint64
-	legacyReceiveUsed atomic.Bool
+	// events is the hub that owns subscriber registration, delivery queues,
+	// ordered dispatch, and closure. The agent keeps no subscriber maps or
+	// queues of its own; Receive and Subscribe forward to the hub.
+	events *EventHub
 
 	// chDone is the channel for signaling that the agent has completed its operations and is ready to exit.
 	chDone   chan int
@@ -118,62 +115,10 @@ type Agent struct {
 	eventGenerationID string
 }
 
-type eventSubscriber struct {
-	events   chan *Event
-	done     chan struct{}
-	sendMu   sync.RWMutex
-	stopOnce sync.Once
-}
-
-func (s *eventSubscriber) publish(event *Event) bool {
-	s.sendMu.RLock()
-	defer s.sendMu.RUnlock()
-	select {
-	case <-s.done:
-		return true
-	default:
-	}
-	select {
-	case s.events <- event:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *eventSubscriber) stop() {
-	s.stopOnce.Do(func() {
-		s.sendMu.Lock()
-		close(s.done)
-		close(s.events)
-		s.sendMu.Unlock()
-	})
-}
-
 // AgentOption applies one configuration change to an agent. Each option writes
 // its value to the agent definition when the value is construction policy, and
 // to the agent dependencies when it is an operational resource.
 type AgentOption func(*Agent) error
-
-type TurnPhase string
-
-const (
-	TurnPhaseConnecting          TurnPhase = "connecting"
-	TurnPhaseStreamingText       TurnPhase = "streaming_text"
-	TurnPhaseStreamingReasoning  TurnPhase = "streaming_reasoning"
-	TurnPhaseStreamingToolCall   TurnPhase = "streaming_tool_call"
-	TurnPhaseExecutingTool       TurnPhase = "executing_tool"
-	TurnPhaseWaitingForModel     TurnPhase = "waiting_for_model"
-	TurnPhaseNoRecentActivity    TurnPhase = "no_recent_activity"
-	TurnPhaseCheckingProvider    TurnPhase = "checking_provider"
-	TurnPhaseProviderReachable   TurnPhase = "provider_reachable"
-	TurnPhaseProviderUnavailable TurnPhase = "provider_unavailable"
-	TurnPhaseCompacting          TurnPhase = "compacting"
-	TurnPhaseCompacted           TurnPhase = "compacted"
-	TurnPhaseCompleted           TurnPhase = "completed"
-	TurnPhaseCanceled            TurnPhase = "canceled"
-	TurnPhaseFailed              TurnPhase = "failed"
-)
 
 type TurnMonitorOptions struct {
 	IdleWarningAfter    time.Duration
@@ -241,40 +186,7 @@ func (a *Agent) emitEventWithContext(event *Event, inheritContext bool) {
 	if event.Kind == "" {
 		event.Kind = EventKindTurn
 	}
-	a.publishEvent(event)
-}
-
-func (a *Agent) publishEvent(event *Event) {
-	if a.legacyReceiveUsed.Load() {
-		select {
-		case a.chEvents <- event:
-		case <-a.chDone:
-			return
-		}
-	}
-	a.eventMu.RLock()
-	subscribers := make([]*eventSubscriber, 0, len(a.eventSubscribers))
-	for _, subscriber := range a.eventSubscribers {
-		subscribers = append(subscribers, subscriber)
-	}
-	a.eventMu.RUnlock()
-	for _, subscriber := range subscribers {
-		if !subscriber.publish(event) {
-			a.removeEventSubscriber(subscriber)
-		}
-	}
-}
-
-func (a *Agent) removeEventSubscriber(target *eventSubscriber) {
-	a.eventMu.Lock()
-	for id, subscriber := range a.eventSubscribers {
-		if subscriber == target {
-			delete(a.eventSubscribers, id)
-			break
-		}
-	}
-	a.eventMu.Unlock()
-	target.stop()
+	a.events.publish(event)
 }
 
 func (a *Agent) setEventContext(turnID, generationID string) {
@@ -423,49 +335,6 @@ func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	}
 }
 
-// EventType specifies the type of communication from an agent to its caller (user or other agent).
-type EventType int
-
-// String implements the Stringer interface for EventType to provide a string representation of the type.
-//
-// Reference: https://pkg.go.dev/fmt#Stringer
-func (c EventType) String() string {
-	return c.GoString()
-}
-
-// GoString implement GoStringer interface for EventType to provide a string representation of the type.
-//
-// Reference: https://pkg.go.dev/fmt#GoStringer
-func (c EventType) GoString() string {
-	switch c {
-	case EventTypeText:
-		return "EventType(Text)"
-	case EventTypeToolCallRequest:
-		return "EventType(ToolCallRequest)"
-	case EventTypeToolCallResponse:
-		return "EventType(ToolCallResponse)"
-	case EventTypeReasoning:
-		return "EventType(Reasoning)"
-	case EventTypeError:
-		return "EventType(Error)"
-	default:
-		return "EventType(Unknown)"
-	}
-}
-
-const (
-	// Just to indicate communication has not been initialized yet.
-	// This is useful for debugging and logging in IO Loop.
-	EventTypeNeutral EventType = -1
-
-	EventTypeText EventType = iota
-	EventTypeToolCallRequest
-	EventTypeToolCallResponse
-	EventTypeReasoning
-	EventTypeOperation
-	EventTypeError
-)
-
 // Request represents a request to an agent
 type Request struct {
 	Kind                  RequestKind
@@ -485,87 +354,6 @@ const (
 	RequestKindCommand RequestKind = "user_command"
 )
 
-type ActorType int
-
-const (
-	ActorTypeUnknown ActorType = iota
-	ActorTypeUser
-	ActorTypeAgent
-	ActorTypeSubAgent
-)
-
-// String implements the Stringer interface for EventSource to provide a string representation of the type.
-func (s ActorType) String() string {
-	switch s {
-	case ActorTypeUser:
-		return "ActorType(User)"
-	case ActorTypeAgent:
-		return "ActorType(Agent)"
-	case ActorTypeSubAgent:
-		return "ActorType(SubAgent)"
-	default:
-		return "ActorType(Unknown)"
-	}
-}
-
-// GoString implements the GoStringer interface for EventSource to provide a string representation of the type.
-func (s ActorType) GoString() string {
-	return s.String()
-}
-
-// Event represents an event from an agent to its caller (user or other agent).
-type Event struct {
-	Kind            EventKind
-	ActorID         uuid.UUID
-	ActorType       ActorType
-	TurnID          string
-	GenerationID    string
-	GenerationState GenerationState
-	ToolCall        *ToolCallEvent
-	Command         *CommandEvent
-	Selection       *SelectionRequest
-	ModelState      *ModelState
-	Session         *session.Session
-	SessionHandoff  *SessionRestoreHandoff
-
-	Content    string
-	Type       EventType
-	End        bool
-	Phase      TurnPhase
-	Detail     string
-	OccurredAt time.Time
-}
-
-type GenerationState string
-
-const (
-	GenerationStateStarted    GenerationState = "started"
-	GenerationStateSucceeded  GenerationState = "succeeded"
-	GenerationStateFailed     GenerationState = "failed"
-	GenerationStateCanceled   GenerationState = "canceled"
-	GenerationStateIncomplete GenerationState = "incomplete"
-)
-
-type ToolCallState string
-
-const (
-	ToolCallStateStarted    ToolCallState = "started"
-	ToolCallStateSucceeded  ToolCallState = "succeeded"
-	ToolCallStateFailed     ToolCallState = "failed"
-	ToolCallStateCanceled   ToolCallState = "canceled"
-	ToolCallStateIncomplete ToolCallState = "incomplete"
-)
-
-type ToolCallEvent struct {
-	CallID    string
-	Name      string
-	Arguments string
-	Intent    string
-	Result    string
-	Error     string
-	State     ToolCallState
-}
-
 // NewAgent creates a new Agent instance with the provided context, configuration,
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
@@ -580,12 +368,11 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		nextModelSelectionOrder:  1,
 		modelSelectionResults:    make(map[uint64]modelSelectionCompletion),
 		pendingSessionSelections: make(map[string]sessionSelectionState),
-		chEvents:                 make(chan *Event, 128),
-		eventSubscribers:         make(map[uint64]*eventSubscriber),
 		chDone:                   make(chan int),
 		ioLock:                   new(sync.RWMutex),
 		activeProviderKey:        DefaultProviderKey,
 	}
+	a.events = newEventHub(a.chDone)
 
 	// Apply the provided configurations to the agent. The safe default logger is
 	// resolved before any option runs, so a rejected option is always reported
@@ -1523,51 +1310,30 @@ func channelClosed(ch <-chan struct{}) bool {
 	}
 }
 
-// Receive waits for a message from the agent.
+// Receive waits for a message from the agent. It is the legacy compatibility
+// consumer; EventHub.receive states the delivery and closure semantics.
 func (a *Agent) Receive() (*Event, error) {
-	a.legacyReceiveUsed.Store(true)
-	select {
-	case <-a.chDone:
-		return nil, fmt.Errorf("agent is done")
-	case o := <-a.chEvents:
-		return o, nil
-	}
+	return a.events.receive()
 }
 
+// Subscribe registers an event consumer. EventHub.subscribe states the
+// delivery contract: a new subscriber receives an initial model-state event
+// when an active model exists, its queue is bounded, and overflow disconnects
+// only that subscriber. The returned unsubscribe is idempotent.
 func (a *Agent) Subscribe() (<-chan *Event, func()) {
-	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
-	a.eventMu.Lock()
-	select {
-	case <-a.chDone:
-		a.eventMu.Unlock()
-		subscriber.stop()
-		return subscriber.events, func() {}
-	default:
-	}
-	a.nextSubscriberID++
-	id := a.nextSubscriberID
-	a.eventSubscribers[id] = subscriber
-	a.eventMu.Unlock()
-	state := a.ActiveModelState()
-	if state.ModelID != "" {
-		subscriber.publish(&Event{
+	return a.events.subscribe(func() *Event {
+		state := a.ActiveModelState()
+		if state.ModelID == "" {
+			return nil
+		}
+		return &Event{
 			Kind:       EventKindModelState,
 			ModelState: &state,
 			ActorID:    a.id,
 			ActorType:  a.policy().ActorRole,
 			OccurredAt: time.Now(),
-		})
-	}
-	var once sync.Once
-	unsubscribe := func() {
-		once.Do(func() {
-			a.eventMu.Lock()
-			delete(a.eventSubscribers, id)
-			a.eventMu.Unlock()
-			subscriber.stop()
-		})
-	}
-	return subscriber.events, unsubscribe
+		}
+	})
 }
 
 // Send sends a message to the agent.
@@ -1596,20 +1362,13 @@ func (a *Agent) Send(req *Request) error {
 	}
 }
 
-// Exit signals the agent to stop its main loop and exit gracefully.
+// Exit signals the agent to stop its main loop and exit gracefully. It is
+// idempotent: the hub closes its subscribers exactly once and later
+// subscribes return closed channels.
 func (a *Agent) Exit() error {
 	a.exitOnce.Do(func() {
 		close(a.chDone)
-		a.eventMu.Lock()
-		subscribers := make([]*eventSubscriber, 0, len(a.eventSubscribers))
-		for id, subscriber := range a.eventSubscribers {
-			subscribers = append(subscribers, subscriber)
-			delete(a.eventSubscribers, id)
-		}
-		a.eventMu.Unlock()
-		for _, subscriber := range subscribers {
-			subscriber.stop()
-		}
+		a.events.close()
 	})
 	return nil
 }

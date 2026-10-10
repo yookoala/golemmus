@@ -323,7 +323,11 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		if msg.event.Kind == agent.EventKindSession {
 			effect.Command = g.waitForNextEvent(msg.events)
-			handoff := msg.event.SessionHandoff
+			// The hub carries the restore handoff as an opaque in-process
+			// capability; the local adapter asserts it back to its concrete
+			// type. Pointer identity is preserved across delivery, so the
+			// duplicate-event check below still works.
+			handoff, _ := msg.event.SessionHandoff.(*agent.SessionRestoreHandoff)
 			if handoff != nil && handoff == g.ensureRuntime().lastSessionHandoff {
 				return effect
 			}
