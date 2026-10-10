@@ -207,9 +207,9 @@ type ModelState struct {
 // Event is the serializable envelope delivered from an agent to its observers.
 // Attribution (ActorID, ActorType), operation correlation (TurnID,
 // GenerationID), and Sequence are stamped by the publishing runtime, not by
-// payload producers. Sequence is assigned per delivery stream by the hub that
-// dispatches the event, so a subscriber can order and detect gaps in what it
-// received.
+// payload producers. Sequence is assigned by the dispatching hub from one
+// hub-wide counter shared by all streams, so every stream sees monotonic,
+// gapless order and can detect gaps in what it received.
 //
 // SessionHandoff is not wire data: it is an opaque in-process capability
 // (currently the agent's session-restore handoff credential) carried only for

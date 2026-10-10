@@ -1,7 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,7 +14,7 @@ import (
 
 func newTestHub() (*EventHub, chan int) {
 	done := make(chan int)
-	return newEventHub(done), done
+	return newEventHub(done, nil), done
 }
 
 func collectEvents(t *testing.T, stream <-chan *Event, count int) []*Event {
@@ -160,6 +163,12 @@ func TestEventHubLegacyReceiveGetsOwnCopy(t *testing.T) {
 	if legacyEvent == original || subscriberEvent == original || legacyEvent == subscriberEvent {
 		t.Fatal("legacy receiver and subscriber shared one event pointer")
 	}
+	if original.Sequence != 0 {
+		t.Fatalf("publish stamped the producer's event: sequence %d", original.Sequence)
+	}
+	if legacyEvent.Sequence == 0 || subscriberEvent.Sequence == 0 || legacyEvent.Sequence != subscriberEvent.Sequence {
+		t.Fatalf("delivery copies carry inconsistent sequences: legacy=%d subscriber=%d", legacyEvent.Sequence, subscriberEvent.Sequence)
+	}
 	legacyEvent.ToolCall.Result = "mutated"
 	if subscriberEvent.ToolCall.Result != "ok" || original.ToolCall.Result != "ok" {
 		t.Fatal("legacy copy mutation leaked")
@@ -284,5 +293,115 @@ func TestEventHubOverflowDisconnectsOnlyTheSlowSubscriber(t *testing.T) {
 	}
 	if queued != eventQueueCapacity {
 		t.Fatalf("slow subscriber retained %d queued events, want %d before disconnection", queued, eventQueueCapacity)
+	}
+}
+
+func TestEventHubCloseWakesParkedLegacyReceiver(t *testing.T) {
+	hub, done := newTestHub()
+	defer close(done) // the agent's done signal stays open until the test ends
+
+	hub.legacyUsed.Store(true)
+	hub.publish(&Event{Content: "queued"})
+	delivered := make(chan *Event, 1)
+	erroneous := make(chan error, 1)
+	go func() {
+		event, err := hub.receive()
+		if err != nil {
+			erroneous <- err
+			return
+		}
+		delivered <- event
+		// Park in receive: no further events and done is still open. Hub
+		// closure alone must release this consumer.
+		_, err = hub.receive()
+		erroneous <- err
+	}()
+	select {
+	case <-delivered:
+	case err := <-erroneous:
+		t.Fatalf("first legacy receive errored: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("legacy receiver did not deliver the queued event")
+	}
+
+	hub.close()
+	select {
+	case err := <-erroneous:
+		if err == nil {
+			t.Fatal("hub close must report closure to the legacy receiver, not completion")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("hub close did not release the parked legacy receiver")
+	}
+}
+
+func TestEventHubInitialEventsAreIsolatedCopies(t *testing.T) {
+	hub, done := newTestHub()
+	defer close(done)
+	shared := &Event{Kind: EventKindModelState, ModelState: &ModelState{ModelID: "active"}}
+	firstStream, unsubscribeFirst := hub.subscribe(func() *Event { return shared })
+	defer unsubscribeFirst()
+	secondStream, unsubscribeSecond := hub.subscribe(func() *Event { return shared })
+	defer unsubscribeSecond()
+
+	first := collectEvents(t, firstStream, 1)[0]
+	second := collectEvents(t, secondStream, 1)[0]
+	if first == shared || second == shared || first == second {
+		t.Fatal("initial model-state events were delivered without per-subscriber copies")
+	}
+	if first.Sequence == 0 || second.Sequence <= first.Sequence {
+		t.Fatalf("initial events sequences = %d and %d, want distinct hub sequences", first.Sequence, second.Sequence)
+	}
+	first.ModelState.ModelID = "mutated"
+	if second.ModelState.ModelID != "active" {
+		t.Fatalf("initial-event mutation leaked into another subscriber: %+v", second.ModelState)
+	}
+	if shared.ModelState.ModelID != "active" {
+		t.Fatal("initial-event mutation leaked into the hook's event")
+	}
+}
+
+func TestEventHubLogsOverflowDisconnects(t *testing.T) {
+	var logs bytes.Buffer
+	done := make(chan int)
+	defer close(done)
+	hub := newEventHub(done, slog.New(slog.NewJSONHandler(&logs, nil)))
+	hub.legacyUsed.Store(true)
+	_, unsubscribe := hub.subscribe(nil)
+	defer unsubscribe()
+
+	for index := 0; index < eventQueueCapacity+1; index++ {
+		hub.publish(&Event{Content: "flood"})
+	}
+	text := logs.String()
+	if !strings.Contains(text, "legacy event receiver disconnected after queue overflow") {
+		t.Fatalf("legacy overflow disconnect was not logged: %s", text)
+	}
+	if !strings.Contains(text, "event subscriber disconnected after queue overflow") || !strings.Contains(text, "subscriber_id") {
+		t.Fatalf("subscriber overflow disconnect was not logged with its id: %s", text)
+	}
+	if !strings.Contains(text, "\"sequence\":129") {
+		t.Fatalf("overflow logs did not name the overflowing sequence: %s", text)
+	}
+}
+
+func TestEventHubPublishLeavesProducerEventUnmutated(t *testing.T) {
+	hub, done := newTestHub()
+	defer close(done)
+	stream, unsubscribe := hub.subscribe(nil)
+	defer unsubscribe()
+
+	original := &Event{Content: "original"}
+	for round := 0; round < 3; round++ {
+		hub.publish(original)
+	}
+	if original.Sequence != 0 {
+		t.Fatalf("publish stamped the producer's event: sequence %d", original.Sequence)
+	}
+	events := collectEvents(t, stream, 3)
+	for index, event := range events {
+		if event.Sequence != uint64(index+1) {
+			t.Fatalf("delivery copy %d sequence = %d, want %d", index, event.Sequence, index+1)
+		}
 	}
 }
