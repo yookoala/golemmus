@@ -133,8 +133,8 @@ func sessionFromRecord(record ConversationSession) session.Session {
 	return value
 }
 
-func snapshotFromCheckpoint(checkpoint session.Checkpoint) SessionSnapshot {
-	return SessionSnapshot{History: checkpoint.History, Transcript: checkpoint.Transcript, Preview: checkpoint.Preview}
+func snapshotFromCheckpoint(checkpoint session.Checkpoint) sessionSnapshot {
+	return sessionSnapshot{History: checkpoint.History, Transcript: checkpoint.Transcript, Preview: checkpoint.Preview}
 }
 
 // mapSessionError maps the storage sentinels to their domain counterparts.

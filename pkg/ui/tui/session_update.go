@@ -11,8 +11,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/prompt"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -168,7 +168,7 @@ func (g *GlobalState) refreshPersistenceError() {
 	}
 	if err := g.Session.Error(); err != nil {
 		g.SessionError = "Conversation autosave failed"
-		if errors.Is(err, db.ErrSessionOwnershipLost) {
+		if errors.Is(err, session.ErrOwnershipLost) {
 			g.SessionError = "Conversation session lease ownership lost"
 		}
 	} else if g.SessionError == "Conversation autosave failed" || g.SessionError == "Conversation session lease renewal failed" || g.SessionError == "Conversation session lease ownership lost" {
@@ -331,7 +331,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if g.Session != nil {
 				directory = g.Session.directory
 			}
-			conversation, coordinator, err := prepareSessionHandoff(g.Database, directory, g.Agent, handoff)
+			conversation, coordinator, err := prepareSessionHandoff(g.Sessions, directory, g.Agent, handoff)
 			if err != nil {
 				if handoff != nil {
 					handoff.Reject(err)

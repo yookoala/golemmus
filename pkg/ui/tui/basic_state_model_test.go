@@ -25,6 +25,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -1634,19 +1635,20 @@ func (client *sessionRestoreTestClient) Send(request *agent.Request) error {
 	return nil
 }
 
-func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, db.ConversationSession, *agent.SessionRestoreHandoff) {
+func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, session.Session, *agent.SessionRestoreHandoff, *db.DB) {
 	t.Helper()
 	database := newTestPromptDatabase(t)
-	directory, err := db.CanonicalDirectory(t.TempDir())
+	store := db.NewSessionStore(database)
+	directory, err := session.CanonicalDirectory(t.TempDir())
 	if err != nil {
 		t.Fatalf("resolve startup directory: %v", err)
 	}
-	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
+	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithSessionStore(store), agent.WithSessionDirectory(directory))}
 	client.InitializeHistory()
 	t.Cleanup(func() { _ = client.Exit() })
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithSessions(store)
 	model.Agent = client
-	previous, err := NewSessionCoordinator(database, directory, client, model.Conversation)
+	previous, err := NewSessionCoordinator(store, directory, client, model.Conversation)
 	if err != nil {
 		t.Fatalf("create active coordinator: %v", err)
 	}
@@ -1663,7 +1665,7 @@ func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestor
 	if err != nil {
 		t.Fatalf("encode target transcript: %v", err)
 	}
-	target, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: targetHistory, Transcript: transcriptData, Preview: "saved target"})
+	target, err := store.Create(context.Background(), directory, session.Checkpoint{History: targetHistory, Transcript: transcriptData, Preview: "saved target"})
 	if err != nil {
 		t.Fatalf("create restore target: %v", err)
 	}
@@ -1672,11 +1674,11 @@ func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestor
 		t.Fatalf("prepare restore: %v", err)
 	}
 	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
-	return model, client, target, handoff
+	return model, client, target, handoff, database
 }
 
 func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
-	model, client, target, handoff := newSessionRestoreViewFixture(t)
+	model, client, target, handoff, _ := newSessionRestoreViewFixture(t)
 	previous := model.Session
 	model.SetInput("stale draft")
 	model.ModelSelectorVisible = true
@@ -1696,7 +1698,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 	model.ViewWidth = 100
 	model.ViewHeight = 30
 	leased := handoff.Session()
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionHandoff: handoff}})
 	model = updated.(BasicStateModel)
 	current, err := client.EncodeHistory()
 	if err != nil || string(current) != string(target.History) {
@@ -1705,8 +1707,8 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 	if model.Session.ID() != target.ID || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
 		t.Fatalf("restore did not install and reset the basic view: %+v", model.GlobalState)
 	}
-	old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
-	if err != nil || old.LeaseToken != "" {
+	old, err := model.Sessions.Load(context.Background(), previous.ID(), target.Directory)
+	if err != nil || old.Lease != "" {
 		t.Fatalf("previous lease was not released after acknowledgment: %+v, %v", old, err)
 	}
 	if strings.Count(model.OutputBox.Content, "[Session interrupted]") != 1 {
@@ -1715,7 +1717,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 }
 
 func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) {
-	model, client, target, handoff := newSessionRestoreViewFixture(t)
+	model, client, target, handoff, _ := newSessionRestoreViewFixture(t)
 	model.Initialized = true
 	model.ViewWidth = 100
 	model.ViewHeight = 30
@@ -1730,7 +1732,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) 
 	full.peekFrame = 1
 	full.peekColorIndex = 2
 	leased := handoff.Session()
-	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionHandoff: handoff}})
 	full = updated.(FullScreenOutputStateModel)
 	current, err := client.EncodeHistory()
 	if err != nil || string(current) != string(target.History) || full.Session.ID() != target.ID || full.OutputBox.Conversation != full.Conversation {
@@ -1756,7 +1758,7 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 				name = "full_screen/" + boundary
 			}
 			t.Run(name, func(t *testing.T) {
-				model, client, target, handoff := newSessionRestoreViewFixture(t)
+				model, client, target, handoff, database := newSessionRestoreViewFixture(t)
 				original, err := client.EncodeHistory()
 				if err != nil {
 					t.Fatalf("encode original history: %v", err)
@@ -1772,12 +1774,12 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 				case "directory":
 					model.Session.directory = t.TempDir()
 				case "lease":
-					if err := model.Database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
+					if err := database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
 						t.Fatalf("expire prepared lease: %v", err)
 					}
 				case "renewal":
 					failed := false
-					if err := model.Database.Callback().Update().Before("gorm:update").Register("test:fail_commit_renewal", func(tx *gorm.DB) {
+					if err := database.Callback().Update().Before("gorm:update").Register("test:fail_commit_renewal", func(tx *gorm.DB) {
 						if !failed {
 							failed = true
 							tx.AddError(errors.New("injected renewal failure"))
@@ -1787,7 +1789,7 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 					}
 				case "previous_save":
 					updates := 0
-					if err := model.Database.Callback().Update().Before("gorm:update").Register("test:fail_previous_save", func(tx *gorm.DB) {
+					if err := database.Callback().Update().Before("gorm:update").Register("test:fail_previous_save", func(tx *gorm.DB) {
 						updates++
 						if updates == 2 {
 							tx.AddError(errors.New("injected previous-session save failure"))
@@ -1799,7 +1801,7 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 					handoff.Reject(errors.New("handoff canceled before adoption"))
 				}
 				leased := handoff.Session()
-				message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}}
+				message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionHandoff: handoff}}
 				var global GlobalState
 				if fullScreen {
 					full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
@@ -1820,12 +1822,12 @@ func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 				if global.SessionError != warning {
 					t.Fatalf("failed adoption was not visible: %q", global.SessionError)
 				}
-				old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
-				if err != nil || old.LeaseToken != previous.leaseToken {
+				old, err := model.Sessions.Load(context.Background(), previous.ID(), target.Directory)
+				if err != nil || old.Lease != previous.lease {
 					t.Fatalf("failed adoption released original lease: %+v, %v", old, err)
 				}
-				remaining, err := model.Database.GetConversationSession(target.ID, target.Directory)
-				if err != nil || remaining.LeaseToken != "" {
+				remaining, err := model.Sessions.Load(context.Background(), target.ID, target.Directory)
+				if err != nil || remaining.Lease != "" {
 					t.Fatalf("failed adoption retained target lease: %+v, %v", remaining, err)
 				}
 			})
@@ -1851,7 +1853,7 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			name = "full_screen"
 		}
 		t.Run(name, func(t *testing.T) {
-			model, client, target, handoff := newSessionRestoreViewFixture(t)
+			model, client, target, handoff, _ := newSessionRestoreViewFixture(t)
 			model.ensureRuntime().restorePending = true
 			model.InitialMessage = "new startup prompt"
 			commands := model.GlobalState.InitCommands()
@@ -1864,7 +1866,7 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			events := make(chan *agent.Event, 1)
 			events <- nil
 			leased := handoff.Session()
-			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}, events: events}
+			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionHandoff: handoff}, events: events}
 			var installed tea.Model
 			var dispatch tea.Cmd
 			if fullScreen {
@@ -1885,7 +1887,7 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			if len(client.requests) != 1 {
 				t.Fatal("replayed handoff dispatched the startup prompt again")
 			}
-			if _, err := model.Database.GetConversationSession(target.ID, target.Directory); err != nil {
+			if _, err := model.Sessions.Load(context.Background(), target.ID, target.Directory); err != nil {
 				t.Fatalf("startup restore lost its target session: %v", err)
 			}
 		})
@@ -1895,16 +1897,17 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 func newSessionPersistenceViewFixture(t *testing.T, fullScreen bool) (tea.Model, *sessionRestoreTestClient, *db.DB) {
 	t.Helper()
 	database := newTestPromptDatabase(t)
-	directory, err := db.CanonicalDirectory(t.TempDir())
+	store := db.NewSessionStore(database)
+	directory, err := session.CanonicalDirectory(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
+	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithSessionStore(store), agent.WithSessionDirectory(directory))}
 	client.InitializeHistory()
 	t.Cleanup(func() { _ = client.Exit() })
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithSessions(store)
 	model.Agent = client
-	model.Session, err = NewSessionCoordinator(database, directory, client, model.Conversation)
+	model.Session, err = NewSessionCoordinator(store, directory, client, model.Conversation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1931,7 +1934,7 @@ func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
 			name = "full_screen"
 		}
 		t.Run(name, func(t *testing.T) {
-			view, client, database := newSessionPersistenceViewFixture(t, fullScreen)
+			view, client, _ := newSessionPersistenceViewFixture(t, fullScreen)
 			global := sessionPersistenceTestGlobal(view)
 			history, err := agent.EncodeHistory([]llms.MessageContent{
 				llms.TextParts(llms.ChatMessageTypeSystem, "system"),
@@ -1960,7 +1963,7 @@ func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
 				if err := mutate(); err != nil {
 					t.Fatal(err)
 				}
-				saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+				saved, err := global.Sessions.Load(context.Background(), global.Session.ID(), global.Session.directory)
 				var persisted transcript.Snapshot
 				if err != nil || json.Unmarshal(saved.Transcript, &persisted) != nil || !reflect.DeepEqual(persisted, model.Snapshot()) || string(saved.History) != string(history) {
 					t.Fatalf("mutation did not persist a complete aggregate: %+v, %v", saved, err)
@@ -1971,7 +1974,7 @@ func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
 			}
 			current, _ := client.EncodeHistory()
 			global.Session.receiveHistory(agent.HistoryMutation{Version: 1, Data: history})
-			saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+			saved, err := global.Sessions.Load(context.Background(), global.Session.ID(), global.Session.directory)
 			if err != nil || string(saved.History) != string(current) || saved.Preview != "prompt" {
 				t.Fatalf("edit or stale notification changed the persisted aggregate: %+v, %v", saved, err)
 			}
@@ -2045,8 +2048,8 @@ func TestSessionPersistenceFailuresRemainNonfatal(t *testing.T) {
 					if !global.Session.OwnershipLost() || writes != countAfterFailure {
 						t.Fatalf("stale coordinator kept writing: writes = %d, want %d", writes, countAfterFailure)
 					}
-					current, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
-					if err != nil || current.LeaseToken != "new-owner" {
+					current, err := global.Sessions.Load(context.Background(), global.Session.ID(), global.Session.directory)
+					if err != nil || current.Lease != "new-owner" {
 						t.Fatalf("stale shutdown changed replacement ownership: %+v, %v", current, err)
 					}
 					return
@@ -2058,7 +2061,7 @@ func TestSessionPersistenceFailuresRemainNonfatal(t *testing.T) {
 					t.Fatal(err)
 				}
 				view, _ = view.Update(waitForSessionPersistence(global.Session)())
-				saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
+				saved, err := global.Sessions.Load(context.Background(), global.Session.ID(), global.Session.directory)
 				var snapshot transcript.Snapshot
 				if err != nil || json.Unmarshal(saved.Transcript, &snapshot) != nil || snapshot.Items[1].Text != "partial answer and more" || string(saved.History) != string(history) || sessionPersistenceTestGlobal(view).SessionError != "" {
 					t.Fatalf("recovery did not save retained partial content: %+v, %v", saved, err)
@@ -2075,7 +2078,7 @@ func TestSessionShutdownUsesFinalCoordinatorAfterSwitch(t *testing.T) {
 			name = "full_screen"
 		}
 		t.Run(name, func(t *testing.T) {
-			initial, client, target, handoff := newSessionRestoreViewFixture(t)
+			initial, client, target, handoff, _ := newSessionRestoreViewFixture(t)
 			originalHistory, err := client.EncodeHistory()
 			if err != nil {
 				t.Fatal(err)
@@ -2101,18 +2104,18 @@ func TestSessionShutdownUsesFinalCoordinatorAfterSwitch(t *testing.T) {
 			global.Session.snapshot.Preview = "final shutdown snapshot"
 			global.Session.mu.Unlock()
 			closeFinalSessionModel(view, &initial.GlobalState)
-			current, err := initial.Database.GetConversationSession(target.ID, target.Directory)
-			if err != nil || current.LeaseToken != "" || current.Preview != "final shutdown snapshot" || string(current.History) != string(savedHistory) {
+			current, err := initial.Sessions.Load(context.Background(), target.ID, target.Directory)
+			if err != nil || current.Lease != "" || current.Preview != "final shutdown snapshot" || string(current.History) != string(savedHistory) {
 				t.Fatalf("shutdown did not save/release the final coordinator: %+v, %v", current, err)
 			}
-			previous, err := initial.Database.GetConversationSession(old.ID(), target.Directory)
-			if err != nil || previous.LeaseToken != "" || string(previous.History) != string(originalHistory) {
+			previous, err := initial.Sessions.Load(context.Background(), old.ID(), target.Directory)
+			if err != nil || previous.Lease != "" || string(previous.History) != string(originalHistory) {
 				t.Fatalf("restore publication contaminated the previous session: %+v, %v", previous, err)
 			}
 			if _, err := client.Pop(); err != nil {
 				t.Fatal(err)
 			}
-			afterClose, err := initial.Database.GetConversationSession(target.ID, target.Directory)
+			afterClose, err := initial.Sessions.Load(context.Background(), target.ID, target.Directory)
 			if err != nil || string(afterClose.History) != string(current.History) {
 				t.Fatalf("closed coordinator kept observing mutations: %+v, %v", afterClose, err)
 			}
@@ -2181,15 +2184,16 @@ func TestSessionCrashRecoveryWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	store := db.NewSessionStore(database)
 	directory := os.Getenv("GOLEMMUS_TEST_CRASH_DIRECTORY")
-	client := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
+	client := agent.NewAgent(agent.WithSessionStore(store), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
 		agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
 			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
 		}}))
 	client.InitializeHistory()
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithSessions(store)
 	model.Agent = client
-	model.Session, err = NewSessionCoordinator(database, directory, client, model.Conversation)
+	model.Session, err = NewSessionCoordinator(store, directory, client, model.Conversation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2240,7 +2244,7 @@ func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testin
 	for _, mode := range []string{"text", "tool"} {
 		for _, viewName := range []string{"basic", "full_screen"} {
 			t.Run(mode+"/"+viewName, func(t *testing.T) {
-				directory, err := db.CanonicalDirectory(t.TempDir())
+				directory, err := session.CanonicalDirectory(t.TempDir())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2292,20 +2296,21 @@ func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testin
 				if err != nil {
 					t.Fatal(err)
 				}
+				store := db.NewSessionStore(database)
 				sqlDB, err := database.DB.DB()
 				if err != nil {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = sqlDB.Close() })
-				saved, err := database.GetConversationSession(id, directory)
-				if err != nil || saved.LeaseToken == "" || saved.LeaseExpiresAt == nil || !saved.LeaseExpiresAt.After(time.Now()) {
+				saved, err := db.NewSessionStore(database).Load(context.Background(), id, directory)
+				if err != nil || saved.Lease == "" || saved.LeaseExpiresAt == nil || !saved.LeaseExpiresAt.After(time.Now()) {
 					t.Fatalf("killed worker did not retain its live lease and aggregate: %+v, %v", saved, err)
 				}
 				var before transcript.Snapshot
 				if err := json.Unmarshal(saved.Transcript, &before); err != nil || len(before.Turns) != 1 || before.Turns[0].State != transcript.StateRunning {
 					t.Fatalf("worker did not die during an active turn: %+v, %v", before, err)
 				}
-				if _, err := database.LeaseConversationSession(id, directory, "premature-owner", time.Minute); !errors.Is(err, db.ErrSessionLeased) {
+				if _, _, err := db.NewSessionStore(database).AcquireLease(context.Background(), id, directory, time.Minute); !errors.Is(err, session.ErrLeased) {
 					t.Fatalf("crashed lease was reclaimed before expiry: %v", err)
 				}
 				if err := database.Model(&db.ConversationSession{}).Where("id = ?", id).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
@@ -2343,7 +2348,7 @@ func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testin
 				}))
 				defer server.Close()
 				stub := &crashRecoveryTool{}
-				client := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
+				client := agent.NewAgent(agent.WithSessionStore(store), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
 					agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
 						"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
 					}}))
@@ -2354,9 +2359,9 @@ func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testin
 					if err != nil {
 						t.Fatal(err)
 					}
-					model := NewBasicStateModelWithDB(database)
+					model := NewBasicStateModelWithSessions(store)
 					model.Agent = client
-					conversation, coordinator, err := prepareSessionHandoff(database, directory, client, handoff)
+					conversation, coordinator, err := prepareSessionHandoff(store, directory, client, handoff)
 					if err != nil {
 						handoff.Reject(err)
 						t.Fatal(err)
@@ -2486,7 +2491,8 @@ func TestSessionCoordinatorKeepsCanonicalStartupDirectory(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			database := newTestPromptDatabase(t)
-			directory, err := db.CanonicalDirectory(t.TempDir())
+			store := db.NewSessionStore(database)
+			directory, err := session.CanonicalDirectory(t.TempDir())
 			if err != nil {
 				t.Fatalf("resolve startup directory: %v", err)
 			}
@@ -2503,16 +2509,16 @@ func TestSessionCoordinatorKeepsCanonicalStartupDirectory(t *testing.T) {
 				if err != nil {
 					t.Fatalf("encode session: %v", err)
 				}
-				session, err := database.CreateConversationSession(directory, snapshot)
+				value, err := store.Create(context.Background(), directory, snapshot)
 				if err != nil {
 					t.Fatalf("create restore target: %v", err)
 				}
-				coordinator, err = RestoreSessionCoordinator(database, alias, session, history)
+				coordinator, err = RestoreSessionCoordinator(store, alias, value, history)
 				if err != nil {
 					t.Fatalf("restore coordinator: %v", err)
 				}
 			} else {
-				coordinator, err = NewSessionCoordinator(database, alias, history, conversation)
+				coordinator, err = NewSessionCoordinator(store, alias, history, conversation)
 				if err != nil {
 					t.Fatalf("create coordinator: %v", err)
 				}
@@ -2532,14 +2538,14 @@ func TestSessionCoordinatorKeepsCanonicalStartupDirectory(t *testing.T) {
 			if err := coordinator.Save(conversation); err != nil {
 				t.Fatalf("save after alias and working-directory change: %v", err)
 			}
-			session, err := database.GetConversationSession(coordinator.ID(), directory)
-			if err != nil || session.Directory != directory {
-				t.Fatalf("coordinator changed session directory: %+v, %v", session, err)
+			value, err := store.Load(context.Background(), coordinator.ID(), directory)
+			if err != nil || value.Directory != directory {
+				t.Fatalf("coordinator changed session directory: %+v, %v", value, err)
 			}
-			if _, err := AdoptRestoredSessionCoordinator(database, other, session, coordinator.leaseToken, history); err == nil {
+			if _, err := AdoptRestoredSessionCoordinator(store, other, value, coordinator.lease, history); err == nil {
 				t.Fatal("adopted a session from a substituted directory")
 			}
-			if adopted, err := AdoptRestoredSessionCoordinator(database, directory, session, coordinator.leaseToken, history); err != nil || adopted.directory != directory {
+			if adopted, err := AdoptRestoredSessionCoordinator(store, directory, value, coordinator.lease, history); err != nil || adopted.directory != directory {
 				t.Fatalf("adopt canonical session = %+v, %v", adopted, err)
 			}
 		})

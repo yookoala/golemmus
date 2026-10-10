@@ -1,15 +1,15 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -19,8 +19,8 @@ const sessionRestoreLeaseTTL = 30 * time.Second
 
 type SessionRestoreHandoff struct {
 	client        *Agent
-	session       db.ConversationSession
-	leaseToken    string
+	session       session.Session
+	lease         session.Lease
 	messages      []llms.MessageContent
 	lastUserIndex int
 	transcript    *transcript.Transcript
@@ -38,33 +38,32 @@ func (a *Agent) PrepareSessionRestore(id string) (*SessionRestoreHandoff, error)
 }
 
 func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff, err error) {
-	leaseToken := uuid.NewString()
-	leased := false
+	var lease session.Lease
 	defer func() {
 		if err != nil {
-			if leased {
-				_ = a.db.ReleaseConversationSessionLease(id, leaseToken)
+			if lease != "" {
+				_ = a.sessions.ReleaseLease(context.Background(), id, lease)
 			}
 			a.finishOperation()
 		}
 	}()
-	if a.db == nil || a.sessionDirectory == "" || a.isShuttingDown() {
+	if a.sessions == nil || a.sessionDirectory == "" || a.isShuttingDown() {
 		return nil, errors.New("conversation restoration is unavailable")
 	}
-	session, err := a.db.LeaseConversationSession(id, a.sessionDirectory, leaseToken, sessionRestoreLeaseTTL)
+	leased, acquired, err := a.sessions.AcquireLease(context.Background(), id, a.sessionDirectory, sessionRestoreLeaseTTL)
 	if err != nil {
 		return nil, err
 	}
-	leased = true
-	if session.Directory != a.sessionDirectory || session.Version != db.ConversationSessionVersion {
+	lease = acquired
+	if leased.Directory != a.sessionDirectory || leased.Version != session.Version {
 		return nil, errors.New("incompatible conversation session")
 	}
-	messages, lastUserIndex, err := DecodeHistory(session.History)
+	messages, lastUserIndex, err := DecodeHistory(leased.History)
 	if err != nil {
 		return nil, err
 	}
 	var snapshot transcript.Snapshot
-	if err := json.Unmarshal(session.Transcript, &snapshot); err != nil {
+	if err := json.Unmarshal(leased.Transcript, &snapshot); err != nil {
 		return nil, fmt.Errorf("decode session transcript: %w", err)
 	}
 	normalized, err := transcript.NormalizeInterrupted(snapshot)
@@ -75,24 +74,25 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 	if err != nil {
 		return nil, err
 	}
-	handoff = &SessionRestoreHandoff{client: a, session: session, leaseToken: leaseToken, messages: messages, lastUserIndex: lastUserIndex, transcript: restored, done: make(chan struct{})}
+	handoff = &SessionRestoreHandoff{client: a, session: leased, lease: lease, messages: messages, lastUserIndex: lastUserIndex, transcript: restored, done: make(chan struct{})}
 	go handoff.monitor()
 	return handoff, nil
 }
 
-func (handoff *SessionRestoreHandoff) Session() db.ConversationSession {
-	session := handoff.session
-	session.History = append([]byte(nil), session.History...)
-	session.Transcript = append([]byte(nil), session.Transcript...)
-	if session.LeaseExpiresAt != nil {
-		expiresAt := *session.LeaseExpiresAt
-		session.LeaseExpiresAt = &expiresAt
-	}
-	return session
+// Session returns the aggregate acquired during preparation, as a defensive
+// copy suitable for public events. The lease capability is deliberately not
+// part of this value; it is exposed only through Lease.
+func (handoff *SessionRestoreHandoff) Session() session.Session {
+	value := handoff.session.Clone()
+	value.Lease = ""
+	value.LeaseExpiresAt = nil
+	return value
 }
 
-func (handoff *SessionRestoreHandoff) LeaseToken() string {
-	return handoff.leaseToken
+// Lease returns the internal lease capability held by this handoff. It must
+// not be published as wire data.
+func (handoff *SessionRestoreHandoff) Lease() session.Lease {
+	return handoff.lease
 }
 
 func (handoff *SessionRestoreHandoff) Transcript() transcript.Snapshot {
@@ -120,14 +120,14 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if err := handoff.client.ctx.Err(); err != nil {
 		return err
 	}
-	current, err := handoff.client.db.GetConversationSession(handoff.session.ID, handoff.session.Directory)
+	current, err := handoff.client.sessions.Load(context.Background(), handoff.session.ID, handoff.session.Directory)
 	if err != nil {
 		return err
 	}
-	if current.Directory != handoff.session.Directory || current.LeaseToken != handoff.leaseToken {
-		return db.ErrSessionOwnershipLost
+	if current.Directory != handoff.session.Directory || current.Lease != handoff.lease {
+		return session.ErrOwnershipLost
 	}
-	if err := handoff.client.db.RenewConversationSessionLease(current.ID, handoff.leaseToken, sessionRestoreLeaseTTL); err != nil {
+	if err := handoff.client.sessions.RenewLease(context.Background(), current.ID, handoff.lease, sessionRestoreLeaseTTL); err != nil {
 		return err
 	}
 	if err := install(); err != nil {
@@ -161,7 +161,7 @@ func (handoff *SessionRestoreHandoff) Reject(err error) {
 
 func (handoff *SessionRestoreHandoff) resolve(err error) {
 	if err != nil {
-		if releaseErr := handoff.client.db.ReleaseConversationSessionLease(handoff.session.ID, handoff.leaseToken); releaseErr != nil && !errors.Is(releaseErr, db.ErrSessionNotFound) {
+		if releaseErr := handoff.client.sessions.ReleaseLease(context.Background(), handoff.session.ID, handoff.lease); releaseErr != nil && !errors.Is(releaseErr, session.ErrNotFound) {
 			err = errors.Join(err, releaseErr)
 		}
 	}

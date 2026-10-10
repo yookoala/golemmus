@@ -16,6 +16,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"gorm.io/gorm"
 )
@@ -299,7 +300,8 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
-	a := newCommandTestAgent(WithDB(database))
+	store := db.NewSessionStore(database)
+	a := newCommandTestAgent(WithSessionStore(store))
 	a.InitializeHistory()
 	history, err := a.EncodeHistory()
 	if err != nil {
@@ -309,7 +311,7 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode transcript: %v", err)
 	}
-	session, err := database.CreateConversationSession(".", db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "delete target"})
+	stored, err := store.Create(context.Background(), ".", session.Checkpoint{History: history, Transcript: transcriptData, Preview: "delete target"})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -323,19 +325,19 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 		}).Selection
 	}
 	list := issueList("list-direct-confirm")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	rejected := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == list.CommandID
 	})
 	if rejected.Command.Code != "invalid_action" {
 		t.Fatalf("direct list confirmation = %+v, want invalid_action", rejected.Command)
 	}
-	if _, err := database.GetConversationSession(session.ID, "."); err != nil {
+	if _, err := store.Load(context.Background(), stored.ID, "."); err != nil {
 		t.Fatalf("direct confirmation deleted session: %v", err)
 	}
 
 	list = issueList("list-request-delete")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "request_delete"}}})
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
 	confirmation := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
@@ -343,27 +345,27 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID && event.Command.Status == CommandStatusCanceled
 	})
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	replay := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
 	})
 	if replay.Command.Code != "invalid_continuation" {
 		t.Fatalf("replayed confirmation = %+v, want invalid_continuation", replay.Command)
 	}
-	if _, err := database.GetConversationSession(session.ID, "."); err != nil {
+	if _, err := store.Load(context.Background(), stored.ID, "."); err != nil {
 		t.Fatalf("replayed confirmation deleted session: %v", err)
 	}
 
 	list = issueList("list-replaced-confirmation")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "request_delete"}}})
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
 	confirmation = receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
-	if !strings.Contains(confirmation.Description, session.ID) || !strings.Contains(confirmation.Options[0].Label, session.ID) {
+	if !strings.Contains(confirmation.Description, stored.ID) || !strings.Contains(confirmation.Options[0].Label, stored.ID) {
 		t.Fatalf("confirmation does not identify its session: %+v", confirmation)
 	}
 	_ = issueList("replacement-list")
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	replaced := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
 	})
@@ -372,7 +374,7 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 
 	list = issueList("list-unknown-action")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "erase_everything"}}})
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "erase_everything"}}})
 	unknownAction := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == list.CommandID
 	})
@@ -381,18 +383,18 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 
 	list = issueList("list-confirm-delete")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "request_delete"}}})
+	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
 	confirmation = receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: session.ID, Action: "confirm_delete"}}})
+	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	deleted := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
 	})
 	if deleted.Command.Status != CommandStatusSucceeded {
 		t.Fatalf("confirmed deletion = %+v, want success", deleted.Command)
 	}
-	if _, err := database.GetConversationSession(session.ID, "."); !errors.Is(err, db.ErrSessionNotFound) {
+	if _, err := store.Load(context.Background(), stored.ID, "."); !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("confirmed deletion did not remove session: %v", err)
 	}
 }
@@ -405,7 +407,8 @@ func TestSessionCommandsKeepStartupDirectoryAfterWorkingDirectoryChange(t *testi
 	if err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
-	a := newCommandTestAgent(WithDB(database))
+	store := db.NewSessionStore(database)
+	a := newCommandTestAgent(WithSessionStore(store))
 	a.InitializeHistory()
 	history, err := a.EncodeHistory()
 	if err != nil {
@@ -415,11 +418,11 @@ func TestSessionCommandsKeepStartupDirectoryAfterWorkingDirectoryChange(t *testi
 	if err != nil {
 		t.Fatalf("encode transcript: %v", err)
 	}
-	initial, err := database.CreateConversationSession(startup, db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "startup session"})
+	initial, err := store.Create(context.Background(), startup, session.Checkpoint{History: history, Transcript: transcriptData, Preview: "startup session"})
 	if err != nil {
 		t.Fatalf("create startup session: %v", err)
 	}
-	if _, err := database.CreateConversationSession(other, db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "other session"}); err != nil {
+	if _, err := store.Create(context.Background(), other, session.Checkpoint{History: history, Transcript: transcriptData, Preview: "other session"}); err != nil {
 		t.Fatalf("create other session: %v", err)
 	}
 	events, unsubscribe := a.Subscribe()
@@ -437,14 +440,15 @@ func TestSessionCommandsKeepStartupDirectoryAfterWorkingDirectoryChange(t *testi
 type sessionCommandFixture struct {
 	client    *Agent
 	database  *db.DB
+	store     session.Store
 	directory string
-	snapshot  db.SessionSnapshot
+	snapshot  session.Checkpoint
 	events    <-chan *Event
 }
 
 func newSessionCommandFixture(t *testing.T, options ...AgentOption) sessionCommandFixture {
 	t.Helper()
-	directory, err := db.CanonicalDirectory(t.TempDir())
+	directory, err := session.CanonicalDirectory(t.TempDir())
 	if err != nil {
 		t.Fatalf("resolve startup directory: %v", err)
 	}
@@ -457,7 +461,8 @@ func newSessionCommandFixture(t *testing.T, options ...AgentOption) sessionComma
 		t.Fatalf("get SQL database: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	options = append([]AgentOption{WithDB(database), WithSessionDirectory(directory)}, options...)
+	store := db.NewSessionStore(database)
+	options = append([]AgentOption{WithSessionStore(store), WithSessionDirectory(directory)}, options...)
 	client := newCommandTestAgent(options...)
 	client.InitializeHistory()
 	history, err := client.EncodeHistory()
@@ -470,18 +475,24 @@ func newSessionCommandFixture(t *testing.T, options ...AgentOption) sessionComma
 	}
 	events, unsubscribe := client.Subscribe()
 	t.Cleanup(unsubscribe)
-	return sessionCommandFixture{client: client, database: database, directory: directory, snapshot: db.SessionSnapshot{History: history, Transcript: transcriptData}, events: events}
+	return sessionCommandFixture{client: client, database: database, store: store, directory: directory, snapshot: session.Checkpoint{History: history, Transcript: transcriptData}, events: events}
 }
 
-func (fixture sessionCommandFixture) create(t *testing.T, directory, preview string) db.ConversationSession {
+func (fixture sessionCommandFixture) create(t *testing.T, directory, preview string) session.Session {
 	t.Helper()
 	snapshot := fixture.snapshot
 	snapshot.Preview = preview
-	session, err := fixture.database.CreateConversationSession(directory, snapshot)
+	created, err := fixture.store.Create(context.Background(), directory, snapshot)
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	return session
+	return created
+}
+
+// lease installs an explicit lease token directly through storage so tests can
+// simulate foreign owners that the store port would never issue.
+func (fixture sessionCommandFixture) lease(id, directory, token string, ttl time.Duration) error {
+	return fixture.database.Model(&db.ConversationSession{}).Where("id = ? AND directory = ?", id, directory).UpdateColumns(map[string]any{"lease_token": token, "lease_expires_at": time.Now().Add(ttl)}).Error
 }
 
 func (fixture sessionCommandFixture) list(t *testing.T, correlation string) *SelectionRequest {
@@ -511,9 +522,9 @@ func (fixture sessionCommandFixture) requestDelete(t *testing.T, selection *Sele
 func TestSessionSelectorDisablesIneligibleEntriesAndRejectsActions(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
 	eligible := fixture.create(t, fixture.directory, "eligible")
-	invalid := make(map[string]db.ConversationSession)
+	invalid := make(map[string]session.Session)
 	for _, reason := range []string{"history", "transcript", "version", "live_lease"} {
-		session := fixture.create(t, fixture.directory, reason)
+		created := fixture.create(t, fixture.directory, reason)
 		changes := make(map[string]any)
 		switch reason {
 		case "history":
@@ -521,18 +532,18 @@ func TestSessionSelectorDisablesIneligibleEntriesAndRejectsActions(t *testing.T)
 		case "transcript":
 			changes["transcript"] = []byte(`{"invalid":true}`)
 		case "version":
-			changes["version"] = db.ConversationSessionVersion + 1
+			changes["version"] = session.Version + 1
 		case "live_lease":
 			changes["lease_token"], changes["lease_expires_at"] = "active-owner", time.Now().Add(time.Hour)
 		}
-		if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", session.ID).UpdateColumns(changes).Error; err != nil {
+		if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", created.ID).UpdateColumns(changes).Error; err != nil {
 			t.Fatal(err)
 		}
-		current, err := fixture.database.GetConversationSession(session.ID, fixture.directory)
+		current, err := fixture.store.Load(context.Background(), created.ID, fixture.directory)
 		if err != nil {
 			t.Fatal(err)
 		}
-		invalid[session.ID] = current
+		invalid[created.ID] = current
 	}
 	selection := fixture.list(t, "disabled-entries")
 	if len(selection.Options) != len(invalid)+1 {
@@ -545,8 +556,8 @@ func TestSessionSelectorDisablesIneligibleEntriesAndRejectsActions(t *testing.T)
 			}
 			continue
 		}
-		session, exists := invalid[option.ID]
-		if !exists || !option.Disabled || !strings.HasPrefix(option.Description, session.Preview+" (") || !strings.HasSuffix(option.Description, ")") {
+		value, exists := invalid[option.ID]
+		if !exists || !option.Disabled || !strings.HasPrefix(option.Description, value.Preview+" (") || !strings.HasSuffix(option.Description, ")") {
 			t.Fatalf("ineligible entry lacked a disabled action and explanation: %+v", option)
 		}
 	}
@@ -557,8 +568,8 @@ func TestSessionSelectorDisablesIneligibleEntriesAndRejectsActions(t *testing.T)
 			if result.Status == CommandStatusAccepted || result.Status == CommandStatusSucceeded || result.Code == "" {
 				t.Fatalf("ineligible %s action was not rejected: %+v", action, result)
 			}
-			after, err := fixture.database.GetConversationSession(id, fixture.directory)
-			if err != nil || after.Version != before.Version || after.LeaseToken != before.LeaseToken || !after.UpdatedAt.Equal(before.UpdatedAt) || string(after.History) != string(before.History) || string(after.Transcript) != string(before.Transcript) {
+			after, err := fixture.store.Load(context.Background(), id, fixture.directory)
+			if err != nil || after.Version != before.Version || after.Lease != before.Lease || !after.UpdatedAt.Equal(before.UpdatedAt) || string(after.History) != string(before.History) || string(after.Transcript) != string(before.Transcript) {
 				t.Fatalf("ineligible %s action mutated a session: %+v, %v", action, after, err)
 			}
 		}
@@ -576,7 +587,7 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	}
 	snapshot := fixture.snapshot
 	snapshot.History = targetHistory
-	target, err := fixture.database.CreateConversationSession(fixture.directory, snapshot)
+	target, err := fixture.store.Create(context.Background(), fixture.directory, snapshot)
 	if err != nil {
 		t.Fatalf("create target session: %v", err)
 	}
@@ -638,8 +649,8 @@ func TestSessionRestoreRejectsBusyOperation(t *testing.T) {
 	if handoff, err := fixture.client.PrepareSessionRestore(target.ID); handoff != nil || !errors.Is(err, ErrSessionRestoreBusy) {
 		t.Fatalf("busy startup restore = %+v, %v", handoff, err)
 	}
-	got, err := fixture.database.GetConversationSession(target.ID, fixture.directory)
-	if err != nil || got.LeaseToken != "" {
+	got, err := fixture.store.Load(context.Background(), target.ID, fixture.directory)
+	if err != nil || got.Lease != "" {
 		t.Fatalf("busy rejection acquired a target lease: %+v, %v", got, err)
 	}
 }
@@ -651,7 +662,7 @@ func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
 			defer cancel()
 			fixture := newSessionCommandFixture(t, WithContext(ctx))
 			previous := fixture.create(t, fixture.directory, "previous")
-			if _, err := fixture.database.LeaseConversationSession(previous.ID, fixture.directory, "previous-owner", time.Hour); err != nil {
+			if err := fixture.lease(previous.ID, fixture.directory, "previous-owner", time.Hour); err != nil {
 				t.Fatalf("lease previous session: %v", err)
 			}
 			original, err := fixture.client.EncodeHistory()
@@ -662,7 +673,7 @@ func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
 			changes := make(map[string]any)
 			switch boundary {
 			case "acquisition":
-				if _, err := fixture.database.LeaseConversationSession(target.ID, fixture.directory, "other-owner", time.Hour); err != nil {
+				if err := fixture.lease(target.ID, fixture.directory, "other-owner", time.Hour); err != nil {
 					t.Fatalf("lease competing target: %v", err)
 				}
 			case "history", "transcript":
@@ -670,7 +681,7 @@ func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
 			case "normalization":
 				changes["transcript"] = []byte("{}")
 			case "version":
-				changes["version"] = db.ConversationSessionVersion + 1
+				changes["version"] = session.Version + 1
 			}
 			if len(changes) != 0 {
 				if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumns(changes).Error; err != nil {
@@ -715,8 +726,8 @@ func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
 			if err != nil || string(current) != string(original) {
 				t.Fatalf("failed restore changed original history: %s, %v", current, err)
 			}
-			old, err := fixture.database.GetConversationSession(previous.ID, fixture.directory)
-			if err != nil || old.LeaseToken != "previous-owner" {
+			old, err := fixture.store.Load(context.Background(), previous.ID, fixture.directory)
+			if err != nil || old.Lease != "previous-owner" {
 				t.Fatalf("failed restore released previous lease: %+v, %v", old, err)
 			}
 			var got db.ConversationSession
@@ -843,7 +854,7 @@ func TestSessionRestoreDoesNotRestartSavedProviderOrToolWork(t *testing.T) {
 	}
 	snapshot := fixture.snapshot
 	snapshot.History = history
-	target, err := fixture.database.CreateConversationSession(fixture.directory, snapshot)
+	target, err := fixture.store.Create(context.Background(), fixture.directory, snapshot)
 	if err != nil {
 		t.Fatalf("create unfinished target: %v", err)
 	}
@@ -984,9 +995,9 @@ func TestSessionSelectionRejectsSubstitutedAuthority(t *testing.T) {
 			if rejected.Status != CommandStatusRejected || rejected.Code != test.code {
 				t.Fatalf("substituted selection = %+v, want rejection with %s", rejected, test.code)
 			}
-			for _, expected := range []db.ConversationSession{target, other} {
-				got, err := fixture.database.GetConversationSession(expected.ID, fixture.directory)
-				if err != nil || got.LeaseToken != "" {
+			for _, expected := range []session.Session{target, other} {
+				got, err := fixture.store.Load(context.Background(), expected.ID, fixture.directory)
+				if err != nil || got.Lease != "" {
 					t.Fatalf("rejected action modified a session: %+v, %v", got, err)
 				}
 			}
@@ -1009,13 +1020,13 @@ func TestSessionSelectionRechecksEligibilityAtActionBoundaries(t *testing.T) {
 				case "directory":
 					changes["directory"] = t.TempDir()
 				case "lease":
-					if _, err := fixture.database.LeaseConversationSession(target.ID, fixture.directory, "other-owner", time.Hour); err != nil {
+					if err := fixture.lease(target.ID, fixture.directory, "other-owner", time.Hour); err != nil {
 						t.Fatalf("acquire competing lease: %v", err)
 					}
 				case "history", "transcript":
 					changes[mutation] = []byte("corrupt")
 				case "version":
-					changes["version"] = db.ConversationSessionVersion + 1
+					changes["version"] = session.Version + 1
 				}
 				if len(changes) != 0 {
 					if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumns(changes).Error; err != nil {
@@ -1068,10 +1079,10 @@ func TestSessionSelectionDeleteAfterWorkingDirectoryChanges(t *testing.T) {
 	if replay := fixture.reply(t, confirmation, CommandUIResult{OptionID: target.ID, Action: "confirm_delete"}); replay.Code != "invalid_continuation" {
 		t.Fatalf("successful confirmation was reusable: %+v", replay)
 	}
-	if _, err := fixture.database.GetConversationSession(target.ID, fixture.directory); !errors.Is(err, db.ErrSessionNotFound) {
+	if _, err := fixture.store.Load(context.Background(), target.ID, fixture.directory); !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("confirmed startup session was not deleted: %v", err)
 	}
-	if _, err := fixture.database.GetConversationSession(other.ID, otherDirectory); err != nil {
+	if _, err := fixture.store.Load(context.Background(), other.ID, otherDirectory); err != nil {
 		t.Fatalf("deletion affected the new working directory: %v", err)
 	}
 }
@@ -1083,11 +1094,11 @@ func TestSessionCommandsUseCanonicalStartupAlias(t *testing.T) {
 	if err := os.Symlink(fixture.directory, alias); err != nil {
 		t.Fatalf("create startup alias: %v", err)
 	}
-	canonical, err := db.CanonicalDirectory(alias)
+	canonical, err := session.CanonicalDirectory(alias)
 	if err != nil {
 		t.Fatalf("resolve startup alias: %v", err)
 	}
-	fixture.client = newCommandTestAgent(WithDB(fixture.database), WithSessionDirectory(canonical))
+	fixture.client = newCommandTestAgent(WithSessionStore(fixture.store), WithSessionDirectory(canonical))
 	events, unsubscribe := fixture.client.Subscribe()
 	fixture.events = events
 	t.Cleanup(unsubscribe)

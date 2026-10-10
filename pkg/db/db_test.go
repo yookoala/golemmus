@@ -168,15 +168,15 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	}
 	directory := t.TempDir()
 	otherDirectory := t.TempDir()
-	first, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("first history"), Transcript: []byte("first transcript"), Preview: "first"})
+	first, err := database.createConversationSession(context.Background(), directory, sessionSnapshot{History: []byte("first history"), Transcript: []byte("first transcript"), Preview: "first"})
 	if err != nil {
 		t.Fatalf("create first session: %v", err)
 	}
-	second, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("second history"), Transcript: []byte("second transcript"), Preview: "second"})
+	second, err := database.createConversationSession(context.Background(), directory, sessionSnapshot{History: []byte("second history"), Transcript: []byte("second transcript"), Preview: "second"})
 	if err != nil {
 		t.Fatalf("create second session: %v", err)
 	}
-	if _, err := database.createConversationSession(context.Background(), otherDirectory, SessionSnapshot{History: []byte("other history"), Transcript: []byte("other transcript"), Preview: "other"}); err != nil {
+	if _, err := database.createConversationSession(context.Background(), otherDirectory, sessionSnapshot{History: []byte("other history"), Transcript: []byte("other transcript"), Preview: "other"}); err != nil {
 		t.Fatalf("create other session: %v", err)
 	}
 	if _, err := database.leaseConversationSession(context.Background(), first.ID, directory, "owner", time.Hour); err != nil {
@@ -195,7 +195,7 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	if len(sessions) != 2 || sessions[0].ID != expectedIDs[0] || sessions[1].ID != expectedIDs[1] {
 		t.Fatalf("sessions = %#v, want descending IDs for equal timestamps", sessions)
 	}
-	if err := database.saveConversationSession(context.Background(), first.ID, "owner", SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
+	if err := database.saveConversationSession(context.Background(), first.ID, "owner", sessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
 	got, err := database.getConversationSession(context.Background(), first.ID, directory)
@@ -210,7 +210,7 @@ func TestConversationSessionExpiredOwnerCannotSaveOrRenew(t *testing.T) {
 		t.Fatalf("initialize database: %v", err)
 	}
 	directory := t.TempDir()
-	session, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "original"})
+	session, err := database.createConversationSession(context.Background(), directory, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "original"})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -223,13 +223,13 @@ func TestConversationSessionExpiredOwnerCannotSaveOrRenew(t *testing.T) {
 	if _, err := database.leaseConversationSession(context.Background(), session.ID, directory, "new-owner", time.Hour); err != nil {
 		t.Fatalf("acquire replacement lease: %v", err)
 	}
-	if err := database.saveConversationSession(context.Background(), session.ID, "stale-owner", SessionSnapshot{History: []byte("stale"), Transcript: []byte("stale"), Preview: "stale"}); !errors.Is(err, ErrSessionOwnershipLost) {
+	if err := database.saveConversationSession(context.Background(), session.ID, "stale-owner", sessionSnapshot{History: []byte("stale"), Transcript: []byte("stale"), Preview: "stale"}); !errors.Is(err, ErrSessionOwnershipLost) {
 		t.Fatalf("stale save error = %v, want ErrSessionOwnershipLost", err)
 	}
 	if err := database.renewConversationSessionLease(context.Background(), session.ID, "stale-owner", time.Hour); !errors.Is(err, ErrSessionOwnershipLost) {
 		t.Fatalf("stale renewal error = %v, want ErrSessionOwnershipLost", err)
 	}
-	if err := database.saveConversationSession(context.Background(), session.ID, "new-owner", SessionSnapshot{History: []byte("fresh"), Transcript: []byte("fresh"), Preview: "fresh"}); err != nil {
+	if err := database.saveConversationSession(context.Background(), session.ID, "new-owner", sessionSnapshot{History: []byte("fresh"), Transcript: []byte("fresh"), Preview: "fresh"}); err != nil {
 		t.Fatalf("new owner save: %v", err)
 	}
 }
@@ -241,7 +241,7 @@ func TestConversationSessionMigrationLocksBeforeLeaseCheck(t *testing.T) {
 	}
 	from := t.TempDir()
 	to := t.TempDir()
-	if _, err := database.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript")}); err != nil {
+	if _, err := database.createConversationSession(context.Background(), from, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript")}); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	sqlDB, err := database.DB.DB()
@@ -291,11 +291,11 @@ func TestConversationSessionMigrationAndAcquisitionOrderings(t *testing.T) {
 			second := openSessionTestDB(t, path)
 			from := t.TempDir()
 			to := t.TempDir()
-			target, err := first.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("target history"), Transcript: []byte("target transcript"), Preview: "target"})
+			target, err := first.createConversationSession(context.Background(), from, sessionSnapshot{History: []byte("target history"), Transcript: []byte("target transcript"), Preview: "target"})
 			if err != nil {
 				t.Fatalf("create target: %v", err)
 			}
-			idle, err := first.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("idle history"), Transcript: []byte("idle transcript"), Preview: "idle"})
+			idle, err := first.createConversationSession(context.Background(), from, sessionSnapshot{History: []byte("idle history"), Transcript: []byte("idle transcript"), Preview: "idle"})
 			if err != nil {
 				t.Fatalf("create idle source: %v", err)
 			}
@@ -399,7 +399,7 @@ func TestConversationSessionWriteRetriesAreBounded(t *testing.T) {
 			contender := openSessionTestDB(t, path)
 			from := t.TempDir()
 			to := t.TempDir()
-			session, err := blocker.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "unchanged"})
+			session, err := blocker.createConversationSession(context.Background(), from, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "unchanged"})
 			if err != nil {
 				t.Fatalf("create session: %v", err)
 			}
@@ -452,7 +452,7 @@ func TestConversationSessionWriteRetriesCommitContention(t *testing.T) {
 			reader := openSessionTestDB(t, path)
 			from := t.TempDir()
 			to := t.TempDir()
-			session, err := writer.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "preview"})
+			session, err := writer.createConversationSession(context.Background(), from, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "preview"})
 			if err != nil {
 				t.Fatalf("create session: %v", err)
 			}
@@ -517,7 +517,7 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 				from := t.TempDir()
 				to := t.TempDir()
 				for _, directory := range []string{from, from, to} {
-					if _, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: directory}); err != nil {
+					if _, err := database.createConversationSession(context.Background(), directory, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: directory}); err != nil {
 						t.Fatalf("create session: %v", err)
 					}
 				}
@@ -691,7 +691,7 @@ func TestConversationSessionPruningAndAcquisitionOrderings(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "sessions.db")
 			first, second := openSessionTestDB(t, path), openSessionTestDB(t, path)
 			directory := t.TempDir()
-			target, err := first.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "old"})
+			target, err := first.createConversationSession(context.Background(), directory, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "old"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -773,7 +773,7 @@ func TestConversationSessionLeasesPruningAndMigration(t *testing.T) {
 	to := t.TempDir()
 	create := func(directory, preview string) ConversationSession {
 		t.Helper()
-		session, createErr := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: preview})
+		session, createErr := database.createConversationSession(context.Background(), directory, sessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: preview})
 		if createErr != nil {
 			t.Fatalf("create session: %v", createErr)
 		}

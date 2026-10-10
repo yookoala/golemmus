@@ -4,8 +4,8 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/prompt"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -23,8 +23,8 @@ type GlobalState struct {
 	// Agent is the session's client for sending requests and receiving agent events.
 	Agent AgentClient
 
-	// Database provides persistent session data such as conversation sessions.
-	Database *db.DB
+	// Sessions provides persistent session data such as conversation sessions.
+	Sessions session.Store
 
 	// PromptStore persists editor prompt history; nil disables prompt persistence.
 	PromptStore prompt.HistoryStore

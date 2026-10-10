@@ -42,20 +42,13 @@ type ConversationSession struct {
 	LeaseExpiresAt *time.Time `gorm:"index"`
 }
 
-type SessionSnapshot struct {
+type sessionSnapshot struct {
 	History    []byte
 	Transcript []byte
 	Preview    string
 }
 
-// CanonicalDirectory resolves a directory to its canonical identity. It now
-// lives in the session domain package; this wrapper is retained only for
-// callers that have not yet migrated to the session store port.
-func CanonicalDirectory(directory string) (string, error) {
-	return session.CanonicalDirectory(directory)
-}
-
-func (db *DB) createConversationSession(ctx context.Context, directory string, snapshot SessionSnapshot) (ConversationSession, error) {
+func (db *DB) createConversationSession(ctx context.Context, directory string, snapshot sessionSnapshot) (ConversationSession, error) {
 	if err := validateSessionSnapshot(snapshot); err != nil {
 		return ConversationSession{}, err
 	}
@@ -77,7 +70,7 @@ func (db *DB) createConversationSession(ctx context.Context, directory string, s
 	return record, nil
 }
 
-func (db *DB) saveConversationSession(ctx context.Context, id, leaseToken string, snapshot SessionSnapshot) error {
+func (db *DB) saveConversationSession(ctx context.Context, id, leaseToken string, snapshot sessionSnapshot) error {
 	if err := validateSessionSnapshot(snapshot); err != nil {
 		return err
 	}
@@ -330,7 +323,7 @@ func (db *DB) findNewestAvailableConversationSession(ctx context.Context, direct
 	return ConversationSession{}, ErrSessionNotFound
 }
 
-func validateSessionSnapshot(snapshot SessionSnapshot) error {
+func validateSessionSnapshot(snapshot sessionSnapshot) error {
 	if len(snapshot.History) == 0 || len(snapshot.Transcript) == 0 {
 		return errors.New("session history and transcript are required")
 	}
@@ -346,49 +339,4 @@ func sessionOwnershipError(ctx context.Context, db *DB, id string) error {
 		return ErrSessionNotFound
 	}
 	return ErrSessionOwnershipLost
-}
-
-// The exported no-context session methods below are temporary wrappers
-// retained only for callers that have not yet migrated to the session store
-// port. New callers must use SessionStore, which threads context through
-// every operation.
-
-func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapshot) (ConversationSession, error) {
-	return db.createConversationSession(context.Background(), directory, snapshot)
-}
-
-func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSnapshot) error {
-	return db.saveConversationSession(context.Background(), id, leaseToken, snapshot)
-}
-
-func (db *DB) ListConversationSessions(directory string) ([]ConversationSession, error) {
-	return db.listConversationSessions(context.Background(), directory)
-}
-
-func (db *DB) GetConversationSession(id, directory string) (ConversationSession, error) {
-	return db.getConversationSession(context.Background(), id, directory)
-}
-
-func (db *DB) DeleteConversationSession(id, directory string) error {
-	return db.deleteConversationSession(context.Background(), id, directory)
-}
-
-func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
-	return db.leaseConversationSession(context.Background(), id, directory, leaseToken, ttl)
-}
-
-func (db *DB) RenewConversationSessionLease(id, leaseToken string, ttl time.Duration) error {
-	return db.renewConversationSessionLease(context.Background(), id, leaseToken, ttl)
-}
-
-func (db *DB) ReleaseConversationSessionLease(id, leaseToken string) error {
-	return db.releaseConversationSessionLease(context.Background(), id, leaseToken)
-}
-
-func (db *DB) PruneConversationSessions(olderThan time.Duration, directory string) (int64, error) {
-	return db.pruneConversationSessions(context.Background(), olderThan, directory)
-}
-
-func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (int64, error) {
-	return db.migrateConversationSessions(context.Background(), fromDirectory, toDirectory)
 }

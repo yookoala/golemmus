@@ -9,8 +9,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/prompt"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -77,17 +77,17 @@ type activityTickMsg time.Time
 type sessionHeartbeatMsg time.Time
 
 func NewBasicStateModel(initialMessage ...string) BasicStateModel {
-	return NewBasicStateModelWithDB(nil, initialMessage...)
+	return NewBasicStateModelWithSessions(nil, initialMessage...)
 }
 
-func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicStateModel {
+func NewBasicStateModelWithSessions(sessions session.Store, initialMessage ...string) BasicStateModel {
 	initMsg := ""
 	if len(initialMessage) > 0 {
 		initMsg = initialMessage[0]
 	}
 	outputBox := component.NewOutputBoxModel()
 	global := GlobalState{
-		Database:         database,
+		Sessions:         sessions,
 		Conversation:     outputBox.Conversation,
 		PromptDraft:      initMsg,
 		TokenPeekVisible: true,
@@ -135,7 +135,7 @@ func Run(initialMessage string, agentClient AgentClient, stores ...prompt.Histor
 	if len(stores) > 0 {
 		store = stores[0]
 	}
-	m := NewBasicStateModelWithDB(nil)
+	m := NewBasicStateModelWithSessions(nil)
 	m.PromptStore = store
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
@@ -147,8 +147,8 @@ func Run(initialMessage string, agentClient AgentClient, stores ...prompt.Histor
 	return err
 }
 
-func RunWithSession(initialMessage string, agentClient AgentClient, database *db.DB, promptStore prompt.HistoryStore, directory string) error {
-	m := NewBasicStateModelWithDB(database)
+func RunWithSession(initialMessage string, agentClient AgentClient, sessions session.Store, promptStore prompt.HistoryStore, directory string) error {
+	m := NewBasicStateModelWithSessions(sessions)
 	m.PromptStore = promptStore
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
@@ -156,7 +156,7 @@ func RunWithSession(initialMessage string, agentClient AgentClient, database *db
 	if !ok {
 		return errors.New("agent client does not support session history snapshots")
 	}
-	coordinator, err := NewSessionCoordinator(database, directory, history, m.Conversation)
+	coordinator, err := NewSessionCoordinator(sessions, directory, history, m.Conversation)
 	if err != nil {
 		return err
 	}
@@ -168,23 +168,23 @@ func RunWithSession(initialMessage string, agentClient AgentClient, database *db
 	return err
 }
 
-func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, promptStore prompt.HistoryStore, directory string, session db.ConversationSession) error {
+func RunWithRestoredSession(initialMessage string, agentClient AgentClient, sessions session.Store, promptStore prompt.HistoryStore, directory string, restored session.Session) error {
 	restorer, ok := agentClient.(interface {
 		PrepareSessionRestore(string) (*agent.SessionRestoreHandoff, error)
 	})
 	if !ok {
 		return errors.New("agent client does not support acknowledged session restoration")
 	}
-	handoff, err := restorer.PrepareSessionRestore(session.ID)
+	handoff, err := restorer.PrepareSessionRestore(restored.ID)
 	if err != nil {
 		return err
 	}
 	defer handoff.Reject(errors.New("startup restore did not complete"))
-	m := NewBasicStateModelWithDB(database)
+	m := NewBasicStateModelWithSessions(sessions)
 	m.PromptStore = promptStore
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
-	conversation, coordinator, err := prepareSessionHandoff(database, directory, agentClient, handoff)
+	conversation, coordinator, err := prepareSessionHandoff(sessions, directory, agentClient, handoff)
 	if err != nil {
 		return err
 	}
