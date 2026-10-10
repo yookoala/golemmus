@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/session"
 	"gorm.io/gorm"
 )
 
@@ -18,7 +17,10 @@ var (
 	ErrSessionOwnershipLost = errors.New("conversation session lease ownership lost")
 )
 
-const ConversationSessionVersion = 1
+// ConversationSessionVersion is the storage-side snapshot version written
+// with every session row. It mirrors the domain session.Version so saved
+// sessions restore without schema or version changes.
+const ConversationSessionVersion = session.Version
 
 const (
 	sessionWriteAttempts   = 6
@@ -46,34 +48,22 @@ type SessionSnapshot struct {
 	Preview    string
 }
 
+// CanonicalDirectory resolves a directory to its canonical identity. It now
+// lives in the session domain package; this wrapper is retained only for
+// callers that have not yet migrated to the session store port.
 func CanonicalDirectory(directory string) (string, error) {
-	absolute, err := filepath.Abs(directory)
-	if err != nil {
-		return "", fmt.Errorf("resolve absolute directory: %w", err)
-	}
-	canonical, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return "", fmt.Errorf("resolve directory symlinks: %w", err)
-	}
-	info, err := os.Stat(canonical)
-	if err != nil {
-		return "", fmt.Errorf("stat directory: %w", err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("%q is not a directory", directory)
-	}
-	return canonical, nil
+	return session.CanonicalDirectory(directory)
 }
 
-func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapshot) (ConversationSession, error) {
+func (db *DB) createConversationSession(ctx context.Context, directory string, snapshot SessionSnapshot) (ConversationSession, error) {
 	if err := validateSessionSnapshot(snapshot); err != nil {
 		return ConversationSession{}, err
 	}
-	canonical, err := CanonicalDirectory(directory)
+	canonical, err := session.CanonicalDirectory(directory)
 	if err != nil {
 		return ConversationSession{}, err
 	}
-	session := ConversationSession{
+	record := ConversationSession{
 		ID:         uuid.NewString(),
 		Directory:  canonical,
 		Version:    ConversationSessionVersion,
@@ -81,13 +71,13 @@ func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapsh
 		Transcript: append([]byte(nil), snapshot.Transcript...),
 		Preview:    snapshot.Preview,
 	}
-	if err := db.Create(&session).Error; err != nil {
+	if err := db.WithContext(ctx).Create(&record).Error; err != nil {
 		return ConversationSession{}, err
 	}
-	return session, nil
+	return record, nil
 }
 
-func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSnapshot) error {
+func (db *DB) saveConversationSession(ctx context.Context, id, leaseToken string, snapshot SessionSnapshot) error {
 	if err := validateSessionSnapshot(snapshot); err != nil {
 		return err
 	}
@@ -95,7 +85,7 @@ func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSna
 		return ErrSessionOwnershipLost
 	}
 	now := time.Now()
-	result := db.Model(&ConversationSession{}).
+	result := db.WithContext(ctx).Model(&ConversationSession{}).
 		Where("id = ? AND lease_token = ? AND lease_expires_at > ?", id, leaseToken, now).
 		Updates(map[string]any{
 			"history":    append([]byte(nil), snapshot.History...),
@@ -107,41 +97,41 @@ func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSna
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return sessionOwnershipError(db, id)
+		return sessionOwnershipError(ctx, db, id)
 	}
 	return nil
 }
 
-func (db *DB) ListConversationSessions(directory string) ([]ConversationSession, error) {
-	canonical, err := CanonicalDirectory(directory)
+func (db *DB) listConversationSessions(ctx context.Context, directory string) ([]ConversationSession, error) {
+	canonical, err := session.CanonicalDirectory(directory)
 	if err != nil {
 		return nil, err
 	}
-	var sessions []ConversationSession
-	err = db.Where("directory = ?", canonical).Order("updated_at desc, id desc").Find(&sessions).Error
-	return sessions, err
+	var records []ConversationSession
+	err = db.WithContext(ctx).Where("directory = ?", canonical).Order("updated_at desc, id desc").Find(&records).Error
+	return records, err
 }
 
-func (db *DB) GetConversationSession(id, directory string) (ConversationSession, error) {
-	canonical, err := CanonicalDirectory(directory)
+func (db *DB) getConversationSession(ctx context.Context, id, directory string) (ConversationSession, error) {
+	canonical, err := session.CanonicalDirectory(directory)
 	if err != nil {
 		return ConversationSession{}, err
 	}
-	var session ConversationSession
-	err = db.Where("id = ? AND directory = ?", id, canonical).First(&session).Error
+	var record ConversationSession
+	err = db.WithContext(ctx).Where("id = ? AND directory = ?", id, canonical).First(&record).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ConversationSession{}, ErrSessionNotFound
 	}
-	return session, err
+	return record, err
 }
 
-func (db *DB) DeleteConversationSession(id, directory string) error {
-	canonical, err := CanonicalDirectory(directory)
+func (db *DB) deleteConversationSession(ctx context.Context, id, directory string) error {
+	canonical, err := session.CanonicalDirectory(directory)
 	if err != nil {
 		return err
 	}
 	now := time.Now()
-	result := db.Where("id = ? AND directory = ?", id, canonical).
+	result := db.WithContext(ctx).Where("id = ? AND directory = ?", id, canonical).
 		Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now).
 		Delete(&ConversationSession{})
 	if result.Error != nil {
@@ -153,56 +143,56 @@ func (db *DB) DeleteConversationSession(id, directory string) error {
 	return nil
 }
 
-func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
+func (db *DB) leaseConversationSession(ctx context.Context, id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
 	if leaseToken == "" || ttl <= 0 {
 		return ConversationSession{}, errors.New("lease token and positive TTL are required")
 	}
-	canonical, err := CanonicalDirectory(directory)
+	canonical, err := session.CanonicalDirectory(directory)
 	if err != nil {
 		return ConversationSession{}, err
 	}
-	var session ConversationSession
-	err = db.sessionWriteTransaction(func(tx *gorm.DB) error {
+	var record ConversationSession
+	err = db.sessionWriteTransaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
 		expiresAt := now.Add(ttl)
-		session = ConversationSession{}
-		if err := tx.Where("id = ? AND directory = ?", id, canonical).First(&session).Error; err != nil {
+		record = ConversationSession{}
+		if err := tx.Where("id = ? AND directory = ?", id, canonical).First(&record).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSessionNotFound
 			}
 			return err
 		}
-		if session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(now) {
+		if record.LeaseToken != "" && record.LeaseExpiresAt != nil && record.LeaseExpiresAt.After(now) {
 			return ErrSessionLeased
 		}
-		return tx.Model(&session).Updates(map[string]any{"lease_token": leaseToken, "lease_expires_at": expiresAt}).Error
+		return tx.Model(&record).Updates(map[string]any{"lease_token": leaseToken, "lease_expires_at": expiresAt}).Error
 	})
 	if err != nil {
 		return ConversationSession{}, err
 	}
-	return session, nil
+	return record, nil
 }
 
-func (db *DB) RenewConversationSessionLease(id, leaseToken string, ttl time.Duration) error {
+func (db *DB) renewConversationSessionLease(ctx context.Context, id, leaseToken string, ttl time.Duration) error {
 	if leaseToken == "" || ttl <= 0 {
 		return errors.New("lease token and positive TTL are required")
 	}
 	now := time.Now()
 	expiresAt := now.Add(ttl)
-	result := db.Model(&ConversationSession{}).
+	result := db.WithContext(ctx).Model(&ConversationSession{}).
 		Where("id = ? AND lease_token = ? AND lease_expires_at > ?", id, leaseToken, now).
 		Updates(map[string]any{"lease_expires_at": expiresAt})
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
-		return sessionOwnershipError(db, id)
+		return sessionOwnershipError(ctx, db, id)
 	}
 	return nil
 }
 
-func (db *DB) ReleaseConversationSessionLease(id, leaseToken string) error {
-	result := db.Model(&ConversationSession{}).Where("id = ? AND lease_token = ?", id, leaseToken).Updates(map[string]any{"lease_token": "", "lease_expires_at": nil})
+func (db *DB) releaseConversationSessionLease(ctx context.Context, id, leaseToken string) error {
+	result := db.WithContext(ctx).Model(&ConversationSession{}).Where("id = ? AND lease_token = ?", id, leaseToken).Updates(map[string]any{"lease_token": "", "lease_expires_at": nil})
 	if result.Error != nil {
 		return result.Error
 	}
@@ -212,13 +202,13 @@ func (db *DB) ReleaseConversationSessionLease(id, leaseToken string) error {
 	return nil
 }
 
-func (db *DB) PruneConversationSessions(olderThan time.Duration, directory string) (int64, error) {
+func (db *DB) pruneConversationSessions(ctx context.Context, olderThan time.Duration, directory string) (int64, error) {
 	if olderThan <= 0 {
 		return 0, errors.New("retention duration must be positive")
 	}
-	query := db.Where("updated_at < ?", time.Now().Add(-olderThan)).Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", time.Now())
+	query := db.WithContext(ctx).Where("updated_at < ?", time.Now().Add(-olderThan)).Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", time.Now())
 	if directory != "" {
-		canonical, err := CanonicalDirectory(directory)
+		canonical, err := session.CanonicalDirectory(directory)
 		if err != nil {
 			return 0, err
 		}
@@ -228,12 +218,12 @@ func (db *DB) PruneConversationSessions(olderThan time.Duration, directory strin
 	return result.RowsAffected, result.Error
 }
 
-func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (int64, error) {
-	from, err := CanonicalDirectory(fromDirectory)
+func (db *DB) migrateConversationSessions(ctx context.Context, fromDirectory, toDirectory string) (int64, error) {
+	from, err := session.CanonicalDirectory(fromDirectory)
 	if err != nil {
 		return 0, err
 	}
-	to, err := CanonicalDirectory(toDirectory)
+	to, err := session.CanonicalDirectory(toDirectory)
 	if err != nil {
 		return 0, err
 	}
@@ -241,7 +231,7 @@ func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (in
 		return 0, errors.New("source and destination directories must differ")
 	}
 	var moved int64
-	err = db.sessionWriteTransaction(func(tx *gorm.DB) error {
+	err = db.sessionWriteTransaction(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
 		var liveCount int64
 		if err := tx.Model(&ConversationSession{}).Where("directory = ? AND lease_token <> '' AND lease_expires_at > ?", from, now).Count(&liveCount).Error; err != nil {
@@ -260,8 +250,12 @@ func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (in
 	return moved, nil
 }
 
-func (db *DB) sessionWriteTransaction(work func(*gorm.DB) error) error {
-	return db.Connection(func(conn *gorm.DB) error {
+// sessionWriteTransaction runs work inside one BEGIN IMMEDIATE transaction
+// with bounded lock-contention retries. The caller's context is threaded
+// into the connection so cancellation is checked before BEGIN and before
+// COMMIT, and the deferred rollback plus busy-timeout cleanup still run.
+func (db *DB) sessionWriteTransaction(ctx context.Context, work func(*gorm.DB) error) error {
+	return db.WithContext(ctx).Connection(func(conn *gorm.DB) error {
 		conn = conn.Session(&gorm.Session{NewDB: true, SkipDefaultTransaction: true})
 		var busyTimeout int
 		if err := conn.Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error; err != nil {
@@ -322,15 +316,15 @@ func isSessionLockContention(err error) bool {
 	return code == sqliteBusy || code == sqliteLocked
 }
 
-func (db *DB) FindNewestAvailableConversationSession(directory string) (ConversationSession, error) {
-	sessions, err := db.ListConversationSessions(directory)
+func (db *DB) findNewestAvailableConversationSession(ctx context.Context, directory string) (ConversationSession, error) {
+	records, err := db.listConversationSessions(ctx, directory)
 	if err != nil {
 		return ConversationSession{}, err
 	}
 	now := time.Now()
-	for _, session := range sessions {
-		if session.LeaseToken == "" || session.LeaseExpiresAt == nil || !session.LeaseExpiresAt.After(now) {
-			return session, nil
+	for _, record := range records {
+		if record.LeaseToken == "" || record.LeaseExpiresAt == nil || !record.LeaseExpiresAt.After(now) {
+			return record, nil
 		}
 	}
 	return ConversationSession{}, ErrSessionNotFound
@@ -343,13 +337,58 @@ func validateSessionSnapshot(snapshot SessionSnapshot) error {
 	return nil
 }
 
-func sessionOwnershipError(db *DB, id string) error {
+func sessionOwnershipError(ctx context.Context, db *DB, id string) error {
 	var count int64
-	if err := db.Model(&ConversationSession{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	if err := db.WithContext(ctx).Model(&ConversationSession{}).Where("id = ?", id).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
 		return ErrSessionNotFound
 	}
 	return ErrSessionOwnershipLost
+}
+
+// The exported no-context session methods below are temporary wrappers
+// retained only for callers that have not yet migrated to the session store
+// port. New callers must use SessionStore, which threads context through
+// every operation.
+
+func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapshot) (ConversationSession, error) {
+	return db.createConversationSession(context.Background(), directory, snapshot)
+}
+
+func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSnapshot) error {
+	return db.saveConversationSession(context.Background(), id, leaseToken, snapshot)
+}
+
+func (db *DB) ListConversationSessions(directory string) ([]ConversationSession, error) {
+	return db.listConversationSessions(context.Background(), directory)
+}
+
+func (db *DB) GetConversationSession(id, directory string) (ConversationSession, error) {
+	return db.getConversationSession(context.Background(), id, directory)
+}
+
+func (db *DB) DeleteConversationSession(id, directory string) error {
+	return db.deleteConversationSession(context.Background(), id, directory)
+}
+
+func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
+	return db.leaseConversationSession(context.Background(), id, directory, leaseToken, ttl)
+}
+
+func (db *DB) RenewConversationSessionLease(id, leaseToken string, ttl time.Duration) error {
+	return db.renewConversationSessionLease(context.Background(), id, leaseToken, ttl)
+}
+
+func (db *DB) ReleaseConversationSessionLease(id, leaseToken string) error {
+	return db.releaseConversationSessionLease(context.Background(), id, leaseToken)
+}
+
+func (db *DB) PruneConversationSessions(olderThan time.Duration, directory string) (int64, error) {
+	return db.pruneConversationSessions(context.Background(), olderThan, directory)
+}
+
+func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (int64, error) {
+	return db.migrateConversationSessions(context.Background(), fromDirectory, toDirectory)
 }
