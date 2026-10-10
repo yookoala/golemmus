@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -61,13 +63,13 @@ type agentSendResultMsg struct {
 }
 
 type promptHistoryLoadMsg struct {
-	prompts []db.PromptHistory
+	prompts []prompt.Entry
 	version uint64
 	err     error
 }
 
 type promptHistoryRecordMsg struct {
-	prompt db.PromptHistory
+	prompt prompt.Entry
 	err    error
 }
 
@@ -128,12 +130,13 @@ func (m *BasicStateModel) SetInput(text string) {
 	m.PromptDraft = text
 }
 
-func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) error {
-	var database *db.DB
-	if len(databases) > 0 {
-		database = databases[0]
+func Run(initialMessage string, agentClient AgentClient, stores ...prompt.HistoryStore) error {
+	var store prompt.HistoryStore
+	if len(stores) > 0 {
+		store = stores[0]
 	}
-	m := NewBasicStateModelWithDB(database)
+	m := NewBasicStateModelWithDB(nil)
+	m.PromptStore = store
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
 	var finalModel tea.Model
@@ -144,8 +147,9 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 	return err
 }
 
-func RunWithSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string) error {
+func RunWithSession(initialMessage string, agentClient AgentClient, database *db.DB, promptStore prompt.HistoryStore, directory string) error {
 	m := NewBasicStateModelWithDB(database)
+	m.PromptStore = promptStore
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
 	history, ok := agentClient.(historySnapshotClient)
@@ -164,7 +168,7 @@ func RunWithSession(initialMessage string, agentClient AgentClient, database *db
 	return err
 }
 
-func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string, session db.ConversationSession) error {
+func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, promptStore prompt.HistoryStore, directory string, session db.ConversationSession) error {
 	restorer, ok := agentClient.(interface {
 		PrepareSessionRestore(string) (*agent.SessionRestoreHandoff, error)
 	})
@@ -177,6 +181,7 @@ func RunWithRestoredSession(initialMessage string, agentClient AgentClient, data
 	}
 	defer handoff.Reject(errors.New("startup restore did not complete"))
 	m := NewBasicStateModelWithDB(database)
+	m.PromptStore = promptStore
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
 	conversation, coordinator, err := prepareSessionHandoff(database, directory, agentClient, handoff)
@@ -633,16 +638,16 @@ func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	}
 }
 
-func loadPromptHistory(database *db.DB, version uint64) tea.Cmd {
+func loadPromptHistory(ctx context.Context, store prompt.HistoryStore, version uint64) tea.Cmd {
 	return func() tea.Msg {
-		prompts, err := database.ListPrompts()
-		return promptHistoryLoadMsg{prompts: prompts, version: version, err: err}
+		entries, err := store.List(ctx)
+		return promptHistoryLoadMsg{prompts: entries, version: version, err: err}
 	}
 }
 
-func recordPrompt(database *db.DB, content string) tea.Cmd {
+func recordPrompt(ctx context.Context, store prompt.HistoryStore, content string) tea.Cmd {
 	return func() tea.Msg {
-		prompt, err := database.RecordPromptEntry(content)
-		return promptHistoryRecordMsg{prompt: prompt, err: err}
+		entry, err := store.Record(ctx, content)
+		return promptHistoryRecordMsg{prompt: entry, err: err}
 	}
 }

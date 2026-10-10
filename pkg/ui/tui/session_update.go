@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -27,6 +29,8 @@ type sessionRuntime struct {
 	restorePending           bool
 	lastSessionHandoff       *agent.SessionRestoreHandoff
 	persistenceSession       *SessionCoordinator
+	promptCtx                context.Context
+	promptCancel             context.CancelFunc
 }
 
 type sessionPersistenceMsg struct {
@@ -81,6 +85,16 @@ func (g *GlobalState) ensureRuntime() *sessionRuntime {
 	return g.runtime
 }
 
+// promptContext returns the session context threaded into prompt-store queries
+// so closing the session cancels in-flight prompt loads and recordings.
+func (g *GlobalState) promptContext() context.Context {
+	runtime := g.ensureRuntime()
+	if runtime.promptCtx == nil {
+		runtime.promptCtx, runtime.promptCancel = context.WithCancel(context.Background())
+	}
+	return runtime.promptCtx
+}
+
 func (g *GlobalState) ensureConversation() {
 	if g.Conversation == nil {
 		g.Conversation = component.NewConversationModel()
@@ -90,9 +104,9 @@ func (g *GlobalState) ensureConversation() {
 func (g *GlobalState) InitCommands() []tea.Cmd {
 	runtime := g.ensureRuntime()
 	var commands []tea.Cmd
-	if g.Database != nil && !runtime.historyLoadStarted {
+	if g.PromptStore != nil && !runtime.historyLoadStarted {
 		runtime.historyLoadStarted = true
-		commands = append(commands, loadPromptHistory(g.Database, g.PromptHistoryVersion))
+		commands = append(commands, loadPromptHistory(g.promptContext(), g.PromptStore, g.PromptHistoryVersion))
 	}
 	if g.Agent != nil && !runtime.subscriptionStarted {
 		runtime.events, runtime.cancelSubscription = g.Agent.Subscribe()
@@ -120,6 +134,10 @@ func (g *GlobalState) Close() {
 	if g.runtime != nil && g.runtime.cancelSubscription != nil {
 		g.runtime.cancelSubscription()
 		g.runtime.cancelSubscription = nil
+	}
+	if g.runtime != nil && g.runtime.promptCancel != nil {
+		g.runtime.promptCancel()
+		g.runtime.promptCancel = nil
 	}
 }
 
@@ -228,7 +246,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			return effect
 		}
 		g.PromptHistoryVersion++
-		g.mergePromptHistory([]db.PromptHistory{msg.prompt})
+		g.mergePromptHistory([]prompt.Entry{msg.prompt})
 	case agentSendResultMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -478,8 +496,8 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		g.PromptDraft = ""
 	}
 	command := sendAgentRequest(g.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
-	if g.Database != nil {
-		command = tea.Batch(command, recordPrompt(g.Database, content))
+	if g.PromptStore != nil {
+		command = tea.Batch(command, recordPrompt(g.promptContext(), g.PromptStore, content))
 	}
 	return promptSubmission{Command: command, Refresh: true, ClearPromptDraft: clearPromptDraft, Attempted: true}
 }
@@ -567,17 +585,17 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 	}
 }
 
-func (g *GlobalState) mergePromptHistory(prompts []db.PromptHistory) {
-	byID := make(map[uint]db.PromptHistory, len(prompts)+len(g.PromptHistory))
-	for _, prompt := range prompts {
-		byID[prompt.ID] = prompt
+func (g *GlobalState) mergePromptHistory(prompts []prompt.Entry) {
+	byID := make(map[uint]prompt.Entry, len(prompts)+len(g.PromptHistory))
+	for _, entry := range prompts {
+		byID[entry.ID] = entry
 	}
-	for _, prompt := range g.PromptHistory {
-		byID[prompt.ID] = prompt
+	for _, entry := range g.PromptHistory {
+		byID[entry.ID] = entry
 	}
-	g.PromptHistory = make([]db.PromptHistory, 0, len(byID))
-	for _, prompt := range byID {
-		g.PromptHistory = append(g.PromptHistory, prompt)
+	g.PromptHistory = make([]prompt.Entry, 0, len(byID))
+	for _, entry := range byID {
+		g.PromptHistory = append(g.PromptHistory, entry)
 	}
 	sort.Slice(g.PromptHistory, func(i, j int) bool {
 		if g.PromptHistory[i].CreatedAt.Equal(g.PromptHistory[j].CreatedAt) {

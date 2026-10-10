@@ -15,6 +15,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
@@ -212,15 +213,15 @@ func runTUICommandWithMode(firstMessage, systemPrompt string, simStream bool, si
 	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume)
 }
 
-func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
+func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...prompt.HistoryStore) error) {
 	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, false)
 }
 
-func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool) {
+func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...prompt.HistoryStore) error, resume bool) {
 	if simStream {
-		prompt := firstMessage
-		if prompt == "" {
-			prompt = "simulation stream"
+		simPrompt := firstMessage
+		if simPrompt == "" {
+			simPrompt = "simulation stream"
 		}
 		client := tui.NewSimAgentClient(tui.SimAgentConfig{
 			Seed:          simSeed,
@@ -228,7 +229,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 			MinParagraphs: simMinParagraphs,
 			MaxParagraphs: simMaxParagraphs,
 		})
-		if err := runTUI(prompt, client); err != nil {
+		if err := runTUI(simPrompt, client); err != nil {
 			slog.Error("TUI failed", "error", err)
 			fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		}
@@ -297,9 +298,9 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		_ = a.Exit()
 	}()
 	if restored != nil {
-		err = tui.RunWithRestoredSession(firstMessage, a, database, directory, *restored)
+		err = tui.RunWithRestoredSession(firstMessage, a, database, db.NewPromptStore(database), directory, *restored)
 	} else {
-		err = tui.RunWithSession(firstMessage, a, database, directory)
+		err = tui.RunWithSession(firstMessage, a, database, db.NewPromptStore(database), directory)
 	}
 	if err != nil {
 		l.Error("TUI failed", "error", err)

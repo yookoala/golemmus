@@ -19,22 +19,23 @@ func TestPromptHistoryRoundTripAndOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
+	store := NewPromptStore(database)
 
-	prompts := []string{"first prompt", "second\nmultiline prompt", "second\nmultiline prompt"}
-	for _, prompt := range prompts {
-		if err := database.RecordPrompt(prompt); err != nil {
+	texts := []string{"first prompt", "second\nmultiline prompt", "second\nmultiline prompt"}
+	for _, text := range texts {
+		if _, err := store.Record(context.Background(), text); err != nil {
 			t.Fatalf("record prompt: %v", err)
 		}
 	}
 
-	got, err := database.ListPrompts()
+	got, err := store.List(context.Background())
 	if err != nil {
 		t.Fatalf("list prompts: %v", err)
 	}
-	if len(got) != len(prompts) {
-		t.Fatalf("expected %d prompts, got %d", len(prompts), len(got))
+	if len(got) != len(texts) {
+		t.Fatalf("expected %d prompts, got %d", len(texts), len(got))
 	}
-	for index, expected := range []string{prompts[2], prompts[1], prompts[0]} {
+	for index, expected := range []string{texts[2], texts[1], texts[0]} {
 		if got[index].Content != expected {
 			t.Errorf("prompt %d = %q, want %q", index, got[index].Content, expected)
 		}
@@ -57,7 +58,7 @@ func TestPromptHistoryOrdersEqualTimestampsByID(t *testing.T) {
 		t.Fatalf("set equal timestamps: %v", err)
 	}
 
-	got, err := database.ListPrompts()
+	got, err := NewPromptStore(database).List(context.Background())
 	if err != nil {
 		t.Fatalf("list prompts: %v", err)
 	}
@@ -71,7 +72,7 @@ func TestBackupRoundTripsDatabaseAndPrunesOlderSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
-	if err := database.RecordPrompt("backup me"); err != nil {
+	if _, err := NewPromptStore(database).Record(context.Background(), "backup me"); err != nil {
 		t.Fatalf("record prompt: %v", err)
 	}
 
@@ -90,7 +91,7 @@ func TestBackupRoundTripsDatabaseAndPrunesOlderSnapshots(t *testing.T) {
 			_ = sqlDB.Close()
 		}
 	}()
-	prompts, err := restored.ListPrompts()
+	prompts, err := NewPromptStore(restored).List(context.Background())
 	if err != nil {
 		t.Fatalf("list restored prompts: %v", err)
 	}

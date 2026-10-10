@@ -5,6 +5,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -22,8 +23,11 @@ type GlobalState struct {
 	// Agent is the session's client for sending requests and receiving agent events.
 	Agent AgentClient
 
-	// Database provides persistent session data such as prompt history.
+	// Database provides persistent session data such as conversation sessions.
 	Database *db.DB
+
+	// PromptStore persists editor prompt history; nil disables prompt persistence.
+	PromptStore prompt.HistoryStore
 
 	// InitialMessage is the startup prompt, dispatched at most once by the session.
 	InitialMessage string
@@ -89,7 +93,7 @@ type TurnState struct {
 // PromptHistoryState stores editor history and its asynchronous load version.
 type PromptHistoryState struct {
 	// PromptHistory contains prompts available for editor history navigation.
-	PromptHistory []db.PromptHistory
+	PromptHistory []prompt.Entry
 
 	// PromptHistoryVersion invalidates or merges asynchronous history-load results.
 	PromptHistoryVersion uint64

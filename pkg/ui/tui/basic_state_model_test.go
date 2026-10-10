@@ -23,6 +23,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -146,7 +147,7 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 	model.GlobalState.ViewWidth = 100
 	model.GlobalState.ViewHeight = 30
 	model.SetInput("unsent draft")
-	model.PromptHistory = []db.PromptHistory{{ID: 7, Content: "previous prompt"}}
+	model.PromptHistory = []prompt.Entry{{ID: 7, Content: "previous prompt"}}
 	model.PromptHistoryVersion = 3
 	model.PromptHistoryIndex = 0
 	model.PromptHistoryDraft = "local navigation draft"
@@ -186,10 +187,10 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 		Phase: agent.TurnPhaseStreamingText, Content: "second",
 	}})
 	alternate = updatedAlternate.(alternateTestState)
-	updatedAlternate, _ = alternate.Update(promptHistoryRecordMsg{prompt: db.PromptHistory{ID: 8, Content: "new prompt"}})
+	updatedAlternate, _ = alternate.Update(promptHistoryRecordMsg{prompt: prompt.Entry{ID: 8, Content: "new prompt"}})
 	alternate = updatedAlternate.(alternateTestState)
 	updatedAlternate, _ = alternate.Update(promptHistoryLoadMsg{
-		prompts: []db.PromptHistory{{ID: 6, Content: "late prompt"}},
+		prompts: []prompt.Entry{{ID: 6, Content: "late prompt"}},
 		version: 2,
 	})
 	alternate = updatedAlternate.(alternateTestState)
@@ -397,7 +398,7 @@ func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) 
 	client := &testAgentClient{}
 	database := newTestPromptDatabase(t)
 	model := NewBasicStateModel("startup prompt")
-	model.Database = database
+	model.PromptStore = db.NewPromptStore(database)
 	model.InitialMessage = "startup prompt"
 	model.SetInput("unrelated draft")
 	model.Receiving = true
@@ -470,7 +471,7 @@ func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) 
 	if len(alternate.PromptHistory) != 1 || alternate.PromptHistory[0].Content != "startup prompt" {
 		t.Fatalf("startup prompt was not merged into history: %+v", alternate.PromptHistory)
 	}
-	stored, err := database.ListPrompts()
+	stored, err := db.NewPromptStore(database).List(context.Background())
 	if err != nil || len(stored) != 1 || stored[0].Content != "startup prompt" {
 		t.Fatalf("startup prompt was not persisted: prompts=%+v err=%v", stored, err)
 	}
@@ -1364,7 +1365,7 @@ func TestBasicStateModelModelStateEventSetsSidebarMetadata(t *testing.T) {
 
 func TestPromptHistoryNavigationAndDraftRestoration(t *testing.T) {
 	model := NewBasicStateModel()
-	model.PromptHistory = []db.PromptHistory{{ID: 2, Content: "newest"}, {ID: 1, Content: "older"}}
+	model.PromptHistory = []prompt.Entry{{ID: 2, Content: "newest"}, {ID: 1, Content: "older"}}
 	model.SetInput("unsent draft")
 	model.InputBox.TextArea.CursorStart()
 
@@ -1402,7 +1403,7 @@ func TestPromptHistoryNavigationAndDraftRestoration(t *testing.T) {
 
 func TestPromptHistoryArrowsNavigateMultilineInputAtBoundaries(t *testing.T) {
 	model := NewBasicStateModel()
-	model.PromptHistory = []db.PromptHistory{{ID: 2, Content: "newest\nprompt"}, {ID: 1, Content: "older\nprompt"}}
+	model.PromptHistory = []prompt.Entry{{ID: 2, Content: "newest\nprompt"}, {ID: 1, Content: "older\nprompt"}}
 	model.SetInput("first\nsecond\nthird")
 
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyUp})
@@ -1456,15 +1457,17 @@ func TestPromptHistoryArrowsNavigateMultilineInputAtBoundaries(t *testing.T) {
 
 func TestPromptHistoryLoadCommand(t *testing.T) {
 	database := newTestPromptDatabase(t)
-	if err := database.RecordPrompt("older"); err != nil {
+	store := db.NewPromptStore(database)
+	if _, err := store.Record(context.Background(), "older"); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.RecordPrompt("newer"); err != nil {
+	if _, err := store.Record(context.Background(), "newer"); err != nil {
 		t.Fatal(err)
 	}
 
-	model := NewBasicStateModelWithDB(database)
-	result := loadPromptHistory(database, 0)().(promptHistoryLoadMsg)
+	model := NewBasicStateModel()
+	model.PromptStore = store
+	result := loadPromptHistory(model.promptContext(), store, 0)().(promptHistoryLoadMsg)
 	if result.err != nil {
 		t.Fatalf("history load failed: %v", result.err)
 	}
@@ -1477,8 +1480,10 @@ func TestPromptHistoryLoadCommand(t *testing.T) {
 
 func TestAcceptedPromptIsStoredAndImmediatelyRecallable(t *testing.T) {
 	database := newTestPromptDatabase(t)
+	store := db.NewPromptStore(database)
 	client := &testAgentClient{}
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModel()
+	model.PromptStore = store
 	model.Agent = client
 
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  multiline\nprompt  "})
@@ -1506,7 +1511,7 @@ func TestAcceptedPromptIsStoredAndImmediatelyRecallable(t *testing.T) {
 		t.Fatalf("Up did not recall the newly recorded prompt: %q", model.InputBox.Value())
 	}
 
-	stored, err := database.ListPrompts()
+	stored, err := store.List(context.Background())
 	if err != nil || len(stored) != 1 || stored[0].Content != "  multiline\nprompt  " {
 		t.Fatalf("prompt was not persisted exactly: prompts=%#v err=%v", stored, err)
 	}
@@ -1514,6 +1519,7 @@ func TestAcceptedPromptIsStoredAndImmediatelyRecallable(t *testing.T) {
 
 func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 	database := newTestPromptDatabase(t)
+	store := db.NewPromptStore(database)
 	client := &testAgentClient{}
 	for _, test := range []struct {
 		content   string
@@ -1525,7 +1531,8 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 		{content: "busy", receiving: true, agent: client},
 		{content: "missing agent"},
 	} {
-		model := NewBasicStateModelWithDB(database)
+		model := NewBasicStateModel()
+		model.PromptStore = store
 		model.Agent = test.agent
 		model.Receiving = test.receiving
 		_, cmd := model.Update(component.InputSubmitMsg{Value: test.content})
@@ -1537,7 +1544,7 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 			t.Fatalf("rejected prompt %q unexpectedly returned a command", test.content)
 		}
 	}
-	stored, err := database.ListPrompts()
+	stored, err := store.List(context.Background())
 	if err != nil || len(stored) != 0 {
 		t.Fatalf("rejected or local input polluted history: prompts=%#v err=%v", stored, err)
 	}
@@ -1545,6 +1552,7 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 
 func TestPromptHistoryDatabaseErrorsAreNonFatal(t *testing.T) {
 	database := newTestPromptDatabase(t)
+	store := db.NewPromptStore(database)
 	sqlDB, err := database.DB.DB()
 	if err != nil {
 		t.Fatal(err)
@@ -1553,8 +1561,9 @@ func TestPromptHistoryDatabaseErrorsAreNonFatal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	model := NewBasicStateModelWithDB(database)
-	loadResult := loadPromptHistory(database, 0)().(promptHistoryLoadMsg)
+	model := NewBasicStateModel()
+	model.PromptStore = store
+	loadResult := loadPromptHistory(model.promptContext(), store, 0)().(promptHistoryLoadMsg)
 	updated, _ := model.Update(loadResult)
 	model = updated.(BasicStateModel)
 	if loadResult.err == nil || len(model.PromptHistory) != 0 || !strings.Contains(model.OutputBox.Content, loadResult.err.Error()) {
@@ -1591,12 +1600,14 @@ func TestPromptHistoryDatabaseErrorsAreNonFatal(t *testing.T) {
 
 func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 	database := newTestPromptDatabase(t)
-	if err := database.RecordPrompt("existing"); err != nil {
+	store := db.NewPromptStore(database)
+	if _, err := store.Record(context.Background(), "existing"); err != nil {
 		t.Fatal(err)
 	}
-	model := NewBasicStateModelWithDB(database)
-	staleLoad := loadPromptHistory(database, model.PromptHistoryVersion)()
-	recordResult := recordPrompt(database, "submitted")()
+	model := NewBasicStateModel()
+	model.PromptStore = store
+	staleLoad := loadPromptHistory(model.promptContext(), store, model.PromptHistoryVersion)()
+	recordResult := recordPrompt(model.promptContext(), store, "submitted")()
 	updated, _ := model.Update(recordResult)
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(staleLoad)
@@ -1605,7 +1616,7 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 		t.Fatalf("late history load lost or duplicated a concurrent prompt: %#v", model.PromptHistory)
 	}
 
-	loadIncludingRecord := loadPromptHistory(database, 0)()
+	loadIncludingRecord := loadPromptHistory(model.promptContext(), store, 0)()
 	updated, _ = model.Update(loadIncludingRecord)
 	model = updated.(BasicStateModel)
 	if len(model.PromptHistory) != 2 {
