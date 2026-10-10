@@ -185,6 +185,9 @@ func (db *DB) renewConversationSessionLease(ctx context.Context, id, leaseToken 
 }
 
 func (db *DB) releaseConversationSessionLease(ctx context.Context, id, leaseToken string) error {
+	if leaseToken == "" {
+		return ErrSessionOwnershipLost
+	}
 	result := db.WithContext(ctx).Model(&ConversationSession{}).Where("id = ? AND lease_token = ?", id, leaseToken).Updates(map[string]any{"lease_token": "", "lease_expires_at": nil})
 	if result.Error != nil {
 		return result.Error

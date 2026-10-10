@@ -60,6 +60,7 @@ func NewSessionCoordinator(store session.Store, directory string, history histor
 	if err != nil {
 		return nil, err
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	value, err := store.Create(context.Background(), directory, checkpoint)
 	if err != nil {
 		return nil, err
@@ -79,6 +80,7 @@ func RestoreSessionCoordinator(store session.Store, directory string, value sess
 	if store == nil || history == nil {
 		return nil, fmt.Errorf("session store and history client are required")
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	leased, lease, err := store.AcquireLease(context.Background(), value.ID, directory, sessionLeaseTTL)
 	if err != nil {
 		return nil, err
@@ -93,6 +95,7 @@ func AdoptRestoredSessionCoordinator(store session.Store, directory string, valu
 	if directory != value.Directory {
 		return nil, fmt.Errorf("restored session does not belong to the startup directory")
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	current, err := store.Load(context.Background(), value.ID, directory)
 	if err != nil {
 		return nil, err
@@ -256,6 +259,7 @@ func (s *SessionCoordinator) saveLocked() error {
 		s.recordSaveErrorLocked(s.historyErr)
 		return s.historyErr
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	err := s.store.Save(context.Background(), s.sessionID, s.lease, s.snapshot)
 	s.recordSaveErrorLocked(err)
 	return err
@@ -303,6 +307,7 @@ func (s *SessionCoordinator) Heartbeat() error {
 	if s.lostLease {
 		return session.ErrOwnershipLost
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	err := s.store.RenewLease(context.Background(), s.sessionID, s.lease, sessionLeaseTTL)
 	hadError := s.leaseErr != nil
 	s.leaseErr = err
@@ -343,6 +348,7 @@ func (s *SessionCoordinator) Close() error {
 	if lostLease {
 		return nil
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	err := s.store.ReleaseLease(context.Background(), s.sessionID, lease)
 	if err != nil {
 		slog.Error("conversation lease release failed", "session_id", s.sessionID, "error", err)

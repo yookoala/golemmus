@@ -807,6 +807,12 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	if string(acquired.History) != string(history) || acquired.Preview != "acquired snapshot" {
 		t.Fatalf("restore prepared listing instead of acquired aggregate: %+v", acquired)
 	}
+	if acquired.Lease != "" || acquired.LeaseExpiresAt != nil {
+		t.Fatalf("public session view carried the lease capability: %+v", acquired)
+	}
+	if handoff.Lease() == "" {
+		t.Fatal("acquired handoff lost its internal lease capability")
+	}
 	normalized := handoff.Transcript()
 	if normalized.Turns[0].State != transcript.StateIncomplete || normalized.Generations[0].State != transcript.StateIncomplete || len(normalized.Items) != 3 || normalized.Items[2].Text != "[Session interrupted]" {
 		t.Fatalf("acquired transcript was not normalized: %+v", normalized)

@@ -165,6 +165,7 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", "startup directory is unavailable")
 		return
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	sessions, err := a.sessions.List(context.Background(), a.sessionDirectory)
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_error", err.Error())
@@ -218,6 +219,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "unknown_option", "selected session is unavailable")
 		return
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	selected, err := a.sessions.Load(context.Background(), command.Result.OptionID, state.Directory)
 	if err != nil || selected.Directory != state.Directory || ValidateSession(selected, time.Now()) != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
