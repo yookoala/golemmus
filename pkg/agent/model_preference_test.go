@@ -142,6 +142,7 @@ type fakeModelPreferences struct {
 	found     bool
 	readErr   error
 	counts    map[model.Ref]int
+	countsErr error
 	recordErr error
 	recorded  []model.Ref
 }
@@ -151,6 +152,9 @@ func (store *fakeModelPreferences) LastSelection(ctx context.Context) (model.Sel
 }
 
 func (store *fakeModelPreferences) UsageCounts(ctx context.Context) (map[model.Ref]int, error) {
+	if store.countsErr != nil {
+		return nil, store.countsErr
+	}
 	return store.counts, nil
 }
 
@@ -181,6 +185,30 @@ func TestListAllModelsRanksInjectedUsageCounts(t *testing.T) {
 	for index := range want {
 		if got[index] != want[index] {
 			t.Fatalf("model order = %v, want injected usage then alphabetical %v", got, want)
+		}
+	}
+}
+
+func TestListAllModelsFallsBackToAlphabeticalOrderWhenUsageCountsFail(t *testing.T) {
+	store := &fakeModelPreferences{
+		counts:    map[model.Ref]int{{ProviderKey: "provider-b", ID: "model-b2"}: 4},
+		countsErr: errors.New("usage counts unavailable"),
+	}
+	a := NewAgent(WithAppConfig(modelPreferenceTestConfig()), WithModelPreferences(store))
+
+	got := modelKeys(a.ListAllModels())
+	want := []string{
+		"provider-a/model-a1",
+		"provider-a/model-a2",
+		"provider-b/model-b1",
+		"provider-b/model-b2",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("model list = %v, want %v", got, want)
+	}
+	for index := range want {
+		if got[index] != want[index] {
+			t.Fatalf("model order = %v, want the alphabetical fallback %v after a failed usage read", got, want)
 		}
 	}
 }

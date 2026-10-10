@@ -721,8 +721,8 @@ func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 	}
 	if len(newProvider.Models) > 0 {
 		available := false
-		for _, model := range newProvider.Models {
-			if model == modelID {
+		for _, candidate := range newProvider.Models {
+			if candidate == modelID {
 				available = true
 				break
 			}
@@ -740,8 +740,8 @@ func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 			return fmt.Errorf("list models for provider %s: %w", providerKey, err)
 		}
 		available := false
-		for _, model := range models {
-			if model == modelID {
+		for _, candidate := range models {
+			if candidate == modelID {
 				available = true
 				break
 			}
