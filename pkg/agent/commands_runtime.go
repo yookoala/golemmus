@@ -29,15 +29,6 @@ type modelSelectionCompletion struct {
 	message string
 }
 
-func (a *Agent) isShuttingDown() bool {
-	select {
-	case <-a.chDone:
-		return true
-	default:
-		return false
-	}
-}
-
 func (a *Agent) runCommandLoop() {
 	for {
 		select {
@@ -57,48 +48,33 @@ func isFinalizedModelSelection(request *Request) bool {
 	return len(command.Continuation) != 0 && command.Result != nil && !command.Result.Cancelled
 }
 
+// sendFinalizedModelSelection reserves the selection barrier before the request
+// reaches the command intake, so an accepted selection is applied before any
+// later operation starts. The reservation is the controller's; the intake
+// enqueue is not done under the controller lock, and a request that cannot be
+// enqueued resolves its own reservation instead of stranding the agent.
 func (a *Agent) sendFinalizedModelSelection(request *Request) error {
-	a.operationMu.Lock()
-	defer a.operationMu.Unlock()
-	select {
-	case <-a.chDone:
+	if a.isShuttingDown() {
 		return fmt.Errorf("agent is done")
-	default:
 	}
 	request.modelSelectionOrder = a.reserveModelSelectionOrder()
-	request.modelSelectionTracked = true
-	if a.modelSelectionInFlight == 0 {
-		a.modelSelectionsResolved = make(chan struct{})
-	}
-	a.modelSelectionInFlight++
+	request.modelSelectionToken = a.operations.reserveSelection()
 	select {
 	case <-a.chDone:
-		a.resolveModelSelectionLocked(request)
+		a.resolveModelSelection(request)
 		return fmt.Errorf("agent is done")
 	case a.chCommands <- request:
 		return nil
 	default:
-		a.resolveModelSelectionLocked(request)
+		a.resolveModelSelection(request)
 		return fmt.Errorf("agent command intake is busy")
 	}
 }
 
-func (a *Agent) resolveModelSelectionLocked(request *Request) {
-	if !request.modelSelectionTracked {
-		return
-	}
-	request.modelSelectionTracked = false
-	a.modelSelectionInFlight--
-	if a.modelSelectionInFlight == 0 {
-		close(a.modelSelectionsResolved)
-		a.modelSelectionsResolved = nil
-	}
-}
-
+// resolveModelSelection retires the request's selection reservation exactly
+// once. Replaying it, or resolving a request that never reserved, is a no-op.
 func (a *Agent) resolveModelSelection(request *Request) {
-	a.operationMu.Lock()
-	a.resolveModelSelectionLocked(request)
-	a.operationMu.Unlock()
+	a.operations.resolveSelection(request.modelSelectionToken)
 }
 
 func (a *Agent) rejectModelSelection(request *Request, status CommandStatus, code, message string) {
@@ -117,7 +93,7 @@ func (a *Agent) handleUserCommand(request *Request) {
 	if request.ID == "" {
 		request.ID = uuid.NewString()
 	}
-	if request.modelSelectionTracked {
+	if request.modelSelectionToken != 0 {
 		defer func() {
 			if !request.modelSelectionAsync {
 				a.resolveModelSelection(request)
@@ -253,13 +229,14 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session selection action is not permitted")
 			return
 		}
-		if !a.tryBeginCommandOperation() {
+		operation, ok := a.tryAcquireOperation()
+		if !ok {
 			a.emitCommandEvent(request, CommandStatusRejected, "busy", "session restore is unavailable while the agent is busy")
 			return
 		}
 		a.emitCommandEvent(request, CommandStatusAccepted, "restore_pending", "restoring conversation session")
 		go func() {
-			handoff, err := a.prepareSessionRestore(selected.ID)
+			handoff, err := a.prepareSessionRestore(selected.ID, operation)
 			if err != nil {
 				a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
 				return
@@ -331,7 +308,8 @@ func (a *Agent) handleCompactCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /compact")
 		return
 	}
-	if !a.tryBeginCommandOperation() {
+	operation, ok := a.tryAcquireOperation()
+	if !ok {
 		a.emitCommandEvent(request, CommandStatusRejected, "busy", "/compact is unavailable while the agent is busy")
 		return
 	}
@@ -342,8 +320,8 @@ func (a *Agent) handleCompactCommand(request *Request) {
 	emitter := a.emitter(turnID, "")
 	a.emitCommandEvent(request, CommandStatusAccepted, "", "compaction started")
 	go func() {
-		a.compactConversation(emitter)
-		a.finishOperation()
+		a.compactConversation(operation, emitter)
+		operation.finish()
 	}()
 }
 
@@ -431,15 +409,13 @@ func (a *Agent) startModelSelection(request *Request, state modelSelectionState,
 	case <-a.chDone:
 		return
 	case a.commandWorkers <- struct{}{}:
-		if request.modelSelectionTracked {
+		if request.modelSelectionToken != 0 {
 			request.modelSelectionAsync = true
 		}
 		go func() {
 			defer func() {
 				<-a.commandWorkers
-				if request.modelSelectionTracked {
-					a.resolveModelSelection(request)
-				}
+				a.resolveModelSelection(request)
 			}()
 			if a.isShuttingDown() {
 				return
@@ -563,128 +539,24 @@ func (a *Agent) completeModelSelection(request *Request, model *ModelInfo, statu
 	}
 }
 
-func (a *Agent) tryBeginCommandOperation() bool {
-	a.operationMu.Lock()
-	defer a.operationMu.Unlock()
-	if a.operationActive || a.pendingModelSwitch != nil || a.modelSelectionInFlight != 0 {
-		return false
-	}
-	a.operationActive = true
-	a.operationDone = make(chan struct{})
-	return true
-}
-
-func (a *Agent) beginOperation() bool {
-	for {
-		a.operationMu.Lock()
-		if a.operationActive {
-			done := a.operationDone
-			a.operationMu.Unlock()
-			if done == nil {
-				return false
-			}
-			select {
-			case <-done:
-				continue
-			case <-a.chDone:
-				return false
-			}
-		}
-		if a.modelSelectionInFlight != 0 {
-			resolved := a.modelSelectionsResolved
-			a.operationMu.Unlock()
-			select {
-			case <-resolved:
-				continue
-			case <-a.chDone:
-				return false
-			}
-		}
-		if a.pendingModelSwitch != nil {
-			pending := a.pendingModelSwitch
-			a.pendingModelSwitch = nil
-			a.operationActive = true
-			a.operationDone = make(chan struct{})
-			a.operationMu.Unlock()
-			a.applyModelSwitch(pending)
-			a.finishOperation()
-			continue
-		}
-		a.operationActive = true
-		a.operationDone = make(chan struct{})
-		a.operationMu.Unlock()
-		return true
-	}
-}
-
-func (a *Agent) finishOperation() {
-	for {
-		a.operationMu.Lock()
-		if a.isShuttingDown() {
-			a.pendingModelSwitch = nil
-			a.operationActive = false
-			done := a.operationDone
-			a.operationDone = nil
-			if done != nil {
-				close(done)
-			}
-			a.operationMu.Unlock()
-			return
-		}
-		if a.pendingModelSwitch != nil {
-			pending := a.pendingModelSwitch
-			a.pendingModelSwitch = nil
-			a.operationMu.Unlock()
-			a.applyModelSwitch(pending)
-			continue
-		}
-		if a.modelSelectionInFlight != 0 {
-			resolved := a.modelSelectionsResolved
-			a.operationMu.Unlock()
-			select {
-			case <-resolved:
-				continue
-			case <-a.chDone:
-				continue
-			}
-		}
-		a.operationActive = false
-		done := a.operationDone
-		a.operationDone = nil
-		if done != nil {
-			close(done)
-		}
-		a.operationMu.Unlock()
-		return
-	}
-}
-
+// queueModelSwitch hands one accepted model-install request to the operation
+// controller and publishes the outcome. The controller decides exclusivity and
+// supersession; the executor and every command event run outside its lock.
 func (a *Agent) queueModelSwitch(requestID string, model ModelInfo) {
 	pending := &pendingModelSwitch{RequestID: requestID, Model: model}
-	a.operationMu.Lock()
-	if a.isShuttingDown() {
-		a.operationMu.Unlock()
-		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")
-		return
-	}
-	if a.operationActive {
-		previous := a.pendingModelSwitch
-		a.pendingModelSwitch = pending
-		a.operationMu.Unlock()
-		if previous != nil {
-			a.emitCommandEvent(&Request{ID: previous.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSuperseded, "", "a newer model selection was received")
+	disposition, superseded, operation := a.operations.queueModelSwitch(pending)
+	switch disposition {
+	case modelSwitchQueued:
+		if superseded != nil {
+			a.emitCommandEvent(&Request{ID: superseded.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSuperseded, "", "a newer model selection was received")
 		}
 		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusPending, "", "model change will apply after the current operation")
-		return
+	case modelSwitchStarted:
+		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "model change started")
+		go a.operations.runInstall(pending, operation)
+	default:
+		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")
 	}
-	a.operationActive = true
-	a.operationDone = make(chan struct{})
-	a.operationMu.Unlock()
-	a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "model change started")
-	go func() {
-		a.applyModelSwitch(pending)
-		a.finishOperation()
-	}()
 }
 
 func (a *Agent) applyModelSwitch(pending *pendingModelSwitch) {

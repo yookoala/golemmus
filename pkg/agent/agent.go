@@ -86,20 +86,17 @@ type Agent struct {
 	chDone   chan int
 	exitOnce sync.Once
 
-	operationMu             sync.Mutex
-	operationActive         bool
-	operationDone           chan struct{}
-	pendingModelSwitch      *pendingModelSwitch
-	modelSelectionInFlight  int
-	modelSelectionsResolved chan struct{}
+	// operations is the single owner of this agent's operation exclusivity:
+	// the active-operation slot, the pending model-install slot, the
+	// model-selection barrier, and cancellation of the active operation. No
+	// feature locks or mutates scheduling state of its own; each one acquires a
+	// handle from this controller first.
+	operations *OperationController
 
 	// ioLock is the RWMutex used to synchronize access to the
 	// ioLock of LLM outputs.
 	ioLock *sync.RWMutex
 
-	// cancelFunc is used to cancel ongoing LLM generation.
-	cancelFunc   context.CancelFunc
-	cancelMu     sync.Mutex
 	lastPingMu   sync.Mutex
 	lastPingAt   time.Time
 	pingInFlight atomic.Bool
@@ -300,14 +297,14 @@ func WithSessionDirectory(canonicalDirectory string) AgentOption {
 
 // Request represents a request to an agent
 type Request struct {
-	Kind                  RequestKind
-	Content               string
-	TurnID                string
-	ID                    string
-	Command               *UserCommand
-	modelSelectionOrder   uint64
-	modelSelectionTracked bool
-	modelSelectionAsync   bool
+	Kind                RequestKind
+	Content             string
+	TurnID              string
+	ID                  string
+	Command             *UserCommand
+	modelSelectionOrder uint64
+	modelSelectionToken uint64
+	modelSelectionAsync bool
 }
 
 type RequestKind string
@@ -355,6 +352,10 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.dependencies.Context == nil {
 		a.dependencies.Context = context.Background()
 	}
+	// The operation controller owns per-agent scheduling, and its handles derive
+	// from the agent's resolved root context. Model-install work runs through the
+	// agent's executor, never under the controller lock.
+	a.operations = newOperationController(a.dependencies.Context, a.applyModelSwitch)
 	if a.dependencies.Sessions != nil && a.dependencies.SessionDirectory == "" {
 		directory, err := session.CanonicalDirectory(".")
 		if err != nil {
@@ -714,9 +715,13 @@ func (a *Agent) Run() {
 	for {
 		select {
 		case <-a.chDone:
+			// Stop has been requested; report cleanup-complete before returning.
+			a.operations.awaitIdle()
 			return
 		case i := <-a.chRequests:
-			if !a.beginOperation() {
+			operation, err := a.acquireOperation(a.dependencies.Context)
+			if err != nil {
+				a.operations.awaitIdle()
 				return
 			}
 			turnID := i.TurnID
@@ -725,7 +730,7 @@ func (a *Agent) Run() {
 			}
 			turn := a.emitter(turnID, "")
 			if i.Content == "" {
-				a.finishOperation()
+				operation.finish()
 				continue
 			}
 
@@ -741,17 +746,10 @@ func (a *Agent) Run() {
 
 				// Generate on the fly using active configuration
 				a.ioLock.RLock()
-				// Setup cancelable context for this generation run
-				reqCtx, cancel := context.WithCancel(a.dependencies.Context)
-				a.cancelMu.Lock()
-				a.cancelFunc = cancel
-				a.cancelMu.Unlock()
-				finishRequest := func() {
-					cancel()
-					a.cancelMu.Lock()
-					a.cancelFunc = nil
-					a.cancelMu.Unlock()
-				}
+				// Setup cancelable context for this generation run, derived from
+				// the context this operation handle owns.
+				reqCtx, cancel := context.WithCancel(operation.Context())
+				finishRequest := cancel
 
 				ctx, l := reqCtx, a.dependencies.Logger
 
@@ -940,22 +938,13 @@ func (a *Agent) Run() {
 				}
 				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 			}
-			a.finishOperation()
+			operation.finish()
 		}
 	}
 }
 
-func (a *Agent) compactConversation(emitter EventEmitter) {
-	ctx, cancel := context.WithCancel(a.dependencies.Context)
-	a.cancelMu.Lock()
-	a.cancelFunc = cancel
-	a.cancelMu.Unlock()
-	defer func() {
-		cancel()
-		a.cancelMu.Lock()
-		a.cancelFunc = nil
-		a.cancelMu.Unlock()
-	}()
+func (a *Agent) compactConversation(operation *OperationHandle, emitter EventEmitter) {
+	ctx := operation.Context()
 
 	history, lastUserIndex, version := a.history.Snapshot()
 	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
@@ -1332,24 +1321,41 @@ func (a *Agent) Send(req *Request) error {
 	}
 }
 
-// Exit signals the agent to stop its main loop and exit gracefully. It is
-// idempotent: the hub closes its subscribers exactly once and later
-// subscribes return closed channels.
+// Exit requests a permanent stop, closes the agent to new requests and commands,
+// and closes the event hub. It is idempotent: the hub closes its subscribers
+// exactly once and later subscribes return closed channels. Exit reports the stop
+// request; it does not wait for the active operation to clean up, which Run
+// reports through the controller's idle signal.
 func (a *Agent) Exit() error {
 	a.exitOnce.Do(func() {
+		a.operations.requestStop()
 		close(a.chDone)
 		a.events.close()
 	})
 	return nil
 }
 
-// Terminate interrupts the currently ongoing inference or tool call.
+// Terminate interrupts the currently ongoing inference or tool call. It cancels
+// exactly one active operation, through the context its handle owns.
 func (a *Agent) Terminate() {
-	a.cancelMu.Lock()
-	defer a.cancelMu.Unlock()
-	if a.cancelFunc != nil {
-		a.cancelFunc()
-	}
+	a.operations.cancelActive()
+}
+
+// acquireOperation waits for this agent's operation boundary and returns the
+// handle that owns it. The controller states the waiting rules.
+func (a *Agent) acquireOperation(ctx context.Context) (*OperationHandle, error) {
+	return a.operations.acquire(ctx)
+}
+
+// tryAcquireOperation takes the operation boundary only when it is free, and
+// reports busy otherwise.
+func (a *Agent) tryAcquireOperation() (*OperationHandle, bool) {
+	return a.operations.tryAcquire()
+}
+
+// isShuttingDown reports that a permanent stop has been requested.
+func (a *Agent) isShuttingDown() bool {
+	return a.operations.isShuttingDown()
 }
 
 // Peek returns the last generated message, or an error if there's no history.

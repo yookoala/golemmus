@@ -638,10 +638,11 @@ func TestSessionRestoreRejectsBusyOperation(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
 	target := fixture.create(t, fixture.directory, "target")
 	selection := fixture.list(t, "busy-restore")
-	if !fixture.client.tryBeginCommandOperation() {
+	restoreOperation, ok := fixture.client.tryAcquireOperation()
+	if !ok {
 		t.Fatal("establish active operation")
 	}
-	defer fixture.client.finishOperation()
+	defer restoreOperation.finish()
 	rejected := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: "resume"})
 	if rejected.Status != CommandStatusRejected || rejected.Code != "busy" {
 		t.Fatalf("busy restore = %+v, want rejection", rejected)
@@ -653,6 +654,39 @@ func TestSessionRestoreRejectsBusyOperation(t *testing.T) {
 	if err != nil || got.Lease != "" {
 		t.Fatalf("busy rejection acquired a target lease: %+v, %v", got, err)
 	}
+}
+
+func TestSessionRestoreHoldsOperationBoundaryAgainstMutations(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "restore target")
+	selection := fixture.list(t, "restore-versus-mutation")
+	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
+	event := receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindSession && event.SessionHandoff != nil
+	})
+	handoff := event.SessionHandoff.(*SessionRestoreHandoff)
+	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
+
+	// Restore-versus-mutation: the pending handoff owns the boundary, so no turn
+	// or compaction may change conversation state alongside it.
+	if held, acquired := fixture.client.tryAcquireOperation(); acquired {
+		held.finish()
+		t.Fatal("a mutation took the operation boundary held by a pending restore")
+	}
+	fixture.client.handleUserCommand(&Request{ID: "compact-during-restore", Command: &UserCommand{Name: CommandCompact}})
+	rejected := receiveEvent(t, fixture.events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "compact-during-restore"
+	}).Command
+	if rejected.Status != CommandStatusRejected || rejected.Code != "busy" {
+		t.Fatalf("compaction during restore = %+v, want busy rejection", rejected)
+	}
+
+	handoff.Reject(errors.New("test abort"))
+	aborted, acquired := fixture.client.tryAcquireOperation()
+	if !acquired {
+		t.Fatal("an aborted restore did not release the operation boundary")
+	}
+	aborted.finish()
 }
 
 func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
@@ -741,10 +775,11 @@ func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
 			if got.LeaseToken != expectedOwner {
 				t.Fatalf("target owner after failure = %q, want %q", got.LeaseToken, expectedOwner)
 			}
-			if !fixture.client.tryBeginCommandOperation() {
+			released, ok := fixture.client.tryAcquireOperation()
+			if !ok {
 				t.Fatal("failed restore retained idle-operation boundary")
 			}
-			fixture.client.finishOperation()
+			released.finish()
 		})
 	}
 }
@@ -799,8 +834,8 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	})
 	handoff := event.SessionHandoff.(*SessionRestoreHandoff)
 	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
-	if fixture.client.tryBeginCommandOperation() {
-		fixture.client.finishOperation()
+	if held, ok := fixture.client.tryAcquireOperation(); ok {
+		held.finish()
 		t.Fatal("restore released idle boundary before acknowledgment")
 	}
 	acquired := handoff.Session()
@@ -818,8 +853,8 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 		t.Fatalf("acquired transcript was not normalized: %+v", normalized)
 	}
 	if err := handoff.Commit(func() error {
-		if fixture.client.tryBeginCommandOperation() {
-			fixture.client.finishOperation()
+		if held, ok := fixture.client.tryAcquireOperation(); ok {
+			held.finish()
 			t.Error("idle boundary released during adoption")
 		}
 		return nil
@@ -842,10 +877,11 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	if err := handoff.Commit(func() error { t.Error("replayed handoff called installer"); return nil }); err == nil {
 		t.Fatal("replayed restore handoff was accepted")
 	}
-	if !fixture.client.tryBeginCommandOperation() {
+	retained, ok := fixture.client.tryAcquireOperation()
+	if !ok {
 		t.Fatal("successful restore retained idle boundary")
 	}
-	fixture.client.finishOperation()
+	retained.finish()
 }
 
 func TestSessionRestoreDoesNotRestartSavedProviderOrToolWork(t *testing.T) {
@@ -1127,7 +1163,8 @@ func TestCompactCommandRejectsWhileOperationIsActive(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	if !a.tryBeginCommandOperation() {
+	compactBlock, ok := a.tryAcquireOperation()
+	if !ok {
 		t.Fatal("failed to establish active operation")
 	}
 	a.handleUserCommand(&Request{ID: "compact-1", Command: &UserCommand{Name: CommandCompact}})
@@ -1135,19 +1172,20 @@ func TestCompactCommandRejectsWhileOperationIsActive(t *testing.T) {
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" || event.End {
 		t.Fatalf("busy compaction event = %+v", event)
 	}
-	a.finishOperation()
+	compactBlock.finish()
 }
 
 func TestPendingModelSwitchUsesLatestAcceptedSelection(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	if !a.tryBeginCommandOperation() {
+	turn, ok := a.tryAcquireOperation()
+	if !ok {
 		t.Fatal("failed to establish active operation")
 	}
 	a.queueModelSwitch("first", ModelInfo{ProviderKey: "provider-a", ID: "model-a"})
 	a.queueModelSwitch("second", ModelInfo{ProviderKey: "provider-b", ID: "model-b"})
-	a.finishOperation()
+	turn.finish()
 	if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" {
 		t.Fatalf("latest pending switch did not win: %+v", state)
 	}
@@ -1216,7 +1254,8 @@ func TestAcceptedModelSelectionResolvesBeforeNextOperation(t *testing.T) {
 	t.Cleanup(func() { _ = a.Exit() })
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	if !a.tryBeginCommandOperation() {
+	firstOperation, ok := a.tryAcquireOperation()
+	if !ok {
 		t.Fatal("failed to establish active operation")
 	}
 	go a.runCommandLoop()
@@ -1250,29 +1289,31 @@ func TestAcceptedModelSelectionResolvesBeforeNextOperation(t *testing.T) {
 validationStarted:
 	operationFinished := make(chan struct{})
 	go func() {
-		a.finishOperation()
+		firstOperation.finish()
 		close(operationFinished)
 	}()
-	nextOperationStarted := make(chan bool, 1)
-	go func() { nextOperationStarted <- a.beginOperation() }()
+	nextOperation := make(chan *OperationHandle, 1)
+	go func() {
+		if operation, err := a.acquireOperation(context.Background()); err == nil {
+			nextOperation <- operation
+		}
+	}()
 	select {
-	case <-nextOperationStarted:
+	case <-nextOperation:
 		t.Fatal("next operation started before finalized selection validation")
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(releaseLookup)
+	var pendingOperation *OperationHandle
 	select {
-	case started := <-nextOperationStarted:
-		if !started {
-			t.Fatal("next operation did not start after selection completed")
-		}
+	case pendingOperation = <-nextOperation:
 	case <-time.After(time.Second):
 		t.Fatal("next operation remained blocked after model validation")
 	}
 	if state := a.ActiveModelState(); state.ModelID != "next" {
 		t.Fatalf("next operation started before model switch completed: %+v", state)
 	}
-	a.finishOperation()
+	pendingOperation.finish()
 	select {
 	case <-operationFinished:
 	case <-time.After(time.Second):
@@ -1392,21 +1433,23 @@ func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("compactor did not start")
 	}
-	a.operationMu.Lock()
-	operationDone := a.operationDone
-	a.operationMu.Unlock()
+	if _, acquired := a.tryAcquireOperation(); acquired {
+		t.Fatal("compaction did not take the operation boundary")
+	}
+	released := make(chan struct{})
+	go func() {
+		a.operations.awaitIdle()
+		close(released)
+	}()
 	a.Terminate()
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindTurn && event.End })
 	if event.Phase != TurnPhaseCanceled {
 		t.Fatalf("canceled compaction event = %+v", event)
 	}
 	select {
-	case <-operationDone:
+	case <-released:
 	case <-time.After(time.Second):
 		t.Fatal("canceled command retained operation ownership")
-	}
-	if a.operationActive {
-		t.Fatal("operation remained active after cancellation")
 	}
 }
 
@@ -1462,6 +1505,41 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("compaction/switch did not finish: turnEnded=%t modelChanged=%t", turnEnded, modelChanged)
 		}
+	}
+}
+
+func TestRunReportsCleanupCompleteWithoutAnEventReceiver(t *testing.T) {
+	compactor := &blockingCompactor{started: make(chan struct{})}
+	a := newCommandTestAgent(WithConversationCompactor(compactor))
+	seedHistory(a, []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
+		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
+	}, 3)
+	runReturned := make(chan struct{})
+	go func() {
+		a.Run()
+		close(runReturned)
+	}()
+	if err := a.Send(&Request{Kind: RequestKindCommand, ID: "compact-shutdown", Command: &UserCommand{Name: CommandCompact}}); err != nil {
+		t.Fatalf("send compaction command: %v", err)
+	}
+	select {
+	case <-compactor.started:
+	case <-time.After(time.Second):
+		t.Fatal("compaction did not start")
+	}
+	// No subscriber is attached and nothing drains the command intake: the stop
+	// request cancels the active operation through its handle, and the
+	// controller's own completion signal is what lets Run report cleanup.
+	if err := a.Exit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-runReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not report cleanup-complete after the stop request")
 	}
 }
 

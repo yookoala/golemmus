@@ -69,7 +69,7 @@ func TestAgentTermination(t *testing.T) {
 	}
 
 	// It will likely error out instantly due to network issue instead of our delay,
-	// but this ensures parsing our cancelFunc / UnfinishedToken logic compiles and runs fine
+	// but this ensures parsing our operation cancellation / UnfinishedToken logic compiles and runs fine
 	lastMsg := hist[len(hist)-1]
 
 	popped, err := a.Pop()
