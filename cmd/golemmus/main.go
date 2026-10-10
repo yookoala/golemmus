@@ -286,7 +286,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
 	}
-	agent.WithSystemPrompt(systemPrompt)(a)
+	applyStartupPrompt(a, systemPrompt)
 	sessions := db.NewSessionStore(database)
 	var restored *session.Session
 	if resume {
@@ -354,6 +354,15 @@ func loadAppConfig(l *slog.Logger) (*config.Config, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
+}
+
+// applyStartupPrompt applies the CLI startup policy to a freshly built agent:
+// the --system-prompt value reaches the agent definition before any history is
+// initialized, so it guides the fresh system message and never rewrites a
+// restored one. An unset flag keeps the current behavior of clearing the default
+// prompt.
+func applyStartupPrompt(a *agent.Agent, systemPrompt string) {
+	a.SetSystemPrompt(systemPrompt)
 }
 
 func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Config, l *slog.Logger) (*agent.Agent, string, error) {

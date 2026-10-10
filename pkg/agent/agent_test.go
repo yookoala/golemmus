@@ -607,16 +607,16 @@ func (m *MockProvider) UnloadModel(p *provider.ProviderConfig, model string) err
 
 func TestAgent_ToolsRegistry(t *testing.T) {
 	a := NewAgent()
-	if a.tools == nil {
+	if a.dependencies.Tools == nil {
 		t.Fatal("expected default tools registry to be initialized")
 	}
-	if len(a.tools.Tools()) == 0 {
+	if len(a.dependencies.Tools.Tools()) == 0 {
 		t.Fatal("expected default tools to be present")
 	}
 
 	customReg := tool.NewRegistry(tool.NewReadFile())
 	a2 := NewAgent(WithTools(customReg))
-	if a2.tools != customReg {
+	if a2.dependencies.Tools != customReg {
 		t.Fatal("expected custom tools registry to be set")
 	}
 }

@@ -157,22 +157,22 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_result", "selection result requires continuation metadata")
 		return
 	}
-	if a.sessions == nil {
+	if a.dependencies.Sessions == nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_unavailable", "conversation storage is unavailable")
 		return
 	}
-	if a.sessionDirectory == "" {
+	if a.dependencies.SessionDirectory == "" {
 		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", "startup directory is unavailable")
 		return
 	}
 	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
-	sessions, err := a.sessions.List(context.Background(), a.sessionDirectory)
+	sessions, err := a.dependencies.Sessions.List(context.Background(), a.dependencies.SessionDirectory)
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_error", err.Error())
 		return
 	}
 	now := time.Now()
-	state := sessionSelectionState{Directory: a.sessionDirectory, SessionIDs: make(map[string]struct{}, len(sessions)), PermittedAction: "list", Token: uuid.NewString()}
+	state := sessionSelectionState{Directory: a.dependencies.SessionDirectory, SessionIDs: make(map[string]struct{}, len(sessions)), PermittedAction: "list", Token: uuid.NewString()}
 	options := make([]SelectionOption, 0, len(sessions))
 	for _, value := range sessions {
 		state.SessionIDs[value.ID] = struct{}{}
@@ -207,7 +207,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		return
 	}
 	state, ok := a.takeSessionSelection(request.ID, token)
-	if !ok || a.sessions == nil || state.Directory != a.sessionDirectory {
+	if !ok || a.dependencies.Sessions == nil || state.Directory != a.dependencies.SessionDirectory {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session selection is no longer pending")
 		return
 	}
@@ -220,7 +220,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		return
 	}
 	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
-	selected, err := a.sessions.Load(context.Background(), command.Result.OptionID, state.Directory)
+	selected, err := a.dependencies.Sessions.Load(context.Background(), command.Result.OptionID, state.Directory)
 	if err != nil || selected.Directory != state.Directory || ValidateSession(selected, time.Now()) != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
 		return
@@ -243,7 +243,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session deletion confirmation is not permitted")
 			return
 		}
-		if err := a.sessions.Delete(context.Background(), selected.ID, state.Directory); err != nil {
+		if err := a.dependencies.Sessions.Delete(context.Background(), selected.ID, state.Directory); err != nil {
 			a.emitCommandEvent(request, CommandStatusFailed, "delete_failed", err.Error())
 			return
 		}

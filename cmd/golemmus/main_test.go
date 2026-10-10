@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,9 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/prompt"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -438,5 +443,133 @@ func TestTerminalReceivingEndsOnlyOnEndEvent(t *testing.T) {
 	}
 	if receiving.Load() {
 		t.Fatal("terminal compaction did not release the prompt")
+	}
+}
+
+// startupSystemMessage returns the system message an agent initializes.
+func startupSystemMessage(t *testing.T, client *agent.Agent) string {
+	t.Helper()
+	history, err := client.GetHistory()
+	if err != nil {
+		t.Fatalf("read history: %v", err)
+	}
+	if len(history) == 0 || history[0].Role != llms.ChatMessageTypeSystem {
+		t.Fatalf("startup history does not start with a system message: %#v", history)
+	}
+	text, ok := history[0].Parts[0].(llms.TextContent)
+	if !ok {
+		t.Fatalf("startup system message is not text: %#v", history[0].Parts[0])
+	}
+	return text.Text
+}
+
+func TestSetupAgentComposesDefinitionAndDependenciesFromStartupInputs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	skillDirectory := filepath.Join(home, ".config", "golemmus", "skills", "greeting")
+	if err := os.MkdirAll(skillDirectory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDirectory, "SKILL.md"), []byte("---\nname: greeting\ndescription: Greet the user\n---\nGreet warmly.\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "startup.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	client, firstMessage, err := setupAgent("startup prompt", t.TempDir(), database, &config.Config{
+		DefaultProvider: "startup",
+		Providers: map[string]provider.ProviderConfig{
+			"startup": {Name: "Startup", Model: "model-a", APIKey: "startup-api-key"},
+		},
+	}, slog.Default())
+	if err != nil || firstMessage != "startup prompt" {
+		t.Fatalf("setup agent = %q, %v; want the startup prompt preserved as adapter input", firstMessage, err)
+	}
+
+	definition := client.Definition()
+	if definition.ActorRole != agent.ActorTypeAgent {
+		t.Errorf("actor role = %s, want the agent role", definition.ActorRole)
+	}
+	if definition.DefaultModel != (model.Ref{ProviderKey: "startup", ID: "model-a"}) {
+		t.Errorf("default model = %+v, want the configured provider and model", definition.DefaultModel)
+	}
+	if definition.Skills["greeting"].Description != "Greet the user" {
+		t.Errorf("skills = %+v, want the discovered startup skill", definition.Skills)
+	}
+	if !definition.ToolPolicy.SkillTools || definition.ToolPolicy.CustomRegistry {
+		t.Errorf("tool policy = %+v, want the built-in set extended by the skill tools", definition.ToolPolicy)
+	}
+	if encoded := fmt.Sprintf("%+v", definition); strings.Contains(encoded, "startup-api-key") {
+		t.Fatalf("the agent definition carries a provider secret: %s", encoded)
+	}
+
+	// The startup prompt is adapter input: it never dispatches a turn, and
+	// initializing history twice keeps one system message that carries both the
+	// default policy prompt and the discovered skills.
+	client.InitializeHistory()
+	client.InitializeHistory()
+	system := startupSystemMessage(t, client)
+	if !strings.Contains(system, "You are a helpful assistant.") || !strings.Contains(system, "Greet the user") {
+		t.Fatalf("startup system message = %q, want the default prompt and the skills", system)
+	}
+	history, err := client.GetHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("startup history has %d messages, want one system message", len(history))
+	}
+}
+
+func TestStartupSystemPromptGuidesFreshHistoryOnly(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "startup-prompt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	client, _, err := setupAgent("", t.TempDir(), database, nil, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyStartupPrompt(client, "startup policy")
+	if got := client.Definition().SystemPrompt; got != "startup policy" {
+		t.Fatalf("definition prompt = %q, want the startup flag value", got)
+	}
+	client.InitializeHistory()
+	applyStartupPrompt(client, "policy after initialization")
+	history, err := client.GetHistory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("startup history has %d messages, want one system message", len(history))
+	}
+	if system := startupSystemMessage(t, client); !strings.Contains(system, "startup policy") || strings.Contains(system, "policy after initialization") {
+		t.Fatalf("startup system message = %q, want the flag value captured at initialization", system)
+	}
+
+	// An unset --system-prompt clears the default prompt. That is the behavior
+	// the CLI has today; changing it is a separate product decision.
+	cleared, _, err := setupAgent("", t.TempDir(), database, nil, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyStartupPrompt(cleared, "")
+	cleared.InitializeHistory()
+	if system := startupSystemMessage(t, cleared); strings.Contains(system, "You are a helpful assistant.") {
+		t.Fatalf("startup system message = %q, want the cleared default prompt the CLI uses today", system)
 	}
 }

@@ -43,20 +43,20 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 	defer func() {
 		if err != nil {
 			if lease != "" {
-				_ = a.sessions.ReleaseLease(context.Background(), id, lease)
+				_ = a.dependencies.Sessions.ReleaseLease(context.Background(), id, lease)
 			}
 			a.finishOperation()
 		}
 	}()
-	if a.sessions == nil || a.sessionDirectory == "" || a.isShuttingDown() {
+	if a.dependencies.Sessions == nil || a.dependencies.SessionDirectory == "" || a.isShuttingDown() {
 		return nil, errors.New("conversation restoration is unavailable")
 	}
-	leased, acquired, err := a.sessions.AcquireLease(context.Background(), id, a.sessionDirectory, sessionRestoreLeaseTTL)
+	leased, acquired, err := a.dependencies.Sessions.AcquireLease(context.Background(), id, a.dependencies.SessionDirectory, sessionRestoreLeaseTTL)
 	if err != nil {
 		return nil, err
 	}
 	lease = acquired
-	if leased.Directory != a.sessionDirectory || leased.Version != session.Version {
+	if leased.Directory != a.dependencies.SessionDirectory || leased.Version != session.Version {
 		return nil, errors.New("incompatible conversation session")
 	}
 	messages, lastUserIndex, err := DecodeHistory(leased.History)
@@ -118,18 +118,18 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if install == nil || handoff.client.isShuttingDown() {
 		return errors.New("session restore handoff cannot be installed")
 	}
-	if err := handoff.client.ctx.Err(); err != nil {
+	if err := handoff.client.dependencies.Context.Err(); err != nil {
 		return err
 	}
 	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
-	current, err := handoff.client.sessions.Load(context.Background(), handoff.session.ID, handoff.session.Directory)
+	current, err := handoff.client.dependencies.Sessions.Load(context.Background(), handoff.session.ID, handoff.session.Directory)
 	if err != nil {
 		return err
 	}
 	if current.Directory != handoff.session.Directory || current.Lease != handoff.lease {
 		return session.ErrOwnershipLost
 	}
-	if err := handoff.client.sessions.RenewLease(context.Background(), current.ID, handoff.lease, sessionRestoreLeaseTTL); err != nil {
+	if err := handoff.client.dependencies.Sessions.RenewLease(context.Background(), current.ID, handoff.lease, sessionRestoreLeaseTTL); err != nil {
 		return err
 	}
 	if err := install(); err != nil {
@@ -164,7 +164,7 @@ func (handoff *SessionRestoreHandoff) Reject(err error) {
 func (handoff *SessionRestoreHandoff) resolve(err error) {
 	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	if err != nil {
-		if releaseErr := handoff.client.sessions.ReleaseLease(context.Background(), handoff.session.ID, handoff.lease); releaseErr != nil && !errors.Is(releaseErr, session.ErrNotFound) {
+		if releaseErr := handoff.client.dependencies.Sessions.ReleaseLease(context.Background(), handoff.session.ID, handoff.lease); releaseErr != nil && !errors.Is(releaseErr, session.ErrNotFound) {
 			err = errors.Join(err, releaseErr)
 		}
 	}
@@ -184,8 +184,8 @@ func (handoff *SessionRestoreHandoff) monitor() {
 	case <-handoff.done:
 	case <-handoff.client.chDone:
 		handoff.Reject(errors.New("agent stopped during session restore"))
-	case <-handoff.client.ctx.Done():
-		handoff.Reject(handoff.client.ctx.Err())
+	case <-handoff.client.dependencies.Context.Done():
+		handoff.Reject(handoff.client.dependencies.Context.Err())
 	case <-timer.C:
 		handoff.Reject(errors.New("session restore handoff timed out"))
 	}

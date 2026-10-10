@@ -34,24 +34,29 @@ type ModelInfo struct {
 // and its caller (user or other agent).
 type Agent struct {
 
-	// Unique identifier for the agent, useful for logging and tracking.
+	// Unique identifier for the agent, useful for logging and tracking. The
+	// actor identity is generated here; the actor role is definition policy.
 	id uuid.UUID
 
-	// Type of the agent, which can be used to differentiate between different kinds of agents.
-	agentType ActorType
+	// definition is the construction-time policy: system prompt, configured
+	// skills, actor role, default model identity, unfinished-message policy,
+	// tool capability policy, and turn-monitor timings. definitionMu guards the
+	// policy that has a controlled update path after construction.
+	definition AgentDefinition
 
-	// basic fields for the agent
+	// definitionMu guards a.definition against the controlled updates that exist
+	// after construction (SetSystemPrompt, and options applied to a live agent).
+	definitionMu sync.RWMutex
 
-	ctx              context.Context
-	appConfig        *config.Config
-	sessions         session.Store
-	modelPreferences model.PreferenceStore
-	logger           *slog.Logger
-	sysPrompt        string
-	skills           tool.SkillInfos
-	tools            *tool.Registry
-	firstMsg         string
-	sessionDirectory string
+	// dependencies are the operational resources the agent runs with: logger,
+	// root context, provider configuration, storage ports, the instantiated tool
+	// registry, the compactor, and the canonical session directory.
+	dependencies agentDependencies
+
+	// firstMsg is startup-adapter input: the first user prompt a caller hands
+	// the agent at construction. It is not definition policy, and it never
+	// triggers a turn by itself.
+	firstMsg string
 
 	messages []llms.MessageContent
 
@@ -98,22 +103,17 @@ type Agent struct {
 	ioLock *sync.RWMutex
 
 	// cancelFunc is used to cancel ongoing LLM generation.
-	cancelFunc     context.CancelFunc
-	cancelMu       sync.Mutex
-	monitorOptions TurnMonitorOptions
-	lastPingMu     sync.Mutex
-	lastPingAt     time.Time
-	pingInFlight   atomic.Bool
-
-	// unfinishedToken is appended to incomplete messages
-	unfinishedToken string
+	cancelFunc   context.CancelFunc
+	cancelMu     sync.Mutex
+	lastPingMu   sync.Mutex
+	lastPingAt   time.Time
+	pingInFlight atomic.Bool
 
 	historyMu             sync.RWMutex
 	lastUserIndex         int
 	historyVersion        uint64
 	historySubscribers    map[uint64]func(HistoryMutation)
 	nextHistorySubscriber uint64
-	conversationCompactor ConversationCompactor
 	eventContextMu        sync.RWMutex
 	eventTurnID           string
 	eventGenerationID     string
@@ -151,7 +151,9 @@ func (s *eventSubscriber) stop() {
 	})
 }
 
-// AgentOption is an interface that defines a method for applying configuration changes to an agent.
+// AgentOption applies one configuration change to an agent. Each option writes
+// its value to the agent definition when the value is construction policy, and
+// to the agent dependencies when it is an operational resource.
 type AgentOption func(*Agent) error
 
 type TurnPhase string
@@ -193,7 +195,7 @@ func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
 		if options.IdleWarningAfter <= 0 || options.PingDelayAfterIdle < 0 || options.MinimumPingInterval <= 0 {
 			return fmt.Errorf("invalid turn monitor timing options")
 		}
-		a.monitorOptions = options
+		a.updateDefinition(func(definition *AgentDefinition) { definition.Monitor = options })
 		return nil
 	}
 }
@@ -202,7 +204,7 @@ func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
 func WithActorType(actorType ActorType) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with actor type", "id", a.id, "actorType", actorType)
-		a.agentType = actorType
+		a.updateDefinition(func(definition *AgentDefinition) { definition.ActorRole = actorType })
 		return nil
 	}
 }
@@ -225,7 +227,7 @@ func (a *Agent) emitEventWithContext(event *Event, inheritContext bool) {
 	}
 	a.eventContextMu.RUnlock()
 	event.ActorID = a.id
-	event.ActorType = a.agentType
+	event.ActorType = a.policy().ActorRole
 	event.OccurredAt = time.Now()
 	if event.Kind == "" {
 		event.Kind = EventKindTurn
@@ -277,15 +279,17 @@ func (a *Agent) setEventContext(turnID, generationID string) {
 func WithAppConfig(appConfig *config.Config) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with app config", "id", a.id)
-		a.appConfig = appConfig
+		a.dependencies.AppConfig = appConfig
 
 		if appConfig != nil {
-			a.activeProviderKey = appConfig.DefaultProvider
-			// Set the default model from the active provider if config exists
+			// The configured default provider and model are definition policy.
+			// Which model is active now stays mutable runtime state.
+			identity := model.Ref{ProviderKey: appConfig.DefaultProvider}
 			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
-				a.activeModel = p.Model
-				a.activeProviderCfg = &p
+				identity.ID = p.Model
 			}
+			a.updateDefinition(func(definition *AgentDefinition) { definition.DefaultModel = identity })
+			a.initializeActiveModel()
 		}
 
 		return nil
@@ -296,7 +300,10 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 func WithLogger(logger *slog.Logger) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with logger", "id", a.id, "logger", logger)
-		a.logger = logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		a.dependencies.Logger = logger
 		return nil
 	}
 }
@@ -304,8 +311,7 @@ func WithLogger(logger *slog.Logger) AgentOption {
 // WithSystemPrompt would apply a system prompt to an agent
 func WithSystemPrompt(prompt string) AgentOption {
 	return func(a *Agent) error {
-		slog.Debug("with system prompt", "id", a.id, "prompt", prompt)
-		a.sysPrompt = prompt
+		a.SetSystemPrompt(prompt)
 		return nil
 	}
 }
@@ -314,7 +320,7 @@ func WithSystemPrompt(prompt string) AgentOption {
 func WithUnfinishedToken(token string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with unfinished token", "id", a.id, "token", token)
-		a.unfinishedToken = token
+		a.updateDefinition(func(definition *AgentDefinition) { definition.UnfinishedToken = token })
 		return nil
 	}
 }
@@ -323,12 +329,14 @@ func WithUnfinishedToken(token string) AgentOption {
 func WithContext(ctx context.Context) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with context", "id", a.id, "context", ctx)
-		a.ctx = ctx
+		a.dependencies.Context = ctx
 		return nil
 	}
 }
 
-// WithFirstMessage would apply a first message to an agent
+// WithFirstMessage would apply a first message to an agent. The message is
+// startup-adapter input for the caller's first turn; it is not definition policy
+// and it never dispatches a turn on its own.
 func WithFirstMessage(message string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with first message", "id", a.id, "message", message)
@@ -337,20 +345,29 @@ func WithFirstMessage(message string) AgentOption {
 	}
 }
 
-// WithSkills would apply a list of skills to an agent
+// WithSkills would apply a list of skills to an agent. The map is copied, so
+// later edits to the caller's map cannot change the agent's definition.
 func WithSkills(skills tool.SkillInfos) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with skills", "id", a.id, "skills", skills)
-		a.skills = skills
+		copied := copySkills(skills)
+		a.updateDefinition(func(definition *AgentDefinition) {
+			definition.Skills = copied
+			definition.ToolPolicy.SkillTools = copied != nil
+		})
 		return nil
 	}
 }
 
-// WithTools applies a custom tool registry to an agent.
+// WithTools applies a custom tool registry to an agent. The registry is an
+// operational dependency; the definition only records that the capability set
+// came from the caller.
 func WithTools(registry *tool.Registry) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with tools", "id", a.id)
-		a.tools = registry
+		a.dependencies.Tools = registry
+		custom := registry != nil
+		a.updateDefinition(func(definition *AgentDefinition) { definition.ToolPolicy.CustomRegistry = custom })
 		return nil
 	}
 }
@@ -360,7 +377,7 @@ func WithConversationCompactor(compactor ConversationCompactor) AgentOption {
 		if compactor == nil {
 			return fmt.Errorf("conversation compactor cannot be nil")
 		}
-		a.conversationCompactor = compactor
+		a.dependencies.Compactor = compactor
 		return nil
 	}
 }
@@ -371,7 +388,7 @@ func WithConversationCompactor(compactor ConversationCompactor) AgentOption {
 func WithSessionStore(store session.Store) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with session store", "id", a.id)
-		a.sessions = store
+		a.dependencies.Sessions = store
 		return nil
 	}
 }
@@ -383,14 +400,14 @@ func WithSessionStore(store session.Store) AgentOption {
 func WithModelPreferences(store model.PreferenceStore) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with model preferences", "id", a.id)
-		a.modelPreferences = store
+		a.dependencies.ModelPreferences = store
 		return nil
 	}
 }
 
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return func(a *Agent) error {
-		a.sessionDirectory = canonicalDirectory
+		a.dependencies.SessionDirectory = canonicalDirectory
 		return nil
 	}
 }
@@ -543,7 +560,8 @@ type ToolCallEvent struct {
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:                       uuid.New(),
-		sysPrompt:                "You are a helpful assistant.",
+		definition:               defaultAgentDefinition(),
+		dependencies:             agentDependencies{Logger: slog.Default()},
 		lastUserIndex:            -1,
 		chRequests:               make(chan *Request),
 		chCommands:               make(chan *Request, 32),
@@ -555,57 +573,112 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		eventSubscribers:         make(map[uint64]*eventSubscriber),
 		chDone:                   make(chan int),
 		ioLock:                   new(sync.RWMutex),
-		activeProviderKey:        "default",
-		unfinishedToken:          "[UNFINISHED]",
-		monitorOptions:           DefaultTurnMonitorOptions(),
+		activeProviderKey:        DefaultProviderKey,
 	}
 
-	// Apply the provided configurations to the agent.
+	// Apply the provided configurations to the agent. The safe default logger is
+	// resolved before any option runs, so a rejected option is always reported
+	// through a logger that exists.
 	for _, config := range opts {
 		if err := config(a); err != nil {
-			a.logger.Error("Failed to apply agent config", "error", err)
+			a.dependencies.Logger.Error("Failed to apply agent config", "error", err)
 		}
 	}
 
-	// Ensure some of the fields exists for agent to proper function.
-	if a.ctx == nil {
-		a.ctx = context.Background()
+	// Ensure some of the dependencies exists for agent to proper function.
+	if a.dependencies.Logger == nil {
+		a.dependencies.Logger = slog.Default()
 	}
-	if a.logger == nil {
-		a.logger = slog.Default()
+	if a.dependencies.Context == nil {
+		a.dependencies.Context = context.Background()
 	}
-	if a.sessions != nil && a.sessionDirectory == "" {
+	if a.dependencies.Sessions != nil && a.dependencies.SessionDirectory == "" {
 		directory, err := session.CanonicalDirectory(".")
 		if err != nil {
-			a.logger.Error("Failed to resolve session directory", "error", err)
+			a.dependencies.Logger.Error("Failed to resolve session directory", "error", err)
 		} else {
-			a.sessionDirectory = directory
+			a.dependencies.SessionDirectory = directory
 		}
 	}
-	if a.tools == nil {
-		if a.skills != nil {
-			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.skills)...)
+	if a.dependencies.Tools == nil {
+		if a.definition.ToolPolicy.SkillTools {
+			a.dependencies.Tools = tool.NewRegistry(tool.AllToolsWithSkills(a.definition.Skills)...)
 		} else {
-			a.tools = tool.NewRegistry(tool.AllTools()...)
+			a.dependencies.Tools = tool.NewRegistry(tool.AllTools()...)
 		}
+	}
+
+	// Report every problem with the composed configuration before the caller can
+	// start a goroutine with it. Each reported value keeps the safe default the
+	// option refused to replace.
+	for _, err := range a.definition.validate() {
+		a.dependencies.Logger.Error("Invalid agent definition", "error", err)
+	}
+	for _, err := range a.dependencies.validate() {
+		a.dependencies.Logger.Error("Invalid agent dependencies", "error", err)
 	}
 	return
 }
 
+// Definition returns a copy of the agent's construction policy. The copy keeps
+// the agent's own skill descriptors out of the caller's reach.
+func (a *Agent) Definition() AgentDefinition {
+	return a.policy().clone()
+}
+
+// policy reads the definition under its lock. The returned value shares the
+// agent's skill map with the caller; anything kept longer than the call must be
+// cloned.
+func (a *Agent) policy() AgentDefinition {
+	a.definitionMu.RLock()
+	defer a.definitionMu.RUnlock()
+	return a.definition
+}
+
+// updateDefinition applies one controlled change to the definition. Every
+// definition write goes through it, during construction and afterwards.
+func (a *Agent) updateDefinition(update func(definition *AgentDefinition)) {
+	a.definitionMu.Lock()
+	update(&a.definition)
+	a.definitionMu.Unlock()
+}
+
+// initializeActiveModel seeds the mutable active-model state from the
+// definition's default model identity. The active model stays runtime state;
+// the definition only names the configured default.
+func (a *Agent) initializeActiveModel() {
+	identity := a.policy().DefaultModel
+
+	a.ioLock.Lock()
+	defer a.ioLock.Unlock()
+	a.activeProviderKey = identity.ProviderKey
+	a.activeModel = identity.ID
+	a.activeProviderCfg = nil
+	if appConfig := a.dependencies.AppConfig; appConfig != nil {
+		if providerCfg, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
+			a.activeProviderCfg = &providerCfg
+		}
+	}
+}
+
 // SetSystemPrompt sets the system prompt for the agent, which is used to
-// guide the behavior of the LLM for the agent.
+// guide the behavior of the LLM for the agent. It updates the definition through
+// the controlled path: like the field it replaced, it guides the initialization
+// of a fresh history and never rewrites a history that is already initialized
+// or restored.
 func (a *Agent) SetSystemPrompt(prompt string) {
-	a.sysPrompt = prompt
+	slog.Debug("set system prompt", "id", a.id, "prompt", prompt)
+	a.updateDefinition(func(definition *AgentDefinition) { definition.SystemPrompt = prompt })
 }
 
 // ListAllModels queries all active providers and groups models into a single list
 func (a *Agent) ListAllModels() []ModelInfo {
 	a.ioLock.RLock()
-	appConfig := a.appConfig
+	appConfig := a.dependencies.AppConfig
 	activeProviderKey := a.activeProviderKey
 	activeModel := a.activeModel
-	preferences := a.modelPreferences
-	ctx := a.ctx
+	preferences := a.dependencies.ModelPreferences
+	ctx := a.dependencies.Context
 	a.ioLock.RUnlock()
 	if appConfig == nil || len(appConfig.Providers) == 0 {
 		return nil
@@ -686,8 +759,8 @@ func (a *Agent) ListAllModels() []ModelInfo {
 // failure or an empty history so the configured model stays active.
 func (a *Agent) RestoreLastModel() {
 	a.ioLock.RLock()
-	preferences := a.modelPreferences
-	ctx := a.ctx
+	preferences := a.dependencies.ModelPreferences
+	ctx := a.dependencies.Context
 	a.ioLock.RUnlock()
 	if preferences == nil {
 		return
@@ -703,7 +776,7 @@ func (a *Agent) RestoreLastModel() {
 func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 	a.ioLock.Lock()
 	defer a.ioLock.Unlock()
-	if a.appConfig == nil {
+	if a.dependencies.AppConfig == nil {
 		return fmt.Errorf("application configuration is not available")
 	}
 	if modelID == "" {
@@ -716,7 +789,7 @@ func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 	}
 
 	// Fetch config for new provider
-	newProvider, exists := a.appConfig.Providers[providerKey]
+	newProvider, exists := a.dependencies.AppConfig.Providers[providerKey]
 	if !exists {
 		return fmt.Errorf("provider %s not found", providerKey)
 	}
@@ -787,8 +860,8 @@ func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 		previousUnloaded = true
 	}
 
-	if a.modelPreferences != nil {
-		if err := a.modelPreferences.Record(a.ctx, model.Ref{ProviderKey: providerKey, ID: modelID}); err != nil {
+	if a.dependencies.ModelPreferences != nil {
+		if err := a.dependencies.ModelPreferences.Record(a.dependencies.Context, model.Ref{ProviderKey: providerKey, ID: modelID}); err != nil {
 			var rollbackErr error
 			if previousUnloaded {
 				rollbackErr = previousProviderType.LoadModel(a.activeProviderCfg, a.activeModel)
@@ -848,14 +921,19 @@ func (a *Agent) EncodeHistory() ([]byte, error) {
 	return EncodeHistory(messages, lastUserIndex)
 }
 
+// InitializeHistory builds a fresh history from the definition. It is a no-op
+// once a history exists, whether initialized or restored, so it never adds a
+// second system message.
 func (a *Agent) InitializeHistory() {
+	policy := a.policy()
+
 	a.historyMu.Lock()
 	if len(a.messages) != 0 {
 		a.historyMu.Unlock()
 		return
 	}
 	a.messages = []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
+		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", policy.SystemPrompt, policy.Skills)),
 	}
 	a.lastUserIndex = -1
 	a.historyVersion++
@@ -934,7 +1012,7 @@ func (a *Agent) Run() {
 				// Generate on the fly using active configuration
 				a.ioLock.RLock()
 				// Setup cancelable context for this generation run
-				reqCtx, cancel := context.WithCancel(a.ctx)
+				reqCtx, cancel := context.WithCancel(a.dependencies.Context)
 				a.cancelMu.Lock()
 				a.cancelFunc = cancel
 				a.cancelMu.Unlock()
@@ -945,7 +1023,7 @@ func (a *Agent) Run() {
 					a.cancelMu.Unlock()
 				}
 
-				ctx, l := reqCtx, a.logger
+				ctx, l := reqCtx, a.dependencies.Logger
 
 				if a.activeProviderCfg == nil {
 					l.Error("Active provider is not configured")
@@ -974,7 +1052,7 @@ func (a *Agent) Run() {
 				// Call GenerateContent with the streaming function option and tools
 				history, _, _ := a.historySnapshot()
 				completion, err := llm.GenerateContent(ctx, history,
-					llms.WithTools(a.tools.Info()),
+					llms.WithTools(a.dependencies.Tools.Info()),
 					llms.WithStreamingFunc(
 						func(ctx context.Context, chunk []byte) error {
 							text := string(chunk)
@@ -1014,7 +1092,7 @@ func (a *Agent) Run() {
 						content = "[Turn canceled]"
 						detail = "context canceled"
 						if fullResponse != "" {
-							fullResponse += a.unfinishedToken
+							fullResponse += a.policy().UnfinishedToken
 							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
@@ -1077,7 +1155,7 @@ func (a *Agent) Run() {
 				for _, call := range choice.ToolCalls {
 					toolName := call.FunctionCall.Name
 					intent := fmt.Sprintf("Use tool %q", toolName)
-					if registeredTool, ok := a.tools.Get(toolName); ok {
+					if registeredTool, ok := a.dependencies.Tools.Get(toolName); ok {
 						intent = registeredTool.Describe(ctx, call.FunctionCall.Arguments)
 					}
 					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
@@ -1085,7 +1163,7 @@ func (a *Agent) Run() {
 					var toolResult string
 					toolErr := ctx.Err()
 					if toolErr == nil {
-						toolResult, toolErr = a.tools.UseWithDiagnostics(ctx, toolName, call.FunctionCall.Arguments)
+						toolResult, toolErr = a.dependencies.Tools.UseWithDiagnostics(ctx, toolName, call.FunctionCall.Arguments)
 					} else {
 						encoded, _ := json.Marshal(map[string]string{"status": "error", "error": "tool skipped: " + toolErr.Error()})
 						toolResult = string(encoded)
@@ -1138,7 +1216,7 @@ func (a *Agent) Run() {
 }
 
 func (a *Agent) compactConversation() {
-	ctx, cancel := context.WithCancel(a.ctx)
+	ctx, cancel := context.WithCancel(a.dependencies.Context)
 	a.cancelMu.Lock()
 	a.cancelFunc = cancel
 	a.cancelMu.Unlock()
@@ -1165,7 +1243,7 @@ func (a *Agent) compactConversation() {
 	}
 
 	a.ioLock.RLock()
-	compactor := a.conversationCompactor
+	compactor := a.dependencies.Compactor
 	var providerConfig *provider.ProviderConfig
 	model := a.activeModel
 	useDefaultCompactor := compactor == nil
@@ -1276,9 +1354,9 @@ func (a *Agent) validateToolCalls(choice *llms.ContentChoice) error {
 		if call.Type != "function" || call.FunctionCall == nil || strings.TrimSpace(call.FunctionCall.Name) == "" {
 			return fmt.Errorf("call %q is missing a function name or has an unsupported type", call.ID)
 		}
-		if _, ok := a.tools.Get(call.FunctionCall.Name); !ok {
+		if _, ok := a.dependencies.Tools.Get(call.FunctionCall.Name); !ok {
 			lower := strings.ToLower(call.FunctionCall.Name)
-			if _, ok := a.tools.Get(lower); !ok {
+			if _, ok := a.dependencies.Tools.Get(lower); !ok {
 				return fmt.Errorf("call %q names unknown tool %q", call.ID, call.FunctionCall.Name)
 			}
 			call.FunctionCall.Name = lower
@@ -1296,7 +1374,7 @@ func (a *Agent) isToolArgumentText(content string) bool {
 	if json.Unmarshal([]byte(content), &args) != nil || len(args) == 0 {
 		return false
 	}
-	for _, info := range a.tools.Info() {
+	for _, info := range a.dependencies.Tools.Info() {
 		encoded, err := json.Marshal(info.Function.Parameters)
 		if err != nil {
 			continue
@@ -1365,7 +1443,7 @@ func (activity *inferenceActivity) emitIfUnchanged(version uint64, emit func()) 
 }
 
 func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig) {
-	options := a.monitorOptions
+	options := a.policy().Monitor
 	timer := time.NewTimer(options.IdleWarningAfter)
 	defer timer.Stop()
 	for {
@@ -1502,7 +1580,7 @@ func (a *Agent) Subscribe() (<-chan *Event, func()) {
 			Kind:       EventKindModelState,
 			ModelState: &state,
 			ActorID:    a.id,
-			ActorType:  a.agentType,
+			ActorType:  a.policy().ActorRole,
 			OccurredAt: time.Now(),
 		})
 	}
