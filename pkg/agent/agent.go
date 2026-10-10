@@ -15,9 +15,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
-	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -44,7 +44,7 @@ type Agent struct {
 
 	ctx              context.Context
 	appConfig        *config.Config
-	db               *db.DB
+	sessions         session.Store
 	modelPreferences model.PreferenceStore
 	logger           *slog.Logger
 	sysPrompt        string
@@ -365,11 +365,13 @@ func WithConversationCompactor(compactor ConversationCompactor) AgentOption {
 	}
 }
 
-// WithDB applies the database connection to the agent
-func WithDB(database *db.DB) AgentOption {
+// WithSessionStore applies the store that persists conversation sessions
+// and their leases. An agent without a session store still runs turns but
+// offers, restores, and saves no sessions.
+func WithSessionStore(store session.Store) AgentOption {
 	return func(a *Agent) error {
-		slog.Debug("with db", "id", a.id)
-		a.db = database
+		slog.Debug("with session store", "id", a.id)
+		a.sessions = store
 		return nil
 	}
 }
@@ -485,19 +487,18 @@ func (s ActorType) GoString() string {
 
 // Event represents an event from an agent to its caller (user or other agent).
 type Event struct {
-	Kind              EventKind
-	ActorID           uuid.UUID
-	ActorType         ActorType
-	TurnID            string
-	GenerationID      string
-	GenerationState   GenerationState
-	ToolCall          *ToolCallEvent
-	Command           *CommandEvent
-	Selection         *SelectionRequest
-	ModelState        *ModelState
-	Session           *db.ConversationSession
-	SessionLeaseToken string
-	SessionHandoff    *SessionRestoreHandoff
+	Kind            EventKind
+	ActorID         uuid.UUID
+	ActorType       ActorType
+	TurnID          string
+	GenerationID    string
+	GenerationState GenerationState
+	ToolCall        *ToolCallEvent
+	Command         *CommandEvent
+	Selection       *SelectionRequest
+	ModelState      *ModelState
+	Session         *session.Session
+	SessionHandoff  *SessionRestoreHandoff
 
 	Content    string
 	Type       EventType
@@ -573,8 +574,8 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.logger == nil {
 		a.logger = slog.Default()
 	}
-	if a.db != nil && a.sessionDirectory == "" {
-		directory, err := db.CanonicalDirectory(".")
+	if a.sessions != nil && a.sessionDirectory == "" {
+		directory, err := session.CanonicalDirectory(".")
 		if err != nil {
 			a.logger.Error("Failed to resolve session directory", "error", err)
 		} else {

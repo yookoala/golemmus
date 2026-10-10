@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
@@ -22,9 +22,9 @@ type historySnapshotClient interface {
 }
 
 type SessionCoordinator struct {
-	database         *db.DB
+	store            session.Store
 	directory        string
-	leaseToken       string
+	lease            session.Lease
 	sessionID        string
 	history          historySnapshotClient
 	lostLease        bool
@@ -34,7 +34,7 @@ type SessionCoordinator struct {
 	historyObserved  bool
 	historyVersion   uint64
 	historyErr       error
-	snapshot         db.SessionSnapshot
+	snapshot         session.Checkpoint
 	saveErr          error
 	leaseErr         error
 	cancelHistory    func()
@@ -44,64 +44,66 @@ type SessionCoordinator struct {
 	mu               sync.Mutex
 }
 
-func newSessionCoordinator(database *db.DB, session db.ConversationSession, leaseToken string, history historySnapshotClient) *SessionCoordinator {
+func newSessionCoordinator(store session.Store, value session.Session, lease session.Lease, history historySnapshotClient) *SessionCoordinator {
 	return &SessionCoordinator{
-		database: database, directory: session.Directory, sessionID: session.ID, leaseToken: leaseToken, history: history,
-		snapshot: db.SessionSnapshot{History: append([]byte(nil), session.History...), Transcript: append([]byte(nil), session.Transcript...), Preview: session.Preview},
+		store: store, directory: value.Directory, sessionID: value.ID, lease: lease, history: history,
+		snapshot: session.Checkpoint{History: append([]byte(nil), value.History...), Transcript: append([]byte(nil), value.Transcript...), Preview: value.Preview},
 		changed:  make(chan struct{}, 1), done: make(chan struct{}),
 	}
 }
 
-func NewSessionCoordinator(database *db.DB, directory string, history historySnapshotClient, conversation *component.ConversationModel) (*SessionCoordinator, error) {
-	if database == nil || history == nil || conversation == nil {
-		return nil, fmt.Errorf("database, history client, and conversation are required")
+func NewSessionCoordinator(store session.Store, directory string, history historySnapshotClient, conversation *component.ConversationModel) (*SessionCoordinator, error) {
+	if store == nil || history == nil || conversation == nil {
+		return nil, fmt.Errorf("session store, history client, and conversation are required")
 	}
-	snapshot, err := sessionSnapshot(history, conversation)
+	checkpoint, err := sessionSnapshot(history, conversation)
 	if err != nil {
 		return nil, err
 	}
-	session, err := database.CreateConversationSession(directory, snapshot)
+	value, err := store.Create(context.Background(), directory, checkpoint)
 	if err != nil {
 		return nil, err
 	}
-	coordinator := newSessionCoordinator(database, session, uuid.NewString(), history)
-	if _, err := database.LeaseConversationSession(session.ID, session.Directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
+	coordinator := newSessionCoordinator(store, value, "", history)
+	leased, lease, err := store.AcquireLease(context.Background(), value.ID, value.Directory, sessionLeaseTTL)
+	if err != nil {
 		return nil, err
 	}
+	coordinator.lease = lease
+	coordinator.snapshot = session.Checkpoint{History: append([]byte(nil), leased.History...), Transcript: append([]byte(nil), leased.Transcript...), Preview: leased.Preview}
 	coordinator.Observe(conversation)
 	return coordinator, nil
 }
 
-func RestoreSessionCoordinator(database *db.DB, directory string, session db.ConversationSession, history historySnapshotClient) (*SessionCoordinator, error) {
-	if database == nil || history == nil {
-		return nil, fmt.Errorf("database and history client are required")
+func RestoreSessionCoordinator(store session.Store, directory string, value session.Session, history historySnapshotClient) (*SessionCoordinator, error) {
+	if store == nil || history == nil {
+		return nil, fmt.Errorf("session store and history client are required")
 	}
-	leaseToken := uuid.NewString()
-	leased, err := database.LeaseConversationSession(session.ID, directory, leaseToken, sessionLeaseTTL)
+	leased, lease, err := store.AcquireLease(context.Background(), value.ID, directory, sessionLeaseTTL)
 	if err != nil {
 		return nil, err
 	}
-	return newSessionCoordinator(database, leased, leaseToken, history), nil
+	return newSessionCoordinator(store, leased, lease, history), nil
 }
 
-func AdoptRestoredSessionCoordinator(database *db.DB, directory string, session db.ConversationSession, leaseToken string, history historySnapshotClient) (*SessionCoordinator, error) {
-	if database == nil || history == nil || leaseToken == "" {
-		return nil, fmt.Errorf("database, history client, and lease token are required")
+func AdoptRestoredSessionCoordinator(store session.Store, directory string, value session.Session, lease session.Lease, history historySnapshotClient) (*SessionCoordinator, error) {
+	if store == nil || history == nil || lease == "" {
+		return nil, fmt.Errorf("session store, history client, and lease capability are required")
 	}
-	if directory != session.Directory {
+	if directory != value.Directory {
 		return nil, fmt.Errorf("restored session does not belong to the startup directory")
 	}
-	current, err := database.GetConversationSession(session.ID, directory)
+	current, err := store.Load(context.Background(), value.ID, directory)
 	if err != nil {
 		return nil, err
 	}
-	if current.LeaseToken != leaseToken || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
-		return nil, db.ErrSessionOwnershipLost
+	if current.Lease != lease || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
+		return nil, session.ErrOwnershipLost
 	}
-	return newSessionCoordinator(database, current, leaseToken, history), nil
+	return newSessionCoordinator(store, current, lease, history), nil
 }
 
-func prepareSessionHandoff(database *db.DB, directory string, client AgentClient, handoff *agent.SessionRestoreHandoff) (*component.ConversationModel, *SessionCoordinator, error) {
+func prepareSessionHandoff(store session.Store, directory string, client AgentClient, handoff *agent.SessionRestoreHandoff) (*component.ConversationModel, *SessionCoordinator, error) {
 	history, ok := client.(historySnapshotClient)
 	if !ok || handoff == nil {
 		return nil, nil, errors.New("agent client does not support session restoration")
@@ -110,7 +112,7 @@ func prepareSessionHandoff(database *db.DB, directory string, client AgentClient
 	if err != nil {
 		return nil, nil, err
 	}
-	coordinator, err := AdoptRestoredSessionCoordinator(database, directory, handoff.Session(), handoff.LeaseToken(), history)
+	coordinator, err := AdoptRestoredSessionCoordinator(store, directory, handoff.Session(), handoff.Lease(), history)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -227,7 +229,7 @@ func (s *SessionCoordinator) Save(conversation *component.ConversationModel) err
 		return s.saveLocked()
 	}
 	s.mu.Unlock()
-	snapshot, err := sessionSnapshot(s.history, conversation)
+	checkpoint, err := sessionSnapshot(s.history, conversation)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
@@ -235,10 +237,10 @@ func (s *SessionCoordinator) Save(conversation *component.ConversationModel) err
 		return err
 	}
 	if !s.historyObserved {
-		s.snapshot.History = snapshot.History
+		s.snapshot.History = checkpoint.History
 	}
 	if !s.observing {
-		s.snapshot.Transcript, s.snapshot.Preview = snapshot.Transcript, snapshot.Preview
+		s.snapshot.Transcript, s.snapshot.Preview = checkpoint.Transcript, checkpoint.Preview
 	}
 	return s.saveLocked()
 }
@@ -248,13 +250,13 @@ func (s *SessionCoordinator) saveLocked() error {
 		return nil
 	}
 	if s.lostLease {
-		return db.ErrSessionOwnershipLost
+		return session.ErrOwnershipLost
 	}
 	if s.historyErr != nil {
 		s.recordSaveErrorLocked(s.historyErr)
 		return s.historyErr
 	}
-	err := s.database.SaveConversationSession(s.sessionID, s.leaseToken, s.snapshot)
+	err := s.store.Save(context.Background(), s.sessionID, s.lease, s.snapshot)
 	s.recordSaveErrorLocked(err)
 	return err
 }
@@ -262,7 +264,7 @@ func (s *SessionCoordinator) saveLocked() error {
 func (s *SessionCoordinator) recordSaveErrorLocked(err error) {
 	hadError := s.saveErr != nil
 	s.saveErr = err
-	if errors.Is(err, db.ErrSessionOwnershipLost) {
+	if errors.Is(err, session.ErrOwnershipLost) {
 		s.lostLease = true
 	}
 	if err != nil {
@@ -284,7 +286,7 @@ func (s *SessionCoordinator) Error() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lostLease {
-		return db.ErrSessionOwnershipLost
+		return session.ErrOwnershipLost
 	}
 	return errors.Join(s.saveErr, s.leaseErr)
 }
@@ -299,12 +301,12 @@ func (s *SessionCoordinator) Heartbeat() error {
 		return nil
 	}
 	if s.lostLease {
-		return db.ErrSessionOwnershipLost
+		return session.ErrOwnershipLost
 	}
-	err := s.database.RenewConversationSessionLease(s.sessionID, s.leaseToken, sessionLeaseTTL)
+	err := s.store.RenewLease(context.Background(), s.sessionID, s.lease, sessionLeaseTTL)
 	hadError := s.leaseErr != nil
 	s.leaseErr = err
-	if errors.Is(err, db.ErrSessionOwnershipLost) {
+	if errors.Is(err, session.ErrOwnershipLost) {
 		s.lostLease = true
 	}
 	if err != nil {
@@ -327,6 +329,7 @@ func (s *SessionCoordinator) Close() error {
 	}
 	s.closed = true
 	lostLease := s.lostLease
+	lease := s.lease
 	cancelHistory, cancelTranscript := s.cancelHistory, s.cancelTranscript
 	s.cancelHistory, s.cancelTranscript = nil, nil
 	close(s.done)
@@ -340,7 +343,7 @@ func (s *SessionCoordinator) Close() error {
 	if lostLease {
 		return nil
 	}
-	err := s.database.ReleaseConversationSessionLease(s.sessionID, s.leaseToken)
+	err := s.store.ReleaseLease(context.Background(), s.sessionID, lease)
 	if err != nil {
 		slog.Error("conversation lease release failed", "session_id", s.sessionID, "error", err)
 	}
@@ -363,16 +366,16 @@ func (s *SessionCoordinator) OwnershipLost() bool {
 	return s.lostLease
 }
 
-func sessionSnapshot(history historySnapshotClient, conversation *component.ConversationModel) (db.SessionSnapshot, error) {
+func sessionSnapshot(history historySnapshotClient, conversation *component.ConversationModel) (session.Checkpoint, error) {
 	historyData, err := history.EncodeHistory()
 	if err != nil {
-		return db.SessionSnapshot{}, fmt.Errorf("encode agent history: %w", err)
+		return session.Checkpoint{}, fmt.Errorf("encode agent history: %w", err)
 	}
 	transcriptData, err := json.Marshal(conversation.Transcript.Snapshot())
 	if err != nil {
-		return db.SessionSnapshot{}, fmt.Errorf("encode transcript: %w", err)
+		return session.Checkpoint{}, fmt.Errorf("encode transcript: %w", err)
 	}
-	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Preview: sessionPreview(conversation.Transcript.Snapshot())}, nil
+	return session.Checkpoint{History: historyData, Transcript: transcriptData, Preview: sessionPreview(conversation.Transcript.Snapshot())}, nil
 }
 
 func sessionPreview(snapshot transcript.Snapshot) string {

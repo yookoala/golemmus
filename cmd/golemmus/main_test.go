@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/prompt"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -51,7 +53,7 @@ func TestSetupAgentAndCoordinatorShareCanonicalStartupDirectory(t *testing.T) {
 	if err := os.Symlink(startup, alias); err != nil {
 		t.Fatalf("create startup alias: %v", err)
 	}
-	directory, err := db.CanonicalDirectory(alias)
+	directory, err := session.CanonicalDirectory(alias)
 	if err != nil {
 		t.Fatalf("resolve canonical startup directory: %v", err)
 	}
@@ -59,6 +61,7 @@ func TestSetupAgentAndCoordinatorShareCanonicalStartupDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initialize database: %v", err)
 	}
+	store := db.NewSessionStore(database)
 	sqlDB, err := database.DB.DB()
 	if err != nil {
 		t.Fatalf("get SQL database: %v", err)
@@ -72,7 +75,7 @@ func TestSetupAgentAndCoordinatorShareCanonicalStartupDirectory(t *testing.T) {
 	}
 	client.InitializeHistory()
 	model := tui.NewBasicStateModel()
-	coordinator, err := tui.NewSessionCoordinator(database, directory, client, model.Conversation)
+	coordinator, err := tui.NewSessionCoordinator(store, directory, client, model.Conversation)
 	if err != nil {
 		t.Fatalf("create startup coordinator: %v", err)
 	}
@@ -85,12 +88,12 @@ func TestSetupAgentAndCoordinatorShareCanonicalStartupDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode transcript: %v", err)
 	}
-	snapshot := db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "archived session"}
-	archived, err := database.CreateConversationSession(directory, snapshot)
+	snapshot := session.Checkpoint{History: history, Transcript: transcriptData, Preview: "archived session"}
+	archived, err := store.Create(context.Background(), directory, snapshot)
 	if err != nil {
 		t.Fatalf("create startup archive: %v", err)
 	}
-	if _, err := database.CreateConversationSession(other, snapshot); err != nil {
+	if _, err := store.Create(context.Background(), other, snapshot); err != nil {
 		t.Fatalf("create other-directory archive: %v", err)
 	}
 	events, unsubscribe := client.Subscribe()
@@ -126,7 +129,7 @@ func TestSetupAgentAndCoordinatorShareCanonicalStartupDirectory(t *testing.T) {
 				if option.ID != coordinator.ID() && option.ID != archived.ID {
 					t.Fatalf("startup list offered a session from another directory: %+v", option)
 				}
-				if _, err := database.GetConversationSession(option.ID, directory); err != nil {
+				if _, err := store.Load(context.Background(), option.ID, directory); err != nil {
 					t.Fatalf("agent and coordinator directory identities differ: %v", err)
 				}
 			}
@@ -145,6 +148,7 @@ func TestResumeFallsBackFromNewestIneligibleSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			store := db.NewSessionStore(database)
 			sqlDB, err := database.DB.DB()
 			if err != nil {
 				t.Fatal(err)
@@ -160,12 +164,12 @@ func TestResumeFallsBackFromNewestIneligibleSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			snapshot := db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "eligible"}
-			eligible, err := database.CreateConversationSession(directory, snapshot)
+			snapshot := session.Checkpoint{History: history, Transcript: transcriptData, Preview: "eligible"}
+			eligible, err := store.Create(context.Background(), directory, snapshot)
 			if err != nil {
 				t.Fatal(err)
 			}
-			newest, err := database.CreateConversationSession(directory, snapshot)
+			newest, err := store.Create(context.Background(), directory, snapshot)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -176,7 +180,7 @@ func TestResumeFallsBackFromNewestIneligibleSession(t *testing.T) {
 			case "transcript":
 				changes["transcript"] = []byte(`{"invalid":true}`)
 			case "aggregate_version":
-				changes["version"] = db.ConversationSessionVersion + 1
+				changes["version"] = session.Version + 1
 			case "history_version":
 				var document map[string]any
 				if err := json.Unmarshal(history, &document); err != nil {
@@ -203,21 +207,21 @@ func TestResumeFallsBackFromNewestIneligibleSession(t *testing.T) {
 			if err := database.Model(&db.ConversationSession{}).Where("id = ?", newest.ID).UpdateColumns(changes).Error; err != nil {
 				t.Fatal(err)
 			}
-			other, err := database.CreateConversationSession(t.TempDir(), snapshot)
+			other, err := store.Create(context.Background(), t.TempDir(), snapshot)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if err := database.Model(&db.ConversationSession{}).Where("id = ?", other.ID).UpdateColumn("updated_at", time.Now().Add(2*time.Minute)).Error; err != nil {
 				t.Fatal(err)
 			}
-			selected, err := newestResumableSession(database, directory)
+			selected, err := newestResumableSession(store, directory)
 			if err != nil || selected == nil || selected.ID != eligible.ID {
 				t.Fatalf("resume selected %+v, %v; want eligible session %s", selected, err, eligible.ID)
 			}
-			if err := database.Model(&db.ConversationSession{}).Where("id = ?", eligible.ID).UpdateColumn("version", db.ConversationSessionVersion+1).Error; err != nil {
+			if err := database.Model(&db.ConversationSession{}).Where("id = ?", eligible.ID).UpdateColumn("version", session.Version+1).Error; err != nil {
 				t.Fatal(err)
 			}
-			selected, err = newestResumableSession(database, directory)
+			selected, err = newestResumableSession(store, directory)
 			if err != nil || selected != nil {
 				t.Fatalf("resume did not fall back to a fresh session: %+v, %v", selected, err)
 			}
@@ -261,10 +265,11 @@ func TestSessionMaintenanceUsesRetentionAndPreservesLiveLeases(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = sqlDB.Close() })
+			store := db.NewSessionStore(database)
 			directory, other := t.TempDir(), t.TempDir()
-			create := func(directory, preview string, age time.Duration, leaseToken string, expiry time.Time) db.ConversationSession {
+			create := func(directory, preview string, age time.Duration, leaseToken string, expiry time.Time) session.Session {
 				t.Helper()
-				session, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: preview})
+				created, err := store.Create(context.Background(), directory, session.Checkpoint{History: []byte("history"), Transcript: []byte("transcript"), Preview: preview})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -272,10 +277,10 @@ func TestSessionMaintenanceUsesRetentionAndPreservesLiveLeases(t *testing.T) {
 				if leaseToken != "" {
 					changes["lease_token"], changes["lease_expires_at"] = leaseToken, expiry
 				}
-				if err := database.Model(&db.ConversationSession{}).Where("id = ?", session.ID).UpdateColumns(changes).Error; err != nil {
+				if err := database.Model(&db.ConversationSession{}).Where("id = ?", created.ID).UpdateColumns(changes).Error; err != nil {
 					t.Fatal(err)
 				}
-				return session
+				return created
 			}
 			old := create(directory, "old", test.retention*2, "", time.Time{})
 			expired := create(directory, "expired", test.retention*2, "expired-owner", time.Now().Add(-time.Hour))
@@ -293,24 +298,24 @@ func TestSessionMaintenanceUsesRetentionAndPreservesLiveLeases(t *testing.T) {
 			if err := command.Execute(); err != nil || !strings.Contains(output.String(), "Pruned 2 conversation sessions.") {
 				t.Fatalf("prune = %q, %v", output.String(), err)
 			}
-			for _, session := range []db.ConversationSession{old, expired} {
-				if _, err := database.GetConversationSession(session.ID, session.Directory); !errors.Is(err, db.ErrSessionNotFound) {
-					t.Fatalf("expired session %s survived pruning: %v", session.ID, err)
+			for _, value := range []session.Session{old, expired} {
+				if _, err := store.Load(context.Background(), value.ID, value.Directory); !errors.Is(err, session.ErrNotFound) {
+					t.Fatalf("expired session %s survived pruning: %v", value.ID, err)
 				}
 			}
-			for _, session := range []db.ConversationSession{recent, live, outside} {
-				if _, err := database.GetConversationSession(session.ID, session.Directory); err != nil {
-					t.Fatalf("retained session %s was pruned: %v", session.ID, err)
+			for _, value := range []session.Session{recent, live, outside} {
+				if _, err := store.Load(context.Background(), value.ID, value.Directory); err != nil {
+					t.Fatalf("retained session %s was pruned: %v", value.ID, err)
 				}
 			}
 			command = newSessionCommand()
 			command.SetArgs([]string{"migrate", "--from", directory, "--to", other})
-			if err := command.Execute(); !errors.Is(err, db.ErrSessionLeased) {
+			if err := command.Execute(); !errors.Is(err, session.ErrLeased) {
 				t.Fatalf("migration did not refuse the live lease: %v", err)
 			}
-			for _, session := range []db.ConversationSession{recent, live, outside} {
-				if _, err := database.GetConversationSession(session.ID, session.Directory); err != nil {
-					t.Fatalf("refused migration changed session %s: %v", session.ID, err)
+			for _, value := range []session.Session{recent, live, outside} {
+				if _, err := store.Load(context.Background(), value.ID, value.Directory); err != nil {
+					t.Fatalf("refused migration changed session %s: %v", value.ID, err)
 				}
 			}
 		})

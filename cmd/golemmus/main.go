@@ -17,6 +17,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/prompt"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -108,7 +109,7 @@ func newSessionCommand() *cobra.Command {
 					_ = sqlDB.Close()
 				}
 			}()
-			count, err := database.PruneConversationSessions(retention, directory)
+			count, err := db.NewSessionStore(database).Prune(context.Background(), retention, directory)
 			if err != nil {
 				return err
 			}
@@ -137,7 +138,7 @@ func newSessionCommand() *cobra.Command {
 					_ = sqlDB.Close()
 				}
 			}()
-			count, err := database.MigrateConversationSessions(from, to)
+			count, err := db.NewSessionStore(database).Migrate(context.Background(), from, to)
 			if err != nil {
 				return err
 			}
@@ -272,7 +273,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 	})
 	defer backupScheduler.Stop()
 
-	directory, err := db.CanonicalDirectory(".")
+	directory, err := session.CanonicalDirectory(".")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
 		return
@@ -284,9 +285,10 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		os.Exit(1)
 	}
 	agent.WithSystemPrompt(systemPrompt)(a)
-	var restored *db.ConversationSession
+	sessions := db.NewSessionStore(database)
+	var restored *session.Session
 	if resume {
-		restored, _ = newestResumableSession(database, directory)
+		restored, _ = newestResumableSession(sessions, directory)
 		if restored == nil {
 			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
 		}
@@ -298,9 +300,9 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		_ = a.Exit()
 	}()
 	if restored != nil {
-		err = tui.RunWithRestoredSession(firstMessage, a, database, db.NewPromptStore(database), directory, *restored)
+		err = tui.RunWithRestoredSession(firstMessage, a, sessions, db.NewPromptStore(database), directory, *restored)
 	} else {
-		err = tui.RunWithSession(firstMessage, a, database, db.NewPromptStore(database), directory)
+		err = tui.RunWithSession(firstMessage, a, sessions, db.NewPromptStore(database), directory)
 	}
 	if err != nil {
 		l.Error("TUI failed", "error", err)
@@ -309,14 +311,14 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 	}
 }
 
-func newestResumableSession(database *db.DB, directory string) (*db.ConversationSession, error) {
-	sessions, err := database.ListConversationSessions(directory)
+func newestResumableSession(sessions session.Store, directory string) (*session.Session, error) {
+	values, err := sessions.List(context.Background(), directory)
 	if err != nil {
 		return nil, err
 	}
-	for _, session := range sessions {
-		if agent.ValidateConversationSession(session, time.Now()) == nil {
-			return &session, nil
+	for _, value := range values {
+		if agent.ValidateSession(value, time.Now()) == nil {
+			return &value, nil
 		}
 	}
 	return nil, nil
@@ -393,7 +395,7 @@ func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Con
 
 	if database != nil {
 		opts = append(opts,
-			agent.WithDB(database),
+			agent.WithSessionStore(db.NewSessionStore(database)),
 			agent.WithModelPreferences(db.NewModelStore(database)),
 		)
 	}
