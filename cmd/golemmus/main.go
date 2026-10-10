@@ -109,6 +109,7 @@ func newSessionCommand() *cobra.Command {
 					_ = sqlDB.Close()
 				}
 			}()
+			// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 			count, err := db.NewSessionStore(database).Prune(context.Background(), retention, directory)
 			if err != nil {
 				return err
@@ -138,6 +139,7 @@ func newSessionCommand() *cobra.Command {
 					_ = sqlDB.Close()
 				}
 			}()
+			// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 			count, err := db.NewSessionStore(database).Migrate(context.Background(), from, to)
 			if err != nil {
 				return err
@@ -312,6 +314,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 }
 
 func newestResumableSession(sessions session.Store, directory string) (*session.Session, error) {
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	values, err := sessions.List(context.Background(), directory)
 	if err != nil {
 		return nil, err

@@ -102,6 +102,17 @@ func TestSessionStoreAdapterFencesWritesAndLeases(t *testing.T) {
 	if err := store.ReleaseLease(ctx, value.ID, "stale-capability"); !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("stale release = %v; want session.ErrNotFound", err)
 	}
+	beforeEmpty, err := store.Load(ctx, value.ID, directory)
+	if err != nil {
+		t.Fatalf("load before empty release: %v", err)
+	}
+	if err := store.ReleaseLease(ctx, value.ID, ""); !errors.Is(err, session.ErrOwnershipLost) {
+		t.Fatalf("empty-capability release = %v; want session.ErrOwnershipLost", err)
+	}
+	afterEmpty, err := store.Load(ctx, value.ID, directory)
+	if err != nil || !afterEmpty.UpdatedAt.Equal(beforeEmpty.UpdatedAt) || afterEmpty.Lease != beforeEmpty.Lease || afterEmpty.LeaseExpiresAt == nil || !afterEmpty.LeaseExpiresAt.Equal(*beforeEmpty.LeaseExpiresAt) {
+		t.Fatalf("empty-capability release touched the row: %+v, %v", afterEmpty, err)
+	}
 	if err := store.Delete(ctx, value.ID, directory); !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("delete of a live session = %v; want session.ErrNotFound", err)
 	}

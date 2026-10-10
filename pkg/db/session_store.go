@@ -95,7 +95,8 @@ func (store *SessionStore) RenewLease(ctx context.Context, id string, lease sess
 }
 
 // ReleaseLease clears a lease while its capability is still valid. Releasing
-// a lease that no longer exists reports session.ErrNotFound.
+// with an empty capability reports session.ErrOwnershipLost; releasing a
+// lease that no longer exists reports session.ErrNotFound.
 func (store *SessionStore) ReleaseLease(ctx context.Context, id string, lease session.Lease) error {
 	return mapSessionError(store.database.releaseConversationSessionLease(ctx, id, string(lease)))
 }
@@ -133,6 +134,8 @@ func sessionFromRecord(record ConversationSession) session.Session {
 	return value
 }
 
+// snapshotFromCheckpoint borrows the checkpoint byte slices; every storage
+// method copies them before writing, so callers keep ownership of their buffers.
 func snapshotFromCheckpoint(checkpoint session.Checkpoint) sessionSnapshot {
 	return sessionSnapshot{History: checkpoint.History, Transcript: checkpoint.Transcript, Preview: checkpoint.Preview}
 }

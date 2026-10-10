@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -80,6 +81,9 @@ func (f *fakeSessionStore) Create(_ context.Context, directory string, checkpoin
 	if err := f.failure("Create"); err != nil {
 		return session.Session{}, err
 	}
+	if len(checkpoint.History) == 0 || len(checkpoint.Transcript) == 0 {
+		return session.Session{}, errors.New("session history and transcript are required")
+	}
 	value := session.Session{
 		ID: fmt.Sprintf("fake-session-%d", len(f.values)+1), Directory: directory,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(), Version: session.Version,
@@ -102,6 +106,12 @@ func (f *fakeSessionStore) List(_ context.Context, directory string) ([]session.
 			values = append(values, value.Clone())
 		}
 	}
+	sort.Slice(values, func(i, j int) bool {
+		if !values[i].UpdatedAt.Equal(values[j].UpdatedAt) {
+			return values[i].UpdatedAt.After(values[j].UpdatedAt)
+		}
+		return values[i].ID > values[j].ID
+	})
 	return values, nil
 }
 
@@ -130,6 +140,9 @@ func (f *fakeSessionStore) Save(_ context.Context, id string, lease session.Leas
 	if err := f.failure("Save"); err != nil {
 		return err
 	}
+	if len(checkpoint.History) == 0 || len(checkpoint.Transcript) == 0 {
+		return errors.New("session history and transcript are required")
+	}
 	value, ok := f.values[id]
 	if !ok {
 		return session.ErrNotFound
@@ -154,6 +167,9 @@ func (f *fakeSessionStore) Delete(_ context.Context, id, directory string) error
 	}
 	value, ok := f.values[id]
 	if !ok || value.Directory != directory {
+		return session.ErrNotFound
+	}
+	if expiresAt, live := f.expiry[id]; live && expiresAt.After(time.Now()) && f.leases[id] != "" {
 		return session.ErrNotFound
 	}
 	delete(f.values, id)
@@ -206,7 +222,10 @@ func (f *fakeSessionStore) ReleaseLease(_ context.Context, id string, lease sess
 	if err := f.failure("ReleaseLease"); err != nil {
 		return err
 	}
-	if f.leases[id] != lease || lease == "" {
+	if lease == "" {
+		return session.ErrOwnershipLost
+	}
+	if f.leases[id] != lease {
 		return session.ErrNotFound
 	}
 	delete(f.leases, id)

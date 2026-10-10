@@ -39,6 +39,7 @@ func (a *Agent) PrepareSessionRestore(id string) (*SessionRestoreHandoff, error)
 
 func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff, err error) {
 	var lease session.Lease
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	defer func() {
 		if err != nil {
 			if lease != "" {
@@ -120,6 +121,7 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if err := handoff.client.ctx.Err(); err != nil {
 		return err
 	}
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	current, err := handoff.client.sessions.Load(context.Background(), handoff.session.ID, handoff.session.Directory)
 	if err != nil {
 		return err
@@ -160,6 +162,7 @@ func (handoff *SessionRestoreHandoff) Reject(err error) {
 }
 
 func (handoff *SessionRestoreHandoff) resolve(err error) {
+	// TODO(008/016): thread the owning operation context; Background preserves pre-refactor semantics.
 	if err != nil {
 		if releaseErr := handoff.client.sessions.ReleaseLease(context.Background(), handoff.session.ID, handoff.lease); releaseErr != nil && !errors.Is(releaseErr, session.ErrNotFound) {
 			err = errors.Join(err, releaseErr)
