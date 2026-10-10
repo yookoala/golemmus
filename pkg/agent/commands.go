@@ -6,14 +6,6 @@ import (
 	"strings"
 )
 
-type CommandName string
-
-const (
-	CommandModel    CommandName = "model"
-	CommandCompact  CommandName = "compact"
-	CommandSessions CommandName = "sessions"
-)
-
 const CommandContinuationVersion = 1
 
 type UserCommand struct {
@@ -36,65 +28,10 @@ type CommandUIResult struct {
 	Action    string `json:"action,omitempty"`
 }
 
-type CommandStatus string
-
-const (
-	CommandStatusAccepted   CommandStatus = "accepted"
-	CommandStatusPending    CommandStatus = "pending"
-	CommandStatusRejected   CommandStatus = "rejected"
-	CommandStatusSucceeded  CommandStatus = "succeeded"
-	CommandStatusFailed     CommandStatus = "failed"
-	CommandStatusCanceled   CommandStatus = "canceled"
-	CommandStatusSuperseded CommandStatus = "superseded"
-)
-
-type SelectionOption struct {
-	ID          string `json:"id"`
-	Label       string `json:"label"`
-	Description string `json:"description,omitempty"`
-	Selected    bool   `json:"selected,omitempty"`
-	Disabled    bool   `json:"disabled,omitempty"`
-}
-
-type SelectionRequest struct {
-	Name         CommandName       `json:"name"`
-	Interaction  string            `json:"interaction"`
-	CommandID    string            `json:"command_id"`
-	Title        string            `json:"title"`
-	Description  string            `json:"description,omitempty"`
-	Options      []SelectionOption `json:"options"`
-	Continuation json.RawMessage   `json:"continuation"`
-	Cancellable  bool              `json:"cancellable"`
-}
-
-type CommandEvent struct {
-	RequestID string        `json:"request_id"`
-	Name      CommandName   `json:"name"`
-	Status    CommandStatus `json:"status"`
-	Code      string        `json:"code,omitempty"`
-	Message   string        `json:"message,omitempty"`
-}
-
-type ModelState struct {
-	ProviderKey  string `json:"provider_key"`
-	ProviderName string `json:"provider_name"`
-	ModelID      string `json:"model_id"`
-}
-
 type pendingModelSwitch struct {
 	RequestID string
 	Model     ModelInfo
 }
-
-type EventKind string
-
-const (
-	EventKindTurn       EventKind = "turn"
-	EventKindCommand    EventKind = "command"
-	EventKindSelection  EventKind = "selection"
-	EventKindModelState EventKind = "model_state"
-	EventKindSession    EventKind = "session"
-)
 
 type ParsedUserInput struct {
 	Text    string

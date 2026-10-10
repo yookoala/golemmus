@@ -325,7 +325,7 @@ func TestAgentsBuiltFromOneInputDoNotShareDefinitionData(t *testing.T) {
 	if first.dependencies.Tools == second.dependencies.Tools {
 		t.Fatal("the agents share one tool registry")
 	}
-	if first.chEvents == second.chEvents || first.chRequests == second.chRequests || first.chDone == second.chDone {
+	if first.events == second.events || first.chRequests == second.chRequests || first.chDone == second.chDone {
 		t.Fatal("the agents share channels")
 	}
 	if first.id == second.id {

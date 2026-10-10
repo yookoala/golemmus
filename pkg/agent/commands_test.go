@@ -618,7 +618,7 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	event := receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSession && event.Session != nil
 	})
-	handoff = event.SessionHandoff
+	handoff = event.SessionHandoff.(*SessionRestoreHandoff)
 	current, err := fixture.client.EncodeHistory()
 	if err != nil || string(current) != string(original) {
 		t.Fatalf("restore changed history before UI acknowledgment: %s, %v; want %s", current, err, original)
@@ -797,7 +797,7 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	event := receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSession && event.SessionHandoff != nil
 	})
-	handoff := event.SessionHandoff
+	handoff := event.SessionHandoff.(*SessionRestoreHandoff)
 	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
 	if fixture.client.tryBeginCommandOperation() {
 		fixture.client.finishOperation()
