@@ -168,25 +168,25 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	}
 	directory := t.TempDir()
 	otherDirectory := t.TempDir()
-	first, err := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("first history"), Transcript: []byte("first transcript"), Preview: "first"})
+	first, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("first history"), Transcript: []byte("first transcript"), Preview: "first"})
 	if err != nil {
 		t.Fatalf("create first session: %v", err)
 	}
-	second, err := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("second history"), Transcript: []byte("second transcript"), Preview: "second"})
+	second, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("second history"), Transcript: []byte("second transcript"), Preview: "second"})
 	if err != nil {
 		t.Fatalf("create second session: %v", err)
 	}
-	if _, err := database.CreateConversationSession(otherDirectory, SessionSnapshot{History: []byte("other history"), Transcript: []byte("other transcript"), Preview: "other"}); err != nil {
+	if _, err := database.createConversationSession(context.Background(), otherDirectory, SessionSnapshot{History: []byte("other history"), Transcript: []byte("other transcript"), Preview: "other"}); err != nil {
 		t.Fatalf("create other session: %v", err)
 	}
-	if _, err := database.LeaseConversationSession(first.ID, directory, "owner", time.Hour); err != nil {
+	if _, err := database.leaseConversationSession(context.Background(), first.ID, directory, "owner", time.Hour); err != nil {
 		t.Fatalf("lease first session: %v", err)
 	}
 	if err := database.Model(&ConversationSession{}).Where("id IN ?", []string{first.ID, second.ID}).Update("updated_at", "2026-10-04 12:00:00").Error; err != nil {
 		t.Fatalf("set equal timestamps: %v", err)
 	}
 
-	sessions, err := database.ListConversationSessions(directory)
+	sessions, err := database.listConversationSessions(context.Background(), directory)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -195,10 +195,10 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	if len(sessions) != 2 || sessions[0].ID != expectedIDs[0] || sessions[1].ID != expectedIDs[1] {
 		t.Fatalf("sessions = %#v, want descending IDs for equal timestamps", sessions)
 	}
-	if err := database.SaveConversationSession(first.ID, "owner", SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
+	if err := database.saveConversationSession(context.Background(), first.ID, "owner", SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
-	got, err := database.GetConversationSession(first.ID, directory)
+	got, err := database.getConversationSession(context.Background(), first.ID, directory)
 	if err != nil || string(got.History) != "changed history" || got.Preview != "changed" {
 		t.Fatalf("get saved session = %#v, err = %v", got, err)
 	}
@@ -210,26 +210,26 @@ func TestConversationSessionExpiredOwnerCannotSaveOrRenew(t *testing.T) {
 		t.Fatalf("initialize database: %v", err)
 	}
 	directory := t.TempDir()
-	session, err := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "original"})
+	session, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "original"})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if _, err := database.LeaseConversationSession(session.ID, directory, "stale-owner", time.Millisecond); err != nil {
+	if _, err := database.leaseConversationSession(context.Background(), session.ID, directory, "stale-owner", time.Millisecond); err != nil {
 		t.Fatalf("lease session: %v", err)
 	}
 	if err := database.Model(&ConversationSession{}).Where("id = ?", session.ID).Update("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
 		t.Fatalf("expire lease: %v", err)
 	}
-	if _, err := database.LeaseConversationSession(session.ID, directory, "new-owner", time.Hour); err != nil {
+	if _, err := database.leaseConversationSession(context.Background(), session.ID, directory, "new-owner", time.Hour); err != nil {
 		t.Fatalf("acquire replacement lease: %v", err)
 	}
-	if err := database.SaveConversationSession(session.ID, "stale-owner", SessionSnapshot{History: []byte("stale"), Transcript: []byte("stale"), Preview: "stale"}); !errors.Is(err, ErrSessionOwnershipLost) {
+	if err := database.saveConversationSession(context.Background(), session.ID, "stale-owner", SessionSnapshot{History: []byte("stale"), Transcript: []byte("stale"), Preview: "stale"}); !errors.Is(err, ErrSessionOwnershipLost) {
 		t.Fatalf("stale save error = %v, want ErrSessionOwnershipLost", err)
 	}
-	if err := database.RenewConversationSessionLease(session.ID, "stale-owner", time.Hour); !errors.Is(err, ErrSessionOwnershipLost) {
+	if err := database.renewConversationSessionLease(context.Background(), session.ID, "stale-owner", time.Hour); !errors.Is(err, ErrSessionOwnershipLost) {
 		t.Fatalf("stale renewal error = %v, want ErrSessionOwnershipLost", err)
 	}
-	if err := database.SaveConversationSession(session.ID, "new-owner", SessionSnapshot{History: []byte("fresh"), Transcript: []byte("fresh"), Preview: "fresh"}); err != nil {
+	if err := database.saveConversationSession(context.Background(), session.ID, "new-owner", SessionSnapshot{History: []byte("fresh"), Transcript: []byte("fresh"), Preview: "fresh"}); err != nil {
 		t.Fatalf("new owner save: %v", err)
 	}
 }
@@ -241,7 +241,7 @@ func TestConversationSessionMigrationLocksBeforeLeaseCheck(t *testing.T) {
 	}
 	from := t.TempDir()
 	to := t.TempDir()
-	if _, err := database.CreateConversationSession(from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript")}); err != nil {
+	if _, err := database.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript")}); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	sqlDB, err := database.DB.DB()
@@ -271,7 +271,7 @@ func TestConversationSessionMigrationLocksBeforeLeaseCheck(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register lease-check probe: %v", err)
 	}
-	if moved, err := database.MigrateConversationSessions(from, to); err != nil || moved != 1 {
+	if moved, err := database.migrateConversationSessions(context.Background(), from, to); err != nil || moved != 1 {
 		t.Fatalf("migrate session = %d, %v; want 1, nil", moved, err)
 	}
 	if !checked {
@@ -291,11 +291,11 @@ func TestConversationSessionMigrationAndAcquisitionOrderings(t *testing.T) {
 			second := openSessionTestDB(t, path)
 			from := t.TempDir()
 			to := t.TempDir()
-			target, err := first.CreateConversationSession(from, SessionSnapshot{History: []byte("target history"), Transcript: []byte("target transcript"), Preview: "target"})
+			target, err := first.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("target history"), Transcript: []byte("target transcript"), Preview: "target"})
 			if err != nil {
 				t.Fatalf("create target: %v", err)
 			}
-			idle, err := first.CreateConversationSession(from, SessionSnapshot{History: []byte("idle history"), Transcript: []byte("idle transcript"), Preview: "idle"})
+			idle, err := first.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("idle history"), Transcript: []byte("idle transcript"), Preview: "idle"})
 			if err != nil {
 				t.Fatalf("create idle source: %v", err)
 			}
@@ -332,11 +332,11 @@ func TestConversationSessionMigrationAndAcquisitionOrderings(t *testing.T) {
 			}
 			operate := func(database *DB, migrate bool, result chan<- outcome) {
 				if migrate {
-					moved, err := database.MigrateConversationSessions(from, to)
+					moved, err := database.migrateConversationSessions(context.Background(), from, to)
 					result <- outcome{moved: moved, err: err}
 					return
 				}
-				session, err := database.LeaseConversationSession(target.ID, from, "owner", time.Hour)
+				session, err := database.leaseConversationSession(context.Background(), target.ID, from, "owner", time.Hour)
 				result <- outcome{session: session, err: err}
 			}
 			firstResult := make(chan outcome, 1)
@@ -376,7 +376,7 @@ func TestConversationSessionMigrationAndAcquisitionOrderings(t *testing.T) {
 				}
 			}
 			for _, expected := range []ConversationSession{target, idle} {
-				got, err := second.GetConversationSession(expected.ID, expected.Directory)
+				got, err := second.getConversationSession(context.Background(), expected.ID, expected.Directory)
 				if err != nil || !sessionTestRecordsEqual(got, expected) {
 					t.Fatalf("session after competing operations = %#v, %v; want %#v", got, err, expected)
 				}
@@ -399,7 +399,7 @@ func TestConversationSessionWriteRetriesAreBounded(t *testing.T) {
 			contender := openSessionTestDB(t, path)
 			from := t.TempDir()
 			to := t.TempDir()
-			session, err := blocker.CreateConversationSession(from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "unchanged"})
+			session, err := blocker.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "unchanged"})
 			if err != nil {
 				t.Fatalf("create session: %v", err)
 			}
@@ -419,12 +419,12 @@ func TestConversationSessionWriteRetriesAreBounded(t *testing.T) {
 				t.Fatalf("register attempt counter: %v", err)
 			}
 			if operation == "migration" {
-				moved, migrateErr := contender.MigrateConversationSessions(from, to)
+				moved, migrateErr := contender.migrateConversationSessions(context.Background(), from, to)
 				if moved != 0 || !isSessionLockContention(migrateErr) {
 					t.Fatalf("contended migration = %d, %v; want 0 and lock contention", moved, migrateErr)
 				}
 			} else {
-				leased, leaseErr := contender.LeaseConversationSession(session.ID, from, "owner", time.Hour)
+				leased, leaseErr := contender.leaseConversationSession(context.Background(), session.ID, from, "owner", time.Hour)
 				if !reflect.DeepEqual(leased, ConversationSession{}) || !isSessionLockContention(leaseErr) {
 					t.Fatalf("contended acquisition = %#v, %v; want empty aggregate and lock contention", leased, leaseErr)
 				}
@@ -436,7 +436,7 @@ func TestConversationSessionWriteRetriesAreBounded(t *testing.T) {
 			if err := contender.Raw("PRAGMA busy_timeout").Scan(&busyTimeout).Error; err != nil || busyTimeout != 2000 {
 				t.Fatalf("restored lock timeout = %d, %v; want 2000, nil", busyTimeout, err)
 			}
-			got, err := blocker.GetConversationSession(session.ID, from)
+			got, err := blocker.getConversationSession(context.Background(), session.ID, from)
 			if err != nil || !sessionTestRecordsEqual(got, session) {
 				t.Fatalf("contended operation changed session: %#v, %v; want %#v", got, err, session)
 			}
@@ -452,7 +452,7 @@ func TestConversationSessionWriteRetriesCommitContention(t *testing.T) {
 			reader := openSessionTestDB(t, path)
 			from := t.TempDir()
 			to := t.TempDir()
-			session, err := writer.CreateConversationSession(from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "preview"})
+			session, err := writer.createConversationSession(context.Background(), from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "preview"})
 			if err != nil {
 				t.Fatalf("create session: %v", err)
 			}
@@ -460,7 +460,7 @@ func TestConversationSessionWriteRetriesCommitContention(t *testing.T) {
 				if err := reader.Exec("BEGIN").Error; err != nil {
 					t.Fatalf("begin competing read: %v", err)
 				}
-				if _, err := reader.GetConversationSession(session.ID, from); err != nil {
+				if _, err := reader.getConversationSession(context.Background(), session.ID, from); err != nil {
 					t.Fatalf("hold competing read lock: %v", err)
 				}
 			})
@@ -488,12 +488,12 @@ func TestConversationSessionWriteRetriesCommitContention(t *testing.T) {
 				t.Fatalf("register commit observer: %v", err)
 			}
 			if operation == "migration" {
-				if moved, err := writer.MigrateConversationSessions(from, to); moved != 1 || err != nil {
+				if moved, err := writer.migrateConversationSessions(context.Background(), from, to); moved != 1 || err != nil {
 					t.Fatalf("retry migration = %d, %v; want 1, nil", moved, err)
 				}
 				session.Directory = to
 			} else {
-				session, err = writer.LeaseConversationSession(session.ID, from, "owner", time.Hour)
+				session, err = writer.leaseConversationSession(context.Background(), session.ID, from, "owner", time.Hour)
 				if err != nil || session.LeaseToken != "owner" {
 					t.Fatalf("retry acquisition = %#v, %v; want live owner lease", session, err)
 				}
@@ -501,7 +501,7 @@ func TestConversationSessionWriteRetriesCommitContention(t *testing.T) {
 			if !contended || attempts != 2 {
 				t.Fatalf("commit contention = %v, attempts = %d; want true, 2", contended, attempts)
 			}
-			got, err := reader.GetConversationSession(session.ID, session.Directory)
+			got, err := reader.getConversationSession(context.Background(), session.ID, session.Directory)
 			if err != nil || !sessionTestRecordsEqual(got, session) {
 				t.Fatalf("aggregate after retry = %#v, %v; want %#v", got, err, session)
 			}
@@ -517,7 +517,7 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 				from := t.TempDir()
 				to := t.TempDir()
 				for _, directory := range []string{from, from, to} {
-					if _, err := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: directory}); err != nil {
+					if _, err := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: directory}); err != nil {
 						t.Fatalf("create session: %v", err)
 					}
 				}
@@ -525,7 +525,7 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 				if err := database.Order("id").Find(&before).Error; err != nil {
 					t.Fatalf("snapshot records: %v", err)
 				}
-				target, err := database.FindNewestAvailableConversationSession(from)
+				target, err := database.findNewestAvailableConversationSession(context.Background(), from)
 				if err != nil {
 					t.Fatalf("find lease target: %v", err)
 				}
@@ -538,6 +538,7 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 				}); err != nil {
 					t.Fatalf("register attempt counter: %v", err)
 				}
+				operationCtx := context.Background()
 				switch boundary {
 				case "lease_check":
 					if err := database.Callback().Query().Before("gorm:query").Register("test:fail_lease_check", func(tx *gorm.DB) {
@@ -560,9 +561,9 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 						t.Fatalf("register commit failure: %v", err)
 					}
 				case "cancelled_commit":
-					ctx, cancel := context.WithCancel(context.Background())
+					var cancel context.CancelFunc
+					operationCtx, cancel = context.WithCancel(context.Background())
 					defer cancel()
-					database = &DB{DB: database.WithContext(ctx)}
 					injected = context.Canceled
 					if err := database.Callback().Update().After("gorm:update").Register("test:cancel_after_update", func(tx *gorm.DB) {
 						cancel()
@@ -571,12 +572,12 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 					}
 				}
 				if operation == "migration" {
-					moved, err := database.MigrateConversationSessions(from, to)
+					moved, err := database.migrateConversationSessions(operationCtx, from, to)
 					if moved != 0 || !errors.Is(err, injected) {
 						t.Fatalf("failed migration = %d, %v; want 0 and injected failure", moved, err)
 					}
 				} else {
-					leased, err := database.LeaseConversationSession(target.ID, from, "owner", time.Hour)
+					leased, err := database.leaseConversationSession(operationCtx, target.ID, from, "owner", time.Hour)
 					if !reflect.DeepEqual(leased, ConversationSession{}) || !errors.Is(err, injected) {
 						t.Fatalf("failed acquisition = %#v, %v; want empty aggregate and injected failure", leased, err)
 					}
@@ -584,7 +585,6 @@ func TestConversationSessionWriteRollback(t *testing.T) {
 				if attempts != 1 {
 					t.Fatalf("non-contention failure retried %d times, want 1 attempt", attempts)
 				}
-				database = &DB{DB: database.WithContext(context.Background())}
 				if boundary == "lease_check" {
 					if err := database.Callback().Query().Remove("test:fail_lease_check"); err != nil {
 						t.Fatalf("remove lease-check failure: %v", err)
@@ -631,7 +631,7 @@ func TestConversationSessionMigrationPreservesAggregateMetadata(t *testing.T) {
 			expected[index].Directory = to
 		}
 	}
-	if moved, err := database.MigrateConversationSessions(from, to); moved != 2 || err != nil {
+	if moved, err := database.migrateConversationSessions(context.Background(), from, to); moved != 2 || err != nil {
 		t.Fatalf("migrate aggregates = %d, %v; want 2, nil", moved, err)
 	}
 	var got []ConversationSession
@@ -691,7 +691,7 @@ func TestConversationSessionPruningAndAcquisitionOrderings(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "sessions.db")
 			first, second := openSessionTestDB(t, path), openSessionTestDB(t, path)
 			directory := t.TempDir()
-			target, err := first.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "old"})
+			target, err := first.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "old"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -713,11 +713,11 @@ func TestConversationSessionPruningAndAcquisitionOrderings(t *testing.T) {
 					t.Fatal(err)
 				}
 				go func() {
-					count, err := first.PruneConversationSessions(24*time.Hour, directory)
+					count, err := first.pruneConversationSessions(context.Background(), 24*time.Hour, directory)
 					result <- outcome{pruned: count, err: err}
 				}()
 				waitSessionTestSignal(t, paused, "prune before its delete")
-				if _, err := second.LeaseConversationSession(target.ID, directory, "owner", time.Hour); err != nil {
+				if _, err := second.leaseConversationSession(context.Background(), target.ID, directory, "owner", time.Hour); err != nil {
 					t.Fatal(err)
 				}
 				if err := second.Model(&ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("updated_at", aged).Error; err != nil {
@@ -732,11 +732,11 @@ func TestConversationSessionPruningAndAcquisitionOrderings(t *testing.T) {
 					t.Fatal(err)
 				}
 				go func() {
-					_, err := first.LeaseConversationSession(target.ID, directory, "owner", time.Hour)
+					_, err := first.leaseConversationSession(context.Background(), target.ID, directory, "owner", time.Hour)
 					result <- outcome{err: err}
 				}()
 				waitSessionTestSignal(t, paused, "acquisition before its write lock")
-				if count, err := second.PruneConversationSessions(24*time.Hour, directory); err != nil || count != 1 {
+				if count, err := second.pruneConversationSessions(context.Background(), 24*time.Hour, directory); err != nil || count != 1 {
 					t.Fatalf("prune before acquisition = %d, %v", count, err)
 				}
 			}
@@ -752,7 +752,7 @@ func TestConversationSessionPruningAndAcquisitionOrderings(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("competing maintenance operation did not finish")
 			}
-			current, err := second.GetConversationSession(target.ID, directory)
+			current, err := second.getConversationSession(context.Background(), target.ID, directory)
 			if acquireFirst {
 				if err != nil || current.LeaseToken != "owner" || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) || !current.UpdatedAt.Equal(aged) || string(current.History) != string(target.History) || string(current.Transcript) != string(target.Transcript) {
 					t.Fatalf("prune changed the acquired aggregate: %+v, %v", current, err)
@@ -773,23 +773,23 @@ func TestConversationSessionLeasesPruningAndMigration(t *testing.T) {
 	to := t.TempDir()
 	create := func(directory, preview string) ConversationSession {
 		t.Helper()
-		session, createErr := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: preview})
+		session, createErr := database.createConversationSession(context.Background(), directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: preview})
 		if createErr != nil {
 			t.Fatalf("create session: %v", createErr)
 		}
 		return session
 	}
 	live := create(from, "live")
-	if _, err := database.LeaseConversationSession(live.ID, from, "owner", time.Hour); err != nil {
+	if _, err := database.leaseConversationSession(context.Background(), live.ID, from, "owner", time.Hour); err != nil {
 		t.Fatalf("lease session: %v", err)
 	}
-	if _, err := database.LeaseConversationSession(live.ID, from, "other", time.Hour); !errors.Is(err, ErrSessionLeased) {
+	if _, err := database.leaseConversationSession(context.Background(), live.ID, from, "other", time.Hour); !errors.Is(err, ErrSessionLeased) {
 		t.Fatalf("second lease error = %v, want ErrSessionLeased", err)
 	}
-	if _, err := database.MigrateConversationSessions(from, to); !errors.Is(err, ErrSessionLeased) {
+	if _, err := database.migrateConversationSessions(context.Background(), from, to); !errors.Is(err, ErrSessionLeased) {
 		t.Fatalf("migrate live session error = %v, want ErrSessionLeased", err)
 	}
-	if err := database.ReleaseConversationSessionLease(live.ID, "owner"); err != nil {
+	if err := database.releaseConversationSessionLease(context.Background(), live.ID, "owner"); err != nil {
 		t.Fatalf("release lease: %v", err)
 	}
 	// Age the source session by a duration shorter than the retention window
@@ -800,29 +800,29 @@ func TestConversationSessionLeasesPruningAndMigration(t *testing.T) {
 	if err := database.Model(&ConversationSession{}).Where("id = ?", live.ID).Update("updated_at", aged).Error; err != nil {
 		t.Fatalf("set session timestamp: %v", err)
 	}
-	beforeMigration, err := database.GetConversationSession(live.ID, from)
+	beforeMigration, err := database.getConversationSession(context.Background(), live.ID, from)
 	if err != nil {
 		t.Fatalf("get source session before migration: %v", err)
 	}
 	destination := create(to, "destination")
-	if moved, err := database.MigrateConversationSessions(from, to); err != nil || moved != 1 {
+	if moved, err := database.migrateConversationSessions(context.Background(), from, to); err != nil || moved != 1 {
 		t.Fatalf("migrate session = %d, %v; want 1, nil", moved, err)
 	}
-	migrated, err := database.GetConversationSession(live.ID, to)
+	migrated, err := database.getConversationSession(context.Background(), live.ID, to)
 	if err != nil {
 		t.Fatalf("migrated session unavailable: %v", err)
 	}
 	if migrated.ID != beforeMigration.ID || !migrated.CreatedAt.Equal(beforeMigration.CreatedAt) || !migrated.UpdatedAt.Equal(beforeMigration.UpdatedAt) || string(migrated.History) != string(beforeMigration.History) || string(migrated.Transcript) != string(beforeMigration.Transcript) {
 		t.Fatalf("migration did not preserve source record: got %#v, want %#v", migrated, beforeMigration)
 	}
-	if _, err := database.GetConversationSession(destination.ID, to); err != nil {
+	if _, err := database.getConversationSession(context.Background(), destination.ID, to); err != nil {
 		t.Fatalf("destination record was not preserved: %v", err)
 	}
 	old := create(to, "old")
 	if err := database.Model(&ConversationSession{}).Where("id = ?", old.ID).Update("updated_at", time.Now().Add(-48*time.Hour)).Error; err != nil {
 		t.Fatalf("age session: %v", err)
 	}
-	if pruned, err := database.PruneConversationSessions(24*time.Hour, to); err != nil || pruned != 1 {
+	if pruned, err := database.pruneConversationSessions(context.Background(), 24*time.Hour, to); err != nil || pruned != 1 {
 		t.Fatalf("prune sessions = %d, %v; want 1, nil", pruned, err)
 	}
 }
