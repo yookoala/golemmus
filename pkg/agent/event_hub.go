@@ -73,6 +73,10 @@ type EventHub struct {
 
 	legacy     chan *Event
 	legacyUsed atomic.Bool
+	// legacyDisconnected reports that the bounded legacy queue overflowed
+	// while its consumer was not keeping up; the consumer is disconnected
+	// rather than delaying producers or subscribers.
+	legacyDisconnected atomic.Bool
 
 	// done is the owning agent's shutdown signal; delivery observes it.
 	done <-chan int
@@ -86,16 +90,33 @@ func newEventHub(done <-chan int) *EventHub {
 	}
 }
 
-// publish stamps the next sequence and enqueues a copy to every subscriber
-// under the same hub lock, so one subscriber never sees a larger sequence
-// before a smaller one from the same hub. Subscriber enqueues are
-// non-blocking: an overflowing subscriber is disconnected without delaying
-// the producer or the other subscribers. The legacy Receive queue is served
-// after subscriber dispatch; delivery observes the shutdown signal.
+// publish stamps the next sequence and enqueues a copy to every consumer
+// under the same hub lock, so one consumer never sees a larger sequence
+// before a smaller one from the same hub. All enqueues are non-blocking: an
+// overflowing subscriber or a full legacy queue disconnects that consumer
+// without delaying the producer, the shutdown path, or the other consumers.
+// Publishing after close delivers to nobody.
+//
+// Delivery policy (labeled change): the legacy Receive queue used to block
+// the producer when its consumer fell behind, which could indefinitely stall
+// inference and unrelated subscribers. Overflow now disconnects only the
+// legacy consumer; Receive then reports the disconnection instead of
+// silently implying completion.
 func (h *EventHub) publish(event *Event) {
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
 	h.sequence++
 	event.Sequence = h.sequence
+	if h.legacyUsed.Load() && !h.legacyDisconnected.Load() {
+		select {
+		case h.legacy <- event.Clone():
+		default:
+			h.legacyDisconnected.Store(true)
+		}
+	}
 	var overflowed []*eventSubscriber
 	for id, subscriber := range h.subscribers {
 		if !subscriber.publish(event.Clone()) {
@@ -106,14 +127,6 @@ func (h *EventHub) publish(event *Event) {
 	h.mu.Unlock()
 	for _, subscriber := range overflowed {
 		subscriber.stop()
-	}
-
-	if h.legacyUsed.Load() {
-		select {
-		case h.legacy <- event.Clone():
-		case <-h.done:
-			return
-		}
 	}
 }
 
@@ -160,9 +173,21 @@ func (h *EventHub) subscribe(initial func() *Event) (<-chan *Event, func()) {
 }
 
 // receive delivers from the legacy compatibility queue. The first call marks
-// the hub as having a legacy consumer.
+// the hub as having a legacy consumer. When the legacy queue overflowed and
+// the consumer was disconnected, receive drains what is still queued and
+// then reports the disconnection as an error; it never blocks forever on an
+// abandoned queue, and it never silently implies completion. After the agent
+// is done, receive reports closure.
 func (h *EventHub) receive() (*Event, error) {
 	h.legacyUsed.Store(true)
+	if h.legacyDisconnected.Load() {
+		select {
+		case event := <-h.legacy:
+			return event, nil
+		default:
+			return nil, fmt.Errorf("legacy event receiver disconnected after queue overflow")
+		}
+	}
 	select {
 	case <-h.done:
 		return nil, fmt.Errorf("agent is done")

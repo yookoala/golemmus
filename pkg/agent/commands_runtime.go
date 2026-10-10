@@ -339,10 +339,10 @@ func (a *Agent) handleCompactCommand(request *Request) {
 	if turnID == "" {
 		turnID = request.ID
 	}
-	a.setEventContext(turnID, "")
+	emitter := a.emitter(turnID, "")
 	a.emitCommandEvent(request, CommandStatusAccepted, "", "compaction started")
 	go func() {
-		a.compactConversation()
+		a.compactConversation(emitter)
 		a.finishOperation()
 	}()
 }

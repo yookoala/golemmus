@@ -329,7 +329,7 @@ func TestMonitorDiscardsPingResultAfterNewActivity(t *testing.T) {
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
-		a.monitorInference(ctx, stopped, activity, &provider.ProviderConfig{Type: "monitor-test-stale"})
+		a.monitorInference(ctx, stopped, activity, &provider.ProviderConfig{Type: "monitor-test-stale"}, a.emitter("", ""))
 	}()
 
 	var phases []TurnPhase
@@ -384,7 +384,7 @@ func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
-		a.monitorInference(context.Background(), make(chan struct{}), newInferenceActivity(), &provider.ProviderConfig{Type: "monitor-test-failure"})
+		a.monitorInference(context.Background(), make(chan struct{}), newInferenceActivity(), &provider.ProviderConfig{Type: "monitor-test-failure"}, a.emitter("", ""))
 	}()
 	var unavailable *Event
 	for unavailable == nil {

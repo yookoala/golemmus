@@ -136,7 +136,6 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 		return err
 	}
 	handoff.client.history.Install(handoff.messages, handoff.lastUserIndex)
-	handoff.client.setEventContext("", "")
 	return nil
 }
 
