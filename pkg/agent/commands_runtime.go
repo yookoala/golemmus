@@ -540,22 +540,26 @@ func (a *Agent) completeModelSelection(request *Request, model *ModelInfo, statu
 }
 
 // queueModelSwitch hands one accepted model-install request to the operation
-// controller and publishes the outcome. The controller decides exclusivity and
-// supersession; the executor and every command event run outside its lock.
+// controller. The controller decides exclusivity and supersession, and it starts
+// an idle install itself; this function only publishes the outcome event for each
+// disposition, which is why no controller lock is held here.
 func (a *Agent) queueModelSwitch(requestID string, model ModelInfo) {
 	pending := &pendingModelSwitch{RequestID: requestID, Model: model}
-	disposition, superseded, operation := a.operations.queueModelSwitch(pending)
+	command := &UserCommand{Name: CommandModel}
+	disposition, superseded := a.operations.queueModelSwitch(pending, func() {
+		a.emitCommandEvent(&Request{ID: requestID, Command: command}, CommandStatusAccepted, "", "model change started")
+	})
 	switch disposition {
 	case modelSwitchQueued:
 		if superseded != nil {
-			a.emitCommandEvent(&Request{ID: superseded.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSuperseded, "", "a newer model selection was received")
+			a.emitCommandEvent(&Request{ID: superseded.RequestID, Command: command}, CommandStatusSuperseded, "", "a newer model selection was received")
 		}
-		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusPending, "", "model change will apply after the current operation")
+		a.emitCommandEvent(&Request{ID: requestID, Command: command}, CommandStatusPending, "", "model change will apply after the current operation")
 	case modelSwitchStarted:
-		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "model change started")
-		go a.operations.runInstall(pending, operation)
-	default:
-		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")
+		// The controller published the accepted outcome and owns the install
+		// operation it started, including the handle that releases the boundary.
+	case modelSwitchStopped:
+		a.emitCommandEvent(&Request{ID: requestID, Command: command}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")
 	}
 }
 

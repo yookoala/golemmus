@@ -1298,11 +1298,7 @@ validationStarted:
 			nextOperation <- operation
 		}
 	}()
-	select {
-	case <-nextOperation:
-		t.Fatal("next operation started before finalized selection validation")
-	case <-time.After(20 * time.Millisecond):
-	}
+	assertNotReady(t, nextOperation, "next operation started before finalized selection validation")
 	close(releaseLookup)
 	var pendingOperation *OperationHandle
 	select {

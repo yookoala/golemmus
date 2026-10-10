@@ -521,6 +521,11 @@ func (a *Agent) ListAllModels() []ModelInfo {
 // RestoreLastModel loads the most recent model selected by the user.
 // Uses the injected preference store if there is one, and ignores a read
 // failure or an empty history so the configured model stays active.
+//
+// TODO(010): this is the one model-state mutation that does not hold an
+// operation handle. It is startup-only today (Run has not taken intake yet), so
+// it cannot overlap a turn, compaction, restore, or install; the model controller
+// should acquire the operation boundary here once it can be reached at runtime.
 func (a *Agent) RestoreLastModel() {
 	a.ioLock.RLock()
 	preferences := a.dependencies.ModelPreferences
@@ -1342,13 +1347,17 @@ func (a *Agent) Terminate() {
 }
 
 // acquireOperation waits for this agent's operation boundary and returns the
-// handle that owns it. The controller states the waiting rules.
+// handle that owns it. The controller states the waiting rules. It blocks, and
+// the handle's finish may apply a queued model install and wait out the selection
+// barrier before it returns.
 func (a *Agent) acquireOperation(ctx context.Context) (*OperationHandle, error) {
 	return a.operations.acquire(ctx)
 }
 
 // tryAcquireOperation takes the operation boundary only when it is free, and
-// reports busy otherwise.
+// reports busy otherwise. It does not block to acquire, but the handle's finish
+// may apply a queued model install and wait out the selection barrier before it
+// returns.
 func (a *Agent) tryAcquireOperation() (*OperationHandle, bool) {
 	return a.operations.tryAcquire()
 }
