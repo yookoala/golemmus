@@ -392,19 +392,18 @@ func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Con
 	}
 
 	if database != nil {
-		opts = append(opts, agent.WithDB(database))
+		opts = append(opts,
+			agent.WithDB(database),
+			agent.WithModelPreferences(db.NewModelStore(database)),
+		)
 	}
 
 	// Create a new agent with the provided configuration and logger
 	a := agent.NewAgent(opts...)
 
-	// Load DB selection history logic
-	if database != nil {
-		lastSelection, _ := database.GetLastChoice("model")
-		if lastSelection != nil {
-			a.RestoreLastModel()
-		}
-	}
+	// Restore the last model selection from the preference store. An agent
+	// without a store, or without recorded history, keeps its configured model.
+	a.RestoreLastModel()
 	return a, firstMessage, nil
 }
 

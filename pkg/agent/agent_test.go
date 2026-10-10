@@ -522,7 +522,7 @@ func TestModelChoicePersistsOnlyAfterSuccessfulSwitch(t *testing.T) {
 		},
 	})
 	a := NewAgent(
-		WithDB(database),
+		WithModelPreferences(db.NewModelStore(database)),
 		WithAppConfig(&config.Config{
 			DefaultProvider: "managed",
 			Providers: map[string]provider.ProviderConfig{
@@ -533,12 +533,12 @@ func TestModelChoicePersistsOnlyAfterSuccessfulSwitch(t *testing.T) {
 	if err := a.switchActiveModel("managed", "new"); !errors.Is(err, switchFailure) {
 		t.Fatalf("switch error = %v, want %v", err, switchFailure)
 	}
-	choice, err := database.GetLastChoice("model")
+	selection, found, err := db.NewModelStore(database).LastSelection(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if choice != nil {
-		t.Fatalf("failed model switch was persisted: %+v", choice)
+	if found {
+		t.Fatalf("failed model switch was persisted: %+v", selection)
 	}
 }
 

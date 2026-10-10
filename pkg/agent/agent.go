@@ -16,6 +16,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
@@ -44,6 +45,7 @@ type Agent struct {
 	ctx              context.Context
 	appConfig        *config.Config
 	db               *db.DB
+	modelPreferences model.PreferenceStore
 	logger           *slog.Logger
 	sysPrompt        string
 	skills           tool.SkillInfos
@@ -372,6 +374,18 @@ func WithDB(database *db.DB) AgentOption {
 	}
 }
 
+// WithModelPreferences applies the store that persists the user's model
+// selections. It is injected independently of the agent's other storage
+// dependencies: an agent without a preference store still switches models, but
+// records no selection and restores none.
+func WithModelPreferences(store model.PreferenceStore) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with model preferences", "id", a.id)
+		a.modelPreferences = store
+		return nil
+	}
+}
+
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return func(a *Agent) error {
 		a.sessionDirectory = canonicalDirectory
@@ -589,7 +603,8 @@ func (a *Agent) ListAllModels() []ModelInfo {
 	appConfig := a.appConfig
 	activeProviderKey := a.activeProviderKey
 	activeModel := a.activeModel
-	database := a.db
+	preferences := a.modelPreferences
+	ctx := a.ctx
 	a.ioLock.RUnlock()
 	if appConfig == nil || len(appConfig.Providers) == 0 {
 		return nil
@@ -638,20 +653,17 @@ func (a *Agent) ListAllModels() []ModelInfo {
 		}
 	}
 
-	// Sort by Usage Count first (if DB is present), then Alphabetically
-	var usageCounts map[string]int
-	if database != nil {
-		usageCounts, _ = database.GetChoiceCounts("model")
+	// Sort by Usage Count first (if a preference store is present), then Alphabetically
+	var usageCounts map[model.Ref]int
+	if preferences != nil {
+		usageCounts, _ = preferences.UsageCounts(ctx)
 	}
 
 	sort.Slice(results, func(i, j int) bool {
 		// usage count sorting
 		if usageCounts != nil {
-			keyI := fmt.Sprintf("%s::%s", results[i].ProviderKey, results[i].ID)
-			keyJ := fmt.Sprintf("%s::%s", results[j].ProviderKey, results[j].ID)
-
-			countI := usageCounts[keyI]
-			countJ := usageCounts[keyJ]
+			countI := usageCounts[model.Ref{ProviderKey: results[i].ProviderKey, ID: results[i].ID}]
+			countJ := usageCounts[model.Ref{ProviderKey: results[j].ProviderKey, ID: results[j].ID}]
 
 			if countI != countJ {
 				return countI > countJ // descending
@@ -669,14 +681,21 @@ func (a *Agent) ListAllModels() []ModelInfo {
 }
 
 // RestoreLastModel loads the most recent model selected by the user.
-// Uses DB history if available, ignores error if the DB fails to read.
+// Uses the injected preference store if there is one, and ignores a read
+// failure or an empty history so the configured model stays active.
 func (a *Agent) RestoreLastModel() {
-	if a.db != nil {
-		lastSelection, err := a.db.GetLastChoice("model")
-		if err == nil && lastSelection != nil {
-			a.switchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
-		}
+	a.ioLock.RLock()
+	preferences := a.modelPreferences
+	ctx := a.ctx
+	a.ioLock.RUnlock()
+	if preferences == nil {
+		return
 	}
+	selection, found, err := preferences.LastSelection(ctx)
+	if err != nil || !found {
+		return
+	}
+	a.switchActiveModel(selection.Ref.ProviderKey, selection.Ref.ID)
 }
 
 // SwitchActiveModel changes the active configuration settings
@@ -767,8 +786,8 @@ func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 		previousUnloaded = true
 	}
 
-	if a.db != nil {
-		if err := a.db.RecordChoice("model", modelID, providerKey); err != nil {
+	if a.modelPreferences != nil {
+		if err := a.modelPreferences.Record(a.ctx, model.Ref{ProviderKey: providerKey, ID: modelID}); err != nil {
 			var rollbackErr error
 			if previousUnloaded {
 				rollbackErr = previousProviderType.LoadModel(a.activeProviderCfg, a.activeModel)
