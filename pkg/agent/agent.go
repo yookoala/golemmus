@@ -190,10 +190,20 @@ func DefaultTurnMonitorOptions() TurnMonitorOptions {
 	}
 }
 
+// validate reports whether the timings can drive a monitor. It is the single
+// rule for turn-monitor policy: the option refuses invalid values and the
+// composed definition reports them if they ever appear.
+func (o TurnMonitorOptions) validate() error {
+	if o.IdleWarningAfter <= 0 || o.PingDelayAfterIdle < 0 || o.MinimumPingInterval <= 0 {
+		return fmt.Errorf("invalid turn monitor timing options")
+	}
+	return nil
+}
+
 func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
 	return func(a *Agent) error {
-		if options.IdleWarningAfter <= 0 || options.PingDelayAfterIdle < 0 || options.MinimumPingInterval <= 0 {
-			return fmt.Errorf("invalid turn monitor timing options")
+		if err := options.validate(); err != nil {
+			return err
 		}
 		a.updateDefinition(func(definition *AgentDefinition) { definition.Monitor = options })
 		return nil
@@ -296,7 +306,9 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 	}
 }
 
-// WithLogger would apply a logger to an agent
+// WithLogger would apply a logger to an agent. A nil logger is refused in favor
+// of the process default, so an agent's dependencies never hold an
+// uninitialized logger.
 func WithLogger(logger *slog.Logger) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with logger", "id", a.id, "logger", logger)
@@ -586,9 +598,8 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	}
 
 	// Ensure some of the dependencies exists for agent to proper function.
-	if a.dependencies.Logger == nil {
-		a.dependencies.Logger = slog.Default()
-	}
+	// a.dependencies.Logger needs no fallback: NewAgent seeds the process default
+	// before any option runs, and WithLogger refuses to store nil.
 	if a.dependencies.Context == nil {
 		a.dependencies.Context = context.Background()
 	}
@@ -614,7 +625,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	for _, err := range a.definition.validate() {
 		a.dependencies.Logger.Error("Invalid agent definition", "error", err)
 	}
-	for _, err := range a.dependencies.validate() {
+	for _, err := range a.dependencies.validate(a.definition) {
 		a.dependencies.Logger.Error("Invalid agent dependencies", "error", err)
 	}
 	return
