@@ -159,7 +159,7 @@ func TestModelCommandSelectionContinuationRoundTrip(t *testing.T) {
 	defer unsubscribe()
 	firstEvents, unsubscribeFirst := a.Subscribe()
 	defer unsubscribeFirst()
-	a.handleUserCommand(&Request{ID: "selection-1", Command: &UserCommand{Name: CommandModel}})
+	a.commands.handleUserCommand(&Request{ID: "selection-1", Command: &UserCommand{Name: CommandModel}})
 	selectionEvent := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindSelection })
 	secondSelection := receiveEvent(t, firstEvents, func(event *Event) bool { return event.Kind == EventKindSelection })
 	selection := selectionEvent.Selection
@@ -182,7 +182,7 @@ func TestModelCommandSelectionContinuationRoundTrip(t *testing.T) {
 	if optionID == "" {
 		t.Fatal("model-b option was not offered")
 	}
-	a.handleUserCommand(&Request{
+	a.commands.handleUserCommand(&Request{
 		ID:   "selection-1",
 		Kind: RequestKindCommand,
 		Command: &UserCommand{
@@ -217,7 +217,7 @@ func TestModelContinuationRejectsWrongCorrelation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.handleUserCommand(&Request{ID: "different", Command: &UserCommand{
+	a.commands.handleUserCommand(&Request{ID: "different", Command: &UserCommand{
 		Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{Cancelled: true},
 	}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
@@ -236,7 +236,7 @@ func TestModelContinuationCancellationDoesNotSwitch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.handleUserCommand(&Request{ID: "cancelled-selection", Command: &UserCommand{
+	a.commands.handleUserCommand(&Request{ID: "cancelled-selection", Command: &UserCommand{
 		Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{Cancelled: true},
 	}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
@@ -261,7 +261,7 @@ func TestModelContinuationRevalidatesCurrentAvailability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.handleUserCommand(&Request{ID: "stale-selection", Command: &UserCommand{
+	a.commands.handleUserCommand(&Request{ID: "stale-selection", Command: &UserCommand{
 		Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: "stale-option"},
 	}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
@@ -286,7 +286,7 @@ func TestModelContinuationRejectsDisabledOption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.handleUserCommand(&Request{ID: "disabled-selection", Command: &UserCommand{
+	a.commands.handleUserCommand(&Request{ID: "disabled-selection", Command: &UserCommand{
 		Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: "disabled-option"},
 	}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
@@ -319,13 +319,13 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	defer unsubscribe()
 
 	issueList := func(requestID string) *SelectionRequest {
-		a.handleUserCommand(&Request{ID: requestID, Command: &UserCommand{Name: CommandSessions}})
+		a.commands.handleUserCommand(&Request{ID: requestID, Command: &UserCommand{Name: CommandSessions}})
 		return receiveEvent(t, events, func(event *Event) bool {
 			return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == requestID
 		}).Selection
 	}
 	list := issueList("list-direct-confirm")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	rejected := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == list.CommandID
 	})
@@ -337,15 +337,15 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 
 	list = issueList("list-request-delete")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
 	confirmation := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{Cancelled: true}}})
+	a.commands.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{Cancelled: true}}})
 	receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID && event.Command.Status == CommandStatusCanceled
 	})
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	replay := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
 	})
@@ -357,7 +357,7 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 
 	list = issueList("list-replaced-confirmation")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
 	confirmation = receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
@@ -365,7 +365,7 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 		t.Fatalf("confirmation does not identify its session: %+v", confirmation)
 	}
 	_ = issueList("replacement-list")
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	replaced := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
 	})
@@ -374,7 +374,7 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 
 	list = issueList("list-unknown-action")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "erase_everything"}}})
+	a.commands.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "erase_everything"}}})
 	unknownAction := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == list.CommandID
 	})
@@ -383,11 +383,11 @@ func TestSessionDeleteRequiresIssuedSingleUseConfirmation(t *testing.T) {
 	}
 
 	list = issueList("list-confirm-delete")
-	a.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: list.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: list.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "request_delete"}}})
 	confirmation = receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
-	a.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
+	a.commands.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: stored.ID, Action: "confirm_delete"}}})
 	deleted := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == confirmation.CommandID
 	})
@@ -428,7 +428,7 @@ func TestSessionCommandsKeepStartupDirectoryAfterWorkingDirectoryChange(t *testi
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
 	t.Chdir(other)
-	a.handleUserCommand(&Request{ID: "startup-list", Command: &UserCommand{Name: CommandSessions}})
+	a.commands.handleUserCommand(&Request{ID: "startup-list", Command: &UserCommand{Name: CommandSessions}})
 	selection := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil
 	}).Selection
@@ -497,7 +497,7 @@ func (fixture sessionCommandFixture) lease(id, directory, token string, ttl time
 
 func (fixture sessionCommandFixture) list(t *testing.T, correlation string) *SelectionRequest {
 	t.Helper()
-	fixture.client.handleUserCommand(&Request{ID: correlation, Command: &UserCommand{Name: CommandSessions}})
+	fixture.client.commands.handleUserCommand(&Request{ID: correlation, Command: &UserCommand{Name: CommandSessions}})
 	return receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == correlation
 	}).Selection
@@ -505,7 +505,7 @@ func (fixture sessionCommandFixture) list(t *testing.T, correlation string) *Sel
 
 func (fixture sessionCommandFixture) reply(t *testing.T, selection *SelectionRequest, result CommandUIResult) *CommandEvent {
 	t.Helper()
-	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &result}})
+	fixture.client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &result}})
 	return receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == selection.CommandID
 	}).Command
@@ -513,7 +513,7 @@ func (fixture sessionCommandFixture) reply(t *testing.T, selection *SelectionReq
 
 func (fixture sessionCommandFixture) requestDelete(t *testing.T, selection *SelectionRequest, id string) *SelectionRequest {
 	t.Helper()
-	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: id, Action: "request_delete"}}})
+	fixture.client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: id, Action: "request_delete"}}})
 	return receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 	}).Selection
@@ -602,7 +602,7 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	var handoff *SessionRestoreHandoff
 	go func() {
 		defer close(finished)
-		fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
+		fixture.client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
 	}()
 	t.Cleanup(func() {
 		_ = fixture.client.Exit()
@@ -660,7 +660,7 @@ func TestSessionRestoreHoldsOperationBoundaryAgainstMutations(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
 	target := fixture.create(t, fixture.directory, "restore target")
 	selection := fixture.list(t, "restore-versus-mutation")
-	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
+	fixture.client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
 	event := receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSession && event.SessionHandoff != nil
 	})
@@ -673,7 +673,7 @@ func TestSessionRestoreHoldsOperationBoundaryAgainstMutations(t *testing.T) {
 		held.finish()
 		t.Fatal("a mutation took the operation boundary held by a pending restore")
 	}
-	fixture.client.handleUserCommand(&Request{ID: "compact-during-restore", Command: &UserCommand{Name: CommandCompact}})
+	fixture.client.commands.handleUserCommand(&Request{ID: "compact-during-restore", Command: &UserCommand{Name: CommandCompact}})
 	rejected := receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "compact-during-restore"
 	}).Command
@@ -828,7 +828,7 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	}); err != nil {
 		t.Fatalf("register acquisition barrier: %v", err)
 	}
-	fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
+	fixture.client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
 	event := receiveEvent(t, fixture.events, func(event *Event) bool {
 		return event.Kind == EventKindSession && event.SessionHandoff != nil
 	})
@@ -1004,9 +1004,9 @@ func TestSessionSelectionRejectsSubstitutedAuthority(t *testing.T) {
 			case "directory_state":
 				continuation.State, err = json.Marshal(map[string]string{"directory": t.TempDir(), "action": "confirm_delete"})
 			case "pending_directory":
-				state := fixture.client.pendingSessionSelections[selection.CommandID]
+				state := fixture.client.commands.pendingSessionSelections[selection.CommandID]
 				state.Directory = t.TempDir()
-				fixture.client.pendingSessionSelections[selection.CommandID] = state
+				fixture.client.commands.pendingSessionSelections[selection.CommandID] = state
 			case "correlation":
 				continuation.Correlation = "substituted-correlation"
 			case "token":
@@ -1167,7 +1167,7 @@ func TestCompactCommandRejectsWhileOperationIsActive(t *testing.T) {
 	if !ok {
 		t.Fatal("failed to establish active operation")
 	}
-	a.handleUserCommand(&Request{ID: "compact-1", Command: &UserCommand{Name: CommandCompact}})
+	a.commands.handleUserCommand(&Request{ID: "compact-1", Command: &UserCommand{Name: CommandCompact}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" || event.End {
 		t.Fatalf("busy compaction event = %+v", event)
@@ -1183,8 +1183,8 @@ func TestPendingModelSwitchUsesLatestAcceptedSelection(t *testing.T) {
 	if !ok {
 		t.Fatal("failed to establish active operation")
 	}
-	a.queueModelSwitch("first", ModelInfo{ProviderKey: "provider-a", ID: "model-a"})
-	a.queueModelSwitch("second", ModelInfo{ProviderKey: "provider-b", ID: "model-b"})
+	a.commands.queueModelSwitch("first", ModelInfo{ProviderKey: "provider-a", ID: "model-a"})
+	a.commands.queueModelSwitch("second", ModelInfo{ProviderKey: "provider-b", ID: "model-b"})
 	turn.finish()
 	if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" {
 		t.Fatalf("latest pending switch did not win: %+v", state)
@@ -1198,11 +1198,11 @@ func TestFinalizedPickersApplyInAgentAcceptanceOrder(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	a.discoverModelsForCommand(&Request{ID: "older-picker", Command: &UserCommand{Name: CommandModel}})
+	a.commands.discoverModelsForCommand(&Request{ID: "older-picker", Command: &UserCommand{Name: CommandModel}})
 	older := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == "older-picker"
 	}).Selection
-	a.discoverModelsForCommand(&Request{ID: "newer-picker", Command: &UserCommand{Name: CommandModel}})
+	a.commands.discoverModelsForCommand(&Request{ID: "newer-picker", Command: &UserCommand{Name: CommandModel}})
 	newer := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == "newer-picker"
 	}).Selection
@@ -1215,7 +1215,7 @@ func TestFinalizedPickersApplyInAgentAcceptanceOrder(t *testing.T) {
 		return ""
 	}
 	submitSelection := func(selection *SelectionRequest, modelID string) {
-		a.handleUserCommand(&Request{
+		a.commands.handleUserCommand(&Request{
 			ID: selection.CommandID,
 			Command: &UserCommand{
 				Name: CommandModel, Continuation: selection.Continuation,
@@ -1258,7 +1258,7 @@ func TestAcceptedModelSelectionResolvesBeforeNextOperation(t *testing.T) {
 	if !ok {
 		t.Fatal("failed to establish active operation")
 	}
-	go a.runCommandLoop()
+	a.commands.start()
 	continuation, err := (CommandContinuation{
 		Version: CommandContinuationVersion, Command: CommandModel, Correlation: "selection-1",
 		State: json.RawMessage(`{"targets":[{"option_id":"next-option","Model":{"ProviderKey":"managed","ID":"next"}}]}`),
@@ -1349,13 +1349,13 @@ func TestExecutingModelSwitchIsNotInterruptedByNewSelection(t *testing.T) {
 	}))
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	a.queueModelSwitch("first", ModelInfo{ProviderKey: "managed", ID: "first"})
+	a.commands.queueModelSwitch("first", ModelInfo{ProviderKey: "managed", ID: "first"})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
 		t.Fatal("first switch did not begin")
 	}
-	a.queueModelSwitch("last", ModelInfo{ProviderKey: "managed", ID: "last"})
+	a.commands.queueModelSwitch("last", ModelInfo{ProviderKey: "managed", ID: "last"})
 	releaseLoad()
 	receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "first" && event.Command.Status == CommandStatusSucceeded
@@ -1370,7 +1370,7 @@ func TestExecutingModelSwitchIsNotInterruptedByNewSelection(t *testing.T) {
 
 func TestCommandIntakeAndDiscoveryWorkersAreBounded(t *testing.T) {
 	a := newCommandTestAgent()
-	for index := 0; index < cap(a.chCommands); index++ {
+	for index := 0; index < cap(a.commands.chCommands); index++ {
 		if err := a.Send(&Request{Kind: RequestKindCommand, Command: &UserCommand{Name: CommandModel}}); err != nil {
 			t.Fatalf("fill command intake at %d: %v", index, err)
 		}
@@ -1381,10 +1381,10 @@ func TestCommandIntakeAndDiscoveryWorkersAreBounded(t *testing.T) {
 
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	for index := 0; index < cap(a.commandWorkers); index++ {
-		a.commandWorkers <- struct{}{}
+	for index := 0; index < cap(a.commands.commandWorkers); index++ {
+		a.commands.commandWorkers <- struct{}{}
 	}
-	a.startModelDiscovery(&Request{ID: "discovery-overflow", Command: &UserCommand{Name: CommandModel}})
+	a.commands.startModelDiscovery(&Request{ID: "discovery-overflow", Command: &UserCommand{Name: CommandModel}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" {
 		t.Fatalf("full discovery worker pool response = %+v", event.Command)
@@ -1423,7 +1423,7 @@ func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
 	}, 3)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	a.handleUserCommand(&Request{ID: "compact-cancel", Command: &UserCommand{Name: CommandCompact}})
+	a.commands.handleUserCommand(&Request{ID: "compact-cancel", Command: &UserCommand{Name: CommandCompact}})
 	select {
 	case <-compactor.started:
 	case <-time.After(time.Second):
@@ -1468,13 +1468,13 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 	}, 3)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	a.handleUserCommand(&Request{ID: "compact-safe-point", Command: &UserCommand{Name: CommandCompact}})
+	a.commands.handleUserCommand(&Request{ID: "compact-safe-point", Command: &UserCommand{Name: CommandCompact}})
 	select {
 	case <-compactor.started:
 	case <-time.After(time.Second):
 		t.Fatal("compaction did not start")
 	}
-	a.handleUserCommand(&Request{
+	a.commands.handleUserCommand(&Request{
 		ID: "model-after-compact", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-b", "model-b"}},
 	})
 	receiveEvent(t, events, func(event *Event) bool {

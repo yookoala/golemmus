@@ -38,7 +38,7 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.compactConversation(operation, a.emitter("", ""))
+		a.commands.runCompaction(operation, a.emitter("", ""))
 		operation.finish()
 	}()
 	var events []*Event
@@ -144,7 +144,7 @@ func TestAgentCompactionCommitRejectsAConversationThatMovedOn(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.compactConversation(operation, a.emitter("", ""))
+		a.commands.runCompaction(operation, a.emitter("", ""))
 		operation.finish()
 	}()
 	select {

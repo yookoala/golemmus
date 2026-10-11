@@ -52,19 +52,12 @@ type Agent struct {
 	// here.
 	models *ModelController
 
-	// channels for communication between the agent and its caller (user or other agent).
-
-	// chRequests is the channel for receiving input messages from the caller.
-	chRequests               chan *Request
-	chCommands               chan *Request
-	commandWorkers           chan struct{}
-	modelSelectionMu         sync.Mutex
-	modelSelectionDispatchMu sync.Mutex
-	modelSelectionOrder      uint64
-	nextModelSelectionOrder  uint64
-	modelSelectionResults    map[uint64]modelSelectionCompletion
-	sessionSelectionMu       sync.Mutex
-	pendingSessionSelections map[string]sessionSelectionState
+	// channels for communication between the agent and its caller (user or other
+	// agent). The command intake, the command workers, model-selection ordering
+	// and completion, and session-selection state are not here: the command
+	// dispatcher owns them and everything that mutates them.
+	chRequests chan *Request
+	commands   *CommandDispatcher
 
 	// events is the hub that owns subscriber registration, delivery queues,
 	// ordered dispatch, and closure. The agent keeps no subscriber maps or
@@ -102,14 +95,14 @@ type Agent struct {
 	// the intake hands it, never through a pointer back to the agent.
 	turns *TurnRunner
 
-	// compactions is the compaction orchestrator the compact command facade runs
-	// on. It owns the snapshot, segment, summarize, validate, and
-	// compare-and-replace sequence of one compaction run. Like the runner, it
-	// reaches the agent's resources only as the values and seams the facade
-	// hands it: the history owner, the committed model snapshot, the monitor
-	// timings, and the scoped emitter. It holds no pointer back to the agent,
-	// acquires no operation boundary of its own, and touches no storage or UI
-	// state.
+	// compactions is the compaction orchestrator the command dispatcher's compact
+	// handler runs each /compact run on. It owns the snapshot, segment, summarize,
+	// validate, and compare-and-replace sequence of one compaction run. Like the
+	// runner, it reaches the agent's resources only as the values and seams the
+	// handler hands it: the history owner, the committed model snapshot, the
+	// monitor timings, and the scoped emitter. It holds no pointer back to the
+	// agent, acquires no operation boundary of its own, and touches no storage or
+	// UI state.
 	compactions *CompactionService
 }
 
@@ -356,17 +349,12 @@ const (
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:                       uuid.New(),
-		definition:               defaultAgentDefinition(),
-		dependencies:             agentDependencies{Logger: slog.Default()},
-		history:                  newConversationHistory(),
-		chRequests:               make(chan *Request),
-		chCommands:               make(chan *Request, 32),
-		commandWorkers:           make(chan struct{}, 4),
-		nextModelSelectionOrder:  1,
-		modelSelectionResults:    make(map[uint64]modelSelectionCompletion),
-		pendingSessionSelections: make(map[string]sessionSelectionState),
-		chDone:                   make(chan int),
+		id:           uuid.New(),
+		definition:   defaultAgentDefinition(),
+		dependencies: agentDependencies{Logger: slog.Default()},
+		history:      newConversationHistory(),
+		chRequests:   make(chan *Request),
+		chDone:       make(chan int),
 	}
 
 	// Apply the provided configurations to the agent. The safe default logger is
@@ -421,10 +409,9 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		logger:      a.dependencies.Logger,
 	})
 	a.initializeActiveModel()
-	// The operation controller owns per-agent scheduling, and its handles derive
-	// from the agent's resolved root context. Model-install work runs through the
-	// agent's executor, never under the controller lock.
-	a.operations = newOperationController(a.dependencies.Context, a.applyModelSwitch)
+	// The canonical session directory is resolved before the dispatcher is
+	// composed, because the dispatcher receives it as an injected value: it owns no
+	// working directory of its own and resolves none.
 	if a.dependencies.Sessions != nil && a.dependencies.SessionDirectory == "" {
 		directory, err := session.CanonicalDirectory(".")
 		if err != nil {
@@ -433,6 +420,15 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			a.dependencies.SessionDirectory = directory
 		}
 	}
+	// The operation controller owns per-agent scheduling, and its handles derive
+	// from the agent's resolved root context. Model-install work runs through the
+	// command dispatcher's executor, never under the controller lock. The
+	// dispatcher is composed with the controller it serves, so the closure defers
+	// the executor lookup until both owners exist: that is the agent's own wiring,
+	// not a service locator, and nothing else reaches either owner through it.
+	a.operations = newOperationController(a.dependencies.Context, func(pending *pendingModelSwitch) {
+		a.commands.applyModelSwitch(pending)
+	})
 	if a.dependencies.Tools == nil {
 		if a.definition.ToolPolicy.SkillTools {
 			a.dependencies.Tools = tool.NewRegistry(tool.AllToolsWithSkills(a.definition.Skills)...)
@@ -457,6 +453,28 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	// by the compact command facade, so the service holds no agent state and no
 	// pointer back to the agent.
 	a.compactions = newCompactionService(a.monitor, a.dependencies.Compactor, a.dependencies.Logger)
+
+	// The command dispatcher is composed last, from the resolved owners it runs
+	// on: the operation controller, the model controller, the compaction service,
+	// the history owner, the session store and its canonical directory, the root
+	// context, and the agent's resolved logger. Its two seams into the agent are
+	// the narrowest ones it needs: the standalone/operation event publication it
+	// produces, and the restore preparation one resume action needs. It holds no
+	// Agent pointer, no database, and no UI state, and every command-only field of
+	// the agent now lives in it.
+	a.commands = newCommandDispatcher(commandDispatcherDeps{
+		operations:    a.operations,
+		models:        a.models,
+		compactions:   a.compactions,
+		history:       a.history,
+		monitorPolicy: func() TurnMonitorOptions { return a.policy().Monitor },
+		sessions:      a.dependencies.Sessions,
+		directory:     a.dependencies.SessionDirectory,
+		restore:       a,
+		events:        a,
+		root:          a.dependencies.Context,
+		logger:        a.dependencies.Logger,
+	})
 
 	// Report every problem with the composed configuration before the caller can
 	// start a goroutine with it. Each reported value keeps the safe default the
@@ -634,7 +652,7 @@ func (a *Agent) Run() {
 
 	// Start fresh only when restoration has not already supplied a history.
 	a.InitializeHistory()
-	go a.runCommandLoop()
+	a.commands.start()
 
 	// The intake loop: take one request, take the operation boundary it needs, and
 	// hand the turn to the runner. Responses reach the user through the event hub,
@@ -643,12 +661,12 @@ func (a *Agent) Run() {
 		select {
 		case <-a.chDone:
 			// Stop has been requested; report cleanup-complete before returning.
-			a.operations.awaitIdle()
+			a.awaitCleanup()
 			return
 		case i := <-a.chRequests:
 			operation, err := a.acquireOperation(a.dependencies.Context)
 			if err != nil {
-				a.operations.awaitIdle()
+				a.awaitCleanup()
 				return
 			}
 			turnID := i.TurnID
@@ -710,21 +728,14 @@ func (a *Agent) turnInput(turnID string) TurnInput {
 	}
 }
 
-// compactConversation forwards one compaction run to the agent's compaction
-// service. It is the compact command's facade until child 014 migrates command
-// dispatch: the command handler still acquires the operation boundary and
-// builds the scoped emitter, and this method hands the run the history owner,
-// the committed model snapshot read while the boundary is held, and the
-// definition's monitor timings. The orchestration itself, the progress and
-// terminal emission, the compactor selection, and the compare-and-replace live
-// in CompactionService.
-func (a *Agent) compactConversation(operation *OperationHandle, emitter EventEmitter) {
-	a.compactions.Compact(operation.Context(), CompactionRequest{
-		History: a.history,
-		Model:   a.models.runtimeSnapshot(),
-		Monitor: a.policy().Monitor,
-		Emitter: emitter,
-	})
+// awaitCleanup reports that the agent's own work has finished: the operation
+// controller has no active operation, no pending model install, and no
+// outstanding selection reservation, and the command dispatcher has joined the
+// command loop and the command workers it started. It needs no UI and no event
+// consumer; each owner reports its own completion.
+func (a *Agent) awaitCleanup() {
+	a.operations.awaitIdle()
+	a.commands.awaitWorkers()
 }
 
 // Receive waits for a message from the agent.
@@ -757,23 +768,16 @@ func (a *Agent) Subscribe() (<-chan *Event, func()) {
 	})
 }
 
-// Send sends a message to the agent.
+// Send sends a message to the agent. It is the facade over the two intakes: a
+// typed command goes to the command dispatcher, which reserves a model-selection
+// barrier for a finalized picker reply before it enqueues, and a user prompt goes
+// to the request intake that runs turns.
 func (a *Agent) Send(req *Request) error {
 	if req == nil {
 		return fmt.Errorf("request cannot be nil")
 	}
 	if req.Kind == RequestKindCommand {
-		if isFinalizedModelSelection(req) {
-			return a.sendFinalizedModelSelection(req)
-		}
-		select {
-		case <-a.chDone:
-			return fmt.Errorf("agent is done")
-		case a.chCommands <- req:
-			return nil
-		default:
-			return fmt.Errorf("agent command intake is busy")
-		}
+		return a.commands.send(req)
 	}
 	select {
 	case <-a.chDone:
@@ -787,10 +791,11 @@ func (a *Agent) Send(req *Request) error {
 // and closes the event hub. It is idempotent: the hub closes its subscribers
 // exactly once and later subscribes return closed channels. Exit reports the stop
 // request; it does not wait for the active operation to clean up, which Run
-// reports through the controller's idle signal.
+// reports through the controller's idle signal and the dispatcher's worker join.
 func (a *Agent) Exit() error {
 	a.exitOnce.Do(func() {
 		a.operations.requestStop()
+		a.commands.requestStop()
 		close(a.chDone)
 		a.events.close()
 	})

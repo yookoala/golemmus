@@ -59,7 +59,17 @@ func (a *Agent) emitter(turnID, generationID string) EventEmitter {
 	}
 }
 
-// emitStandaloneEvent publishes an event that belongs to no active turn.
+// emitStandaloneEvent publishes an event that belongs to no active turn. It is
+// also the command dispatcher's whole view of event delivery: the commandEventSink
+// seam is this method and operationEmitter, and nothing else.
 func (a *Agent) emitStandaloneEvent(event *Event) {
 	a.emitter("", "").emit(event)
+}
+
+// operationEmitter binds one command operation's turn attribution to the hub. The
+// compact command runs its one terminal and progress events on such an emitter, so
+// a command's turn events carry the command's own correlation and never an
+// unrelated active turn.
+func (a *Agent) operationEmitter(turnID string) EventEmitter {
+	return a.emitter(turnID, "")
 }

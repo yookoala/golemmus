@@ -766,7 +766,7 @@ func TestAgentInstallsModelsThroughTheInjectedLifecycle(t *testing.T) {
 	assertCalls(t, lifecycle, []string{"load:new", "unload:old"}, "the agent installs through the injected seam")
 	assertModelState(t, a.ActiveModelState(), "managed", "new", "after a switch through the injected seam")
 
-	a.queueModelSwitch("queued", ModelInfo{ProviderKey: "plain", ID: "plain-model"})
+	a.commands.queueModelSwitch("queued", ModelInfo{ProviderKey: "plain", ID: "plain-model"})
 	receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil &&
 			event.Command.RequestID == "queued" && event.Command.Status == CommandStatusSucceeded
