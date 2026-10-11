@@ -48,6 +48,9 @@ type TurnRunner struct {
 // the generation factory, and the logger are the resolved values the agent runs
 // on; a caller that wants a different generation seam builds a runner of its own.
 func newTurnRunner(monitor *ActivityMonitor, generate ContentGeneratorFactory, logger *slog.Logger) *TurnRunner {
+	if monitor == nil {
+		panic("agent: newTurnRunner requires an activity monitor")
+	}
 	if generate == nil {
 		panic("agent: newTurnRunner requires a content generator factory")
 	}
