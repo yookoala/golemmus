@@ -282,8 +282,9 @@ func WithModelPreferences(store model.PreferenceStore) AgentOption {
 // WithModelDiscovery applies the discovery seam the model catalog asks about
 // providers that have no hardcoded model list. It is injected independently so
 // several agents can share one discovery path, and so a test can replace it
-// without registering a provider type. NewAgent falls back to the existing
-// provider registry.
+// without registering a provider type. Passing nil does not disable discovery:
+// NewAgent replaces a nil seam with the default provider registry, so nil means
+// "use the default", and an agent always has a seam.
 func WithModelDiscovery(discovery ModelDiscovery) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with model discovery", "id", a.id)

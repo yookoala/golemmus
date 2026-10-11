@@ -84,6 +84,20 @@ func assertModelOrder(t *testing.T, got []ModelInfo, want []string, purpose stri
 	}
 }
 
+// receiveQuietly reports the event that arrives within a short grace period, or
+// nil when the agent stays quiet.
+func receiveQuietly(t *testing.T, events <-chan *Event) *Event {
+	t.Helper()
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case event := <-events:
+		return event
+	case <-timer.C:
+		return nil
+	}
+}
+
 // catalogCancellationConfig adds a third provider after the discovered one, so
 // a cancellation during discovery has a provider that must not be queried.
 func catalogCancellationConfig() *config.Config {
@@ -173,6 +187,20 @@ func TestModelCatalogNilConfigListsNoModels(t *testing.T) {
 	if got != nil {
 		t.Fatalf("model list = %v, want nil without a configuration", modelKeys(got))
 	}
+}
+
+func TestModelCatalogWithoutADiscoverySeamReportsConfiguredListsAndFallbacks(t *testing.T) {
+	// Documented shape: a catalog composed without a seam asks no provider and
+	// answers from configured lists plus configured fallbacks. Only building a
+	// catalog directly can produce that shape; NewAgent always fills the
+	// default registry, so an agent never has a nil seam.
+	catalog := newModelCatalog(catalogTestConfig(), nil, nil)
+	got, err := catalog.List(context.Background(), model.Ref{ProviderKey: "provider-b", ID: "model-b"})
+	if err != nil {
+		t.Fatalf("list without a seam: %v", err)
+	}
+	want := []string{"provider-a/model-a1", "provider-a/model-a2", "provider-b/model-b"}
+	assertModelOrder(t, got, want, "the configured list and the configured fallback")
 }
 
 func TestModelCatalogRanksUsageDescendingThenAlphabeticalTieBreakers(t *testing.T) {
@@ -301,7 +329,10 @@ func TestModelCatalogActiveProjectionDoesNotLeakBetweenCallers(t *testing.T) {
 func TestModelCatalogListingNeverLoadsUnloadsOrRecords(t *testing.T) {
 	var mu sync.Mutex
 	var operations []string
-	provider.Index.Register(&MockProvider{
+	// A registry of the test's own: the catalog reaches providers only through
+	// the seam it was given, and this test needs no process-global registration.
+	index := provider.NewProviderTypeIndex()
+	index.Register(&MockProvider{
 		id: "catalog-lifecycle",
 		modelsFunc: func(*provider.ProviderConfig) ([]string, error) {
 			mu.Lock()
@@ -329,7 +360,7 @@ func TestModelCatalogListingNeverLoadsUnloadsOrRecords(t *testing.T) {
 			"managed": {Name: "Managed", Type: "catalog-lifecycle", Model: "served", ModelSelfManagement: true},
 		},
 	}
-	catalog := newModelCatalog(appConfig, newProviderTypeDiscovery(provider.Index), store)
+	catalog := newModelCatalog(appConfig, newProviderTypeDiscovery(index), store)
 
 	for _, identity := range []model.Ref{{ProviderKey: "managed", ID: "served"}, {}} {
 		if _, err := catalog.List(context.Background(), identity); err != nil {
@@ -365,6 +396,66 @@ func TestModelCatalogListingIsStableAgainstConfigEditsDuringDiscovery(t *testing
 	}
 	want := []string{"provider-a/model-a1", "provider-a/model-a2", "provider-b/model-b1", "provider-b/model-b2"}
 	assertModelOrder(t, got, want, "the snapshot taken before the edits")
+}
+
+func TestModelCatalogSnapshotIsolatesProvidersNotYetVisitedFromConfigEdits(t *testing.T) {
+	// The defensive copy has to cover the providers a listing has not reached
+	// yet: editing a hardcoded model list in place, through the slice the
+	// caller still owns, must not change what the same listing reports.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	appConfig := &config.Config{
+		DefaultProvider: "provider-a",
+		Providers: map[string]provider.ProviderConfig{
+			"provider-a": {Name: "Provider A", Type: "catalog-type-b", Model: "model-a"},
+			"provider-b": {Name: "Provider B", Model: "model-b1", Models: []string{"model-b1", "model-b2"}},
+		},
+	}
+	discovery := newCatalogTestDiscovery()
+	discovery.onCall = func(cfg provider.ProviderConfig, callIndex int) {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	catalog := newModelCatalog(appConfig, discovery, nil)
+
+	type outcome struct {
+		models []ModelInfo
+		err    error
+	}
+	listed := make(chan outcome, 1)
+	go func() {
+		models, err := catalog.List(context.Background(), model.Ref{})
+		listed <- outcome{models, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the provider query never started")
+	}
+
+	// provider-b has not been visited yet. Its configured list is edited in
+	// place through the slice the caller still owns, its whole entry is
+	// replaced, and a provider is added, all while the earlier provider's query
+	// is still open.
+	appConfig.Providers["provider-b"].Models[0] = "model-b-edited"
+	replaced := appConfig.Providers["provider-b"]
+	replaced.Model = "model-b-replaced"
+	appConfig.Providers["provider-b"] = replaced
+	appConfig.Providers["provider-c"] = provider.ProviderConfig{Name: "Provider C", Model: "model-c", Models: []string{"model-c"}}
+	close(release)
+
+	var result outcome
+	select {
+	case result = <-listed:
+	case <-time.After(time.Second):
+		t.Fatal("the listing never completed after the query was released")
+	}
+	if result.err != nil {
+		t.Fatalf("list with a blocked provider: %v", result.err)
+	}
+	want := []string{"provider-a/model-b1", "provider-a/model-b2", "provider-b/model-b1", "provider-b/model-b2"}
+	assertModelOrder(t, result.models, want, "the snapshot taken before the edits")
 }
 
 func TestModelCatalogAlreadyCanceledListingQueriesNoProvider(t *testing.T) {
@@ -802,5 +893,86 @@ func TestModelCommandDiscoveryUsesTheCatalogAndRecordsNoSelection(t *testing.T) 
 	}
 	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a1" {
 		t.Fatalf("model discovery changed active state: %+v", state)
+	}
+}
+
+func TestModelCommandDiscoveryOnCanceledContextReportsCancellation(t *testing.T) {
+	// Labeled behavior change, pinned: a listing whose context is canceled no
+	// longer answers a /model command with a picker built from whatever the
+	// providers had answered. Both the picker form and the two-argument form
+	// report the cancellation, and neither switches or records anything.
+	ctx, cancel := context.WithCancel(context.Background())
+	a := NewAgent(
+		WithAppConfig(catalogTestConfig()),
+		WithModelDiscovery(newCatalogTestDiscovery()),
+		WithContext(ctx),
+	)
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	cancel()
+
+	requests := []*Request{
+		{ID: "canceled-picker", Command: &UserCommand{Name: CommandModel}},
+		{ID: "canceled-arguments", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-a", "model-a1"}}},
+	}
+	for _, request := range requests {
+		a.handleUserCommand(request)
+		event := receiveEvent(t, events, func(event *Event) bool {
+			return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == request.ID
+		})
+		if event.Command.Status != CommandStatusCanceled || event.Command.Code != "discovery_canceled" {
+			t.Fatalf("canceled %s response = %+v, want canceled with discovery_canceled", request.ID, event.Command)
+		}
+	}
+	if extra := receiveQuietly(t, events); extra != nil && extra.Kind == EventKindSelection {
+		t.Fatalf("a canceled discovery still offered a selection: %+v", extra.Selection)
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a1" {
+		t.Fatalf("canceled discovery changed active state: %+v", state)
+	}
+}
+
+func TestModelSelectionValidationOnCanceledContextRefusesTheCandidate(t *testing.T) {
+	// Labeled behavior change, pinned: the finalized-selection check now runs
+	// through the catalog, so a canceled listing cannot confirm availability.
+	// The context-blind listing this replaced would have accepted the same
+	// candidate after the cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	a := NewAgent(
+		WithAppConfig(catalogTestConfig()),
+		WithModelDiscovery(newCatalogTestDiscovery()),
+		WithContext(ctx),
+	)
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+
+	state, err := json.Marshal(modelSelectionState{Targets: []modelSelectionTarget{{
+		OptionID: "option", Model: ModelInfo{ProviderKey: "provider-a", ID: "model-a2"},
+	}}})
+	if err != nil {
+		t.Fatalf("encode selection state: %v", err)
+	}
+	continuation, err := (CommandContinuation{
+		Version: CommandContinuationVersion, Command: CommandModel, Correlation: "canceled-validation", State: state,
+	}).Marshal()
+	if err != nil {
+		t.Fatalf("encode continuation: %v", err)
+	}
+
+	cancel()
+	a.handleUserCommand(&Request{
+		ID: "canceled-validation", Kind: RequestKindCommand,
+		Command: &UserCommand{Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: "option"}},
+	})
+	event := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "canceled-validation"
+	})
+	if event.Command.Status != CommandStatusRejected || event.Command.Code != "model_unavailable" {
+		t.Fatalf("canceled validation response = %+v, want rejection with model_unavailable", event.Command)
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a1" {
+		t.Fatalf("canceled validation changed active state: %+v", state)
 	}
 }
