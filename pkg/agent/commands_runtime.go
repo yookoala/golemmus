@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
@@ -396,8 +397,8 @@ func (a *Agent) startModelSelection(request *Request, state modelSelectionState,
 				a.completeModelSelection(request, nil, CommandStatusRejected, "disabled_option", "selected model option is disabled")
 				return
 			}
-			model := target.Model
-			selected = &model
+			chosen := target.Model
+			selected = &chosen
 			break
 		}
 	}
@@ -420,11 +421,13 @@ func (a *Agent) startModelSelection(request *Request, state modelSelectionState,
 			if a.isShuttingDown() {
 				return
 			}
-			for _, available := range a.ListAllModels() {
-				if available.ProviderKey == selected.ProviderKey && available.ID == selected.ID {
-					a.completeModelSelection(request, &available, CommandStatusAccepted, "", "")
-					return
-				}
+			// Availability is the catalog's rule, the same one the picker was
+			// built from. Validation is a query: it writes no active-model
+			// state and records no selection.
+			catalog, ctx, _ := a.modelQuery()
+			if available, ok := catalog.Allows(ctx, model.Ref{ProviderKey: selected.ProviderKey, ID: selected.ID}); ok {
+				a.completeModelSelection(request, &available, CommandStatusAccepted, "", "")
+				return
 			}
 			a.completeModelSelection(request, nil, CommandStatusRejected, "model_unavailable", "selected model is no longer available")
 		}()
@@ -437,15 +440,20 @@ func (a *Agent) discoverModelsForCommand(request *Request) {
 	if a.isShuttingDown() {
 		return
 	}
-	models := a.ListAllModels()
+	catalog, ctx, active := a.modelQuery()
+	models, err := catalog.List(ctx, active)
 	if a.isShuttingDown() {
+		return
+	}
+	if err != nil {
+		a.rejectModelSelection(request, CommandStatusCanceled, "discovery_canceled", "model discovery was canceled")
 		return
 	}
 	if len(request.Command.Arguments) == 2 {
 		providerKey, modelID := request.Command.Arguments[0], request.Command.Arguments[1]
-		for _, model := range models {
-			if model.ProviderKey == providerKey && model.ID == modelID {
-				a.completeModelSelection(request, &model, CommandStatusAccepted, "", "")
+		for _, info := range models {
+			if info.ProviderKey == providerKey && info.ID == modelID {
+				a.completeModelSelection(request, &info, CommandStatusAccepted, "", "")
 				return
 			}
 		}
@@ -458,14 +466,14 @@ func (a *Agent) discoverModelsForCommand(request *Request) {
 	}
 	state := modelSelectionState{Targets: make([]modelSelectionTarget, 0, len(models))}
 	options := make([]SelectionOption, 0, len(models))
-	for _, model := range models {
+	for _, info := range models {
 		optionID := uuid.NewString()
-		state.Targets = append(state.Targets, modelSelectionTarget{OptionID: optionID, Model: model})
+		state.Targets = append(state.Targets, modelSelectionTarget{OptionID: optionID, Model: info})
 		options = append(options, SelectionOption{
 			ID:          optionID,
-			Label:       model.ID,
-			Description: model.ProviderName,
-			Selected:    model.IsActive,
+			Label:       info.ID,
+			Description: info.ProviderName,
+			Selected:    info.IsActive,
 		})
 	}
 	stateJSON, err := json.Marshal(state)

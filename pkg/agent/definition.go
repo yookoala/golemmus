@@ -144,6 +144,11 @@ type agentDependencies struct {
 	// ModelPreferences persists the user's model selections.
 	ModelPreferences model.PreferenceStore
 
+	// ModelDiscovery is the seam the model catalog uses to ask a provider what
+	// models it offers. NewAgent defaults it to the existing provider registry,
+	// and it may be shared by several agents.
+	ModelDiscovery ModelDiscovery
+
 	// Tools is the instantiated registry the agent may execute.
 	Tools *tool.Registry
 
