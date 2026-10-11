@@ -294,6 +294,13 @@ func TestProjectorEndClosesAllTurnGenerations(t *testing.T) {
 			t.Fatalf("open generation must close with the turn outcome: %+v", generation)
 		}
 	}
+	// Whitebox: the End handler must also close the projector's own
+	// open-generation map entries, not only the transcript's cascade.
+	for key, open := range projector.generations {
+		if key.turnID == "turn-1" && open {
+			t.Fatalf("End must clear the projector's open-generation map entry: %+v", key)
+		}
+	}
 }
 
 func TestProjectorStreamIsolationAcrossInterleavedFixtures(t *testing.T) {
@@ -500,5 +507,220 @@ func TestProjectorSubscribeDeliversSnapshotCopies(t *testing.T) {
 	last := received[len(received)-1]
 	if len(last.Items) != 1 || string(last.Items[0].ID) != "user:turn-1" {
 		t.Fatalf("subscription snapshot mismatch: %+v", last.Items)
+	}
+}
+
+func TestProjectorRestoreContinuesRunningTurn(t *testing.T) {
+	build := func() *TranscriptProjector {
+		projector := NewTranscriptProjector()
+		if err := projector.AppendInput(submittedFact("turn-1", "user-1", "question")); err != nil {
+			t.Fatalf("append prompt: %v", err)
+		}
+		events := []*event.Event{
+			{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: event.GenerationStateStarted},
+			{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeReasoning, Phase: event.TurnPhaseStreamingReasoning, Content: "thinking"},
+			{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeText, Phase: event.TurnPhaseStreamingText, Content: "partial answer"},
+			{TurnID: "turn-1", GenerationID: "gen-1", ToolCall: &event.ToolCallEvent{CallID: "call-1", Name: "read_file", Arguments: `{"path":"a"}`, State: event.ToolCallStateStarted}},
+		}
+		for _, e := range events {
+			if err := projector.AppendEvent(e); err != nil {
+				t.Fatalf("append event: %v", err)
+			}
+		}
+		return projector
+	}
+	uninterrupted := build()
+	mid := uninterrupted.Snapshot()
+	restored, err := RestoreTranscriptProjector(mid)
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	// Whitebox: restore must rebuild every semantic map from the open work.
+	if !restored.openTurns["turn-1"] {
+		t.Fatalf("restore must reopen the saved running turn")
+	}
+	if !restored.generations[generationKey{turnID: "turn-1", generationID: "gen-1"}] {
+		t.Fatalf("restore must reopen the saved running generation")
+	}
+	if _, ok := restored.toolItems[toolKey{turnID: "turn-1", generationID: "gen-1", callID: "call-1"}]; !ok {
+		t.Fatalf("restore must rebuild the open tool-call map")
+	}
+	group := runGroup{turnID: "turn-1", generationID: "gen-1"}
+	if _, ok := restored.textRuns[runKey{group: group, kind: KindAssistantText}]; !ok {
+		t.Fatalf("restore must rebuild the open assistant text run")
+	}
+	if _, ok := restored.textRuns[runKey{group: group, kind: KindReasoning}]; !ok {
+		t.Fatalf("restore must rebuild the open reasoning run")
+	}
+	if restored.lastRunKind[group] != KindAssistantText {
+		t.Fatalf("restore must rebuild the last-run kind: %v", restored.lastRunKind[group])
+	}
+	continuation := []*event.Event{
+		{TurnID: "turn-1", GenerationID: "gen-1", ToolCall: &event.ToolCallEvent{CallID: "call-1", Name: "read_file", Result: "contents", State: event.ToolCallStateSucceeded}},
+		{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeText, Phase: event.TurnPhaseStreamingText, Content: " continued"},
+		{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: event.GenerationStateSucceeded},
+	}
+	for _, projector := range []*TranscriptProjector{uninterrupted, restored} {
+		for _, e := range continuation {
+			if err := projector.AppendEvent(e); err != nil {
+				t.Fatalf("continuation event: %v", err)
+			}
+		}
+		if err := projector.AppendInput(InputFact{Status: InputRejected, TurnID: "turn-1", Text: "late failure"}); err != nil {
+			t.Fatalf("rejected continuation on the open turn: %v", err)
+		}
+	}
+	if !reflect.DeepEqual(uninterrupted.Snapshot(), restored.Snapshot()) {
+		t.Fatalf("restored continuation must match the uninterrupted one exactly:\nuninterrupted=%+v\nrestored=%+v", uninterrupted.Snapshot(), restored.Snapshot())
+	}
+}
+
+func TestProjectorRestoreAdvancesPastGenerationIDs(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "turn-1")
+	events := []*event.Event{
+		{TurnID: "turn-1", GenerationID: "generation-9", GenerationState: event.GenerationStateStarted},
+		{TurnID: "turn-1", GenerationID: "generation-9", GenerationState: event.GenerationStateSucceeded},
+		{TurnID: "turn-1", Phase: event.TurnPhaseCompleted, End: true},
+	}
+	for _, e := range events {
+		if err := projector.AppendEvent(e); err != nil {
+			t.Fatalf("append event: %v", err)
+		}
+	}
+	restored, err := RestoreTranscriptProjector(projector.Snapshot())
+	if err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if restored.nextID != 9 {
+		t.Fatalf("restore must advance the ID sequence past saved generation IDs: %d", restored.nextID)
+	}
+	if err := restored.AppendInput(InputFact{Status: InputSubmitted, Text: "next question"}); err != nil {
+		t.Fatalf("append after restore: %v", err)
+	}
+	snapshot := restored.Snapshot()
+	if len(snapshot.Turns) != 2 || string(snapshot.Turns[1].ID) != "turn-10" {
+		t.Fatalf("generated IDs must continue past the saved generation-9: %+v", snapshot.Turns)
+	}
+	if len(snapshot.Items) != 2 || string(snapshot.Items[1].ID) != "user-11" {
+		t.Fatalf("generated item IDs must continue past the saved IDs: %+v", snapshot.Items)
+	}
+}
+
+func TestProjectorEmptyStreamingContentSkipped(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "turn-1")
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: event.GenerationStateStarted}); err != nil {
+		t.Fatalf("start generation: %v", err)
+	}
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeText, Phase: event.TurnPhaseStreamingText, Content: ""}); err != nil {
+		t.Fatalf("empty streaming text: %v", err)
+	}
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeReasoning, Phase: event.TurnPhaseStreamingReasoning, Content: ""}); err != nil {
+		t.Fatalf("empty streaming reasoning: %v", err)
+	}
+	snapshot := projector.Snapshot()
+	if len(snapshot.Items) != 1 || snapshot.Items[0].ID != "user:turn-1" {
+		t.Fatalf("empty streaming content must not open an item: %+v", snapshot.Items)
+	}
+}
+
+func TestProjectorDuplicateGenerationStartErrorText(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "turn-1")
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: event.GenerationStateStarted}); err != nil {
+		t.Fatalf("first generation start: %v", err)
+	}
+	err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: event.GenerationStateStarted})
+	if err == nil || err.Error() != `generation "gen-1" already started for turn "turn-1"` {
+		t.Fatalf("duplicate generation start must report the pinned error text: %v", err)
+	}
+}
+
+func TestProjectorKindSwitchBackStartsNewTextRun(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "turn-1")
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: event.GenerationStateStarted}); err != nil {
+		t.Fatalf("start generation: %v", err)
+	}
+	events := []*event.Event{
+		{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeText, Phase: event.TurnPhaseStreamingText, Content: "first"},
+		{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeReasoning, Phase: event.TurnPhaseStreamingReasoning, Content: "middle"},
+		{TurnID: "turn-1", GenerationID: "gen-1", Type: event.EventTypeText, Phase: event.TurnPhaseStreamingText, Content: "second"},
+	}
+	for _, e := range events {
+		if err := projector.AppendEvent(e); err != nil {
+			t.Fatalf("append event: %v", err)
+		}
+	}
+	first := snapshotItem(t, projector.Snapshot(), "text-1")
+	if first.Kind != KindAssistantText || first.Text != "first" {
+		t.Fatalf("the first text run must stay separate: %+v", first)
+	}
+	third := snapshotItem(t, projector.Snapshot(), "text-3")
+	if third.Kind != KindAssistantText || third.Text != "second" {
+		t.Fatalf("switching back to text must open a new text run: %+v", third)
+	}
+}
+
+func TestProjectorOrphanEventAfterEndOpensFreshTurn(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "primary")
+	if err := projector.AppendEvent(&event.Event{TurnID: "primary", GenerationID: "gen-a", GenerationState: event.GenerationStateStarted}); err != nil {
+		t.Fatalf("start generation: %v", err)
+	}
+	if err := projector.AppendEvent(&event.Event{TurnID: "primary", Phase: event.TurnPhaseCompleted, End: true}); err != nil {
+		t.Fatalf("end event: %v", err)
+	}
+	if err := projector.AppendEvent(&event.Event{Type: event.EventTypeText, Phase: event.TurnPhaseStreamingText, Content: "orphan token"}); err != nil {
+		t.Fatalf("orphan event after End: %v", err)
+	}
+	snapshot := projector.Snapshot()
+	if len(snapshot.Turns) != 2 {
+		t.Fatalf("an orphan event with no turn ID must open a fresh turn, not re-home into the ended one: %+v", snapshot.Turns)
+	}
+	if snapshot.Turns[0].ID != "primary" || snapshot.Turns[0].State != StateSucceeded {
+		t.Fatalf("the ended turn must stay terminal: %+v", snapshot.Turns[0])
+	}
+	if snapshot.Turns[1].ID != "turn-1" || snapshot.Turns[1].State != StateRunning {
+		t.Fatalf("the synthetic turn must be running: %+v", snapshot.Turns[1])
+	}
+	orphan := snapshotItem(t, snapshot, "text-3")
+	if string(orphan.TurnID) != "turn-1" {
+		t.Fatalf("the orphan run must belong to the fresh turn: %+v", orphan)
+	}
+}
+
+func TestProjectorFailedPhaseNoticeStrings(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "turn-1")
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", Phase: event.TurnPhaseFailed}); err != nil {
+		t.Fatalf("bare failed phase: %v", err)
+	}
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", Phase: event.TurnPhaseFailed, Detail: "stream stalled"}); err != nil {
+		t.Fatalf("detailed failed phase: %v", err)
+	}
+	bare := snapshotItem(t, projector.Snapshot(), "notice-1")
+	if bare.Kind != KindNotice || bare.Text != "[Turn failed]" || bare.State != StateFailed {
+		t.Fatalf("bare failed-phase notice mismatch: %+v", bare)
+	}
+	detailed := snapshotItem(t, projector.Snapshot(), "notice-2")
+	if detailed.Kind != KindNotice || detailed.Text != "[Turn failed: stream stalled]" || detailed.State != StateFailed {
+		t.Fatalf("detailed failed-phase notice mismatch: %+v", detailed)
+	}
+}
+
+func TestProjectorIncompleteGenerationIsTerminal(t *testing.T) {
+	projector := NewTranscriptProjector()
+	startProjectorTurn(t, projector, "turn-1")
+	if err := projector.AppendEvent(&event.Event{TurnID: "turn-1", GenerationID: "gen-9", GenerationState: event.GenerationStateIncomplete}); err != nil {
+		t.Fatalf("incomplete generation event: %v", err)
+	}
+	snapshot := projector.Snapshot()
+	if len(snapshot.Generations) != 1 || snapshot.Generations[0].ID != "gen-9" || snapshot.Generations[0].State != StateIncomplete {
+		t.Fatalf("an incomplete generation state must take the terminal auto-start-then-finish path: %+v", snapshot.Generations)
+	}
+	if len(snapshot.Turns) != 1 || snapshot.Turns[0].State != StateRunning {
+		t.Fatalf("the terminal generation event must not finish the turn: %+v", snapshot.Turns)
 	}
 }

@@ -22,10 +22,15 @@ import (
 // contract violation. Snapshot and Subscribe are the safe read path for every
 // other consumer: Snapshot returns a defensive deep copy (fresh slices,
 // cloned tool payloads), and Subscribe delivers a fresh copy per mutation.
+// Snapshot is itself lock-free: call it from the writer's goroutine or
+// otherwise serialize the call with the writer.
 //
 // Routing: one projector instance is the reducer for exactly one actor
 // stream. The routing layer decides which stream enters which projector; a
-// projector never merges two streams into one transcript. To reserve
+// projector never merges two streams into one transcript. Without a filter
+// the projector trusts its writer's routing, matching pre-extraction
+// behavior: legacy events with an empty TurnID deliberately extend or finish
+// the projector's active turn. To reserve
 // attributed-stream isolation for future child agents, a projector may be
 // constructed with WithStreamFilter: events the filter rejects are ignored
 // (AppendEvent returns nil without mutating), so a foreign child agent's
@@ -422,6 +427,11 @@ func (p *TranscriptProjector) ensureGeneration(turnID, generationID string) erro
 	return p.startGeneration(turnID, generationID)
 }
 
+// newID mints "prefix-N" IDs from the projector counter. advanceID only
+// parses "prefix-N" IDs, so caller-supplied IDs (UUIDs, named turns) never
+// advance the counter and a supplied ID could in principle collide with a
+// later generated one; this is base-faithful today and deferred to child
+// 016's ID-ownership work.
 func (p *TranscriptProjector) newID(prefix string) string {
 	p.nextID++
 	return fmt.Sprintf("%s-%d", prefix, p.nextID)
