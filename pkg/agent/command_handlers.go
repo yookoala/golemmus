@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 // newCommandContinuation builds the opaque continuation one selection carries: the
@@ -258,6 +259,34 @@ func (d *CommandDispatcher) discoverModelsForCommand(request *Request) {
 	})
 }
 
+// ValidateSession reports whether a listed session may be offered or acted
+// on: its snapshot version must match, it must not hold a live lease, and
+// its history and transcript must decode and normalize cleanly. Corrupt or
+// live sessions stay disabled in listings.
+//
+// It is a session handler rule rather than dispatcher machinery, and it is the
+// same rule asked at listing time and again at every action boundary, because
+// current storage decides eligibility and a listing does not.
+func ValidateSession(value session.Session, now time.Time) error {
+	if value.Version != session.Version {
+		return fmt.Errorf("incompatible session version")
+	}
+	if value.Lease != "" && value.LeaseExpiresAt != nil && value.LeaseExpiresAt.After(now) {
+		return fmt.Errorf("active session")
+	}
+	if _, _, err := DecodeHistory(value.History); err != nil {
+		return fmt.Errorf("corrupt session history")
+	}
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(value.Transcript, &snapshot); err != nil {
+		return fmt.Errorf("corrupt session transcript")
+	}
+	if _, err := transcript.NormalizeInterrupted(snapshot); err != nil {
+		return fmt.Errorf("corrupt session transcript")
+	}
+	return nil
+}
+
 // handleSessionsCommand handles /sessions. A bare listing offers only the sessions
 // of the agent's canonical startup directory, and it marks the ones current
 // storage says are ineligible as disabled. The listing's own token is the only
@@ -395,6 +424,13 @@ func (d *CommandDispatcher) finishSessionsSelection(request *Request) {
 			d.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session selection action is not permitted")
 			return
 		}
+		// The same rule the compact handler states: a stopping controller does not
+		// report busy, so this handler is the one that keeps a stopped agent from
+		// taking a fresh boundary for a restore.
+		if d.isShuttingDown() {
+			d.emitCommandEvent(request, CommandStatusCanceled, "shutdown", "session restore canceled during shutdown")
+			return
+		}
 		operation, ok := d.operations.tryAcquire()
 		if !ok {
 			d.emitCommandEvent(request, CommandStatusRejected, "busy", "session restore is unavailable while the agent is busy")
@@ -424,10 +460,19 @@ func (d *CommandDispatcher) finishSessionsSelection(request *Request) {
 // boundary a turn takes, or reports busy: a compaction rewrites the conversation,
 // so it cannot run alongside a turn, a restore, or an install. The run itself is
 // the compaction service's, on the context of the boundary this handler holds.
+//
+// The stop is asked before the boundary is taken. The operation controller does not
+// report busy once it is stopping, so a command still inside the loop when the stop
+// arrives would otherwise be handed a fresh boundary the cleanup join had already
+// observed idle.
 func (d *CommandDispatcher) handleCompactCommand(request *Request) {
 	command := request.Command
 	if len(command.Arguments) != 0 || len(command.Continuation) != 0 || command.Result != nil {
 		d.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /compact")
+		return
+	}
+	if d.isShuttingDown() {
+		d.emitCommandEvent(request, CommandStatusCanceled, "shutdown", "compaction canceled during shutdown")
 		return
 	}
 	operation, ok := d.operations.tryAcquire()
