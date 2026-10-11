@@ -14,9 +14,11 @@ type fixedConversationCompactor struct {
 	result CompactionResult
 	err    error
 	input  CompactionInput
+	calls  int
 }
 
 func (c *fixedConversationCompactor) Compact(_ context.Context, input CompactionInput) (CompactionResult, error) {
+	c.calls++
 	c.input = input
 	if input.Progress != nil {
 		input.Progress(CompactionStagePriorContext)
