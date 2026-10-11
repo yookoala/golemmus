@@ -98,6 +98,12 @@ type ModelCatalog struct {
 	// adapters read it and the catalog never writes it.
 	providers map[string]provider.ProviderConfig
 
+	// configured reports that the snapshot came from an application
+	// configuration at all. It separates "no configuration was supplied" from
+	// "a configuration with no providers", which is a distinction the model
+	// controller reports differently.
+	configured bool
+
 	// discovery is the injected seam. A nil seam means no provider is ever
 	// queried, so only hardcoded model lists and configured fallbacks appear;
 	// an agent never composes one, because NewAgent fills the default registry.
@@ -111,7 +117,11 @@ type ModelCatalog struct {
 // newModelCatalog snapshots one application configuration for catalog use. A
 // nil configuration produces a catalog that lists no models.
 func newModelCatalog(appConfig *config.Config, discovery ModelDiscovery, preferences model.PreferenceStore) *ModelCatalog {
-	catalog := &ModelCatalog{discovery: discovery, preferences: preferences}
+	catalog := &ModelCatalog{
+		discovery:   discovery,
+		preferences: preferences,
+		configured:  appConfig != nil,
+	}
 	if appConfig != nil {
 		catalog.providers = copyProviderConfigs(appConfig.Providers)
 	}
@@ -179,32 +189,98 @@ func (c *ModelCatalog) List(ctx context.Context, active model.Ref) ([]ModelInfo,
 			rankModelInfos(results, nil)
 			return results, err
 		}
-		providerCfg := c.providers[key]
-		if len(providerCfg.Models) > 0 {
-			for _, modelID := range providerCfg.Models {
-				results = append(results, modelInfo(key, providerCfg.Name, modelID, active))
-			}
-			continue
-		}
-
-		if c.discovery != nil {
-			found, err := c.discovery.DiscoverModels(ctx, providerCfg)
-			if err == nil && len(found) > 0 {
-				for _, modelID := range found {
-					results = append(results, modelInfo(key, providerCfg.Name, modelID, active))
-				}
-				continue
-			}
-		}
-
-		// Fallback: the configured main model of this provider.
-		if providerCfg.Model != "" {
-			results = append(results, modelInfo(key, providerCfg.Name, providerCfg.Model, active))
-		}
+		found, _ := c.providerModels(ctx, key, active)
+		results = append(results, found...)
 	}
 
 	rankModelInfos(results, c.usageCounts(ctx))
 	return results, nil
+}
+
+// providerModels answers the model set one configured provider offers under the
+// rules List uses: its hardcoded list, else the discovery seam's answer, else
+// its configured model. It asks only that provider and reads no preferences, so
+// one provider's slow endpoint cannot delay an answer about another.
+//
+// It reports false when the provider key is not in the snapshot at all. A
+// canceled context or a failed provider query is not an error here: a canceled
+// context answers no models, and a failed query answers the configured-model
+// fallback, exactly as the listing treats it.
+func (c *ModelCatalog) providerModels(ctx context.Context, providerKey string, active model.Ref) ([]ModelInfo, bool) {
+	providerCfg, exists := c.providers[providerKey]
+	if !exists {
+		return nil, false
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true
+	}
+
+	descriptors := func(modelIDs []string) []ModelInfo {
+		models := make([]ModelInfo, 0, len(modelIDs))
+		for _, modelID := range modelIDs {
+			models = append(models, modelInfo(providerKey, providerCfg.Name, modelID, active))
+		}
+		return models
+	}
+
+	if len(providerCfg.Models) > 0 {
+		return descriptors(providerCfg.Models), true
+	}
+
+	if c.discovery != nil {
+		found, err := c.discovery.DiscoverModels(ctx, providerCfg)
+		if err == nil && len(found) > 0 {
+			return descriptors(found), true
+		}
+	}
+
+	// Fallback: the configured main model of this provider.
+	if providerCfg.Model != "" {
+		return descriptors([]string{providerCfg.Model}), true
+	}
+	return nil, true
+}
+
+// HasConfiguration reports whether the snapshot came from an application
+// configuration at all. A catalog with no configuration lists no models, and a
+// caller that needs a provider configuration reports that as a missing
+// configuration rather than as an unavailable model.
+func (c *ModelCatalog) HasConfiguration() bool {
+	return c.configured
+}
+
+// ProviderConfig returns the snapshot's copy of one configured provider, and
+// reports whether the snapshot has that provider. The copy is the catalog's own,
+// so a caller that keeps it is not holding the application's configuration.
+func (c *ModelCatalog) ProviderConfig(providerKey string) (provider.ProviderConfig, bool) {
+	providerCfg, exists := c.providers[providerKey]
+	return providerCfg, exists
+}
+
+// AllowsProvider reports whether one model identity is available from one
+// provider under the rules List uses, asking only that provider. It is the
+// single-provider form of Allows: the model controller uses it to recheck a
+// candidate at the operation boundary, where an install must not wait on a
+// provider it is not about to use.
+//
+// Like Allows it is a query only: it loads, unloads, and records nothing, and
+// the returned descriptor's IsActive is the projection of the identity the
+// caller asked about. A canceled context reports false, because availability is
+// never claimed from a query that did not complete.
+func (c *ModelCatalog) AllowsProvider(ctx context.Context, ref model.Ref) (ModelInfo, bool) {
+	if err := ctx.Err(); err != nil {
+		return ModelInfo{}, false
+	}
+	models, exists := c.providerModels(ctx, ref.ProviderKey, ref)
+	if !exists {
+		return ModelInfo{}, false
+	}
+	for _, info := range models {
+		if info.ID == ref.ID {
+			return info, true
+		}
+	}
+	return ModelInfo{}, false
 }
 
 // Allows reports whether one model identity is available under the same rules
@@ -221,9 +297,11 @@ func (c *ModelCatalog) List(ctx context.Context, active model.Ref) ([]ModelInfo,
 //
 // Allows is a single-candidate convenience that runs a full listing to answer
 // one identity. A caller that validates several candidates against one another
-// (the model controller's candidate check, the command dispatcher's argument
-// check) should call List once and match its own candidates against that one
-// result, rather than paying one provider round of discovery per candidate.
+// (the /model picker, and the two-argument form that matches its candidates
+// against the picker's listing) should call List once and match its own
+// candidates against that one result, rather than paying one provider round of
+// discovery per candidate. The model controller's boundary-time recheck uses
+// AllowsProvider, which asks only the provider it is about to install.
 func (c *ModelCatalog) Allows(ctx context.Context, ref model.Ref) (ModelInfo, bool) {
 	models, err := c.List(ctx, ref)
 	if err != nil {

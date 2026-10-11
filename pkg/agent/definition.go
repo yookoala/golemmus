@@ -149,6 +149,13 @@ type agentDependencies struct {
 	// and it may be shared by several agents.
 	ModelDiscovery ModelDiscovery
 
+	// ProviderLifecycle is the seam model installation and provider probing use
+	// to reach a provider type. NewAgent defaults it to the existing provider
+	// registry, and it may be shared by several agents. The model controller is
+	// the code that installs models through it; no agent feature looks a provider
+	// type up on its own.
+	ProviderLifecycle ProviderLifecycle
+
 	// Tools is the instantiated registry the agent may execute.
 	Tools *tool.Registry
 
