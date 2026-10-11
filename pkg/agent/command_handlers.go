@@ -432,7 +432,8 @@ func (d *CommandDispatcher) handleCompactCommand(request *Request) {
 	emitter := d.events.operationEmitter(turnID)
 	d.emitCommandEvent(request, CommandStatusAccepted, "", "compaction started")
 	go func() {
-		d.runCompaction(operation, emitter)
+		outcome := d.runCompaction(operation, emitter)
+		d.reportCompactionOutcome(request, outcome)
 		operation.finish()
 	}()
 }
@@ -448,6 +449,23 @@ func (d *CommandDispatcher) runCompaction(operation *OperationHandle, emitter Ev
 		Monitor: d.monitorPolicy(),
 		Emitter: emitter,
 	})
+}
+
+// reportCompactionOutcome records what one compaction run ended as, against the
+// command request that started it. This is the dispatcher's whole consumption of
+// the outcome. The run has already published its one terminal event through its
+// scoped emitter, and a second terminal report for the same run would give an
+// observer two answers to one command; the service already reports its own failure
+// and cancellation reasons. What was missing is the correlation: the accepted
+// command event, the run's events, and the service's reports carry different
+// identifiers, so the outcome is logged against the request that started the run
+// rather than published as another event.
+func (d *CommandDispatcher) reportCompactionOutcome(request *Request, outcome CompactionOutcome) {
+	d.logger.Debug("Command finished",
+		"command", CommandCompact,
+		"request_id", request.ID,
+		"phase", outcome.Phase,
+		"detail", outcome.Detail)
 }
 
 // isShuttingDown reports that a permanent stop has been requested, asked of the
