@@ -196,8 +196,8 @@ type modelRuntimeSnapshot struct {
 //     when an install may run and owns the exclusivity; ModelController performs
 //     the install it is handed. Neither reaches into the other's locks. A switch
 //     asked for outside that boundary is not serialized here, which is why the
-//     startup restoration is the only such production caller and TODO(014) moves
-//     it behind the boundary.
+//     startup restoration is the only such production caller; ModelController's
+//     note on restoreLastSelection states the deferred runtime restoration.
 //   - Validation is the catalog's rule, asked of the provider being installed.
 //     It loads, unloads, and records nothing.
 //
@@ -441,11 +441,12 @@ func (c *ModelController) switchActiveModel(ctx context.Context, providerKey, mo
 // without a stored selection: a missing store, a failed read, or an empty
 // history leaves the committed state untouched.
 //
-// TODO(014): this is the one model-state mutation that does not run behind an
-// operation handle. It is startup-only today, before Run takes intake, so it
-// cannot overlap a turn, compaction, restoration, or install. The command
-// dispatcher is the child that can reach restoration at runtime; acquiring the
-// operation boundary here belongs with it.
+// Deferred: this is the one model-state mutation that does not run behind an
+// operation handle. Child 014 kept restoration startup-only and added no runtime
+// restoration command, so this call still runs before Run takes intake and cannot
+// overlap a turn, compaction, restoration, or install. Making restoration
+// reachable at runtime means one command that acquires the boundary through the
+// command dispatcher, which is a separate decision from extracting the dispatcher.
 func (c *ModelController) restoreLastSelection() error {
 	preferences := c.deps.preferences
 	if preferences == nil {
