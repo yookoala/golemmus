@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -102,6 +101,16 @@ type Agent struct {
 	// of one turn. It reaches the agent's resources as the values and interfaces
 	// the intake hands it, never through a pointer back to the agent.
 	turns *TurnRunner
+
+	// compactions is the compaction orchestrator the compact command facade runs
+	// on. It owns the snapshot, segment, summarize, validate, and
+	// compare-and-replace sequence of one compaction run. Like the runner, it
+	// reaches the agent's resources only as the values and seams the facade
+	// hands it: the history owner, the committed model snapshot, the monitor
+	// timings, and the scoped emitter. It holds no pointer back to the agent,
+	// acquires no operation boundary of its own, and touches no storage or UI
+	// state.
+	compactions *CompactionService
 }
 
 // AgentOption applies one configuration change to an agent. Each option writes
@@ -440,6 +449,15 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	// agent state and no pointer back to the agent.
 	a.turns = newTurnRunner(a.monitor, customOpenAIGeneratorFactory(), a.dependencies.Logger)
 
+	// The compaction service is composed from the resolved dependencies it runs
+	// on: the agent's monitor runtime, the injected compactor strategy (nil
+	// means the default LLM compactor the service builds per run from the model
+	// snapshot), and the agent's resolved logger. The history owner, the model
+	// snapshot, the monitor timings, and the scoped emitter are supplied per run
+	// by the compact command facade, so the service holds no agent state and no
+	// pointer back to the agent.
+	a.compactions = newCompactionService(a.monitor, a.dependencies.Compactor, a.dependencies.Logger)
+
 	// Report every problem with the composed configuration before the caller can
 	// start a goroutine with it. Each reported value keeps the safe default the
 	// option refused to replace.
@@ -692,104 +710,21 @@ func (a *Agent) turnInput(turnID string) TurnInput {
 	}
 }
 
+// compactConversation forwards one compaction run to the agent's compaction
+// service. It is the compact command's facade until child 014 migrates command
+// dispatch: the command handler still acquires the operation boundary and
+// builds the scoped emitter, and this method hands the run the history owner,
+// the committed model snapshot read while the boundary is held, and the
+// definition's monitor timings. The orchestration itself, the progress and
+// terminal emission, the compactor selection, and the compare-and-replace live
+// in CompactionService.
 func (a *Agent) compactConversation(operation *OperationHandle, emitter EventEmitter) {
-	ctx := operation.Context()
-
-	history, lastUserIndex, version := a.history.Snapshot()
-	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
-		a.emitCompactionEnd(emitter, TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
-		return
-	}
-	originalSystem, input, err := segmentConversation(history, lastUserIndex)
-	if err != nil {
-		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-	if len(input.BeforeLastUser) == 0 && len(input.AfterLastUser) == 0 {
-		a.emitCompactionEnd(emitter, TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize")
-		return
-	}
-
-	// Compaction runs on the committed model snapshot, the same value a
-	// generation runs on: a copied provider configuration this call owns and the
-	// model ID it summarizes with. It never reads the controller's live state.
-	snapshot := a.models.runtimeSnapshot()
-	compactor := a.dependencies.Compactor
-	providerConfig := snapshot.ProviderCfg
-	useDefaultCompactor := compactor == nil
-	if compactor == nil {
-		if providerConfig == nil {
-			err = errors.New("active provider is not configured")
-		} else {
-			compactor = newLLMConversationCompactor(*providerConfig, snapshot.ModelID)
-		}
-	}
-	if err != nil {
-		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-
-	activity := newInferenceActivity()
-	input.Progress = func(stage CompactionStage) {
-		activity.touch()
-		detail := string(stage)
-		content := "[Compacting recent work]"
-		if stage == CompactionStagePriorContext {
-			content = "[Compacting prior context]"
-		}
-		emitter.emit(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})
-	}
-	var monitor *MonitoredOperation
-	if useDefaultCompactor && providerConfig != nil {
-		monitor = a.monitor.Start(ctx, a.policy().Monitor, *providerConfig, activity, emitter)
-	}
-	result, err := compactor.Compact(ctx, input)
-	if monitor != nil {
-		monitor.Stop()
-		monitor.Wait()
-	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		phase, content := TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]"
-		if errors.Is(err, context.Canceled) {
-			phase, content = TurnPhaseCanceled, "[Compaction canceled]"
-		}
-		a.emitCompactionEnd(emitter, phase, content, err.Error())
-		return
-	}
-
-	compacted, compactedLastUserIndex, err := assembleCompactedHistory(originalSystem, input, result)
-	if err != nil {
-		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-		a.emitCompactionEnd(emitter, TurnPhaseCanceled, "[Compaction canceled]", err.Error())
-		return
-	}
-
-	// The replacement is a compare-and-replace against the version the compaction
-	// read. A conversation that moved on while the compactor ran is reported and
-	// left untouched.
-	if err := a.history.Replace(version, compacted, compactedLastUserIndex); err != nil {
-		if errors.Is(err, ErrHistoryVersionConflict) {
-			err = errors.New("conversation changed while compaction was running")
-		}
-		a.emitCompactionEnd(emitter, TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-	a.emitCompactionEnd(emitter, TurnPhaseCompacted, "[Conversation compacted]", "")
-}
-
-func (a *Agent) emitCompactionEnd(emitter EventEmitter, phase TurnPhase, content, detail string) {
-	typeOfEvent := EventTypeOperation
-	if phase == TurnPhaseFailed || phase == TurnPhaseCanceled {
-		typeOfEvent = EventTypeError
-	}
-	emitter.emit(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
+	a.compactions.Compact(operation.Context(), CompactionRequest{
+		History: a.history,
+		Model:   a.models.runtimeSnapshot(),
+		Monitor: a.policy().Monitor,
+		Emitter: emitter,
+	})
 }
 
 // Receive waits for a message from the agent.
