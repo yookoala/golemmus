@@ -253,10 +253,26 @@ func TestActivityMonitorStopDuringProbeDiscardsConclusion(t *testing.T) {
 		t.Fatal("monitor loop did not exit promptly after Stop")
 	}
 
-	// Wait covers the outstanding probe: it returns once the probe finishes,
-	// and the probe's own bounded client timeout is the outer limit.
+	// Wait covers the outstanding probe: while the probe is still held, Wait
+	// must not return.
+	joined := make(chan struct{})
+	go func() {
+		monitor.Wait()
+		close(joined)
+	}()
+	select {
+	case <-joined:
+		t.Fatal("monitor Wait returned while the probe was still outstanding")
+	case <-time.After(150 * time.Millisecond):
+	}
+	// Wait completes once the probe finishes; the probe's own bounded client
+	// timeout is the outer limit.
 	close(pingRelease)
-	waitMonitor(t, monitor, "join over an outstanding probe")
+	select {
+	case <-joined:
+	case <-time.After(time.Second):
+		t.Fatal("monitor did not finish (join over an outstanding probe)")
+	}
 	if got := pingCalls.Load(); got != 1 {
 		t.Fatalf("ping called %d times, want exactly once", got)
 	}
@@ -312,8 +328,26 @@ func TestActivityMonitorCancellationDiscardsConclusion(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("monitor loop did not exit promptly after cancellation")
 	}
+	// Wait covers the outstanding probe: while the probe is still held, Wait
+	// must not return.
+	joined := make(chan struct{})
+	go func() {
+		monitor.Wait()
+		close(joined)
+	}()
+	select {
+	case <-joined:
+		t.Fatal("monitor Wait returned while the probe was still outstanding")
+	case <-time.After(150 * time.Millisecond):
+	}
+	// Wait completes once the probe finishes; the probe's own bounded client
+	// timeout is the outer limit.
 	close(pingRelease)
-	waitMonitor(t, monitor, "join over a probe of a canceled operation")
+	select {
+	case <-joined:
+	case <-time.After(time.Second):
+		t.Fatal("monitor did not finish (join over a probe of a canceled operation)")
+	}
 	if got := pingCalls.Load(); got != 1 {
 		t.Fatalf("ping called %d times, want exactly once", got)
 	}
