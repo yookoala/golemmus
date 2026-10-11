@@ -81,7 +81,7 @@ func TestAgentCommandEventsDoNotInheritAnActiveTurn(t *testing.T) {
 	// exists: the command event must carry only its own correlation.
 	turn := a.emitter("active-turn", "active-generation")
 	turn.emit(&Event{Content: "turn"})
-	a.emitCommandEvent(&Request{ID: "cmd-1", Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "standalone")
+	a.commands.emitCommandEvent(&Request{ID: "cmd-1", Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "standalone")
 	seen := map[string]*Event{}
 	for len(seen) < 2 {
 		select {

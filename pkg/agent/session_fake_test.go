@@ -403,7 +403,7 @@ func TestSessionCommandsReportStoreFailuresWithoutDatabase(t *testing.T) {
 			defer unsubscribe()
 			if test.op == "List" {
 				store.inject("List", test.inject)
-				client.handleUserCommand(&Request{ID: "fake-list", Command: &UserCommand{Name: CommandSessions}})
+				client.commands.handleUserCommand(&Request{ID: "fake-list", Command: &UserCommand{Name: CommandSessions}})
 				failed := receiveEvent(t, events, func(event *Event) bool {
 					return event.Kind == EventKindCommand && event.Command != nil
 				}).Command
@@ -412,19 +412,19 @@ func TestSessionCommandsReportStoreFailuresWithoutDatabase(t *testing.T) {
 				}
 				return
 			}
-			client.handleUserCommand(&Request{ID: "fake-list", Command: &UserCommand{Name: CommandSessions}})
+			client.commands.handleUserCommand(&Request{ID: "fake-list", Command: &UserCommand{Name: CommandSessions}})
 			selection := receiveEvent(t, events, func(event *Event) bool {
 				return event.Kind == EventKindSelection && event.Selection != nil
 			}).Selection
 			store.inject(test.op, test.inject)
 			if test.op == "Delete" {
-				client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: "fake-target", Action: "request_delete"}}})
+				client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: "fake-target", Action: "request_delete"}}})
 				confirmation := receiveEvent(t, events, func(event *Event) bool {
 					return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "confirm_delete"
 				}).Selection
-				client.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: "fake-target", Action: "confirm_delete"}}})
+				client.commands.handleUserCommand(&Request{ID: confirmation.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: confirmation.Continuation, Result: &CommandUIResult{OptionID: "fake-target", Action: "confirm_delete"}}})
 			} else {
-				client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: "fake-target", Action: "resume"}}})
+				client.commands.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: "fake-target", Action: "resume"}}})
 			}
 			result := receiveEvent(t, events, func(event *Event) bool {
 				return event.Kind == EventKindCommand && event.Command != nil

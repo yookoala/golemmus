@@ -899,7 +899,7 @@ func TestModelSelectionValidationUsesCatalogDiscoveryRules(t *testing.T) {
 		if err != nil {
 			t.Fatalf("encode continuation: %v", err)
 		}
-		a.handleUserCommand(&Request{
+		a.commands.handleUserCommand(&Request{
 			ID: requestID, Kind: RequestKindCommand,
 			Command: &UserCommand{Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: "option"}},
 		})
@@ -923,7 +923,7 @@ func TestModelCommandDiscoveryUsesTheCatalogAndRecordsNoSelection(t *testing.T) 
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
 
-	a.discoverModelsForCommand(&Request{ID: "picker", Command: &UserCommand{Name: CommandModel}})
+	a.commands.discoverModelsForCommand(&Request{ID: "picker", Command: &UserCommand{Name: CommandModel}})
 	selection := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil
 	}).Selection
@@ -971,7 +971,7 @@ func TestModelCommandDiscoveryOnCanceledContextReportsCancellation(t *testing.T)
 		{ID: "canceled-arguments", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-a", "model-a1"}}},
 	}
 	for _, request := range requests {
-		a.handleUserCommand(request)
+		a.commands.handleUserCommand(request)
 		event := receiveEvent(t, events, func(event *Event) bool {
 			return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == request.ID
 		})
@@ -1016,7 +1016,7 @@ func TestModelSelectionValidationOnCanceledContextRefusesTheCandidate(t *testing
 	}
 
 	cancel()
-	a.handleUserCommand(&Request{
+	a.commands.handleUserCommand(&Request{
 		ID: "canceled-validation", Kind: RequestKindCommand,
 		Command: &UserCommand{Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: "option"}},
 	})
