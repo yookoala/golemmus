@@ -95,9 +95,18 @@ func customOpenAIGeneratorFactory() ContentGeneratorFactory {
 // is asked to continue, and the append path that records the assistant message, the
 // correction prompt, the tool results, and an interrupted generation.
 // ConversationHistory is the production implementation. The runner never holds the
-// owner's slice and never replaces a whole history: compaction is not the runner's
-// work.
+// owner's slice and never replaces a whole history.
+//
+// Snapshot keeps the owner's full signature. The last-user index and the mutation
+// version are ConversationHistory's own values, and the seam names them so the
+// owner satisfies it directly instead of through an adapter that would have to drop
+// them. RunTurn reads neither: a turn never compares-and-replaces a history, which
+// is the compactor's work, so the version and the index cross the seam for the
+// owner's benefit and not the runner's.
 type TurnHistory interface {
+	// Snapshot returns the messages one generation is asked to continue, together
+	// with the owner's last-user index and mutation version. RunTurn uses only the
+	// messages.
 	Snapshot() ([]llms.MessageContent, int, uint64)
 	Append(message llms.MessageContent)
 }
@@ -147,7 +156,11 @@ type TurnInput struct {
 
 // validate reports a turn input the runner cannot execute. Every problem is a
 // caller wiring error: the production intake always supplies a named turn, the
-// history owner, and the resolved registry.
+// history owner, the resolved registry, and a definition policy that passed
+// validation. The monitor rule is reported through TurnMonitorOptions.validate so
+// the one definition of a runnable monitor policy stays in the options that carry
+// it: a turn whose timings are out of range cannot watch its own generations, and
+// refusing it is safer than running it unwatched.
 func (in TurnInput) validate() error {
 	if in.TurnID == "" {
 		return errors.New("turn input has no turn ID")
@@ -157,6 +170,9 @@ func (in TurnInput) validate() error {
 	}
 	if in.Tools == nil {
 		return errors.New("turn input has no tool registry")
+	}
+	if err := in.Policy.Monitor.validate(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -235,9 +251,12 @@ type TurnResult struct {
 // turn and returns.
 //
 // The error reports a turn that could not run at all, which is a caller wiring
-// failure rather than a turn outcome: an input with no turn ID, no history, or no
-// tool registry. A turn that ran and was canceled, failed, or was cut short reports
-// that through its result and its terminal event, not through an error.
+// failure rather than a turn outcome: an input with no turn ID, no history, no tool
+// registry, or a monitor policy it cannot drive. A refused turn publishes nothing:
+// RunTurn emits no event on the sink when it returns an error, so the caller that
+// named the turn owns that turn's terminal event and has to publish it itself. A
+// turn that ran and was canceled, failed, or was cut short reports that through its
+// result and its terminal event, not through an error.
 func (r *TurnRunner) RunTurn(operationCtx context.Context, input TurnInput, sink EventSink) (TurnResult, error) {
 	if err := input.validate(); err != nil {
 		return TurnResult{}, err

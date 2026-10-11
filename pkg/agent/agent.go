@@ -589,7 +589,11 @@ func (a *Agent) InitializeHistory() {
 	a.history.Initialize(a.Definition())
 }
 
-// appendHistory adds one generated message to the history through the owner.
+// appendHistory adds one generated message to the history through the owner. The
+// turn runner appends through the TurnHistory seam it is handed, so this is not a
+// production path any more: it is the agent-side half of the history-forwarding
+// surface, kept because the agent still owns that surface, and it is exercised by
+// the test that pins the forwarding.
 func (a *Agent) appendHistory(message llms.MessageContent) {
 	a.history.Append(message)
 }
@@ -647,7 +651,18 @@ func (a *Agent) Run() {
 			// the result itself, so the intake only logs it here.
 			result, err := a.turns.RunTurn(operation.Context(), a.turnInput(turnID), turn)
 			if err != nil {
+				// The runner refused the turn before it ran and published nothing, so
+				// the intake publishes this turn's one terminal event itself: a turn a
+				// caller named still has to end for every observer watching it, and an
+				// observer that never sees an end keeps its turn open forever.
 				a.dependencies.Logger.Error("Turn could not run", "turn_id", turnID, "error", err)
+				turn.emit(&Event{
+					Type:    EventTypeError,
+					Content: "[Turn failed: " + err.Error() + "]",
+					Phase:   TurnPhaseFailed,
+					Detail:  err.Error(),
+					End:     true,
+				})
 			} else {
 				a.dependencies.Logger.Debug("Turn completed",
 					"turn_id", result.TurnID, "outcome", result.Outcome, "generations", len(result.Generations))
