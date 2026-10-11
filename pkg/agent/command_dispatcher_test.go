@@ -297,6 +297,19 @@ func TestCompactCommandOutcomeIsCorrelatedWithItsRequest(t *testing.T) {
 			if terminal.Phase != test.phase {
 				t.Fatalf("compaction terminal = %+v, want phase %s", terminal, test.phase)
 			}
+			// The handler reports the outcome before it releases the boundary it
+			// took, so the boundary being free again is what says the report has
+			// been made. Reading the log before that would race the report itself.
+			idle := make(chan struct{})
+			go func() {
+				a.operations.awaitIdle()
+				close(idle)
+			}()
+			select {
+			case <-idle:
+			case <-time.After(time.Second):
+				t.Fatal("the compact command did not release its operation boundary")
+			}
 			if extra := receiveQuietly(t, events); extra != nil {
 				t.Fatalf("the compaction outcome was published as a second terminal report: %+v", extra)
 			}
