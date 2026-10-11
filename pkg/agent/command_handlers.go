@@ -124,10 +124,12 @@ func (d *CommandDispatcher) handleModelCommand(request *Request) {
 // startModelDiscovery schedules one model listing on a command worker. A listing
 // is not exclusive work: it asks providers and changes nothing. When every worker
 // is busy the command is reported busy, because a queued listing would answer
-// after the UI has moved on.
+// after the UI has moved on. The report goes through the ordered rejection path:
+// the two-argument form has already reserved its dispatch order at intake, and a
+// busy listing has to retire that order in sequence rather than skip over it.
 func (d *CommandDispatcher) startModelDiscovery(request *Request) {
 	if d.startWorker(func() { d.discoverModelsForCommand(request) }) == workerBusy {
-		d.emitCommandEvent(request, CommandStatusRejected, "busy", "model discovery is busy; try again shortly")
+		d.rejectModelSelection(request, CommandStatusRejected, "busy", "model discovery is busy; try again shortly")
 	}
 }
 
@@ -158,6 +160,7 @@ func (d *CommandDispatcher) startModelSelection(request *Request, state modelSel
 		// its selection has been completed and dispatched, whatever the outcome.
 		defer d.resolveModelSelection(request)
 		if d.isShuttingDown() {
+			d.retireModelSelection(request)
 			return
 		}
 		// Availability is the catalog's rule, the same one the picker was built
@@ -180,19 +183,26 @@ func (d *CommandDispatcher) startModelSelection(request *Request, state modelSel
 	case workerBusy:
 		d.completeModelSelection(request, nil, CommandStatusRejected, "busy", "model selection validation is busy; try again shortly")
 	case workerStopped:
+		// No worker ran to complete the selection, so this dispatch retires the
+		// order the intake reserved for it.
+		d.retireModelSelection(request)
 	}
 }
 
 // discoverModelsForCommand answers one /model listing: the two-argument form
 // resolves to one model or to an unavailable report, and the bare form offers a
 // picker whose opaque option IDs are the selection state the reply must carry.
+// Each early exit retires the dispatch order the two-argument form reserved, so a
+// listing that never answered cannot hold the selections behind it.
 func (d *CommandDispatcher) discoverModelsForCommand(request *Request) {
 	if d.isShuttingDown() {
+		d.retireModelSelection(request)
 		return
 	}
 	catalog, ctx, active := d.modelQuery()
 	models, err := catalog.List(ctx, active)
 	if d.isShuttingDown() {
+		d.retireModelSelection(request)
 		return
 	}
 	if err != nil {
