@@ -130,8 +130,9 @@ func TestWithTurnMonitorOptionsIsDefinitionPolicy(t *testing.T) {
 	if got := a.Definition().Monitor; got != options {
 		t.Fatalf("monitor policy = %+v, want %+v", got, options)
 	}
-	// The mutable ping bookkeeping stays runtime state, not policy.
-	if !a.lastPingAt.IsZero() || a.pingInFlight.Load() {
+	// The mutable ping bookkeeping stays runtime state, not policy, and it
+	// lives with the ActivityMonitor owner rather than on the agent.
+	if !a.monitor.lastPingAt.IsZero() || a.monitor.pingInFlight.Load() {
 		t.Fatal("construction seeded mutable monitor state")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -301,109 +300,6 @@ func TestAgentGenerationErrorEndsTurn(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for generation error event")
-	}
-}
-
-func TestMonitorDiscardsPingResultAfterNewActivity(t *testing.T) {
-	pingStarted := make(chan struct{})
-	pingResult := make(chan error, 1)
-	var pingCalls atomic.Int32
-	provider.Index.Register(&MockProvider{
-		id: "monitor-test-stale",
-		pingFunc: func(*provider.ProviderConfig) error {
-			pingCalls.Add(1)
-			close(pingStarted)
-			return <-pingResult
-		},
-	})
-	a := NewAgent(WithTurnMonitorOptions(TurnMonitorOptions{
-		IdleWarningAfter:    5 * time.Millisecond,
-		MinimumPingInterval: time.Second,
-	}))
-	eventStream, unsubscribe := a.Subscribe()
-	defer unsubscribe()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stopped := make(chan struct{})
-	activity := newInferenceActivity()
-	monitorDone := make(chan struct{})
-	go func() {
-		defer close(monitorDone)
-		a.monitorInference(ctx, stopped, activity, &provider.ProviderConfig{Type: "monitor-test-stale"}, a.emitter("", ""))
-	}()
-
-	var phases []TurnPhase
-	for len(phases) < 2 {
-		select {
-		case event := <-eventStream:
-			if event.Kind == EventKindTurn {
-				phases = append(phases, event.Phase)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for inactivity and ping-start phases")
-		}
-	}
-	select {
-	case <-pingStarted:
-	case <-time.After(time.Second):
-		t.Fatal("provider ping did not start after inactivity")
-	}
-	if phases[0] != TurnPhaseNoRecentActivity || phases[1] != TurnPhaseCheckingProvider {
-		t.Fatalf("monitor phase order = %v", phases)
-	}
-	activity.touch()
-	pingResult <- nil
-	select {
-	case <-monitorDone:
-	case <-time.After(time.Second):
-		t.Fatal("monitor did not finish after ping result")
-	}
-	if got := pingCalls.Load(); got != 1 {
-		t.Fatalf("ping called %d times, want exactly once", got)
-	}
-	select {
-	case event := <-eventStream:
-		t.Fatalf("stale ping result emitted phase %q after new activity", event.Phase)
-	default:
-	}
-}
-
-func TestMonitorProviderFailureIsNonTerminal(t *testing.T) {
-	provider.Index.Register(&MockProvider{
-		id: "monitor-test-failure",
-		pingFunc: func(*provider.ProviderConfig) error {
-			return errors.New("probe failed")
-		},
-	})
-	a := NewAgent(WithTurnMonitorOptions(TurnMonitorOptions{
-		IdleWarningAfter:    5 * time.Millisecond,
-		MinimumPingInterval: time.Second,
-	}))
-	eventStream, unsubscribe := a.Subscribe()
-	defer unsubscribe()
-	monitorDone := make(chan struct{})
-	go func() {
-		defer close(monitorDone)
-		a.monitorInference(context.Background(), make(chan struct{}), newInferenceActivity(), &provider.ProviderConfig{Type: "monitor-test-failure"}, a.emitter("", ""))
-	}()
-	var unavailable *Event
-	for unavailable == nil {
-		select {
-		case event := <-eventStream:
-			if event.Phase == TurnPhaseProviderUnavailable {
-				unavailable = event
-			}
-		case <-time.After(time.Second):
-			t.Fatal("timed out waiting for provider failure diagnostic")
-		}
-	}
-	select {
-	case <-monitorDone:
-	case <-time.After(time.Second):
-		t.Fatal("monitor did not stop after provider failure")
-	}
-	if unavailable.End || unavailable.Detail != "probe failed" {
-		t.Fatalf("provider failure event = %+v, want non-terminal diagnostic", unavailable)
 	}
 }
 

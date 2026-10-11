@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -86,9 +85,12 @@ type Agent struct {
 	// handle from this controller first.
 	operations *OperationController
 
-	lastPingMu   sync.Mutex
-	lastPingAt   time.Time
-	pingInFlight atomic.Bool
+	// monitor is the single owner of this agent's turn-monitor runtime: the
+	// per-agent probe throttle shared by every scoped monitor the agent
+	// starts. Generation and compaction each start a monitor on it and pass it
+	// their own provider copy, timings, activity source, and scoped emitter;
+	// no monitor reads live Agent state.
+	monitor *ActivityMonitor
 
 	// history owns the mutable model-history state: the message slice, the
 	// last-user index, the mutation version, and the mutation subscribers. No
@@ -384,6 +386,10 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.dependencies.ProviderLifecycle == nil {
 		a.dependencies.ProviderLifecycle = newProviderTypeLifecycle(provider.Index)
 	}
+	// The activity monitor owns the per-agent probe throttle and reaches the
+	// provider through the same lifecycle seam model installation uses, so it
+	// starts monitors without holding an Agent pointer.
+	a.monitor = newActivityMonitor(a.dependencies.ProviderLifecycle)
 	// The model controller is composed after the options and the defaults above
 	// have resolved, so it holds the resolved dependencies as values rather than
 	// reading them back through the agent: the configuration, the discovery seam,
@@ -653,12 +659,7 @@ func (a *Agent) Run() {
 				)
 				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 				activity := newInferenceActivity()
-				monitorStop := make(chan struct{})
-				monitorExited := make(chan struct{})
-				go func() {
-					defer close(monitorExited)
-					a.monitorInference(ctx, monitorStop, activity, &providerConfig, generation)
-				}()
+				monitor := a.monitor.Start(ctx, a.policy().Monitor, providerConfig, activity, generation)
 
 				// Call GenerateContent with the streaming function option and tools
 				history, _, _ := a.history.Snapshot()
@@ -690,8 +691,8 @@ func (a *Agent) Run() {
 						},
 					),
 				)
-				close(monitorStop)
-				<-monitorExited
+				monitor.Stop()
+				monitor.Wait()
 
 				if err != nil {
 					l.Error("Model generation failed", "model", snapshot.ModelID, "error", err)
@@ -873,19 +874,15 @@ func (a *Agent) compactConversation(operation *OperationHandle, emitter EventEmi
 		}
 		emitter.emit(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})
 	}
-	monitorStop := make(chan struct{})
-	monitorExited := make(chan struct{})
+	var monitor *MonitoredOperation
 	if useDefaultCompactor && providerConfig != nil {
-		go func() {
-			defer close(monitorExited)
-			a.monitorInference(ctx, monitorStop, activity, providerConfig, emitter)
-		}()
-	} else {
-		close(monitorExited)
+		monitor = a.monitor.Start(ctx, a.policy().Monitor, *providerConfig, activity, emitter)
 	}
 	result, err := compactor.Compact(ctx, input)
-	close(monitorStop)
-	<-monitorExited
+	if monitor != nil {
+		monitor.Stop()
+		monitor.Wait()
+	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
@@ -998,149 +995,6 @@ func (a *Agent) isToolArgumentText(content string) bool {
 		}
 	}
 	return false
-}
-
-type inferenceActivity struct {
-	mu      sync.Mutex
-	version uint64
-	last    time.Time
-	changed chan struct{}
-}
-
-func newInferenceActivity() *inferenceActivity {
-	return &inferenceActivity{last: time.Now(), changed: make(chan struct{}, 1)}
-}
-
-func (activity *inferenceActivity) touch() {
-	activity.mu.Lock()
-	activity.version++
-	activity.last = time.Now()
-	activity.mu.Unlock()
-	select {
-	case activity.changed <- struct{}{}:
-	default:
-	}
-}
-
-func (activity *inferenceActivity) snapshot() (uint64, time.Time) {
-	activity.mu.Lock()
-	defer activity.mu.Unlock()
-	return activity.version, activity.last
-}
-
-func (activity *inferenceActivity) emitIfUnchanged(version uint64, emit func()) bool {
-	activity.mu.Lock()
-	defer activity.mu.Unlock()
-	if activity.version != version {
-		return false
-	}
-	emit()
-	return true
-}
-
-func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig, emitter EventEmitter) {
-	options := a.policy().Monitor
-	timer := time.NewTimer(options.IdleWarningAfter)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-stopped:
-			return
-		case <-activity.changed:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(options.IdleWarningAfter)
-		case <-timer.C:
-			if ctx.Err() != nil || channelClosed(stopped) {
-				return
-			}
-			version, lastActivity := activity.snapshot()
-			emitter.emit(&Event{
-				Type:   EventTypeOperation,
-				Phase:  TurnPhaseNoRecentActivity,
-				Detail: time.Since(lastActivity).Round(time.Second).String(),
-			})
-			if options.PingDelayAfterIdle > 0 {
-				delay := time.NewTimer(options.PingDelayAfterIdle)
-				select {
-				case <-ctx.Done():
-					delay.Stop()
-					return
-				case <-stopped:
-					delay.Stop()
-					return
-				case <-delay.C:
-				}
-			}
-			if !a.reserveProviderPing(time.Now(), options.MinimumPingInterval) {
-				return
-			}
-			emitter.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCheckingProvider})
-			result := make(chan error, 1)
-			// ProviderType.Ping has no context; built-in clients bound this request with a 10-second timeout.
-			go func() {
-				defer a.pingInFlight.Store(false)
-				result <- a.pingProvider(cfg)
-			}()
-			select {
-			case <-ctx.Done():
-				return
-			case <-stopped:
-				return
-			case pingErr := <-result:
-				if ctx.Err() != nil || channelClosed(stopped) {
-					return
-				}
-				activity.emitIfUnchanged(version, func() {
-					phase := TurnPhaseProviderReachable
-					detail := "provider accepted a new health request"
-					if pingErr != nil {
-						phase, detail = TurnPhaseProviderUnavailable, pingErr.Error()
-					}
-					emitter.emit(&Event{Type: EventTypeOperation, Phase: phase, Detail: detail})
-				})
-				return
-			}
-		}
-	}
-}
-
-func (a *Agent) reserveProviderPing(now time.Time, minimumInterval time.Duration) bool {
-	if !a.pingInFlight.CompareAndSwap(false, true) {
-		return false
-	}
-	a.lastPingMu.Lock()
-	defer a.lastPingMu.Unlock()
-	if !a.lastPingAt.IsZero() && now.Sub(a.lastPingAt) < minimumInterval {
-		a.pingInFlight.Store(false)
-		return false
-	}
-	a.lastPingAt = now
-	return true
-}
-
-// pingProvider probes one provider endpoint through the injected lifecycle seam.
-// The agent never looks a provider type up itself.
-func (a *Agent) pingProvider(cfg *provider.ProviderConfig) error {
-	if cfg == nil {
-		return errors.New("active provider is not configured")
-	}
-	return a.dependencies.ProviderLifecycle.Ping(*cfg)
-}
-
-func channelClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
 }
 
 // Receive waits for a message from the agent.

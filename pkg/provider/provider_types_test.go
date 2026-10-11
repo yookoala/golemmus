@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestProviderTypeIndex(t *testing.T) {
@@ -72,6 +73,27 @@ func TestBuiltInProviderPingsAreCallable(t *testing.T) {
 				t.Fatalf("ping %s: %v", id, err)
 			}
 		})
+	}
+}
+
+// TestBuiltInProviderPingClientsAreBounded pins the guarantee the agent's
+// turn monitor relies on: ProviderType.Ping takes no context, so every
+// built-in probe runs on the shared HTTP client with an explicit 10-second
+// timeout. A monitor's join over an outstanding probe is bounded by this
+// client timeout rather than by fabricated cancellation.
+func TestBuiltInProviderPingClientsAreBounded(t *testing.T) {
+	for _, id := range []string{"ollama", "lmstudio", "llama-server", "strata"} {
+		providerType, ok := Index.Get(id)
+		if !ok {
+			t.Fatalf("provider %q is not registered", id)
+		}
+		common, isCommon := providerType.(*commonProviderType)
+		if !isCommon {
+			t.Fatalf("provider %q is not a commonProviderType", id)
+		}
+		if common.c == nil || common.c.Timeout != 10*time.Second {
+			t.Errorf("provider %q ping client timeout = %v, want the bounded 10s", id, common.c.Timeout)
+		}
 	}
 }
 
