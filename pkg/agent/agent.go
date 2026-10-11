@@ -2,11 +2,9 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -97,6 +95,13 @@ type Agent struct {
 	// history mutation happens outside it; Agent keeps forwarding methods so
 	// existing callers are unchanged.
 	history *ConversationHistory
+
+	// turns is the one-turn executor the request intake delegates each turn to.
+	// The intake keeps the request loop, the operation boundary, the user prompt,
+	// and the model snapshot; the runner owns only the generation and tool rounds
+	// of one turn. It reaches the agent's resources as the values and interfaces
+	// the intake hands it, never through a pointer back to the agent.
+	turns *TurnRunner
 }
 
 // AgentOption applies one configuration change to an agent. Each option writes
@@ -427,6 +432,14 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		}
 	}
 
+	// The turn runner is composed from the resolved dependencies it runs on: the
+	// agent's monitor runtime, the production generation seam (the existing
+	// CustomOpenAILLM provider adapter), and the agent's resolved logger. The
+	// history owner, the tool registry, the model snapshot, and the definition
+	// policy are supplied per turn by the request intake, so the runner holds no
+	// agent state and no pointer back to the agent.
+	a.turns = newTurnRunner(a.monitor, customOpenAIGeneratorFactory(), a.dependencies.Logger)
+
 	// Report every problem with the composed configuration before the caller can
 	// start a goroutine with it. Each reported value keeps the safe default the
 	// option refused to replace.
@@ -588,18 +601,22 @@ func (a *Agent) appendUserPrompt(content string) {
 }
 
 // Run starts the agent's main loop, allowing it to interact with the user and
-// generate responses using the OpenAI API.
+// generate responses using the OpenAI API. It is the interactive adapter around
+// the turn runner: it owns the request intake, the operation boundary, the user
+// prompt, and the model snapshot the turn runs on, and it delegates the whole
+// generation and tool round loop of one turn to the runner.
 func (a *Agent) Run() {
-	// The LLM client is not created here: each generation builds one from the
-	// committed model snapshot it reads below, so a switch that has committed is
-	// what the next generation runs on.
+	// The LLM client is not created here: the runner builds one per generation
+	// from the committed model snapshot this intake supplies, so a switch that has
+	// committed is what the next turn runs on.
 
 	// Start fresh only when restoration has not already supplied a history.
 	a.InitializeHistory()
 	go a.runCommandLoop()
 
-	// The main loop for passing user input to the LLM and
-	// pass responses from the LLM to the user.
+	// The intake loop: take one request, take the operation boundary it needs, and
+	// hand the turn to the runner. Responses reach the user through the event hub,
+	// not through this loop.
 	for {
 		select {
 		case <-a.chDone:
@@ -624,206 +641,29 @@ func (a *Agent) Run() {
 
 			a.appendUserPrompt(i.Content)
 
-			recoveryAttempts := 0
-			toolFailureAttempts := 0
-			for {
-				var fullResponse string
-				generationID := uuid.NewString()
-				generation := turn.generation(generationID)
-				generation.emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
-
-				// Generate on the committed model snapshot: the copied provider
-				// configuration and model ID this generation runs on. Reading it
-				// takes no provider or preference work, and it cannot report a
-				// model an install is still working on.
-				snapshot := a.models.runtimeSnapshot()
-				// Setup cancelable context for this generation run, derived from
-				// the context this operation handle owns.
-				reqCtx, cancel := context.WithCancel(operation.Context())
-				finishRequest := cancel
-
-				ctx, l := reqCtx, a.dependencies.Logger
-
-				if snapshot.ProviderCfg == nil {
-					l.Error("Active provider is not configured")
-					finishRequest()
-					generation.emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
-					break
-				}
-
-				providerConfig := *snapshot.ProviderCfg
-				llm := NewCustomOpenAILLM(
-					providerConfig.APIKey,
-					providerConfig.BaseURL,
-					snapshot.ModelID,
-				)
-				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
-				activity := newInferenceActivity()
-				monitor := a.monitor.Start(ctx, a.policy().Monitor, providerConfig, activity, generation)
-
-				// Call GenerateContent with the streaming function option and tools
-				history, _, _ := a.history.Snapshot()
-				completion, err := llm.GenerateContent(ctx, history,
-					llms.WithTools(a.dependencies.Tools.Info()),
-					llms.WithStreamingFunc(
-						func(ctx context.Context, chunk []byte) error {
-							text := string(chunk)
-
-							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
-							if contentType == StreamContentTypeText {
-								fullResponse += text
-							}
-							eventType := EventTypeText
-							phase := TurnPhaseStreamingText
-
-							switch contentType {
-							case StreamContentTypeToolCall:
-								eventType = EventTypeToolCallRequest
-								phase = TurnPhaseStreamingToolCall
-							case StreamContentTypeReasoning:
-								eventType = EventTypeReasoning
-								phase = TurnPhaseStreamingReasoning
-							}
-
-							activity.touch()
-							generation.emit(&Event{Type: eventType, Content: text, Phase: phase})
-							return nil
-						},
-					),
-				)
-				monitor.Stop()
-				monitor.Wait()
-
-				if err != nil {
-					l.Error("Model generation failed", "model", snapshot.ModelID, "error", err)
-					phase := TurnPhaseFailed
-					content := fmt.Sprintf("[Error: %s]", err)
-					detail := err.Error()
-					if errors.Is(err, context.Canceled) {
-						phase = TurnPhaseCanceled
-						content = "[Turn canceled]"
-						detail = "context canceled"
-						if fullResponse != "" {
-							fullResponse += a.policy().UnfinishedToken
-							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
-						}
-					}
-					generationState := GenerationStateFailed
-					if phase == TurnPhaseCanceled {
-						generationState = GenerationStateCanceled
-					}
-					generation.emit(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, GenerationState: generationState, End: true})
-					finishRequest()
-					break // break inner loop, let user try again
-				}
-				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
-					l.Error("Model returned no choices", "model", snapshot.ModelID)
-					generation.emit(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
-					finishRequest()
-					break
-				}
-
-				choice := completion.Choices[0]
-
-				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
-					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
-					l.Error("Incomplete model response", "model", snapshot.ModelID, "finish_reason", choice.StopReason)
-					generation.emit(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
-					finishRequest()
-					break
-				}
-				if err := a.validateToolCalls(choice); err != nil {
-					recoveryAttempts++
-					l.Error("Invalid model tool call", "model", snapshot.ModelID, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
-					detail := fmt.Sprintf("Invalid tool call: %s", err)
-					if recoveryAttempts > 2 {
-						generation.emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
-						finishRequest()
-						break
-					}
-					generation.emit(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
-					a.appendHistory(llms.TextParts(llms.ChatMessageTypeHuman,
-						"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
-					finishRequest()
-					continue
-				}
-				generation.emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
-				assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
-				if choice.Content != "" {
-					assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
-				}
-				for _, call := range choice.ToolCalls {
-					assistant.Parts = append(assistant.Parts, call)
-				}
-				if len(assistant.Parts) > 0 {
-					a.appendHistory(assistant)
-				}
-				if len(choice.ToolCalls) == 0 {
-					generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
-					finishRequest()
-					break
-				}
-				failedTools := false
-				for _, call := range choice.ToolCalls {
-					toolName := call.FunctionCall.Name
-					intent := fmt.Sprintf("Use tool %q", toolName)
-					if registeredTool, ok := a.dependencies.Tools.Get(toolName); ok {
-						intent = registeredTool.Describe(ctx, call.FunctionCall.Arguments)
-					}
-					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
-					generation.emit(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
-					var toolResult string
-					toolErr := ctx.Err()
-					if toolErr == nil {
-						toolResult, toolErr = a.dependencies.Tools.UseWithDiagnostics(ctx, toolName, call.FunctionCall.Arguments)
-					} else {
-						encoded, _ := json.Marshal(map[string]string{"status": "error", "error": "tool skipped: " + toolErr.Error()})
-						toolResult = string(encoded)
-					}
-					if toolErr != nil {
-						failedTools = true
-						l.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
-						outcome := *callEvent
-						outcome.State = ToolCallStateFailed
-						if errors.Is(toolErr, context.Canceled) {
-							outcome.State = ToolCallStateCanceled
-						}
-						outcome.Result = toolResult
-						outcome.Error = toolErr.Error()
-						generation.emit(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
-					} else {
-						outcome := *callEvent
-						outcome.State = ToolCallStateSucceeded
-						outcome.Result = toolResult
-						generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &outcome})
-					}
-					a.appendHistory(llms.MessageContent{
-						Role:  llms.ChatMessageTypeTool,
-						Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
-					})
-				}
-				if ctx.Err() != nil {
-					detail := ctx.Err().Error()
-					finishRequest()
-					generation.emit(&Event{Type: EventTypeError, Content: "[Turn canceled: " + detail + "]", Phase: TurnPhaseCanceled, Detail: detail, End: true})
-					break
-				}
-				finishRequest()
-				if failedTools {
-					toolFailureAttempts++
-				} else {
-					toolFailureAttempts = 0
-				}
-				if toolFailureAttempts >= 3 {
-					detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
-					l.Error("Tool recovery limit reached", "model", snapshot.ModelID)
-					generation.emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
-					break
-				}
-				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
-			}
+			a.turns.RunTurn(operation.Context(), a.turnInput(turnID), turn)
 			operation.finish()
 		}
+	}
+}
+
+// turnInput builds the one-turn input the runner executes: the committed model
+// snapshot this turn generates on, read after the acquired boundary has resolved
+// any pending model install, together with the history owner, the tool registry,
+// and the definition policy values the turn runs on. The intake keeps the request
+// loop, the operation boundary, and the user prompt; the runner is handed values
+// and interfaces, never the agent.
+func (a *Agent) turnInput(turnID string) TurnInput {
+	policy := a.policy()
+	return TurnInput{
+		TurnID:  turnID,
+		Model:   a.models.runtimeSnapshot(),
+		History: a.history,
+		Tools:   a.dependencies.Tools,
+		Policy: TurnPolicy{
+			UnfinishedToken: policy.UnfinishedToken,
+			Monitor:         policy.Monitor,
+		},
 	}
 }
 
@@ -925,76 +765,6 @@ func (a *Agent) emitCompactionEnd(emitter EventEmitter, phase TurnPhase, content
 		typeOfEvent = EventTypeError
 	}
 	emitter.emit(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
-}
-
-func (a *Agent) validateToolCalls(choice *llms.ContentChoice) error {
-	if len(choice.ToolCalls) == 0 {
-		if choice.StopReason == "tool_calls" || choice.StopReason == "function_call" {
-			return errors.New("provider reported a tool call but supplied no structured calls")
-		}
-		if a.isToolArgumentText(choice.Content) {
-			return errors.New("provider returned tool-shaped arguments as ordinary text, without a structured tool name or call ID")
-		}
-		return nil
-	}
-	ids := make(map[string]bool)
-	for index := range choice.ToolCalls {
-		call := &choice.ToolCalls[index]
-		if strings.TrimSpace(call.ID) == "" || ids[call.ID] {
-			return fmt.Errorf("call %d has a missing or duplicate call ID", index+1)
-		}
-		ids[call.ID] = true
-		if call.Type != "function" || call.FunctionCall == nil || strings.TrimSpace(call.FunctionCall.Name) == "" {
-			return fmt.Errorf("call %q is missing a function name or has an unsupported type", call.ID)
-		}
-		if _, ok := a.dependencies.Tools.Get(call.FunctionCall.Name); !ok {
-			lower := strings.ToLower(call.FunctionCall.Name)
-			if _, ok := a.dependencies.Tools.Get(lower); !ok {
-				return fmt.Errorf("call %q names unknown tool %q", call.ID, call.FunctionCall.Name)
-			}
-			call.FunctionCall.Name = lower
-		}
-		var args map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args); err != nil || args == nil {
-			return fmt.Errorf("call %q (%s) arguments must be a complete JSON object", call.ID, call.FunctionCall.Name)
-		}
-	}
-	return nil
-}
-
-func (a *Agent) isToolArgumentText(content string) bool {
-	var args map[string]json.RawMessage
-	if json.Unmarshal([]byte(content), &args) != nil || len(args) == 0 {
-		return false
-	}
-	for _, info := range a.dependencies.Tools.Info() {
-		encoded, err := json.Marshal(info.Function.Parameters)
-		if err != nil {
-			continue
-		}
-		var schema struct {
-			Properties map[string]json.RawMessage `json:"properties"`
-			Required   []string                   `json:"required"`
-		}
-		if json.Unmarshal(encoded, &schema) != nil || len(schema.Required) == 0 {
-			continue
-		}
-		matches := true
-		for key := range args {
-			if _, ok := schema.Properties[key]; !ok {
-				matches = false
-			}
-		}
-		for _, key := range schema.Required {
-			if _, ok := args[key]; !ok {
-				matches = false
-			}
-		}
-		if matches {
-			return true
-		}
-	}
-	return false
 }
 
 // Receive waits for a message from the agent.
