@@ -1,13 +1,17 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/provider"
 )
 
@@ -252,6 +256,55 @@ func TestDispatcherSelectionOrderSurvivesOutOfOrderDiscovery(t *testing.T) {
 	}
 	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a2" {
 		t.Fatalf("out-of-order discovery decided the installed model: %+v", state)
+	}
+}
+
+// TestCompactCommandOutcomeIsCorrelatedWithItsRequest pins how the dispatcher
+// consumes the compaction run's outcome: it is recorded through the agent logger
+// against the command request that started the run, and it is not published as a
+// second terminal report for a run that has already published exactly one.
+func TestCompactCommandOutcomeIsCorrelatedWithItsRequest(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		compactor *fixedConversationCompactor
+		phase     TurnPhase
+	}{
+		{name: "compacted", compactor: &fixedConversationCompactor{result: CompactionResult{PriorContext: "prior summary"}}, phase: TurnPhaseCompacted},
+		{name: "failed", compactor: &fixedConversationCompactor{err: errors.New("compaction provider failed")}, phase: TurnPhaseFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logs := &bytes.Buffer{}
+			a := newCommandTestAgent(
+				WithConversationCompactor(test.compactor),
+				WithLogger(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))),
+			)
+			seedHistory(a, []llms.MessageContent{
+				llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+				llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
+				llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
+				llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
+			}, 3)
+			events, unsubscribe := a.Subscribe()
+			defer unsubscribe()
+			a.commands.handleUserCommand(&Request{ID: "compact-" + test.name, Command: &UserCommand{Name: CommandCompact}})
+			receiveEvent(t, events, func(event *Event) bool {
+				return event.Kind == EventKindCommand && event.Command != nil &&
+					event.Command.RequestID == "compact-"+test.name && event.Command.Status == CommandStatusAccepted
+			})
+			terminal := receiveEvent(t, events, func(event *Event) bool {
+				return event.Kind == EventKindTurn && event.End
+			})
+			if terminal.Phase != test.phase {
+				t.Fatalf("compaction terminal = %+v, want phase %s", terminal, test.phase)
+			}
+			if extra := receiveQuietly(t, events); extra != nil {
+				t.Fatalf("the compaction outcome was published as a second terminal report: %+v", extra)
+			}
+			recorded := logs.String()
+			if !strings.Contains(recorded, "request_id=compact-"+test.name) || !strings.Contains(recorded, "phase="+string(test.phase)) {
+				t.Fatalf("the compaction outcome was not correlated with its command request in the agent log: %q", recorded)
+			}
+		})
 	}
 }
 
