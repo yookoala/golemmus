@@ -99,7 +99,8 @@ type ModelCatalog struct {
 	providers map[string]provider.ProviderConfig
 
 	// discovery is the injected seam. A nil seam means no provider is ever
-	// queried, so only hardcoded model lists and configured fallbacks appear.
+	// queried, so only hardcoded model lists and configured fallbacks appear;
+	// an agent never composes one, because NewAgent fills the default registry.
 	discovery ModelDiscovery
 
 	// preferences is the optional usage ranking input. A nil store, a failed
@@ -150,6 +151,12 @@ func copyProviderConfigs(providers map[string]provider.ProviderConfig) map[strin
 // alphabetically, without a preference read or a further provider query)
 // together with the context error. It cannot interrupt a provider request that
 // an adapter has already issued; see providerTypeDiscovery.
+//
+// A context that is already canceled reports an empty listing even when every
+// provider's models are configured locally and no I/O would be needed. The
+// listings that can reach that point are the ones an agent takes while it is
+// shutting down, and answering them with a full list would hide the
+// cancellation from the caller rather than save any work.
 func (c *ModelCatalog) List(ctx context.Context, active model.Ref) ([]ModelInfo, error) {
 	if len(c.providers) == 0 {
 		return nil, nil
@@ -201,14 +208,22 @@ func (c *ModelCatalog) List(ctx context.Context, active model.Ref) ([]ModelInfo,
 }
 
 // Allows reports whether one model identity is available under the same rules
-// List uses, and returns the descriptor the listing produced for it, with
-// IsActive projected from that identity. A failed usage read does not stop the
-// answer: the alphabetical ordering decides. A canceled listing reports false,
-// because availability is never claimed from a listing that did not complete.
+// List uses, and returns the descriptor the listing produced for it. The
+// descriptor's IsActive is always true: it is the projection of the identity
+// the caller asked about, not a claim about which model is active anywhere. A
+// failed usage read does not stop the answer: the alphabetical ordering decides.
+// A canceled listing reports false, because availability is never claimed from
+// a listing that did not complete.
 //
 // This is the shared validation rule for model work: the catalog's answer is
 // the configured list, or the discovered list, or the configured fallback. It
 // is a query only: it loads, unloads, and records nothing.
+//
+// Allows is a single-candidate convenience that runs a full listing to answer
+// one identity. A caller that validates several candidates against one another
+// (the model controller's candidate check, the command dispatcher's argument
+// check) should call List once and match its own candidates against that one
+// result, rather than paying one provider round of discovery per candidate.
 func (c *ModelCatalog) Allows(ctx context.Context, ref model.Ref) (ModelInfo, bool) {
 	models, err := c.List(ctx, ref)
 	if err != nil {
@@ -246,14 +261,23 @@ func modelInfo(providerKey, providerName, modelID string, active model.Ref) Mode
 }
 
 // rankModelInfos orders models by usage count descending, then provider name,
-// then model ID. With no usage counts it is the alphabetical order alone.
+// then model ID, then provider key. With no usage counts it is the alphabetical
+// order alone.
 //
-// The provider key is the final tie-breaker. It only separates entries the
-// name and ID tie-breakers could not, which is the case where two providers
-// report the same model ID under the same provider name; there the previous
-// ordering depended on unstable-sort internals and map iteration order, so this
-// makes an order that was already arbitrary deterministic. It changes no order
-// that was previously determined.
+// The provider key makes the comparator a total order over distinct
+// (provider key, model ID) pairs, so the ranking cannot depend on sort
+// internals. Visit order is already sorted by provider key, so today's inputs
+// are deterministic with or without that tie-breaker: it only separates entries
+// the name and ID tie-breakers could not, which is where two providers report
+// the same model ID under the same provider name. It guarantees that case stays
+// deterministic instead of changing any order that was already determined.
+//
+// One micro-difference from the previous ranking: the agent kept whatever map a
+// preference store returned even when the read also reported an error, so a
+// store that returned partial counts plus an error was ranked by those counts.
+// The catalog discards the counts whenever the read reports an error and ranks
+// alphabetically. db.ModelStore returns nil counts with every error, so no
+// store the application wires reaches this difference.
 func rankModelInfos(models []ModelInfo, usageCounts map[model.Ref]int) {
 	sort.Slice(models, func(i, j int) bool {
 		if usageCounts != nil {
