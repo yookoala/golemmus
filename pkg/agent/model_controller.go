@@ -441,12 +441,12 @@ func (c *ModelController) switchActiveModel(ctx context.Context, providerKey, mo
 // without a stored selection: a missing store, a failed read, or an empty
 // history leaves the committed state untouched.
 //
-// Deferred: this is the one model-state mutation that does not run behind an
+// TODO(016): this is the one model-state mutation that does not run behind an
 // operation handle. Child 014 kept restoration startup-only and added no runtime
 // restoration command, so this call still runs before Run takes intake and cannot
-// overlap a turn, compaction, restoration, or install. Making restoration
-// reachable at runtime means one command that acquires the boundary through the
-// command dispatcher, which is a separate decision from extracting the dispatcher.
+// overlap a turn, compaction, restoration, or install. Child 016 owns the startup
+// and runtime wiring, and reaching restoration at runtime there means one command
+// that acquires the boundary through the command dispatcher.
 func (c *ModelController) restoreLastSelection() error {
 	preferences := c.deps.preferences
 	if preferences == nil {

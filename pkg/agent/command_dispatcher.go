@@ -2,15 +2,12 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 const (
@@ -159,8 +156,9 @@ type commandDispatcherDeps struct {
 //     offered-ID-bound, and action-bound, and current lease and eligibility are
 //     rechecked at every action boundary.
 //   - Shutdown rejects intake, cancels the context provider queries run on,
-//     resolves every reservation the intake still holds, invalidates pending
-//     continuations, and joins the workers the dispatcher started.
+//     resolves the reservations the drain finds in the intake, invalidates pending
+//     continuations, and joins the workers the dispatcher started. A handler takes
+//     no operation boundary once the stop has been requested.
 //
 // It holds no Agent pointer, no concrete database, and no UI state. Command
 // handling never writes the conversation history except through the compaction
@@ -224,6 +222,9 @@ func newCommandDispatcher(deps commandDispatcherDeps) *CommandDispatcher {
 	if deps.history == nil || deps.monitorPolicy == nil {
 		panic("agent: newCommandDispatcher requires a history owner and a monitor policy reader")
 	}
+	// The dependency invariant is the panic guard above: NewAgent always supplies
+	// the agent's resolved root context, so the root fallback only covers a
+	// dispatcher built directly by a test.
 	root := deps.root
 	if root == nil {
 		root = context.Background()
@@ -233,16 +234,12 @@ func newCommandDispatcher(deps commandDispatcherDeps) *CommandDispatcher {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	monitorPolicy := deps.monitorPolicy
-	if monitorPolicy == nil {
-		monitorPolicy = DefaultTurnMonitorOptions
-	}
 	return &CommandDispatcher{
 		operations:               deps.operations,
 		models:                   deps.models,
 		compactions:              deps.compactions,
 		history:                  deps.history,
-		monitorPolicy:            monitorPolicy,
+		monitorPolicy:            deps.monitorPolicy,
 		sessions:                 deps.sessions,
 		directory:                deps.directory,
 		restore:                  deps.restore,
@@ -359,10 +356,13 @@ func (d *CommandDispatcher) sendFinalizedModelSelection(request *Request) error 
 
 // requestStop is the agent's permanent stop as the dispatcher runs it: it asks the
 // operation controller to stop, cancels the context provider queries run on,
-// invalidates every pending session continuation, and resolves every selection
-// reservation the intake still holds, so a stop cannot leave a barrier or a
-// continuation behind. It is idempotent, and it does not wait for the workers to
-// end: awaitWorkers is the join path.
+// invalidates every pending session continuation, and resolves the reservations the
+// drain finds in the intake, so a stop cannot leave a barrier or a continuation
+// behind. A request sent after the drain has run is rejected by the intake itself,
+// and the controller's idle rule ignores an outstanding reservation once the stop
+// has been requested, so no request can hold a barrier past the stop either way.
+// It is idempotent, and it does not wait for the workers to end: awaitWorkers is the
+// join path.
 func (d *CommandDispatcher) requestStop() {
 	d.stopOnce.Do(func() {
 		close(d.done)
@@ -373,22 +373,25 @@ func (d *CommandDispatcher) requestStop() {
 	})
 }
 
-// awaitWorkers joins every worker the dispatcher started: the command loop and
-// the discovery and validation workers it scheduled. It needs no UI and no event
+// awaitWorkers joins every worker the dispatcher started: the command loop and the
+// discovery and validation workers it scheduled. It needs no UI and no event
 // consumer: it is the dispatcher's own completion signal.
 //
-// The compact and session-restore goroutines are not joined here. Each one holds
-// an operation boundary from the moment its handler acquires the handle until the
-// boundary is released, so the operation controller's idle join is what waits for
-// them.
+// The compact and session-restore goroutines are not joined here. Each one holds an
+// operation boundary from the moment its handler takes the handle until the boundary
+// is released, so the operation controller's idle join is what waits for one that
+// has started. That join is complete only because the handlers refuse to take a
+// boundary once the stop has been requested: the controller reports a stopping agent
+// as available rather than busy, so keeping a stopped agent off a fresh boundary is
+// the handlers' rule, and it is stated on each of them.
 func (d *CommandDispatcher) awaitWorkers() {
 	d.workers.Wait()
 }
 
-// resolveQueuedSelections retires the reservations of every request the intake
-// still holds. Those requests are dropped by the stop, and a reservation left
-// behind by a dropped request would otherwise be one the agent can no longer
-// resolve through its own loop.
+// resolveQueuedSelections retires the reservations of the requests the intake is
+// holding when the stop drains it. Those requests are dropped by the stop, and a
+// reservation left behind by a dropped request would otherwise be one the agent can
+// no longer resolve through its own loop.
 func (d *CommandDispatcher) resolveQueuedSelections() {
 	for {
 		select {
@@ -653,28 +656,4 @@ func (d *CommandDispatcher) emitCommandEvent(request *Request, status CommandSta
 // emitSelection publishes one selection the dispatcher has offered.
 func (d *CommandDispatcher) emitSelection(selection *SelectionRequest) {
 	d.events.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: selection})
-}
-
-// ValidateSession reports whether a listed session may be offered or acted
-// on: its snapshot version must match, it must not hold a live lease, and
-// its history and transcript must decode and normalize cleanly. Corrupt or
-// live sessions stay disabled in listings.
-func ValidateSession(value session.Session, now time.Time) error {
-	if value.Version != session.Version {
-		return fmt.Errorf("incompatible session version")
-	}
-	if value.Lease != "" && value.LeaseExpiresAt != nil && value.LeaseExpiresAt.After(now) {
-		return fmt.Errorf("active session")
-	}
-	if _, _, err := DecodeHistory(value.History); err != nil {
-		return fmt.Errorf("corrupt session history")
-	}
-	var snapshot transcript.Snapshot
-	if err := json.Unmarshal(value.Transcript, &snapshot); err != nil {
-		return fmt.Errorf("corrupt session transcript")
-	}
-	if _, err := transcript.NormalizeInterrupted(snapshot); err != nil {
-		return fmt.Errorf("corrupt session transcript")
-	}
-	return nil
 }

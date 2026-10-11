@@ -534,6 +534,57 @@ func TestTwoArgumentModelSelectionReservesDispatchOrderAtIntake(t *testing.T) {
 	}
 }
 
+// TestDispatcherCompactAfterStopDoesNotTakeAFreshBoundary pins the compact handler's
+// rule that a stopped agent takes no new operation boundary. The operation controller
+// reports a stopping agent as available rather than busy, so without that rule a
+// command still inside the loop when the stop arrives would be handed a boundary the
+// cleanup join had already observed idle.
+func TestDispatcherCompactAfterStopDoesNotTakeAFreshBoundary(t *testing.T) {
+	compactor := &fixedConversationCompactor{result: CompactionResult{PriorContext: "prior summary"}}
+	a := newCommandTestAgent(WithConversationCompactor(compactor))
+	t.Cleanup(func() { _ = a.Exit() })
+	seedHistory(a, []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
+		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
+	}, 3)
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	// The stop is asked of the dispatcher, not of the whole agent, so the hub stays
+	// open and the command's own outcome is what this test reads.
+	a.commands.requestStop()
+	a.commands.handleUserCommand(&Request{ID: "compact-after-stop", Command: &UserCommand{Name: CommandCompact}})
+	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
+	if event.Command.Status != CommandStatusCanceled || event.Command.Code != "shutdown" {
+		t.Fatalf("post-stop compaction = %+v, want canceled with shutdown", event.Command)
+	}
+	if compactor.calls != 0 {
+		t.Fatalf("a stopped agent ran %d compaction runs", compactor.calls)
+	}
+	if _, ok := a.tryAcquireOperation(); !ok {
+		t.Fatal("the post-stop compaction left the operation boundary held")
+	}
+}
+
+// TestDispatcherSessionResumeAfterStopDoesNotTakeAFreshBoundary pins the same rule on
+// the resume arm, which takes the boundary the same way a turn and a compaction do.
+func TestDispatcherSessionResumeAfterStopDoesNotTakeAFreshBoundary(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "target")
+	fixture.client.commands.requestStop()
+	// The listing is still handled after the stop, so the reply reaches the resume
+	// arm exactly as a reply already inside the command loop would.
+	selection := fixture.list(t, "resume-after-stop")
+	result := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: "resume"})
+	if result.Status != CommandStatusCanceled || result.Code != "shutdown" {
+		t.Fatalf("post-stop resume = %+v, want canceled with shutdown", result)
+	}
+	if _, ok := fixture.client.tryAcquireOperation(); !ok {
+		t.Fatal("the post-stop resume left the operation boundary held")
+	}
+}
+
 // liveSelectionEvent matches the command events of the named selection requests.
 func liveSelectionEvent(requestIDs ...string) func(*Event) bool {
 	wanted := make(map[string]struct{}, len(requestIDs))
