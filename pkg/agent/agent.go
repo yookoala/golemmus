@@ -153,13 +153,13 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 
 		if appConfig != nil {
 			// The configured default provider and model are definition policy.
-			// Which model is active now stays mutable runtime state.
+			// Which model is active now stays mutable runtime state, and NewAgent
+			// seeds it from the resolved definition once every option has run.
 			identity := model.Ref{ProviderKey: appConfig.DefaultProvider}
 			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
 				identity.ID = p.Model
 			}
 			a.updateDefinition(func(definition *AgentDefinition) { definition.DefaultModel = identity })
-			a.initializeActiveModel()
 		}
 
 		return nil
@@ -298,6 +298,10 @@ func WithModelDiscovery(discovery ModelDiscovery) AgentOption {
 // provider type. Passing nil does not disable it: NewAgent replaces a nil seam
 // with the default provider registry, so nil means "use the default", and an
 // agent always has a seam.
+//
+// A custom seam inherits the single-agent limitation stated on
+// providerTypeLifecycle: nothing at this boundary keeps a model one agent loaded
+// safe from another agent configured with the same provider.
 func WithProviderLifecycle(lifecycle ProviderLifecycle) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with provider lifecycle", "id", a.id)
@@ -349,20 +353,6 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		chDone:                   make(chan int),
 	}
 
-	// The model controller is composed before any option runs, because
-	// WithAppConfig seeds the active-model state through it. Its dependencies are
-	// read lazily, so the defaults and stores the options resolve below are the
-	// ones it uses.
-	a.models = newModelController(modelControllerDeps{
-		catalog: func() *ModelCatalog {
-			return newModelCatalog(a.dependencies.AppConfig, a.dependencies.ModelDiscovery, a.dependencies.ModelPreferences)
-		},
-		preferences: func() model.PreferenceStore { return a.dependencies.ModelPreferences },
-		lifecycle:   func() ProviderLifecycle { return a.dependencies.ProviderLifecycle },
-		root:        func() context.Context { return a.dependencies.Context },
-		logger:      func() *slog.Logger { return a.dependencies.Logger },
-	})
-
 	// Apply the provided configurations to the agent. The safe default logger is
 	// resolved before any option runs, so a rejected option is always reported
 	// through a logger that exists.
@@ -394,6 +384,23 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.dependencies.ProviderLifecycle == nil {
 		a.dependencies.ProviderLifecycle = newProviderTypeLifecycle(provider.Index)
 	}
+	// The model controller is composed after the options and the defaults above
+	// have resolved, so it holds the resolved dependencies as values rather than
+	// reading them back through the agent: the configuration, the discovery seam,
+	// the preference store, the lifecycle seam, the root context, and the logger
+	// it was built with are the ones the agent runs on, and they do not change
+	// afterwards. Its committed state then starts from the resolved definition's
+	// default model, which is why the seeding happens here rather than inside an
+	// option: the last configuration applied is the one that seeds the agent.
+	a.models = newModelController(modelControllerDeps{
+		appConfig:   a.dependencies.AppConfig,
+		discovery:   a.dependencies.ModelDiscovery,
+		preferences: a.dependencies.ModelPreferences,
+		lifecycle:   a.dependencies.ProviderLifecycle,
+		root:        a.dependencies.Context,
+		logger:      a.dependencies.Logger,
+	})
+	a.initializeActiveModel()
 	// The operation controller owns per-agent scheduling, and its handles derive
 	// from the agent's resolved root context. Model-install work runs through the
 	// agent's executor, never under the controller lock.
@@ -452,9 +459,23 @@ func (a *Agent) updateDefinition(update func(definition *AgentDefinition)) {
 // initializeActiveModel seeds the model controller's committed state from the
 // definition's default model identity. The active model stays runtime state; the
 // definition only names the configured default. Seeding is composition, not a
-// switch: it validates nothing, loads nothing, and records nothing.
+// switch: it validates nothing, loads nothing, and records nothing. NewAgent
+// calls it once, after every option and default has resolved, so the resolved
+// definition and the resolved dependencies are what the agent starts with.
 func (a *Agent) initializeActiveModel() {
 	a.models.seed(a.policy().DefaultModel)
+}
+
+// modelQuery builds the catalog for one model query and returns the context and
+// active-model identity that query runs with. The model controller answers both
+// in one call: the catalog is its defensive configuration snapshot, taken per
+// query, so a listing in progress is not changed by a later configuration edit
+// and no provider query runs under an agent lock, and the active identity is its
+// committed one, so a listing reports what is committed and never a candidate an
+// install is still working on.
+func (a *Agent) modelQuery() (*ModelCatalog, context.Context, model.Ref) {
+	catalog, active := a.models.query()
+	return catalog, a.dependencies.Context, active
 }
 
 // SetSystemPrompt sets the system prompt for the agent, which is used to
@@ -465,16 +486,6 @@ func (a *Agent) initializeActiveModel() {
 func (a *Agent) SetSystemPrompt(prompt string) {
 	slog.Debug("set system prompt", "id", a.id, "prompt", prompt)
 	a.updateDefinition(func(definition *AgentDefinition) { definition.SystemPrompt = prompt })
-}
-
-// modelQuery builds the catalog for one model query and returns the context and
-// active-model identity that query runs with. The catalog is the model
-// controller's defensive configuration snapshot, taken per query, so a listing
-// in progress is not changed by a later configuration edit and no provider query
-// runs under an agent lock. The active identity is the controller's committed
-// one: a listing reports what is committed, never a candidate being installed.
-func (a *Agent) modelQuery() (*ModelCatalog, context.Context, model.Ref) {
-	return a.models.catalog(), a.dependencies.Context, a.models.activeRef()
 }
 
 // ListAllModels queries all active providers and groups models into a single

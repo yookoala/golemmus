@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/model"
 	"github.com/yookoala/golemmus/pkg/provider"
 )
@@ -94,33 +95,41 @@ func (l *providerTypeLifecycle) Ping(providerCfg provider.ProviderConfig) error 
 	return providerType.Ping(&providerCfg)
 }
 
-// modelControllerDeps are the live dependency reads a model controller runs
-// with. Each one is a function rather than a value because the controller is
-// composed before the agent's options finish resolving its dependencies
-// (WithModelPreferences, WithContext, and the default provider lifecycle are
-// applied after it exists), and because a test can build a controller directly
-// with a controlled lifecycle adapter and a preference fake without reaching
-// through an Agent.
+// modelControllerDeps are the dependencies a model controller runs with. Each
+// one is a resolved value rather than a read back through the agent: NewAgent
+// composes the controller after its options and defaults have resolved, so the
+// controller holds the same lifecycle adapter, stores, and logger the agent
+// ended up with, and a test can build a controller directly with a controlled
+// lifecycle adapter and a preference fake without reaching through an Agent.
+//
+// Invariant: the dependencies are frozen when the controller is composed. An
+// agent's dependencies are resolved by NewAgent, and no supported path replaces
+// them afterwards, so a controller never sees a dependency swap while an
+// installation is running. A test that wants other dependencies builds a
+// controller of its own.
 type modelControllerDeps struct {
-	// catalog builds one defensive configuration snapshot per call, so a later
-	// edit to the caller's configuration cannot change a validation or an
-	// installation that is already running.
-	catalog func() *ModelCatalog
-
-	// preferences returns the injected model-preference store, or nil when the
-	// agent records and restores nothing.
-	preferences func() model.PreferenceStore
+	// appConfig, discovery, and preferences are what each configuration snapshot
+	// is taken from. The snapshot is built per query rather than held here, so a
+	// later edit to the caller's configuration cannot change a validation or an
+	// installation that is already running. A nil configuration, a nil discovery
+	// seam, and a nil preference store are all meaningful: the agent has no
+	// providers configured, asks none, and records nothing.
+	appConfig   *config.Config
+	discovery   ModelDiscovery
+	preferences model.PreferenceStore
 
 	// lifecycle is the provider lifecycle seam the installation runs through.
-	lifecycle func() ProviderLifecycle
+	// It is required: a controller with no seam has no way to reach a provider.
+	lifecycle ProviderLifecycle
 
-	// root returns the context validation and preference reads run on. Threading
-	// the owning operation context through model work is the deferral the
-	// 004/016 markers already record; this child does not change it.
-	root func() context.Context
+	// root is the context validation and preference reads run on. Threading the
+	// owning operation context through model work is the deferral the 008/016
+	// markers already record; this child does not change it.
+	root context.Context
 
-	// logger reports a restoration failure the caller cannot act on.
-	logger func() *slog.Logger
+	// logger reports a restoration failure the caller cannot act on. It is
+	// required: a controller that fails quietly is a bug.
+	logger *slog.Logger
 }
 
 // committedModelState is the model state the controller has published. It is
@@ -167,16 +176,6 @@ type modelRuntimeSnapshot struct {
 	ModelID string
 }
 
-// copyProviderConfig copies a provider configuration and its hardcoded model
-// list. The Extra map is shared: adapters read it and neither the controller nor
-// the catalog writes it.
-func copyProviderConfig(providerCfg provider.ProviderConfig) provider.ProviderConfig {
-	if providerCfg.Models != nil {
-		providerCfg.Models = append([]string(nil), providerCfg.Models...)
-	}
-	return providerCfg
-}
-
 // ModelController owns one agent's active provider and model state: the
 // selected provider key, that provider's copied configuration, and the selected
 // model ID. It is the only place that reads or writes them.
@@ -197,14 +196,15 @@ func copyProviderConfig(providerCfg provider.ProviderConfig) provider.ProviderCo
 //     when an install may run and owns the exclusivity; ModelController performs
 //     the install it is handed. Neither reaches into the other's locks. A switch
 //     asked for outside that boundary is not serialized here, which is why the
-//     startup restoration is the only such caller and TODO(014) moves it behind
-//     the boundary.
+//     startup restoration is the only such production caller and TODO(014) moves
+//     it behind the boundary.
 //   - Validation is the catalog's rule, asked of the provider being installed.
 //     It loads, unloads, and records nothing.
 //
 // It owns no scheduling state, no provider lifetime beyond the calls it makes,
 // and no cross-agent claim: the state is per agent, and the default lifecycle
-// adapter is single-agent.
+// adapter is single-agent. Its dependencies are the resolved values it was
+// composed with; modelControllerDeps states that invariant.
 type ModelController struct {
 	deps modelControllerDeps
 
@@ -218,7 +218,17 @@ type ModelController struct {
 // newModelController builds the model-state owner for one agent. The committed
 // state starts as the default provider key with no model, which is what an
 // agent with no application configuration reports.
+//
+// The lifecycle seam, the root context, and the logger are required. A
+// controller missing one of them cannot install a model or report a failure, so
+// they are refused here, with the reason named, rather than surfacing later as
+// a confusing switch error. The application configuration, the discovery seam,
+// and the preference store are optional: they mean no provider is configured,
+// no provider is asked, and no selection is recorded.
 func newModelController(deps modelControllerDeps) *ModelController {
+	if deps.lifecycle == nil || deps.root == nil || deps.logger == nil {
+		panic("agent: newModelController requires a provider lifecycle, a root context, and a logger")
+	}
 	return &ModelController{
 		deps: deps,
 		committed: committedModelState{
@@ -227,11 +237,21 @@ func newModelController(deps modelControllerDeps) *ModelController {
 	}
 }
 
-// catalog builds one defensive configuration snapshot. It is exposed so the
-// agent's listing and selection paths ask the catalog through this controller
-// rather than composing a snapshot of their own.
-func (c *ModelController) catalog() *ModelCatalog {
-	return c.deps.catalog()
+// newCatalog builds one defensive configuration snapshot from the controller's
+// dependencies. The controller's own validation and seeding use it directly; the
+// agent's model queries use query, which pairs a snapshot with the committed
+// identity. Either way no caller composes a configuration snapshot of its own.
+func (c *ModelController) newCatalog() *ModelCatalog {
+	return newModelCatalog(c.deps.appConfig, c.deps.discovery, c.deps.preferences)
+}
+
+// query answers one model query: a fresh defensive configuration snapshot and
+// the committed identity that query projects IsActive from. The snapshot and the
+// identity come out of one call, so a listing is not assembled from two separate
+// reads that a commit could land between.
+func (c *ModelController) query() (*ModelCatalog, model.Ref) {
+	providerKey, _, modelID := c.identity()
+	return c.newCatalog(), model.Ref{ProviderKey: providerKey, ID: modelID}
 }
 
 // seed installs the configured default identity as the committed state. It is
@@ -239,15 +259,15 @@ func (c *ModelController) catalog() *ModelCatalog {
 // nothing, unloads nothing, and records nothing. A provider key that names no
 // configured provider commits no configuration and no model, which is how an
 // unavailable configured model stays observable to readers.
-func (c *ModelController) seed(identity model.Ref) {
+func (c *ModelController) seed(ref model.Ref) {
 	var providerCfg *provider.ProviderConfig
-	if configured, ok := c.deps.catalog().ProviderConfig(identity.ProviderKey); ok {
+	if configured, ok := c.newCatalog().ProviderConfig(ref.ProviderKey); ok {
 		providerCfg = &configured
 	}
 	c.commit(committedModelState{
-		providerKey: identity.ProviderKey,
+		providerKey: ref.ProviderKey,
 		providerCfg: providerCfg,
-		modelID:     identity.ID,
+		modelID:     ref.ID,
 	})
 }
 
@@ -268,11 +288,20 @@ func (c *ModelController) committedState() committedModelState {
 	return c.committed.copy()
 }
 
-// activeRef reports the committed model identity. It is the identity the
-// catalog projects IsActive from for this agent's listings.
-func (c *ModelController) activeRef() model.Ref {
-	state := c.committedState()
-	return model.Ref{ProviderKey: state.providerKey, ID: state.modelID}
+// identity reports the committed provider key, the provider name (falling back
+// to the provider key when the committed configuration names none), and the
+// model ID. It is the read the identity-only callers use: it copies no provider
+// configuration, so a caller that needs only the identity does not pay for a
+// model list it will not read, and the controller's own configuration pointer
+// never leaves through it.
+func (c *ModelController) identity() (providerKey, providerName, modelID string) {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	name := c.committed.providerKey
+	if c.committed.providerCfg != nil && c.committed.providerCfg.Name != "" {
+		name = c.committed.providerCfg.Name
+	}
+	return c.committed.providerKey, name, c.committed.modelID
 }
 
 // runtimeSnapshot returns the committed model state a generation or a compaction
@@ -289,19 +318,14 @@ func (c *ModelController) runtimeSnapshot() modelRuntimeSnapshot {
 }
 
 // publicState reports the committed model state for observers: the provider key,
-// the provider name (falling back to the provider key when the configuration
-// names none), and the model ID. Credentials, base URLs, and transport
+// the provider name, and the model ID. Credentials, base URLs, and transport
 // configuration never cross this boundary.
 func (c *ModelController) publicState() ModelState {
-	state := c.committedState()
-	name := state.providerKey
-	if state.providerCfg != nil && state.providerCfg.Name != "" {
-		name = state.providerCfg.Name
-	}
+	providerKey, providerName, modelID := c.identity()
 	return ModelState{
-		ProviderKey:  state.providerKey,
-		ProviderName: name,
-		ModelID:      state.modelID,
+		ProviderKey:  providerKey,
+		ProviderName: providerName,
+		ModelID:      modelID,
 	}
 }
 
@@ -326,7 +350,7 @@ func (c *ModelController) publicState() ModelState {
 // while provider and preference I/O is in flight. Installation exclusivity comes
 // from the operation boundary that scheduled this call, not from this method.
 func (c *ModelController) switchActiveModel(ctx context.Context, providerKey, modelID string) error {
-	catalog := c.deps.catalog()
+	catalog := c.newCatalog()
 	if !catalog.HasConfiguration() {
 		return errors.New("application configuration is not available")
 	}
@@ -349,10 +373,10 @@ func (c *ModelController) switchActiveModel(ctx context.Context, providerKey, mo
 		return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
 	}
 
-	lifecycle := c.deps.lifecycle()
-	if lifecycle == nil {
-		return errors.New("provider lifecycle is not available")
-	}
+	// The lifecycle seam is a required dependency: newModelController refuses a
+	// controller that has none, so an installation always has a way to reach its
+	// provider type.
+	lifecycle := c.deps.lifecycle
 
 	newModelLoaded := false
 	if newProviderCfg.ModelSelfManagement {
@@ -387,7 +411,7 @@ func (c *ModelController) switchActiveModel(ctx context.Context, providerKey, mo
 		}
 	}
 
-	if preferences := c.deps.preferences(); preferences != nil {
+	if preferences := c.deps.preferences; preferences != nil {
 		if err := preferences.Record(ctx, model.Ref{ProviderKey: providerKey, ID: modelID}); err != nil {
 			var rollbackErr error
 			if previous.providerCfg != nil && previous.modelID != "" && previous.providerCfg.ModelSelfManagement {
@@ -423,14 +447,14 @@ func (c *ModelController) switchActiveModel(ctx context.Context, providerKey, mo
 // dispatcher is the child that can reach restoration at runtime; acquiring the
 // operation boundary here belongs with it.
 func (c *ModelController) restoreLastSelection() error {
-	preferences := c.deps.preferences()
+	preferences := c.deps.preferences
 	if preferences == nil {
 		return nil
 	}
-	ctx := c.deps.root()
+	ctx := c.deps.root
 	selection, found, err := preferences.LastSelection(ctx)
 	if err != nil {
-		c.deps.logger().Debug("model preference read failed", "error", err)
+		c.deps.logger.Debug("model preference read failed", "error", err)
 		return nil
 	}
 	if !found {
