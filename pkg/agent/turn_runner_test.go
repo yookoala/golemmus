@@ -294,7 +294,9 @@ func (h *turnHarness) nextTurnEvent(t *testing.T) *Event {
 }
 
 // collectTurnEvents appends the turn's events to the caller's list, up to and
-// including its terminal event.
+// including its terminal event, and then reads one past that event: a turn has
+// exactly one terminal event, so anything the sink still delivers for the turn is a
+// second one.
 func (h *turnHarness) collectTurnEvents(t *testing.T, events []*Event) []*Event {
 	t.Helper()
 	for {
@@ -304,13 +306,41 @@ func (h *turnHarness) collectTurnEvents(t *testing.T, events []*Event) []*Event 
 		}
 		events = append(events, event)
 		if event.End {
-			return events
+			break
+		}
+	}
+	h.assertSinkQuiet(t)
+	return events
+}
+
+// assertSinkQuiet reads one past the turn's terminal event. A completion path
+// publishes its terminal event and any second one synchronously, one after the
+// other, so a short bounded wait that sees no further turn event is enough to catch
+// a duplicate; a sink that closed is the normal end of delivery, and events that
+// belong to something other than this turn are not this turn's second terminal
+// event.
+func (h *turnHarness) assertSinkQuiet(t *testing.T) {
+	t.Helper()
+	quiet := time.After(100 * time.Millisecond)
+	for {
+		select {
+		case event, ok := <-h.stream:
+			if !ok {
+				return
+			}
+			if event.Kind != EventKindTurn {
+				continue
+			}
+			t.Fatalf("the turn published a second turn event after its terminal event: %+v", event)
+		case <-quiet:
+			return
 		}
 	}
 }
 
 // assertOneTerminalEvent pins the turn's one root terminal outcome: exactly one
-// event ends the turn, and nothing follows it.
+// event ends the turn, and nothing follows it. collectTurnEvents supplies the second
+// half of that by reading one past the terminal event before it returns.
 func assertOneTerminalEvent(t *testing.T, events []*Event) *Event {
 	t.Helper()
 	terminal := 0
@@ -339,6 +369,17 @@ func generationStates(events []*Event) map[string]GenerationState {
 		states[event.GenerationID] = event.GenerationState
 	}
 	return states
+}
+
+// describeTurnEvents renders the events a turn published in the order they arrived,
+// so a failure message says what the turn actually published instead of a list of
+// pointers.
+func describeTurnEvents(events []*Event) string {
+	descriptions := make([]string, 0, len(events))
+	for _, event := range events {
+		descriptions = append(descriptions, fmt.Sprintf("%s phase=%s end=%v", event.Type, event.Phase, event.End))
+	}
+	return strings.Join(descriptions, ", ")
 }
 
 func TestTurnRunnerCompletesOneTurnAndReportsItsResult(t *testing.T) {
@@ -613,13 +654,32 @@ func TestTurnRunnerReportsAGenerationFailureAsAFailedTurn(t *testing.T) {
 }
 
 func TestTurnRunnerReportsNoChoicesAsAFailedTurn(t *testing.T) {
-	h := newTurnHarness(t, func(ctx context.Context, call int, opts *llms.CallOptions) (*llms.ContentResponse, error) {
-		return &llms.ContentResponse{}, nil
-	})
-	result := h.runTurn(t)
-	terminal := assertOneTerminalEvent(t, h.collectTurnEvents(t, nil))
-	if result.Outcome != TurnOutcomeFailed || terminal.GenerationState != GenerationStateFailed {
-		t.Fatalf("turn result = %+v, terminal = %+v", result, terminal)
+	completions := []struct {
+		name       string
+		completion *llms.ContentResponse
+	}{
+		{"a generation that returned nothing", nil},
+		{"a generation with no choices", &llms.ContentResponse{}},
+		{"a generation with a nil choice", &llms.ContentResponse{Choices: []*llms.ContentChoice{nil}}},
+	}
+	for _, test := range completions {
+		t.Run(test.name, func(t *testing.T) {
+			h := newTurnHarness(t, func(ctx context.Context, call int, opts *llms.CallOptions) (*llms.ContentResponse, error) {
+				return test.completion, nil
+			})
+			result := h.runTurn(t)
+			terminal := assertOneTerminalEvent(t, h.collectTurnEvents(t, nil))
+
+			if result.Outcome != TurnOutcomeFailed || terminal.GenerationState != GenerationStateFailed {
+				t.Fatalf("turn result = %+v, terminal = %+v", result, terminal)
+			}
+			if terminal.Type != EventTypeText || terminal.Content != "[Error: model returned no choices]" {
+				t.Fatalf("terminal event = %+v", terminal)
+			}
+			if result.Text != "" || result.Detail != "model returned no choices" {
+				t.Fatalf("a turn that never answered reported %+v", result)
+			}
+		})
 	}
 }
 
@@ -910,6 +970,13 @@ func TestTurnRunnerRefusesAnIncompleteTurnInput(t *testing.T) {
 		{"no turn ID", TurnInput{Model: h.input.Model, History: h.input.History, Tools: h.input.Tools}},
 		{"no history", TurnInput{TurnID: "turn-one", Model: h.input.Model, Tools: h.input.Tools}},
 		{"no tools", TurnInput{TurnID: "turn-one", Model: h.input.Model, History: h.input.History}},
+		{"a monitor policy it cannot drive", TurnInput{
+			TurnID:  "turn-one",
+			Model:   h.input.Model,
+			History: h.input.History,
+			Tools:   h.input.Tools,
+			Policy:  TurnPolicy{UnfinishedToken: "[UNFINISHED]", Monitor: TurnMonitorOptions{IdleWarningAfter: 0, MinimumPingInterval: 0}},
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -926,5 +993,175 @@ func TestTurnRunnerRefusesAnIncompleteTurnInput(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+// TestAgentIntakeEndsATurnTheRunnerRefused pins the intake half of the
+// terminal-event contract. RunTurn publishes nothing when it refuses a turn, so the
+// intake publishes the one terminal event of the turn it was asked to run: an
+// observer that named a turn and never sees it end keeps that turn open forever. The
+// intake also has to release the operation boundary it took for the refused turn,
+// which is what lets the second turn run at all and lets Run finish its cleanup.
+func TestAgentIntakeEndsATurnTheRunnerRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var logs bytes.Buffer
+	a := NewAgent(WithContext(ctx), WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
+	// Monitor timings out of range are a wiring mistake the runner can only refuse:
+	// it cannot watch its own generations with them. Reaching the refusal through the
+	// definition keeps the real intake on the path the test pins.
+	a.updateDefinition(func(definition *AgentDefinition) {
+		definition.Monitor = TurnMonitorOptions{}
+	})
+	stream, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run() }()
+
+	for _, turnID := range []string{"refused-turn-one", "refused-turn-two"} {
+		if err := a.Send(&Request{Content: "a turn the runner refuses", TurnID: turnID}); err != nil {
+			t.Fatal(err)
+		}
+		var events []*Event
+	waitForTerminal:
+		for {
+			select {
+			case event := <-stream:
+				if event.Kind != EventKindTurn {
+					continue
+				}
+				if event.TurnID != turnID {
+					t.Fatalf("the intake published an event for another turn: %+v", event)
+				}
+				events = append(events, event)
+				if event.End {
+					break waitForTerminal
+				}
+			case <-ctx.Done():
+				t.Fatalf("the intake published no terminal event for %s: %s", turnID, describeTurnEvents(events))
+			}
+		}
+		if len(events) != 1 {
+			t.Fatalf("the refused turn %s published %d events, want its one terminal event only: %s", turnID, len(events), describeTurnEvents(events))
+		}
+		terminal := events[0]
+		if terminal.Type != EventTypeError || terminal.Phase != TurnPhaseFailed || !terminal.End {
+			t.Fatalf("the refused turn %s ended with %+v", turnID, terminal)
+		}
+		if !strings.HasPrefix(terminal.Content, "[Turn failed: ") || terminal.Detail == "" {
+			t.Fatalf("the refused turn %s reported %+v", turnID, terminal)
+		}
+	}
+
+	// Nothing else was published for either refused turn.
+	quiet := time.After(100 * time.Millisecond)
+drain:
+	for {
+		select {
+		case event, ok := <-stream:
+			if !ok {
+				break drain
+			}
+			if event.Kind == EventKindTurn {
+				t.Fatalf("the intake published an extra turn event after the refused turns: %+v", event)
+			}
+		case <-quiet:
+			break drain
+		}
+	}
+
+	if err := a.Exit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("the intake never finished cleanup after a refused turn: it still holds the operation boundary")
+	}
+	if count := strings.Count(logs.String(), "Turn could not run"); count != 2 {
+		t.Fatalf("the intake reported %d refused turns, want 2: %s", count, logs.String())
+	}
+}
+
+func TestTurnRunnerReportsTheLastCommittedAssistantTextWhenALaterGenerationAddsNothing(t *testing.T) {
+	stub := &recordingReadTool{}
+	h := newTurnHarness(t, func(ctx context.Context, call int, opts *llms.CallOptions) (*llms.ContentResponse, error) {
+		if call == 1 {
+			if err := streamChunks(ctx, opts, streamedText("reading the file")); err != nil {
+				return nil, err
+			}
+			return scriptedCompletion("reading the file", "tool_calls", scriptedToolCall("call_a", "read", `{"filename":"a"}`)), nil
+		}
+		// A provider that answers the tool result with no content and no tool call:
+		// the turn is over, and the text its result reports is the one the turn last
+		// committed, not an empty answer.
+		return scriptedCompletion("", "stop"), nil
+	}, stub)
+	result := h.runTurn(t)
+	terminal := assertOneTerminalEvent(t, h.collectTurnEvents(t, nil))
+
+	if result.Outcome != TurnOutcomeCompleted || result.Text != "reading the file" {
+		t.Fatalf("turn result = %+v", result)
+	}
+	if terminal.Type != EventTypeOperation || terminal.Content != "" || terminal.Phase != TurnPhaseCompleted {
+		t.Fatalf("the terminal event of an empty final answer = %+v", terminal)
+	}
+	// The empty answer committed nothing: the conversation is still the one the
+	// tool round left.
+	messages, _, _ := h.history.Snapshot()
+	if len(messages) != 4 {
+		t.Fatalf("the turn committed %d messages, want system, user, assistant, tool result: %+v", len(messages), messages)
+	}
+	if messages[2].Role != llms.ChatMessageTypeAI || len(messages[2].Parts) != 2 {
+		t.Fatalf("the committed assistant message = %+v", messages[2])
+	}
+	if text, ok := messages[2].Parts[0].(llms.TextContent); !ok || text.Text != "reading the file" {
+		t.Fatalf("the committed assistant text = %+v", messages[2].Parts[0])
+	}
+}
+
+// TestTurnRunnerCompletionPathRefusesASecondTerminalOutcome drives the completion
+// path twice on one turn execution. The round loop stops at the first completion, so
+// only a broken caller can complete a turn twice, and what it tries to complete with
+// must not reach the result or the event stream.
+func TestTurnRunnerCompletionPathRefusesASecondTerminalOutcome(t *testing.T) {
+	h := newTurnHarness(t, func(ctx context.Context, call int, opts *llms.CallOptions) (*llms.ContentResponse, error) {
+		return scriptedCompletion("unused", "stop"), nil
+	})
+	turn := &turnExecution{
+		runner: h.runner,
+		input:  h.input,
+		sink:   h.sink,
+		result: TurnResult{TurnID: h.input.TurnID},
+	}
+	first := turn.complete(turn.beginGeneration(), turnTerminal{
+		outcome:   TurnOutcomeCompleted,
+		eventType: EventTypeOperation,
+		phase:     TurnPhaseCompleted,
+	})
+	second := turn.complete(turn.beginGeneration(), turnTerminal{
+		outcome:         TurnOutcomeFailed,
+		eventType:       EventTypeError,
+		content:         "[Turn failed: a second completion]",
+		phase:           TurnPhaseFailed,
+		detail:          "a second completion",
+		generationState: GenerationStateFailed,
+	})
+	if first != roundEnded || second != roundEnded {
+		t.Fatalf("completion results = %v then %v", first, second)
+	}
+
+	terminal := assertOneTerminalEvent(t, h.collectTurnEvents(t, nil))
+	if terminal.Type != EventTypeOperation || terminal.Phase != TurnPhaseCompleted {
+		t.Fatalf("the refused completion replaced the turn's terminal event: %+v", terminal)
+	}
+	if turn.result.Outcome != TurnOutcomeCompleted || turn.result.Phase != TurnPhaseCompleted || turn.result.Detail != "" {
+		t.Fatalf("the refused completion overwrote the turn result: %+v", turn.result)
+	}
+	if len(turn.result.Generations) != 2 || turn.result.Generations[1].State != "" {
+		t.Fatalf("the refused completion recorded a generation: %+v", turn.result.Generations)
+	}
+	if !strings.Contains(h.logs.String(), "Turn completed more than once") {
+		t.Fatalf("the refused completion was not reported: %s", h.logs.String())
 	}
 }
