@@ -564,11 +564,12 @@ func (a *Agent) ListAllModels() []ModelInfo {
 // fails is reported through the agent's logger rather than changing what is
 // active.
 //
-// TODO(014): this is the one model-state mutation that does not hold an
-// operation handle. It is startup-only today (Run has not taken intake yet), so
-// it cannot overlap a turn, compaction, restore, or install. Reaching restoration
-// at runtime is the command dispatcher's work, and acquiring the operation
-// boundary belongs with it.
+// Deferred: this is the one model-state mutation that does not hold an
+// operation handle. Child 014 kept restoration startup-only. It adds no runtime
+// restoration command, so this call still runs before Run takes intake and cannot
+// overlap a turn, compaction, restoration, or install. Making restoration
+// reachable at runtime means one command that acquires the boundary through the
+// command dispatcher, which is a separate decision from extracting the dispatcher.
 func (a *Agent) RestoreLastModel() {
 	if err := a.models.restoreLastSelection(); err != nil {
 		a.dependencies.Logger.Error("Could not restore the last model selection", "error", err)
