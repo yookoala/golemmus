@@ -641,7 +641,17 @@ func (a *Agent) Run() {
 
 			a.appendUserPrompt(i.Content)
 
-			a.turns.RunTurn(operation.Context(), a.turnInput(turnID), turn)
+			// The runner reports what the turn produced. The interactive intake
+			// reports it through the event stream it already owns and keeps no turn
+			// results of its own: the application-facing adapter is the consumer of
+			// the result itself, so the intake only logs it here.
+			result, err := a.turns.RunTurn(operation.Context(), a.turnInput(turnID), turn)
+			if err != nil {
+				a.dependencies.Logger.Error("Turn could not run", "turn_id", turnID, "error", err)
+			} else {
+				a.dependencies.Logger.Debug("Turn completed",
+					"turn_id", result.TurnID, "outcome", result.Outcome, "generations", len(result.Generations))
+			}
 			operation.finish()
 		}
 	}
