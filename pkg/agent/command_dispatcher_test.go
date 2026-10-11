@@ -1,0 +1,280 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/provider"
+)
+
+// blockingModelDiscovery is a provider query that answers only when its context
+// is canceled. It is how these tests ask whether a stopped dispatcher reaches a
+// discovery that is still running, and whether its worker join can therefore
+// complete without a UI and without a provider that answers.
+type blockingModelDiscovery struct {
+	started  chan struct{}
+	canceled chan struct{}
+	once     sync.Once
+}
+
+func newBlockingModelDiscovery() *blockingModelDiscovery {
+	return &blockingModelDiscovery{started: make(chan struct{}), canceled: make(chan struct{})}
+}
+
+func (d *blockingModelDiscovery) DiscoverModels(ctx context.Context, _ provider.ProviderConfig) ([]string, error) {
+	d.once.Do(func() { close(d.started) })
+	select {
+	case <-ctx.Done():
+		// The provider answers the cancellation at once, but the worker that asked
+		// still has its own wrap-up to finish. The join has to wait for that
+		// wrap-up, not merely for the provider's answer.
+		close(d.canceled)
+		time.Sleep(200 * time.Millisecond)
+		return nil, ctx.Err()
+	case <-time.After(5 * time.Second):
+		return nil, errors.New("model discovery was never canceled")
+	}
+}
+
+// finalizedSelectionRequest builds one reply to a model picker: enough metadata
+// for the intake to treat it as a finalized selection, without a command loop
+// that would ever handle it.
+func finalizedSelectionRequest(requestID string) *Request {
+	continuation, err := (CommandContinuation{
+		Version: CommandContinuationVersion, Command: CommandModel, Correlation: requestID,
+	}).Marshal()
+	if err != nil {
+		panic(err)
+	}
+	return &Request{
+		Kind: RequestKindCommand, ID: requestID,
+		Command: &UserCommand{Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: "option"}},
+	}
+}
+
+func TestDispatcherShutdownRejectsCommandIntake(t *testing.T) {
+	a := newCommandTestAgent()
+	if err := a.Send(&Request{Kind: RequestKindCommand, ID: "before-stop", Command: &UserCommand{Name: CommandCompact}}); err != nil {
+		t.Fatalf("command intake before the stop request: %v", err)
+	}
+	if held := len(a.commands.chCommands); held != 1 {
+		t.Fatalf("intake holds %d requests before the stop request, want the one accepted command", held)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatal(err)
+	}
+	for index := range commandIntakeCapacity + 1 {
+		if err := a.Send(finalizedSelectionRequest("after-stop")); err == nil {
+			t.Fatalf("finalized selection %d was accepted after the stop request", index)
+		}
+		if err := a.Send(&Request{Kind: RequestKindCommand, ID: "after-stop", Command: &UserCommand{Name: CommandCompact}}); err == nil {
+			t.Fatalf("plain command %d was accepted after the stop request", index)
+		}
+	}
+	if held := len(a.commands.chCommands); held != 0 {
+		t.Fatalf("intake holds %d requests after the stop request, want the stop to retire what it rejected intake for", held)
+	}
+}
+
+func TestDispatcherShutdownResolvesQueuedSelectionReservations(t *testing.T) {
+	a := newCommandTestAgent()
+	// No command loop runs here, so every reservation stays in the intake: this is
+	// the shape a stop has to clean up after.
+	requests := make([]*Request, 0, 4)
+	for range cap(requests) {
+		request := finalizedSelectionRequest("queued-selection")
+		if err := a.Send(request); err != nil {
+			t.Fatalf("queue a finalized selection: %v", err)
+		}
+		requests = append(requests, request)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatal(err)
+	}
+	for index, request := range requests {
+		if request.modelSelectionToken == 0 {
+			t.Fatalf("selection %d reserved no barrier", index)
+		}
+		if a.operations.resolveSelection(request.modelSelectionToken) {
+			t.Fatalf("selection %d left its operation reservation held after shutdown", index)
+		}
+	}
+	if held := len(a.commands.chCommands); held != 0 {
+		t.Fatalf("intake still holds %d requests after shutdown", held)
+	}
+	idle := make(chan struct{})
+	go func() {
+		a.operations.awaitIdle()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown left an operation waiter stranded")
+	}
+}
+
+func TestDispatcherShutdownInvalidatesPendingSessionSelections(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	target := fixture.create(t, fixture.directory, "target")
+	selection := fixture.list(t, "shutdown-list")
+	// The stop is asked of the dispatcher, not of the whole agent: the hub stays
+	// open, so the reply's own outcome is what this test can read.
+	fixture.client.commands.requestStop()
+	// The reply is delivered straight to the handler, as a command already inside
+	// the loop would be. A continuation the stop invalidated must not resume or
+	// delete anything.
+	rejected := fixture.reply(t, selection, CommandUIResult{Cancelled: true})
+	if rejected.Status != CommandStatusRejected || rejected.Code != "invalid_continuation" {
+		t.Fatalf("continuation after shutdown = %+v, want rejection with invalid_continuation", rejected)
+	}
+	if _, err := fixture.store.Load(context.Background(), target.ID, fixture.directory); err != nil {
+		t.Fatalf("shutdown removed the listed session: %v", err)
+	}
+}
+
+func TestDispatcherShutdownCancelsDiscoveryAndJoinsWorkers(t *testing.T) {
+	// catalogTestConfig's provider-b has no hardcoded model list, so a listing is
+	// the one thing that reaches the discovery seam, and this provider only answers
+	// by being canceled.
+	discovery := newBlockingModelDiscovery()
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(discovery))
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	runReturned := make(chan struct{})
+	go func() {
+		a.Run()
+		close(runReturned)
+	}()
+	if err := a.Send(&Request{Kind: RequestKindCommand, ID: "blocking-discovery", Command: &UserCommand{Name: CommandModel}}); err != nil {
+		t.Fatalf("send the listing command: %v", err)
+	}
+	select {
+	case <-discovery.started:
+	case <-time.After(time.Second):
+		t.Fatal("model discovery did not start")
+	}
+	if workers := len(a.commands.commandWorkers); workers != 1 {
+		t.Fatalf("command workers running = %d, want the one blocked listing", workers)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-discovery.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("shutdown did not cancel the model discovery still in progress")
+	}
+	// Run reports cleanup-complete only after the dispatcher joins the worker that
+	// ran the listing, so this is the join path being verified without a UI.
+	select {
+	case <-runReturned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not join the command worker after the stop request")
+	}
+	if workers := len(a.commands.commandWorkers); workers != 0 {
+		t.Fatalf("Run reported cleanup-complete while %d command workers it started were still running", workers)
+	}
+	for {
+		extra := receiveQuietly(t, events)
+		if extra == nil {
+			break
+		}
+		if extra.Kind == EventKindCommand || extra.Kind == EventKindSelection {
+			t.Fatalf("a canceled discovery still published an event: %+v", extra)
+		}
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a1" {
+		t.Fatalf("canceled discovery changed active state: %+v", state)
+	}
+}
+
+// TestDispatcherSelectionOrderSurvivesOutOfOrderDiscovery pins that completion
+// order is the order the requests were accepted, not the order the providers
+// answered: the second selection's provider answers first, and the first
+// selection's install is still the one proposed and completed first.
+func TestDispatcherSelectionOrderSurvivesOutOfOrderDiscovery(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var once sync.Once
+	discovery := &fakeModelDiscovery{
+		models: map[string][]string{"catalog-type-b": {"model-b1", "model-b2"}},
+		onCall: func(_ provider.ProviderConfig, callIndex int) {
+			if callIndex != 0 {
+				return
+			}
+			once.Do(func() { close(firstStarted) })
+			select {
+			case <-releaseFirst:
+			case <-time.After(3 * time.Second):
+			}
+		},
+	}
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(discovery))
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindModelState })
+
+	// The first selection is held in its validation while the second one is
+	// accepted and validated quickly: provider-a answers from its hardcoded list,
+	// so the second listing does not wait for the blocked provider.
+	firstContinuation := modelPickerContinuation(t, "first-selection", ModelInfo{ProviderKey: "provider-b", ID: "model-b1"})
+	secondContinuation := modelPickerContinuation(t, "second-selection", ModelInfo{ProviderKey: "provider-a", ID: "model-a2"})
+	a.commands.start()
+	if err := a.Send(finalizedSelectionFrom("first-selection", firstContinuation, "option")); err != nil {
+		t.Fatalf("send the first selection: %v", err)
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("the first selection's validation did not start")
+	}
+	if err := a.Send(finalizedSelectionFrom("second-selection", secondContinuation, "option")); err != nil {
+		t.Fatalf("send the second selection: %v", err)
+	}
+	// The second selection finished first and published nothing: its completion is
+	// buffered behind the order the first selection reserved at intake.
+	if early := receiveQuietly(t, events); early != nil {
+		t.Fatalf("a later selection overtook the one it was accepted after: %+v", early)
+	}
+	close(releaseFirst)
+	for _, requestID := range []string{"first-selection", "second-selection"} {
+		receiveEvent(t, events, func(event *Event) bool {
+			return event.Kind == EventKindCommand && event.Command != nil &&
+				event.Command.RequestID == requestID && event.Command.Status == CommandStatusSucceeded
+		})
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a2" {
+		t.Fatalf("out-of-order discovery decided the installed model: %+v", state)
+	}
+}
+
+// modelPickerContinuation encodes a one-option picker state the dispatcher can
+// validate a reply against.
+func modelPickerContinuation(t *testing.T, correlation string, target ModelInfo) json.RawMessage {
+	t.Helper()
+	state, err := json.Marshal(modelSelectionState{Targets: []modelSelectionTarget{{OptionID: "option", Model: target}}})
+	if err != nil {
+		t.Fatalf("encode picker state: %v", err)
+	}
+	continuation, err := (CommandContinuation{
+		Version: CommandContinuationVersion, Command: CommandModel, Correlation: correlation, State: state,
+	}).Marshal()
+	if err != nil {
+		t.Fatalf("encode picker continuation: %v", err)
+	}
+	return continuation
+}
+
+func finalizedSelectionFrom(requestID string, continuation json.RawMessage, optionID string) *Request {
+	return &Request{
+		Kind: RequestKindCommand, ID: requestID,
+		Command: &UserCommand{Name: CommandModel, Continuation: continuation, Result: &CommandUIResult{OptionID: optionID}},
+	}
+}

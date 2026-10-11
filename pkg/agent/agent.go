@@ -794,7 +794,6 @@ func (a *Agent) Send(req *Request) error {
 // reports through the controller's idle signal and the dispatcher's worker join.
 func (a *Agent) Exit() error {
 	a.exitOnce.Do(func() {
-		a.operations.requestStop()
 		a.commands.requestStop()
 		close(a.chDone)
 		a.events.close()

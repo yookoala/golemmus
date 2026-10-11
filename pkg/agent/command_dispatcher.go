@@ -287,9 +287,26 @@ func (d *CommandDispatcher) send(request *Request) error {
 	return d.enqueue(request)
 }
 
+// stopped reports that the dispatcher's stop has been requested. It is the
+// non-blocking read of the same signal the command loop waits on, so intake and
+// the loop agree on one condition.
+func (d *CommandDispatcher) stopped() bool {
+	select {
+	case <-d.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // enqueue hands one request to the bounded intake. It reports the same conditions
-// the agent's command intake has always reported: stopped, or full.
+// the agent's command intake has always reported: stopped, or full. The stop is
+// asked before the send, so a stopped dispatcher rejects every request rather than
+// racing a channel that still has room.
 func (d *CommandDispatcher) enqueue(request *Request) error {
+	if d.stopped() {
+		return fmt.Errorf("agent is done")
+	}
 	select {
 	case <-d.done:
 		return fmt.Errorf("agent is done")
@@ -329,15 +346,17 @@ func (d *CommandDispatcher) sendFinalizedModelSelection(request *Request) error 
 	return nil
 }
 
-// requestStop is the dispatcher's half of the agent's permanent stop. It rejects
-// later intake, cancels the context provider queries run on, invalidates every
-// pending session continuation, and resolves every selection reservation the
-// intake still holds, so a stop cannot leave a barrier or a continuation behind.
-// It does not wait for the workers to end: awaitWorkers is the join path.
+// requestStop is the agent's permanent stop as the dispatcher runs it: it asks the
+// operation controller to stop, cancels the context provider queries run on,
+// invalidates every pending session continuation, and resolves every selection
+// reservation the intake still holds, so a stop cannot leave a barrier or a
+// continuation behind. It is idempotent, and it does not wait for the workers to
+// end: awaitWorkers is the join path.
 func (d *CommandDispatcher) requestStop() {
 	d.stopOnce.Do(func() {
 		close(d.done)
 		d.stopQuery()
+		d.operations.requestStop()
 		d.invalidateSessionSelections()
 		d.resolveQueuedSelections()
 	})
