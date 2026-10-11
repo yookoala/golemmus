@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -118,15 +119,12 @@ func modelControllerTestConfig() *config.Config {
 // newTestModelController builds a controller directly, with a controlled
 // lifecycle adapter and preference fake, without reaching through an Agent.
 func newTestModelController(appConfig *config.Config, lifecycle ProviderLifecycle, preferences model.PreferenceStore) *ModelController {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return newModelController(modelControllerDeps{
-		catalog: func() *ModelCatalog {
-			return newModelCatalog(appConfig, nil, preferences)
-		},
-		preferences: func() model.PreferenceStore { return preferences },
-		lifecycle:   func() ProviderLifecycle { return lifecycle },
-		root:        func() context.Context { return context.Background() },
-		logger:      func() *slog.Logger { return logger },
+		appConfig:   appConfig,
+		preferences: preferences,
+		lifecycle:   lifecycle,
+		root:        context.Background(),
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 }
 
@@ -160,6 +158,47 @@ func assertModelState(t *testing.T, state ModelState, providerKey, modelID, purp
 func assertControllerState(t *testing.T, controller *ModelController, providerKey, modelID string, purpose string) {
 	t.Helper()
 	assertModelState(t, controller.publicState(), providerKey, modelID, purpose)
+}
+
+// TestNewModelControllerRefusesMissingRequiredDependencies pins the construction
+// rule a controller built directly with fakes is held to: one that cannot reach a
+// provider, has no context to run its queries on, or has no logger to report a
+// failure with is refused where it is composed, with the reason named, rather than
+// failing later as an unexplained switch error. The application configuration, the
+// discovery seam, and the preference store are not required: they say the agent
+// has no providers configured, asks none, and records nothing.
+func TestNewModelControllerRefusesMissingRequiredDependencies(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		without      func(deps *modelControllerDeps)
+		wantFragment string
+	}{
+		{name: "no provider lifecycle", without: func(deps *modelControllerDeps) { deps.lifecycle = nil }, wantFragment: "provider lifecycle"},
+		{name: "no root context", without: func(deps *modelControllerDeps) { deps.root = nil }, wantFragment: "root context"},
+		{name: "no logger", without: func(deps *modelControllerDeps) { deps.logger = nil }, wantFragment: "logger"},
+	} {
+		func() {
+			defer func() {
+				recovered := recover()
+				if recovered == nil {
+					t.Fatalf("%s: a controller missing a required dependency was accepted", test.name)
+				}
+				message, ok := recovered.(string)
+				if !ok || !strings.Contains(message, test.wantFragment) {
+					t.Fatalf("%s: construction failure = %v, want it to name the %s", test.name, recovered, test.wantFragment)
+				}
+			}()
+			deps := modelControllerDeps{
+				appConfig:   modelControllerTestConfig(),
+				preferences: &fakeModelPreferences{},
+				lifecycle:   newFakeProviderLifecycle(),
+				root:        context.Background(),
+				logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+			}
+			test.without(&deps)
+			newModelController(deps)
+		}()
+	}
 }
 
 func TestModelControllerSwitchLoadsNewUnloadsPreviousThenCommits(t *testing.T) {
@@ -314,6 +353,7 @@ func TestModelControllerSwitchRefusesInvalidCandidates(t *testing.T) {
 		name        string
 		config      *config.Config
 		seed        bool
+		canceled    bool
 		providerKey string
 		modelID     string
 		wantMessage string
@@ -322,12 +362,22 @@ func TestModelControllerSwitchRefusesInvalidCandidates(t *testing.T) {
 		{name: "empty model ID", config: modelControllerTestConfig(), seed: true, providerKey: "managed", modelID: "", wantMessage: "model ID is required"},
 		{name: "unknown provider", config: modelControllerTestConfig(), seed: true, providerKey: "absent", modelID: "new", wantMessage: "provider absent not found"},
 		{name: "model the provider does not offer", config: modelControllerTestConfig(), seed: true, providerKey: "managed", modelID: "unlisted", wantMessage: "model unlisted is not available for provider managed"},
+		// The candidate is in the provider's hardcoded list, so this case can only
+		// be refused by the boundary recheck honoring the canceled context: an
+		// install never claims a model is available from a query it did not run.
+		{name: "canceled context", config: modelControllerTestConfig(), seed: true, canceled: true, providerKey: "managed", modelID: "new", wantMessage: "model new is not available for provider managed"},
 	} {
 		controller := newTestModelController(test.config, lifecycle, nil)
 		if test.seed {
 			seedControllerState(controller, "managed", "old")
 		}
-		err := controller.switchActiveModel(context.Background(), test.providerKey, test.modelID)
+		ctx := context.Background()
+		if test.canceled {
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			ctx = canceled
+		}
+		err := controller.switchActiveModel(ctx, test.providerKey, test.modelID)
 		if err == nil || err.Error() != test.wantMessage {
 			t.Fatalf("%s: switch error = %v, want %q", test.name, err, test.wantMessage)
 		}
@@ -353,11 +403,11 @@ func TestModelControllerSwitchRefusesAConfiguredModelTheProviderDoesNotReport(t 
 	discovery := &fakeModelDiscovery{models: map[string][]string{"controller-discovery": {"reported"}}}
 	lifecycle := newFakeProviderLifecycle()
 	controller := newModelController(modelControllerDeps{
-		catalog:     func() *ModelCatalog { return newModelCatalog(appConfig, discovery, nil) },
-		preferences: func() model.PreferenceStore { return nil },
-		lifecycle:   func() ProviderLifecycle { return lifecycle },
-		root:        func() context.Context { return context.Background() },
-		logger:      func() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) },
+		appConfig: appConfig,
+		discovery: discovery,
+		lifecycle: lifecycle,
+		root:      context.Background(),
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	seedControllerState(controller, "other", "start")
 
@@ -393,6 +443,33 @@ func TestModelControllerSwitchFailsWhenTheProviderTypeIsNotRegistered(t *testing
 		t.Fatalf("switch with an unregistered provider type = %v, want the registration failure", err)
 	}
 	assertControllerState(t, controller, "managed", "old", "after a switch with an unregistered provider type")
+}
+
+// TestModelControllerSwitchReportsAnUnregisteredNewProviderTypeFromThePreCheck
+// closes the other half of the registration failure: the previous provider does
+// not manage its own models, so the only step that can resolve a provider type
+// here is the check the install runs on the provider it is about to load. The
+// message is the registration failure, and it arrives before any provider call.
+func TestModelControllerSwitchReportsAnUnregisteredNewProviderTypeFromThePreCheck(t *testing.T) {
+	appConfig := &config.Config{
+		DefaultProvider: "plain",
+		Providers: map[string]provider.ProviderConfig{
+			"plain":   {Name: "Plain", Model: "plain-model", Models: []string{"plain-model"}},
+			"managed": {Name: "Managed", Type: "unregistered-type", Model: "old", Models: []string{"old", "new"}, ModelSelfManagement: true},
+		},
+	}
+	lifecycle := newFakeProviderLifecycle()
+	controller := newTestModelController(appConfig, lifecycle, nil)
+	seedControllerState(controller, "plain", "plain-model")
+
+	err := controller.switchActiveModel(context.Background(), "managed", "new")
+	if err == nil || !strings.Contains(err.Error(), `provider type "unregistered-type" is not registered`) {
+		t.Fatalf("switch to a provider whose type is not registered = %v, want the registration failure", err)
+	}
+	if got := lifecycle.calls(); len(got) != 0 {
+		t.Fatalf("the registration failure came after provider work: %v", got)
+	}
+	assertControllerState(t, controller, "plain", "plain-model", "after a switch to an unregistered provider type")
 }
 
 func TestModelControllerSwitchFailsWhenThePreviousProviderTypeIsGone(t *testing.T) {
@@ -558,6 +635,58 @@ func TestRestoreLastModelWithoutHistoryOrStoreKeepsCommittedState(t *testing.T) 
 	}
 	if got := lifecycle.calls(); len(got) != 0 {
 		t.Fatalf("a restoration with nothing to apply ran provider work: %v", got)
+	}
+}
+
+// TestRestoreLastModelRefusesASelectionTheProviderDoesNotReport pins the
+// user-visible consequence, at the agent level, of the labeled validation change:
+// a stored selection that the selected provider answers successfully and does not
+// report is refused, the configured model stays active, no provider is touched,
+// and the refusal is reported rather than swallowed.
+//
+// Mitigating context: a provider whose query fails or answers nothing still falls
+// back to its configured model, so a stored selection that matches the configured
+// model is restored in those cases. Only a provider that definitively reports a
+// list excluding the stored selection degrades a restoration, and the degradation
+// leaves the agent on its configured model instead of on nothing.
+func TestRestoreLastModelRefusesASelectionTheProviderDoesNotReport(t *testing.T) {
+	appConfig := &config.Config{
+		DefaultProvider: "other",
+		Providers: map[string]provider.ProviderConfig{
+			"queried": {Name: "Queried", Type: "restore-discovery", Model: "configured"},
+			"other":   {Name: "Other", Model: "start", Models: []string{"start"}},
+		},
+	}
+	discovery := &fakeModelDiscovery{models: map[string][]string{"restore-discovery": {"reported"}}}
+	store := &fakeModelPreferences{
+		found:     true,
+		selection: model.Selection{Ref: model.Ref{ProviderKey: "queried", ID: "configured"}},
+	}
+	lifecycle := newFakeProviderLifecycle()
+	logs := &bytes.Buffer{}
+	a := NewAgent(
+		WithAppConfig(appConfig),
+		WithModelDiscovery(discovery),
+		WithModelPreferences(store),
+		WithProviderLifecycle(lifecycle),
+		WithLogger(slog.New(slog.NewTextHandler(logs, nil))),
+	)
+	t.Cleanup(func() { _ = a.Exit() })
+
+	assertModelState(t, a.ActiveModelState(), "other", "start", "before the restoration")
+
+	a.RestoreLastModel()
+
+	assertModelState(t, a.ActiveModelState(), "other", "start", "after a restoration the provider does not report")
+	if got := lifecycle.calls(); len(got) != 0 {
+		t.Fatalf("a refused restoration ran provider work: %v", got)
+	}
+	reported := logs.String()
+	if !strings.Contains(reported, "level=ERROR") || !strings.Contains(reported, "Could not restore the last model selection") {
+		t.Fatalf("a refused restoration was not reported as an error: %q", reported)
+	}
+	if !strings.Contains(reported, "model configured is not available for provider queried") {
+		t.Fatalf("the reported refusal does not name the catalog's answer: %q", reported)
 	}
 }
 

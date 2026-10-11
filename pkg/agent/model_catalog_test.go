@@ -664,6 +664,54 @@ func TestModelCatalogAllowsUsesTheSameRulesAsListing(t *testing.T) {
 	}
 }
 
+// TestModelCatalogAllowsProviderMatchesAllowsForRepresentativeShapes pins the
+// equivalence the model controller's boundary recheck depends on: asking one
+// provider about one identity and running the full listing answer the same
+// availability, with the same descriptor. The controller validates with the
+// single-provider form because a full listing would make an install wait on a
+// provider it is not about to use, so the equivalence is pinned as a test rather
+// than left as a claim for the plans that reuse it.
+func TestModelCatalogAllowsProviderMatchesAllowsForRepresentativeShapes(t *testing.T) {
+	failing := newCatalogTestDiscovery()
+	failing.errs = map[string]error{"catalog-type-b": errors.New("provider unreachable")}
+	empty := newCatalogTestDiscovery()
+	empty.models = map[string][]string{"catalog-type-b": {}}
+
+	for _, test := range []struct {
+		name      string
+		discovery ModelDiscovery
+		ref       model.Ref
+		want      bool
+		canceled  bool
+	}{
+		{name: "hardcoded list reports the model", discovery: newCatalogTestDiscovery(), ref: model.Ref{ProviderKey: "provider-a", ID: "model-a2"}, want: true},
+		{name: "hardcoded list does not report the model", discovery: newCatalogTestDiscovery(), ref: model.Ref{ProviderKey: "provider-a", ID: "model-a9"}, want: false},
+		{name: "discovery reports the model", discovery: newCatalogTestDiscovery(), ref: model.Ref{ProviderKey: "provider-b", ID: "model-b1"}, want: true},
+		{name: "discovery does not report the configured model", discovery: newCatalogTestDiscovery(), ref: model.Ref{ProviderKey: "provider-b", ID: "model-b"}, want: false},
+		{name: "failed discovery falls back to the configured model", discovery: failing, ref: model.Ref{ProviderKey: "provider-b", ID: "model-b"}, want: true},
+		{name: "empty discovery answer falls back to the configured model", discovery: empty, ref: model.Ref{ProviderKey: "provider-b", ID: "model-b"}, want: true},
+		{name: "unregistered provider type falls back to the configured model", discovery: newProviderTypeDiscovery(provider.NewProviderTypeIndex()), ref: model.Ref{ProviderKey: "provider-b", ID: "model-b"}, want: true},
+		{name: "provider that is not configured", discovery: newCatalogTestDiscovery(), ref: model.Ref{ProviderKey: "provider-z", ID: "model-a1"}, want: false},
+		{name: "canceled context", discovery: newCatalogTestDiscovery(), ref: model.Ref{ProviderKey: "provider-a", ID: "model-a1"}, want: false, canceled: true},
+	} {
+		catalog := newModelCatalog(catalogTestConfig(), test.discovery, nil)
+		ctx := context.Background()
+		if test.canceled {
+			canceled, cancel := context.WithCancel(context.Background())
+			cancel()
+			ctx = canceled
+		}
+		fromListing, listingOK := catalog.Allows(ctx, test.ref)
+		fromProvider, providerOK := catalog.AllowsProvider(ctx, test.ref)
+		if listingOK != test.want || providerOK != test.want {
+			t.Fatalf("%s: Allows = %v and AllowsProvider = %v, want both %v", test.name, listingOK, providerOK, test.want)
+		}
+		if fromListing != fromProvider {
+			t.Fatalf("%s: the two forms report different descriptors: Allows %+v, AllowsProvider %+v", test.name, fromListing, fromProvider)
+		}
+	}
+}
+
 func TestAgentListAllModelsUsesTheInjectedDiscoverySeam(t *testing.T) {
 	discovery := newCatalogTestDiscovery()
 	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(discovery))

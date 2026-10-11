@@ -95,7 +95,8 @@ type ModelCatalog struct {
 	// providers is the defensive copy of the configured providers. Each
 	// ProviderConfig is copied by value and its hardcoded model list is copied,
 	// so the caller's map and slices stay the caller's. The Extra map is shared:
-	// adapters read it and the catalog never writes it.
+	// nothing the catalog does reads or writes it, so a snapshot shares it rather
+	// than deep-copying provider-specific values it has no rule for.
 	providers map[string]provider.ProviderConfig
 
 	// configured reports that the snapshot came from an application
@@ -128,17 +129,26 @@ func newModelCatalog(appConfig *config.Config, discovery ModelDiscovery, prefere
 	return catalog
 }
 
-// copyProviderConfigs copies the provider map and every hardcoded model list.
+// copyProviderConfig copies one provider configuration and its hardcoded model
+// list. The Extra map is shared: neither the catalog nor the model controller
+// reads or writes it, so a copy shares it rather than deep-copying
+// provider-specific values no agent code has a rule for.
+func copyProviderConfig(providerCfg provider.ProviderConfig) provider.ProviderConfig {
+	if providerCfg.Models != nil {
+		providerCfg.Models = append([]string(nil), providerCfg.Models...)
+	}
+	return providerCfg
+}
+
+// copyProviderConfigs copies the provider map with one copyProviderConfig per
+// configured provider.
 func copyProviderConfigs(providers map[string]provider.ProviderConfig) map[string]provider.ProviderConfig {
 	if providers == nil {
 		return nil
 	}
 	copied := make(map[string]provider.ProviderConfig, len(providers))
 	for key, providerCfg := range providers {
-		if providerCfg.Models != nil {
-			providerCfg.Models = append([]string(nil), providerCfg.Models...)
-		}
-		copied[key] = providerCfg
+		copied[key] = copyProviderConfig(providerCfg)
 	}
 	return copied
 }
@@ -206,6 +216,11 @@ func (c *ModelCatalog) List(ctx context.Context, active model.Ref) ([]ModelInfo,
 // canceled context or a failed provider query is not an error here: a canceled
 // context answers no models, and a failed query answers the configured-model
 // fallback, exactly as the listing treats it.
+//
+// The context check is the one cancellation boundary the catalog's provider
+// queries share. List keeps its own check because a canceled listing must report
+// what it already gathered; AllowsProvider relies on this one instead of adding
+// a second check of the same context.
 func (c *ModelCatalog) providerModels(ctx context.Context, providerKey string, active model.Ref) ([]ModelInfo, bool) {
 	providerCfg, exists := c.providers[providerKey]
 	if !exists {
@@ -266,11 +281,10 @@ func (c *ModelCatalog) ProviderConfig(providerKey string) (provider.ProviderConf
 // Like Allows it is a query only: it loads, unloads, and records nothing, and
 // the returned descriptor's IsActive is the projection of the identity the
 // caller asked about. A canceled context reports false, because availability is
-// never claimed from a query that did not complete.
+// never claimed from a query that did not complete; providerModels is the one
+// place that check runs, so this form and List share it instead of each adding
+// its own.
 func (c *ModelCatalog) AllowsProvider(ctx context.Context, ref model.Ref) (ModelInfo, bool) {
-	if err := ctx.Err(); err != nil {
-		return ModelInfo{}, false
-	}
 	models, exists := c.providerModels(ctx, ref.ProviderKey, ref)
 	if !exists {
 		return ModelInfo{}, false
