@@ -145,9 +145,14 @@ type fakeModelPreferences struct {
 	countsErr error
 	recordErr error
 	recorded  []model.Ref
+	// lastSelectionCalls counts the reads a test made through LastSelection, so
+	// a test can pin that an explicit model switch never consults the stored
+	// history.
+	lastSelectionCalls int
 }
 
 func (store *fakeModelPreferences) LastSelection(ctx context.Context) (model.Selection, bool, error) {
+	store.lastSelectionCalls++
 	return store.selection, store.found, store.readErr
 }
 

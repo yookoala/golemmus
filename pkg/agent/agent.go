@@ -49,10 +49,12 @@ type Agent struct {
 	// triggers a turn by itself.
 	firstMsg string
 
-	// Provider tracking
-	activeProviderKey string
-	activeProviderCfg *provider.ProviderConfig
-	activeModel       string
+	// models is the single owner of this agent's active provider and model
+	// state: the selected provider key, that provider's copied configuration,
+	// and the selected model ID. Agent keeps forwarding methods so existing
+	// callers are unchanged; no model-state field or lock of its own is left
+	// here.
+	models *ModelController
 
 	// channels for communication between the agent and its caller (user or other agent).
 
@@ -83,10 +85,6 @@ type Agent struct {
 	// feature locks or mutates scheduling state of its own; each one acquires a
 	// handle from this controller first.
 	operations *OperationController
-
-	// ioLock is the RWMutex used to synchronize access to the
-	// ioLock of LLM outputs.
-	ioLock *sync.RWMutex
 
 	lastPingMu   sync.Mutex
 	lastPingAt   time.Time
@@ -293,6 +291,21 @@ func WithModelDiscovery(discovery ModelDiscovery) AgentOption {
 	}
 }
 
+// WithProviderLifecycle applies the seam the agent uses to reach a provider
+// type: resolving it, loading and unloading one model, and probing one endpoint.
+// It is injected independently so several agents can share one adapter and so a
+// test can record the exact order of installation calls without registering a
+// provider type. Passing nil does not disable it: NewAgent replaces a nil seam
+// with the default provider registry, so nil means "use the default", and an
+// agent always has a seam.
+func WithProviderLifecycle(lifecycle ProviderLifecycle) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with provider lifecycle", "id", a.id)
+		a.dependencies.ProviderLifecycle = lifecycle
+		return nil
+	}
+}
+
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return func(a *Agent) error {
 		a.dependencies.SessionDirectory = canonicalDirectory
@@ -334,9 +347,21 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		modelSelectionResults:    make(map[uint64]modelSelectionCompletion),
 		pendingSessionSelections: make(map[string]sessionSelectionState),
 		chDone:                   make(chan int),
-		ioLock:                   new(sync.RWMutex),
-		activeProviderKey:        DefaultProviderKey,
 	}
+
+	// The model controller is composed before any option runs, because
+	// WithAppConfig seeds the active-model state through it. Its dependencies are
+	// read lazily, so the defaults and stores the options resolve below are the
+	// ones it uses.
+	a.models = newModelController(modelControllerDeps{
+		catalog: func() *ModelCatalog {
+			return newModelCatalog(a.dependencies.AppConfig, a.dependencies.ModelDiscovery, a.dependencies.ModelPreferences)
+		},
+		preferences: func() model.PreferenceStore { return a.dependencies.ModelPreferences },
+		lifecycle:   func() ProviderLifecycle { return a.dependencies.ProviderLifecycle },
+		root:        func() context.Context { return a.dependencies.Context },
+		logger:      func() *slog.Logger { return a.dependencies.Logger },
+	})
 
 	// Apply the provided configurations to the agent. The safe default logger is
 	// resolved before any option runs, so a rejected option is always reported
@@ -362,6 +387,12 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	// registry or a provider client of its own.
 	if a.dependencies.ModelDiscovery == nil {
 		a.dependencies.ModelDiscovery = newProviderTypeDiscovery(provider.Index)
+	}
+	// Model installation and provider probing reach their provider type only
+	// through the injected lifecycle seam. The default is the existing provider
+	// registry, so no agent feature code looks a provider type up itself.
+	if a.dependencies.ProviderLifecycle == nil {
+		a.dependencies.ProviderLifecycle = newProviderTypeLifecycle(provider.Index)
 	}
 	// The operation controller owns per-agent scheduling, and its handles derive
 	// from the agent's resolved root context. Model-install work runs through the
@@ -418,22 +449,12 @@ func (a *Agent) updateDefinition(update func(definition *AgentDefinition)) {
 	a.definitionMu.Unlock()
 }
 
-// initializeActiveModel seeds the mutable active-model state from the
-// definition's default model identity. The active model stays runtime state;
-// the definition only names the configured default.
+// initializeActiveModel seeds the model controller's committed state from the
+// definition's default model identity. The active model stays runtime state; the
+// definition only names the configured default. Seeding is composition, not a
+// switch: it validates nothing, loads nothing, and records nothing.
 func (a *Agent) initializeActiveModel() {
-	identity := a.policy().DefaultModel
-
-	a.ioLock.Lock()
-	defer a.ioLock.Unlock()
-	a.activeProviderKey = identity.ProviderKey
-	a.activeModel = identity.ID
-	a.activeProviderCfg = nil
-	if appConfig := a.dependencies.AppConfig; appConfig != nil {
-		if providerCfg, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
-			a.activeProviderCfg = &providerCfg
-		}
-	}
+	a.models.seed(a.policy().DefaultModel)
 }
 
 // SetSystemPrompt sets the system prompt for the agent, which is used to
@@ -446,25 +467,21 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 	a.updateDefinition(func(definition *AgentDefinition) { definition.SystemPrompt = prompt })
 }
 
-// modelQuery builds the catalog for one model query from the agent's current
-// dependencies and returns the context and active-model identity that query
-// runs with. The provider configuration is snapshotted under the agent's read
-// lock, so a listing in progress is not changed by a later configuration edit,
-// while no provider query ever runs under an agent lock. The discovery seam and
-// the preference store are shared dependencies, not catalog state.
+// modelQuery builds the catalog for one model query and returns the context and
+// active-model identity that query runs with. The catalog is the model
+// controller's defensive configuration snapshot, taken per query, so a listing
+// in progress is not changed by a later configuration edit and no provider query
+// runs under an agent lock. The active identity is the controller's committed
+// one: a listing reports what is committed, never a candidate being installed.
 func (a *Agent) modelQuery() (*ModelCatalog, context.Context, model.Ref) {
-	a.ioLock.RLock()
-	defer a.ioLock.RUnlock()
-	catalog := newModelCatalog(a.dependencies.AppConfig, a.dependencies.ModelDiscovery, a.dependencies.ModelPreferences)
-	active := model.Ref{ProviderKey: a.activeProviderKey, ID: a.activeModel}
-	return catalog, a.dependencies.Context, active
+	return a.models.catalog(), a.dependencies.Context, a.models.activeRef()
 }
 
 // ListAllModels queries all active providers and groups models into a single
 // list. It is a forwarding compatibility method: ModelCatalog owns the
-// discovery, fallback, and ranking computation, and the agent only supplies the
-// current configuration snapshot and its own active-model identity as the
-// identity the returned descriptors project.
+// discovery, fallback, and ranking computation, ModelController owns the
+// configuration snapshot and the active-model identity the returned descriptors
+// project, and the agent only reports the result.
 func (a *Agent) ListAllModels() []ModelInfo {
 	catalog, ctx, active := a.modelQuery()
 	models, err := catalog.List(ctx, active)
@@ -474,151 +491,40 @@ func (a *Agent) ListAllModels() []ModelInfo {
 	return models
 }
 
-// RestoreLastModel loads the most recent model selected by the user.
-// Uses the injected preference store if there is one, and ignores a read
-// failure or an empty history so the configured model stays active.
+// RestoreLastModel loads the most recent model selected by the user. It is the
+// model controller's preference-restoration path: a read of the injected
+// preference store followed by an ordinary switch. A missing store, a failed
+// read, or an empty history leaves the configured model active, and a switch that
+// fails is reported through the agent's logger rather than changing what is
+// active.
 //
-// TODO(010): this is the one model-state mutation that does not hold an
+// TODO(014): this is the one model-state mutation that does not hold an
 // operation handle. It is startup-only today (Run has not taken intake yet), so
-// it cannot overlap a turn, compaction, restore, or install; the model controller
-// should acquire the operation boundary here once it can be reached at runtime.
+// it cannot overlap a turn, compaction, restore, or install. Reaching restoration
+// at runtime is the command dispatcher's work, and acquiring the operation
+// boundary belongs with it.
 func (a *Agent) RestoreLastModel() {
-	a.ioLock.RLock()
-	preferences := a.dependencies.ModelPreferences
-	ctx := a.dependencies.Context
-	a.ioLock.RUnlock()
-	if preferences == nil {
-		return
+	if err := a.models.restoreLastSelection(); err != nil {
+		a.dependencies.Logger.Error("Could not restore the last model selection", "error", err)
 	}
-	selection, found, err := preferences.LastSelection(ctx)
-	if err != nil || !found {
-		return
-	}
-	a.switchActiveModel(selection.Ref.ProviderKey, selection.Ref.ID)
 }
 
-// SwitchActiveModel changes the active configuration settings
+// switchActiveModel forwards one model switch to the model controller, which
+// owns the active provider and model state and performs the installation. It is
+// the agent-side entry point the operation controller's install executor and the
+// startup restoration use; the agent holds no model state of its own and adds no
+// lock of its own. ModelController states the validation, ordering, and rollback
+// rules, and the operation boundary is what keeps installs exclusive.
 func (a *Agent) switchActiveModel(providerKey, modelID string) error {
-	a.ioLock.Lock()
-	defer a.ioLock.Unlock()
-	if a.dependencies.AppConfig == nil {
-		return fmt.Errorf("application configuration is not available")
-	}
-	if modelID == "" {
-		return fmt.Errorf("model ID is required")
-	}
-
-	// If switching to the same model on the same provider, do nothing
-	if a.activeProviderKey == providerKey && a.activeModel == modelID {
-		return nil
-	}
-
-	// Fetch config for new provider
-	newProvider, exists := a.dependencies.AppConfig.Providers[providerKey]
-	if !exists {
-		return fmt.Errorf("provider %s not found", providerKey)
-	}
-	// TODO(010): this availability check is the switch's own copy of the
-	// catalog's rules (configured list, discovered list, configured fallback).
-	// The model controller should validate its candidate through
-	// ModelCatalog.Allows and let this check stay the boundary-time guard.
-	if len(newProvider.Models) > 0 {
-		available := false
-		for _, candidate := range newProvider.Models {
-			if candidate == modelID {
-				available = true
-				break
-			}
-		}
-		if !available {
-			return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
-		}
-	} else if newProvider.Model != modelID {
-		providerType, ok := provider.Index.Get(newProvider.Type)
-		if !ok {
-			return fmt.Errorf("provider type %q is not registered", newProvider.Type)
-		}
-		models, err := providerType.GetModelIds(&newProvider)
-		if err != nil {
-			return fmt.Errorf("list models for provider %s: %w", providerKey, err)
-		}
-		available := false
-		for _, candidate := range models {
-			if candidate == modelID {
-				available = true
-				break
-			}
-		}
-		if !available {
-			return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
-		}
-	}
-
-	var newProviderType provider.ProviderType
-	newModelLoaded := false
-	if newProvider.ModelSelfManagement {
-		var ok bool
-		newProviderType, ok = provider.Index.Get(newProvider.Type)
-		if !ok {
-			return fmt.Errorf("provider type %q is not registered", newProvider.Type)
-		}
-		if err := newProviderType.LoadModel(&newProvider, modelID); err != nil {
-			return fmt.Errorf("load model %s for provider %s: %w", modelID, providerKey, err)
-		}
-		newModelLoaded = true
-	}
-
-	var previousProviderType provider.ProviderType
-	previousUnloaded := false
-	if a.activeProviderCfg != nil && a.activeModel != "" && a.activeProviderCfg.ModelSelfManagement {
-		var ok bool
-		previousProviderType, ok = provider.Index.Get(a.activeProviderCfg.Type)
-		if !ok {
-			if newModelLoaded {
-				_ = newProviderType.UnloadModel(&newProvider, modelID)
-			}
-			return fmt.Errorf("provider type %q is not registered", a.activeProviderCfg.Type)
-		}
-		if err := previousProviderType.UnloadModel(a.activeProviderCfg, a.activeModel); err != nil {
-			rollbackErr := error(nil)
-			if newModelLoaded {
-				rollbackErr = newProviderType.UnloadModel(&newProvider, modelID)
-			}
-			return errors.Join(fmt.Errorf("unload model %s for provider %s: %w", a.activeModel, a.activeProviderKey, err), rollbackErr)
-		}
-		previousUnloaded = true
-	}
-
-	if a.dependencies.ModelPreferences != nil {
-		if err := a.dependencies.ModelPreferences.Record(a.dependencies.Context, model.Ref{ProviderKey: providerKey, ID: modelID}); err != nil {
-			var rollbackErr error
-			if previousUnloaded {
-				rollbackErr = previousProviderType.LoadModel(a.activeProviderCfg, a.activeModel)
-			}
-			if newModelLoaded {
-				rollbackErr = errors.Join(rollbackErr, newProviderType.UnloadModel(&newProvider, modelID))
-			}
-			return errors.Join(fmt.Errorf("record model choice: %w", err), rollbackErr)
-		}
-	}
-
-	a.activeProviderKey = providerKey
-	a.activeProviderCfg = &newProvider
-	a.activeModel = modelID
-	return nil
+	return a.models.switchActiveModel(a.dependencies.Context, providerKey, modelID)
 }
 
+// ActiveModelState reports the agent's committed provider and model identity:
+// the provider key, the provider name, and the model ID. It is the public
+// projection, so it carries no credentials or transport configuration, and it
+// reports committed state rather than a model an install is still working on.
 func (a *Agent) ActiveModelState() ModelState {
-	a.ioLock.RLock()
-	defer a.ioLock.RUnlock()
-	state := ModelState{ProviderKey: a.activeProviderKey, ModelID: a.activeModel}
-	if a.activeProviderCfg != nil {
-		state.ProviderName = a.activeProviderCfg.Name
-	}
-	if state.ProviderName == "" {
-		state.ProviderName = state.ProviderKey
-	}
-	return state
+	return a.models.publicState()
 }
 
 // GetHistory returns a clone of the conversation history. The messages live in
@@ -667,9 +573,9 @@ func (a *Agent) appendUserPrompt(content string) {
 // Run starts the agent's main loop, allowing it to interact with the user and
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
-	// The LLM client shouldn't be statically created here anymore,
-	// but created lazily below inside the loop using current configs,
-	// so it can respect SwitchActiveModel.
+	// The LLM client is not created here: each generation builds one from the
+	// committed model snapshot it reads below, so a switch that has committed is
+	// what the next generation runs on.
 
 	// Start fresh only when restoration has not already supplied a history.
 	a.InitializeHistory()
@@ -709,8 +615,11 @@ func (a *Agent) Run() {
 				generation := turn.generation(generationID)
 				generation.emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
-				// Generate on the fly using active configuration
-				a.ioLock.RLock()
+				// Generate on the committed model snapshot: the copied provider
+				// configuration and model ID this generation runs on. Reading it
+				// takes no provider or preference work, and it cannot report a
+				// model an install is still working on.
+				snapshot := a.models.runtimeSnapshot()
 				// Setup cancelable context for this generation run, derived from
 				// the context this operation handle owns.
 				reqCtx, cancel := context.WithCancel(operation.Context())
@@ -718,21 +627,19 @@ func (a *Agent) Run() {
 
 				ctx, l := reqCtx, a.dependencies.Logger
 
-				if a.activeProviderCfg == nil {
+				if snapshot.ProviderCfg == nil {
 					l.Error("Active provider is not configured")
-					a.ioLock.RUnlock()
 					finishRequest()
 					generation.emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 					break
 				}
 
-				providerConfig := *a.activeProviderCfg
+				providerConfig := *snapshot.ProviderCfg
 				llm := NewCustomOpenAILLM(
 					providerConfig.APIKey,
 					providerConfig.BaseURL,
-					a.activeModel,
+					snapshot.ModelID,
 				)
-				a.ioLock.RUnlock()
 				generation.emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 				activity := newInferenceActivity()
 				monitorStop := make(chan struct{})
@@ -776,7 +683,7 @@ func (a *Agent) Run() {
 				<-monitorExited
 
 				if err != nil {
-					l.Error("Model generation failed", "model", a.activeModel, "error", err)
+					l.Error("Model generation failed", "model", snapshot.ModelID, "error", err)
 					phase := TurnPhaseFailed
 					content := fmt.Sprintf("[Error: %s]", err)
 					detail := err.Error()
@@ -798,7 +705,7 @@ func (a *Agent) Run() {
 					break // break inner loop, let user try again
 				}
 				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
-					l.Error("Model returned no choices", "model", a.activeModel)
+					l.Error("Model returned no choices", "model", snapshot.ModelID)
 					generation.emit(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
 					finishRequest()
 					break
@@ -808,14 +715,14 @@ func (a *Agent) Run() {
 
 				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
 					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
-					l.Error("Incomplete model response", "model", a.activeModel, "finish_reason", choice.StopReason)
+					l.Error("Incomplete model response", "model", snapshot.ModelID, "finish_reason", choice.StopReason)
 					generation.emit(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
 					finishRequest()
 					break
 				}
 				if err := a.validateToolCalls(choice); err != nil {
 					recoveryAttempts++
-					l.Error("Invalid model tool call", "model", a.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
+					l.Error("Invalid model tool call", "model", snapshot.ModelID, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
 					detail := fmt.Sprintf("Invalid tool call: %s", err)
 					if recoveryAttempts > 2 {
 						generation.emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
@@ -897,7 +804,7 @@ func (a *Agent) Run() {
 				}
 				if toolFailureAttempts >= 3 {
 					detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
-					l.Error("Tool recovery limit reached", "model", a.activeModel)
+					l.Error("Tool recovery limit reached", "model", snapshot.ModelID)
 					generation.emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
 					break
 				}
@@ -926,21 +833,18 @@ func (a *Agent) compactConversation(operation *OperationHandle, emitter EventEmi
 		return
 	}
 
-	a.ioLock.RLock()
+	// Compaction runs on the committed model snapshot, the same value a
+	// generation runs on: a copied provider configuration this call owns and the
+	// model ID it summarizes with. It never reads the controller's live state.
+	snapshot := a.models.runtimeSnapshot()
 	compactor := a.dependencies.Compactor
-	var providerConfig *provider.ProviderConfig
-	model := a.activeModel
+	providerConfig := snapshot.ProviderCfg
 	useDefaultCompactor := compactor == nil
-	if a.activeProviderCfg != nil {
-		configCopy := *a.activeProviderCfg
-		providerConfig = &configCopy
-	}
-	a.ioLock.RUnlock()
 	if compactor == nil {
 		if providerConfig == nil {
 			err = errors.New("active provider is not configured")
 		} else {
-			compactor = newLLMConversationCompactor(*providerConfig, model)
+			compactor = newLLMConversationCompactor(*providerConfig, snapshot.ModelID)
 		}
 	}
 	if err != nil {
@@ -1210,15 +1114,13 @@ func (a *Agent) reserveProviderPing(now time.Time, minimumInterval time.Duration
 	return true
 }
 
+// pingProvider probes one provider endpoint through the injected lifecycle seam.
+// The agent never looks a provider type up itself.
 func (a *Agent) pingProvider(cfg *provider.ProviderConfig) error {
 	if cfg == nil {
 		return errors.New("active provider is not configured")
 	}
-	providerType, ok := provider.Index.Get(cfg.Type)
-	if !ok {
-		return fmt.Errorf("provider type %q is not registered", cfg.Type)
-	}
-	return providerType.Ping(cfg)
+	return a.dependencies.ProviderLifecycle.Ping(*cfg)
 }
 
 func channelClosed(ch <-chan struct{}) bool {

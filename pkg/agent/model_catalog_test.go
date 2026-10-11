@@ -815,6 +815,12 @@ func TestModelDiscoveryDoesNotHoldAgentStateLocks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the listing never completed after discovery was released")
 	}
+	// The switch asked no provider: its candidate check goes to the catalog's
+	// single-provider form, so an install never waits on a provider it is not
+	// about to use. The one discovery call is the listing's.
+	if called := discovery.calledTypes(); len(called) != 1 || called[0] != "catalog-type-b" {
+		t.Fatalf("discovery calls = %v, want only the listing's provider", called)
+	}
 }
 
 func TestModelSelectionValidationUsesCatalogDiscoveryRules(t *testing.T) {

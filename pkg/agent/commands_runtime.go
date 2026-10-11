@@ -571,6 +571,11 @@ func (a *Agent) queueModelSwitch(requestID string, model ModelInfo) {
 	}
 }
 
+// applyModelSwitch is the operation controller's install executor: it runs one
+// model installation through the model controller, which owns the active provider
+// and model state. The controller commits only after its provider and preference
+// work succeeds, so the succeeded outcome published here follows an actual
+// commit, and a failed install leaves the previously committed model active.
 func (a *Agent) applyModelSwitch(pending *pendingModelSwitch) {
 	err := a.switchActiveModel(pending.Model.ProviderKey, pending.Model.ID)
 	state := a.ActiveModelState()
