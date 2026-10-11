@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -318,6 +319,251 @@ func TestCompactCommandOutcomeIsCorrelatedWithItsRequest(t *testing.T) {
 				t.Fatalf("the compaction outcome was not correlated with its command request in the agent log: %q", recorded)
 			}
 		})
+	}
+}
+
+// TestDispatcherRetiresSelectionOrderRejectedAtIntake pins that a finalized
+// selection whose enqueue failed still retires the dispatch order it reserved.
+// Before the retirement the in-order drain waited forever for an order that would
+// never arrive, and every later selection was buffered with no event and no install.
+func TestDispatcherRetiresSelectionOrderRejectedAtIntake(t *testing.T) {
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(newCatalogTestDiscovery()))
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindModelState })
+
+	// Fill the intake with commands the loop will refuse, so the finalized
+	// selection below cannot be enqueued at all.
+	for index := range commandIntakeCapacity {
+		if err := a.Send(&Request{Kind: RequestKindCommand, ID: fmt.Sprintf("intake-%d", index), Command: &UserCommand{Name: CommandName("noop")}}); err != nil {
+			t.Fatalf("fill command intake at %d: %v", index, err)
+		}
+	}
+	rejected := finalizedSelectionFrom("intake-rejected", modelPickerContinuation(t, "intake-rejected", ModelInfo{ProviderKey: "provider-b", ID: "model-b1"}), "option")
+	if err := a.Send(rejected); err == nil {
+		t.Fatal("a finalized selection was accepted into a full command intake")
+	}
+	if rejected.modelSelectionOrder == 0 {
+		t.Fatal("a rejected finalized selection reserved no dispatch order")
+	}
+	a.commands.start()
+	// The loop has to reach the end of the intake before the later selection can
+	// even be enqueued.
+	receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil &&
+			event.Command.RequestID == fmt.Sprintf("intake-%d", commandIntakeCapacity-1)
+	})
+	if err := a.Send(finalizedSelectionFrom("after-retired-order", modelPickerContinuation(t, "after-retired-order", ModelInfo{ProviderKey: "provider-a", ID: "model-a2"}), "option")); err != nil {
+		t.Fatalf("send the later selection: %v", err)
+	}
+	receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil &&
+			event.Command.RequestID == "after-retired-order" && event.Command.Status == CommandStatusSucceeded
+	})
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a2" {
+		t.Fatalf("a retired order stranded the selection after it: %+v", state)
+	}
+}
+
+// TestDispatcherRetiresSelectionOrderRejectedByBusyDiscovery pins the same
+// retirement for the two-argument form, which reserves its order at intake and is
+// then reported busy: the busy report has to be the ordered one.
+func TestDispatcherRetiresSelectionOrderRejectedByBusyDiscovery(t *testing.T) {
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(newCatalogTestDiscovery()))
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindModelState })
+	for range cap(a.commands.commandWorkers) {
+		a.commands.commandWorkers <- struct{}{}
+	}
+	a.commands.handleUserCommand(&Request{ID: "two-arg-busy", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-b", "model-b1"}}})
+	busy := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "two-arg-busy"
+	})
+	if busy.Command.Status != CommandStatusRejected || busy.Command.Code != "busy" {
+		t.Fatalf("full discovery pool response = %+v, want rejection with busy", busy.Command)
+	}
+	for range cap(a.commands.commandWorkers) {
+		<-a.commands.commandWorkers
+	}
+	a.commands.handleUserCommand(&Request{ID: "two-arg-after", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-a", "model-a2"}}})
+	receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil &&
+			event.Command.RequestID == "two-arg-after" && event.Command.Status == CommandStatusSucceeded
+	})
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a2" {
+		t.Fatalf("a busy report stranded the selection after it: %+v", state)
+	}
+}
+
+// TestDispatcherRetiredOrderDoesNotReorderLaterSelections pins that retiring an
+// order does not weaken the ordering: the retired order dispatches nothing, the
+// slow selection accepted after it still installs before the fast one accepted
+// after that, and the fast one is still the model that ends up active.
+func TestDispatcherRetiredOrderDoesNotReorderLaterSelections(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var once sync.Once
+	discovery := &fakeModelDiscovery{
+		models: map[string][]string{"catalog-type-b": {"model-b1", "model-b2"}},
+		onCall: func(_ provider.ProviderConfig, callIndex int) {
+			if callIndex != 0 {
+				return
+			}
+			once.Do(func() { close(slowStarted) })
+			select {
+			case <-releaseSlow:
+			case <-time.After(3 * time.Second):
+			}
+		},
+	}
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(discovery))
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindModelState })
+
+	for index := range commandIntakeCapacity {
+		if err := a.Send(&Request{Kind: RequestKindCommand, ID: fmt.Sprintf("intake-%d", index), Command: &UserCommand{Name: CommandName("noop")}}); err != nil {
+			t.Fatalf("fill command intake at %d: %v", index, err)
+		}
+	}
+	if err := a.Send(finalizedSelectionFrom("retired-first", modelPickerContinuation(t, "retired-first", ModelInfo{ProviderKey: "provider-a", ID: "model-a1"}), "option")); err == nil {
+		t.Fatal("a finalized selection was accepted into a full command intake")
+	}
+	a.commands.start()
+	receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil &&
+			event.Command.RequestID == fmt.Sprintf("intake-%d", commandIntakeCapacity-1)
+	})
+	if err := a.Send(finalizedSelectionFrom("slow-second", modelPickerContinuation(t, "slow-second", ModelInfo{ProviderKey: "provider-b", ID: "model-b1"}), "option")); err != nil {
+		t.Fatalf("send the slow selection: %v", err)
+	}
+	select {
+	case <-slowStarted:
+	case <-time.After(time.Second):
+		t.Fatal("the slow selection's validation did not start")
+	}
+	if err := a.Send(finalizedSelectionFrom("fast-third", modelPickerContinuation(t, "fast-third", ModelInfo{ProviderKey: "provider-a", ID: "model-a2"}), "option")); err != nil {
+		t.Fatalf("send the fast selection: %v", err)
+	}
+	if early := receiveQuietlyFor(t, events, liveSelectionEvent("slow-second", "fast-third")); early != nil {
+		t.Fatalf("a retired order let a later selection overtake the one accepted before it: %+v", early)
+	}
+	close(releaseSlow)
+	for _, requestID := range []string{"slow-second", "fast-third"} {
+		receiveEvent(t, events, func(event *Event) bool {
+			return event.Kind == EventKindCommand && event.Command != nil &&
+				event.Command.RequestID == requestID && event.Command.Status == CommandStatusSucceeded
+		})
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a2" {
+		t.Fatalf("retiring an order changed which model was installed: %+v", state)
+	}
+}
+
+// TestDispatcherRetiresSelectionOrderWhenNoWorkerRuns pins the stopped-dispatcher
+// variant of the same invariant: a finalized selection the loop still handles after
+// the stop retires the order it reserved instead of leaving the drain waiting for a
+// completion that can never come.
+func TestDispatcherRetiresSelectionOrderWhenNoWorkerRuns(t *testing.T) {
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(newCatalogTestDiscovery()))
+	t.Cleanup(func() { _ = a.Exit() })
+	a.commands.requestStop()
+	// With every worker slot taken, the stopped arm is the only arm the intake can
+	// pick, so this is that arm being exercised rather than a race between two.
+	for range cap(a.commands.commandWorkers) {
+		a.commands.commandWorkers <- struct{}{}
+	}
+	a.commands.handleUserCommand(finalizedSelectionFrom("stopped-selection", modelPickerContinuation(t, "stopped-selection", ModelInfo{ProviderKey: "provider-a", ID: "model-a2"}), "option"))
+	if held := len(a.commands.modelSelectionResults); held != 0 {
+		t.Fatalf("a stopped dispatcher left %d selection orders unretired", held)
+	}
+	if next := a.commands.nextModelSelectionOrder; next != 2 {
+		t.Fatalf("next dispatch order = %d, want the retired order to have advanced the drain", next)
+	}
+}
+
+// TestTwoArgumentModelSelectionReservesDispatchOrderAtIntake pins the two-argument
+// form's order reservation: the selection sent first is the install proposed
+// first, whatever order their provider queries answer in.
+func TestTwoArgumentModelSelectionReservesDispatchOrderAtIntake(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	var once sync.Once
+	discovery := &fakeModelDiscovery{
+		models: map[string][]string{"catalog-type-b": {"model-b1", "model-b2"}},
+		onCall: func(_ provider.ProviderConfig, callIndex int) {
+			if callIndex != 0 {
+				return
+			}
+			once.Do(func() { close(slowStarted) })
+			select {
+			case <-releaseSlow:
+			case <-time.After(3 * time.Second):
+			}
+		},
+	}
+	a := NewAgent(WithAppConfig(catalogTestConfig()), WithModelDiscovery(discovery))
+	t.Cleanup(func() { _ = a.Exit() })
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindModelState })
+
+	a.commands.handleUserCommand(&Request{ID: "slow-direct", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-b", "model-b1"}}})
+	select {
+	case <-slowStarted:
+	case <-time.After(time.Second):
+		t.Fatal("the first two-argument selection's discovery did not start")
+	}
+	a.commands.handleUserCommand(&Request{ID: "fast-direct", Command: &UserCommand{Name: CommandModel, Arguments: []string{"provider-a", "model-a2"}}})
+	if early := receiveQuietlyFor(t, events, liveSelectionEvent("slow-direct", "fast-direct")); early != nil {
+		t.Fatalf("a later two-argument selection overtook the one sent before it: %+v", early)
+	}
+	close(releaseSlow)
+	for _, requestID := range []string{"slow-direct", "fast-direct"} {
+		receiveEvent(t, events, func(event *Event) bool {
+			return event.Kind == EventKindCommand && event.Command != nil &&
+				event.Command.RequestID == requestID && event.Command.Status == CommandStatusSucceeded
+		})
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-a" || state.ModelID != "model-a2" {
+		t.Fatalf("out-of-order discovery decided the installed model: %+v", state)
+	}
+}
+
+// liveSelectionEvent matches the command events of the named selection requests.
+func liveSelectionEvent(requestIDs ...string) func(*Event) bool {
+	wanted := make(map[string]struct{}, len(requestIDs))
+	for _, requestID := range requestIDs {
+		wanted[requestID] = struct{}{}
+	}
+	return func(event *Event) bool {
+		return event != nil && event.Kind == EventKindCommand && event.Command != nil && func() bool {
+			_, ok := wanted[event.Command.RequestID]
+			return ok
+		}()
+	}
+}
+
+// receiveQuietlyFor returns the first event matching a predicate inside a quiet
+// window, ignoring events the predicate does not care about, or nil when nothing
+// matching arrives.
+func receiveQuietlyFor(t *testing.T, events <-chan *Event, match func(*Event) bool) *Event {
+	t.Helper()
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case event := <-events:
+			if match(event) {
+				return event
+			}
+		case <-timer.C:
+			return nil
+		}
 	}
 }
 

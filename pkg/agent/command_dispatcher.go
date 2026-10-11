@@ -48,6 +48,13 @@ type modelSelectionCompletion struct {
 	status  CommandStatus
 	code    string
 	message string
+
+	// suppressed marks one retired order that carries nothing: no install is
+	// proposed and no command event is published. It is how a request that reserved
+	// a dispatch order but will never complete still advances the in-order drain,
+	// instead of leaving every later order buffered forever behind an order that
+	// cannot arrive.
+	suppressed bool
 }
 
 // sessionSelectionState is one pending session selection: the canonical
@@ -139,7 +146,9 @@ type commandDispatcherDeps struct {
 //   - Selection completion order is request order, not worker or provider
 //     completion order. Each accepted selection is buffered under the order it
 //     reserved at intake, and dispatch drains orders in sequence under one
-//     dispatch lock.
+//     dispatch lock. Every order the intake reserves is retired exactly once, by
+//     the path that stops owning the request: a completion, an ordered rejection,
+//     or a retirement that dispatches nothing.
 //   - Model installs are proposals to the operation controller. The dispatcher
 //     never touches the controller's counters, and each disposition's event is
 //     published outside the controller lock.
@@ -332,7 +341,8 @@ func isFinalizedModelSelection(request *Request) bool {
 // reaches the command intake, so an accepted selection is applied before any
 // later operation starts. The reservation is the controller's; the intake
 // enqueue is not done under the controller lock, and a request that cannot be
-// enqueued resolves its own reservation instead of stranding the agent.
+// enqueued retires its own dispatch order and resolves its own reservation
+// instead of stranding the agent behind a selection it never took.
 func (d *CommandDispatcher) sendFinalizedModelSelection(request *Request) error {
 	if d.operations.isShuttingDown() {
 		return fmt.Errorf("agent is done")
@@ -340,6 +350,7 @@ func (d *CommandDispatcher) sendFinalizedModelSelection(request *Request) error 
 	request.modelSelectionOrder = d.reserveModelSelectionOrder()
 	request.modelSelectionToken = d.operations.reserveSelection()
 	if err := d.enqueue(request); err != nil {
+		d.retireModelSelection(request)
 		d.resolveModelSelection(request)
 		return err
 	}
@@ -434,27 +445,50 @@ func (d *CommandDispatcher) reserveModelSelectionOrder() uint64 {
 }
 
 // completeModelSelection records one finished selection and publishes every
-// selection that has become dispatchable, in order. The dispatch lock is held for
-// the whole drain, so a late completion for an earlier order cannot be overtaken
-// and no install is proposed out of order.
+// selection that has become dispatchable, in order.
 func (d *CommandDispatcher) completeModelSelection(request *Request, model *ModelInfo, status CommandStatus, code, message string) {
+	d.recordModelSelectionCompletion(modelSelectionCompletion{
+		request: request,
+		model:   model,
+		status:  status,
+		code:    code,
+		message: message,
+	})
+}
+
+// retireModelSelection retires one reserved dispatch order that will never carry a
+// selection: the request was dropped by an intake that could not take it, its
+// worker had already been stopped, or its listing stopped before it answered. The
+// order is retired through the same in-order drain a completion uses, so it
+// dispatches nothing and publishes nothing, but it cannot leave a later order
+// waiting for an order that will never arrive.
+//
+// Every dispatch order the intake reserves is retired exactly once, by the path
+// that stops owning the request.
+func (d *CommandDispatcher) retireModelSelection(request *Request) {
+	if request.modelSelectionOrder == 0 {
+		return
+	}
+	d.recordModelSelectionCompletion(modelSelectionCompletion{request: request, suppressed: true})
+}
+
+// recordModelSelectionCompletion stores one completion under the order its request
+// reserved and dispatches every order that has become dispatchable. The dispatch
+// lock is held for the whole drain, so a late completion for an earlier order
+// cannot be overtaken and no install is proposed out of order.
+func (d *CommandDispatcher) recordModelSelectionCompletion(completion modelSelectionCompletion) {
+	request := completion.request
 	if request.modelSelectionOrder == 0 {
 		request.modelSelectionOrder = d.reserveModelSelectionOrder()
 	}
 	d.modelSelectionDispatchMu.Lock()
 	defer d.modelSelectionDispatchMu.Unlock()
 	d.modelSelectionMu.Lock()
-	d.modelSelectionResults[request.modelSelectionOrder] = modelSelectionCompletion{
-		request: request,
-		model:   model,
-		status:  status,
-		code:    code,
-		message: message,
-	}
+	d.modelSelectionResults[request.modelSelectionOrder] = completion
 	d.modelSelectionMu.Unlock()
 	for {
 		d.modelSelectionMu.Lock()
-		completion, exists := d.modelSelectionResults[d.nextModelSelectionOrder]
+		next, exists := d.modelSelectionResults[d.nextModelSelectionOrder]
 		if exists {
 			delete(d.modelSelectionResults, d.nextModelSelectionOrder)
 			d.nextModelSelectionOrder++
@@ -463,11 +497,15 @@ func (d *CommandDispatcher) completeModelSelection(request *Request, model *Mode
 		if !exists {
 			return
 		}
-		if completion.model == nil {
-			d.emitCommandEvent(completion.request, completion.status, completion.code, completion.message)
-			continue
+		switch {
+		case next.suppressed:
+			// A retired order advances the drain and reports nothing of its own:
+			// the path that retired it has already reported, or dropped the request.
+		case next.model == nil:
+			d.emitCommandEvent(next.request, next.status, next.code, next.message)
+		default:
+			d.queueModelSwitch(next.request.ID, *next.model)
 		}
-		d.queueModelSwitch(completion.request.ID, *completion.model)
 	}
 }
 
