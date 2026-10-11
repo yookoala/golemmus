@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,14 +19,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
-
-// ModelInfo represents a model and the provider it belongs to
-type ModelInfo struct {
-	ID           string
-	ProviderKey  string
-	ProviderName string
-	IsActive     bool
-}
 
 // Agent is a struct for constructing an agent from context, config, logger
 // and other initialization parameters. It manages the interaction between an agent
@@ -288,6 +279,19 @@ func WithModelPreferences(store model.PreferenceStore) AgentOption {
 	}
 }
 
+// WithModelDiscovery applies the discovery seam the model catalog asks about
+// providers that have no hardcoded model list. It is injected independently so
+// several agents can share one discovery path, and so a test can replace it
+// without registering a provider type. NewAgent falls back to the existing
+// provider registry.
+func WithModelDiscovery(discovery ModelDiscovery) AgentOption {
+	return func(a *Agent) error {
+		slog.Debug("with model discovery", "id", a.id)
+		a.dependencies.ModelDiscovery = discovery
+		return nil
+	}
+}
+
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return func(a *Agent) error {
 		a.dependencies.SessionDirectory = canonicalDirectory
@@ -351,6 +355,12 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	// before any option runs, and WithLogger refuses to store nil.
 	if a.dependencies.Context == nil {
 		a.dependencies.Context = context.Background()
+	}
+	// The model catalog reaches providers only through its discovery seam. The
+	// default is the existing provider registry, so the catalog never grows a
+	// registry or a provider client of its own.
+	if a.dependencies.ModelDiscovery == nil {
+		a.dependencies.ModelDiscovery = newProviderTypeDiscovery(provider.Index)
 	}
 	// The operation controller owns per-agent scheduling, and its handles derive
 	// from the agent's resolved root context. Model-install work runs through the
@@ -435,87 +445,32 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 	a.updateDefinition(func(definition *AgentDefinition) { definition.SystemPrompt = prompt })
 }
 
-// ListAllModels queries all active providers and groups models into a single list
-func (a *Agent) ListAllModels() []ModelInfo {
+// modelQuery builds the catalog for one model query from the agent's current
+// dependencies and returns the context and active-model identity that query
+// runs with. The provider configuration is snapshotted under the agent's read
+// lock, so a listing in progress is not changed by a later configuration edit,
+// while no provider query ever runs under an agent lock. The discovery seam and
+// the preference store are shared dependencies, not catalog state.
+func (a *Agent) modelQuery() (*ModelCatalog, context.Context, model.Ref) {
 	a.ioLock.RLock()
-	appConfig := a.dependencies.AppConfig
-	activeProviderKey := a.activeProviderKey
-	activeModel := a.activeModel
-	preferences := a.dependencies.ModelPreferences
-	ctx := a.dependencies.Context
-	a.ioLock.RUnlock()
-	if appConfig == nil || len(appConfig.Providers) == 0 {
-		return nil
+	defer a.ioLock.RUnlock()
+	catalog := newModelCatalog(a.dependencies.AppConfig, a.dependencies.ModelDiscovery, a.dependencies.ModelPreferences)
+	active := model.Ref{ProviderKey: a.activeProviderKey, ID: a.activeModel}
+	return catalog, a.dependencies.Context, active
+}
+
+// ListAllModels queries all active providers and groups models into a single
+// list. It is a forwarding compatibility method: ModelCatalog owns the
+// discovery, fallback, and ranking computation, and the agent only supplies the
+// current configuration snapshot and its own active-model identity as the
+// identity the returned descriptors project.
+func (a *Agent) ListAllModels() []ModelInfo {
+	catalog, ctx, active := a.modelQuery()
+	models, err := catalog.List(ctx, active)
+	if err != nil {
+		a.dependencies.Logger.Debug("model listing stopped early", "error", err)
 	}
-
-	var results []ModelInfo
-
-	// Loop over providers to get models
-	for key, provConf := range appConfig.Providers {
-		// If models are hardcoded:
-		if len(provConf.Models) > 0 {
-			for _, m := range provConf.Models {
-				results = append(results, ModelInfo{
-					ID:           m,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == m,
-				})
-			}
-		} else {
-			// Query the actual models array via Provider Index
-			if provType, exists := provider.Index.Get(provConf.Type); exists {
-				fetchedModels, err := provType.GetModelIds(&provConf)
-				if err == nil && len(fetchedModels) > 0 {
-					for _, m := range fetchedModels {
-						results = append(results, ModelInfo{
-							ID:           m,
-							ProviderKey:  key,
-							ProviderName: provConf.Name,
-							IsActive:     activeProviderKey == key && activeModel == m,
-						})
-					}
-					continue // move onto next provider
-				}
-			}
-
-			// Fallback: Defaulting to the configured main model for this provider if fetching fails
-			if provConf.Model != "" {
-				results = append(results, ModelInfo{
-					ID:           provConf.Model,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == provConf.Model,
-				})
-			}
-		}
-	}
-
-	// Sort by Usage Count first (if a preference store is present), then Alphabetically
-	var usageCounts map[model.Ref]int
-	if preferences != nil {
-		usageCounts, _ = preferences.UsageCounts(ctx)
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		// usage count sorting
-		if usageCounts != nil {
-			countI := usageCounts[model.Ref{ProviderKey: results[i].ProviderKey, ID: results[i].ID}]
-			countJ := usageCounts[model.Ref{ProviderKey: results[j].ProviderKey, ID: results[j].ID}]
-
-			if countI != countJ {
-				return countI > countJ // descending
-			}
-		}
-
-		// alphabetical tie-breaker
-		if results[i].ProviderName == results[j].ProviderName {
-			return results[i].ID < results[j].ID
-		}
-		return results[i].ProviderName < results[j].ProviderName
-	})
-
-	return results
+	return models
 }
 
 // RestoreLastModel loads the most recent model selected by the user.
@@ -562,6 +517,10 @@ func (a *Agent) switchActiveModel(providerKey, modelID string) error {
 	if !exists {
 		return fmt.Errorf("provider %s not found", providerKey)
 	}
+	// TODO(010): this availability check is the switch's own copy of the
+	// catalog's rules (configured list, discovered list, configured fallback).
+	// The model controller should validate its candidate through
+	// ModelCatalog.Allows and let this check stay the boundary-time guard.
 	if len(newProvider.Models) > 0 {
 		available := false
 		for _, candidate := range newProvider.Models {
