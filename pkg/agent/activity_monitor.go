@@ -66,7 +66,10 @@ type MonitoredOperation struct {
 // the activity source is the one the monitored operation records token, tool,
 // and progress activity into. The emitter is the operation's scoped emitter:
 // every monitor event carries that operation's attribution, and a monitor
-// started by another operation cannot attribute events to this one.
+// started by another operation cannot attribute events to this one. The
+// activity source is an unexported type: this component is an in-package seam
+// consumed from within pkg/agent (generation, compaction, and the later
+// children that share it), not from outside the package.
 func (m *ActivityMonitor) Start(ctx context.Context, timings TurnMonitorOptions, cfg provider.ProviderConfig, activity *inferenceActivity, emitter EventEmitter) *MonitoredOperation {
 	operation := &MonitoredOperation{
 		stopped:   make(chan struct{}),
@@ -157,8 +160,11 @@ func (m *ActivityMonitor) run(ctx context.Context, timings TurnMonitorOptions, c
 			probeOutstanding = true
 			// ProviderType.Ping has no context; built-in clients bound this request with a 10-second timeout.
 			go func() {
-				defer m.pingInFlight.Store(false)
+				// Defers run in reverse order: release the throttle flag
+				// first, then close probeDone, so Wait can never return
+				// while the in-flight flag is still set.
 				defer close(operation.probeDone)
+				defer m.pingInFlight.Store(false)
 				result <- m.ping(cfg)
 			}()
 			select {
