@@ -8,6 +8,7 @@ import (
 
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 )
 
 const compactionSummaryTokenLimit = 512
@@ -33,7 +34,7 @@ type postPromptSource struct {
 	Messages []llms.MessageContent `json:"messages_after_prompt"`
 }
 
-func newLLMConversationCompactor(config provider.ProviderConfig, model string) ConversationCompactor {
+func newLLMConversationCompactor(config provider.ProviderConfig, model string) session.ConversationCompactor {
 	return &llmConversationCompactor{generator: openAICompactionGenerator{
 		model: NewCustomOpenAILLM(config.APIKey, config.BaseURL, model),
 	}}

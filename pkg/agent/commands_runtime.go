@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -298,18 +299,18 @@ func (a *Agent) takeSessionSelection(correlation, token string) (sessionSelectio
 	return state, ok
 }
 
-func ValidateConversationSession(session db.ConversationSession, now time.Time) error {
-	if session.Version != db.ConversationSessionVersion {
+func ValidateConversationSession(dbSession db.ConversationSession, now time.Time) error {
+	if dbSession.Version != db.ConversationSessionVersion {
 		return fmt.Errorf("incompatible session version")
 	}
-	if session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(now) {
+	if dbSession.LeaseToken != "" && dbSession.LeaseExpiresAt != nil && dbSession.LeaseExpiresAt.After(now) {
 		return fmt.Errorf("active session")
 	}
-	if _, _, err := DecodeHistory(session.History); err != nil {
+	if _, _, err := session.DecodeHistory(dbSession.History); err != nil {
 		return fmt.Errorf("corrupt session history")
 	}
 	var snapshot transcript.Snapshot
-	if err := json.Unmarshal(session.Transcript, &snapshot); err != nil {
+	if err := json.Unmarshal(dbSession.Transcript, &snapshot); err != nil {
 		return fmt.Errorf("corrupt session transcript")
 	}
 	if _, err := transcript.NormalizeInterrupted(snapshot); err != nil {

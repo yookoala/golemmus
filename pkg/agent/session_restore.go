@@ -60,7 +60,7 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 	if conversation.Directory != a.sessionDirectory || conversation.Version != db.ConversationSessionVersion {
 		return nil, errors.New("incompatible conversation session")
 	}
-	messages, lastUserIndex, err := DecodeHistory(conversation.History)
+	messages, lastUserIndex, err := session.DecodeHistory(conversation.History)
 	if err != nil {
 		return nil, err
 	}
