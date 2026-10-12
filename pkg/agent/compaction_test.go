@@ -8,19 +8,20 @@ import (
 	"time"
 
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 )
 
 type fixedConversationCompactor struct {
-	result CompactionResult
+	result session.CompactionResult
 	err    error
-	input  CompactionInput
+	input  session.CompactionInput
 }
 
-func (c *fixedConversationCompactor) Compact(_ context.Context, input CompactionInput) (CompactionResult, error) {
+func (c *fixedConversationCompactor) Compact(_ context.Context, input session.CompactionInput) (session.CompactionResult, error) {
 	c.input = input
 	if input.Progress != nil {
-		input.Progress(CompactionStagePriorContext)
-		input.Progress(CompactionStageRecentWork)
+		input.Progress(session.CompactionStagePriorContext)
+		input.Progress(session.CompactionStageRecentWork)
 	}
 	return c.result, c.err
 }
@@ -53,7 +54,7 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 }
 
 func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
-	compactor := &fixedConversationCompactor{result: CompactionResult{PriorContext: "prior summary", PostPromptWork: "work summary"}}
+	compactor := &fixedConversationCompactor{result: session.CompactionResult{PriorContext: "prior summary", PostPromptWork: "work summary"}}
 	a := NewAgent(WithConversationCompactor(compactor))
 	a.sess.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "original system and skills"),
@@ -62,8 +63,8 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: " latest prompt \n"}}},
 		llms.TextParts(llms.ChatMessageTypeAI, "latest response"),
 	}, 3)
-	var mutations []HistoryMutation
-	defer a.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
+	var mutations []session.HistoryMutation
+	defer a.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
 	events := runCompactionAndCollectEvents(t, a)
 	if len(events) != 3 || events[0].Phase != TurnPhaseCompacting || events[1].Phase != TurnPhaseCompacting || events[2].Phase != TurnPhaseCompacted || !events[2].End {
 		t.Fatalf("unexpected compaction events: %+v", events)
@@ -131,7 +132,7 @@ func (g *recordingCompactionGenerator) Generate(_ context.Context, system, sourc
 func TestLLMCompactorSeparatesPriorAndPostPromptCalls(t *testing.T) {
 	generator := &recordingCompactionGenerator{results: []string{"prior", "recent"}}
 	compactor := llmConversationCompactor{generator: generator}
-	input := CompactionInput{
+	input := session.CompactionInput{
 		BeforeLastUser: []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "earlier only")},
 		LastUser:       llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
 		AfterLastUser:  []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "recent only")},
@@ -157,7 +158,7 @@ func TestLLMCompactorSeparatesPriorAndPostPromptCalls(t *testing.T) {
 func TestLLMCompactorLeavesPriorSummaryOutWhenPostPromptCallFails(t *testing.T) {
 	generator := &recordingCompactionGenerator{results: []string{"prior"}, err: errors.New("second call failed"), errorAt: 2}
 	compactor := llmConversationCompactor{generator: generator}
-	_, err := compactor.Compact(context.Background(), CompactionInput{
+	_, err := compactor.Compact(context.Background(), session.CompactionInput{
 		BeforeLastUser: []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "earlier")},
 		LastUser:       llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
 		AfterLastUser:  []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "work")},

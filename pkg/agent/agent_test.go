@@ -14,6 +14,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -99,7 +100,7 @@ func TestHistorySnapshotRoundTripAndRunPreservesRestore(t *testing.T) {
 		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.ToolCall{ID: "call-1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{"query":"x"}`}}}},
 		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "call-1", Name: "lookup", Content: "result"}}},
 	}
-	encoded, err := EncodeHistory(messages, 1)
+	encoded, err := session.EncodeHistory(messages, 1)
 	if err != nil {
 		t.Fatalf("encode history: %v", err)
 	}
@@ -128,8 +129,8 @@ func TestHistorySnapshotRoundTripAndRunPreservesRestore(t *testing.T) {
 
 func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
 	client := NewAgent()
-	var mutations []HistoryMutation
-	cancel := client.SubscribeHistory(func(mutation HistoryMutation) {
+	var mutations []session.HistoryMutation
+	cancel := client.SubscribeHistory(func(mutation session.HistoryMutation) {
 		mutations = append(mutations, mutation)
 	})
 	if len(mutations) != 1 || mutations[0].Err == nil {
@@ -137,14 +138,14 @@ func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
 	}
 	mutations = nil
 	client.InitializeHistory()
-	defer client.SubscribeHistory(func(mutation HistoryMutation) { mutation.Data[0] = '!' })()
+	defer client.SubscribeHistory(func(mutation session.HistoryMutation) { mutation.Data[0] = '!' })()
 	client.appendUserPrompt("question")
 	client.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, "partial answer"))
 	if len(mutations) != 3 {
 		t.Fatalf("mutation count = %d, want 3", len(mutations))
 	}
 	for index, mutation := range mutations {
-		messages, _, err := DecodeHistory(mutation.Data)
+		messages, _, err := session.DecodeHistory(mutation.Data)
 		if mutation.Err != nil || err != nil || len(messages) != index+1 || mutation.Version != uint64(index+1) {
 			t.Fatalf("mutation %d = %#v, decode error = %v", index, mutation, err)
 		}
@@ -158,8 +159,8 @@ func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
 	if len(mutations) != 3 {
 		t.Fatal("canceled subscriber received another mutation")
 	}
-	var edited HistoryMutation
-	defer client.SubscribeHistory(func(mutation HistoryMutation) { edited = mutation })()
+	var edited session.HistoryMutation
+	defer client.SubscribeHistory(func(mutation session.HistoryMutation) { edited = mutation })()
 	if _, err := client.Pop(); err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +170,7 @@ func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
 	if err := client.RestoreHistory(mutations[0].Data); err != nil {
 		t.Fatal(err)
 	}
-	messages, _, err := DecodeHistory(edited.Data)
+	messages, _, err := session.DecodeHistory(edited.Data)
 	if err != nil || len(messages) != 1 || edited.Version != 6 {
 		t.Fatalf("restore mutation = %#v, decode error = %v", edited, err)
 	}
@@ -178,8 +179,8 @@ func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
 func TestHistoryMutationSnapshotsIncludeToolUpdates(t *testing.T) {
 	client := NewAgent()
 	client.InitializeHistory()
-	var mutations []HistoryMutation
-	defer client.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
+	var mutations []session.HistoryMutation
+	defer client.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
 	client.appendUserPrompt("use a tool")
 	client.appendHistory(llms.MessageContent{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
 		llms.ToolCall{ID: "call", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{}`}},
@@ -191,16 +192,16 @@ func TestHistoryMutationSnapshotsIncludeToolUpdates(t *testing.T) {
 		t.Fatalf("mutation count = %d, want 4", len(mutations))
 	}
 	for index, mutation := range mutations {
-		messages, lastUser, err := DecodeHistory(mutation.Data)
+		messages, lastUser, err := session.DecodeHistory(mutation.Data)
 		if err != nil || mutation.Err != nil || len(messages) != index+1 || (index > 0 && lastUser != 1) {
 			t.Fatalf("tool mutation %d = %#v, %v", index, mutation, err)
 		}
 	}
-	messages, _, _ := DecodeHistory(mutations[2].Data)
+	messages, _, _ := session.DecodeHistory(mutations[2].Data)
 	if messages[2].Parts[0].(llms.ToolCall).FunctionCall.Name != "lookup" {
 		t.Fatal("tool call was not published")
 	}
-	messages, _, _ = DecodeHistory(mutations[3].Data)
+	messages, _, _ = session.DecodeHistory(mutations[3].Data)
 	if messages[3].Parts[0].(llms.ToolCallResponse).Content != "tool result" {
 		t.Fatal("tool result was not published")
 	}
@@ -217,7 +218,7 @@ func TestFreshPromptClosesInterruptedToolResults(t *testing.T) {
 		}},
 		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "done", Name: "lookup", Content: "completed result"}}},
 	}
-	data, err := EncodeHistory(messages, 1)
+	data, err := session.EncodeHistory(messages, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,10 +226,10 @@ func TestFreshPromptClosesInterruptedToolResults(t *testing.T) {
 	if err := client.RestoreHistory(data); err != nil {
 		t.Fatal(err)
 	}
-	var mutations []HistoryMutation
-	defer client.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
+	var mutations []session.HistoryMutation
+	defer client.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
 	client.appendUserPrompt("fresh prompt")
-	current, lastUser, err := DecodeHistory(mutations[1].Data)
+	current, lastUser, err := session.DecodeHistory(mutations[1].Data)
 	if err != nil || len(current) != len(messages)+3 || lastUser != len(current)-1 {
 		t.Fatalf("fresh prompt did not close missing results: %+v, %v", current, err)
 	}
@@ -242,7 +243,7 @@ func TestFreshPromptClosesInterruptedToolResults(t *testing.T) {
 		t.Fatal("restore or fresh prompt changed completed history")
 	}
 	client.appendUserPrompt("next prompt")
-	current, _, err = DecodeHistory(mutations[2].Data)
+	current, _, err = session.DecodeHistory(mutations[2].Data)
 	if err != nil || len(current) != len(messages)+4 {
 		t.Fatalf("interrupted results were duplicated: %+v, %v", current, err)
 	}

@@ -105,7 +105,7 @@ type Agent struct {
 	lastPingAt     time.Time
 	pingInFlight   atomic.Bool
 
-	conversationCompactor ConversationCompactor
+	conversationCompactor session.ConversationCompactor
 	eventContextMu        sync.RWMutex
 	eventTurnID           string
 	eventGenerationID     string
@@ -347,7 +347,7 @@ func WithTools(registry *tool.Registry) AgentOption {
 	}
 }
 
-func WithConversationCompactor(compactor ConversationCompactor) AgentOption {
+func WithConversationCompactor(compactor session.ConversationCompactor) AgentOption {
 	return func(a *Agent) error {
 		if compactor == nil {
 			return fmt.Errorf("conversation compactor cannot be nil")
@@ -817,7 +817,7 @@ func (a *Agent) InitializeHistory() {
 	a.sess.Initialize(fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills))
 }
 
-func (a *Agent) SubscribeHistory(listener func(HistoryMutation)) func() {
+func (a *Agent) SubscribeHistory(listener func(session.HistoryMutation)) func() {
 	return a.sess.Subscribe(listener)
 }
 
@@ -1133,11 +1133,11 @@ func (a *Agent) compactConversation() {
 	}
 
 	activity := newInferenceActivity()
-	progress := func(stage CompactionStage) {
+	progress := func(stage session.CompactionStage) {
 		activity.touch()
 		detail := string(stage)
 		content := "[Compacting recent work]"
-		if stage == CompactionStagePriorContext {
+		if stage == session.CompactionStagePriorContext {
 			content = "[Compacting prior context]"
 		}
 		a.emitEvent(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})

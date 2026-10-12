@@ -40,38 +40,38 @@ func newLLMConversationCompactor(config provider.ProviderConfig, model string) s
 	}}
 }
 
-func (c *llmConversationCompactor) Compact(ctx context.Context, input CompactionInput) (CompactionResult, error) {
-	var result CompactionResult
+func (c *llmConversationCompactor) Compact(ctx context.Context, input session.CompactionInput) (session.CompactionResult, error) {
+	var result session.CompactionResult
 	if len(input.BeforeLastUser) > 0 {
 		if input.Progress != nil {
-			input.Progress(CompactionStagePriorContext)
+			input.Progress(session.CompactionStagePriorContext)
 		}
 		source, err := json.Marshal(priorContextSource{Messages: input.BeforeLastUser})
 		if err != nil {
-			return CompactionResult{}, fmt.Errorf("encode prior conversation for compaction: %w", err)
+			return session.CompactionResult{}, fmt.Errorf("encode prior conversation for compaction: %w", err)
 		}
 		result.PriorContext, err = c.generator.Generate(ctx, priorContextSystemPrompt, string(source))
 		if err != nil {
-			return CompactionResult{}, fmt.Errorf("compact prior context: %w", err)
+			return session.CompactionResult{}, fmt.Errorf("compact prior context: %w", err)
 		}
 		if strings.TrimSpace(result.PriorContext) == "" {
-			return CompactionResult{}, fmt.Errorf("prior-context compaction returned an empty summary")
+			return session.CompactionResult{}, fmt.Errorf("prior-context compaction returned an empty summary")
 		}
 	}
 	if len(input.AfterLastUser) > 0 {
 		if input.Progress != nil {
-			input.Progress(CompactionStageRecentWork)
+			input.Progress(session.CompactionStageRecentWork)
 		}
 		source, err := json.Marshal(postPromptSource{LastUser: input.LastUser, Messages: input.AfterLastUser})
 		if err != nil {
-			return CompactionResult{}, fmt.Errorf("encode recent work for compaction: %w", err)
+			return session.CompactionResult{}, fmt.Errorf("encode recent work for compaction: %w", err)
 		}
 		result.PostPromptWork, err = c.generator.Generate(ctx, postPromptSystemPrompt, string(source))
 		if err != nil {
-			return CompactionResult{}, fmt.Errorf("compact post-prompt work: %w", err)
+			return session.CompactionResult{}, fmt.Errorf("compact post-prompt work: %w", err)
 		}
 		if strings.TrimSpace(result.PostPromptWork) == "" {
-			return CompactionResult{}, fmt.Errorf("post-prompt compaction returned an empty summary")
+			return session.CompactionResult{}, fmt.Errorf("post-prompt compaction returned an empty summary")
 		}
 	}
 	return result, nil
