@@ -49,15 +49,15 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 			a.finishOperation()
 		}
 	}()
-	if a.db == nil || a.sessionDirectory == "" || a.isShuttingDown() {
+	if a.manager == nil || a.isShuttingDown() {
 		return nil, errors.New("conversation restoration is unavailable")
 	}
-	conversation, err := a.db.LeaseConversationSession(id, a.sessionDirectory, leaseToken, sessionRestoreLeaseTTL)
+	conversation, err := a.db.LeaseConversationSession(id, a.manager.Directory(), leaseToken, sessionRestoreLeaseTTL)
 	if err != nil {
 		return nil, err
 	}
 	leased = true
-	if conversation.Directory != a.sessionDirectory || conversation.Version != db.ConversationSessionVersion {
+	if conversation.Directory != a.manager.Directory() || conversation.Version != db.ConversationSessionVersion {
 		return nil, errors.New("incompatible conversation session")
 	}
 	messages, lastUserIndex, err := session.DecodeHistory(conversation.History)

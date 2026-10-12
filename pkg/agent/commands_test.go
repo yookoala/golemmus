@@ -952,9 +952,16 @@ func TestSessionSelectionRejectsSubstitutedAuthority(t *testing.T) {
 			case "directory_state":
 				continuation.State, err = json.Marshal(map[string]string{"directory": t.TempDir(), "action": "confirm_delete"})
 			case "pending_directory":
-				state := fixture.client.pendingSessionSelections[selection.CommandID]
+				var pendingToken string
+				if err := json.Unmarshal(continuation.State, &pendingToken); err != nil {
+					t.Fatalf("decode pending selection token: %v", err)
+				}
+				state, ok := fixture.client.manager.TakeSelection(selection.CommandID, pendingToken)
+				if !ok {
+					t.Fatal("session selection is not pending")
+				}
 				state.Directory = t.TempDir()
-				fixture.client.pendingSessionSelections[selection.CommandID] = state
+				fixture.client.manager.StoreSelection(selection.CommandID, state)
 			case "correlation":
 				continuation.Correlation = "substituted-correlation"
 			case "token":

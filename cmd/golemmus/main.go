@@ -17,6 +17,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -310,12 +311,12 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 }
 
 func newestResumableSession(database *db.DB, directory string) (*db.ConversationSession, error) {
-	sessions, err := database.ListConversationSessions(directory)
+	listed, err := database.ListConversationSessions(directory)
 	if err != nil {
 		return nil, err
 	}
-	for _, session := range sessions {
-		if agent.ValidateConversationSession(session, time.Now()) == nil {
+	for _, session := range listed {
+		if sessions.Validate(session, time.Now()) == nil {
 			return &session, nil
 		}
 	}
