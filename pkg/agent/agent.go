@@ -487,7 +487,7 @@ type Event struct {
 	ModelState        *ModelState
 	Session           *db.ConversationSession
 	SessionLeaseToken string
-	SessionHandoff    *SessionRestoreHandoff
+	SessionHandoff    *sessions.SessionRestoreHandoff
 
 	Content    string
 	Type       EventType

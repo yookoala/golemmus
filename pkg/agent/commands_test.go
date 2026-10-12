@@ -17,6 +17,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"gorm.io/gorm"
 )
@@ -589,7 +590,7 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	defer fixture.client.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
 	selection := fixture.list(t, "restore-handoff")
 	finished := make(chan struct{})
-	var handoff *SessionRestoreHandoff
+	var handoff *sessions.SessionRestoreHandoff
 	go func() {
 		defer close(finished)
 		fixture.client.handleUserCommand(&Request{ID: selection.CommandID, Command: &UserCommand{Name: CommandSessions, Continuation: selection.Continuation, Result: &CommandUIResult{OptionID: target.ID, Action: "resume"}}})
