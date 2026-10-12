@@ -51,7 +51,8 @@ type Agent struct {
 	firstMsg         string
 	sessionDirectory string
 
-	messages []llms.MessageContent
+	// session owns the in-memory conversation history state.
+	session *Session
 
 	// Provider tracking
 	activeProviderKey string
@@ -103,14 +104,6 @@ type Agent struct {
 	lastPingAt     time.Time
 	pingInFlight   atomic.Bool
 
-	// unfinishedToken is appended to incomplete messages
-	unfinishedToken string
-
-	historyMu             sync.RWMutex
-	lastUserIndex         int
-	historyVersion        uint64
-	historySubscribers    map[uint64]func(HistoryMutation)
-	nextHistorySubscriber uint64
 	conversationCompactor ConversationCompactor
 	eventContextMu        sync.RWMutex
 	eventTurnID           string
@@ -312,7 +305,7 @@ func WithSystemPrompt(prompt string) AgentOption {
 func WithUnfinishedToken(token string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with unfinished token", "id", a.id, "token", token)
-		a.unfinishedToken = token
+		a.session.unfinishedToken = token
 		return nil
 	}
 }
@@ -529,7 +522,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:                       uuid.New(),
 		sysPrompt:                "You are a helpful assistant.",
-		lastUserIndex:            -1,
+		session:                  NewSession(slog.Default(), "[UNFINISHED]"),
 		chRequests:               make(chan *Request),
 		chCommands:               make(chan *Request, 32),
 		commandWorkers:           make(chan struct{}, 4),
@@ -541,7 +534,6 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		chDone:                   make(chan int),
 		ioLock:                   new(sync.RWMutex),
 		activeProviderKey:        "default",
-		unfinishedToken:          "[UNFINISHED]",
 		monitorOptions:           DefaultTurnMonitorOptions(),
 	}
 
@@ -559,6 +551,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.logger == nil {
 		a.logger = slog.Default()
 	}
+	a.session.logger = a.logger
 	if a.db != nil && a.sessionDirectory == "" {
 		directory, err := db.CanonicalDirectory(".")
 		if err != nil {
@@ -799,75 +792,44 @@ func (a *Agent) ActiveModelState() ModelState {
 	return state
 }
 
+// GetHistory returns a cloned snapshot of the conversation history.
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
-	a.historyMu.RLock()
-	defer a.historyMu.RUnlock()
-	if a.messages == nil {
+	messages := a.session.Messages()
+	if messages == nil {
 		return nil, fmt.Errorf("no history available")
 	}
-	return cloneMessages(a.messages), nil
+	return messages, nil
 }
 
+// RestoreHistory replaces the conversation history from an encoded snapshot.
 func (a *Agent) RestoreHistory(data []byte) error {
-	messages, lastUserIndex, err := DecodeHistory(data)
-	if err != nil {
-		return err
-	}
-	a.historyMu.Lock()
-	a.messages = messages
-	a.lastUserIndex = lastUserIndex
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
-	return nil
+	return a.session.Restore(data)
 }
 
+// EncodeHistory serializes the current conversation history.
 func (a *Agent) EncodeHistory() ([]byte, error) {
-	messages, lastUserIndex, _ := a.historySnapshot()
-	return EncodeHistory(messages, lastUserIndex)
+	return a.session.Encode()
 }
 
+// InitializeHistory installs the composed system prompt as the initial history.
 func (a *Agent) InitializeHistory() {
-	a.historyMu.Lock()
-	if len(a.messages) != 0 {
-		a.historyMu.Unlock()
-		return
-	}
-	a.messages = []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills)),
-	}
-	a.lastUserIndex = -1
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
+	a.session.Initialize(fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills))
+}
+
+func (a *Agent) SubscribeHistory(listener func(HistoryMutation)) func() {
+	return a.session.Subscribe(listener)
 }
 
 func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
-	a.historyMu.RLock()
-	defer a.historyMu.RUnlock()
-	return cloneMessages(a.messages), a.lastUserIndex, a.historyVersion
+	return a.session.Snapshot()
 }
 
 func (a *Agent) appendHistory(message llms.MessageContent) {
-	a.historyMu.Lock()
-	a.messages = append(a.messages, message)
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
+	a.session.Append(message)
 }
 
 func (a *Agent) appendUserPrompt(content string) {
-	a.historyMu.Lock()
-	a.appendInterruptedToolResultsLocked()
-	a.messages = append(a.messages, llms.TextParts(llms.ChatMessageTypeHuman, content))
-	a.lastUserIndex = len(a.messages) - 1
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
+	a.session.AppendUserPrompt(content)
 }
 
 // Run starts the agent's main loop, allowing it to interact with the user and
@@ -994,7 +956,7 @@ func (a *Agent) Run() {
 						content = "[Turn canceled]"
 						detail = "context canceled"
 						if fullResponse != "" {
-							fullResponse += a.unfinishedToken
+							fullResponse += a.session.unfinishedToken
 							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
@@ -1212,18 +1174,18 @@ func (a *Agent) compactConversation() {
 		return
 	}
 
-	a.historyMu.Lock()
-	if a.historyVersion != version {
-		a.historyMu.Unlock()
+	a.session.historyMu.Lock()
+	if a.session.historyVersion != version {
+		a.session.historyMu.Unlock()
 		err = errors.New("conversation changed while compaction was running")
 		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
 	}
-	a.messages = compacted
-	a.lastUserIndex = compactedLastUserIndex
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
+	a.session.messages = compacted
+	a.session.lastUserIndex = compactedLastUserIndex
+	a.session.historyVersion++
+	publish := a.session.historyPublicationLocked()
+	a.session.historyMu.Unlock()
 	publish()
 	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
 }
@@ -1553,29 +1515,10 @@ func (a *Agent) Terminate() {
 
 // Peek returns the last generated message, or an error if there's no history.
 func (a *Agent) Peek() (llms.MessageContent, error) {
-	a.historyMu.RLock()
-	defer a.historyMu.RUnlock()
-	if len(a.messages) == 0 {
-		return llms.MessageContent{}, fmt.Errorf("no messages to peek")
-	}
-	return cloneMessages(a.messages[len(a.messages)-1:])[0], nil
+	return a.session.Peek()
 }
 
 // Pop removes and returns the last generated message from the state. Error if no history.
 func (a *Agent) Pop() (llms.MessageContent, error) {
-	a.historyMu.Lock()
-	if len(a.messages) == 0 {
-		a.historyMu.Unlock()
-		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
-	}
-	lastItem := cloneMessages(a.messages[len(a.messages)-1:])[0]
-	a.messages = a.messages[:len(a.messages)-1]
-	if a.lastUserIndex >= len(a.messages) {
-		a.lastUserIndex = -1
-	}
-	a.historyVersion++
-	publish := a.historyPublicationLocked()
-	a.historyMu.Unlock()
-	publish()
-	return lastItem, nil
+	return a.session.Pop()
 }
