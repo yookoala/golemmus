@@ -133,13 +133,7 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if err := install(); err != nil {
 		return err
 	}
-	handoff.client.session.historyMu.Lock()
-	handoff.client.session.messages = cloneMessages(handoff.messages)
-	handoff.client.session.lastUserIndex = handoff.lastUserIndex
-	handoff.client.session.historyVersion++
-	publish := handoff.client.session.historyPublicationLocked()
-	handoff.client.session.historyMu.Unlock()
-	publish()
+	handoff.client.session.installRestored(cloneMessages(handoff.messages), handoff.lastUserIndex)
 	handoff.client.setEventContext("", "")
 	return nil
 }
