@@ -17,7 +17,6 @@ type modelCommand struct {
 	order      uint64     // was modelSelectionOrder
 	nextOrder  uint64     // was nextModelSelectionOrder
 	results    map[uint64]modelSelectionCompletion
-	pending    *pendingModelSwitch // supersede bookkeeping only
 }
 
 type pendingModelSwitch struct {
@@ -337,16 +336,9 @@ func (mc *modelCommand) queueModelSwitch(requestID string, model ModelInfo) {
 		return
 	}
 	if a.operationActive {
-		previous := mc.pending
-		mc.pending = pending
-		a.pendingAction = func() {
-			a.operationMu.Lock()
-			if mc.pending == pending {
-				mc.pending = nil
-			}
-			a.operationMu.Unlock()
-			mc.applyModelSwitch(pending)
-		}
+		previous, _ := a.pendingActionKey.(*pendingModelSwitch)
+		a.pendingActionKey = pending
+		a.pendingAction = func() { mc.applyModelSwitch(pending) }
 		a.operationMu.Unlock()
 		if previous != nil {
 			a.emitCommandEvent(&Request{ID: previous.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSuperseded, "", "a newer model selection was received")

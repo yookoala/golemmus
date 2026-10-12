@@ -288,6 +288,7 @@ func (a *Agent) beginOperation() bool {
 		if a.pendingAction != nil {
 			action := a.pendingAction
 			a.pendingAction = nil
+			a.pendingActionKey = nil
 			a.operationActive = true
 			a.operationDone = make(chan struct{})
 			a.operationMu.Unlock()
@@ -307,6 +308,7 @@ func (a *Agent) finishOperation() {
 		a.operationMu.Lock()
 		if a.isShuttingDown() {
 			a.pendingAction = nil
+			a.pendingActionKey = nil
 			a.operationActive = false
 			done := a.operationDone
 			a.operationDone = nil
@@ -319,6 +321,7 @@ func (a *Agent) finishOperation() {
 		if a.pendingAction != nil {
 			action := a.pendingAction
 			a.pendingAction = nil
+			a.pendingActionKey = nil
 			a.operationMu.Unlock()
 			action()
 			continue
