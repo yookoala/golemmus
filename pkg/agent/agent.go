@@ -42,7 +42,6 @@ type Agent struct {
 	// basic fields for the agent
 
 	ctx       context.Context
-	appConfig *config.Config
 	db        *db.DB
 	logger    *slog.Logger
 	sysPrompt string
@@ -270,7 +269,7 @@ func (a *Agent) setEventContext(turnID, generationID string) {
 func WithAppConfig(appConfig *config.Config) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with app config", "id", a.id)
-		a.appConfig = appConfig
+		a.modelRegistry.appConfig = appConfig
 
 		if appConfig != nil {
 			a.modelRegistry.activeProviderKey = appConfig.DefaultProvider
@@ -550,8 +549,8 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		}
 	}
 
-	// The model registry shares the agent's configuration and database references.
-	a.modelRegistry.appConfig = a.appConfig
+	// The model registry shares the agent's database reference; the app
+	// config is supplied to it directly by WithAppConfig.
 	a.modelRegistry.db = a.db
 
 	// Ensure some of the fields exists for agent to proper function.
@@ -604,6 +603,7 @@ func (a *Agent) ListAllModels() []ModelInfo {
 }
 
 // RestoreLastModel loads the most recent model selected by the user.
+// Uses DB history if available, ignores error if the DB fails to read.
 func (a *Agent) RestoreLastModel() {
 	a.modelRegistry.RestoreLastModel()
 }
