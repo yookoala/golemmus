@@ -16,6 +16,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"gorm.io/gorm"
 )
@@ -584,8 +585,8 @@ func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) 
 	if err != nil {
 		t.Fatalf("encode original history: %v", err)
 	}
-	var mutations []HistoryMutation
-	defer fixture.client.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
+	var mutations []session.HistoryMutation
+	defer fixture.client.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
 	selection := fixture.list(t, "restore-handoff")
 	finished := make(chan struct{})
 	var handoff *SessionRestoreHandoff
@@ -747,7 +748,7 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 		llms.TextParts(llms.ChatMessageTypeHuman, "acquired prompt"),
 		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "partial response"}, llms.ToolCall{ID: "saved-tool", Type: "function", FunctionCall: &llms.FunctionCall{Name: "must-not-restart", Arguments: "{}"}}}},
 	}
-	history, err := EncodeHistory(messages, 1)
+	history, err := session.EncodeHistory(messages, 1)
 	if err != nil {
 		t.Fatalf("encode acquired history: %v", err)
 	}
@@ -833,7 +834,7 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 
 func TestSessionRestoreDoesNotRestartSavedProviderOrToolWork(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
-	history, err := EncodeHistory([]llms.MessageContent{
+	history, err := session.EncodeHistory([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "saved system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "saved prompt"),
 		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "partial saved response"}, llms.ToolCall{ID: "unfinished-tool", Type: "function", FunctionCall: &llms.FunctionCall{Name: "must-not-restart", Arguments: "{}"}}}},
@@ -1341,10 +1342,10 @@ type blockingCompactor struct {
 	started chan struct{}
 }
 
-func (compactor *blockingCompactor) Compact(ctx context.Context, _ CompactionInput) (CompactionResult, error) {
+func (compactor *blockingCompactor) Compact(ctx context.Context, _ session.CompactionInput) (session.CompactionResult, error) {
 	close(compactor.started)
 	<-ctx.Done()
-	return CompactionResult{}, ctx.Err()
+	return session.CompactionResult{}, ctx.Err()
 }
 
 type gatedCompactor struct {
@@ -1352,10 +1353,10 @@ type gatedCompactor struct {
 	release chan struct{}
 }
 
-func (compactor *gatedCompactor) Compact(context.Context, CompactionInput) (CompactionResult, error) {
+func (compactor *gatedCompactor) Compact(context.Context, session.CompactionInput) (session.CompactionResult, error) {
 	close(compactor.started)
 	<-compactor.release
-	return CompactionResult{PriorContext: "summary"}, nil
+	return session.CompactionResult{PriorContext: "summary"}, nil
 }
 
 func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
