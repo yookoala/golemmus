@@ -791,7 +791,7 @@ func TestConversationSessionLeasesPruningAndMigration(t *testing.T) {
 	if err := database.ReleaseConversationSessionLease(live.ID, "owner"); err != nil {
 		t.Fatalf("release lease: %v", err)
 	}
-	if err := database.Model(&ConversationSession{}).Where("id = ?", live.ID).Update("updated_at", time.Date(2026, time.October, 8, 12, 0, 0, 0, time.UTC)).Error; err != nil {
+	if err := database.Model(&ConversationSession{}).Where("id = ?", live.ID).Update("updated_at", time.Now().Add(-2*time.Hour)).Error; err != nil {
 		t.Fatalf("set session timestamp: %v", err)
 	}
 	beforeMigration, err := database.GetConversationSession(live.ID, from)
