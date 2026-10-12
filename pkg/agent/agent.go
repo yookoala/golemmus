@@ -69,14 +69,13 @@ type Agent struct {
 	// channels for communication between the agent and its caller (user or other agent).
 
 	// chRequests is the channel for receiving input messages from the caller.
-	chRequests               chan *Request
-	chCommands               chan *Request
-	commandWorkers           chan struct{}
-	modelSelectionMu         sync.Mutex
-	modelSelectionDispatchMu sync.Mutex
-	modelSelectionOrder      uint64
-	nextModelSelectionOrder  uint64
-	modelSelectionResults    map[uint64]modelSelectionCompletion
+	chRequests     chan *Request
+	chCommands     chan *Request
+	commandWorkers chan struct{}
+
+	// modelCmd owns the /model command's local state: selection ordering,
+	// completion dispatch, and supersede bookkeeping.
+	modelCmd *modelCommand
 
 	// chEvents is the channel for sending side effects (like chat response, tool calls
 	// or reasoning) to observer(s).
@@ -529,22 +528,25 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:                      uuid.New(),
-		sysPrompt:               "You are a helpful assistant.",
-		sess:                    session.NewSession(slog.Default(), "[UNFINISHED]"),
-		chRequests:              make(chan *Request),
-		chCommands:              make(chan *Request, 32),
-		commandWorkers:          make(chan struct{}, 4),
-		nextModelSelectionOrder: 1,
-		modelSelectionResults:   make(map[uint64]modelSelectionCompletion),
-		chEvents:                make(chan *Event, 128),
-		eventSubscribers:        make(map[uint64]*eventSubscriber),
-		chDone:                  make(chan int),
+		id:               uuid.New(),
+		sysPrompt:        "You are a helpful assistant.",
+		sess:             session.NewSession(slog.Default(), "[UNFINISHED]"),
+		chRequests:       make(chan *Request),
+		chCommands:       make(chan *Request, 32),
+		commandWorkers:   make(chan struct{}, 4),
+		chEvents:         make(chan *Event, 128),
+		eventSubscribers: make(map[uint64]*eventSubscriber),
+		chDone:           make(chan int),
 		modelRegistry: &modelRegistry{
 			ioLock:            new(sync.RWMutex),
 			activeProviderKey: "default",
 		},
 		monitorOptions: DefaultTurnMonitorOptions(),
+	}
+	a.modelCmd = &modelCommand{
+		a:         a,
+		nextOrder: 1,
+		results:   make(map[uint64]modelSelectionCompletion),
 	}
 
 	// Apply the provided configurations to the agent.
@@ -1267,8 +1269,8 @@ func (a *Agent) Send(req *Request) error {
 		return fmt.Errorf("request cannot be nil")
 	}
 	if req.Kind == RequestKindCommand {
-		if isFinalizedModelSelection(req) {
-			return a.sendFinalizedModelSelection(req)
+		if a.modelCmd.isFinalizedModelSelection(req) {
+			return a.modelCmd.sendFinalizedModelSelection(req)
 		}
 		select {
 		case <-a.chDone:
