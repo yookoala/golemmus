@@ -81,11 +81,6 @@ type ModelState struct {
 	ModelID      string `json:"model_id"`
 }
 
-type pendingModelSwitch struct {
-	RequestID string
-	Model     ModelInfo
-}
-
 type EventKind string
 
 const (

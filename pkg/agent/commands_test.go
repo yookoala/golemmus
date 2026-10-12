@@ -1136,8 +1136,8 @@ func TestPendingModelSwitchUsesLatestAcceptedSelection(t *testing.T) {
 	if !a.tryBeginCommandOperation() {
 		t.Fatal("failed to establish active operation")
 	}
-	a.queueModelSwitch("first", ModelInfo{ProviderKey: "provider-a", ID: "model-a"})
-	a.queueModelSwitch("second", ModelInfo{ProviderKey: "provider-b", ID: "model-b"})
+	a.modelCmd.queueModelSwitch("first", ModelInfo{ProviderKey: "provider-a", ID: "model-a"})
+	a.modelCmd.queueModelSwitch("second", ModelInfo{ProviderKey: "provider-b", ID: "model-b"})
 	a.finishOperation()
 	if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" {
 		t.Fatalf("latest pending switch did not win: %+v", state)
@@ -1151,11 +1151,11 @@ func TestFinalizedPickersApplyInAgentAcceptanceOrder(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	a.discoverModelsForCommand(&Request{ID: "older-picker", Command: &UserCommand{Name: CommandModel}})
+	a.modelCmd.discoverModelsForCommand(&Request{ID: "older-picker", Command: &UserCommand{Name: CommandModel}})
 	older := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == "older-picker"
 	}).Selection
-	a.discoverModelsForCommand(&Request{ID: "newer-picker", Command: &UserCommand{Name: CommandModel}})
+	a.modelCmd.discoverModelsForCommand(&Request{ID: "newer-picker", Command: &UserCommand{Name: CommandModel}})
 	newer := receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == "newer-picker"
 	}).Selection
@@ -1303,13 +1303,13 @@ func TestExecutingModelSwitchIsNotInterruptedByNewSelection(t *testing.T) {
 	}))
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	a.queueModelSwitch("first", ModelInfo{ProviderKey: "managed", ID: "first"})
+	a.modelCmd.queueModelSwitch("first", ModelInfo{ProviderKey: "managed", ID: "first"})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
 		t.Fatal("first switch did not begin")
 	}
-	a.queueModelSwitch("last", ModelInfo{ProviderKey: "managed", ID: "last"})
+	a.modelCmd.queueModelSwitch("last", ModelInfo{ProviderKey: "managed", ID: "last"})
 	releaseLoad()
 	receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "first" && event.Command.Status == CommandStatusSucceeded
@@ -1338,7 +1338,7 @@ func TestCommandIntakeAndDiscoveryWorkersAreBounded(t *testing.T) {
 	for index := 0; index < cap(a.commandWorkers); index++ {
 		a.commandWorkers <- struct{}{}
 	}
-	a.startModelDiscovery(&Request{ID: "discovery-overflow", Command: &UserCommand{Name: CommandModel}})
+	a.modelCmd.startModelDiscovery(&Request{ID: "discovery-overflow", Command: &UserCommand{Name: CommandModel}})
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" {
 		t.Fatalf("full discovery worker pool response = %+v", event.Command)
