@@ -16,6 +16,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -425,10 +426,10 @@ func formatTerminalPhase(event *agent.Event) string {
 	case agent.TurnPhaseProviderUnavailable:
 		return "[Provider unavailable: " + event.Detail + "]"
 	case agent.TurnPhaseCompacting:
-		if event.Detail == string(agent.CompactionStagePriorContext) {
+		if event.Detail == string(session.CompactionStagePriorContext) {
 			return "[Compacting prior context]"
 		}
-		if event.Detail == string(agent.CompactionStageRecentWork) {
+		if event.Detail == string(session.CompactionStageRecentWork) {
 			return "[Compacting recent work]"
 		}
 		return "[Compacting conversation]"

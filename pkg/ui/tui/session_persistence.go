@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
@@ -147,7 +148,7 @@ func (s *SessionCoordinator) Observe(conversation *component.ConversationModel) 
 	s.mu.Unlock()
 	var cancelHistory func()
 	if publisher, ok := s.history.(interface {
-		SubscribeHistory(func(agent.HistoryMutation)) func()
+		SubscribeHistory(func(session.HistoryMutation)) func()
 	}); ok {
 		cancelHistory = publisher.SubscribeHistory(s.receiveHistory)
 	}
@@ -186,7 +187,7 @@ func (s *SessionCoordinator) StopObserving() error {
 	return nil
 }
 
-func (s *SessionCoordinator) receiveHistory(mutation agent.HistoryMutation) {
+func (s *SessionCoordinator) receiveHistory(mutation session.HistoryMutation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.paused || (s.historyObserved && mutation.Version <= s.historyVersion) {
