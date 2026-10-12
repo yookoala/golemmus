@@ -1361,7 +1361,7 @@ func (compactor *gatedCompactor) Compact(context.Context, CompactionInput) (Comp
 func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
 	compactor := &blockingCompactor{started: make(chan struct{})}
 	a := newCommandTestAgent(WithConversationCompactor(compactor))
-	a.session.InstallRestored([]llms.MessageContent{
+	a.sess.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
@@ -1404,7 +1404,7 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 	}
 	defer releaseCompaction()
 	a := newCommandTestAgent(WithConversationCompactor(compactor))
-	a.session.InstallRestored([]llms.MessageContent{
+	a.sess.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),

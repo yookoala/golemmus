@@ -52,8 +52,8 @@ type Agent struct {
 	firstMsg         string
 	sessionDirectory string
 
-	// session owns the in-memory conversation history state.
-	session *session.Session
+	// sess owns the in-memory conversation history state.
+	sess *session.Session
 
 	// Provider tracking
 	activeProviderKey string
@@ -306,7 +306,7 @@ func WithSystemPrompt(prompt string) AgentOption {
 func WithUnfinishedToken(token string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with unfinished token", "id", a.id, "token", token)
-		a.session.SetUnfinishedToken(token)
+		a.sess.SetUnfinishedToken(token)
 		return nil
 	}
 }
@@ -523,7 +523,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:                       uuid.New(),
 		sysPrompt:                "You are a helpful assistant.",
-		session:                  session.NewSession(slog.Default(), "[UNFINISHED]"),
+		sess:                     session.NewSession(slog.Default(), "[UNFINISHED]"),
 		chRequests:               make(chan *Request),
 		chCommands:               make(chan *Request, 32),
 		commandWorkers:           make(chan struct{}, 4),
@@ -552,7 +552,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.logger == nil {
 		a.logger = slog.Default()
 	}
-	a.session.SetLogger(a.logger)
+	a.sess.SetLogger(a.logger)
 	if a.db != nil && a.sessionDirectory == "" {
 		directory, err := db.CanonicalDirectory(".")
 		if err != nil {
@@ -795,7 +795,7 @@ func (a *Agent) ActiveModelState() ModelState {
 
 // GetHistory returns a cloned snapshot of the conversation history.
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
-	messages := a.session.Messages()
+	messages := a.sess.Messages()
 	if messages == nil {
 		return nil, fmt.Errorf("no history available")
 	}
@@ -804,33 +804,33 @@ func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
 
 // RestoreHistory replaces the conversation history from an encoded snapshot.
 func (a *Agent) RestoreHistory(data []byte) error {
-	return a.session.Restore(data)
+	return a.sess.Restore(data)
 }
 
 // EncodeHistory serializes the current conversation history.
 func (a *Agent) EncodeHistory() ([]byte, error) {
-	return a.session.Encode()
+	return a.sess.Encode()
 }
 
 // InitializeHistory installs the composed system prompt as the initial history.
 func (a *Agent) InitializeHistory() {
-	a.session.Initialize(fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills))
+	a.sess.Initialize(fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills))
 }
 
 func (a *Agent) SubscribeHistory(listener func(HistoryMutation)) func() {
-	return a.session.Subscribe(listener)
+	return a.sess.Subscribe(listener)
 }
 
 func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
-	return a.session.Snapshot()
+	return a.sess.Snapshot()
 }
 
 func (a *Agent) appendHistory(message llms.MessageContent) {
-	a.session.Append(message)
+	a.sess.Append(message)
 }
 
 func (a *Agent) appendUserPrompt(content string) {
-	a.session.AppendUserPrompt(content)
+	a.sess.AppendUserPrompt(content)
 }
 
 // Run starts the agent's main loop, allowing it to interact with the user and
@@ -957,7 +957,7 @@ func (a *Agent) Run() {
 						content = "[Turn canceled]"
 						detail = "context canceled"
 						if fullResponse != "" {
-							fullResponse += a.session.UnfinishedToken()
+							fullResponse += a.sess.UnfinishedToken()
 							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
@@ -1152,7 +1152,7 @@ func (a *Agent) compactConversation() {
 	} else {
 		close(monitorExited)
 	}
-	err = a.session.Compact(ctx, compactor, progress)
+	err = a.sess.Compact(ctx, compactor, progress)
 	close(monitorStop)
 	<-monitorExited
 	if err != nil {
@@ -1491,10 +1491,10 @@ func (a *Agent) Terminate() {
 
 // Peek returns the last generated message, or an error if there's no history.
 func (a *Agent) Peek() (llms.MessageContent, error) {
-	return a.session.Peek()
+	return a.sess.Peek()
 }
 
 // Pop removes and returns the last generated message from the state. Error if no history.
 func (a *Agent) Pop() (llms.MessageContent, error) {
-	return a.session.Pop()
+	return a.sess.Pop()
 }

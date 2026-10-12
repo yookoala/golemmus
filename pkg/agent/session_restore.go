@@ -134,7 +134,7 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if err := install(); err != nil {
 		return err
 	}
-	handoff.client.session.InstallRestored(session.CloneMessages(handoff.messages), handoff.lastUserIndex)
+	handoff.client.sess.InstallRestored(session.CloneMessages(handoff.messages), handoff.lastUserIndex)
 	handoff.client.setEventContext("", "")
 	return nil
 }
