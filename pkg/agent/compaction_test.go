@@ -55,7 +55,7 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	compactor := &fixedConversationCompactor{result: CompactionResult{PriorContext: "prior summary", PostPromptWork: "work summary"}}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.session.InstallRestored([]llms.MessageContent{
+	a.sess.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "original system and skills"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
@@ -87,7 +87,7 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 func TestAgentCompactionFailurePreservesHistory(t *testing.T) {
 	compactor := &fixedConversationCompactor{err: errors.New("compaction provider failed")}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.session.InstallRestored([]llms.MessageContent{
+	a.sess.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
