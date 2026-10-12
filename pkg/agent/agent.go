@@ -18,6 +18,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -42,18 +43,26 @@ type Agent struct {
 
 	// basic fields for the agent
 
-	ctx              context.Context
-	appConfig        *config.Config
-	db               *db.DB
-	logger           *slog.Logger
-	sysPrompt        string
-	skills           tool.SkillInfos
-	tools            *tool.Registry
-	firstMsg         string
-	sessionDirectory string
+	ctx       context.Context
+	appConfig *config.Config
+	db        *db.DB
+	logger    *slog.Logger
+	sysPrompt string
+	skills    tool.SkillInfos
+	tools     *tool.Registry
+	firstMsg  string
 
 	// sess owns the in-memory conversation history state.
 	sess *session.Session
+
+	// manager owns the persisted conversation session lifecycle. It is nil
+	// when the database is absent or the startup directory cannot be resolved.
+	manager *sessions.Manager
+
+	// startupDirectory is the canonical startup directory supplied by
+	// WithSessionDirectory. NewAgent consumes it to build manager and clears
+	// it; runtime code reads the directory from manager.
+	startupDirectory string
 
 	// Provider tracking
 	activeProviderKey string
@@ -71,8 +80,6 @@ type Agent struct {
 	modelSelectionOrder      uint64
 	nextModelSelectionOrder  uint64
 	modelSelectionResults    map[uint64]modelSelectionCompletion
-	sessionSelectionMu       sync.Mutex
-	pendingSessionSelections map[string]sessionSelectionState
 
 	// chEvents is the channel for sending side effects (like chat response, tool calls
 	// or reasoning) to observer(s).
@@ -366,9 +373,12 @@ func WithDB(database *db.DB) AgentOption {
 	}
 }
 
+// WithSessionDirectory supplies the canonical startup directory used to
+// build the agent's sessions.Manager. When it is not applied and a database
+// is present, NewAgent resolves the current working directory instead.
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return func(a *Agent) error {
-		a.sessionDirectory = canonicalDirectory
+		a.startupDirectory = canonicalDirectory
 		return nil
 	}
 }
@@ -521,21 +531,20 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:                       uuid.New(),
-		sysPrompt:                "You are a helpful assistant.",
-		sess:                     session.NewSession(slog.Default(), "[UNFINISHED]"),
-		chRequests:               make(chan *Request),
-		chCommands:               make(chan *Request, 32),
-		commandWorkers:           make(chan struct{}, 4),
-		nextModelSelectionOrder:  1,
-		modelSelectionResults:    make(map[uint64]modelSelectionCompletion),
-		pendingSessionSelections: make(map[string]sessionSelectionState),
-		chEvents:                 make(chan *Event, 128),
-		eventSubscribers:         make(map[uint64]*eventSubscriber),
-		chDone:                   make(chan int),
-		ioLock:                   new(sync.RWMutex),
-		activeProviderKey:        "default",
-		monitorOptions:           DefaultTurnMonitorOptions(),
+		id:                      uuid.New(),
+		sysPrompt:               "You are a helpful assistant.",
+		sess:                    session.NewSession(slog.Default(), "[UNFINISHED]"),
+		chRequests:              make(chan *Request),
+		chCommands:              make(chan *Request, 32),
+		commandWorkers:          make(chan struct{}, 4),
+		nextModelSelectionOrder: 1,
+		modelSelectionResults:   make(map[uint64]modelSelectionCompletion),
+		chEvents:                make(chan *Event, 128),
+		eventSubscribers:        make(map[uint64]*eventSubscriber),
+		chDone:                  make(chan int),
+		ioLock:                  new(sync.RWMutex),
+		activeProviderKey:       "default",
+		monitorOptions:          DefaultTurnMonitorOptions(),
 	}
 
 	// Apply the provided configurations to the agent.
@@ -553,14 +562,26 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		a.logger = slog.Default()
 	}
 	a.sess.SetLogger(a.logger)
-	if a.db != nil && a.sessionDirectory == "" {
-		directory, err := db.CanonicalDirectory(".")
-		if err != nil {
-			a.logger.Error("Failed to resolve session directory", "error", err)
-		} else {
-			a.sessionDirectory = directory
+	if a.db != nil {
+		directory := a.startupDirectory
+		if directory == "" {
+			resolved, err := db.CanonicalDirectory(".")
+			if err != nil {
+				a.logger.Error("Failed to resolve session directory", "error", err)
+			} else {
+				directory = resolved
+			}
+		}
+		if directory != "" {
+			manager, err := sessions.New(a.db, directory, a.logger)
+			if err != nil {
+				a.logger.Error("Failed to configure session manager", "error", err)
+			} else {
+				a.manager = manager
+			}
 		}
 	}
+	a.startupDirectory = ""
 	if a.tools == nil {
 		if a.skills != nil {
 			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.skills)...)
