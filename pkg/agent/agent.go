@@ -1091,12 +1091,15 @@ func (a *Agent) compactConversation() {
 		a.cancelMu.Unlock()
 	}()
 
-	history, lastUserIndex, version := a.historySnapshot()
+	// Pre-check the compaction anchor so the "Nothing to compact" phases are
+	// decided before any compactor is selected. Session.Compact re-snapshots
+	// the history and guards its rewrite with its own version check.
+	history, lastUserIndex, _ := a.historySnapshot()
 	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
 		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
 		return
 	}
-	originalSystem, input, err := segmentConversation(history, lastUserIndex)
+	_, input, err := segmentConversation(history, lastUserIndex)
 	if err != nil {
 		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return
@@ -1129,7 +1132,7 @@ func (a *Agent) compactConversation() {
 	}
 
 	activity := newInferenceActivity()
-	input.Progress = func(stage CompactionStage) {
+	progress := func(stage CompactionStage) {
 		activity.touch()
 		detail := string(stage)
 		content := "[Compacting recent work]"
@@ -1148,12 +1151,9 @@ func (a *Agent) compactConversation() {
 	} else {
 		close(monitorExited)
 	}
-	result, err := compactor.Compact(ctx, input)
+	err = a.session.Compact(ctx, compactor, progress)
 	close(monitorStop)
 	<-monitorExited
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
 	if err != nil {
 		phase, content := TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]"
 		if errors.Is(err, context.Canceled) {
@@ -1162,31 +1162,6 @@ func (a *Agent) compactConversation() {
 		a.emitCompactionEnd(phase, content, err.Error())
 		return
 	}
-
-	compacted, compactedLastUserIndex, err := assembleCompactedHistory(originalSystem, input, result)
-	if err != nil {
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-		a.emitCompactionEnd(TurnPhaseCanceled, "[Compaction canceled]", err.Error())
-		return
-	}
-
-	a.session.historyMu.Lock()
-	if a.session.historyVersion != version {
-		a.session.historyMu.Unlock()
-		err = errors.New("conversation changed while compaction was running")
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-	a.session.messages = compacted
-	a.session.lastUserIndex = compactedLastUserIndex
-	a.session.historyVersion++
-	publish := a.session.historyPublicationLocked()
-	a.session.historyMu.Unlock()
-	publish()
 	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
 }
 
