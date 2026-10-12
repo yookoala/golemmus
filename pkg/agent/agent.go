@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,10 +62,10 @@ type Agent struct {
 	// it; runtime code reads the directory from manager.
 	startupDirectory string
 
-	// Provider tracking
-	activeProviderKey string
-	activeProviderCfg *provider.ProviderConfig
-	activeModel       string
+	// modelRegistry owns the agent's provider/model binding: the candidate
+	// list, the active route, and the persisted selection history behind
+	// switching.
+	modelRegistry *modelRegistry
 
 	// channels for communication between the agent and its caller (user or other agent).
 
@@ -98,10 +97,6 @@ type Agent struct {
 	pendingModelSwitch      *pendingModelSwitch
 	modelSelectionInFlight  int
 	modelSelectionsResolved chan struct{}
-
-	// ioLock is the RWMutex used to synchronize access to the
-	// ioLock of LLM outputs.
-	ioLock *sync.RWMutex
 
 	// cancelFunc is used to cancel ongoing LLM generation.
 	cancelFunc     context.CancelFunc
@@ -278,11 +273,11 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 		a.appConfig = appConfig
 
 		if appConfig != nil {
-			a.activeProviderKey = appConfig.DefaultProvider
+			a.modelRegistry.activeProviderKey = appConfig.DefaultProvider
 			// Set the default model from the active provider if config exists
 			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
-				a.activeModel = p.Model
-				a.activeProviderCfg = &p
+				a.modelRegistry.activeModel = p.Model
+				a.modelRegistry.activeProviderCfg = &p
 			}
 		}
 
@@ -541,9 +536,11 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		chEvents:                make(chan *Event, 128),
 		eventSubscribers:        make(map[uint64]*eventSubscriber),
 		chDone:                  make(chan int),
-		ioLock:                  new(sync.RWMutex),
-		activeProviderKey:       "default",
-		monitorOptions:          DefaultTurnMonitorOptions(),
+		modelRegistry: &modelRegistry{
+			ioLock:            new(sync.RWMutex),
+			activeProviderKey: "default",
+		},
+		monitorOptions: DefaultTurnMonitorOptions(),
 	}
 
 	// Apply the provided configurations to the agent.
@@ -552,6 +549,10 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			a.logger.Error("Failed to apply agent config", "error", err)
 		}
 	}
+
+	// The model registry shares the agent's configuration and database references.
+	a.modelRegistry.appConfig = a.appConfig
+	a.modelRegistry.db = a.db
 
 	// Ensure some of the fields exists for agent to proper function.
 	if a.ctx == nil {
@@ -599,218 +600,17 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 
 // ListAllModels queries all active providers and groups models into a single list
 func (a *Agent) ListAllModels() []ModelInfo {
-	a.ioLock.RLock()
-	appConfig := a.appConfig
-	activeProviderKey := a.activeProviderKey
-	activeModel := a.activeModel
-	database := a.db
-	a.ioLock.RUnlock()
-	if appConfig == nil || len(appConfig.Providers) == 0 {
-		return nil
-	}
-
-	var results []ModelInfo
-
-	// Loop over providers to get models
-	for key, provConf := range appConfig.Providers {
-		// If models are hardcoded:
-		if len(provConf.Models) > 0 {
-			for _, m := range provConf.Models {
-				results = append(results, ModelInfo{
-					ID:           m,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == m,
-				})
-			}
-		} else {
-			// Query the actual models array via Provider Index
-			if provType, exists := provider.Index.Get(provConf.Type); exists {
-				fetchedModels, err := provType.GetModelIds(&provConf)
-				if err == nil && len(fetchedModels) > 0 {
-					for _, m := range fetchedModels {
-						results = append(results, ModelInfo{
-							ID:           m,
-							ProviderKey:  key,
-							ProviderName: provConf.Name,
-							IsActive:     activeProviderKey == key && activeModel == m,
-						})
-					}
-					continue // move onto next provider
-				}
-			}
-
-			// Fallback: Defaulting to the configured main model for this provider if fetching fails
-			if provConf.Model != "" {
-				results = append(results, ModelInfo{
-					ID:           provConf.Model,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == provConf.Model,
-				})
-			}
-		}
-	}
-
-	// Sort by Usage Count first (if DB is present), then Alphabetically
-	var usageCounts map[string]int
-	if database != nil {
-		usageCounts, _ = database.GetChoiceCounts("model")
-	}
-
-	sort.Slice(results, func(i, j int) bool {
-		// usage count sorting
-		if usageCounts != nil {
-			keyI := fmt.Sprintf("%s::%s", results[i].ProviderKey, results[i].ID)
-			keyJ := fmt.Sprintf("%s::%s", results[j].ProviderKey, results[j].ID)
-
-			countI := usageCounts[keyI]
-			countJ := usageCounts[keyJ]
-
-			if countI != countJ {
-				return countI > countJ // descending
-			}
-		}
-
-		// alphabetical tie-breaker
-		if results[i].ProviderName == results[j].ProviderName {
-			return results[i].ID < results[j].ID
-		}
-		return results[i].ProviderName < results[j].ProviderName
-	})
-
-	return results
+	return a.modelRegistry.ListAllModels()
 }
 
 // RestoreLastModel loads the most recent model selected by the user.
-// Uses DB history if available, ignores error if the DB fails to read.
 func (a *Agent) RestoreLastModel() {
-	if a.db != nil {
-		lastSelection, err := a.db.GetLastChoice("model")
-		if err == nil && lastSelection != nil {
-			a.switchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
-		}
-	}
+	a.modelRegistry.RestoreLastModel()
 }
 
-// SwitchActiveModel changes the active configuration settings
-func (a *Agent) switchActiveModel(providerKey, modelID string) error {
-	a.ioLock.Lock()
-	defer a.ioLock.Unlock()
-	if a.appConfig == nil {
-		return fmt.Errorf("application configuration is not available")
-	}
-	if modelID == "" {
-		return fmt.Errorf("model ID is required")
-	}
-
-	// If switching to the same model on the same provider, do nothing
-	if a.activeProviderKey == providerKey && a.activeModel == modelID {
-		return nil
-	}
-
-	// Fetch config for new provider
-	newProvider, exists := a.appConfig.Providers[providerKey]
-	if !exists {
-		return fmt.Errorf("provider %s not found", providerKey)
-	}
-	if len(newProvider.Models) > 0 {
-		available := false
-		for _, model := range newProvider.Models {
-			if model == modelID {
-				available = true
-				break
-			}
-		}
-		if !available {
-			return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
-		}
-	} else if newProvider.Model != modelID {
-		providerType, ok := provider.Index.Get(newProvider.Type)
-		if !ok {
-			return fmt.Errorf("provider type %q is not registered", newProvider.Type)
-		}
-		models, err := providerType.GetModelIds(&newProvider)
-		if err != nil {
-			return fmt.Errorf("list models for provider %s: %w", providerKey, err)
-		}
-		available := false
-		for _, model := range models {
-			if model == modelID {
-				available = true
-				break
-			}
-		}
-		if !available {
-			return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
-		}
-	}
-
-	var newProviderType provider.ProviderType
-	newModelLoaded := false
-	if newProvider.ModelSelfManagement {
-		var ok bool
-		newProviderType, ok = provider.Index.Get(newProvider.Type)
-		if !ok {
-			return fmt.Errorf("provider type %q is not registered", newProvider.Type)
-		}
-		if err := newProviderType.LoadModel(&newProvider, modelID); err != nil {
-			return fmt.Errorf("load model %s for provider %s: %w", modelID, providerKey, err)
-		}
-		newModelLoaded = true
-	}
-
-	var previousProviderType provider.ProviderType
-	previousUnloaded := false
-	if a.activeProviderCfg != nil && a.activeModel != "" && a.activeProviderCfg.ModelSelfManagement {
-		var ok bool
-		previousProviderType, ok = provider.Index.Get(a.activeProviderCfg.Type)
-		if !ok {
-			if newModelLoaded {
-				_ = newProviderType.UnloadModel(&newProvider, modelID)
-			}
-			return fmt.Errorf("provider type %q is not registered", a.activeProviderCfg.Type)
-		}
-		if err := previousProviderType.UnloadModel(a.activeProviderCfg, a.activeModel); err != nil {
-			rollbackErr := error(nil)
-			if newModelLoaded {
-				rollbackErr = newProviderType.UnloadModel(&newProvider, modelID)
-			}
-			return errors.Join(fmt.Errorf("unload model %s for provider %s: %w", a.activeModel, a.activeProviderKey, err), rollbackErr)
-		}
-		previousUnloaded = true
-	}
-
-	if a.db != nil {
-		if err := a.db.RecordChoice("model", modelID, providerKey); err != nil {
-			var rollbackErr error
-			if previousUnloaded {
-				rollbackErr = previousProviderType.LoadModel(a.activeProviderCfg, a.activeModel)
-			}
-			if newModelLoaded {
-				rollbackErr = errors.Join(rollbackErr, newProviderType.UnloadModel(&newProvider, modelID))
-			}
-			return errors.Join(fmt.Errorf("record model choice: %w", err), rollbackErr)
-		}
-	}
-
-	a.activeProviderKey = providerKey
-	a.activeProviderCfg = &newProvider
-	a.activeModel = modelID
-	return nil
-}
-
+// ActiveModelState returns the current provider/model binding.
 func (a *Agent) ActiveModelState() ModelState {
-	a.ioLock.RLock()
-	defer a.ioLock.RUnlock()
-	state := ModelState{ProviderKey: a.activeProviderKey, ModelID: a.activeModel}
-	if a.activeProviderCfg != nil {
-		state.ProviderName = a.activeProviderCfg.Name
-	}
-	if state.ProviderName == "" {
-		state.ProviderName = state.ProviderKey
-	}
-	return state
+	return a.modelRegistry.ActiveModelState()
 }
 
 // GetHistory returns a cloned snapshot of the conversation history.
@@ -895,7 +695,7 @@ func (a *Agent) Run() {
 				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
 				// Generate on the fly using active configuration
-				a.ioLock.RLock()
+				a.modelRegistry.ioLock.RLock()
 				// Setup cancelable context for this generation run
 				reqCtx, cancel := context.WithCancel(a.ctx)
 				a.cancelMu.Lock()
@@ -910,21 +710,21 @@ func (a *Agent) Run() {
 
 				ctx, l := reqCtx, a.logger
 
-				if a.activeProviderCfg == nil {
+				if a.modelRegistry.activeProviderCfg == nil {
 					l.Error("Active provider is not configured")
-					a.ioLock.RUnlock()
+					a.modelRegistry.ioLock.RUnlock()
 					finishRequest()
 					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 					break
 				}
 
-				providerConfig := *a.activeProviderCfg
+				providerConfig := *a.modelRegistry.activeProviderCfg
 				llm := provider.NewCustomOpenAILLM(
 					providerConfig.APIKey,
 					providerConfig.BaseURL,
-					a.activeModel,
+					a.modelRegistry.activeModel,
 				)
-				a.ioLock.RUnlock()
+				a.modelRegistry.ioLock.RUnlock()
 				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 				activity := newInferenceActivity()
 				monitorStop := make(chan struct{})
@@ -968,7 +768,7 @@ func (a *Agent) Run() {
 				<-monitorExited
 
 				if err != nil {
-					l.Error("Model generation failed", "model", a.activeModel, "error", err)
+					l.Error("Model generation failed", "model", a.modelRegistry.activeModel, "error", err)
 					phase := TurnPhaseFailed
 					content := fmt.Sprintf("[Error: %s]", err)
 					detail := err.Error()
@@ -990,7 +790,7 @@ func (a *Agent) Run() {
 					break // break inner loop, let user try again
 				}
 				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
-					l.Error("Model returned no choices", "model", a.activeModel)
+					l.Error("Model returned no choices", "model", a.modelRegistry.activeModel)
 					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
 					finishRequest()
 					break
@@ -1000,14 +800,14 @@ func (a *Agent) Run() {
 
 				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
 					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
-					l.Error("Incomplete model response", "model", a.activeModel, "finish_reason", choice.StopReason)
+					l.Error("Incomplete model response", "model", a.modelRegistry.activeModel, "finish_reason", choice.StopReason)
 					a.emitEvent(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
 					finishRequest()
 					break
 				}
 				if err := a.validateToolCalls(choice); err != nil {
 					recoveryAttempts++
-					l.Error("Invalid model tool call", "model", a.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
+					l.Error("Invalid model tool call", "model", a.modelRegistry.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
 					detail := fmt.Sprintf("Invalid tool call: %s", err)
 					if recoveryAttempts > 2 {
 						a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
@@ -1089,7 +889,7 @@ func (a *Agent) Run() {
 				}
 				if toolFailureAttempts >= 3 {
 					detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
-					l.Error("Tool recovery limit reached", "model", a.activeModel)
+					l.Error("Tool recovery limit reached", "model", a.modelRegistry.activeModel)
 					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
 					break
 				}
@@ -1130,16 +930,16 @@ func (a *Agent) compactConversation() {
 		return
 	}
 
-	a.ioLock.RLock()
+	a.modelRegistry.ioLock.RLock()
 	compactor := a.conversationCompactor
 	var providerConfig *provider.ProviderConfig
-	model := a.activeModel
+	model := a.modelRegistry.activeModel
 	useDefaultCompactor := compactor == nil
-	if a.activeProviderCfg != nil {
-		configCopy := *a.activeProviderCfg
+	if a.modelRegistry.activeProviderCfg != nil {
+		configCopy := *a.modelRegistry.activeProviderCfg
 		providerConfig = &configCopy
 	}
-	a.ioLock.RUnlock()
+	a.modelRegistry.ioLock.RUnlock()
 	if compactor == nil {
 		if providerConfig == nil {
 			err = errors.New("active provider is not configured")

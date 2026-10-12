@@ -38,7 +38,7 @@ func TestAgentTermination(t *testing.T) {
 
 	a := NewAgent(WithAppConfig(appConfig), WithUnfinishedToken("[CANCELLED]"))
 
-	err := a.switchActiveModel("test", "dummy-model")
+	err := a.modelRegistry.switchActiveModel("test", "dummy-model")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -444,7 +444,7 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	a := NewAgent(WithAppConfig(appConfig))
 
 	// Switch to test1
-	err := a.switchActiveModel("test1", "modelA")
+	err := a.modelRegistry.switchActiveModel("test1", "modelA")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -454,7 +454,7 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	}
 
 	// Switch to same model on same provider
-	err = a.switchActiveModel("test1", "modelA")
+	err = a.modelRegistry.switchActiveModel("test1", "modelA")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -463,7 +463,7 @@ func TestAgentModelSelfManagementBoundaries(t *testing.T) {
 	}
 
 	// Switch to test2 (no self management)
-	err = a.switchActiveModel("test2", "modelB")
+	err = a.modelRegistry.switchActiveModel("test2", "modelB")
 	if err != nil {
 		t.Fatalf("failed to switch active model: %v", err)
 	}
@@ -496,13 +496,13 @@ func TestAgentModelSwitchFailureKeepsPreviousState(t *testing.T) {
 		},
 	}
 	a := NewAgent(WithAppConfig(appConfig))
-	if err := a.switchActiveModel("managed", "new"); !errors.Is(err, loadFailure) {
+	if err := a.modelRegistry.switchActiveModel("managed", "new"); !errors.Is(err, loadFailure) {
 		t.Fatalf("load failure = %v, want %v", err, loadFailure)
 	}
 	if state := a.ActiveModelState(); state.ProviderKey != "managed" || state.ModelID != "old" {
 		t.Fatalf("failed load changed active model state: %+v", state)
 	}
-	if err := a.switchActiveModel("other", "other"); !errors.Is(err, unloadFailure) {
+	if err := a.modelRegistry.switchActiveModel("other", "other"); !errors.Is(err, unloadFailure) {
 		t.Fatalf("unload failure = %v, want %v", err, unloadFailure)
 	}
 	if state := a.ActiveModelState(); state.ProviderKey != "managed" || state.ModelID != "old" {
@@ -531,7 +531,7 @@ func TestModelChoicePersistsOnlyAfterSuccessfulSwitch(t *testing.T) {
 			},
 		}),
 	)
-	if err := a.switchActiveModel("managed", "new"); !errors.Is(err, switchFailure) {
+	if err := a.modelRegistry.switchActiveModel("managed", "new"); !errors.Is(err, switchFailure) {
 		t.Fatalf("switch error = %v, want %v", err, switchFailure)
 	}
 	choice, err := database.GetLastChoice("model")
