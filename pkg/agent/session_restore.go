@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -51,20 +52,20 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 	if a.db == nil || a.sessionDirectory == "" || a.isShuttingDown() {
 		return nil, errors.New("conversation restoration is unavailable")
 	}
-	session, err := a.db.LeaseConversationSession(id, a.sessionDirectory, leaseToken, sessionRestoreLeaseTTL)
+	conversation, err := a.db.LeaseConversationSession(id, a.sessionDirectory, leaseToken, sessionRestoreLeaseTTL)
 	if err != nil {
 		return nil, err
 	}
 	leased = true
-	if session.Directory != a.sessionDirectory || session.Version != db.ConversationSessionVersion {
+	if conversation.Directory != a.sessionDirectory || conversation.Version != db.ConversationSessionVersion {
 		return nil, errors.New("incompatible conversation session")
 	}
-	messages, lastUserIndex, err := DecodeHistory(session.History)
+	messages, lastUserIndex, err := DecodeHistory(conversation.History)
 	if err != nil {
 		return nil, err
 	}
 	var snapshot transcript.Snapshot
-	if err := json.Unmarshal(session.Transcript, &snapshot); err != nil {
+	if err := json.Unmarshal(conversation.Transcript, &snapshot); err != nil {
 		return nil, fmt.Errorf("decode session transcript: %w", err)
 	}
 	normalized, err := transcript.NormalizeInterrupted(snapshot)
@@ -75,20 +76,20 @@ func (a *Agent) prepareSessionRestore(id string) (handoff *SessionRestoreHandoff
 	if err != nil {
 		return nil, err
 	}
-	handoff = &SessionRestoreHandoff{client: a, session: session, leaseToken: leaseToken, messages: messages, lastUserIndex: lastUserIndex, transcript: restored, done: make(chan struct{})}
+	handoff = &SessionRestoreHandoff{client: a, session: conversation, leaseToken: leaseToken, messages: messages, lastUserIndex: lastUserIndex, transcript: restored, done: make(chan struct{})}
 	go handoff.monitor()
 	return handoff, nil
 }
 
 func (handoff *SessionRestoreHandoff) Session() db.ConversationSession {
-	session := handoff.session
-	session.History = append([]byte(nil), session.History...)
-	session.Transcript = append([]byte(nil), session.Transcript...)
-	if session.LeaseExpiresAt != nil {
-		expiresAt := *session.LeaseExpiresAt
-		session.LeaseExpiresAt = &expiresAt
+	conversation := handoff.session
+	conversation.History = append([]byte(nil), conversation.History...)
+	conversation.Transcript = append([]byte(nil), conversation.Transcript...)
+	if conversation.LeaseExpiresAt != nil {
+		expiresAt := *conversation.LeaseExpiresAt
+		conversation.LeaseExpiresAt = &expiresAt
 	}
-	return session
+	return conversation
 }
 
 func (handoff *SessionRestoreHandoff) LeaseToken() string {
@@ -133,7 +134,7 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if err := install(); err != nil {
 		return err
 	}
-	handoff.client.session.installRestored(cloneMessages(handoff.messages), handoff.lastUserIndex)
+	handoff.client.session.InstallRestored(session.CloneMessages(handoff.messages), handoff.lastUserIndex)
 	handoff.client.setEventContext("", "")
 	return nil
 }

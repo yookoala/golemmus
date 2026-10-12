@@ -17,6 +17,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -52,7 +53,7 @@ type Agent struct {
 	sessionDirectory string
 
 	// session owns the in-memory conversation history state.
-	session *Session
+	session *session.Session
 
 	// Provider tracking
 	activeProviderKey string
@@ -305,7 +306,7 @@ func WithSystemPrompt(prompt string) AgentOption {
 func WithUnfinishedToken(token string) AgentOption {
 	return func(a *Agent) error {
 		slog.Debug("with unfinished token", "id", a.id, "token", token)
-		a.session.unfinishedToken = token
+		a.session.SetUnfinishedToken(token)
 		return nil
 	}
 }
@@ -522,7 +523,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
 		id:                       uuid.New(),
 		sysPrompt:                "You are a helpful assistant.",
-		session:                  NewSession(slog.Default(), "[UNFINISHED]"),
+		session:                  session.NewSession(slog.Default(), "[UNFINISHED]"),
 		chRequests:               make(chan *Request),
 		chCommands:               make(chan *Request, 32),
 		commandWorkers:           make(chan struct{}, 4),
@@ -551,7 +552,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.logger == nil {
 		a.logger = slog.Default()
 	}
-	a.session.logger = a.logger
+	a.session.SetLogger(a.logger)
 	if a.db != nil && a.sessionDirectory == "" {
 		directory, err := db.CanonicalDirectory(".")
 		if err != nil {
@@ -956,7 +957,7 @@ func (a *Agent) Run() {
 						content = "[Turn canceled]"
 						detail = "context canceled"
 						if fullResponse != "" {
-							fullResponse += a.session.unfinishedToken
+							fullResponse += a.session.UnfinishedToken()
 							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
 						}
 					}
@@ -1099,7 +1100,7 @@ func (a *Agent) compactConversation() {
 		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
 		return
 	}
-	_, input, err := segmentConversation(history, lastUserIndex)
+	_, input, err := session.SegmentConversation(history, lastUserIndex)
 	if err != nil {
 		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
 		return

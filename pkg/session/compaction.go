@@ -1,4 +1,4 @@
-package agent
+package session
 
 import (
 	"context"
@@ -31,7 +31,9 @@ type ConversationCompactor interface {
 	Compact(context.Context, CompactionInput) (CompactionResult, error)
 }
 
-func cloneMessages(messages []llms.MessageContent) []llms.MessageContent {
+// CloneMessages returns deep copies of the supplied conversation messages so
+// callers cannot mutate shared nested message state.
+func CloneMessages(messages []llms.MessageContent) []llms.MessageContent {
 	cloned := make([]llms.MessageContent, len(messages))
 	for i, message := range messages {
 		cloned[i].Role = message.Role
@@ -61,7 +63,10 @@ func cloneMessages(messages []llms.MessageContent) []llms.MessageContent {
 	return cloned
 }
 
-func segmentConversation(messages []llms.MessageContent, lastUserIndex int) (llms.MessageContent, CompactionInput, error) {
+// SegmentConversation splits the conversation around its tracked user prompt:
+// the original system message plus the before-prompt, prompt, and after-prompt
+// compaction segments.
+func SegmentConversation(messages []llms.MessageContent, lastUserIndex int) (llms.MessageContent, CompactionInput, error) {
 	if len(messages) == 0 || messages[0].Role != llms.ChatMessageTypeSystem {
 		return llms.MessageContent{}, CompactionInput{}, fmt.Errorf("conversation has no original system message")
 	}
@@ -69,26 +74,28 @@ func segmentConversation(messages []llms.MessageContent, lastUserIndex int) (llm
 		return llms.MessageContent{}, CompactionInput{}, fmt.Errorf("conversation has no tracked user prompt to compact")
 	}
 	input := CompactionInput{
-		BeforeLastUser: cloneMessages(messages[1:lastUserIndex]),
-		LastUser:       cloneMessages(messages[lastUserIndex : lastUserIndex+1])[0],
-		AfterLastUser:  cloneMessages(messages[lastUserIndex+1:]),
+		BeforeLastUser: CloneMessages(messages[1:lastUserIndex]),
+		LastUser:       CloneMessages(messages[lastUserIndex : lastUserIndex+1])[0],
+		AfterLastUser:  CloneMessages(messages[lastUserIndex+1:]),
 	}
-	return cloneMessages(messages[:1])[0], input, nil
+	return CloneMessages(messages[:1])[0], input, nil
 }
 
-func assembleCompactedHistory(originalSystem llms.MessageContent, input CompactionInput, result CompactionResult) ([]llms.MessageContent, int, error) {
+// AssembleCompactedHistory rebuilds the conversation from the original system
+// message, the compaction input segments, and the compactor's summaries.
+func AssembleCompactedHistory(originalSystem llms.MessageContent, input CompactionInput, result CompactionResult) ([]llms.MessageContent, int, error) {
 	if len(input.BeforeLastUser) > 0 && strings.TrimSpace(result.PriorContext) == "" {
 		return nil, -1, fmt.Errorf("compactor returned an empty prior-context summary")
 	}
 	if len(input.AfterLastUser) > 0 && strings.TrimSpace(result.PostPromptWork) == "" {
 		return nil, -1, fmt.Errorf("compactor returned an empty post-prompt summary")
 	}
-	history := []llms.MessageContent{cloneMessages([]llms.MessageContent{originalSystem})[0]}
+	history := []llms.MessageContent{CloneMessages([]llms.MessageContent{originalSystem})[0]}
 	if len(input.BeforeLastUser) > 0 {
 		history = append(history, llms.TextParts(llms.ChatMessageTypeSystem, result.PriorContext))
 	}
 	lastUserIndex := len(history)
-	history = append(history, cloneMessages([]llms.MessageContent{input.LastUser})[0])
+	history = append(history, CloneMessages([]llms.MessageContent{input.LastUser})[0])
 	if len(input.AfterLastUser) > 0 {
 		history = append(history, llms.TextParts(llms.ChatMessageTypeAI, result.PostPromptWork))
 	}

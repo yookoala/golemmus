@@ -1361,16 +1361,12 @@ func (compactor *gatedCompactor) Compact(context.Context, CompactionInput) (Comp
 func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
 	compactor := &blockingCompactor{started: make(chan struct{})}
 	a := newCommandTestAgent(WithConversationCompactor(compactor))
-	a.session.historyMu.Lock()
-	a.session.messages = []llms.MessageContent{
+	a.session.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
-	}
-	a.session.lastUserIndex = 3
-	a.session.historyVersion++
-	a.session.historyMu.Unlock()
+	}, 3)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
 	a.handleUserCommand(&Request{ID: "compact-cancel", Command: &UserCommand{Name: CommandCompact}})
@@ -1408,16 +1404,12 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 	}
 	defer releaseCompaction()
 	a := newCommandTestAgent(WithConversationCompactor(compactor))
-	a.session.historyMu.Lock()
-	a.session.messages = []llms.MessageContent{
+	a.session.InstallRestored([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
-	}
-	a.session.lastUserIndex = 3
-	a.session.historyVersion++
-	a.session.historyMu.Unlock()
+	}, 3)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
 	a.handleUserCommand(&Request{ID: "compact-safe-point", Command: &UserCommand{Name: CommandCompact}})
