@@ -17,7 +17,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -315,9 +314,9 @@ func newestResumableSession(database *db.DB, directory string) (*db.Conversation
 	if err != nil {
 		return nil, err
 	}
-	for _, session := range listed {
-		if sessions.Validate(session, time.Now()) == nil {
-			return &session, nil
+	for _, sess := range listed {
+		if session.Validate(sess, time.Now()) == nil {
+			return &sess, nil
 		}
 	}
 	return nil, nil

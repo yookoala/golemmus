@@ -1,4 +1,4 @@
-package sessions
+package session
 
 import (
 	"context"
@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -23,7 +22,7 @@ const leaseTTL = 30 * time.Second
 // caller's operation gate exactly once, and the callback that runs after the
 // restored history has been installed.
 type PrepareOptions struct {
-	Target     *session.Session
+	Target     *Session
 	Ctx        context.Context
 	AgentDone  <-chan int
 	OnResolve  func()
@@ -43,7 +42,7 @@ type SessionRestoreHandoff struct {
 	messages      []llms.MessageContent
 	lastUserIndex int
 	transcript    *transcript.Transcript
-	target        *session.Session
+	target        *Session
 	ctx           context.Context
 	agentDone     <-chan int
 	onResolve     func()
@@ -73,7 +72,7 @@ func (m *Manager) PrepareRestore(id string, opts PrepareOptions) (handoff *Sessi
 	if conversation.Directory != m.directory || conversation.Version != db.ConversationSessionVersion {
 		return nil, errors.New("incompatible conversation session")
 	}
-	messages, lastUserIndex, err := session.DecodeHistory(conversation.History)
+	messages, lastUserIndex, err := DecodeHistory(conversation.History)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +154,7 @@ func (handoff *SessionRestoreHandoff) commit(install func() error) error {
 	if err := install(); err != nil {
 		return err
 	}
-	handoff.target.InstallRestored(session.CloneMessages(handoff.messages), handoff.lastUserIndex)
+	handoff.target.InstallRestored(CloneMessages(handoff.messages), handoff.lastUserIndex)
 	if handoff.onRestored != nil {
 		handoff.onRestored()
 	}

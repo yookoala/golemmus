@@ -12,7 +12,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -27,7 +26,7 @@ type sessionRuntime struct {
 	hasPendingInitialMessage bool
 	activityTickScheduled    bool
 	restorePending           bool
-	lastSessionHandoff       *sessions.SessionRestoreHandoff
+	lastSessionHandoff       *session.SessionRestoreHandoff
 	persistenceSession       *SessionCoordinator
 }
 
@@ -66,7 +65,7 @@ type SessionUpdate struct {
 	TokenPeek            string
 	RestoredConversation *component.ConversationModel
 	RestoredSession      *SessionCoordinator
-	RestoreHandoff       *sessions.SessionRestoreHandoff
+	RestoreHandoff       *session.SessionRestoreHandoff
 }
 
 type promptSubmission struct {
