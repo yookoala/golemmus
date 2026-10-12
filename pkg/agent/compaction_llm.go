@@ -36,7 +36,7 @@ type postPromptSource struct {
 
 func newLLMConversationCompactor(config provider.ProviderConfig, model string) session.ConversationCompactor {
 	return &llmConversationCompactor{generator: openAICompactionGenerator{
-		model: NewCustomOpenAILLM(config.APIKey, config.BaseURL, model),
+		model: provider.NewCustomOpenAILLM(config.APIKey, config.BaseURL, model),
 	}}
 }
 

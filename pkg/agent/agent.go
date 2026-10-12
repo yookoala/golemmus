@@ -919,7 +919,7 @@ func (a *Agent) Run() {
 				}
 
 				providerConfig := *a.activeProviderCfg
-				llm := NewCustomOpenAILLM(
+				llm := provider.NewCustomOpenAILLM(
 					providerConfig.APIKey,
 					providerConfig.BaseURL,
 					a.activeModel,
@@ -942,18 +942,18 @@ func (a *Agent) Run() {
 						func(ctx context.Context, chunk []byte) error {
 							text := string(chunk)
 
-							contentType, _ := ctx.Value(StreamContextKey).(StreamContentType)
-							if contentType == StreamContentTypeText {
+							contentType, _ := ctx.Value(provider.StreamContextKey).(provider.StreamContentType)
+							if contentType == provider.StreamContentTypeText {
 								fullResponse += text
 							}
 							eventType := EventTypeText
 							phase := TurnPhaseStreamingText
 
 							switch contentType {
-							case StreamContentTypeToolCall:
+							case provider.StreamContentTypeToolCall:
 								eventType = EventTypeToolCallRequest
 								phase = TurnPhaseStreamingToolCall
-							case StreamContentTypeReasoning:
+							case provider.StreamContentTypeReasoning:
 								eventType = EventTypeReasoning
 								phase = TurnPhaseStreamingReasoning
 							}
