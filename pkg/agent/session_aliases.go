@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/session"
 )
 
@@ -15,15 +14,8 @@ type HistorySnapshot = session.HistorySnapshot
 
 const HistorySnapshotVersion = session.HistorySnapshotVersion
 
-// EncodeHistory serializes conversation messages into a history snapshot.
-func EncodeHistory(messages []llms.MessageContent, lastUserIndex int) ([]byte, error) {
-	return session.EncodeHistory(messages, lastUserIndex)
-}
-
-// DecodeHistory restores conversation messages from an encoded history snapshot.
-func DecodeHistory(data []byte) ([]llms.MessageContent, int, error) {
-	return session.DecodeHistory(data)
-}
+var EncodeHistory = session.EncodeHistory
+var DecodeHistory = session.DecodeHistory
 
 type ConversationCompactor = session.ConversationCompactor
 type CompactionInput = session.CompactionInput
