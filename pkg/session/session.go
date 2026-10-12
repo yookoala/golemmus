@@ -1,4 +1,4 @@
-package agent
+package session
 
 import (
 	"context"
@@ -18,8 +18,8 @@ import (
 // or the database.
 //
 // Session is distinct from the persisted db.ConversationSession and from the
-// SessionRestoreHandoff, which coordinate restoring persisted sessions into
-// an Agent's Session.
+// agent package's SessionRestoreHandoff, which coordinate restoring persisted
+// sessions into an Agent's Session.
 type Session struct {
 	logger *slog.Logger
 
@@ -39,6 +39,22 @@ type Session struct {
 // Restore installs a decoded snapshot.
 func NewSession(logger *slog.Logger, unfinishedToken string) *Session {
 	return &Session{logger: logger, lastUserIndex: -1, unfinishedToken: unfinishedToken}
+}
+
+// SetLogger replaces the logger used by the session.
+func (s *Session) SetLogger(logger *slog.Logger) {
+	s.logger = logger
+}
+
+// SetUnfinishedToken sets the special token appended to interrupted
+// generations.
+func (s *Session) SetUnfinishedToken(token string) {
+	s.unfinishedToken = token
+}
+
+// UnfinishedToken returns the token appended to interrupted generations.
+func (s *Session) UnfinishedToken() string {
+	return s.unfinishedToken
 }
 
 // Initialize installs the initial system-prompt history unless the
@@ -67,7 +83,7 @@ func (s *Session) Messages() []llms.MessageContent {
 	if s.messages == nil {
 		return nil
 	}
-	return cloneMessages(s.messages)
+	return CloneMessages(s.messages)
 }
 
 // Snapshot returns cloned copies of the messages together with the last user
@@ -75,7 +91,7 @@ func (s *Session) Messages() []llms.MessageContent {
 func (s *Session) Snapshot() ([]llms.MessageContent, int, uint64) {
 	s.historyMu.RLock()
 	defer s.historyMu.RUnlock()
-	return cloneMessages(s.messages), s.lastUserIndex, s.historyVersion
+	return CloneMessages(s.messages), s.lastUserIndex, s.historyVersion
 }
 
 // Append adds a message to the conversation.
@@ -108,7 +124,7 @@ func (s *Session) Peek() (llms.MessageContent, error) {
 	if len(s.messages) == 0 {
 		return llms.MessageContent{}, fmt.Errorf("no messages to peek")
 	}
-	return cloneMessages(s.messages[len(s.messages)-1:])[0], nil
+	return CloneMessages(s.messages[len(s.messages)-1:])[0], nil
 }
 
 // Pop removes and returns the last generated message. Error if no history.
@@ -118,7 +134,7 @@ func (s *Session) Pop() (llms.MessageContent, error) {
 		s.historyMu.Unlock()
 		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
 	}
-	lastItem := cloneMessages(s.messages[len(s.messages)-1:])[0]
+	lastItem := CloneMessages(s.messages[len(s.messages)-1:])[0]
 	s.messages = s.messages[:len(s.messages)-1]
 	if s.lastUserIndex >= len(s.messages) {
 		s.lastUserIndex = -1
@@ -142,13 +158,13 @@ func (s *Session) Restore(data []byte) error {
 	if err != nil {
 		return err
 	}
-	s.installRestored(messages, lastUserIndex)
+	s.InstallRestored(messages, lastUserIndex)
 	return nil
 }
 
-// installRestored atomically installs already-decoded messages as the
+// InstallRestored atomically installs already-decoded messages as the
 // conversation and publishes the mutation to subscribers.
-func (s *Session) installRestored(messages []llms.MessageContent, lastUserIndex int) {
+func (s *Session) InstallRestored(messages []llms.MessageContent, lastUserIndex int) {
 	s.historyMu.Lock()
 	s.messages = messages
 	s.lastUserIndex = lastUserIndex
@@ -185,7 +201,7 @@ func (s *Session) Subscribe(listener func(HistoryMutation)) func() {
 // progress callback is invoked without holding the history lock.
 func (s *Session) Compact(ctx context.Context, compactor ConversationCompactor, progress func(CompactionStage)) error {
 	history, lastUserIndex, version := s.Snapshot()
-	originalSystem, input, err := segmentConversation(history, lastUserIndex)
+	originalSystem, input, err := SegmentConversation(history, lastUserIndex)
 	if err != nil {
 		return err
 	}
@@ -197,7 +213,7 @@ func (s *Session) Compact(ctx context.Context, compactor ConversationCompactor, 
 	if err != nil {
 		return err
 	}
-	compacted, compactedLastUserIndex, err := assembleCompactedHistory(originalSystem, input, result)
+	compacted, compactedLastUserIndex, err := AssembleCompactedHistory(originalSystem, input, result)
 	if err != nil {
 		return err
 	}
