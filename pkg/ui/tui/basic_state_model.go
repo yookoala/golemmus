@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -474,7 +475,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	case agent.TurnPhaseProviderUnavailable:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable"
 	case agent.TurnPhaseCompacting:
-		if m.TurnDetail == string(agent.CompactionStagePriorContext) {
+		if m.TurnDetail == string(session.CompactionStagePriorContext) {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting prior context", "Active · "+elapsed.String()
 		} else {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting recent work", "Active · "+elapsed.String()

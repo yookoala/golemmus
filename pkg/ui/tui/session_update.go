@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -550,7 +551,7 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 		g.Receiving = true
 		g.CancelRequested = false
 		g.TurnPhase = agent.TurnPhaseCompacting
-		g.TurnDetail = string(agent.CompactionStagePriorContext)
+		g.TurnDetail = string(session.CompactionStagePriorContext)
 		g.LatestToken = ""
 	}
 	switch command.Status {

@@ -24,6 +24,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -949,12 +950,12 @@ func TestBasicStateModelCompactingPhaseStatus(t *testing.T) {
 	model := NewBasicStateModel()
 	model.Receiving = true
 	model.TurnPhase = agent.TurnPhaseCompacting
-	model.TurnDetail = string(agent.CompactionStagePriorContext)
+	model.TurnDetail = string(session.CompactionStagePriorContext)
 	model.updateTurnStatus(time.Now())
 	if model.Sidebar.Status != "Compacting prior context" {
 		t.Fatalf("prior phase status = %q", model.Sidebar.Status)
 	}
-	model.TurnDetail = string(agent.CompactionStageRecentWork)
+	model.TurnDetail = string(session.CompactionStageRecentWork)
 	model.updateTurnStatus(time.Now())
 	if model.Sidebar.Status != "Compacting recent work" {
 		t.Fatalf("recent phase status = %q", model.Sidebar.Status)
@@ -1640,7 +1641,7 @@ func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestor
 		t.Fatalf("create active coordinator: %v", err)
 	}
 	model.Session = previous
-	targetHistory, err := agent.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "saved system prompt"), llms.TextParts(llms.ChatMessageTypeHuman, "saved user prompt")}, 1)
+	targetHistory, err := session.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "saved system prompt"), llms.TextParts(llms.ChatMessageTypeHuman, "saved user prompt")}, 1)
 	if err != nil {
 		t.Fatalf("encode target history: %v", err)
 	}
@@ -1922,7 +1923,7 @@ func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			view, client, database := newSessionPersistenceViewFixture(t, fullScreen)
 			global := sessionPersistenceTestGlobal(view)
-			history, err := agent.EncodeHistory([]llms.MessageContent{
+			history, err := session.EncodeHistory([]llms.MessageContent{
 				llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 				llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
 				llms.TextParts(llms.ChatMessageTypeAI, "partial answer"),
@@ -1959,7 +1960,7 @@ func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
 				t.Fatal(err)
 			}
 			current, _ := client.EncodeHistory()
-			global.Session.receiveHistory(agent.HistoryMutation{Version: 1, Data: history})
+			global.Session.receiveHistory(session.HistoryMutation{Version: 1, Data: history})
 			saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
 			if err != nil || string(saved.History) != string(current) || saved.Preview != "prompt" {
 				t.Fatalf("edit or stale notification changed the persisted aggregate: %+v, %v", saved, err)
@@ -1997,7 +1998,7 @@ func TestSessionPersistenceFailuresRemainNonfatal(t *testing.T) {
 				view, _ = view.Update(component.InputSubmitMsg{Value: "prompt"})
 				global = sessionPersistenceTestGlobal(view)
 				countAfterFailure := writes
-				history, err := agent.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "prompt")}, 1)
+				history, err := session.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "prompt")}, 1)
 				if err != nil || client.RestoreHistory(history) != nil {
 					t.Fatalf("history mutation failed: %v", err)
 				}
@@ -2444,7 +2445,7 @@ func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testin
 					}
 				}
 				body := <-requests
-				history, _, err := agent.DecodeHistory(saved.History)
+				history, _, err := session.DecodeHistory(saved.History)
 				expectedMessages := len(history) + 1
 				if mode == "tool" {
 					expectedMessages++

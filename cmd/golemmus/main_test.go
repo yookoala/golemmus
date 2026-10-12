@@ -14,6 +14,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -181,7 +182,7 @@ func TestResumeFallsBackFromNewestIneligibleSession(t *testing.T) {
 				if err := json.Unmarshal(history, &document); err != nil {
 					t.Fatal(err)
 				}
-				document["version"] = agent.HistorySnapshotVersion + 1
+				document["version"] = session.HistorySnapshotVersion + 1
 				changes["history"], err = json.Marshal(document)
 				if err != nil {
 					t.Fatal(err)
@@ -398,8 +399,8 @@ func TestFormatTerminalPhase(t *testing.T) {
 		{agent.TurnPhaseCheckingProvider, "", "[Checking provider reachability]"},
 		{agent.TurnPhaseProviderReachable, "", "[Provider reachable; active stream may still be stalled]"},
 		{agent.TurnPhaseProviderUnavailable, "connection refused", "[Provider unavailable: connection refused]"},
-		{agent.TurnPhaseCompacting, string(agent.CompactionStagePriorContext), "[Compacting prior context]"},
-		{agent.TurnPhaseCompacting, string(agent.CompactionStageRecentWork), "[Compacting recent work]"},
+		{agent.TurnPhaseCompacting, string(session.CompactionStagePriorContext), "[Compacting prior context]"},
+		{agent.TurnPhaseCompacting, string(session.CompactionStageRecentWork), "[Compacting recent work]"},
 		{agent.TurnPhaseCompacted, "", ""},
 		{agent.TurnPhaseCanceled, "context canceled", "[Turn canceled: context canceled]"},
 		{agent.TurnPhaseFailed, "bad response", "[Turn failed: bad response]"},
