@@ -1,6 +1,8 @@
-// Package session owns the lifecycle of persisted conversation sessions:
-// listing, fetching, deleting, eligibility validation, pending /sessions
-// selection state, and restore-handoff preparation.
+// Package session owns conversation sessions: in-memory conversation history
+// with snapshot and compaction helpers (session.go, compaction.go,
+// history_snapshot.go), plus the persisted-session lifecycle — listing,
+// validation, pending /sessions selection state, and restore handoffs
+// (manager.go, restore.go).
 package session
 
 import (
