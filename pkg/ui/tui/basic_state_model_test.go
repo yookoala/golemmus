@@ -25,7 +25,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -1625,7 +1624,7 @@ func (client *sessionRestoreTestClient) Send(request *agent.Request) error {
 	return nil
 }
 
-func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, db.ConversationSession, *sessions.SessionRestoreHandoff) {
+func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, db.ConversationSession, *session.SessionRestoreHandoff) {
 	t.Helper()
 	database := newTestPromptDatabase(t)
 	directory, err := db.CanonicalDirectory(t.TempDir())

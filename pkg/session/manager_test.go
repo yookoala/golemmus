@@ -1,4 +1,4 @@
-package sessions
+package session
 
 import (
 	"encoding/json"
@@ -11,13 +11,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 func validHistory(t *testing.T) []byte {
 	t.Helper()
-	history, err := session.EncodeHistory([]llms.MessageContent{
+	history, err := EncodeHistory([]llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
 	}, 1)

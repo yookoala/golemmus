@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
@@ -102,7 +101,7 @@ func AdoptRestoredSessionCoordinator(database *db.DB, directory string, session 
 	return newSessionCoordinator(database, current, leaseToken, history), nil
 }
 
-func prepareSessionHandoff(database *db.DB, directory string, client AgentClient, handoff *sessions.SessionRestoreHandoff) (*component.ConversationModel, *SessionCoordinator, error) {
+func prepareSessionHandoff(database *db.DB, directory string, client AgentClient, handoff *session.SessionRestoreHandoff) (*component.ConversationModel, *SessionCoordinator, error) {
 	history, ok := client.(historySnapshotClient)
 	if !ok || handoff == nil {
 		return nil, nil, errors.New("agent client does not support session restoration")

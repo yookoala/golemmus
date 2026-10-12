@@ -18,7 +18,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -57,7 +56,7 @@ type Agent struct {
 
 	// manager owns the persisted conversation session lifecycle. It is nil
 	// when the database is absent or the startup directory cannot be resolved.
-	manager *sessions.Manager
+	manager *session.Manager
 
 	// startupDirectory is the canonical startup directory supplied by
 	// WithSessionDirectory. NewAgent consumes it to build manager and clears
@@ -374,7 +373,7 @@ func WithDB(database *db.DB) AgentOption {
 }
 
 // WithSessionDirectory supplies the canonical startup directory used to
-// build the agent's sessions.Manager. When it is not applied and a database
+// build the agent's session.Manager. When it is not applied and a database
 // is present, NewAgent resolves the current working directory instead.
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return func(a *Agent) error {
@@ -487,7 +486,7 @@ type Event struct {
 	ModelState        *ModelState
 	Session           *db.ConversationSession
 	SessionLeaseToken string
-	SessionHandoff    *sessions.SessionRestoreHandoff
+	SessionHandoff    *session.SessionRestoreHandoff
 
 	Content    string
 	Type       EventType
@@ -573,7 +572,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			}
 		}
 		if directory != "" {
-			manager, err := sessions.New(a.db, directory, a.logger)
+			manager, err := session.New(a.db, directory, a.logger)
 			if err != nil {
 				a.logger.Error("Failed to configure session manager", "error", err)
 			} else {

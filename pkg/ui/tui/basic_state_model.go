@@ -10,7 +10,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/sessions"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -166,14 +165,14 @@ func RunWithSession(initialMessage string, agentClient AgentClient, database *db
 	return err
 }
 
-func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string, session db.ConversationSession) error {
+func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string, restored db.ConversationSession) error {
 	restorer, ok := agentClient.(interface {
-		PrepareSessionRestore(string) (*sessions.SessionRestoreHandoff, error)
+		PrepareSessionRestore(string) (*session.SessionRestoreHandoff, error)
 	})
 	if !ok {
 		return errors.New("agent client does not support acknowledged session restoration")
 	}
-	handoff, err := restorer.PrepareSessionRestore(session.ID)
+	handoff, err := restorer.PrepareSessionRestore(restored.ID)
 	if err != nil {
 		return err
 	}

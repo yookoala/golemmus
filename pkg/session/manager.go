@@ -1,7 +1,7 @@
-// Package sessions owns the lifecycle of persisted conversation sessions:
+// Package session owns the lifecycle of persisted conversation sessions:
 // listing, fetching, deleting, eligibility validation, pending /sessions
 // selection state, and restore-handoff preparation.
-package sessions
+package session
 
 import (
 	"encoding/json"
@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -80,7 +79,7 @@ func Validate(dbSession db.ConversationSession, now time.Time) error {
 	if dbSession.LeaseToken != "" && dbSession.LeaseExpiresAt != nil && dbSession.LeaseExpiresAt.After(now) {
 		return fmt.Errorf("active session")
 	}
-	if _, _, err := session.DecodeHistory(dbSession.History); err != nil {
+	if _, _, err := DecodeHistory(dbSession.History); err != nil {
 		return fmt.Errorf("corrupt session history")
 	}
 	var snapshot transcript.Snapshot

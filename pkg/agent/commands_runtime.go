@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/yookoala/golemmus/pkg/sessions"
+	"github.com/yookoala/golemmus/pkg/session"
 )
 
 type modelSelectionState struct {
@@ -163,16 +163,16 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 		return
 	}
 	now := time.Now()
-	state := sessions.SelectionState{Directory: a.manager.Directory(), SessionIDs: make(map[string]struct{}, len(listed)), PermittedAction: "list", Token: uuid.NewString()}
+	state := session.SelectionState{Directory: a.manager.Directory(), SessionIDs: make(map[string]struct{}, len(listed)), PermittedAction: "list", Token: uuid.NewString()}
 	options := make([]SelectionOption, 0, len(listed))
-	for _, session := range listed {
-		state.SessionIDs[session.ID] = struct{}{}
-		eligibilityErr := sessions.Validate(session, now)
-		description := session.Preview
+	for _, sess := range listed {
+		state.SessionIDs[sess.ID] = struct{}{}
+		eligibilityErr := session.Validate(sess, now)
+		description := sess.Preview
 		if eligibilityErr != nil {
 			description += " (" + eligibilityErr.Error() + ")"
 		}
-		options = append(options, SelectionOption{ID: session.ID, Label: session.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil})
+		options = append(options, SelectionOption{ID: sess.ID, Label: sess.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil})
 	}
 	a.manager.ReplaceSelections(request.ID, state)
 	tokenState, _ := json.Marshal(state.Token)
@@ -214,8 +214,8 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "unknown_option", "selected session is unavailable")
 		return
 	}
-	session, err := a.manager.Get(command.Result.OptionID)
-	if err != nil || session.Directory != state.Directory || sessions.Validate(session, time.Now()) != nil {
+	sess, err := a.manager.Get(command.Result.OptionID)
+	if err != nil || sess.Directory != state.Directory || session.Validate(sess, time.Now()) != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
 		return
 	}
@@ -226,18 +226,18 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			return
 		}
 		correlation := uuid.NewString()
-		confirmationState := sessions.SelectionState{Directory: state.Directory, SessionIDs: map[string]struct{}{session.ID: {}}, PermittedAction: "confirm_delete", Token: uuid.NewString()}
+		confirmationState := session.SelectionState{Directory: state.Directory, SessionIDs: map[string]struct{}{sess.ID: {}}, PermittedAction: "confirm_delete", Token: uuid.NewString()}
 		a.manager.StoreSelection(correlation, confirmationState)
 		tokenState, _ := json.Marshal(confirmationState.Token)
 		confirmation, _ := (CommandContinuation{Version: CommandContinuationVersion, Command: CommandSessions, Correlation: correlation, State: tokenState}).Marshal()
-		identity := fmt.Sprintf("Session %s, last updated %s: %s", session.ID, session.UpdatedAt.Local().Format(time.DateTime), session.Preview)
-		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: identity, Options: []SelectionOption{{ID: session.ID, Label: "Delete " + session.ID, Description: identity}}, Continuation: confirmation, Cancellable: true}})
+		identity := fmt.Sprintf("Session %s, last updated %s: %s", sess.ID, sess.UpdatedAt.Local().Format(time.DateTime), sess.Preview)
+		a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "confirm_delete", CommandID: correlation, Title: "Delete conversation session", Description: identity, Options: []SelectionOption{{ID: sess.ID, Label: "Delete " + sess.ID, Description: identity}}, Continuation: confirmation, Cancellable: true}})
 	case "confirm_delete":
 		if state.PermittedAction != "confirm_delete" {
 			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session deletion confirmation is not permitted")
 			return
 		}
-		if err := a.manager.Delete(session.ID); err != nil {
+		if err := a.manager.Delete(sess.ID); err != nil {
 			a.emitCommandEvent(request, CommandStatusFailed, "delete_failed", err.Error())
 			return
 		}
@@ -253,7 +253,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 		}
 		a.emitCommandEvent(request, CommandStatusAccepted, "restore_pending", "restoring conversation session")
 		go func() {
-			handoff, err := a.prepareSessionRestore(session.ID)
+			handoff, err := a.prepareSessionRestore(sess.ID)
 			if err != nil {
 				a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
 				return
@@ -279,19 +279,19 @@ var ErrSessionRestoreBusy = errors.New("session restore is unavailable while the
 // session restore handoff through the sessions manager. The operation gate
 // is released exactly once when the handoff resolves, or when preparation
 // fails.
-func (a *Agent) PrepareSessionRestore(id string) (*sessions.SessionRestoreHandoff, error) {
+func (a *Agent) PrepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
 	if !a.tryBeginCommandOperation() {
 		return nil, ErrSessionRestoreBusy
 	}
 	return a.prepareSessionRestore(id)
 }
 
-func (a *Agent) prepareSessionRestore(id string) (*sessions.SessionRestoreHandoff, error) {
+func (a *Agent) prepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
 	if a.manager == nil || a.isShuttingDown() {
 		a.finishOperation()
 		return nil, errors.New("conversation restoration is unavailable")
 	}
-	handoff, err := a.manager.PrepareRestore(id, sessions.PrepareOptions{
+	handoff, err := a.manager.PrepareRestore(id, session.PrepareOptions{
 		Target:     a.sess,
 		Ctx:        a.ctx,
 		AgentDone:  a.chDone,
