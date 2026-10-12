@@ -90,12 +90,17 @@ type Agent struct {
 	chDone   chan int
 	exitOnce sync.Once
 
-	operationMu             sync.Mutex
-	operationActive         bool
-	operationDone           chan struct{}
-	pendingModelSwitch      *pendingModelSwitch
-	modelSelectionInFlight  int
-	modelSelectionsResolved chan struct{}
+	// pendingAction is the operation gate's generic deferred-action slot:
+	// a command may queue an action to run at the gate's next safe point.
+	// It is guarded by operationMu together with the gate state below.
+	// pendingSwitch is supersede bookkeeping for a queued model switch.
+	operationMu      sync.Mutex
+	operationActive  bool
+	operationDone    chan struct{}
+	pendingAction    func()
+	pendingSwitch    *pendingModelSwitch
+	commandInFlight  int
+	commandsResolved chan struct{}
 
 	// cancelFunc is used to cancel ongoing LLM generation.
 	cancelFunc     context.CancelFunc

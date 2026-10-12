@@ -66,10 +66,10 @@ func (a *Agent) sendFinalizedModelSelection(request *Request) error {
 	}
 	request.modelSelectionOrder = a.reserveModelSelectionOrder()
 	request.modelSelectionTracked = true
-	if a.modelSelectionInFlight == 0 {
-		a.modelSelectionsResolved = make(chan struct{})
+	if a.commandInFlight == 0 {
+		a.commandsResolved = make(chan struct{})
 	}
-	a.modelSelectionInFlight++
+	a.commandInFlight++
 	select {
 	case <-a.chDone:
 		a.resolveModelSelectionLocked(request)
@@ -87,10 +87,10 @@ func (a *Agent) resolveModelSelectionLocked(request *Request) {
 		return
 	}
 	request.modelSelectionTracked = false
-	a.modelSelectionInFlight--
-	if a.modelSelectionInFlight == 0 {
-		close(a.modelSelectionsResolved)
-		a.modelSelectionsResolved = nil
+	a.commandInFlight--
+	if a.commandInFlight == 0 {
+		close(a.commandsResolved)
+		a.commandsResolved = nil
 	}
 }
 
@@ -545,7 +545,7 @@ func (a *Agent) completeModelSelection(request *Request, model *ModelInfo, statu
 func (a *Agent) tryBeginCommandOperation() bool {
 	a.operationMu.Lock()
 	defer a.operationMu.Unlock()
-	if a.operationActive || a.pendingModelSwitch != nil || a.modelSelectionInFlight != 0 {
+	if a.operationActive || a.pendingAction != nil || a.commandInFlight != 0 {
 		return false
 	}
 	a.operationActive = true
@@ -569,8 +569,8 @@ func (a *Agent) beginOperation() bool {
 				return false
 			}
 		}
-		if a.modelSelectionInFlight != 0 {
-			resolved := a.modelSelectionsResolved
+		if a.commandInFlight != 0 {
+			resolved := a.commandsResolved
 			a.operationMu.Unlock()
 			select {
 			case <-resolved:
@@ -579,13 +579,13 @@ func (a *Agent) beginOperation() bool {
 				return false
 			}
 		}
-		if a.pendingModelSwitch != nil {
-			pending := a.pendingModelSwitch
-			a.pendingModelSwitch = nil
+		if a.pendingAction != nil {
+			action := a.pendingAction
+			a.pendingAction = nil
 			a.operationActive = true
 			a.operationDone = make(chan struct{})
 			a.operationMu.Unlock()
-			a.applyModelSwitch(pending)
+			action()
 			a.finishOperation()
 			continue
 		}
@@ -600,7 +600,7 @@ func (a *Agent) finishOperation() {
 	for {
 		a.operationMu.Lock()
 		if a.isShuttingDown() {
-			a.pendingModelSwitch = nil
+			a.pendingAction = nil
 			a.operationActive = false
 			done := a.operationDone
 			a.operationDone = nil
@@ -610,15 +610,15 @@ func (a *Agent) finishOperation() {
 			a.operationMu.Unlock()
 			return
 		}
-		if a.pendingModelSwitch != nil {
-			pending := a.pendingModelSwitch
-			a.pendingModelSwitch = nil
+		if a.pendingAction != nil {
+			action := a.pendingAction
+			a.pendingAction = nil
 			a.operationMu.Unlock()
-			a.applyModelSwitch(pending)
+			action()
 			continue
 		}
-		if a.modelSelectionInFlight != 0 {
-			resolved := a.modelSelectionsResolved
+		if a.commandInFlight != 0 {
+			resolved := a.commandsResolved
 			a.operationMu.Unlock()
 			select {
 			case <-resolved:
@@ -647,8 +647,16 @@ func (a *Agent) queueModelSwitch(requestID string, model ModelInfo) {
 		return
 	}
 	if a.operationActive {
-		previous := a.pendingModelSwitch
-		a.pendingModelSwitch = pending
+		previous := a.pendingSwitch
+		a.pendingSwitch = pending
+		a.pendingAction = func() {
+			a.operationMu.Lock()
+			if a.pendingSwitch == pending {
+				a.pendingSwitch = nil
+			}
+			a.operationMu.Unlock()
+			a.applyModelSwitch(pending)
+		}
 		a.operationMu.Unlock()
 		if previous != nil {
 			a.emitCommandEvent(&Request{ID: previous.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSuperseded, "", "a newer model selection was received")
