@@ -189,7 +189,7 @@ func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, on
 				onEvent(a, event)
 			}
 			if event.End {
-				return events, a.messages, logs.String()
+				return events, a.session.messages, logs.String()
 			}
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for turn completion")

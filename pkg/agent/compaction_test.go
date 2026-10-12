@@ -55,17 +55,17 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	compactor := &fixedConversationCompactor{result: CompactionResult{PriorContext: "prior summary", PostPromptWork: "work summary"}}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.historyMu.Lock()
-	a.messages = []llms.MessageContent{
+	a.session.historyMu.Lock()
+	a.session.messages = []llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "original system and skills"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
 		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: " latest prompt \n"}}},
 		llms.TextParts(llms.ChatMessageTypeAI, "latest response"),
 	}
-	a.lastUserIndex = 3
-	a.historyVersion++
-	a.historyMu.Unlock()
+	a.session.lastUserIndex = 3
+	a.session.historyVersion++
+	a.session.historyMu.Unlock()
 	var mutations []HistoryMutation
 	defer a.SubscribeHistory(func(mutation HistoryMutation) { mutations = append(mutations, mutation) })()
 	events := runCompactionAndCollectEvents(t, a)
@@ -91,16 +91,16 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 func TestAgentCompactionFailurePreservesHistory(t *testing.T) {
 	compactor := &fixedConversationCompactor{err: errors.New("compaction provider failed")}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.historyMu.Lock()
-	a.messages = []llms.MessageContent{
+	a.session.historyMu.Lock()
+	a.session.messages = []llms.MessageContent{
 		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
 		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
 		llms.TextParts(llms.ChatMessageTypeAI, "work"),
 	}
-	a.lastUserIndex = 2
-	a.historyVersion++
-	a.historyMu.Unlock()
+	a.session.lastUserIndex = 2
+	a.session.historyVersion++
+	a.session.historyMu.Unlock()
 	before, _ := a.GetHistory()
 	events := runCompactionAndCollectEvents(t, a)
 	if events[len(events)-1].Phase != TurnPhaseFailed || !events[len(events)-1].End {
