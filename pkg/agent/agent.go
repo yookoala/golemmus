@@ -91,13 +91,15 @@ type Agent struct {
 
 	// pendingAction is the operation gate's generic deferred-action slot:
 	// a command may queue an action to run at the gate's next safe point.
-	// It is guarded by operationMu together with the gate state below.
-	// pendingSwitch is supersede bookkeeping for a queued model switch.
+	// pendingActionKey is an opaque token naming the queued action; the gate
+	// clears it together with the action so the owning command can tell that
+	// its queued action is still pending, was superseded, or was consumed.
+	// They are guarded by operationMu together with the gate state below.
 	operationMu      sync.Mutex
 	operationActive  bool
 	operationDone    chan struct{}
 	pendingAction    func()
-	pendingSwitch    *pendingModelSwitch
+	pendingActionKey any
 	commandInFlight  int
 	commandsResolved chan struct{}
 
