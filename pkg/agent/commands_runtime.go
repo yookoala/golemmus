@@ -667,7 +667,7 @@ func (a *Agent) queueModelSwitch(requestID string, model ModelInfo) {
 }
 
 func (a *Agent) applyModelSwitch(pending *pendingModelSwitch) {
-	err := a.switchActiveModel(pending.Model.ProviderKey, pending.Model.ID)
+	err := a.modelRegistry.switchActiveModel(pending.Model.ProviderKey, pending.Model.ID)
 	state := a.ActiveModelState()
 	a.emitStandaloneEvent(&Event{Kind: EventKindModelState, ModelState: &state})
 	if err != nil {
