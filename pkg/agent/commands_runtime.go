@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -268,6 +269,39 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 	default:
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "unknown session selection action")
 	}
+}
+
+// ErrSessionRestoreBusy reports that a session restore was requested while
+// the agent's operation gate was held by another operation.
+var ErrSessionRestoreBusy = errors.New("session restore is unavailable while the agent is busy")
+
+// PrepareSessionRestore acquires the agent's operation gate and prepares a
+// session restore handoff through the sessions manager. The operation gate
+// is released exactly once when the handoff resolves, or when preparation
+// fails.
+func (a *Agent) PrepareSessionRestore(id string) (*sessions.SessionRestoreHandoff, error) {
+	if !a.tryBeginCommandOperation() {
+		return nil, ErrSessionRestoreBusy
+	}
+	return a.prepareSessionRestore(id)
+}
+
+func (a *Agent) prepareSessionRestore(id string) (*sessions.SessionRestoreHandoff, error) {
+	if a.manager == nil || a.isShuttingDown() {
+		a.finishOperation()
+		return nil, errors.New("conversation restoration is unavailable")
+	}
+	handoff, err := a.manager.PrepareRestore(id, sessions.PrepareOptions{
+		Target:     a.sess,
+		Ctx:        a.ctx,
+		AgentDone:  a.chDone,
+		OnResolve:  a.finishOperation,
+		OnRestored: func() { a.setEventContext("", "") },
+	})
+	if err != nil {
+		a.finishOperation()
+	}
+	return handoff, err
 }
 
 func (a *Agent) handleCompactCommand(request *Request) {
