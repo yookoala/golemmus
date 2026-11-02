@@ -60,6 +60,7 @@ type AgentConfig struct {
 	Skills                tool.SkillInfos
 	Tools                 *tool.Registry
 	ConversationCompactor session.ConversationCompactor
+	EventPublisher        EventPublisher
 	DB                    *db.DB
 	SessionDirectory      string
 	TurnMonitorOptions    *TurnMonitorOptions
@@ -68,7 +69,7 @@ type AgentConfig struct {
 // OptionsFromConfig converts a declarative AgentConfig into options in stable
 // field order, omitting values that were not configured.
 func OptionsFromConfig(cfg AgentConfig) []AgentOption {
-	options := make([]AgentOption, 0, 13)
+	options := make([]AgentOption, 0, 14)
 	if cfg.Context != nil {
 		options = append(options, WithContext(cfg.Context))
 	}
@@ -108,7 +109,20 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 	if cfg.TurnMonitorOptions != nil {
 		options = append(options, WithTurnMonitorOptions(*cfg.TurnMonitorOptions))
 	}
+	if cfg.EventPublisher != nil {
+		options = append(options, WithEventPublisher(cfg.EventPublisher))
+	}
 	return options
+}
+
+func WithEventPublisher(publisher EventPublisher) AgentOption {
+	return newAgentOption(fmt.Sprintf("set custom event publisher (%T)", publisher), func(a *Agent) error {
+		if publisher == nil {
+			return fmt.Errorf("event publisher cannot be nil")
+		}
+		a.events = publisher
+		return nil
+	})
 }
 
 func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {

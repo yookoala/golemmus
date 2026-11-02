@@ -22,6 +22,16 @@ func (testConversationCompactor) Compact(context.Context, session.CompactionInpu
 	return session.CompactionResult{}, nil
 }
 
+type testEventPublisher struct{}
+
+func (testEventPublisher) SetContext(string, string)                           {}
+func (testEventPublisher) Emit(*Event)                                         {}
+func (testEventPublisher) EmitStandalone(*Event)                               {}
+func (testEventPublisher) EmitCommand(*Request, CommandStatus, string, string) {}
+func (testEventPublisher) Subscribe(ModelState) (<-chan *Event, func())        { return nil, nil }
+func (testEventPublisher) Receive() (*Event, error)                            { return nil, nil }
+func (testEventPublisher) Close()                                              {}
+
 func TestAgentOptionsString(t *testing.T) {
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
@@ -35,6 +45,7 @@ func TestAgentOptionsString(t *testing.T) {
 	}
 	tools := tool.NewRegistry()
 	compactor := testConversationCompactor{}
+	eventPublisher := testEventPublisher{}
 	database := &db.DB{}
 	options := []struct {
 		option AgentOption
@@ -55,6 +66,7 @@ func TestAgentOptionsString(t *testing.T) {
 		{WithTools(nil), "set custom tool registry (nil=true)"},
 		{WithTools(tools), "set custom tool registry (nil=false)"},
 		{WithConversationCompactor(compactor), "set conversation compactor (agent.testConversationCompactor)"},
+		{WithEventPublisher(eventPublisher), "set custom event publisher (agent.testEventPublisher)"},
 		{WithDB(nil), "set database connection (nil=true)"},
 		{WithDB(database), "set database connection (nil=false)"},
 		{WithSessionDirectory("/tmp/sessions"), "set session directory to \"/tmp/sessions\""},
@@ -84,6 +96,7 @@ func TestAgentOptionsApply(t *testing.T) {
 	tools := tool.NewRegistry()
 	database := &db.DB{}
 	compactor := testConversationCompactor{}
+	eventPublisher := testEventPublisher{}
 	monitorOptions := TurnMonitorOptions{IdleWarningAfter: time.Second, PingDelayAfterIdle: 2 * time.Second, MinimumPingInterval: 3 * time.Second}
 	options := []AgentOption{
 		WithTurnMonitorOptions(monitorOptions),
@@ -97,6 +110,7 @@ func TestAgentOptionsApply(t *testing.T) {
 		WithSkills(skills),
 		WithTools(tools),
 		WithConversationCompactor(compactor),
+		WithEventPublisher(eventPublisher),
 		WithDB(database),
 		WithSessionDirectory("/tmp/sessions"),
 	}
@@ -107,7 +121,7 @@ func TestAgentOptionsApply(t *testing.T) {
 		}
 	}
 
-	if a.monitorOptions != monitorOptions || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.conversationCompactor != compactor || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
+	if a.monitorOptions != monitorOptions || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.conversationCompactor != compactor || a.events != eventPublisher || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
 		t.Fatal("one or more options did not configure the agent")
 	}
 	if state := a.modelRegistry.ActiveModelState(); state.ProviderKey != "primary" || state.ModelID != "model-a" {
@@ -124,10 +138,15 @@ func TestAgentOptionsValidateOnApply(t *testing.T) {
 	if err := invalidCompactor.Apply(NewAgent()); err == nil || err.Error() != "conversation compactor cannot be nil" {
 		t.Fatalf("nil compactor Apply() error = %v", err)
 	}
+	invalidEventPublisher := WithEventPublisher(nil)
+	if err := invalidEventPublisher.Apply(NewAgent()); err == nil || err.Error() != "event publisher cannot be nil" {
+		t.Fatalf("nil event publisher Apply() error = %v", err)
+	}
 }
 
 func TestOptionsFromConfig(t *testing.T) {
 	apiKey := strings.Join([]string{"test", "key"}, "-")
+	eventPublisher := testEventPublisher{}
 	configOptions := OptionsFromConfig(AgentConfig{
 		Context:          context.Background(),
 		ActorType:        ActorTypeAgent,
@@ -142,6 +161,7 @@ func TestOptionsFromConfig(t *testing.T) {
 		TurnMonitorOptions: &TurnMonitorOptions{
 			IdleWarningAfter: time.Second, PingDelayAfterIdle: time.Second, MinimumPingInterval: time.Second,
 		},
+		EventPublisher: eventPublisher,
 	})
 	wantDescriptions := []string{
 		"set base context (nil=false)",
@@ -155,6 +175,7 @@ func TestOptionsFromConfig(t *testing.T) {
 		"set database connection (nil=false)",
 		"set session directory to \"/tmp/configured-sessions\"",
 		"set turn monitor options (idle=1s, delay=1s, minPing=1s)",
+		"set custom event publisher (agent.testEventPublisher)",
 	}
 	if len(configOptions) != len(wantDescriptions) {
 		t.Fatalf("OptionsFromConfig() returned %d options, want %d", len(configOptions), len(wantDescriptions))
@@ -169,7 +190,7 @@ func TestOptionsFromConfig(t *testing.T) {
 	}
 
 	a := NewAgent(configOptions...)
-	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent {
+	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent || a.events != eventPublisher {
 		t.Fatal("OptionsFromConfig options did not configure agent")
 	}
 }

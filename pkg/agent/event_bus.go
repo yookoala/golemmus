@@ -1,0 +1,232 @@
+package agent
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// EventPublisher manages event context stamping, fan-out subscriptions, and legacy channel delivery.
+type EventPublisher interface {
+	// SetContext sets the active turnID and generationID inherited by contextual events.
+	SetContext(turnID, generationID string)
+	// Emit stamps active turn/generation context, actor identity, and timestamp, then publishes.
+	Emit(event *Event)
+	// EmitStandalone stamps actor identity and timestamp (without turn/generation context), then publishes.
+	EmitStandalone(event *Event)
+	// EmitCommand emits a standalone command status event for request.
+	EmitCommand(request *Request, status CommandStatus, code, message string)
+	// Subscribe registers a new event subscriber and emits the initial ModelState if non-empty.
+	Subscribe(initialState ModelState) (<-chan *Event, func())
+	// Receive waits for the next event on the legacy single-consumer channel or returns an error when done.
+	Receive() (*Event, error)
+	// Close stops all active subscribers during agent shutdown.
+	Close()
+}
+
+type eventBus struct {
+	actorID           uuid.UUID
+	actorType         func() ActorType
+	done              <-chan int
+	chEvents          chan *Event
+	eventMu           sync.RWMutex
+	eventSubscribers  map[uint64]*eventSubscriber
+	nextSubscriberID  uint64
+	legacyReceiveUsed atomic.Bool
+	eventContextMu    sync.RWMutex
+	eventTurnID       string
+	eventGenerationID string
+}
+
+func newEventBus(spec *agentSpec, done <-chan int) *eventBus {
+	return &eventBus{
+		actorID: spec.id,
+		actorType: func() ActorType {
+			return spec.agentType
+		},
+		done:             done,
+		chEvents:         make(chan *Event, 128),
+		eventSubscribers: make(map[uint64]*eventSubscriber),
+	}
+}
+
+type eventSubscriber struct {
+	events   chan *Event
+	done     chan struct{}
+	sendMu   sync.RWMutex
+	stopOnce sync.Once
+}
+
+func (s *eventSubscriber) publish(event *Event) bool {
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	select {
+	case <-s.done:
+		return true
+	default:
+	}
+	select {
+	case s.events <- event:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *eventSubscriber) stop() {
+	s.stopOnce.Do(func() {
+		s.sendMu.Lock()
+		close(s.done)
+		close(s.events)
+		s.sendMu.Unlock()
+	})
+}
+
+func (b *eventBus) SetContext(turnID, generationID string) {
+	b.eventContextMu.Lock()
+	b.eventTurnID = turnID
+	b.eventGenerationID = generationID
+	b.eventContextMu.Unlock()
+}
+
+func (b *eventBus) Emit(event *Event) {
+	b.eventContextMu.RLock()
+	if event.TurnID == "" {
+		event.TurnID = b.eventTurnID
+	}
+	if event.GenerationID == "" {
+		event.GenerationID = b.eventGenerationID
+	}
+	b.eventContextMu.RUnlock()
+	b.stamp(event)
+	b.publish(event)
+}
+
+func (b *eventBus) EmitStandalone(event *Event) {
+	b.stamp(event)
+	b.publish(event)
+}
+
+func (b *eventBus) EmitCommand(request *Request, status CommandStatus, code, message string) {
+	if request == nil {
+		request = &Request{}
+	}
+	name := CommandName("")
+	if request.Command != nil {
+		name = request.Command.Name
+	}
+	b.EmitStandalone(&Event{
+		Kind: EventKindCommand,
+		Type: EventTypeOperation,
+		Command: &CommandEvent{
+			RequestID: request.ID,
+			Name:      name,
+			Status:    status,
+			Code:      code,
+			Message:   message,
+		},
+	})
+}
+
+func (b *eventBus) stamp(event *Event) {
+	event.ActorID = b.actorID
+	event.ActorType = b.actorType()
+	event.OccurredAt = time.Now()
+	if event.Kind == "" {
+		event.Kind = EventKindTurn
+	}
+}
+
+func (b *eventBus) publish(event *Event) {
+	if b.legacyReceiveUsed.Load() {
+		select {
+		case b.chEvents <- event:
+		case <-b.done:
+			return
+		}
+	}
+	b.eventMu.RLock()
+	subscribers := make([]*eventSubscriber, 0, len(b.eventSubscribers))
+	for _, subscriber := range b.eventSubscribers {
+		subscribers = append(subscribers, subscriber)
+	}
+	b.eventMu.RUnlock()
+	for _, subscriber := range subscribers {
+		if !subscriber.publish(event) {
+			b.removeEventSubscriber(subscriber)
+		}
+	}
+}
+
+func (b *eventBus) removeEventSubscriber(target *eventSubscriber) {
+	b.eventMu.Lock()
+	for id, subscriber := range b.eventSubscribers {
+		if subscriber == target {
+			delete(b.eventSubscribers, id)
+			break
+		}
+	}
+	b.eventMu.Unlock()
+	target.stop()
+}
+
+func (b *eventBus) Subscribe(initialState ModelState) (<-chan *Event, func()) {
+	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
+	b.eventMu.Lock()
+	select {
+	case <-b.done:
+		b.eventMu.Unlock()
+		subscriber.stop()
+		return subscriber.events, func() {}
+	default:
+	}
+	b.nextSubscriberID++
+	id := b.nextSubscriberID
+	b.eventSubscribers[id] = subscriber
+	b.eventMu.Unlock()
+	if initialState.ModelID != "" {
+		subscriber.publish(&Event{
+			Kind:       EventKindModelState,
+			ModelState: &initialState,
+			ActorID:    b.actorID,
+			ActorType:  b.actorType(),
+			OccurredAt: time.Now(),
+		})
+	}
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			b.eventMu.Lock()
+			delete(b.eventSubscribers, id)
+			b.eventMu.Unlock()
+			subscriber.stop()
+		})
+	}
+	return subscriber.events, unsubscribe
+}
+
+func (b *eventBus) Receive() (*Event, error) {
+	b.legacyReceiveUsed.Store(true)
+	select {
+	case <-b.done:
+		return nil, fmt.Errorf("agent is done")
+	case event := <-b.chEvents:
+		return event, nil
+	}
+}
+
+func (b *eventBus) Close() {
+	b.eventMu.Lock()
+	subscribers := make([]*eventSubscriber, 0, len(b.eventSubscribers))
+	for id, subscriber := range b.eventSubscribers {
+		subscribers = append(subscribers, subscriber)
+		delete(b.eventSubscribers, id)
+	}
+	b.eventMu.Unlock()
+	for _, subscriber := range subscribers {
+		subscriber.stop()
+	}
+}
