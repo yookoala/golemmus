@@ -154,28 +154,88 @@ func CheckCommandPermission(ctx context.Context, toolName, resource string) erro
 }
 
 func canonicalPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	if !filepath.IsAbs(path) {
+		workDir, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = workDir + string(filepath.Separator) + path
 	}
-	abs = filepath.Clean(abs)
-	current := abs
-	var suffix []string
-	for {
-		resolved, resolveErr := filepath.EvalSymlinks(current)
-		if resolveErr == nil {
-			for i := len(suffix) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, suffix[i])
+	current, parts := splitAbsolutePath(path)
+	missing := false
+	for index, links := 0, 0; index < len(parts); index++ {
+		part := parts[index]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+			if missing {
+				if _, err := os.Stat(current); err == nil {
+					missing = false
+				} else if !os.IsNotExist(err) {
+					return "", err
+				}
 			}
-			return filepath.Clean(resolved), nil
+			continue
 		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return "", resolveErr
+		candidate := filepath.Join(current, part)
+		if missing {
+			current = candidate
+			continue
 		}
-		suffix = append(suffix, filepath.Base(current))
-		current = parent
+		resolved, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			current = resolved
+			continue
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		info, lstatErr := os.Lstat(candidate)
+		if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			links++
+			if links > 40 {
+				return "", fmt.Errorf("too many symlinks while resolving %q", path)
+			}
+			target, readErr := os.Readlink(candidate)
+			if readErr != nil {
+				return "", readErr
+			}
+			remaining := append([]string(nil), parts[index+1:]...)
+			var targetParts []string
+			if filepath.IsAbs(target) {
+				current, targetParts = splitAbsolutePath(target)
+			} else {
+				targetParts = splitPathComponents(target)
+			}
+			parts = append(append(parts[:index], targetParts...), remaining...)
+			index--
+			continue
+		}
+		if lstatErr != nil && !os.IsNotExist(lstatErr) {
+			return "", lstatErr
+		}
+		current = candidate
+		missing = true
 	}
+	return filepath.Clean(current), nil
+}
+
+func splitAbsolutePath(path string) (string, []string) {
+	volume := filepath.VolumeName(path)
+	root := volume + string(filepath.Separator)
+	remainder := strings.TrimPrefix(path, root)
+	if volume != "" && remainder == path {
+		remainder = strings.TrimPrefix(path, volume)
+	}
+	return root, splitPathComponents(remainder)
+}
+
+func splitPathComponents(path string) []string {
+	return strings.FieldsFunc(path, func(char rune) bool {
+		return char == filepath.Separator || (filepath.Separator == '\\' && char == '/')
+	})
 }
 
 func expandHome(resource string) string {
