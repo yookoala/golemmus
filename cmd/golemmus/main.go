@@ -2,13 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -16,6 +22,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
@@ -34,6 +41,9 @@ func main() {
 		Short: "Golemmus is an interactive LLM conversation agent",
 		Long:  `A fast and flexible terminal agent linking multiple LLM providers seamlessly.`,
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rootCmd.SetContext(ctx)
 
 	var systemPrompt string
 	var simStream bool
@@ -42,6 +52,7 @@ func main() {
 	var simMinParagraphs int
 	var simMaxParagraphs int
 	var resume bool
+	var proxyURL, proxyAPIKey string
 	var tuiCmd = &cobra.Command{
 		Use:   "tui [message]",
 		Short: "Start the conversation agent TUI",
@@ -51,7 +62,7 @@ func main() {
 			if len(args) > 0 {
 				firstMessage = strings.Join(args, " ")
 			}
-			runTUICommandWithMode(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, resume)
+			runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume, proxyURL, proxyAPIKey)
 		},
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			if !simStream {
@@ -67,6 +78,8 @@ func main() {
 	tuiCmd.Flags().IntVar(&simMinParagraphs, "sim-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
 	tuiCmd.Flags().IntVar(&simMaxParagraphs, "sim-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
 	tuiCmd.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
+	tuiCmd.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
+	tuiCmd.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 
 	var configCmd = &cobra.Command{
 		Use:   "config",
@@ -78,12 +91,89 @@ func main() {
 	}
 
 	rootCmd.AddCommand(tuiCmd)
+	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(configCmd)
 	rootCmd.AddCommand(newSessionCommand())
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
+	}
+}
+
+func newProxyCommand() *cobra.Command {
+	var configPath, listenAddr string
+	command := &cobra.Command{
+		Use:   "proxy",
+		Short: "Run the provider proxy server",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runProxyServer(cmd.Context(), configPath, listenAddr, cmd.OutOrStdout())
+		},
+	}
+	command.Flags().StringVarP(&configPath, "config", "c", "", "Path to the proxy configuration file")
+	command.Flags().StringVarP(&listenAddr, "listen", "l", "", "Proxy listen address")
+	return command
+}
+
+func runProxyServer(ctx context.Context, configPath, listenAddr string, out io.Writer) error {
+	var cfg *config.Config
+	var err error
+	if configPath == "" {
+		configDir := filepath.Join(os.ExpandEnv("$HOME"), ".config", "golemmus")
+		configPath = filepath.Join(configDir, "proxy.yaml")
+		cfg, err = config.Load(configPath)
+		if os.IsNotExist(err) {
+			cfg, err = config.Load(filepath.Join(configDir, "config.yaml"))
+		}
+	} else {
+		cfg, err = config.Load(configPath)
+	}
+	if err != nil {
+		return fmt.Errorf("load proxy config: %w", err)
+	}
+	if listenAddr == "" {
+		listenAddr = cfg.Listen
+	}
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:8090"
+	}
+	handler, err := proxy.NewHandler(cfg)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", listenAddr, err)
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if _, err := fmt.Fprintf(out, "Provider proxy listening on %s\n", listener.Addr()); err != nil {
+		_ = listener.Close()
+		return fmt.Errorf("write proxy startup message: %w", err)
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			_ = server.Close()
+			return fmt.Errorf("shut down proxy server: %w", err)
+		}
+		err := <-serveErr
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
 	}
 }
 
@@ -218,6 +308,10 @@ func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, 
 }
 
 func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool) {
+	runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, "", "")
+}
+
+func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string) {
 	if simStream {
 		prompt := firstMessage
 		if prompt == "" {
@@ -236,7 +330,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		return
 	}
 	l := slog.Default()
-	cfg, err := loadAppConfig(l)
+	cfg, err := loadAppConfigWithProxy(l, proxyURL, proxyAPIKey)
 	if err != nil {
 		l.Error("Failed to load configuration", "error", err)
 		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
@@ -339,16 +433,48 @@ func golemmusDataDir() string {
 }
 
 func loadAppConfig(l *slog.Logger) (*config.Config, error) {
+	return loadAppConfigWithProxy(l, "", "")
+}
+
+func loadAppConfigWithProxy(l *slog.Logger, proxyURL, proxyAPIKey string) (*config.Config, error) {
 	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
 	cfg, err := config.Load(configPath)
 	if os.IsNotExist(err) {
 		l.Warn("Config file not found, falling back to environment variables", "path", configPath)
-		return nil, nil
-	}
-	if err != nil {
+		cfg = nil
+	} else if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	return cfg, nil
+	if proxyURL == "" {
+		proxyURL = os.Getenv("GOLEMMUS_PROXY_URL")
+	}
+	if proxyAPIKey == "" {
+		proxyAPIKey = os.Getenv("GOLEMMUS_PROXY_API_KEY")
+	}
+	if cfg != nil {
+		if proxyURL == "" {
+			proxyURL = cfg.ProxyURL
+		}
+		if proxyAPIKey == "" {
+			proxyAPIKey = cfg.APIKey
+		}
+	}
+	if proxyURL == "" {
+		return cfg, nil
+	}
+	proxyConfig, err := proxy.FetchConfig(context.Background(), nil, proxyURL, proxyAPIKey)
+	if err != nil {
+		return nil, fmt.Errorf("load config from provider proxy: %w", err)
+	}
+	if cfg == nil {
+		return proxyConfig, nil
+	}
+	proxyConfig.Database = cfg.Database
+	proxyConfig.Session = cfg.Session
+	for key, localProvider := range cfg.Providers {
+		proxyConfig.Providers[key] = localProvider
+	}
+	return proxyConfig, nil
 }
 
 func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Config, l *slog.Logger) (*agent.Agent, string, error) {

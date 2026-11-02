@@ -102,3 +102,22 @@ func TestLoadSessionRetentionDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadProxySettingsFromEnvironment(t *testing.T) {
+	t.Setenv("GOLEMMUS_LISTEN", "0.0.0.0:8090")
+	t.Setenv("GOLEMMUS_PROXY_KEY", "proxy-secret")
+	t.Setenv("GOLEMMUS_PROXY_URL", "http://proxy.example:8090")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := "listen: ${GOLEMMUS_LISTEN}\napi_key: ${GOLEMMUS_PROXY_KEY}\nproxy_url: ${GOLEMMUS_PROXY_URL}\nproviders: {}\n"
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load proxy settings: %v", err)
+	}
+	if cfg.Listen != "0.0.0.0:8090" || cfg.APIKey != "proxy-secret" || cfg.ProxyURL != "http://proxy.example:8090" {
+		t.Fatalf("proxy settings = listen %q, api_key %q, proxy_url %q", cfg.Listen, cfg.APIKey, cfg.ProxyURL)
+	}
+}

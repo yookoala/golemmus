@@ -12,6 +12,9 @@ import (
 )
 
 type Config struct {
+	Listen          string                             `yaml:"listen,omitempty"`
+	APIKey          string                             `yaml:"api_key,omitempty"`
+	ProxyURL        string                             `yaml:"proxy_url,omitempty"`
 	DefaultProvider string                             `yaml:"default_provider"`
 	Providers       map[string]provider.ProviderConfig `yaml:"providers"`
 	Database        DatabaseConfig                     `yaml:"database"`

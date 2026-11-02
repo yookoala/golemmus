@@ -5,14 +5,14 @@ import (
 )
 
 type ProviderConfig struct {
-	Name                string                 `yaml:"name"` // Optional: Human-readable name. Will default to the provider's key if empty.
-	Type                string                 `yaml:"type"` // e.g., "openai", "ollama", "strata"
-	BaseURL             string                 `yaml:"base_url"`
-	APIKey              string                 `yaml:"api_key"`
-	Models              []string               `yaml:"models"` // Optional: Hardcoded list of models.
-	Model               string                 `yaml:"model"`
-	Extra               map[string]interface{} `yaml:"extra,omitempty"`
-	ModelSelfManagement bool                   `yaml:"model_self_management"`
+	Name                string                 `yaml:"name" json:"name,omitempty"` // Optional: Human-readable name. Will default to the provider's key if empty.
+	Type                string                 `yaml:"type" json:"type,omitempty"` // e.g., "openai", "ollama", "strata"
+	BaseURL             string                 `yaml:"base_url" json:"base_url,omitempty"`
+	APIKey              string                 `yaml:"api_key" json:"api_key,omitempty"`
+	Models              []string               `yaml:"models" json:"models,omitempty"` // Optional: Hardcoded list of models.
+	Model               string                 `yaml:"model" json:"model,omitempty"`
+	Extra               map[string]interface{} `yaml:"extra,omitempty" json:"extra,omitempty"`
+	ModelSelfManagement bool                   `yaml:"model_self_management" json:"model_self_management,omitempty"`
 }
 
 // ProviderType defines the interface that all provider types must implement.

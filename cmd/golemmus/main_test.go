@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +16,10 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -41,6 +47,178 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	databasePath := filepath.Join(home, ".local", "share", "golemmus", "golemmus.db")
 	if _, err := os.Stat(databasePath); !os.IsNotExist(err) {
 		t.Fatalf("simulation startup created a database: err=%v", err)
+	}
+}
+
+func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	var upstreamRequests int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamRequests++
+		if r.Header.Get("Authorization") == "Bearer proxy-token" {
+			t.Errorf("proxy credential leaked to upstream")
+		}
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"ollama-model"}]}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"strata-model"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	proxyHandler, err := proxy.NewHandler(&config.Config{
+		APIKey:          "proxy-token",
+		DefaultProvider: "ollama",
+		Providers: map[string]provider.ProviderConfig{
+			"ollama": {Name: "Ollama", Type: "ollama", BaseURL: upstream.URL, APIKey: "ollama-upstream-secret"},
+			"strata": {Name: "Strata", Type: "strata", BaseURL: upstream.URL + "/v1", APIKey: "strata-upstream-secret"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyServer := httptest.NewServer(proxyHandler)
+	defer proxyServer.Close()
+	t.Setenv("GOLEMMUS_PROXY_URL", proxyServer.URL)
+	t.Setenv("GOLEMMUS_PROXY_API_KEY", "proxy-token")
+
+	cfg, err := loadAppConfig(slog.Default())
+	if err != nil {
+		t.Fatalf("load proxy config without local file: %v", err)
+	}
+	if cfg == nil || cfg.DefaultProvider != "ollama" || cfg.Providers["ollama"].APIKey != "proxy-token" || cfg.Providers["strata"].APIKey != "proxy-token" {
+		t.Fatalf("loaded proxy config = %+v", cfg)
+	}
+	if strings.Contains(strings.Join([]string{cfg.Providers["ollama"].APIKey, cfg.Providers["strata"].APIKey}, " "), "upstream-secret") {
+		t.Fatal("upstream keys appeared in agent configuration")
+	}
+	a, _, err := setupAgent("", t.TempDir(), nil, cfg, slog.Default())
+	if err != nil {
+		t.Fatalf("setup agent from proxy config: %v", err)
+	}
+	models := a.ListAllModels()
+	if len(models) != 2 || models[0].ID == models[1].ID {
+		t.Fatalf("models from proxied providers = %+v", models)
+	}
+	if upstreamRequests != 2 {
+		t.Fatalf("upstream requests = %d, want model discovery through both providers", upstreamRequests)
+	}
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	go a.Run()
+	defer func() {
+		a.Terminate()
+		_ = a.Exit()
+	}()
+	if err := a.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "switch-to-strata", Command: &agent.UserCommand{Name: agent.CommandModel, Arguments: []string{"strata", "strata-model"}}}); err != nil {
+		t.Fatalf("send /model command: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event.Kind == agent.EventKindCommand && event.Command != nil && event.Command.Status == agent.CommandStatusSucceeded {
+				state := a.ActiveModelState()
+				if state.ProviderKey != "strata" || state.ModelID != "strata-model" {
+					t.Fatalf("active model state after switch = %+v", state)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for model switch via proxy")
+		}
+	}
+}
+
+func TestLoadAppConfigProxyFlagOverridesEnvironmentAndLocalConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	localConfigDir := filepath.Join(home, ".config", "golemmus")
+	if err := os.MkdirAll(localConfigDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localConfigDir, "config.yaml"), []byte("proxy_url: http://config.invalid\napi_key: config-key\nproviders:\n  local-only:\n    type: ollama\n    base_url: http://local.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	flagProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/providers" || r.Header.Get("Authorization") != "Bearer flag-key" {
+			t.Errorf("proxy request path/auth = %q/%q", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		_, _ = w.Write([]byte(`{"default_provider":"from-flag","providers":{"from-flag":{"type":"ollama","base_url":"http://proxy/providers/from-flag"}}}`))
+	}))
+	defer flagProxy.Close()
+	envProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"default_provider":"from-env","providers":{"from-env":{"type":"ollama","base_url":"http://proxy/providers/from-env"}}}`))
+	}))
+	defer envProxy.Close()
+	t.Setenv("GOLEMMUS_PROXY_URL", envProxy.URL)
+	t.Setenv("GOLEMMUS_PROXY_API_KEY", "env-key")
+
+	cfg, err := loadAppConfigWithProxy(slog.Default(), flagProxy.URL, "flag-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DefaultProvider != "from-flag" || cfg.Providers["from-flag"].APIKey != "flag-key" || cfg.Providers["local-only"].BaseURL != "http://local.example" {
+		t.Fatalf("resolved config = %+v", cfg)
+	}
+	if cfg.Database.BackupInterval != "24h0m0s" || cfg.Session.Retention != "30d" {
+		t.Fatalf("local policy defaults were not preserved: %+v", cfg)
+	}
+	cfg, err = loadAppConfigWithProxy(slog.Default(), "", "")
+	if err != nil || cfg.DefaultProvider != "from-env" || cfg.Providers["from-env"].APIKey != "env-key" || cfg.Providers["local-only"].BaseURL != "http://local.example" {
+		t.Fatalf("environment proxy did not override local settings: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+type commandStartWriter chan string
+
+func (w commandStartWriter) Write(data []byte) (int, error) {
+	w <- string(data)
+	return len(data), nil
+}
+
+func TestProxyCommandStartsAndShutsDownOnContextCancellation(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "proxy.yaml")
+	if err := os.WriteFile(configPath, []byte("listen: 127.0.0.1:0\nproviders: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	command := newProxyCommand()
+	command.SetContext(ctx)
+	command.SetArgs([]string{"--config", configPath})
+	started := make(commandStartWriter, 1)
+	command.SetOut(started)
+	done := make(chan error, 1)
+	go func() { done <- command.Execute() }()
+	select {
+	case output := <-started:
+		address := strings.TrimSpace(strings.TrimPrefix(output, "Provider proxy listening on "))
+		if address == output {
+			t.Fatalf("unexpected proxy startup output %q", output)
+		}
+		response, err := http.Get("http://" + address + "/providers")
+		if err != nil {
+			t.Fatalf("proxy did not start: %v", err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("proxy discovery status = %d", response.StatusCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy server did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("proxy command shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy command did not stop after cancellation")
 	}
 }
 
