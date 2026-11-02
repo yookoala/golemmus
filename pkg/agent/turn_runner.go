@@ -87,9 +87,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 		monitorExited := make(chan struct{})
 		go func() {
 			defer close(monitorExited)
-			if r.monitor != nil {
-				r.monitor.Monitor(ctx, monitorStop, activity, &providerConfig, r.events.Emit)
-			}
+			r.monitor.Monitor(ctx, monitorStop, activity, &providerConfig, r.events.Emit)
 		}()
 
 		// Call GenerateContent with the streaming function option and tools
@@ -308,9 +306,7 @@ func (r *turnRunner) CompactConversation() {
 	if useDefaultCompactor && providerConfig != nil {
 		go func() {
 			defer close(monitorExited)
-			if r.monitor != nil {
-				r.monitor.Monitor(ctx, monitorStop, activity, providerConfig, r.events.Emit)
-			}
+			r.monitor.Monitor(ctx, monitorStop, activity, providerConfig, r.events.Emit)
 		}()
 	} else {
 		close(monitorExited)
