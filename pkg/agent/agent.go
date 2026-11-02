@@ -392,7 +392,7 @@ func (a *Agent) compactConversation() {
 }
 
 func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig) {
-	a.runner.MonitorInference(ctx, stopped, activity, cfg)
+	a.runner.monitor.Monitor(ctx, stopped, activity, cfg, a.events.Emit)
 }
 
 // Receive waits for a message from the agent.
