@@ -15,8 +15,8 @@ import (
 // AgentOption applies one configuration change to an Agent and describes it
 // for startup diagnostics.
 type AgentOption interface {
-	fmt.Stringer
 	Apply(*Agent) error
+	String() string
 }
 
 type agentOption struct {
@@ -51,12 +51,24 @@ func (s *agentSpec) ActorType() ActorType {
 	return s.agentType
 }
 
+func (s *agentSpec) SetActorType(actorType ActorType) {
+	s.agentType = actorType
+}
+
 func (s *agentSpec) Context() context.Context {
 	return s.ctx
 }
 
+func (s *agentSpec) SetContext(ctx context.Context) {
+	s.ctx = ctx
+}
+
 func (s *agentSpec) Logger() *slog.Logger {
 	return s.logger
+}
+
+func (s *agentSpec) SetLogger(logger *slog.Logger) {
+	s.logger = logger
 }
 
 func (s *agentSpec) SystemPrompt() string {
@@ -71,12 +83,24 @@ func (s *agentSpec) Skills() tool.SkillInfos {
 	return s.skills
 }
 
+func (s *agentSpec) SetSkills(skills tool.SkillInfos) {
+	s.skills = skills
+}
+
 func (s *agentSpec) FirstMessage() string {
 	return s.firstMsg
 }
 
+func (s *agentSpec) SetFirstMessage(firstMsg string) {
+	s.firstMsg = firstMsg
+}
+
 func (s *agentSpec) StartupDirectory() string {
 	return s.startupDirectory
+}
+
+func (s *agentSpec) SetStartupDirectory(dir string) {
+	s.startupDirectory = dir
 }
 
 func (s *agentSpec) ClearStartupDirectory() {
@@ -85,6 +109,10 @@ func (s *agentSpec) ClearStartupDirectory() {
 
 func (s *agentSpec) DB() *db.DB {
 	return s.db
+}
+
+func (s *agentSpec) SetDB(database *db.DB) {
+	s.db = database
 }
 
 func (s *agentSpec) ComposedSystemPrompt() string {
@@ -196,7 +224,7 @@ func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
 
 func WithActorType(actorType ActorType) AgentOption {
 	return newAgentOption(fmt.Sprintf("set actor type to %s", actorType), func(a *Agent) error {
-		a.spec.agentType = actorType
+		a.spec.SetActorType(actorType)
 		return nil
 	})
 }
@@ -214,14 +242,14 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 
 func WithLogger(logger *slog.Logger) AgentOption {
 	return newAgentOption(fmt.Sprintf("set logger (nil=%t)", logger == nil), func(a *Agent) error {
-		a.spec.logger = logger
+		a.spec.SetLogger(logger)
 		return nil
 	})
 }
 
 func WithSystemPrompt(prompt string) AgentOption {
 	return newAgentOption(fmt.Sprintf("set system prompt (%d chars)", len(prompt)), func(a *Agent) error {
-		a.spec.sysPrompt = prompt
+		a.spec.SetSystemPrompt(prompt)
 		return nil
 	})
 }
@@ -235,21 +263,21 @@ func WithUnfinishedToken(token string) AgentOption {
 
 func WithContext(ctx context.Context) AgentOption {
 	return newAgentOption(fmt.Sprintf("set base context (nil=%t)", ctx == nil), func(a *Agent) error {
-		a.spec.ctx = ctx
+		a.spec.SetContext(ctx)
 		return nil
 	})
 }
 
 func WithFirstMessage(message string) AgentOption {
 	return newAgentOption(fmt.Sprintf("set first message (%d chars)", len(message)), func(a *Agent) error {
-		a.spec.firstMsg = message
+		a.spec.SetFirstMessage(message)
 		return nil
 	})
 }
 
 func WithSkills(skills tool.SkillInfos) AgentOption {
 	return newAgentOption(fmt.Sprintf("set skills (%d skills)", len(skills)), func(a *Agent) error {
-		a.spec.skills = skills
+		a.spec.SetSkills(skills)
 		return nil
 	})
 }
@@ -274,14 +302,14 @@ func WithConversationCompactor(compactor session.ConversationCompactor) AgentOpt
 
 func WithDB(database *db.DB) AgentOption {
 	return newAgentOption(fmt.Sprintf("set database connection (nil=%t)", database == nil), func(a *Agent) error {
-		a.spec.db = database
+		a.spec.SetDB(database)
 		return nil
 	})
 }
 
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return newAgentOption(fmt.Sprintf("set session directory to %q", canonicalDirectory), func(a *Agent) error {
-		a.spec.startupDirectory = canonicalDirectory
+		a.spec.SetStartupDirectory(canonicalDirectory)
 		return nil
 	})
 }
