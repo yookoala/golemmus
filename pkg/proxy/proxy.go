@@ -84,7 +84,8 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 		upstreamProvider := cfg.Providers[key]
 		proxy := &httputil.ReverseProxy{
 			FlushInterval: -1,
-			Director: func(req *http.Request) {
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				req := pr.Out
 				target := *upstream
 				escapedUpstreamPath := target.EscapedPath()
 				upstreamPath := strings.TrimRight(target.Path, "/")
