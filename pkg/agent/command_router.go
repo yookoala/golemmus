@@ -100,25 +100,12 @@ func (r *commandRouter) Dispatch(request *Request) {
 }
 
 func (r *commandRouter) TryRunWorker(fn func()) bool {
-	return r.tryRunWorker(nil, fn, nil)
-}
-
-// tryRunWorker resolves tracked selections only after returning the worker slot.
-func (r *commandRouter) tryRunWorker(onAcquire func(), fn func(), afterRelease func()) bool {
 	select {
 	case <-r.gate.Done():
 		return false
 	case r.commandWorkers <- struct{}{}:
-		if onAcquire != nil {
-			onAcquire()
-		}
 		go func() {
-			defer func() {
-				<-r.commandWorkers
-				if afterRelease != nil {
-					afterRelease()
-				}
-			}()
+			defer func() { <-r.commandWorkers }()
 			fn()
 		}()
 		return true

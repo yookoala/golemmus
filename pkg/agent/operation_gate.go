@@ -201,18 +201,6 @@ func (g *operationGate) ResolveTrackedCommand() {
 	g.operationMu.Unlock()
 }
 
-func (g *operationGate) ResolveTrackedSelection(request *Request) {
-	if request == nil {
-		return
-	}
-	g.operationMu.Lock()
-	if request.modelSelectionTracked {
-		request.modelSelectionTracked = false
-		g.resolveTrackedCommandLocked()
-	}
-	g.operationMu.Unlock()
-}
-
 func (g *operationGate) resolveTrackedCommandLocked() {
 	if g.commandInFlight == 0 {
 		return
