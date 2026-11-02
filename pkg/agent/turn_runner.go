@@ -66,27 +66,27 @@ func (r *turnRunner) RunTurn(req *Request) {
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
 		// Generate on the fly using active configuration
-		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
+		r.modelRegistry.ioLock.RLock()
 		// Setup cancelable context for this generation run
 		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.ctx)
 
 		ctx, l := reqCtx, r.spec.logger
 
-		if providerCfg == nil {
+		if r.modelRegistry.activeProviderCfg == nil {
 			l.Error("Active provider is not configured")
-			unlockRoute()
+			r.modelRegistry.ioLock.RUnlock()
 			finishRequest()
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 			break
 		}
 
-		providerConfig := *providerCfg
+		providerConfig := *r.modelRegistry.activeProviderCfg
 		llm := provider.NewCustomOpenAILLM(
 			providerConfig.APIKey,
 			providerConfig.BaseURL,
-			activeModel,
+			r.modelRegistry.activeModel,
 		)
-		unlockRoute()
+		r.modelRegistry.ioLock.RUnlock()
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 		activity := newInferenceActivity()
 		monitorStop := make(chan struct{})

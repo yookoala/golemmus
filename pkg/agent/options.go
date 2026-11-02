@@ -15,8 +15,8 @@ import (
 // AgentOption applies one configuration change to an Agent and describes it
 // for startup diagnostics.
 type AgentOption interface {
+	fmt.Stringer
 	Apply(*Agent) error
-	String() string
 }
 
 type agentOption struct {
