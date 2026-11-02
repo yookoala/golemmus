@@ -60,6 +60,7 @@ type AgentConfig struct {
 	Skills                tool.SkillInfos
 	Tools                 *tool.Registry
 	ConversationCompactor session.ConversationCompactor
+	TurnMonitor           TurnMonitor
 	EventPublisher        EventPublisher
 	DB                    *db.DB
 	SessionDirectory      string
@@ -69,7 +70,7 @@ type AgentConfig struct {
 // OptionsFromConfig converts a declarative AgentConfig into options in stable
 // field order, omitting values that were not configured.
 func OptionsFromConfig(cfg AgentConfig) []AgentOption {
-	options := make([]AgentOption, 0, 14)
+	options := make([]AgentOption, 0, 15)
 	if cfg.Context != nil {
 		options = append(options, WithContext(cfg.Context))
 	}
@@ -109,6 +110,9 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 	if cfg.TurnMonitorOptions != nil {
 		options = append(options, WithTurnMonitorOptions(*cfg.TurnMonitorOptions))
 	}
+	if cfg.TurnMonitor != nil {
+		options = append(options, WithTurnMonitor(cfg.TurnMonitor))
+	}
 	if cfg.EventPublisher != nil {
 		options = append(options, WithEventPublisher(cfg.EventPublisher))
 	}
@@ -121,6 +125,17 @@ func WithEventPublisher(publisher EventPublisher) AgentOption {
 			return fmt.Errorf("event publisher cannot be nil")
 		}
 		a.events = publisher
+		a.runner.SetEvents(publisher)
+		return nil
+	})
+}
+
+func WithTurnMonitor(monitor TurnMonitor) AgentOption {
+	return newAgentOption(fmt.Sprintf("set custom turn monitor (%T)", monitor), func(a *Agent) error {
+		if monitor == nil {
+			return fmt.Errorf("turn monitor cannot be nil")
+		}
+		a.runner.SetMonitor(monitor)
 		return nil
 	})
 }
@@ -130,7 +145,7 @@ func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
 		if options.IdleWarningAfter <= 0 || options.PingDelayAfterIdle < 0 || options.MinimumPingInterval <= 0 {
 			return fmt.Errorf("invalid turn monitor timing options")
 		}
-		a.monitorOptions = options
+		a.runner.SetMonitorOptions(options)
 		return nil
 	})
 }
@@ -198,6 +213,7 @@ func WithSkills(skills tool.SkillInfos) AgentOption {
 func WithTools(registry *tool.Registry) AgentOption {
 	return newAgentOption(fmt.Sprintf("set custom tool registry (nil=%t)", registry == nil), func(a *Agent) error {
 		a.tools = registry
+		a.runner.SetTools(registry)
 		return nil
 	})
 }
@@ -207,7 +223,7 @@ func WithConversationCompactor(compactor session.ConversationCompactor) AgentOpt
 		if compactor == nil {
 			return fmt.Errorf("conversation compactor cannot be nil")
 		}
-		a.conversationCompactor = compactor
+		a.runner.SetCompactor(compactor)
 		return nil
 	})
 }

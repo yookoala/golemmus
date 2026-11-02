@@ -2,13 +2,9 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,13 +57,8 @@ type Agent struct {
 	// events publishes side effects to observers and preserves legacy delivery.
 	events EventPublisher
 
-	gate           *operationGate
-	monitorOptions TurnMonitorOptions
-	lastPingMu     sync.Mutex
-	lastPingAt     time.Time
-	pingInFlight   atomic.Bool
-
-	conversationCompactor session.ConversationCompactor
+	gate   *operationGate
+	runner *turnRunner
 }
 
 type TurnPhase string
@@ -89,20 +80,6 @@ const (
 	TurnPhaseCanceled            TurnPhase = "canceled"
 	TurnPhaseFailed              TurnPhase = "failed"
 )
-
-type TurnMonitorOptions struct {
-	IdleWarningAfter    time.Duration
-	PingDelayAfterIdle  time.Duration
-	MinimumPingInterval time.Duration
-}
-
-func DefaultTurnMonitorOptions() TurnMonitorOptions {
-	return TurnMonitorOptions{
-		IdleWarningAfter:    10 * time.Second,
-		PingDelayAfterIdle:  0,
-		MinimumPingInterval: 15 * time.Second,
-	}
-}
 
 func (a *Agent) emitEvent(event *Event) {
 	a.events.Emit(event)
@@ -274,7 +251,15 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			ioLock:            new(sync.RWMutex),
 			activeProviderKey: "default",
 		},
-		monitorOptions: DefaultTurnMonitorOptions(),
+	}
+	defaultMonitor := newProviderPingMonitor(DefaultTurnMonitorOptions())
+	a.runner = &turnRunner{
+		spec:           &a.spec,
+		sess:           a.sess,
+		modelRegistry:  a.modelRegistry,
+		gate:           a.gate,
+		monitor:        defaultMonitor,
+		defaultMonitor: defaultMonitor,
 	}
 	a.modelCmd = &modelCommand{
 		a:         a,
@@ -299,6 +284,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.events == nil {
 		a.events = newEventBus(&a.spec, a.gate.Done())
 	}
+	a.runner.SetEvents(a.events)
 
 	// The model registry shares the agent's database reference; the app
 	// config is supplied to it directly by WithAppConfig.
@@ -339,6 +325,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			a.tools = tool.NewRegistry(tool.AllTools()...)
 		}
 	}
+	a.runner.SetTools(a.tools)
 	return
 }
 
@@ -407,540 +394,28 @@ func (a *Agent) appendUserPrompt(content string) {
 // Run starts the agent's main loop, allowing it to interact with the user and
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
-	// The LLM client shouldn't be statically created here anymore,
-	// but created lazily below inside the loop using current configs,
-	// so it can respect SwitchActiveModel.
-
-	// Start fresh only when restoration has not already supplied a history.
 	a.InitializeHistory()
 	go a.runCommandLoop()
-
-	// The main loop for passing user input to the LLM and
-	// pass responses from the LLM to the user.
 	for {
 		select {
 		case <-a.gate.Done():
 			return
-		case i := <-a.chRequests:
+		case req := <-a.chRequests:
 			if !a.gate.BeginOperation() {
 				return
 			}
-			turnID := i.TurnID
-			if turnID == "" {
-				turnID = uuid.NewString()
-			}
-			a.setEventContext(turnID, "")
-			if i.Content == "" {
-				a.gate.FinishOperation()
-				continue
-			}
-
-			a.appendUserPrompt(i.Content)
-
-			recoveryAttempts := 0
-			toolFailureAttempts := 0
-			for {
-				var fullResponse string
-				generationID := uuid.NewString()
-				a.setEventContext(turnID, generationID)
-				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
-
-				// Generate on the fly using active configuration
-				a.modelRegistry.ioLock.RLock()
-				// Setup cancelable context for this generation run
-				reqCtx, finishRequest := a.gate.WithCancelContext(a.spec.ctx)
-
-				ctx, l := reqCtx, a.spec.logger
-
-				if a.modelRegistry.activeProviderCfg == nil {
-					l.Error("Active provider is not configured")
-					a.modelRegistry.ioLock.RUnlock()
-					finishRequest()
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
-					break
-				}
-
-				providerConfig := *a.modelRegistry.activeProviderCfg
-				llm := provider.NewCustomOpenAILLM(
-					providerConfig.APIKey,
-					providerConfig.BaseURL,
-					a.modelRegistry.activeModel,
-				)
-				a.modelRegistry.ioLock.RUnlock()
-				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
-				activity := newInferenceActivity()
-				monitorStop := make(chan struct{})
-				monitorExited := make(chan struct{})
-				go func() {
-					defer close(monitorExited)
-					a.monitorInference(ctx, monitorStop, activity, &providerConfig)
-				}()
-
-				// Call GenerateContent with the streaming function option and tools
-				history, _, _ := a.historySnapshot()
-				completion, err := llm.GenerateContent(ctx, history,
-					llms.WithTools(a.tools.Info()),
-					llms.WithStreamingFunc(
-						func(ctx context.Context, chunk []byte) error {
-							text := string(chunk)
-
-							contentType, _ := ctx.Value(provider.StreamContextKey).(provider.StreamContentType)
-							if contentType == provider.StreamContentTypeText {
-								fullResponse += text
-							}
-							eventType := EventTypeText
-							phase := TurnPhaseStreamingText
-
-							switch contentType {
-							case provider.StreamContentTypeToolCall:
-								eventType = EventTypeToolCallRequest
-								phase = TurnPhaseStreamingToolCall
-							case provider.StreamContentTypeReasoning:
-								eventType = EventTypeReasoning
-								phase = TurnPhaseStreamingReasoning
-							}
-
-							activity.touch()
-							a.emitEvent(&Event{Type: eventType, Content: text, Phase: phase})
-							return nil
-						},
-					),
-				)
-				close(monitorStop)
-				<-monitorExited
-
-				if err != nil {
-					l.Error("Model generation failed", "model", a.modelRegistry.activeModel, "error", err)
-					phase := TurnPhaseFailed
-					content := fmt.Sprintf("[Error: %s]", err)
-					detail := err.Error()
-					if errors.Is(err, context.Canceled) {
-						phase = TurnPhaseCanceled
-						content = "[Turn canceled]"
-						detail = "context canceled"
-						if fullResponse != "" {
-							fullResponse += a.sess.UnfinishedToken()
-							a.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
-						}
-					}
-					generationState := GenerationStateFailed
-					if phase == TurnPhaseCanceled {
-						generationState = GenerationStateCanceled
-					}
-					a.emitEvent(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, GenerationState: generationState, End: true})
-					finishRequest()
-					break // break inner loop, let user try again
-				}
-				if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
-					l.Error("Model returned no choices", "model", a.modelRegistry.activeModel)
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
-					finishRequest()
-					break
-				}
-
-				choice := completion.Choices[0]
-
-				if choice.StopReason == "length" || choice.StopReason == "content_filter" {
-					detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
-					l.Error("Incomplete model response", "model", a.modelRegistry.activeModel, "finish_reason", choice.StopReason)
-					a.emitEvent(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
-					finishRequest()
-					break
-				}
-				if err := a.validateToolCalls(choice); err != nil {
-					recoveryAttempts++
-					l.Error("Invalid model tool call", "model", a.modelRegistry.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
-					detail := fmt.Sprintf("Invalid tool call: %s", err)
-					if recoveryAttempts > 2 {
-						a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
-						finishRequest()
-						break
-					}
-					a.emitEvent(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
-					a.appendHistory(llms.TextParts(llms.ChatMessageTypeHuman,
-						"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
-					finishRequest()
-					continue
-				}
-				a.emitEvent(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
-				assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
-				if choice.Content != "" {
-					assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
-				}
-				for _, call := range choice.ToolCalls {
-					assistant.Parts = append(assistant.Parts, call)
-				}
-				if len(assistant.Parts) > 0 {
-					a.appendHistory(assistant)
-				}
-				if len(choice.ToolCalls) == 0 {
-					a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
-					finishRequest()
-					break
-				}
-				failedTools := false
-				for _, call := range choice.ToolCalls {
-					toolName := call.FunctionCall.Name
-					intent := fmt.Sprintf("Use tool %q", toolName)
-					if registeredTool, ok := a.tools.Get(toolName); ok {
-						intent = registeredTool.Describe(ctx, call.FunctionCall.Arguments)
-					}
-					callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
-					a.emitEvent(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
-					var toolResult string
-					toolErr := ctx.Err()
-					if toolErr == nil {
-						toolResult, toolErr = a.tools.UseWithDiagnostics(ctx, toolName, call.FunctionCall.Arguments)
-					} else {
-						encoded, _ := json.Marshal(map[string]string{"status": "error", "error": "tool skipped: " + toolErr.Error()})
-						toolResult = string(encoded)
-					}
-					if toolErr != nil {
-						failedTools = true
-						l.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
-						outcome := *callEvent
-						outcome.State = ToolCallStateFailed
-						if errors.Is(toolErr, context.Canceled) {
-							outcome.State = ToolCallStateCanceled
-						}
-						outcome.Result = toolResult
-						outcome.Error = toolErr.Error()
-						a.emitEvent(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
-					} else {
-						outcome := *callEvent
-						outcome.State = ToolCallStateSucceeded
-						outcome.Result = toolResult
-						a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &outcome})
-					}
-					a.appendHistory(llms.MessageContent{
-						Role:  llms.ChatMessageTypeTool,
-						Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
-					})
-				}
-				if ctx.Err() != nil {
-					detail := ctx.Err().Error()
-					finishRequest()
-					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn canceled: " + detail + "]", Phase: TurnPhaseCanceled, Detail: detail, End: true})
-					break
-				}
-				finishRequest()
-				if failedTools {
-					toolFailureAttempts++
-				} else {
-					toolFailureAttempts = 0
-				}
-				if toolFailureAttempts >= 3 {
-					detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
-					l.Error("Tool recovery limit reached", "model", a.modelRegistry.activeModel)
-					a.emitEvent(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
-					break
-				}
-				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
-			}
+			a.runner.RunTurn(req)
 			a.gate.FinishOperation()
 		}
 	}
 }
 
 func (a *Agent) compactConversation() {
-	ctx, cleanup := a.gate.WithCancelContext(a.spec.ctx)
-	defer cleanup()
-
-	// Pre-check the compaction anchor so the "Nothing to compact" phases are
-	// decided before any compactor is selected. Session.Compact re-snapshots
-	// the history and guards its rewrite with its own version check.
-	history, lastUserIndex, _ := a.historySnapshot()
-	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
-		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
-		return
-	}
-	_, input, err := session.SegmentConversation(history, lastUserIndex)
-	if err != nil {
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-	if len(input.BeforeLastUser) == 0 && len(input.AfterLastUser) == 0 {
-		a.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize")
-		return
-	}
-
-	a.modelRegistry.ioLock.RLock()
-	compactor := a.conversationCompactor
-	var providerConfig *provider.ProviderConfig
-	model := a.modelRegistry.activeModel
-	useDefaultCompactor := compactor == nil
-	if a.modelRegistry.activeProviderCfg != nil {
-		configCopy := *a.modelRegistry.activeProviderCfg
-		providerConfig = &configCopy
-	}
-	a.modelRegistry.ioLock.RUnlock()
-	if compactor == nil {
-		if providerConfig == nil {
-			err = errors.New("active provider is not configured")
-		} else {
-			compactor = newLLMConversationCompactor(*providerConfig, model)
-		}
-	}
-	if err != nil {
-		a.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
-	}
-
-	activity := newInferenceActivity()
-	progress := func(stage session.CompactionStage) {
-		activity.touch()
-		detail := string(stage)
-		content := "[Compacting recent work]"
-		if stage == session.CompactionStagePriorContext {
-			content = "[Compacting prior context]"
-		}
-		a.emitEvent(&Event{Type: EventTypeOperation, Content: content, Phase: TurnPhaseCompacting, Detail: detail})
-	}
-	monitorStop := make(chan struct{})
-	monitorExited := make(chan struct{})
-	if useDefaultCompactor && providerConfig != nil {
-		go func() {
-			defer close(monitorExited)
-			a.monitorInference(ctx, monitorStop, activity, providerConfig)
-		}()
-	} else {
-		close(monitorExited)
-	}
-	err = a.sess.Compact(ctx, compactor, progress)
-	close(monitorStop)
-	<-monitorExited
-	if err != nil {
-		phase, content := TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]"
-		if errors.Is(err, context.Canceled) {
-			phase, content = TurnPhaseCanceled, "[Compaction canceled]"
-		}
-		a.emitCompactionEnd(phase, content, err.Error())
-		return
-	}
-	a.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
-}
-
-func (a *Agent) emitCompactionEnd(phase TurnPhase, content, detail string) {
-	typeOfEvent := EventTypeOperation
-	if phase == TurnPhaseFailed || phase == TurnPhaseCanceled {
-		typeOfEvent = EventTypeError
-	}
-	a.emitEvent(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
-}
-
-func (a *Agent) validateToolCalls(choice *llms.ContentChoice) error {
-	if len(choice.ToolCalls) == 0 {
-		if choice.StopReason == "tool_calls" || choice.StopReason == "function_call" {
-			return errors.New("provider reported a tool call but supplied no structured calls")
-		}
-		if a.isToolArgumentText(choice.Content) {
-			return errors.New("provider returned tool-shaped arguments as ordinary text, without a structured tool name or call ID")
-		}
-		return nil
-	}
-	ids := make(map[string]bool)
-	for index := range choice.ToolCalls {
-		call := &choice.ToolCalls[index]
-		if strings.TrimSpace(call.ID) == "" || ids[call.ID] {
-			return fmt.Errorf("call %d has a missing or duplicate call ID", index+1)
-		}
-		ids[call.ID] = true
-		if call.Type != "function" || call.FunctionCall == nil || strings.TrimSpace(call.FunctionCall.Name) == "" {
-			return fmt.Errorf("call %q is missing a function name or has an unsupported type", call.ID)
-		}
-		if _, ok := a.tools.Get(call.FunctionCall.Name); !ok {
-			lower := strings.ToLower(call.FunctionCall.Name)
-			if _, ok := a.tools.Get(lower); !ok {
-				return fmt.Errorf("call %q names unknown tool %q", call.ID, call.FunctionCall.Name)
-			}
-			call.FunctionCall.Name = lower
-		}
-		var args map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args); err != nil || args == nil {
-			return fmt.Errorf("call %q (%s) arguments must be a complete JSON object", call.ID, call.FunctionCall.Name)
-		}
-	}
-	return nil
-}
-
-func (a *Agent) isToolArgumentText(content string) bool {
-	var args map[string]json.RawMessage
-	if json.Unmarshal([]byte(content), &args) != nil || len(args) == 0 {
-		return false
-	}
-	for _, info := range a.tools.Info() {
-		encoded, err := json.Marshal(info.Function.Parameters)
-		if err != nil {
-			continue
-		}
-		var schema struct {
-			Properties map[string]json.RawMessage `json:"properties"`
-			Required   []string                   `json:"required"`
-		}
-		if json.Unmarshal(encoded, &schema) != nil || len(schema.Required) == 0 {
-			continue
-		}
-		matches := true
-		for key := range args {
-			if _, ok := schema.Properties[key]; !ok {
-				matches = false
-			}
-		}
-		for _, key := range schema.Required {
-			if _, ok := args[key]; !ok {
-				matches = false
-			}
-		}
-		if matches {
-			return true
-		}
-	}
-	return false
-}
-
-type inferenceActivity struct {
-	mu      sync.Mutex
-	version uint64
-	last    time.Time
-	changed chan struct{}
-}
-
-func newInferenceActivity() *inferenceActivity {
-	return &inferenceActivity{last: time.Now(), changed: make(chan struct{}, 1)}
-}
-
-func (activity *inferenceActivity) touch() {
-	activity.mu.Lock()
-	activity.version++
-	activity.last = time.Now()
-	activity.mu.Unlock()
-	select {
-	case activity.changed <- struct{}{}:
-	default:
-	}
-}
-
-func (activity *inferenceActivity) snapshot() (uint64, time.Time) {
-	activity.mu.Lock()
-	defer activity.mu.Unlock()
-	return activity.version, activity.last
-}
-
-func (activity *inferenceActivity) emitIfUnchanged(version uint64, emit func()) bool {
-	activity.mu.Lock()
-	defer activity.mu.Unlock()
-	if activity.version != version {
-		return false
-	}
-	emit()
-	return true
+	a.runner.CompactConversation()
 }
 
 func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig) {
-	options := a.monitorOptions
-	timer := time.NewTimer(options.IdleWarningAfter)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-stopped:
-			return
-		case <-activity.changed:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(options.IdleWarningAfter)
-		case <-timer.C:
-			if ctx.Err() != nil || channelClosed(stopped) {
-				return
-			}
-			version, lastActivity := activity.snapshot()
-			a.emitEvent(&Event{
-				Type:   EventTypeOperation,
-				Phase:  TurnPhaseNoRecentActivity,
-				Detail: time.Since(lastActivity).Round(time.Second).String(),
-			})
-			if options.PingDelayAfterIdle > 0 {
-				delay := time.NewTimer(options.PingDelayAfterIdle)
-				select {
-				case <-ctx.Done():
-					delay.Stop()
-					return
-				case <-stopped:
-					delay.Stop()
-					return
-				case <-delay.C:
-				}
-			}
-			if !a.reserveProviderPing(time.Now(), options.MinimumPingInterval) {
-				return
-			}
-			a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseCheckingProvider})
-			result := make(chan error, 1)
-			// ProviderType.Ping has no context; built-in clients bound this request with a 10-second timeout.
-			go func() {
-				defer a.pingInFlight.Store(false)
-				result <- a.pingProvider(cfg)
-			}()
-			select {
-			case <-ctx.Done():
-				return
-			case <-stopped:
-				return
-			case pingErr := <-result:
-				if ctx.Err() != nil || channelClosed(stopped) {
-					return
-				}
-				activity.emitIfUnchanged(version, func() {
-					phase := TurnPhaseProviderReachable
-					detail := "provider accepted a new health request"
-					if pingErr != nil {
-						phase, detail = TurnPhaseProviderUnavailable, pingErr.Error()
-					}
-					a.emitEvent(&Event{Type: EventTypeOperation, Phase: phase, Detail: detail})
-				})
-				return
-			}
-		}
-	}
-}
-
-func (a *Agent) reserveProviderPing(now time.Time, minimumInterval time.Duration) bool {
-	if !a.pingInFlight.CompareAndSwap(false, true) {
-		return false
-	}
-	a.lastPingMu.Lock()
-	defer a.lastPingMu.Unlock()
-	if !a.lastPingAt.IsZero() && now.Sub(a.lastPingAt) < minimumInterval {
-		a.pingInFlight.Store(false)
-		return false
-	}
-	a.lastPingAt = now
-	return true
-}
-
-func (a *Agent) pingProvider(cfg *provider.ProviderConfig) error {
-	if cfg == nil {
-		return errors.New("active provider is not configured")
-	}
-	providerType, ok := provider.Index.Get(cfg.Type)
-	if !ok {
-		return fmt.Errorf("provider type %q is not registered", cfg.Type)
-	}
-	return providerType.Ping(cfg)
-}
-
-func channelClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
+	a.runner.MonitorInference(ctx, stopped, activity, cfg)
 }
 
 // Receive waits for a message from the agent.

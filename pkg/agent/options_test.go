@@ -22,6 +22,11 @@ func (testConversationCompactor) Compact(context.Context, session.CompactionInpu
 	return session.CompactionResult{}, nil
 }
 
+type testTurnMonitor struct{}
+
+func (testTurnMonitor) Monitor(context.Context, <-chan struct{}, *inferenceActivity, *provider.ProviderConfig, func(*Event)) {
+}
+
 type testEventPublisher struct{}
 
 func (testEventPublisher) SetContext(string, string)                           {}
@@ -45,6 +50,7 @@ func TestAgentOptionsString(t *testing.T) {
 	}
 	tools := tool.NewRegistry()
 	compactor := testConversationCompactor{}
+	monitor := testTurnMonitor{}
 	eventPublisher := testEventPublisher{}
 	database := &db.DB{}
 	options := []struct {
@@ -66,6 +72,7 @@ func TestAgentOptionsString(t *testing.T) {
 		{WithTools(nil), "set custom tool registry (nil=true)"},
 		{WithTools(tools), "set custom tool registry (nil=false)"},
 		{WithConversationCompactor(compactor), "set conversation compactor (agent.testConversationCompactor)"},
+		{WithTurnMonitor(monitor), "set custom turn monitor (agent.testTurnMonitor)"},
 		{WithEventPublisher(eventPublisher), "set custom event publisher (agent.testEventPublisher)"},
 		{WithDB(nil), "set database connection (nil=true)"},
 		{WithDB(database), "set database connection (nil=false)"},
@@ -96,6 +103,7 @@ func TestAgentOptionsApply(t *testing.T) {
 	tools := tool.NewRegistry()
 	database := &db.DB{}
 	compactor := testConversationCompactor{}
+	monitor := testTurnMonitor{}
 	eventPublisher := testEventPublisher{}
 	monitorOptions := TurnMonitorOptions{IdleWarningAfter: time.Second, PingDelayAfterIdle: 2 * time.Second, MinimumPingInterval: 3 * time.Second}
 	options := []AgentOption{
@@ -110,6 +118,7 @@ func TestAgentOptionsApply(t *testing.T) {
 		WithSkills(skills),
 		WithTools(tools),
 		WithConversationCompactor(compactor),
+		WithTurnMonitor(monitor),
 		WithEventPublisher(eventPublisher),
 		WithDB(database),
 		WithSessionDirectory("/tmp/sessions"),
@@ -121,7 +130,7 @@ func TestAgentOptionsApply(t *testing.T) {
 		}
 	}
 
-	if a.monitorOptions != monitorOptions || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.conversationCompactor != compactor || a.events != eventPublisher || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
+	if a.runner.defaultMonitor.options != monitorOptions || a.runner.monitor != monitor || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.runner.compactor != compactor || a.events != eventPublisher || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
 		t.Fatal("one or more options did not configure the agent")
 	}
 	if state := a.modelRegistry.ActiveModelState(); state.ProviderKey != "primary" || state.ModelID != "model-a" {
@@ -138,6 +147,10 @@ func TestAgentOptionsValidateOnApply(t *testing.T) {
 	if err := invalidCompactor.Apply(NewAgent()); err == nil || err.Error() != "conversation compactor cannot be nil" {
 		t.Fatalf("nil compactor Apply() error = %v", err)
 	}
+	invalidCustomMonitor := WithTurnMonitor(nil)
+	if err := invalidCustomMonitor.Apply(NewAgent()); err == nil || err.Error() != "turn monitor cannot be nil" {
+		t.Fatalf("nil monitor Apply() error = %v", err)
+	}
 	invalidEventPublisher := WithEventPublisher(nil)
 	if err := invalidEventPublisher.Apply(NewAgent()); err == nil || err.Error() != "event publisher cannot be nil" {
 		t.Fatalf("nil event publisher Apply() error = %v", err)
@@ -147,6 +160,7 @@ func TestAgentOptionsValidateOnApply(t *testing.T) {
 func TestOptionsFromConfig(t *testing.T) {
 	apiKey := strings.Join([]string{"test", "key"}, "-")
 	eventPublisher := testEventPublisher{}
+	monitor := testTurnMonitor{}
 	configOptions := OptionsFromConfig(AgentConfig{
 		Context:          context.Background(),
 		ActorType:        ActorTypeAgent,
@@ -162,6 +176,7 @@ func TestOptionsFromConfig(t *testing.T) {
 			IdleWarningAfter: time.Second, PingDelayAfterIdle: time.Second, MinimumPingInterval: time.Second,
 		},
 		EventPublisher: eventPublisher,
+		TurnMonitor:    monitor,
 	})
 	wantDescriptions := []string{
 		"set base context (nil=false)",
@@ -175,6 +190,7 @@ func TestOptionsFromConfig(t *testing.T) {
 		"set database connection (nil=false)",
 		"set session directory to \"/tmp/configured-sessions\"",
 		"set turn monitor options (idle=1s, delay=1s, minPing=1s)",
+		"set custom turn monitor (agent.testTurnMonitor)",
 		"set custom event publisher (agent.testEventPublisher)",
 	}
 	if len(configOptions) != len(wantDescriptions) {
@@ -190,7 +206,7 @@ func TestOptionsFromConfig(t *testing.T) {
 	}
 
 	a := NewAgent(configOptions...)
-	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent || a.events != eventPublisher {
+	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent || a.events != eventPublisher || a.runner.monitor != monitor {
 		t.Fatal("OptionsFromConfig options did not configure agent")
 	}
 }
