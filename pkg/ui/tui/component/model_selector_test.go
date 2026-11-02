@@ -28,7 +28,7 @@ func (m *mockReadline) Readline() (string, error) {
 func (m *mockReadline) Close() error { return nil }
 
 func TestSelectModelUIReturnsSameCommandContinuation(t *testing.T) {
-	continuation := []byte(`{"version":1,"command":"model","correlation":"c1","state":{"items":[1]}}`)
+	continuation := []byte(`{"version":1,"command":"models","correlation":"c1","state":{"items":[1]}}`)
 	selection := &agent.SelectionRequest{
 		Name:         agent.CommandModel,
 		CommandID:    "c1",

@@ -8,7 +8,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// modelCommand implements the /model command: discovery, selection ordering,
+// modelCommand implements the /models command: discovery, selection ordering,
 // deferred switching. It plugs into Agent's generic operation gate.
 type modelCommand struct {
 	a          *Agent
@@ -98,7 +98,7 @@ func (mc *modelCommand) Handle(request *Request) {
 			return
 		}
 		if len(command.Arguments) != 0 && len(command.Arguments) != 2 {
-			a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /model [provider model]")
+			a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /models [provider model]")
 			return
 		}
 		if len(command.Arguments) == 2 {

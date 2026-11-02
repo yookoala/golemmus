@@ -28,15 +28,17 @@ func TestParseUserInput(t *testing.T) {
 		wantText    string
 		wantCommand *UserCommand
 		wantErr     bool
+		wantErrMsg  string
 	}{
-		{name: "ordinary text", input: "hello /model", wantText: "hello /model"},
+		{name: "ordinary text", input: "hello /models", wantText: "hello /models"},
 		{name: "preserves prompt whitespace", input: "  hello  ", wantText: "  hello  "},
-		{name: "model command", input: "  /model  ", wantCommand: &UserCommand{Name: CommandModel}},
-		{name: "model arguments", input: "/model local model-a", wantCommand: &UserCommand{Name: CommandModel, Arguments: []string{"local", "model-a"}}},
+		{name: "model command", input: "  /models  ", wantCommand: &UserCommand{Name: CommandModel}},
+		{name: "model arguments", input: "/models local model-a", wantCommand: &UserCommand{Name: CommandModel, Arguments: []string{"local", "model-a"}}},
 		{name: "compact command", input: "/compact", wantCommand: &UserCommand{Name: CommandCompact}},
-		{name: "escaped command", input: "  //model  ", wantText: "  /model  "},
+		{name: "escaped command", input: "  //models  ", wantText: "  /models  "},
 		{name: "unknown command", input: "/unknown", wantErr: true},
-		{name: "invalid model arguments", input: "/model local", wantErr: true},
+		{name: "legacy model command is unknown", input: "/model", wantErr: true, wantErrMsg: `unknown command "/model"`},
+		{name: "invalid model arguments", input: "/models local", wantErr: true, wantErrMsg: "usage: /models [provider model]"},
 		{name: "compact rejects arguments", input: "/compact now", wantErr: true},
 	}
 	for _, test := range tests {
@@ -46,12 +48,28 @@ func TestParseUserInput(t *testing.T) {
 				t.Fatalf("ParseUserInput error = %v, wantErr %t", err, test.wantErr)
 			}
 			if err != nil {
+				if test.wantErrMsg != "" && err.Error() != test.wantErrMsg {
+					t.Fatalf("ParseUserInput error = %q, want %q", err, test.wantErrMsg)
+				}
 				return
 			}
 			if got.Text != test.wantText || !reflect.DeepEqual(got.Command, test.wantCommand) {
 				t.Fatalf("ParseUserInput = %#v, want text %q command %#v", got, test.wantText, test.wantCommand)
 			}
 		})
+	}
+}
+
+func TestModelCommandRejectsInvalidArgumentCountWithPluralUsage(t *testing.T) {
+	a := newCommandTestAgent()
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	a.handleUserCommand(&Request{ID: "invalid-model-arguments", Command: &UserCommand{
+		Name: CommandModel, Arguments: []string{"local"},
+	}})
+	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
+	if event.Command.Status != CommandStatusRejected || event.Command.Code != "invalid_arguments" || event.Command.Message != "usage: /models [provider model]" {
+		t.Fatalf("invalid model argument response = %+v", event.Command)
 	}
 }
 

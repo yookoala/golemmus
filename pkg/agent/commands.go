@@ -9,7 +9,7 @@ import (
 type CommandName string
 
 const (
-	CommandModel    CommandName = "model"
+	CommandModel    CommandName = "models"
 	CommandCompact  CommandName = "compact"
 	CommandSessions CommandName = "sessions"
 )
@@ -117,7 +117,7 @@ func ParseUserInput(input string) (ParsedUserInput, error) {
 		if len(fields) == 3 {
 			parsed.Arguments = append(parsed.Arguments, fields[1:]...)
 		} else if len(fields) != 1 {
-			return ParsedUserInput{}, fmt.Errorf("usage: /model [provider model]")
+			return ParsedUserInput{}, fmt.Errorf("usage: /models [provider model]")
 		}
 	case CommandCompact:
 		if len(fields) != 1 {
