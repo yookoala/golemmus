@@ -19,6 +19,14 @@ type modelCommand struct {
 	results    map[uint64]modelSelectionCompletion
 }
 
+func newModelCommand(a *Agent) *modelCommand {
+	return &modelCommand{
+		a:         a,
+		nextOrder: 1,
+		results:   make(map[uint64]modelSelectionCompletion),
+	}
+}
+
 type pendingModelSwitch struct {
 	RequestID string
 	Model     ModelInfo

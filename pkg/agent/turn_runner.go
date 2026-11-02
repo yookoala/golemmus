@@ -25,6 +25,18 @@ type turnRunner struct {
 	compactor     session.ConversationCompactor
 }
 
+func newTurnRunner(spec *agentSpec, sess *session.Session, modelRegistry *modelRegistry, gate *operationGate, monitor TurnMonitor) *turnRunner {
+	return &turnRunner{
+		spec:          spec,
+		sess:          sess,
+		modelRegistry: modelRegistry,
+		gate:          gate,
+		monitor:       monitor,
+	}
+}
+
+func (r *turnRunner) Monitor() TurnMonitor { return r.monitor }
+
 func (r *turnRunner) SetMonitor(monitor TurnMonitor) { r.monitor = monitor }
 
 func (r *turnRunner) SetMonitorOptions(options TurnMonitorOptions) {
@@ -33,11 +45,19 @@ func (r *turnRunner) SetMonitorOptions(options TurnMonitorOptions) {
 	}
 }
 
+func (r *turnRunner) Compactor() session.ConversationCompactor { return r.compactor }
+
 func (r *turnRunner) SetCompactor(compactor session.ConversationCompactor) { r.compactor = compactor }
 
 func (r *turnRunner) SetTools(tools *tool.Registry) { r.tools = tools }
 
 func (r *turnRunner) SetEvents(events EventPublisher) { r.events = events }
+
+func (r *turnRunner) MonitorInference(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig) {
+	if r.monitor != nil {
+		r.monitor.Monitor(ctx, stopped, activity, cfg, r.events.Emit)
+	}
+}
 
 func (r *turnRunner) RunTurn(req *Request) {
 	turnID := req.TurnID
@@ -60,35 +80,34 @@ func (r *turnRunner) RunTurn(req *Request) {
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
 		// Generate on the fly using active configuration
-		r.modelRegistry.ioLock.RLock()
+		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
 		// Setup cancelable context for this generation run
-		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.ctx)
+		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
 
-		ctx, l := reqCtx, r.spec.logger
+		ctx, l := reqCtx, r.spec.Logger()
 
-		if r.modelRegistry.activeProviderCfg == nil {
+		if providerCfg == nil {
 			l.Error("Active provider is not configured")
-			r.modelRegistry.ioLock.RUnlock()
+			unlockRoute()
 			finishRequest()
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 			break
 		}
 
-		providerConfig := *r.modelRegistry.activeProviderCfg
-		activeModel := r.modelRegistry.activeModel
+		providerConfig := *providerCfg
 		llm := provider.NewCustomOpenAILLM(
 			providerConfig.APIKey,
 			providerConfig.BaseURL,
 			activeModel,
 		)
-		r.modelRegistry.ioLock.RUnlock()
+		unlockRoute()
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 		activity := newInferenceActivity()
 		monitorStop := make(chan struct{})
 		monitorExited := make(chan struct{})
 		go func() {
 			defer close(monitorExited)
-			r.monitor.Monitor(ctx, monitorStop, activity, &providerConfig, r.events.Emit)
+			r.MonitorInference(ctx, monitorStop, activity, &providerConfig)
 		}()
 
 		// Call GenerateContent with the streaming function option and tools
@@ -255,7 +274,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 }
 
 func (r *turnRunner) CompactConversation() {
-	ctx, cleanup := r.gate.WithCancelContext(r.spec.ctx)
+	ctx, cleanup := r.gate.WithCancelContext(r.spec.Context())
 	defer cleanup()
 
 	// Pre-check the compaction anchor so the "Nothing to compact" phases are
@@ -307,7 +326,7 @@ func (r *turnRunner) CompactConversation() {
 	if useDefaultCompactor && providerConfig != nil {
 		go func() {
 			defer close(monitorExited)
-			r.monitor.Monitor(ctx, monitorStop, activity, providerConfig, r.events.Emit)
+			r.MonitorInference(ctx, monitorStop, activity, providerConfig)
 		}()
 	} else {
 		close(monitorExited)

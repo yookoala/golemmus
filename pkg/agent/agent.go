@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -219,38 +218,25 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		spec:       agentSpec{id: uuid.New(), logger: slog.Default(), sysPrompt: "You are a helpful assistant."},
-		sess:       session.NewSession(slog.Default(), "[UNFINISHED]"),
-		chRequests: make(chan *Request),
-		gate:       newOperationGate(),
-		modelRegistry: &modelRegistry{
-			ioLock:            new(sync.RWMutex),
-			activeProviderKey: "default",
-		},
+		spec:          newAgentSpec(),
+		sess:          session.NewSession(slog.Default(), "[UNFINISHED]"),
+		chRequests:    make(chan *Request),
+		gate:          newOperationGate(),
+		modelRegistry: newModelRegistry(),
 	}
-	a.runner = &turnRunner{
-		spec:          &a.spec,
-		sess:          a.sess,
-		modelRegistry: a.modelRegistry,
-		gate:          a.gate,
-		monitor:       newProviderPingMonitor(DefaultTurnMonitorOptions()),
-	}
-	modelCmd := &modelCommand{
-		a:         a,
-		nextOrder: 1,
-		results:   make(map[uint64]modelSelectionCompletion),
-	}
+	a.runner = newTurnRunner(&a.spec, a.sess, a.modelRegistry, a.gate, newProviderPingMonitor(DefaultTurnMonitorOptions()))
+	modelCmd := newModelCommand(a)
 	a.commands = newCommandRouter(a.gate, modelCmd)
-	a.commands.Register(modelCmd, &sessionsCommand{a: a}, &compactCommand{a: a})
+	a.commands.Register(modelCmd, newSessionsCommand(a), newCompactCommand(a))
 
 	// Apply the provided configurations to the agent.
 	for _, opt := range opts {
 		if opt == nil {
 			continue
 		}
-		slog.Debug("apply agent option", "id", a.spec.id, "option", opt.String())
+		slog.Debug("apply agent option", "id", a.spec.ID(), "option", opt.String())
 		if err := opt.Apply(a); err != nil {
-			logger := a.spec.logger
+			logger := a.spec.Logger()
 			if logger == nil {
 				logger = slog.Default()
 			}
@@ -265,39 +251,39 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 
 	// The model registry shares the agent's database reference; the app
 	// config is supplied to it directly by WithAppConfig.
-	a.modelRegistry.SetDB(a.spec.db)
+	a.modelRegistry.SetDB(a.spec.DB())
 
 	// Ensure some of the fields exists for agent to proper function.
-	if a.spec.ctx == nil {
-		a.spec.ctx = context.Background()
+	if a.spec.Context() == nil {
+		a.spec.SetContext(context.Background())
 	}
-	if a.spec.logger == nil {
-		a.spec.logger = slog.Default()
+	if a.spec.Logger() == nil {
+		a.spec.SetLogger(slog.Default())
 	}
-	a.sess.SetLogger(a.spec.logger)
-	if a.spec.db != nil {
-		directory := a.spec.startupDirectory
+	a.sess.SetLogger(a.spec.Logger())
+	if a.spec.DB() != nil {
+		directory := a.spec.StartupDirectory()
 		if directory == "" {
 			resolved, err := db.CanonicalDirectory(".")
 			if err != nil {
-				a.spec.logger.Error("Failed to resolve session directory", "error", err)
+				a.spec.Logger().Error("Failed to resolve session directory", "error", err)
 			} else {
 				directory = resolved
 			}
 		}
 		if directory != "" {
-			manager, err := session.New(a.spec.db, directory, a.spec.logger)
+			manager, err := session.New(a.spec.DB(), directory, a.spec.Logger())
 			if err != nil {
-				a.spec.logger.Error("Failed to configure session manager", "error", err)
+				a.spec.Logger().Error("Failed to configure session manager", "error", err)
 			} else {
 				a.manager = manager
 			}
 		}
 	}
-	a.spec.startupDirectory = ""
+	a.spec.ClearStartupDirectory()
 	if a.tools == nil {
-		if a.spec.skills != nil {
-			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.spec.skills)...)
+		if a.spec.Skills() != nil {
+			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.spec.Skills())...)
 		} else {
 			a.tools = tool.NewRegistry(tool.AllTools()...)
 		}
@@ -309,7 +295,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 // SetSystemPrompt sets the system prompt for the agent, which is used to
 // guide the behavior of the LLM for the agent.
 func (a *Agent) SetSystemPrompt(prompt string) {
-	a.spec.sysPrompt = prompt
+	a.spec.SetSystemPrompt(prompt)
 }
 
 // ListAllModels queries all active providers and groups models into a single list
@@ -391,8 +377,8 @@ func (a *Agent) compactConversation() {
 	a.runner.CompactConversation()
 }
 
-func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig) {
-	a.runner.monitor.Monitor(ctx, stopped, activity, cfg, a.events.Emit)
+func (a *Agent) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig) {
+	a.runner.MonitorInference(ctx, stopped, activity, cfg)
 }
 
 // Receive waits for a message from the agent.

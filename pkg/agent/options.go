@@ -43,6 +43,14 @@ type agentSpec struct {
 	db               *db.DB
 }
 
+func newAgentSpec() agentSpec {
+	return agentSpec{
+		id:        uuid.New(),
+		logger:    slog.Default(),
+		sysPrompt: "You are a helpful assistant.",
+	}
+}
+
 func (s *agentSpec) ID() uuid.UUID {
 	return s.id
 }

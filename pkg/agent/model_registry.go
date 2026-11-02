@@ -22,6 +22,19 @@ type modelRegistry struct {
 	activeModel       string
 }
 
+func newModelRegistry() *modelRegistry {
+	return &modelRegistry{
+		ioLock:            new(sync.RWMutex),
+		activeProviderKey: "default",
+	}
+}
+
+func (r *modelRegistry) AppConfig() *config.Config {
+	r.ioLock.RLock()
+	defer r.ioLock.RUnlock()
+	return r.appConfig
+}
+
 func (r *modelRegistry) ConfigureApp(appConfig *config.Config) {
 	r.ioLock.Lock()
 	defer r.ioLock.Unlock()

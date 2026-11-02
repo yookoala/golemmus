@@ -14,7 +14,7 @@ import (
 // TurnMonitor watches an in-flight LLM generation or compaction and emits
 // diagnostic phases when the stream goes idle.
 type TurnMonitor interface {
-	Monitor(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig, emit func(*Event))
+	Monitor(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig, emit func(*Event))
 }
 
 type TurnMonitorOptions struct {
@@ -54,7 +54,7 @@ func (monitor *providerPingMonitor) monitorOptions() TurnMonitorOptions {
 	return monitor.options
 }
 
-func (monitor *providerPingMonitor) Monitor(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig, emit func(*Event)) {
+func (monitor *providerPingMonitor) Monitor(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig, emit func(*Event)) {
 	options := monitor.monitorOptions()
 	timer := time.NewTimer(options.IdleWarningAfter)
 	defer timer.Stop()
@@ -152,18 +152,41 @@ func (monitor *providerPingMonitor) pingProvider(cfg *provider.ProviderConfig) e
 	return providerType.Ping(cfg)
 }
 
-type inferenceActivity struct {
+// InferenceActivity tracks stream progress during an active generation or compaction.
+type InferenceActivity struct {
 	mu      sync.Mutex
 	version uint64
 	last    time.Time
 	changed chan struct{}
 }
 
-func newInferenceActivity() *inferenceActivity {
-	return &inferenceActivity{last: time.Now(), changed: make(chan struct{}, 1)}
+type inferenceActivity = InferenceActivity
+
+func NewInferenceActivity() *InferenceActivity {
+	return &InferenceActivity{last: time.Now(), changed: make(chan struct{}, 1)}
 }
 
-func (activity *inferenceActivity) touch() {
+func newInferenceActivity() *InferenceActivity {
+	return NewInferenceActivity()
+}
+
+func (activity *InferenceActivity) Touch() {
+	activity.touch()
+}
+
+func (activity *InferenceActivity) Changed() <-chan struct{} {
+	return activity.changed
+}
+
+func (activity *InferenceActivity) Snapshot() (uint64, time.Time) {
+	return activity.snapshot()
+}
+
+func (activity *InferenceActivity) EmitIfUnchanged(version uint64, emit func()) bool {
+	return activity.emitIfUnchanged(version, emit)
+}
+
+func (activity *InferenceActivity) touch() {
 	activity.mu.Lock()
 	activity.version++
 	activity.last = time.Now()

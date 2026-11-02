@@ -34,6 +34,10 @@ func (r *commandRouter) SetEvents(events EventPublisher) {
 	r.events = events
 }
 
+func (r *commandRouter) Events() EventPublisher {
+	return r.events
+}
+
 func (r *commandRouter) Register(handlers ...CommandHandler) {
 	for _, handler := range handlers {
 		r.handlers[handler.Name()] = handler
