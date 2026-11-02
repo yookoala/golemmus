@@ -10,52 +10,42 @@ import (
 	"github.com/yookoala/golemmus/pkg/session"
 )
 
+type sessionsCommand struct {
+	a *Agent
+}
+
+func (c *sessionsCommand) Name() CommandName { return CommandSessions }
+
+func (c *sessionsCommand) Handle(request *Request) {
+	c.handleSessionsCommand(request)
+}
+
+type compactCommand struct {
+	a *Agent
+}
+
+func (c *compactCommand) Name() CommandName { return CommandCompact }
+
+func (c *compactCommand) Handle(request *Request) {
+	c.handleCompactCommand(request)
+}
+
 func (a *Agent) runCommandLoop() {
-	for {
-		select {
-		case <-a.gate.Done():
-			return
-		case request := <-a.chCommands:
-			a.handleUserCommand(request)
-		}
-	}
+	a.commands.RunLoop()
 }
 
 func (a *Agent) handleUserCommand(request *Request) {
-	if request == nil || request.Command == nil {
-		a.emitCommandEvent(request, CommandStatusRejected, "invalid_request", "user command payload is missing")
-		return
-	}
-	if request.ID == "" {
-		request.ID = uuid.NewString()
-	}
-	if request.modelSelectionTracked {
-		defer func() {
-			if !request.modelSelectionAsync {
-				a.modelCmd.resolveSelection(request)
-			}
-		}()
-	}
-	command := request.Command
-	switch command.Name {
-	case CommandCompact:
-		a.handleCompactCommand(request)
-	case CommandModel:
-		a.modelCmd.handle(request)
-	case CommandSessions:
-		a.handleSessionsCommand(request)
-	default:
-		a.emitCommandEvent(request, CommandStatusRejected, "unknown_command", fmt.Sprintf("unknown command %q", command.Name))
-	}
+	a.commands.Dispatch(request)
 }
 
-func (a *Agent) handleSessionsCommand(request *Request) {
+func (c *sessionsCommand) handleSessionsCommand(request *Request) {
+	a := c.a
 	if len(request.Command.Arguments) != 0 {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /sessions")
 		return
 	}
 	if len(request.Command.Continuation) != 0 {
-		a.finishSessionsSelection(request)
+		c.finishSessionsSelection(request)
 		return
 	}
 	if request.Command.Result != nil {
@@ -98,7 +88,8 @@ func (a *Agent) handleSessionsCommand(request *Request) {
 	a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "session_manager", CommandID: request.ID, Title: "Conversation sessions", Options: options, Continuation: continuation, Cancellable: true}})
 }
 
-func (a *Agent) finishSessionsSelection(request *Request) {
+func (c *sessionsCommand) finishSessionsSelection(request *Request) {
+	a := c.a
 	command := request.Command
 	if command.Result == nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session continuation requires a result")
@@ -217,7 +208,8 @@ func (a *Agent) prepareSessionRestore(id string) (*session.SessionRestoreHandoff
 	return handoff, err
 }
 
-func (a *Agent) handleCompactCommand(request *Request) {
+func (c *compactCommand) handleCompactCommand(request *Request) {
+	a := c.a
 	command := request.Command
 	if len(command.Arguments) != 0 || len(command.Continuation) != 0 || command.Result != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /compact")
