@@ -124,13 +124,19 @@ func TestAgentOptionsApply(t *testing.T) {
 		WithSessionDirectory("/tmp/sessions"),
 	}
 	a := NewAgent()
+	if err := WithTurnMonitorOptions(monitorOptions).Apply(a); err != nil {
+		t.Fatalf("Apply(turn monitor options): %v", err)
+	}
+	if pm, ok := a.runner.monitor.(*providerPingMonitor); !ok || pm.options != monitorOptions {
+		t.Fatalf("default monitor options = %#v, want %#v", a.runner.monitor, monitorOptions)
+	}
 	for _, option := range options {
 		if err := option.Apply(a); err != nil {
 			t.Fatalf("Apply(%q): %v", option, err)
 		}
 	}
 
-	if a.runner.defaultMonitor.options != monitorOptions || a.runner.monitor != monitor || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.runner.compactor != compactor || a.events != eventPublisher || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
+	if a.runner.monitor != monitor || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.runner.compactor != compactor || a.events != eventPublisher || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
 		t.Fatal("one or more options did not configure the agent")
 	}
 	if state := a.modelRegistry.ActiveModelState(); state.ProviderKey != "primary" || state.ModelID != "model-a" {

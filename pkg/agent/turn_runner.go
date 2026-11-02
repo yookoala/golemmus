@@ -15,21 +15,22 @@ import (
 )
 
 type turnRunner struct {
-	spec           *agentSpec
-	sess           *session.Session
-	modelRegistry  *modelRegistry
-	tools          *tool.Registry
-	events         EventPublisher
-	gate           *operationGate
-	monitor        TurnMonitor
-	defaultMonitor *providerPingMonitor
-	compactor      session.ConversationCompactor
+	spec          *agentSpec
+	sess          *session.Session
+	modelRegistry *modelRegistry
+	tools         *tool.Registry
+	events        EventPublisher
+	gate          *operationGate
+	monitor       TurnMonitor
+	compactor     session.ConversationCompactor
 }
 
 func (r *turnRunner) SetMonitor(monitor TurnMonitor) { r.monitor = monitor }
 
 func (r *turnRunner) SetMonitorOptions(options TurnMonitorOptions) {
-	r.defaultMonitor.SetOptions(options)
+	if pm, ok := r.monitor.(*providerPingMonitor); ok {
+		pm.SetOptions(options)
+	}
 }
 
 func (r *turnRunner) SetCompactor(compactor session.ConversationCompactor) { r.compactor = compactor }

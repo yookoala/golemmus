@@ -228,14 +228,12 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			activeProviderKey: "default",
 		},
 	}
-	defaultMonitor := newProviderPingMonitor(DefaultTurnMonitorOptions())
 	a.runner = &turnRunner{
-		spec:           &a.spec,
-		sess:           a.sess,
-		modelRegistry:  a.modelRegistry,
-		gate:           a.gate,
-		monitor:        defaultMonitor,
-		defaultMonitor: defaultMonitor,
+		spec:          &a.spec,
+		sess:          a.sess,
+		modelRegistry: a.modelRegistry,
+		gate:          a.gate,
+		monitor:       newProviderPingMonitor(DefaultTurnMonitorOptions()),
 	}
 	modelCmd := &modelCommand{
 		a:         a,

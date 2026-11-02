@@ -99,8 +99,8 @@ func (r *commandRouter) Dispatch(request *Request) {
 	handler.Handle(request)
 }
 
-func (r *commandRouter) TryRunWorker(onAcquire func(), fn func()) bool {
-	return r.tryRunWorker(onAcquire, fn, nil)
+func (r *commandRouter) TryRunWorker(fn func()) bool {
+	return r.tryRunWorker(nil, fn, nil)
 }
 
 // tryRunWorker resolves tracked selections only after returning the worker slot.
