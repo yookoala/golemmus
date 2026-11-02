@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 
 	sasha "github.com/sashabaranov/go-openai"
@@ -20,6 +21,112 @@ import (
 type CustomOpenAILLM struct {
 	client *sasha.Client
 	model  string
+}
+
+type openAIModelsResponse struct {
+	Data []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+}
+
+type openAIModelResponse struct {
+	ID      string `json:"id"`
+	OwnedBy string `json:"owned_by"`
+}
+
+// OpenAIPing verifies that the OpenAI-compatible provider is reachable.
+func OpenAIPing(c *http.Client, p *ProviderConfig) error {
+	if p == nil || p.BaseURL == "" {
+		return fmt.Errorf("no base URL provided for OpenAI provider")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/v1/models", trimProviderV1BaseURL(p.BaseURL)), nil)
+	if err != nil {
+		return fmt.Errorf("failed to create OpenAI health request: %w", err)
+	}
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to ping OpenAI provider: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("OpenAI health check returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// OpenAIGetModelIds returns the non-empty model IDs available from an OpenAI-compatible provider.
+func OpenAIGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
+	if p == nil || p.BaseURL == "" {
+		return nil, fmt.Errorf("no base URL provided for OpenAI provider")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/v1/models", trimProviderV1BaseURL(p.BaseURL)), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request for OpenAI models: %w", err)
+	}
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query OpenAI models: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status code from OpenAI models: %d", resp.StatusCode)
+	}
+
+	var modelsResponse openAIModelsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&modelsResponse); err != nil {
+		return nil, fmt.Errorf("failed to decode OpenAI models response: %w", err)
+	}
+
+	models := make([]string, 0, len(modelsResponse.Data))
+	for _, model := range modelsResponse.Data {
+		if model.ID != "" {
+			models = append(models, model.ID)
+		}
+	}
+	return models, nil
+}
+
+// OpenAIGetModelInfo retrieves metadata for a model from an OpenAI-compatible provider.
+func OpenAIGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error) {
+	if p == nil || p.BaseURL == "" {
+		return nil, fmt.Errorf("no base URL provided for OpenAI provider")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/v1/models/%s", trimProviderV1BaseURL(p.BaseURL), model), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create OpenAI model info request: %w", err)
+	}
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query OpenAI model info: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status code from OpenAI model info: %d", resp.StatusCode)
+	}
+
+	var modelResponse openAIModelResponse
+	if err := json.NewDecoder(resp.Body).Decode(&modelResponse); err != nil {
+		return nil, fmt.Errorf("failed to decode OpenAI model info response: %w", err)
+	}
+	return &ProviderModelInfo{
+		Id:         modelResponse.ID,
+		Attributes: map[string]interface{}{"owned_by": modelResponse.OwnedBy},
+	}, nil
 }
 
 // NewCustomOpenAILLM creates a new instance of CustomOpenAILLM with the provided API key, base URL, and model name.
