@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -40,7 +41,7 @@ func TestProvidersSanitizesAndRewritesURLs(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.DefaultProvider != "openai" || got.Providers["openai"].BaseURL != "http://proxy.example:8090/providers/openai/v1" || got.Providers["ollama"].BaseURL != "http://proxy.example:8090/providers/ollama" {
+	if got.DefaultProvider != "openai" || got.Providers["openai"].BaseURL != "http://proxy.example:8090/providers/openai/v1" || got.Providers["ollama"].BaseURL != "http://proxy.example:8090/providers/ollama/v1" {
 		t.Fatalf("providers response = %+v", got)
 	}
 	if got.Providers["openai"].APIKey != "" || got.Providers["ollama"].APIKey != "" || strings.Contains(response.Body.String(), "upstream-secret") || strings.Contains(response.Body.String(), "ollama-secret") {
@@ -51,6 +52,11 @@ func TestProvidersSanitizesAndRewritesURLs(t *testing.T) {
 func TestNewHandlerValidatesProviderURLs(t *testing.T) {
 	if _, err := NewHandler(nil); err == nil {
 		t.Fatal("NewHandler(nil) succeeded")
+	}
+	for _, key := range []string{"", ".", "..", " \t"} {
+		if _, err := NewHandler(&config.Config{Providers: map[string]provider.ProviderConfig{key: {BaseURL: "http://example.com"}}}); err == nil {
+			t.Errorf("NewHandler accepted provider key %q", key)
+		}
 	}
 	for _, baseURL := range []string{"", "/relative", "ftp://example.com", "http:///missing-host"} {
 		if _, err := NewHandler(&config.Config{Providers: map[string]provider.ProviderConfig{"broken": {BaseURL: baseURL}}}); err == nil {
@@ -327,7 +333,7 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 
 			cfg, server := discoverProvider(t, "v1", provider.ProviderConfig{Type: "strata", BaseURL: upstream.URL + basePath})
 			defer server.Close()
-			if got, want := cfg.Providers["v1"].BaseURL, "/providers/v1"+basePath; !strings.HasSuffix(got, want) {
+			if got, want := cfg.Providers["v1"].BaseURL, "/providers/v1/v1"; !strings.HasSuffix(got, want) {
 				t.Fatalf("discovered strata URL = %q, want %s suffix", got, want)
 			}
 			strata := cfg.Providers["v1"]
@@ -344,38 +350,75 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 		})
 	}
 
-	t.Run("lmstudio key v1", func(t *testing.T) {
-		var requests []string
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requests = append(requests, r.Method+" "+r.URL.Path)
-			switch r.URL.Path {
-			case "/api/v1/models":
-				fmt.Fprint(w, `{"models":[{"key":"lm-model","max_context_length":8192,"publisher":"test","architecture":"transformer"}]}`)
-			case "/api/v1/models/load":
-				w.WriteHeader(http.StatusOK)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer upstream.Close()
+	for _, basePath := range []string{"", "/v1"} {
+		t.Run("lmstudio key v1 upstream "+basePath, func(t *testing.T) {
+			var requests []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				switch r.URL.Path {
+				case "/v1/models":
+					fmt.Fprint(w, `{"data":[{"id":"lm-model"}]}`)
+				case "/api/v1/models":
+					fmt.Fprint(w, `{"models":[{"key":"lm-model","max_context_length":8192,"publisher":"test","architecture":"transformer"}]}`)
+				case "/v1/models/fallback-model":
+					fmt.Fprint(w, `{"id":"fallback-model","owned_by":"test"}`)
+				case "/api/v1/models/load", "/api/v1/models/unload":
+					w.WriteHeader(http.StatusOK)
+				case "/v1/chat/completions":
+					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"complete"},"finish_reason":"stop"}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer upstream.Close()
 
-		cfg, server := discoverProvider(t, "v1", provider.ProviderConfig{Type: "lmstudio", BaseURL: upstream.URL})
-		defer server.Close()
-		if got := cfg.Providers["v1"].BaseURL; !strings.HasSuffix(got, "/providers/v1") {
-			t.Fatalf("discovered lmstudio URL = %q, want /providers/v1 suffix", got)
-		}
-		lmstudio := cfg.Providers["v1"]
-		info, err := provider.LmStudioGetModelInfo(server.Client(), &lmstudio, "lm-model")
-		if err != nil || info.Id != "lm-model" || info.ContextSize != 8192 {
-			t.Fatalf("LmStudioGetModelInfo = %+v, %v", info, err)
-		}
-		if err := provider.LmStudioLoadModel(server.Client(), &lmstudio, "lm-model"); err != nil {
-			t.Fatalf("LmStudioLoadModel: %v", err)
-		}
-		if strings.Join(requests, ",") != "GET /api/v1/models,POST /api/v1/models/load" {
-			t.Fatalf("upstream requests = %v", requests)
-		}
-	})
+			cfg, server := discoverProvider(t, "v1", provider.ProviderConfig{Type: "lmstudio", BaseURL: upstream.URL + basePath})
+			defer server.Close()
+			if got := cfg.Providers["v1"].BaseURL; !strings.HasSuffix(got, "/providers/v1/v1") {
+				t.Fatalf("discovered lmstudio URL = %q, want /providers/v1/v1 suffix", got)
+			}
+			lmstudio := cfg.Providers["v1"]
+			if err := provider.LmStudioPing(server.Client(), &lmstudio); err != nil {
+				t.Fatalf("LmStudioPing: %v", err)
+			}
+			models, err := provider.LmStudioGetModelIds(server.Client(), &lmstudio)
+			if err != nil || len(models) != 1 || models[0] != "lm-model" {
+				t.Fatalf("LmStudioGetModelIds = %v, %v", models, err)
+			}
+			info, err := provider.LmStudioGetModelInfo(server.Client(), &lmstudio, "lm-model")
+			if err != nil || info.Id != "lm-model" || info.ContextSize != 8192 {
+				t.Fatalf("LmStudioGetModelInfo = %+v, %v", info, err)
+			}
+			fallbackInfo, err := provider.LmStudioGetModelInfo(server.Client(), &lmstudio, "fallback-model")
+			if err != nil || fallbackInfo.Id != "fallback-model" {
+				t.Fatalf("LmStudioGetModelInfo fallback = %+v, %v", fallbackInfo, err)
+			}
+			if err := provider.LmStudioLoadModel(server.Client(), &lmstudio, "lm-model"); err != nil {
+				t.Fatalf("LmStudioLoadModel: %v", err)
+			}
+			if err := provider.LmStudioUnloadModel(server.Client(), &lmstudio, "lm-model"); err != nil {
+				t.Fatalf("LmStudioUnloadModel: %v", err)
+			}
+			llm := provider.NewCustomOpenAILLM(lmstudio.APIKey, lmstudio.BaseURL, "test-model")
+			response, err := llm.GenerateContent(context.Background(), nil)
+			if err != nil || response == nil || len(response.Choices) != 1 || response.Choices[0].Content != "complete" {
+				t.Fatalf("CustomOpenAILLM response = %+v, %v", response, err)
+			}
+			wantRequests := []string{
+				"GET /v1/models",
+				"GET /v1/models",
+				"GET /api/v1/models",
+				"GET /api/v1/models",
+				"GET /v1/models/fallback-model",
+				"POST /api/v1/models/load",
+				"POST /api/v1/models/unload",
+				"POST /v1/chat/completions",
+			}
+			if strings.Join(requests, ",") != strings.Join(wantRequests, ",") {
+				t.Fatalf("upstream requests = %v, want %v", requests, wantRequests)
+			}
+		})
+	}
 
 	t.Run("escaped provider key and path", func(t *testing.T) {
 		var escapedPaths []string
@@ -444,7 +487,7 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 								fmt.Fprint(w, `{"models":[{"name":"ollama-model"}]}`)
 							case "/api/show":
 								fmt.Fprint(w, `{"details":{},"model_info":{}}`)
-							case basePath + "/chat/completions":
+							case "/v1/chat/completions":
 								fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"complete"},"finish_reason":"stop"}]}`)
 							default:
 								w.WriteHeader(http.StatusOK)
@@ -457,7 +500,7 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 							fmt.Fprint(w, `{"data":[{"id":"llama-model"}]}`)
 						case "/props":
 							fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":8192},"model_path":"llama-model.gguf","total_slots":1}`)
-						case basePath + "/chat/completions":
+						case "/v1/chat/completions":
 							fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"complete"},"finish_reason":"stop"}]}`)
 						default:
 							w.WriteHeader(http.StatusOK)
@@ -468,6 +511,10 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 					cfg, server := discoverProvider(t, key, provider.ProviderConfig{Type: providerType, BaseURL: upstream.URL + basePath})
 					defer server.Close()
 					prov := cfg.Providers[key]
+					wantBaseURLSuffix := "/providers/" + url.PathEscape(key) + "/v1"
+					if !strings.HasSuffix(prov.BaseURL, wantBaseURLSuffix) {
+						t.Fatalf("discovered %s URL = %q, want %s suffix", providerType, prov.BaseURL, wantBaseURLSuffix)
+					}
 
 					if providerType == "ollama" {
 						if err := provider.OllamaPing(server.Client(), &prov); err != nil {
@@ -513,14 +560,14 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 							"POST /api/show",
 							"POST /api/generate",
 							"POST /api/generate",
-							"POST " + basePath + "/chat/completions",
+							"POST /v1/chat/completions",
 						}
 					} else {
 						wantRequests = []string{
 							"GET /health",
 							"GET /v1/models",
 							"GET /props",
-							"POST " + basePath + "/chat/completions",
+							"POST /v1/chat/completions",
 						}
 					}
 					if strings.Join(requests, ",") != strings.Join(wantRequests, ",") {
