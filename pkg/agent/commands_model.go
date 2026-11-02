@@ -64,10 +64,16 @@ func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 }
 
 func (mc *modelCommand) resolveSelection(request *Request) {
-	if request == nil || !request.modelSelectionTracked {
+	if request == nil {
+		return
+	}
+	mc.mu.Lock()
+	if !request.modelSelectionTracked {
+		mc.mu.Unlock()
 		return
 	}
 	request.modelSelectionTracked = false
+	mc.mu.Unlock()
 	mc.a.gate.ResolveTrackedCommand()
 }
 
@@ -159,13 +165,14 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "unknown_option", "selected model option is not available")
 		return
 	}
-	if request.modelSelectionTracked {
-		request.modelSelectionAsync = true
-	}
+	done := make(chan struct{})
 	if a.commands.TryRunWorker(func() {
-		if request.modelSelectionTracked {
-			defer mc.resolveSelection(request)
-		}
+		defer func() {
+			if request.modelSelectionTracked {
+				mc.resolveSelection(request)
+			}
+		}()
+		<-done
 		if a.gate.IsShuttingDown() {
 			return
 		}
@@ -177,10 +184,11 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		}
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "model_unavailable", "selected model is no longer available")
 	}) {
+		if request.modelSelectionTracked {
+			request.modelSelectionAsync = true
+		}
+		close(done)
 		return
-	}
-	if request.modelSelectionTracked {
-		request.modelSelectionAsync = false
 	}
 	if !a.gate.IsShuttingDown() {
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "busy", "model selection validation is busy; try again shortly")
@@ -298,7 +306,7 @@ func (mc *modelCommand) completeModelSelection(request *Request, model *ModelInf
 func (mc *modelCommand) queueModelSwitch(requestID string, model ModelInfo) {
 	a := mc.a
 	pending := &pendingModelSwitch{RequestID: requestID, Model: model}
-	outcome, previousKey := a.gate.QueueOrRunAction(pending, func() { mc.applyModelSwitch(pending) })
+	outcome, previousKey := a.gate.ScheduleOrDefer(pending, func() { mc.applyModelSwitch(pending) })
 	switch outcome {
 	case ScheduleShutdown:
 		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")
