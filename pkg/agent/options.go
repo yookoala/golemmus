@@ -43,6 +43,50 @@ type agentSpec struct {
 	db               *db.DB
 }
 
+func (s *agentSpec) ID() uuid.UUID {
+	return s.id
+}
+
+func (s *agentSpec) ActorType() ActorType {
+	return s.agentType
+}
+
+func (s *agentSpec) Context() context.Context {
+	return s.ctx
+}
+
+func (s *agentSpec) Logger() *slog.Logger {
+	return s.logger
+}
+
+func (s *agentSpec) SystemPrompt() string {
+	return s.sysPrompt
+}
+
+func (s *agentSpec) SetSystemPrompt(prompt string) {
+	s.sysPrompt = prompt
+}
+
+func (s *agentSpec) Skills() tool.SkillInfos {
+	return s.skills
+}
+
+func (s *agentSpec) FirstMessage() string {
+	return s.firstMsg
+}
+
+func (s *agentSpec) StartupDirectory() string {
+	return s.startupDirectory
+}
+
+func (s *agentSpec) ClearStartupDirectory() {
+	s.startupDirectory = ""
+}
+
+func (s *agentSpec) DB() *db.DB {
+	return s.db
+}
+
 func (s *agentSpec) ComposedSystemPrompt() string {
 	return fmt.Sprintf("%s\n\n%s", s.sysPrompt, s.skills)
 }

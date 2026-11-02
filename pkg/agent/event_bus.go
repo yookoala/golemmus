@@ -43,10 +43,8 @@ type eventBus struct {
 
 func newEventBus(spec *agentSpec, done <-chan int) *eventBus {
 	return &eventBus{
-		actorID: spec.id,
-		actorType: func() ActorType {
-			return spec.agentType
-		},
+		actorID:          spec.ID(),
+		actorType:        spec.ActorType,
 		done:             done,
 		chEvents:         make(chan *Event, 128),
 		eventSubscribers: make(map[uint64]*eventSubscriber),
