@@ -1375,6 +1375,45 @@ func TestBasicStateModelAgentStateEventUpdatesSidebar(t *testing.T) {
 	}
 }
 
+func TestBasicStateModelAgentsSelectionSubmitsWithoutAction(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	continuation := json.RawMessage(`{"version":1,"command":"agents","correlation":"agents-1","state":{"interaction":"agent_selection","names":["default","planner"]}}`)
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+		Name: agent.CommandAgents, Status: agent.CommandStatusAccepted, Code: "selection_required", Message: "choose an agent",
+	}}})
+	model = updated.(BasicStateModel)
+	if len(model.OutputBox.Transcript.Snapshot().Items) != 0 {
+		t.Fatal("agent-selection acknowledgement was projected into the conversation transcript")
+	}
+	selection := &agent.SelectionRequest{
+		Name: agent.CommandAgents, Interaction: "agent_selection", CommandID: "agents-1", Title: "Select agent",
+		Options:      []agent.SelectionOption{{ID: "planner", Label: "planner", Description: "Planner"}},
+		Continuation: continuation, Cancellable: true,
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: selection}})
+	model = updated.(BasicStateModel)
+	updated, cmd := model.Update(component.ModelSelectorSelectedMsg{OptionID: "planner"})
+	model = updated.(BasicStateModel)
+	if cmd == nil || model.ModelSelectorVisible {
+		t.Fatal("agent selection should close the selector and return a command")
+	}
+	if batch, ok := cmd().(tea.BatchMsg); ok {
+		for _, command := range batch {
+			if command != nil {
+				command()
+			}
+		}
+	}
+	if len(client.requests) != 1 || client.requests[0].Command == nil || client.requests[0].Command.Result == nil {
+		t.Fatalf("expected one agent selection continuation request, got %#v", client.requests)
+	}
+	if client.requests[0].Command.Result.OptionID != "planner" || client.requests[0].Command.Result.Action != "" {
+		t.Fatalf("agent selection result = %+v, want OptionID=planner Action=\"\"", client.requests[0].Command.Result)
+	}
+}
+
 func TestPromptHistoryNavigationAndDraftRestoration(t *testing.T) {
 	model := NewBasicStateModel()
 	model.PromptHistory = []db.PromptHistory{{ID: 2, Content: "newest"}, {ID: 1, Content: "older"}}

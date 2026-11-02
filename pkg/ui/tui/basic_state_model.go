@@ -291,8 +291,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
-		action := "resume"
-		if m.Selection.Interaction == "confirm_delete" {
+		action := ""
+		switch m.Selection.Interaction {
+		case "session_manager":
+			action = "resume"
+		case "confirm_delete":
 			action = "confirm_delete"
 		}
 		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID, Action: action})
