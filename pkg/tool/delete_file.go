@@ -52,7 +52,6 @@ func (t *DeleteFile) Describe(ctx context.Context, input string) string {
 
 // Use executes the delete_file tool.
 func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err
@@ -61,6 +60,9 @@ func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
 	target, ok := args["path"].(string)
 	if !ok || target == "" {
 		return "", ErrorResponse{Message: "missing or invalid 'path' argument"}
+	}
+	if err := CheckPathPermission(ctx, "delete_file", target); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
 	}
 
 	err = os.RemoveAll(target)

@@ -70,6 +70,9 @@ func (t *GitCmd) Use(ctx context.Context, input string) (any, error) {
 			strArgs = append(strArgs, str)
 		}
 	}
+	if err := CheckCommandPermission(ctx, "git", strings.Join(strArgs, " ")); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
+	}
 	cmd := exec.CommandContext(ctx, "git", strArgs...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

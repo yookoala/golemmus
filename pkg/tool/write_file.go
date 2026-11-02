@@ -87,7 +87,6 @@ func (t *WriteFile) Describe(ctx context.Context, input string) string {
 
 // Use executes the write_file tool.
 func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err
@@ -101,6 +100,9 @@ func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 	content, ok := args["content"].(string)
 	if !ok {
 		return "", ErrorResponse{Message: "missing 'content' argument"}
+	}
+	if err := CheckPathPermission(ctx, "write_file", filename); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
 	}
 
 	var info os.FileInfo

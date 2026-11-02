@@ -70,6 +70,31 @@ func (t *FindCmd) Use(ctx context.Context, input string) (any, error) {
 			strArgs = append(strArgs, str)
 		}
 	}
+	paths := findStartingPaths(strArgs)
+	for _, path := range paths {
+		if err := CheckPathPermission(ctx, "find", path); err != nil {
+			return "", ErrorResponse{Message: err.Error()}
+		}
+	}
+	for i, arg := range strArgs {
+		switch arg {
+		case "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls":
+			for _, path := range paths {
+				if err := CheckPathPermission(ctx, "delete_file", path); err != nil {
+					return "", ErrorResponse{Message: err.Error()}
+				}
+			}
+			if (arg == "-fprint" || arg == "-fprint0" || arg == "-fprintf" || arg == "-fls") && i+1 < len(strArgs) {
+				outputPath := strArgs[i+1]
+				if arg == "-fprintf" {
+					outputPath = strArgs[i+1]
+				}
+				if err := CheckPathPermission(ctx, "write_file", outputPath); err != nil {
+					return "", ErrorResponse{Message: err.Error()}
+				}
+			}
+		}
+	}
 
 	cmd := exec.CommandContext(ctx, "find", strArgs...)
 	var stdout, stderr bytes.Buffer
@@ -80,4 +105,18 @@ func (t *FindCmd) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: fmt.Sprintf("error: %v", err), Stdout: stdout.String(), Stderr: stderr.String()}
 	}
 	return SuccessResponse{Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+func findStartingPaths(args []string) []string {
+	var paths []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") || arg == "(" || arg == "!" {
+			break
+		}
+		paths = append(paths, arg)
+	}
+	if len(paths) == 0 {
+		return []string{"."}
+	}
+	return paths
 }

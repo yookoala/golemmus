@@ -163,6 +163,17 @@ func (r *Registry) Info() []llms.Tool {
 	return ToLLMSTools(r.Tools())
 }
 
+// InfoForContext returns tool schemas visible under the context's security rules.
+func (r *Registry) InfoForContext(ctx context.Context) []llms.Tool {
+	var result []llms.Tool
+	for name, t := range r.tools {
+		if CanUseTool(ctx, name) {
+			result = append(result, t.Info())
+		}
+	}
+	return result
+}
+
 // Use executes the registered tool by name with the given input string.
 func (r *Registry) Use(ctx context.Context, name string, input string) (string, error) {
 	output, err := r.UseWithDiagnostics(ctx, name, input)
@@ -178,6 +189,10 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 	t, ok := r.tools[name]
 	if !ok {
 		err := fmt.Errorf("Unknown tool: %s", name)
+		return formatErrorResponse(err), err
+	}
+	if !CanUseTool(ctx, name) {
+		err := fmt.Errorf("agent is not permitted to use tool %q", name)
 		return formatErrorResponse(err), err
 	}
 	output, err := t.Use(ctx, input)

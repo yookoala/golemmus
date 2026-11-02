@@ -56,7 +56,6 @@ func (t *AppendFile) Describe(ctx context.Context, input string) string {
 
 // Use executes the append_file tool.
 func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err
@@ -69,6 +68,9 @@ func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	text, ok := args["text"].(string)
 	if !ok {
 		return "", ErrorResponse{Message: "missing 'text' argument"}
+	}
+	if err := CheckPathPermission(ctx, "append_file", filename); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
 	}
 
 	if err = os.MkdirAll(path.Dir(filename), 0755); err != nil {
