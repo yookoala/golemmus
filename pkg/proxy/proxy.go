@@ -51,7 +51,7 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 			for key, p := range cfg.Providers {
 				p.APIKey = ""
 				suffix := ""
-				if strings.HasSuffix(strings.TrimRight(upstreams[key].Path, "/"), "/v1") {
+				if p.Type == "strata" || strings.HasSuffix(strings.TrimRight(upstreams[key].Path, "/"), "/v1") {
 					suffix = "/v1"
 				}
 				p.BaseURL = fmt.Sprintf("%s/providers/%s%s", proxyBase, url.PathEscape(key), suffix)
@@ -76,25 +76,47 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 			http.NotFound(w, r)
 			return
 		}
+		escapedRemainder := strings.Join(parts[2:], "/")
+		remainder, err := url.PathUnescape(escapedRemainder)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
 		upstreamProvider := cfg.Providers[key]
 		proxy := &httputil.ReverseProxy{
 			FlushInterval: -1,
 			Director: func(req *http.Request) {
 				target := *upstream
+				escapedUpstreamPath := target.EscapedPath()
 				upstreamPath := strings.TrimRight(target.Path, "/")
+				escapedUpstreamPath = strings.TrimRight(escapedUpstreamPath, "/")
 				if strings.HasSuffix(upstreamPath, "/v1") {
 					upstreamPath = strings.TrimSuffix(upstreamPath, "/v1")
+					escapedUpstreamPath = strings.TrimSuffix(escapedUpstreamPath, "/v1")
 				}
-				remainder, _ := url.PathUnescape(strings.Join(parts[2:], "/"))
 				if remainder == "" {
 					target.Path = upstreamPath
 					if target.Path == "" {
 						target.Path = "/"
 					}
+					if upstream.RawPath != "" {
+						target.RawPath = escapedUpstreamPath
+					} else {
+						target.RawPath = ""
+					}
 				} else {
 					target.Path = "/" + strings.TrimLeft(path.Join(upstreamPath, remainder), "/")
+					escapedTargetPath := "/" + strings.TrimLeft(path.Join(escapedUpstreamPath, escapedRemainder), "/")
+					if upstream.RawPath != "" || strings.Contains(escapedRemainder, "%") {
+						if unescapedTargetPath, unescapeErr := url.PathUnescape(escapedTargetPath); unescapeErr == nil && unescapedTargetPath == target.Path {
+							target.RawPath = escapedTargetPath
+						} else {
+							target.RawPath = ""
+						}
+					} else {
+						target.RawPath = ""
+					}
 				}
-				target.RawPath = ""
 				target.RawQuery = req.URL.RawQuery
 				target.Fragment = ""
 				req.URL = &target
