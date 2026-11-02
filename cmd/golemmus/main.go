@@ -382,18 +382,15 @@ func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Con
 
 	ctx := context.Background()
 
-	opts := []agent.AgentOption{
-		agent.WithContext(ctx),
-		agent.WithActorType(agent.ActorTypeAgent),
-		agent.WithAppConfig(cfg), // Attach the global config to agent state
-		agent.WithLogger(l),
-		agent.WithSkills(skills),
-		agent.WithSessionDirectory(directory),
-	}
-
-	if database != nil {
-		opts = append(opts, agent.WithDB(database))
-	}
+	opts := agent.OptionsFromConfig(agent.AgentConfig{
+		Context:          ctx,
+		ActorType:        agent.ActorTypeAgent,
+		AppConfig:        cfg,
+		Logger:           l,
+		Skills:           skills,
+		DB:               database,
+		SessionDirectory: directory,
+	})
 
 	// Create a new agent with the provided configuration and logger
 	a := agent.NewAgent(opts...)
