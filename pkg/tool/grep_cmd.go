@@ -70,6 +70,11 @@ func (t *GrepCmd) Use(ctx context.Context, input string) (any, error) {
 			strArgs = append(strArgs, str)
 		}
 	}
+	for _, path := range grepPathOperands(strArgs) {
+		if err := CheckPathPermission(ctx, "grep", path); err != nil {
+			return "", ErrorResponse{Message: err.Error()}
+		}
+	}
 	cmd := exec.CommandContext(ctx, "grep", strArgs...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -79,4 +84,41 @@ func (t *GrepCmd) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: fmt.Sprintf("error: %v", err), Stdout: stdout.String(), Stderr: stderr.String()}
 	}
 	return SuccessResponse{Stdout: stdout.String(), Stderr: stderr.String()}, nil
+}
+
+func grepPathOperands(args []string) []string {
+	var paths []string
+	hasPattern := false
+	options := true
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if options && arg == "--" {
+			options = false
+			continue
+		}
+		if options && (arg == "-e" || arg == "--regexp" || arg == "-f" || arg == "--file") {
+			if i+1 < len(args) {
+				i++
+				if arg == "-f" || arg == "--file" {
+					paths = append(paths, args[i])
+				}
+				if arg == "-e" || arg == "--regexp" {
+					hasPattern = true
+				}
+			}
+			continue
+		}
+		if options && strings.HasPrefix(arg, "-") && arg != "-" {
+			continue
+		}
+		if !hasPattern {
+			hasPattern = true
+			continue
+		}
+		paths = append(paths, arg)
+	}
+	if len(paths) == 0 {
+		return []string{"."}
+	}
+	return paths
 }

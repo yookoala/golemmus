@@ -48,10 +48,12 @@ func (t *ListSkills) Describe(ctx context.Context, input string) string {
 
 // Use executes the list_skills tool.
 func (t *ListSkills) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	_, err := parseArgs(input)
 	if err != nil {
 		return "", err
+	}
+	if err := CheckCommandPermission(ctx, "list_skills", "*"); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
 	}
 
 	skills := t.Skills

@@ -67,7 +67,6 @@ func (t *ReadFile) Describe(ctx context.Context, input string) string {
 
 // Use executes the read tool.
 func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err
@@ -76,6 +75,9 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	filename, ok := args["filename"].(string)
 	if !ok || filename == "" {
 		return "", ErrorResponse{Message: "missing or invalid 'filename' argument"}
+	}
+	if err := CheckPathPermission(ctx, "read", filename); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
 	}
 	startLine, endLine := 1, 0
 	for _, bound := range []struct {

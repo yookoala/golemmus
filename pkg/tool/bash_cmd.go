@@ -62,6 +62,9 @@ func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 	if !ok || command == "" {
 		return "", ErrorResponse{Message: "missing or invalid 'command' argument"}
 	}
+	if err := CheckCommandPermission(ctx, "bash", command); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
+	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

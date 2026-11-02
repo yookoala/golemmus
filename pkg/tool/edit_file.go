@@ -65,6 +65,9 @@ func (t *EditFile) Use(ctx context.Context, input string) (any, error) {
 	if !ok {
 		return "", ErrorResponse{Message: "missing or invalid 'new_text' argument"}
 	}
+	if err := CheckPathPermission(ctx, "edit_file", filename); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
+	}
 	if err := editFile(ctx, filename, oldText, newText); err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error editing file: %s", err)}
 	}

@@ -1,0 +1,179 @@
+package tool_test
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/tool"
+)
+
+type securityTestTool struct{ name string }
+
+func (t securityTestTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{Name: t.name}}
+}
+func (securityTestTool) Use(context.Context, string) (any, error) { return "used", nil }
+func (securityTestTool) Describe(context.Context, string) string  { return "test" }
+
+func TestSecurityContextRules(t *testing.T) {
+	dir := t.TempDir()
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		WorkDir: dir,
+		Rules: []tool.PermissionRule{
+			{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "read", Resource: "docs/**", Effect: tool.EffectAllow},
+			{Action: "git", Resource: "log*", Effect: tool.EffectAllow},
+		},
+	})
+
+	if got := tool.SecurityContextFrom(ctx); got == nil || got.WorkDir != dir {
+		t.Fatalf("SecurityContextFrom() = %#v", got)
+	}
+	for _, test := range []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"allowed nested path", filepath.Join(dir, "docs", "nested", "plan.md"), true},
+		{"denied path", filepath.Join(dir, "src", "main.go"), false},
+		{"traversal", filepath.Join(dir, "docs", "..", "secret"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := tool.CheckPathPermission(ctx, "read", test.path)
+			if (err == nil) != test.want {
+				t.Fatalf("CheckPathPermission() error = %v, want allowed %v", err, test.want)
+			}
+		})
+	}
+	if err := tool.CheckCommandPermission(ctx, "git", "  log   --oneline "); err != nil {
+		t.Fatalf("allowed git log: %v", err)
+	}
+	if err := tool.CheckCommandPermission(ctx, "git", "push origin main"); err == nil {
+		t.Fatal("git push was allowed")
+	}
+	commandCtx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{Rules: []tool.PermissionRule{
+		{Action: "git", Resource: "*", Effect: tool.EffectDeny},
+		{Action: "git", Resource: "show*", Effect: tool.EffectAllow},
+	}})
+	if err := tool.CheckCommandPermission(commandCtx, "git", "show HEAD:src/main.go"); err != nil {
+		t.Fatalf("wildcard command with slash: %v", err)
+	}
+}
+
+func TestCheckPathPermissionBlocksSymlinkEscape(t *testing.T) {
+	workDir := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(workDir, "outside")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		WorkDir: workDir,
+		Rules:   []tool.PermissionRule{{Action: "read", Resource: "**", Effect: tool.EffectAllow}},
+	})
+	if err := tool.CheckPathPermission(ctx, "read", filepath.Join(link, "secret.txt")); err == nil {
+		t.Fatal("symlink escape was allowed")
+	}
+}
+
+func TestRegistryFiltersAndRejectsDisallowedTools(t *testing.T) {
+	registry := tool.NewRegistry(securityTestTool{"read"}, securityTestTool{"bash"})
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		Rules: []tool.PermissionRule{
+			{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+		},
+	})
+	infos := registry.InfoForContext(ctx)
+	if len(infos) != 1 || infos[0].Function.Name != "read" {
+		t.Fatalf("InfoForContext() = %#v; want read only", infos)
+	}
+	if _, err := registry.UseWithDiagnostics(ctx, "bash", `{}`); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("disallowed tool error = %v", err)
+	}
+}
+
+func TestFileToolsEnforcePathPermissions(t *testing.T) {
+	workDir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		WorkDir: workDir,
+		Rules:   []tool.PermissionRule{{Action: "read", Resource: "**", Effect: tool.EffectAllow}},
+	})
+	if _, err := tool.NewReadFile().Use(ctx, `{"filename":`+quoteJSON(outside)+`}`); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("outside read error = %v", err)
+	}
+	writePath := filepath.Join(workDir, "blocked.txt")
+	if _, err := tool.NewWriteFile().Use(ctx, `{"filename":`+quoteJSON(writePath)+`,"content":"no"}`); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("write without permission error = %v", err)
+	}
+	if _, err := os.Stat(writePath); !os.IsNotExist(err) {
+		t.Fatalf("blocked write created file, stat error = %v", err)
+	}
+}
+
+func TestGitAndFindToolsEnforceSubcommandPermissions(t *testing.T) {
+	workDir := t.TempDir()
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		WorkDir: workDir,
+		Rules: []tool.PermissionRule{
+			{Action: "git", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "git", Resource: "log*", Effect: tool.EffectAllow},
+			{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+		},
+	})
+	if _, err := tool.NewGitCmd().Use(ctx, `{"args":["push"]}`); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("git push error = %v", err)
+	}
+	if _, err := tool.NewFindCmd().Use(ctx, `{"args":[`+quoteJSON(workDir)+`,"-delete"]}`); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("find -delete error = %v", err)
+	}
+}
+
+func TestToolsEnforceSecurityContextBeforeExecution(t *testing.T) {
+	workDir := t.TempDir()
+	path := filepath.Join(workDir, "target.txt")
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		WorkDir: workDir,
+		Rules:   []tool.PermissionRule{{Action: "*", Resource: "*", Effect: tool.EffectDeny}},
+	})
+	tests := []struct {
+		name  string
+		tool  tool.Tool
+		input string
+	}{
+		{"read", tool.NewReadFile(), `{"filename":` + quoteJSON(path) + `}`},
+		{"write_file", tool.NewWriteFile(), `{"filename":` + quoteJSON(path) + `,"content":"x"}`},
+		{"edit_file", tool.NewEditFile(), `{"filename":` + quoteJSON(path) + `,"old_text":"x","new_text":"y"}`},
+		{"append_file", tool.NewAppendFile(), `{"filename":` + quoteJSON(path) + `,"text":"x"}`},
+		{"delete_file", tool.NewDeleteFile(), `{"path":` + quoteJSON(path) + `}`},
+		{"glob_search", tool.NewGlobSearch(), `{"pattern":` + quoteJSON(filepath.Join(workDir, "*.txt")) + `}`},
+		{"grep", tool.NewGrepCmd(), `{"args":["needle",` + quoteJSON(path) + `]}`},
+		{"find", tool.NewFindCmd(), `{"args":[` + quoteJSON(workDir) + `,"-name","*.txt"]}`},
+		{"git", tool.NewGitCmd(), `{"args":["status"]}`},
+		{"bash", tool.NewBashCmd(), `{"command":":"}`},
+		{"skill", tool.NewSkill(), `{"name":"testing"}`},
+		{"list_skills", tool.NewListSkills(), `{}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := test.tool.Use(ctx, test.input); err == nil || !strings.Contains(err.Error(), "not permitted") {
+				t.Fatalf("Use() error = %v", err)
+			}
+		})
+	}
+}
+
+func quoteJSON(s string) string {
+	encoded, _ := json.Marshal(s)
+	return string(encoded)
+}

@@ -52,7 +52,6 @@ func (t *GlobSearch) Describe(ctx context.Context, input string) string {
 
 // Use executes the glob_search tool.
 func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err
@@ -62,16 +61,25 @@ func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 	if !ok || pattern == "" {
 		return "", ErrorResponse{Message: "missing or invalid 'pattern' argument"}
 	}
+	if err := CheckPathPermission(ctx, "glob_search", filepath.Dir(pattern)); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
+	}
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error searching files: %s", err)}
 	}
-	if len(matches) == 0 {
+	var permitted []string
+	for _, match := range matches {
+		if CheckPathPermission(ctx, "glob_search", match) == nil {
+			permitted = append(permitted, match)
+		}
+	}
+	if len(permitted) == 0 {
 		return "", ErrorResponse{Message: fmt.Sprintf("no files matched the pattern: %s", pattern)}
 	}
 
 	res := ""
-	for _, match := range matches {
+	for _, match := range permitted {
 		res += match + "\n"
 	}
 	return res, nil

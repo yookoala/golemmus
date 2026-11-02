@@ -57,7 +57,6 @@ func (t *Skill) Describe(ctx context.Context, input string) string {
 
 // Use executes the skill tool.
 func (t *Skill) Use(ctx context.Context, input string) (any, error) {
-	_ = ctx
 	args, err := parseArgs(input)
 	if err != nil {
 		return "", err
@@ -66,6 +65,9 @@ func (t *Skill) Use(ctx context.Context, input string) (any, error) {
 	name, ok := args["name"].(string)
 	if !ok || name == "" {
 		return "", ErrorResponse{Message: "missing or invalid 'name' argument"}
+	}
+	if err := CheckCommandPermission(ctx, "skill", name); err != nil {
+		return "", ErrorResponse{Message: err.Error()}
 	}
 
 	skills := t.Skills
