@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -172,6 +173,7 @@ type Event struct {
 	Command           *CommandEvent
 	Selection         *SelectionRequest
 	ModelState        *ModelState
+	AgentState        *AgentState
 	Session           *db.ConversationSession
 	SessionLeaseToken string
 	SessionHandoff    *session.SessionRestoreHandoff
@@ -227,7 +229,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a.runner = newTurnRunner(&a.spec, a.sess, a.modelRegistry, a.gate, newProviderPingMonitor(DefaultTurnMonitorOptions()))
 	modelCmd := newModelCommand(a)
 	a.commands = newCommandRouter(a.gate, modelCmd)
-	a.commands.Register(modelCmd, newSessionsCommand(a), newCompactCommand(a))
+	a.commands.Register(modelCmd, newSessionsCommand(a), newCompactCommand(a), newAgentsCommand(a))
 
 	// Apply the provided configurations to the agent.
 	for _, opt := range opts {
@@ -296,6 +298,46 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 // guide the behavior of the LLM for the agent.
 func (a *Agent) SetSystemPrompt(prompt string) {
 	a.spec.SetSystemPrompt(prompt)
+}
+
+// ApplyAgentProfile switches the prompt, model, and security rules.
+func (a *Agent) ApplyAgentProfile(profile *AgentProfile) error {
+	if profile == nil || strings.TrimSpace(profile.Name) == "" {
+		return fmt.Errorf("agent profile name is required")
+	}
+	previousModel := a.ActiveModelState()
+	if profile.Model != "" {
+		providerKey, modelID, ok := strings.Cut(profile.Model, "/")
+		if !ok || providerKey == "" || modelID == "" {
+			return fmt.Errorf("agent profile model must be provider/model")
+		}
+		if err := a.modelRegistry.switchActiveModel(providerKey, modelID); err != nil {
+			return err
+		}
+	}
+
+	name, description, prompt := profile.Name, profile.Description, profile.Prompt
+	var security *tool.SecurityContext
+	if name == "default" {
+		description = ""
+		prompt = a.spec.baseSysPrompt
+	} else {
+		security = &tool.SecurityContext{
+			AgentName: name,
+			WorkDir:   a.spec.WorkDir(),
+			Rules:     append([]tool.PermissionRule(nil), profile.Permissions...),
+		}
+	}
+	a.spec.SetProfilePrompt(prompt)
+	a.spec.SetAgentProfile(name, description, security)
+	a.sess.SetSystemPrompt(a.spec.ComposedSystemPrompt())
+
+	state := a.spec.AgentState()
+	a.events.EmitStandalone(&Event{Kind: EventKindAgentState, AgentState: &state})
+	if modelState := a.ActiveModelState(); modelState != previousModel {
+		a.events.EmitStandalone(&Event{Kind: EventKindModelState, ModelState: &modelState})
+	}
+	return nil
 }
 
 // ListAllModels queries all active providers and groups models into a single list
@@ -387,7 +429,7 @@ func (a *Agent) Receive() (*Event, error) {
 }
 
 func (a *Agent) Subscribe() (<-chan *Event, func()) {
-	return a.events.Subscribe(a.ActiveModelState())
+	return a.events.Subscribe(a.ActiveModelState(), a.spec.AgentState())
 }
 
 // Send sends a message to the agent.

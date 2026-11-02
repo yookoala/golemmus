@@ -17,6 +17,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"gorm.io/gorm"
 )
@@ -35,6 +36,9 @@ func TestParseUserInput(t *testing.T) {
 		{name: "model command", input: "  /models  ", wantCommand: &UserCommand{Name: CommandModel}},
 		{name: "model arguments", input: "/models local model-a", wantCommand: &UserCommand{Name: CommandModel, Arguments: []string{"local", "model-a"}}},
 		{name: "compact command", input: "/compact", wantCommand: &UserCommand{Name: CommandCompact}},
+		{name: "agents command", input: "/agents", wantCommand: &UserCommand{Name: CommandAgents}},
+		{name: "agent argument", input: "/agents planner", wantCommand: &UserCommand{Name: CommandAgents, Arguments: []string{"planner"}}},
+		{name: "agents rejects extra arguments", input: "/agents planner extra", wantErr: true, wantErrMsg: "usage: /agents [name]"},
 		{name: "escaped command", input: "  //models  ", wantText: "  /models  "},
 		{name: "unknown command", input: "/unknown", wantErr: true},
 		{name: "legacy model command is unknown", input: "/model", wantErr: true, wantErrMsg: `unknown command "/model"`},
@@ -57,6 +61,129 @@ func TestParseUserInput(t *testing.T) {
 				t.Fatalf("ParseUserInput = %#v, want text %q command %#v", got, test.wantText, test.wantCommand)
 			}
 		})
+	}
+}
+
+func TestAgentSubscriptionPublishesInitialAgentState(t *testing.T) {
+	a := newCommandTestAgent()
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindAgentState })
+	if event.AgentState == nil || event.AgentState.Name != "default" {
+		t.Fatalf("initial agent state = %#v", event.AgentState)
+	}
+}
+
+func TestAgentsCommandSwitchesProfilePromptAndSecurity(t *testing.T) {
+	dir := t.TempDir()
+	profileText := "---\ndescription: Read-only planner\nmodel: provider-b/model-b\npermissions:\n  - action: '*'\n    resource: '*'\n    effect: deny\n  - action: read\n    resource: '**'\n    effect: allow\n---\nPlan safely.\n"
+	if err := os.WriteFile(filepath.Join(dir, "planner.md"), []byte(profileText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newCommandTestAgent()
+	a.spec.SetAgentDirs([]string{dir})
+	a.InitializeHistory()
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	_ = receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindAgentState && event.AgentState != nil && event.AgentState.Name == "default"
+	})
+	a.handleUserCommand(&Request{ID: "switch-planner", Command: &UserCommand{Name: CommandAgents, Arguments: []string{"planner"}}})
+	stateEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindAgentState && event.AgentState != nil && event.AgentState.Name == "planner"
+	})
+	if stateEvent.AgentState.Description != "Read-only planner" {
+		t.Fatalf("agent state = %+v", stateEvent.AgentState)
+	}
+	commandEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "switch-planner"
+	})
+	if commandEvent.Command.Status != CommandStatusSucceeded {
+		t.Fatalf("agent switch event = %+v", commandEvent.Command)
+	}
+	messages := a.sess.Messages()
+	if !strings.HasPrefix(messages[0].Parts[0].(llms.TextContent).Text, "Plan safely.") {
+		t.Fatalf("system prompt = %#v", messages[0].Parts)
+	}
+	security := a.spec.SecurityContext()
+	if security == nil || security.AgentName != "planner" || len(security.Rules) != 2 || security.Rules[1].Effect != tool.EffectAllow {
+		t.Fatalf("security context = %#v", security)
+	}
+	if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" {
+		t.Fatalf("profile model state = %+v", state)
+	}
+	a.handleUserCommand(&Request{ID: "switch-default", Command: &UserCommand{Name: CommandAgents, Arguments: []string{"default"}}})
+	_ = receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "switch-default"
+	})
+	if a.spec.SecurityContext() != nil || a.spec.AgentState().Name != "default" || !strings.HasPrefix(a.sess.Messages()[0].Parts[0].(llms.TextContent).Text, "You are a helpful assistant.") {
+		t.Fatalf("default agent did not restore built-in profile")
+	}
+}
+
+func TestAgentsCommandShowsMalformedProfileAndHotReloadsOnBack(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "broken.md"), []byte("---\nunknown: true\n---\nprompt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newCommandTestAgent()
+	a.spec.SetAgentDirs([]string{dir})
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	a.handleUserCommand(&Request{ID: "agents-list", Command: &UserCommand{Name: CommandAgents}})
+	selectionEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "agent_selection"
+	})
+	var broken bool
+	for _, option := range selectionEvent.Selection.Options {
+		if option.ID == "broken" && option.Label == "! broken" && !option.Disabled {
+			broken = true
+		}
+	}
+	if !broken {
+		t.Fatalf("malformed profile missing or disabled: %+v", selectionEvent.Selection.Options)
+	}
+	a.handleUserCommand(&Request{ID: selectionEvent.Selection.CommandID, Command: &UserCommand{
+		Name: CommandAgents, Continuation: selectionEvent.Selection.Continuation, Result: &CommandUIResult{OptionID: "broken"},
+	}})
+	diagnosticEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "agent_error"
+	})
+	if diagnosticEvent.Selection.Title != "Malformed Agent Config (broken)" || !strings.Contains(diagnosticEvent.Selection.Description, "2 | unknown: true") || !strings.Contains(diagnosticEvent.Selection.Description, "^") || len(diagnosticEvent.Selection.Options) != 1 || diagnosticEvent.Selection.Options[0].ID != "back" {
+		t.Fatalf("diagnostic selection = %+v", diagnosticEvent.Selection)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "reviewer.md"), []byte("---\ndescription: Review\n---\nReview carefully."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.handleUserCommand(&Request{ID: diagnosticEvent.Selection.CommandID, Command: &UserCommand{
+		Name: CommandAgents, Continuation: diagnosticEvent.Selection.Continuation, Result: &CommandUIResult{OptionID: "back"},
+	}})
+	reopened := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.Interaction == "agent_selection"
+	})
+	for _, option := range reopened.Selection.Options {
+		if option.ID == "reviewer" {
+			return
+		}
+	}
+	t.Fatalf("hot-loaded reviewer profile missing: %+v", reopened.Selection.Options)
+}
+
+func TestAgentsCommandDirectMalformedSelectionReturnsDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "broken.md"), []byte("---\nunknown: true\n---\nprompt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := newCommandTestAgent()
+	a.spec.SetAgentDirs([]string{dir})
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	a.handleUserCommand(&Request{ID: "direct-broken", Command: &UserCommand{Name: CommandAgents, Arguments: []string{"broken"}}})
+	commandEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "direct-broken"
+	})
+	if commandEvent.Command.Status != CommandStatusFailed || commandEvent.Command.Code != "malformed_agent" || !strings.Contains(commandEvent.Command.Message, "2 | unknown: true") || !strings.Contains(commandEvent.Command.Message, "^") {
+		t.Fatalf("malformed profile response = %+v", commandEvent.Command)
 	}
 }
 
@@ -1475,6 +1602,7 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 func TestAgentExitClosesEventSubscriptions(t *testing.T) {
 	a := NewAgent()
 	events, unsubscribe := a.Subscribe()
+	<-events // initial agent state
 	if err := a.Exit(); err != nil {
 		t.Fatal(err)
 	}

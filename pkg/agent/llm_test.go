@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -200,6 +201,75 @@ func TestAgentReplaysOnlyTextAndAllStructuredCalls(t *testing.T) {
 	for generationID, states := range generations {
 		if states[GenerationStateStarted] != 1 || states[GenerationStateSucceeded] != 1 {
 			t.Errorf("generation %q lifecycle = %+v", generationID, states)
+		}
+	}
+}
+
+func TestTurnRunnerFiltersToolSchemasForActiveAgent(t *testing.T) {
+	var names []string
+	var namesMu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload sasha.ChatCompletionRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		for _, function := range payload.Tools {
+			if function.Function != nil {
+				namesMu.Lock()
+				names = append(names, function.Function.Name)
+				namesMu.Unlock()
+			}
+		}
+		writeTestCompletion(writer, map[string]any{"content": "Done."}, "stop")
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a := NewAgent(WithContext(ctx), WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
+		"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
+	}}))
+	if err := a.ApplyAgentProfile(&AgentProfile{Name: "planner", Permissions: []tool.PermissionRule{
+		{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+		{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run() }()
+	defer func() {
+		cancel()
+		_ = a.Exit()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("agent failed to stop")
+		}
+	}()
+	if err := a.Send(&Request{Content: "Do the work"}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event := <-events:
+			if event.Kind == EventKindTurn && event.End {
+				goto complete
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for filtered turn")
+		}
+	}
+complete:
+	namesMu.Lock()
+	defer namesMu.Unlock()
+	want := map[string]bool{"read": true, "glob_search": true, "grep": true, "find": true}
+	if len(names) != len(want) {
+		t.Fatalf("tool schemas = %v, want only read tools", names)
+	}
+	for _, name := range names {
+		if !want[name] {
+			t.Errorf("disallowed tool schema exposed: %s", name)
 		}
 	}
 }

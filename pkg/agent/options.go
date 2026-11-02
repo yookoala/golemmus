@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -41,13 +43,35 @@ type agentSpec struct {
 	firstMsg         string
 	startupDirectory string
 	db               *db.DB
+	baseSysPrompt    string
+	profile          *agentProfileState
+}
+
+type agentProfileState struct {
+	mu          sync.RWMutex
+	name        string
+	description string
+	dirs        []string
+	workDir     string
+	security    *tool.SecurityContext
 }
 
 func newAgentSpec() agentSpec {
+	workDir, err := os.Getwd()
+	if err != nil {
+		workDir = "."
+	}
+	systemPrompt := "You are a helpful assistant."
 	return agentSpec{
-		id:        uuid.New(),
-		logger:    slog.Default(),
-		sysPrompt: "You are a helpful assistant.",
+		id:            uuid.New(),
+		logger:        slog.Default(),
+		sysPrompt:     systemPrompt,
+		baseSysPrompt: systemPrompt,
+		profile: &agentProfileState{
+			name:    "default",
+			dirs:    DefaultAgentDirs(workDir),
+			workDir: workDir,
+		},
 	}
 }
 
@@ -85,6 +109,58 @@ func (s *agentSpec) SystemPrompt() string {
 
 func (s *agentSpec) SetSystemPrompt(prompt string) {
 	s.sysPrompt = prompt
+	s.baseSysPrompt = prompt
+}
+
+func (s *agentSpec) SetProfilePrompt(prompt string) { s.sysPrompt = prompt }
+
+func (s *agentSpec) AgentState() AgentState {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	return AgentState{Name: s.profile.name, Description: s.profile.description}
+}
+
+func (s *agentSpec) AgentDirs() []string {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	return append([]string(nil), s.profile.dirs...)
+}
+
+func (s *agentSpec) SetAgentDirs(dirs []string) {
+	s.profile.mu.Lock()
+	defer s.profile.mu.Unlock()
+	s.profile.dirs = append([]string(nil), dirs...)
+}
+
+func (s *agentSpec) WorkDir() string {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	return s.profile.workDir
+}
+
+func (s *agentSpec) SecurityContext() *tool.SecurityContext {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	if s.profile.security == nil {
+		return nil
+	}
+	copy := *s.profile.security
+	copy.Rules = append([]tool.PermissionRule(nil), copy.Rules...)
+	return &copy
+}
+
+func (s *agentSpec) SetAgentProfile(name, description string, security *tool.SecurityContext) {
+	s.profile.mu.Lock()
+	defer s.profile.mu.Unlock()
+	s.profile.name = name
+	s.profile.description = description
+	if security == nil {
+		s.profile.security = nil
+	} else {
+		copy := *security
+		copy.Rules = append([]tool.PermissionRule(nil), security.Rules...)
+		s.profile.security = &copy
+	}
 }
 
 func (s *agentSpec) Skills() tool.SkillInfos {

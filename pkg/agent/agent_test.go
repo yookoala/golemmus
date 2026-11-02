@@ -549,6 +549,8 @@ func TestSlowEventSubscriberIsClosedWithoutBlockingOtherSubscribers(t *testing.T
 	defer unsubscribeSlow()
 	fastEvents, unsubscribeFast := a.Subscribe()
 	defer unsubscribeFast()
+	<-slowEvents // initial agent state
+	<-fastEvents // initial agent state
 	for index := 0; index < 129; index++ {
 		a.emitStandaloneEvent(&Event{Content: fmt.Sprint(index)})
 		select {
