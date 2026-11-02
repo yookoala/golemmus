@@ -83,8 +83,8 @@ func (r *turnRunner) RunTurn(req *Request) {
 		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
 		// Setup cancelable context for this generation run
 		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
-
-		ctx, l := reqCtx, r.spec.Logger()
+		ctx := tool.WithSecurityContext(reqCtx, r.spec.SecurityContext())
+		l := r.spec.Logger()
 
 		if providerCfg == nil {
 			l.Error("Active provider is not configured")
@@ -113,7 +113,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 		// Call GenerateContent with the streaming function option and tools
 		history, _, _ := r.sess.Snapshot()
 		completion, err := llm.GenerateContent(ctx, history,
-			llms.WithTools(r.tools.Info()),
+			llms.WithTools(r.tools.InfoForContext(ctx)),
 			llms.WithStreamingFunc(
 				func(ctx context.Context, chunk []byte) error {
 					text := string(chunk)

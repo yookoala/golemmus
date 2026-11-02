@@ -29,13 +29,13 @@ func (testTurnMonitor) Monitor(context.Context, <-chan struct{}, *InferenceActiv
 
 type testEventPublisher struct{}
 
-func (testEventPublisher) SetContext(string, string)                           {}
-func (testEventPublisher) Emit(*Event)                                         {}
-func (testEventPublisher) EmitStandalone(*Event)                               {}
-func (testEventPublisher) EmitCommand(*Request, CommandStatus, string, string) {}
-func (testEventPublisher) Subscribe(ModelState) (<-chan *Event, func())        { return nil, nil }
-func (testEventPublisher) Receive() (*Event, error)                            { return nil, nil }
-func (testEventPublisher) Close()                                              {}
+func (testEventPublisher) SetContext(string, string)                                {}
+func (testEventPublisher) Emit(*Event)                                              {}
+func (testEventPublisher) EmitStandalone(*Event)                                    {}
+func (testEventPublisher) EmitCommand(*Request, CommandStatus, string, string)      {}
+func (testEventPublisher) Subscribe(ModelState, AgentState) (<-chan *Event, func()) { return nil, nil }
+func (testEventPublisher) Receive() (*Event, error)                                 { return nil, nil }
+func (testEventPublisher) Close()                                                   {}
 
 func TestAgentOptionsString(t *testing.T) {
 	ctx := context.Background()

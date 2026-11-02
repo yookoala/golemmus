@@ -19,8 +19,8 @@ type EventPublisher interface {
 	EmitStandalone(event *Event)
 	// EmitCommand emits a standalone command status event for request.
 	EmitCommand(request *Request, status CommandStatus, code, message string)
-	// Subscribe registers a new event subscriber and emits the initial ModelState if non-empty.
-	Subscribe(initialState ModelState) (<-chan *Event, func())
+	// Subscribe registers a subscriber and emits its initial model and agent states.
+	Subscribe(ModelState, AgentState) (<-chan *Event, func())
 	// Receive waits for the next event on the legacy single-consumer channel or returns an error when done.
 	Receive() (*Event, error)
 	// Close stops all active subscribers during agent shutdown.
@@ -171,7 +171,7 @@ func (b *eventBus) removeEventSubscriber(target *eventSubscriber) {
 	target.stop()
 }
 
-func (b *eventBus) Subscribe(initialState ModelState) (<-chan *Event, func()) {
+func (b *eventBus) Subscribe(initialState ModelState, initialAgent AgentState) (<-chan *Event, func()) {
 	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
 	b.eventMu.Lock()
 	select {
@@ -194,6 +194,13 @@ func (b *eventBus) Subscribe(initialState ModelState) (<-chan *Event, func()) {
 			OccurredAt: time.Now(),
 		})
 	}
+	subscriber.publish(&Event{
+		Kind:       EventKindAgentState,
+		AgentState: &initialAgent,
+		ActorID:    b.actorID,
+		ActorType:  b.actorType(),
+		OccurredAt: time.Now(),
+	})
 	var once sync.Once
 	unsubscribe := func() {
 		once.Do(func() {

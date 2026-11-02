@@ -12,6 +12,7 @@ const (
 	CommandModel    CommandName = "models"
 	CommandCompact  CommandName = "compact"
 	CommandSessions CommandName = "sessions"
+	CommandAgents   CommandName = "agents"
 )
 
 const CommandContinuationVersion = 1
@@ -81,6 +82,11 @@ type ModelState struct {
 	ModelID      string `json:"model_id"`
 }
 
+type AgentState struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
 type EventKind string
 
 const (
@@ -89,6 +95,7 @@ const (
 	EventKindSelection  EventKind = "selection"
 	EventKindModelState EventKind = "model_state"
 	EventKindSession    EventKind = "session"
+	EventKindAgentState EventKind = "agent_state"
 )
 
 type ParsedUserInput struct {
@@ -126,6 +133,13 @@ func ParseUserInput(input string) (ParsedUserInput, error) {
 	case CommandSessions:
 		if len(fields) != 1 {
 			return ParsedUserInput{}, fmt.Errorf("usage: /sessions")
+		}
+	case CommandAgents:
+		if len(fields) > 2 {
+			return ParsedUserInput{}, fmt.Errorf("usage: /agents [name]")
+		}
+		if len(fields) == 2 {
+			parsed.Arguments = append(parsed.Arguments, fields[1])
 		}
 	default:
 		return ParsedUserInput{}, fmt.Errorf("unknown command %q", fields[0])
