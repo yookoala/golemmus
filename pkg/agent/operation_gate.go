@@ -212,6 +212,18 @@ func (g *operationGate) resolveTrackedCommandLocked() {
 	}
 }
 
+func (g *operationGate) OperationDone() <-chan struct{} {
+	g.operationMu.Lock()
+	defer g.operationMu.Unlock()
+	return g.operationDone
+}
+
+func (g *operationGate) IsOperationActive() bool {
+	g.operationMu.Lock()
+	defer g.operationMu.Unlock()
+	return g.operationActive
+}
+
 func (g *operationGate) ScheduleOrDefer(key any, action func()) (ScheduleOutcome, any) {
 	g.operationMu.Lock()
 	if g.IsShuttingDown() {
