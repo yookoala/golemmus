@@ -75,11 +75,10 @@ func (r *turnRunner) RunTurn(req *Request) {
 		}
 
 		providerConfig := *r.modelRegistry.activeProviderCfg
-		activeModel := r.modelRegistry.activeModel
 		llm := provider.NewCustomOpenAILLM(
 			providerConfig.APIKey,
 			providerConfig.BaseURL,
-			activeModel,
+			r.modelRegistry.activeModel,
 		)
 		r.modelRegistry.ioLock.RUnlock()
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
@@ -125,7 +124,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 		<-monitorExited
 
 		if err != nil {
-			l.Error("Model generation failed", "model", activeModel, "error", err)
+			l.Error("Model generation failed", "model", r.modelRegistry.activeModel, "error", err)
 			phase := TurnPhaseFailed
 			content := fmt.Sprintf("[Error: %s]", err)
 			detail := err.Error()
@@ -147,7 +146,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 			break // break inner loop, let user try again
 		}
 		if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
-			l.Error("Model returned no choices", "model", activeModel)
+			l.Error("Model returned no choices", "model", r.modelRegistry.activeModel)
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
 			finishRequest()
 			break
@@ -157,14 +156,14 @@ func (r *turnRunner) RunTurn(req *Request) {
 
 		if choice.StopReason == "length" || choice.StopReason == "content_filter" {
 			detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
-			l.Error("Incomplete model response", "model", activeModel, "finish_reason", choice.StopReason)
+			l.Error("Incomplete model response", "model", r.modelRegistry.activeModel, "finish_reason", choice.StopReason)
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
 			finishRequest()
 			break
 		}
 		if err := r.validateToolCalls(choice); err != nil {
 			recoveryAttempts++
-			l.Error("Invalid model tool call", "model", activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
+			l.Error("Invalid model tool call", "model", r.modelRegistry.activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
 			detail := fmt.Sprintf("Invalid tool call: %s", err)
 			if recoveryAttempts > 2 {
 				r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
@@ -246,7 +245,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 		}
 		if toolFailureAttempts >= 3 {
 			detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
-			l.Error("Tool recovery limit reached", "model", activeModel)
+			l.Error("Tool recovery limit reached", "model", r.modelRegistry.activeModel)
 			r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
 			break
 		}
@@ -276,10 +275,16 @@ func (r *turnRunner) CompactConversation() {
 		return
 	}
 
-	providerConfig, model, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
+	r.modelRegistry.ioLock.RLock()
 	compactor := r.compactor
+	var providerConfig *provider.ProviderConfig
+	model := r.modelRegistry.activeModel
 	useDefaultCompactor := compactor == nil
-	unlockRoute()
+	if r.modelRegistry.activeProviderCfg != nil {
+		configCopy := *r.modelRegistry.activeProviderCfg
+		providerConfig = &configCopy
+	}
+	r.modelRegistry.ioLock.RUnlock()
 	if compactor == nil {
 		if providerConfig == nil {
 			err = errors.New("active provider is not configured")
