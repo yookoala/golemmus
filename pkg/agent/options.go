@@ -197,6 +197,7 @@ func WithEventPublisher(publisher EventPublisher) AgentOption {
 			return fmt.Errorf("event publisher cannot be nil")
 		}
 		a.events = publisher
+		a.commands.SetEvents(publisher)
 		a.runner.SetEvents(publisher)
 		return nil
 	})

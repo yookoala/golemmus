@@ -136,7 +136,7 @@ func TestAgentOptionsApply(t *testing.T) {
 		}
 	}
 
-	if a.runner.monitor != monitor || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.runner.compactor != compactor || a.events != eventPublisher || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
+	if a.runner.monitor != monitor || a.spec.ActorType() != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.Logger() != logger || a.spec.SystemPrompt() != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.Context() != ctx || a.spec.FirstMessage() != "first message" || a.spec.Skills()["one"].Name != "one" || a.tools != tools || a.runner.compactor != compactor || a.events != eventPublisher || a.commands.events != eventPublisher || a.spec.DB() != database || a.spec.StartupDirectory() != "/tmp/sessions" {
 		t.Fatal("one or more options did not configure the agent")
 	}
 	if state := a.modelRegistry.ActiveModelState(); state.ProviderKey != "primary" || state.ModelID != "model-a" {
@@ -221,7 +221,7 @@ func TestOptionsFromConfig(t *testing.T) {
 	}
 
 	a := NewAgent(configOptions...)
-	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent || a.events != eventPublisher || a.runner.monitor != monitor {
+	if a.spec.ID() == uuid.Nil || a.spec.SystemPrompt() != "configured prompt" || a.spec.FirstMessage() != "start" || a.spec.ActorType() != ActorTypeAgent || a.events != eventPublisher || a.runner.monitor != monitor {
 		t.Fatal("OptionsFromConfig options did not configure agent")
 	}
 }
