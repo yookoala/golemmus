@@ -64,16 +64,10 @@ func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 }
 
 func (mc *modelCommand) resolveSelection(request *Request) {
-	if request == nil {
-		return
-	}
-	mc.mu.Lock()
-	if !request.modelSelectionTracked {
-		mc.mu.Unlock()
+	if request == nil || !request.modelSelectionTracked {
 		return
 	}
 	request.modelSelectionTracked = false
-	mc.mu.Unlock()
 	mc.a.gate.ResolveTrackedCommand()
 }
 
@@ -165,14 +159,15 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "unknown_option", "selected model option is not available")
 		return
 	}
-	done := make(chan struct{})
+	if request.modelSelectionTracked {
+		request.modelSelectionAsync = true
+	}
 	if a.commands.TryRunWorker(func() {
 		defer func() {
 			if request.modelSelectionTracked {
 				mc.resolveSelection(request)
 			}
 		}()
-		<-done
 		if a.gate.IsShuttingDown() {
 			return
 		}
@@ -184,11 +179,10 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		}
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "model_unavailable", "selected model is no longer available")
 	}) {
-		if request.modelSelectionTracked {
-			request.modelSelectionAsync = true
-		}
-		close(done)
 		return
+	}
+	if request.modelSelectionTracked {
+		request.modelSelectionAsync = false
 	}
 	if !a.gate.IsShuttingDown() {
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "busy", "model selection validation is busy; try again shortly")
