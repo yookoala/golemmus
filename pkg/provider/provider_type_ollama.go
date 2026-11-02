@@ -104,6 +104,9 @@ func OllamaGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*Provi
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request for ollama show: %w", err)
 	}
+	if p.APIKey != "" {
+		req.Header.Add("Authorization", "Bearer "+p.APIKey)
+	}
 
 	resp, err := c.Do(req)
 	if err != nil {
