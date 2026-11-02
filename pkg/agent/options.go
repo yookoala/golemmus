@@ -132,11 +132,11 @@ type AgentConfig struct {
 	Skills                tool.SkillInfos
 	Tools                 *tool.Registry
 	ConversationCompactor session.ConversationCompactor
-	TurnMonitor           TurnMonitor
-	EventPublisher        EventPublisher
 	DB                    *db.DB
 	SessionDirectory      string
 	TurnMonitorOptions    *TurnMonitorOptions
+	TurnMonitor           TurnMonitor
+	EventPublisher        EventPublisher
 }
 
 // OptionsFromConfig converts a declarative AgentConfig into options in stable
