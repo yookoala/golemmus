@@ -17,6 +17,15 @@ func TestSidebarShowsMouseModeAndShortcut(t *testing.T) {
 	}
 }
 
+func TestSidebarShowsActiveAgent(t *testing.T) {
+	model := NewSidebarModel()
+	model.AgentName = "planner"
+	view := model.View()
+	if !strings.Contains(view, "AGENT") || !strings.Contains(view, "planner") {
+		t.Fatalf("active agent missing from sidebar: %q", view)
+	}
+}
+
 func TestSidebarSpinnerAdvancesOnlyWhileActive(t *testing.T) {
 	model := NewSidebarModel()
 	initialView := model.spinner.View()

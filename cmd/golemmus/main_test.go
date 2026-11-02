@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
@@ -322,6 +323,42 @@ func TestSetupAgentAndCoordinatorShareCanonicalStartupDirectory(t *testing.T) {
 		case <-deadline:
 			t.Fatal("startup agent did not offer its directory's sessions")
 		}
+	}
+}
+
+func TestApplyStartupAgentLoadsProfileFromWorkingDirectory(t *testing.T) {
+	workDir := t.TempDir()
+	agentDir := filepath.Join(workDir, ".golemmus", "agents")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	profile := "---\ndescription: Startup planner\npermissions:\n  - action: read\n    resource: '**'\n    effect: allow\n---\nPlan the work."
+	if err := os.WriteFile(filepath.Join(agentDir, "planner.md"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := agent.NewAgent()
+	a.SetSystemPrompt("base prompt")
+	if err := applyStartupAgent(a, workDir, "planner"); err != nil {
+		t.Fatalf("applyStartupAgent() error = %v", err)
+	}
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	var state *agent.AgentState
+	for event := range events {
+		if event.Kind == agent.EventKindAgentState {
+			state = event.AgentState
+			break
+		}
+	}
+	if state == nil || state.Name != "planner" || state.Description != "Startup planner" {
+		t.Fatalf("startup agent state = %+v", state)
+	}
+	history, err := a.GetHistory()
+	if err != nil || len(history) == 0 || !strings.HasPrefix(history[0].Parts[0].(llms.TextContent).Text, "Plan the work.") {
+		t.Fatalf("startup agent history = %#v, error = %v", history, err)
+	}
+	if err := applyStartupAgent(a, workDir, "missing"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing startup profile error = %v", err)
 	}
 }
 

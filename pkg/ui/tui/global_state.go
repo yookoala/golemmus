@@ -22,6 +22,10 @@ type GlobalState struct {
 	// Agent is the session's client for sending requests and receiving agent events.
 	Agent AgentClient
 
+	// AgentName and AgentDescription identify the active agent profile.
+	AgentName        string
+	AgentDescription string
+
 	// Database provides persistent session data such as prompt history.
 	Database *db.DB
 

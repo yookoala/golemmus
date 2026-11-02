@@ -394,6 +394,7 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 	model.Selection = selection
 	model.ModelSelector = component.NewModelSelectorModel(selection.Options)
 	model.ModelSelector.Title = selection.Title
+	model.ModelSelector.Description = selection.Description
 	model.ModelSelector.Cancellable = selection.Cancellable
 	model.ModelSelectorVisible = true
 	model.Focus = FocusModelSelector

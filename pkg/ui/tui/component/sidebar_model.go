@@ -17,6 +17,7 @@ var peekColors = []lipgloss.Color{
 
 type SidebarCompModel struct {
 	Status           string
+	AgentName        string
 	Provider         string
 	Model            string
 	APIStatus        string
@@ -49,6 +50,7 @@ func (m *SidebarCompModel) SetTokenPeek(token string) {
 func NewSidebarModel() SidebarCompModel {
 	return SidebarCompModel{
 		Status:           "Ready",
+		AgentName:        "default",
 		Provider:         "-",
 		Model:            "-",
 		APIStatus:        "-",
@@ -66,6 +68,9 @@ func (m SidebarCompModel) View() string {
 	content := lipgloss.JoinVertical(
 		lipgloss.Left,
 		panelTitle.Render("STATUS / API"),
+		"",
+		sidebarLabel.Render("AGENT"),
+		m.AgentName,
 		"",
 		sidebarLabel.Render("STATUS"),
 		m.statusView(),

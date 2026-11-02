@@ -1212,12 +1212,13 @@ func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
 	}
 	selection := &agent.SelectionRequest{
 		Name: agent.CommandModel, CommandID: "request-1", Title: "Select model",
+		Description:  "diagnostic details",
 		Options:      []agent.SelectionOption{{ID: "opaque-option", Label: "model-a", Description: "Provider A"}},
 		Continuation: continuation, Cancellable: true,
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: selection}})
 	model = updated.(BasicStateModel)
-	if !model.ModelSelectorVisible || model.Selection == nil || model.ModelSelector.Title != "Select model" {
+	if !model.ModelSelectorVisible || model.Selection == nil || model.ModelSelector.Title != "Select model" || model.ModelSelector.Description != "diagnostic details" {
 		t.Fatal("selection event should display the generic selector")
 	}
 	updated, cmd := model.Update(component.ModelSelectorSelectedMsg{OptionID: "opaque-option"})
@@ -1360,6 +1361,17 @@ func TestBasicStateModelModelStateEventSetsSidebarMetadata(t *testing.T) {
 		if models[index].Sidebar.Provider != "Startup Provider" || models[index].Sidebar.Model != "startup-model" {
 			t.Fatalf("UI %d did not reconcile model state: %q/%q", index, models[index].Sidebar.Provider, models[index].Sidebar.Model)
 		}
+	}
+}
+
+func TestBasicStateModelAgentStateEventUpdatesSidebar(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindAgentState, AgentState: &agent.AgentState{Name: "planner", Description: "Read-only planner"},
+	}})
+	model = updated.(BasicStateModel)
+	if model.AgentName != "planner" || model.AgentDescription != "Read-only planner" || model.Sidebar.AgentName != "planner" {
+		t.Fatalf("agent state was not propagated: global=%+v sidebar=%+v", model.GlobalState, model.Sidebar)
 	}
 }
 

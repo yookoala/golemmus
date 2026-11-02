@@ -87,6 +87,7 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 	outputBox := component.NewOutputBoxModel()
 	global := GlobalState{
 		Database:         database,
+		AgentName:        "default",
 		Conversation:     outputBox.Conversation,
 		PromptDraft:      initMsg,
 		TokenPeekVisible: true,
@@ -117,6 +118,9 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	model.Sidebar.TokenPeekVisible = global.TokenPeekVisible
 	model.Sidebar.Provider = global.ProviderName
 	model.Sidebar.Model = global.ModelID
+	if global.AgentName != "" {
+		model.Sidebar.AgentName = global.AgentName
+	}
 	model.Sidebar.SetTokenPeek(global.LatestToken)
 	model.updateTurnStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
@@ -239,6 +243,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 		m.Sidebar.Provider = m.ProviderName
 		m.Sidebar.Model = m.ModelID
+		if m.AgentName != "" {
+			m.Sidebar.AgentName = m.AgentName
+		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
 			m.resize(windowSize.Width, windowSize.Height)
@@ -255,6 +262,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Selection = sessionUpdate.Selection
 			m.ModelSelector = component.NewModelSelectorModel(sessionUpdate.Selection.Options)
 			m.ModelSelector.Title = sessionUpdate.Selection.Title
+			m.ModelSelector.Description = sessionUpdate.Selection.Description
 			m.ModelSelector.Cancellable = sessionUpdate.Selection.Cancellable
 			m.ModelSelectorVisible = true
 			m.Focus = FocusModelSelector

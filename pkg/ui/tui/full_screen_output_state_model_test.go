@@ -374,6 +374,7 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 		Name:        agent.CommandModel,
 		CommandID:   "model-request",
 		Title:       "Select model",
+		Description: "diagnostic details",
 		Options:     []agent.SelectionOption{{ID: "model-a", Label: "Model A"}},
 		Cancellable: true,
 	}
@@ -383,7 +384,7 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 	if !ok || command == nil {
 		t.Fatalf("selection event = %T command:%t, want basic selector and stream-read command", updated, command != nil)
 	}
-	if !returned.ModelSelectorVisible || returned.Selection == nil || returned.Selection.CommandID != selection.CommandID || returned.ModelSelector.Title != selection.Title || returned.Focus != FocusModelSelector {
+	if !returned.ModelSelectorVisible || returned.Selection == nil || returned.Selection.CommandID != selection.CommandID || returned.ModelSelector.Title != selection.Title || returned.ModelSelector.Description != selection.Description || returned.Focus != FocusModelSelector {
 		t.Fatalf("selection was not restored to basic mode: %+v", returned)
 	}
 
