@@ -152,6 +152,7 @@ func proxyGet(url, authorization string) error {
 		return err
 	}
 	request.Header.Set("Authorization", authorization)
+	request.Header.Set("Connection", "Authorization")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return err
