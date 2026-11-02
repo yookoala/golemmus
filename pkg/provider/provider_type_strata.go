@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 type strataModelsResponse struct {
@@ -48,12 +49,11 @@ func strataURL(p *ProviderConfig, path string) (string, error) {
 		return "", fmt.Errorf("no base URL provided for strata provider")
 	}
 
-	root, err := trimProviderV1URL(p.BaseURL)
-	if err != nil {
+	if _, err := trimProviderV1URL(p.BaseURL); err != nil {
 		return "", fmt.Errorf("invalid base URL for strata provider: %w", err)
 	}
 
-	return root.JoinPath(path).String(), nil
+	return trimProviderV1BaseURL(p.BaseURL) + "/" + strings.TrimLeft(path, "/"), nil
 }
 
 func strataRequest(c *http.Client, p *ProviderConfig, method, path string, body interface{}, result interface{}) error {

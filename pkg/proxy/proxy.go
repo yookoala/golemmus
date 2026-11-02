@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"path"
 	"strings"
 	"time"
 
@@ -22,6 +21,9 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 	}
 	upstreams := make(map[string]*url.URL, len(cfg.Providers))
 	for key, p := range cfg.Providers {
+		if strings.TrimSpace(key) == "" || key == "." || key == ".." {
+			return nil, fmt.Errorf("invalid provider key %q", key)
+		}
 		u, err := url.Parse(p.BaseURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return nil, fmt.Errorf("provider %q has invalid base_url %q", key, p.BaseURL)
@@ -50,11 +52,7 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 			sanitized := make(map[string]provider.ProviderConfig, len(cfg.Providers))
 			for key, p := range cfg.Providers {
 				p.APIKey = ""
-				suffix := ""
-				if strings.HasSuffix(strings.TrimRight(upstreams[key].Path, "/"), "/v1") {
-					suffix = "/v1"
-				}
-				p.BaseURL = fmt.Sprintf("%s/providers/%s%s", proxyBase, url.PathEscape(key), suffix)
+				p.BaseURL = fmt.Sprintf("%s/providers/%s/v1", proxyBase, url.PathEscape(key))
 				sanitized[key] = p
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -105,8 +103,8 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 						target.RawPath = ""
 					}
 				} else {
-					target.Path = "/" + strings.TrimLeft(path.Join(upstreamPath, remainder), "/")
-					escapedTargetPath := "/" + strings.TrimLeft(path.Join(escapedUpstreamPath, escapedRemainder), "/")
+					target.Path = strings.TrimRight(upstreamPath, "/") + "/" + strings.TrimLeft(remainder, "/")
+					escapedTargetPath := strings.TrimRight(escapedUpstreamPath, "/") + "/" + strings.TrimLeft(escapedRemainder, "/")
 					if upstream.RawPath != "" || strings.Contains(escapedRemainder, "%") {
 						if unescapedTargetPath, unescapeErr := url.PathUnescape(escapedTargetPath); unescapeErr == nil && unescapedTargetPath == target.Path {
 							target.RawPath = escapedTargetPath
