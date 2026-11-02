@@ -52,6 +52,7 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 			sanitized := make(map[string]provider.ProviderConfig, len(cfg.Providers))
 			for key, p := range cfg.Providers {
 				p.APIKey = ""
+				p.Extra = nil
 				p.BaseURL = fmt.Sprintf("%s/providers/%s/v1", proxyBase, url.PathEscape(key))
 				sanitized[key] = p
 			}

@@ -50,7 +50,7 @@ func TestGlobalInitRegistration(t *testing.T) {
 func TestBuiltInProviderPingsAreCallable(t *testing.T) {
 	paths := map[string]string{
 		"ollama":       "/api/version",
-		"lmstudio":     "/models",
+		"lmstudio":     "/v1/models",
 		"llama-server": "/health",
 		"strata":       "/health",
 	}

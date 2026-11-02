@@ -24,7 +24,7 @@ func LmStudioPing(c *http.Client, p *ProviderConfig) error {
 		return fmt.Errorf("no base URL provided for LmStudio provider")
 	}
 
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/models", p.BaseURL), nil)
+	req, err := http.NewRequest(http.MethodGet, lmStudioNativeURL(p.BaseURL, "/v1/models"), nil)
 	if err != nil {
 		return fmt.Errorf("failed to create LM Studio health request: %w", err)
 	}
@@ -46,13 +46,12 @@ func LmStudioPing(c *http.Client, p *ProviderConfig) error {
 // LmStudioGetModelIds returns a list of available models for the LM Studio (lmstudio) provider.
 func LmStudioGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
 	// Start with BaseURL from the initialized pointer, fallback to providerCfg, or fallback to default
-	url := p.BaseURL
-	if url == "" {
+	if p.BaseURL == "" {
 		err := fmt.Errorf("no base URL provided for LmStudio provider")
 		return nil, err
 	}
 
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/models", url), nil)
+	req, err := http.NewRequest("GET", lmStudioNativeURL(p.BaseURL, "/v1/models"), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request for lmstudio models: %w", err)
 	}
@@ -154,7 +153,7 @@ func LmStudioGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*Pro
 }
 
 func runLmStudioOpenAIFallback(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error) {
-	url := fmt.Sprintf("%s/models/%s", p.BaseURL, model)
+	url := lmStudioNativeURL(p.BaseURL, "/v1/models/"+model)
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {

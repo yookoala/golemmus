@@ -20,7 +20,7 @@ func TestProvidersSanitizesAndRewritesURLs(t *testing.T) {
 	cfg := &config.Config{
 		DefaultProvider: "openai",
 		Providers: map[string]provider.ProviderConfig{
-			"openai": {Type: "openai", BaseURL: "https://upstream.example/custom/v1/", APIKey: "upstream-secret"},
+			"openai": {Type: "openai", BaseURL: "https://upstream.example/custom/v1/", APIKey: "upstream-secret", Extra: map[string]interface{}{"api_key": "upstream-secret"}},
 			"ollama": {Type: "ollama", BaseURL: "http://upstream.example:11434", APIKey: "ollama-secret"},
 		},
 	}
