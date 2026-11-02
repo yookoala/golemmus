@@ -19,12 +19,16 @@ type EventPublisher interface {
 	EmitStandalone(event *Event)
 	// EmitCommand emits a standalone command status event for request.
 	EmitCommand(request *Request, status CommandStatus, code, message string)
-	// Subscribe registers a subscriber and emits its initial model and agent states.
-	Subscribe(ModelState, AgentState) (<-chan *Event, func())
+	// Subscribe registers a subscriber and emits its initial model state if present.
+	Subscribe(ModelState) (<-chan *Event, func())
 	// Receive waits for the next event on the legacy single-consumer channel or returns an error when done.
 	Receive() (*Event, error)
 	// Close stops all active subscribers during agent shutdown.
 	Close()
+}
+
+type agentStateSubscriber interface {
+	subscribeWithAgentState(ModelState, AgentState) (<-chan *Event, func())
 }
 
 type eventBus struct {
@@ -171,7 +175,15 @@ func (b *eventBus) removeEventSubscriber(target *eventSubscriber) {
 	target.stop()
 }
 
-func (b *eventBus) Subscribe(initialState ModelState, initialAgent AgentState) (<-chan *Event, func()) {
+func (b *eventBus) Subscribe(initialState ModelState) (<-chan *Event, func()) {
+	return b.subscribe(initialState, AgentState{}, false)
+}
+
+func (b *eventBus) subscribeWithAgentState(initialState ModelState, initialAgent AgentState) (<-chan *Event, func()) {
+	return b.subscribe(initialState, initialAgent, true)
+}
+
+func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, includeAgentState bool) (<-chan *Event, func()) {
 	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
 	b.eventMu.Lock()
 	select {
@@ -194,13 +206,15 @@ func (b *eventBus) Subscribe(initialState ModelState, initialAgent AgentState) (
 			OccurredAt: time.Now(),
 		})
 	}
-	subscriber.publish(&Event{
-		Kind:       EventKindAgentState,
-		AgentState: &initialAgent,
-		ActorID:    b.actorID,
-		ActorType:  b.actorType(),
-		OccurredAt: time.Now(),
-	})
+	if includeAgentState {
+		subscriber.publish(&Event{
+			Kind:       EventKindAgentState,
+			AgentState: &initialAgent,
+			ActorID:    b.actorID,
+			ActorType:  b.actorType(),
+			OccurredAt: time.Now(),
+		})
+	}
 	var once sync.Once
 	unsubscribe := func() {
 		once.Do(func() {
