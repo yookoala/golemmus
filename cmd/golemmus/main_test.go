@@ -64,6 +64,8 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 			_, _ = w.Write([]byte(`{"models":[{"name":"ollama-model"}]}`))
 		case "/v1/models":
 			_, _ = w.Write([]byte(`{"data":[{"id":"strata-model"}]}`))
+		case "/v1/models/strata-model":
+			_, _ = w.Write([]byte(`{"id":"strata-model","owned_by":"openai"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -75,6 +77,7 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 		Providers: map[string]provider.ProviderConfig{
 			"ollama": {Name: "Ollama", Type: "ollama", BaseURL: upstream.URL, APIKey: "ollama-upstream-secret"},
 			"strata": {Name: "Strata", Type: "strata", BaseURL: upstream.URL + "/v1", APIKey: "strata-upstream-secret"},
+			"openai": {Name: "OpenAI", Type: "openai", BaseURL: upstream.URL + "/v1", APIKey: "openai-upstream-secret"},
 		},
 	})
 	if err != nil {
@@ -89,10 +92,10 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 	if err != nil {
 		t.Fatalf("load proxy config without local file: %v", err)
 	}
-	if cfg == nil || cfg.DefaultProvider != "ollama" || cfg.Providers["ollama"].APIKey != "proxy-token" || cfg.Providers["strata"].APIKey != "proxy-token" {
+	if cfg == nil || cfg.DefaultProvider != "ollama" || cfg.Providers["ollama"].APIKey != "proxy-token" || cfg.Providers["strata"].APIKey != "proxy-token" || cfg.Providers["openai"].APIKey != "proxy-token" {
 		t.Fatalf("loaded proxy config = %+v", cfg)
 	}
-	if strings.Contains(strings.Join([]string{cfg.Providers["ollama"].APIKey, cfg.Providers["strata"].APIKey}, " "), "upstream-secret") {
+	if strings.Contains(strings.Join([]string{cfg.Providers["ollama"].APIKey, cfg.Providers["strata"].APIKey, cfg.Providers["openai"].APIKey}, " "), "upstream-secret") {
 		t.Fatal("upstream keys appeared in agent configuration")
 	}
 	a, _, err := setupAgent("", t.TempDir(), nil, cfg, slog.Default())
@@ -100,11 +103,18 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 		t.Fatalf("setup agent from proxy config: %v", err)
 	}
 	models := a.ListAllModels()
-	if len(models) != 2 || models[0].ID == models[1].ID {
+	if len(models) != 3 {
 		t.Fatalf("models from proxied providers = %+v", models)
 	}
-	if upstreamRequests != 2 {
-		t.Fatalf("upstream requests = %d, want model discovery through both providers", upstreamRequests)
+	discoveredProviders := make(map[string]bool, len(models))
+	for _, model := range models {
+		discoveredProviders[model.ProviderKey] = model.ID == "ollama-model" || model.ID == "strata-model"
+	}
+	if len(discoveredProviders) != 3 || !discoveredProviders["ollama"] || !discoveredProviders["strata"] || !discoveredProviders["openai"] {
+		t.Fatalf("models were not dynamically discovered from all providers: %+v", models)
+	}
+	if upstreamRequests != 3 {
+		t.Fatalf("upstream requests = %d, want model discovery through all three providers", upstreamRequests)
 	}
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
@@ -113,7 +123,7 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 		a.Terminate()
 		_ = a.Exit()
 	}()
-	if err := a.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "switch-to-strata", Command: &agent.UserCommand{Name: agent.CommandModel, Arguments: []string{"strata", "strata-model"}}}); err != nil {
+	if err := a.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "switch-to-openai", Command: &agent.UserCommand{Name: agent.CommandModel, Arguments: []string{"openai", "strata-model"}}}); err != nil {
 		t.Fatalf("send /model command: %v", err)
 	}
 	deadline := time.After(2 * time.Second)
@@ -122,7 +132,7 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 		case event := <-events:
 			if event.Kind == agent.EventKindCommand && event.Command != nil && event.Command.Status == agent.CommandStatusSucceeded {
 				state := a.ActiveModelState()
-				if state.ProviderKey != "strata" || state.ModelID != "strata-model" {
+				if state.ProviderKey != "openai" || state.ModelID != "strata-model" {
 					t.Fatalf("active model state after switch = %+v", state)
 				}
 				return

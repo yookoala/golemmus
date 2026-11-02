@@ -46,6 +46,13 @@ func init() {
 		modelLoader:     StrataLoadModel,
 		modelUnloader:   StrataUnloadModel,
 	})
+	Index.Register(&commonProviderType{
+		c:               c,
+		id:              "openai",
+		pinger:          OpenAIPing,
+		modelIdsGetter:  OpenAIGetModelIds,
+		modelInfoGetter: OpenAIGetModelInfo,
+	})
 }
 
 // ProviderTypeIndex is an interface for managing a registry of provider types.

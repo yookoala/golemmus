@@ -178,6 +178,8 @@ func TestProviderOperationsAndOpenAIStreamingThroughProxy(t *testing.T) {
 			fmt.Fprint(w, `{"details":{"family":"llama"},"model_info":{"llama.context_length":16384}}`)
 		case "/v1/models":
 			fmt.Fprint(w, `{"data":[{"id":"strata-model"}]}`)
+		case "/v1/models/strata-model":
+			fmt.Fprint(w, `{"id":"strata-model","owned_by":"openai"}`)
 		case "/v1/status":
 			fmt.Fprint(w, `{"model":"strata-model","context":{"native":4096}}`)
 		case "/props":
@@ -256,6 +258,21 @@ func TestProviderOperationsAndOpenAIStreamingThroughProxy(t *testing.T) {
 		}},
 		{"strata load", func(p *provider.ProviderConfig) error { return provider.StrataLoadModel(client, p, "strata-model") }},
 		{"strata unload", func(p *provider.ProviderConfig) error { return provider.StrataUnloadModel(client, p, "strata-model") }},
+		{"openai ping", func(p *provider.ProviderConfig) error { return provider.OpenAIPing(client, p) }},
+		{"openai model ids", func(p *provider.ProviderConfig) error {
+			ids, err := provider.OpenAIGetModelIds(client, p)
+			if err == nil && (len(ids) != 1 || ids[0] != "strata-model") {
+				return fmt.Errorf("models = %v", ids)
+			}
+			return err
+		}},
+		{"openai model info", func(p *provider.ProviderConfig) error {
+			info, err := provider.OpenAIGetModelInfo(client, p, "strata-model")
+			if err == nil && (info.Id != "strata-model" || info.Attributes["owned_by"] != "openai") {
+				return fmt.Errorf("info = %+v", info)
+			}
+			return err
+		}},
 		{"lmstudio ping", func(p *provider.ProviderConfig) error { return provider.LmStudioPing(client, p) }},
 		{"lmstudio model ids", func(p *provider.ProviderConfig) error {
 			ids, err := provider.LmStudioGetModelIds(client, p)
