@@ -1383,19 +1383,20 @@ func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("compactor did not start")
 	}
+	operationDone := a.gate.OperationDone()
 	a.Terminate()
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindTurn && event.End })
 	if event.Phase != TurnPhaseCanceled {
 		t.Fatalf("canceled compaction event = %+v", event)
 	}
-	deadline := time.Now().Add(time.Second)
-	for !a.gate.TryBeginCommand() {
-		if time.Now().After(deadline) {
-			t.Fatal("canceled command retained operation ownership")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-operationDone:
+	case <-time.After(time.Second):
+		t.Fatal("canceled command retained operation ownership")
 	}
-	a.gate.FinishOperation()
+	if a.gate.IsOperationActive() {
+		t.Fatal("operation remained active after cancellation")
+	}
 }
 
 func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
