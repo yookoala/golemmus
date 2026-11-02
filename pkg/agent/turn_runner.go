@@ -68,9 +68,9 @@ func (r *turnRunner) RunTurn(req *Request) {
 		// Generate on the fly using active configuration
 		r.modelRegistry.ioLock.RLock()
 		// Setup cancelable context for this generation run
-		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
+		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.ctx)
 
-		ctx, l := reqCtx, r.spec.Logger()
+		ctx, l := reqCtx, r.spec.logger
 
 		if r.modelRegistry.activeProviderCfg == nil {
 			l.Error("Active provider is not configured")
@@ -261,7 +261,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 }
 
 func (r *turnRunner) CompactConversation() {
-	ctx, cleanup := r.gate.WithCancelContext(r.spec.Context())
+	ctx, cleanup := r.gate.WithCancelContext(r.spec.ctx)
 	defer cleanup()
 
 	// Pre-check the compaction anchor so the "Nothing to compact" phases are

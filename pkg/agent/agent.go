@@ -248,9 +248,9 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		if opt == nil {
 			continue
 		}
-		slog.Debug("apply agent option", "id", a.spec.ID(), "option", opt.String())
+		slog.Debug("apply agent option", "id", a.spec.id, "option", opt.String())
 		if err := opt.Apply(a); err != nil {
-			logger := a.spec.Logger()
+			logger := a.spec.logger
 			if logger == nil {
 				logger = slog.Default()
 			}
@@ -265,39 +265,39 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 
 	// The model registry shares the agent's database reference; the app
 	// config is supplied to it directly by WithAppConfig.
-	a.modelRegistry.SetDB(a.spec.DB())
+	a.modelRegistry.SetDB(a.spec.db)
 
 	// Ensure some of the fields exists for agent to proper function.
-	if a.spec.Context() == nil {
-		a.spec.SetContext(context.Background())
+	if a.spec.ctx == nil {
+		a.spec.ctx = context.Background()
 	}
-	if a.spec.Logger() == nil {
-		a.spec.SetLogger(slog.Default())
+	if a.spec.logger == nil {
+		a.spec.logger = slog.Default()
 	}
-	a.sess.SetLogger(a.spec.Logger())
-	if a.spec.DB() != nil {
-		directory := a.spec.StartupDirectory()
+	a.sess.SetLogger(a.spec.logger)
+	if a.spec.db != nil {
+		directory := a.spec.startupDirectory
 		if directory == "" {
 			resolved, err := db.CanonicalDirectory(".")
 			if err != nil {
-				a.spec.Logger().Error("Failed to resolve session directory", "error", err)
+				a.spec.logger.Error("Failed to resolve session directory", "error", err)
 			} else {
 				directory = resolved
 			}
 		}
 		if directory != "" {
-			manager, err := session.New(a.spec.DB(), directory, a.spec.Logger())
+			manager, err := session.New(a.spec.db, directory, a.spec.logger)
 			if err != nil {
-				a.spec.Logger().Error("Failed to configure session manager", "error", err)
+				a.spec.logger.Error("Failed to configure session manager", "error", err)
 			} else {
 				a.manager = manager
 			}
 		}
 	}
-	a.spec.ClearStartupDirectory()
+	a.spec.startupDirectory = ""
 	if a.tools == nil {
-		if a.spec.Skills() != nil {
-			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.spec.Skills())...)
+		if a.spec.skills != nil {
+			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.spec.skills)...)
 		} else {
 			a.tools = tool.NewRegistry(tool.AllTools()...)
 		}
@@ -309,7 +309,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 // SetSystemPrompt sets the system prompt for the agent, which is used to
 // guide the behavior of the LLM for the agent.
 func (a *Agent) SetSystemPrompt(prompt string) {
-	a.spec.SetSystemPrompt(prompt)
+	a.spec.sysPrompt = prompt
 }
 
 // ListAllModels queries all active providers and groups models into a single list
