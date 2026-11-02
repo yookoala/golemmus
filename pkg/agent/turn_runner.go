@@ -281,16 +281,10 @@ func (r *turnRunner) CompactConversation() {
 		return
 	}
 
-	r.modelRegistry.ioLock.RLock()
 	compactor := r.compactor
-	var providerConfig *provider.ProviderConfig
-	model := r.modelRegistry.activeModel
+	providerConfig, model, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
 	useDefaultCompactor := compactor == nil
-	if r.modelRegistry.activeProviderCfg != nil {
-		configCopy := *r.modelRegistry.activeProviderCfg
-		providerConfig = &configCopy
-	}
-	r.modelRegistry.ioLock.RUnlock()
+	unlockRoute()
 	if compactor == nil {
 		if providerConfig == nil {
 			err = errors.New("active provider is not configured")
