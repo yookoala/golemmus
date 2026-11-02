@@ -166,6 +166,7 @@ func proxyGet(url, authorization string) error {
 
 func TestProviderOperationsAndOpenAIStreamingThroughProxy(t *testing.T) {
 	var upstreamRequests []string
+	var firstChunkAck chan struct{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamRequests = append(upstreamRequests, r.Method+" "+r.URL.Path)
 		switch r.URL.Path {
@@ -193,7 +194,16 @@ func TestProviderOperationsAndOpenAIStreamingThroughProxy(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&input)
 				if input["stream"] == true {
 					w.Header().Set("Content-Type", "text/event-stream")
-					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"stream\"}}]}\n\n")
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					select {
+					case <-firstChunkAck:
+					case <-r.Context().Done():
+						return
+					}
+					fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ed\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 					return
 				}
 			}
@@ -316,7 +326,16 @@ func TestProviderOperationsAndOpenAIStreamingThroughProxy(t *testing.T) {
 		prov := cfg.Providers[providerKey]
 		llm := provider.NewCustomOpenAILLM(prov.APIKey, prov.BaseURL, "test-model")
 		var streamed string
-		if _, err := llm.GenerateContent(context.Background(), nil, llms.WithStreamingFunc(func(_ context.Context, chunk []byte) error { streamed += string(chunk); return nil })); err != nil {
+		firstChunkAck = make(chan struct{})
+		acknowledged := false
+		if _, err := llm.GenerateContent(context.Background(), nil, llms.WithStreamingFunc(func(_ context.Context, chunk []byte) error {
+			streamed += string(chunk)
+			if !acknowledged && streamed == "stream" {
+				acknowledged = true
+				close(firstChunkAck)
+			}
+			return nil
+		})); err != nil {
 			t.Fatalf("%s streaming completion: %v", providerKey, err)
 		}
 		if streamed != "streamed" {
