@@ -10,19 +10,10 @@ import (
 	"github.com/yookoala/golemmus/pkg/session"
 )
 
-func (a *Agent) isShuttingDown() bool {
-	select {
-	case <-a.chDone:
-		return true
-	default:
-		return false
-	}
-}
-
 func (a *Agent) runCommandLoop() {
 	for {
 		select {
-		case <-a.chDone:
+		case <-a.gate.Done():
 			return
 		case request := <-a.chCommands:
 			a.handleUserCommand(request)
@@ -169,7 +160,7 @@ func (a *Agent) finishSessionsSelection(request *Request) {
 			a.emitCommandEvent(request, CommandStatusRejected, "invalid_action", "session selection action is not permitted")
 			return
 		}
-		if !a.tryBeginCommandOperation() {
+		if !a.gate.TryBeginCommand() {
 			a.emitCommandEvent(request, CommandStatusRejected, "busy", "session restore is unavailable while the agent is busy")
 			return
 		}
@@ -202,26 +193,26 @@ var ErrSessionRestoreBusy = errors.New("session restore is unavailable while the
 // is released exactly once when the handoff resolves, or when preparation
 // fails.
 func (a *Agent) PrepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
-	if !a.tryBeginCommandOperation() {
+	if !a.gate.TryBeginCommand() {
 		return nil, ErrSessionRestoreBusy
 	}
 	return a.prepareSessionRestore(id)
 }
 
 func (a *Agent) prepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
-	if a.manager == nil || a.isShuttingDown() {
-		a.finishOperation()
+	if a.manager == nil || a.gate.IsShuttingDown() {
+		a.gate.FinishOperation()
 		return nil, errors.New("conversation restoration is unavailable")
 	}
 	handoff, err := a.manager.PrepareRestore(id, session.PrepareOptions{
 		Target:     a.sess,
 		Ctx:        a.spec.ctx,
-		AgentDone:  a.chDone,
-		OnResolve:  a.finishOperation,
+		AgentDone:  a.gate.Done(),
+		OnResolve:  a.gate.FinishOperation,
 		OnRestored: func() { a.setEventContext("", "") },
 	})
 	if err != nil {
-		a.finishOperation()
+		a.gate.FinishOperation()
 	}
 	return handoff, err
 }
@@ -232,7 +223,7 @@ func (a *Agent) handleCompactCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /compact")
 		return
 	}
-	if !a.tryBeginCommandOperation() {
+	if !a.gate.TryBeginCommand() {
 		a.emitCommandEvent(request, CommandStatusRejected, "busy", "/compact is unavailable while the agent is busy")
 		return
 	}
@@ -244,107 +235,8 @@ func (a *Agent) handleCompactCommand(request *Request) {
 	a.emitCommandEvent(request, CommandStatusAccepted, "", "compaction started")
 	go func() {
 		a.compactConversation()
-		a.finishOperation()
+		a.gate.FinishOperation()
 	}()
-}
-
-func (a *Agent) tryBeginCommandOperation() bool {
-	a.operationMu.Lock()
-	defer a.operationMu.Unlock()
-	if a.operationActive || a.pendingAction != nil || a.commandInFlight != 0 {
-		return false
-	}
-	a.operationActive = true
-	a.operationDone = make(chan struct{})
-	return true
-}
-
-func (a *Agent) beginOperation() bool {
-	for {
-		a.operationMu.Lock()
-		if a.operationActive {
-			done := a.operationDone
-			a.operationMu.Unlock()
-			if done == nil {
-				return false
-			}
-			select {
-			case <-done:
-				continue
-			case <-a.chDone:
-				return false
-			}
-		}
-		if a.commandInFlight != 0 {
-			resolved := a.commandsResolved
-			a.operationMu.Unlock()
-			select {
-			case <-resolved:
-				continue
-			case <-a.chDone:
-				return false
-			}
-		}
-		if a.pendingAction != nil {
-			action := a.pendingAction
-			a.pendingAction = nil
-			a.pendingActionKey = nil
-			a.operationActive = true
-			a.operationDone = make(chan struct{})
-			a.operationMu.Unlock()
-			action()
-			a.finishOperation()
-			continue
-		}
-		a.operationActive = true
-		a.operationDone = make(chan struct{})
-		a.operationMu.Unlock()
-		return true
-	}
-}
-
-func (a *Agent) finishOperation() {
-	for {
-		a.operationMu.Lock()
-		if a.isShuttingDown() {
-			a.pendingAction = nil
-			a.pendingActionKey = nil
-			a.operationActive = false
-			done := a.operationDone
-			a.operationDone = nil
-			if done != nil {
-				close(done)
-			}
-			a.operationMu.Unlock()
-			return
-		}
-		if a.pendingAction != nil {
-			action := a.pendingAction
-			a.pendingAction = nil
-			a.pendingActionKey = nil
-			a.operationMu.Unlock()
-			action()
-			continue
-		}
-		if a.commandInFlight != 0 {
-			resolved := a.commandsResolved
-			a.operationMu.Unlock()
-			select {
-			case <-resolved:
-				continue
-			case <-a.chDone:
-				continue
-			}
-		}
-		a.operationActive = false
-		done := a.operationDone
-		a.operationDone = nil
-		if done != nil {
-			close(done)
-		}
-		a.operationMu.Unlock()
-		return
-	}
 }
 
 func (a *Agent) emitCommandEvent(request *Request, status CommandStatus, code, message string) {
