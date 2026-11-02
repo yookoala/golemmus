@@ -124,7 +124,7 @@ func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) 
 		_ = a.Exit()
 	}()
 	if err := a.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "switch-to-openai", Command: &agent.UserCommand{Name: agent.CommandModel, Arguments: []string{"openai", "strata-model"}}}); err != nil {
-		t.Fatalf("send /model command: %v", err)
+		t.Fatalf("send /models command: %v", err)
 	}
 	deadline := time.After(2 * time.Second)
 	for {

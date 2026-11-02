@@ -1110,7 +1110,7 @@ func TestProviderPingDiagnosticDoesNotUnlockTurnAndStreamingRecoversStatus(t *te
 	if !model.Receiving || model.Sidebar.APIStatus != "Provider unavailable" {
 		t.Fatalf("ping diagnostic ended turn or was hidden: receiving=%t api=%q", model.Receiving, model.Sidebar.APIStatus)
 	}
-	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/model"})
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/models"})
 	model = updated.(BasicStateModel)
 	if cmd == nil || model.ModelSelectorVisible || !model.Receiving {
 		t.Fatal("model command should route while preserving the active turn")
@@ -1181,17 +1181,17 @@ func TestBasicStateModelRoutesModelCommandToAgent(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
-	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  /model  "})
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  /models  "})
 	model = updated.(BasicStateModel)
 	if cmd == nil {
-		t.Fatal("expected /model to return a command request")
+		t.Fatal("expected /models to return a command request")
 	}
 	result, ok := cmd().(agentSendResultMsg)
 	if !ok || result.err != nil {
 		t.Fatalf("model command send result = %#v", result)
 	}
 	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command.Name != agent.CommandModel {
-		t.Fatalf("/model was not routed as an agent command: %#v", client.requests)
+		t.Fatalf("/models was not routed as an agent command: %#v", client.requests)
 	}
 	if model.ModelSelectorVisible || model.InputBox.Value() != "" || model.OutputBox.Content != "" {
 		t.Fatal("TUI should wait for an agent selection event without showing local model data")
@@ -1202,7 +1202,7 @@ func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
-	continuation := json.RawMessage(`{"version":1,"command":"model","correlation":"request-1","state":{}}`)
+	continuation := json.RawMessage(`{"version":1,"command":"models","correlation":"request-1","state":{}}`)
 	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
 		Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Code: "selection_required", Message: "choose a model",
 	}}})
@@ -1252,7 +1252,7 @@ func TestBasicStateModelSelectionCancelReturnsTypedResult(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
 	model.Agent = client
-	model.Selection = &agent.SelectionRequest{Name: agent.CommandModel, CommandID: "request-2", Continuation: json.RawMessage(`{"version":1,"command":"model","correlation":"request-2"}`)}
+	model.Selection = &agent.SelectionRequest{Name: agent.CommandModel, CommandID: "request-2", Continuation: json.RawMessage(`{"version":1,"command":"models","correlation":"request-2"}`)}
 	model.ModelSelectorVisible = true
 	model.Focus = FocusModelSelector
 	updated, cmd := model.Update(component.ModelSelectorCanceledMsg{})
@@ -1281,7 +1281,7 @@ func TestPickerEscCancelsSelectionWithoutStoppingActiveTurn(t *testing.T) {
 	model.ActiveTurnID = "active-turn"
 	model.Selection = &agent.SelectionRequest{
 		Name: agent.CommandModel, CommandID: "picker-1",
-		Continuation: json.RawMessage(`{"version":1,"command":"model","correlation":"picker-1"}`),
+		Continuation: json.RawMessage(`{"version":1,"command":"models","correlation":"picker-1"}`),
 		Cancellable:  true,
 	}
 	model.ModelSelectorVisible = true
@@ -1320,14 +1320,14 @@ func TestBasicStateModelRoutesCommandsWhileReceiving(t *testing.T) {
 	model.Agent = client
 	model.Receiving = true
 
-	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  /model  "})
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  /models  "})
 	model = updated.(BasicStateModel)
 	if cmd == nil || len(client.requests) != 0 {
-		t.Fatal("/model should be accepted asynchronously while receiving")
+		t.Fatal("/models should be accepted asynchronously while receiving")
 	}
 	cmd()
 	if len(client.requests) != 1 || !model.Receiving || model.ModelSelectorVisible {
-		t.Fatal("/model request changed the active turn or opened a local selector")
+		t.Fatal("/models request changed the active turn or opened a local selector")
 	}
 	updated, promptCmd := model.Update(component.InputSubmitMsg{Value: "new prompt"})
 	model = updated.(BasicStateModel)
@@ -1338,10 +1338,10 @@ func TestBasicStateModelRoutesCommandsWhileReceiving(t *testing.T) {
 
 func TestBasicStateModelModelCommandWithoutAgentShowsError(t *testing.T) {
 	model := NewBasicStateModel()
-	updated, cmd := model.Update(component.InputSubmitMsg{Value: " /model "})
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: " /models "})
 	model = updated.(BasicStateModel)
 	if cmd != nil || model.ModelSelectorVisible {
-		t.Fatal("/model without an agent should not open the selector or start a command")
+		t.Fatal("/models without an agent should not open the selector or start a command")
 	}
 	if !strings.Contains(model.OutputBox.Content, "agent is not configured") {
 		t.Fatalf("expected missing-agent error, got %q", model.OutputBox.Content)
@@ -1522,7 +1522,7 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 		agent     AgentClient
 	}{
 		{content: "  "},
-		{content: "/model", agent: client},
+		{content: "/models", agent: client},
 		{content: "busy", receiving: true, agent: client},
 		{content: "missing agent"},
 	} {
@@ -1530,9 +1530,9 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 		model.Agent = test.agent
 		model.Receiving = test.receiving
 		_, cmd := model.Update(component.InputSubmitMsg{Value: test.content})
-		if test.content == "/model" && cmd != nil {
+		if test.content == "/models" && cmd != nil {
 			if _, ok := cmd().(agentSendResultMsg); !ok {
-				t.Fatal("/model should send a typed agent command")
+				t.Fatal("/models should send a typed agent command")
 			}
 		} else if cmd != nil {
 			t.Fatalf("rejected prompt %q unexpectedly returned a command", test.content)
