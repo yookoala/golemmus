@@ -348,22 +348,5 @@ func (a *Agent) finishOperation() {
 }
 
 func (a *Agent) emitCommandEvent(request *Request, status CommandStatus, code, message string) {
-	if request == nil {
-		request = &Request{}
-	}
-	name := CommandName("")
-	if request.Command != nil {
-		name = request.Command.Name
-	}
-	a.emitStandaloneEvent(&Event{
-		Kind: EventKindCommand,
-		Type: EventTypeOperation,
-		Command: &CommandEvent{
-			RequestID: request.ID,
-			Name:      name,
-			Status:    status,
-			Code:      code,
-			Message:   message,
-		},
-	})
+	a.events.EmitCommand(request, status, code, message)
 }

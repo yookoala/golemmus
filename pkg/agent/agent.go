@@ -58,13 +58,8 @@ type Agent struct {
 	// completion dispatch, and supersede bookkeeping.
 	modelCmd *modelCommand
 
-	// chEvents is the channel for sending side effects (like chat response, tool calls
-	// or reasoning) to observer(s).
-	chEvents          chan *Event
-	eventMu           sync.RWMutex
-	eventSubscribers  map[uint64]*eventSubscriber
-	nextSubscriberID  uint64
-	legacyReceiveUsed atomic.Bool
+	// events publishes side effects to observers and preserves legacy delivery.
+	events EventPublisher
 
 	// chDone is the channel for signaling that the agent has completed its operations and is ready to exit.
 	chDone   chan int
@@ -93,41 +88,6 @@ type Agent struct {
 	pingInFlight   atomic.Bool
 
 	conversationCompactor session.ConversationCompactor
-	eventContextMu        sync.RWMutex
-	eventTurnID           string
-	eventGenerationID     string
-}
-
-type eventSubscriber struct {
-	events   chan *Event
-	done     chan struct{}
-	sendMu   sync.RWMutex
-	stopOnce sync.Once
-}
-
-func (s *eventSubscriber) publish(event *Event) bool {
-	s.sendMu.RLock()
-	defer s.sendMu.RUnlock()
-	select {
-	case <-s.done:
-		return true
-	default:
-	}
-	select {
-	case s.events <- event:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *eventSubscriber) stop() {
-	s.stopOnce.Do(func() {
-		s.sendMu.Lock()
-		close(s.done)
-		close(s.events)
-		s.sendMu.Unlock()
-	})
 }
 
 type TurnPhase string
@@ -165,69 +125,15 @@ func DefaultTurnMonitorOptions() TurnMonitorOptions {
 }
 
 func (a *Agent) emitEvent(event *Event) {
-	a.emitEventWithContext(event, true)
+	a.events.Emit(event)
 }
 
 func (a *Agent) emitStandaloneEvent(event *Event) {
-	a.emitEventWithContext(event, false)
-}
-
-func (a *Agent) emitEventWithContext(event *Event, inheritContext bool) {
-	a.eventContextMu.RLock()
-	if inheritContext && event.TurnID == "" {
-		event.TurnID = a.eventTurnID
-	}
-	if inheritContext && event.GenerationID == "" {
-		event.GenerationID = a.eventGenerationID
-	}
-	a.eventContextMu.RUnlock()
-	event.ActorID = a.spec.id
-	event.ActorType = a.spec.agentType
-	event.OccurredAt = time.Now()
-	if event.Kind == "" {
-		event.Kind = EventKindTurn
-	}
-	a.publishEvent(event)
-}
-
-func (a *Agent) publishEvent(event *Event) {
-	if a.legacyReceiveUsed.Load() {
-		select {
-		case a.chEvents <- event:
-		case <-a.chDone:
-			return
-		}
-	}
-	a.eventMu.RLock()
-	subscribers := make([]*eventSubscriber, 0, len(a.eventSubscribers))
-	for _, subscriber := range a.eventSubscribers {
-		subscribers = append(subscribers, subscriber)
-	}
-	a.eventMu.RUnlock()
-	for _, subscriber := range subscribers {
-		if !subscriber.publish(event) {
-			a.removeEventSubscriber(subscriber)
-		}
-	}
-}
-
-func (a *Agent) removeEventSubscriber(target *eventSubscriber) {
-	a.eventMu.Lock()
-	for id, subscriber := range a.eventSubscribers {
-		if subscriber == target {
-			delete(a.eventSubscribers, id)
-			break
-		}
-	}
-	a.eventMu.Unlock()
-	target.stop()
+	a.events.EmitStandalone(event)
 }
 
 func (a *Agent) setEventContext(turnID, generationID string) {
-	a.eventContextMu.Lock()
-	a.eventTurnID = turnID
-	a.eventGenerationID = generationID
-	a.eventContextMu.Unlock()
+	a.events.SetContext(turnID, generationID)
 }
 
 // EventType specifies the type of communication from an agent to its caller (user or other agent).
@@ -378,14 +284,12 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		spec:             agentSpec{id: uuid.New(), logger: slog.Default(), sysPrompt: "You are a helpful assistant."},
-		sess:             session.NewSession(slog.Default(), "[UNFINISHED]"),
-		chRequests:       make(chan *Request),
-		chCommands:       make(chan *Request, 32),
-		commandWorkers:   make(chan struct{}, 4),
-		chEvents:         make(chan *Event, 128),
-		eventSubscribers: make(map[uint64]*eventSubscriber),
-		chDone:           make(chan int),
+		spec:           agentSpec{id: uuid.New(), logger: slog.Default(), sysPrompt: "You are a helpful assistant."},
+		sess:           session.NewSession(slog.Default(), "[UNFINISHED]"),
+		chRequests:     make(chan *Request),
+		chCommands:     make(chan *Request, 32),
+		commandWorkers: make(chan struct{}, 4),
+		chDone:         make(chan int),
 		modelRegistry: &modelRegistry{
 			ioLock:            new(sync.RWMutex),
 			activeProviderKey: "default",
@@ -411,6 +315,9 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			}
 			logger.Error("Failed to apply agent config", "error", err)
 		}
+	}
+	if a.events == nil {
+		a.events = newEventBus(&a.spec, a.chDone)
 	}
 
 	// The model registry shares the agent's database reference; the app
@@ -1075,49 +982,11 @@ func channelClosed(ch <-chan struct{}) bool {
 
 // Receive waits for a message from the agent.
 func (a *Agent) Receive() (*Event, error) {
-	a.legacyReceiveUsed.Store(true)
-	select {
-	case <-a.chDone:
-		return nil, fmt.Errorf("agent is done")
-	case o := <-a.chEvents:
-		return o, nil
-	}
+	return a.events.Receive()
 }
 
 func (a *Agent) Subscribe() (<-chan *Event, func()) {
-	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
-	a.eventMu.Lock()
-	select {
-	case <-a.chDone:
-		a.eventMu.Unlock()
-		subscriber.stop()
-		return subscriber.events, func() {}
-	default:
-	}
-	a.nextSubscriberID++
-	id := a.nextSubscriberID
-	a.eventSubscribers[id] = subscriber
-	a.eventMu.Unlock()
-	state := a.ActiveModelState()
-	if state.ModelID != "" {
-		subscriber.publish(&Event{
-			Kind:       EventKindModelState,
-			ModelState: &state,
-			ActorID:    a.spec.id,
-			ActorType:  a.spec.agentType,
-			OccurredAt: time.Now(),
-		})
-	}
-	var once sync.Once
-	unsubscribe := func() {
-		once.Do(func() {
-			a.eventMu.Lock()
-			delete(a.eventSubscribers, id)
-			a.eventMu.Unlock()
-			subscriber.stop()
-		})
-	}
-	return subscriber.events, unsubscribe
+	return a.events.Subscribe(a.ActiveModelState())
 }
 
 // Send sends a message to the agent.
@@ -1150,16 +1019,7 @@ func (a *Agent) Send(req *Request) error {
 func (a *Agent) Exit() error {
 	a.exitOnce.Do(func() {
 		close(a.chDone)
-		a.eventMu.Lock()
-		subscribers := make([]*eventSubscriber, 0, len(a.eventSubscribers))
-		for id, subscriber := range a.eventSubscribers {
-			subscribers = append(subscribers, subscriber)
-			delete(a.eventSubscribers, id)
-		}
-		a.eventMu.Unlock()
-		for _, subscriber := range subscribers {
-			subscriber.stop()
-		}
+		a.events.Close()
 	})
 	return nil
 }
