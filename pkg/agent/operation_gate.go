@@ -174,14 +174,11 @@ func (g *operationGate) FinishOperation() {
 	}
 }
 
-func (g *operationGate) TrackCommandSend(reserve func(), enqueue func() error) error {
+func (g *operationGate) TrackCommandSend(enqueue func() error) error {
 	g.operationMu.Lock()
 	defer g.operationMu.Unlock()
 	if g.IsShuttingDown() {
 		return fmt.Errorf("agent is done")
-	}
-	if reserve != nil {
-		reserve()
 	}
 	if g.commandInFlight == 0 {
 		g.commandsResolved = make(chan struct{})
@@ -192,6 +189,10 @@ func (g *operationGate) TrackCommandSend(reserve func(), enqueue func() error) e
 		return err
 	}
 	return nil
+}
+
+func (g *operationGate) QueueOrRunAction(key any, action func()) (ScheduleOutcome, any) {
+	return g.ScheduleOrDefer(key, action)
 }
 
 func (g *operationGate) ResolveTrackedCommand() {

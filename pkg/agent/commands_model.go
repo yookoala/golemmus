@@ -52,10 +52,9 @@ func (mc *modelCommand) isFinalizedModelSelection(request *Request) bool {
 
 func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 	a := mc.a
-	return a.gate.TrackCommandSend(func() {
+	return a.gate.TrackCommandSend(func() error {
 		request.modelSelectionOrder = mc.reserveModelSelectionOrder()
 		request.modelSelectionTracked = true
-	}, func() error {
 		if err := a.commands.EnqueueTracked(request); err != nil {
 			request.modelSelectionTracked = false
 			return err
@@ -65,6 +64,9 @@ func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 }
 
 func (mc *modelCommand) resolveSelection(request *Request) {
+	if request == nil || !request.modelSelectionTracked {
+		return
+	}
 	mc.a.gate.ResolveTrackedSelection(request)
 }
 
@@ -294,7 +296,7 @@ func (mc *modelCommand) completeModelSelection(request *Request, model *ModelInf
 func (mc *modelCommand) queueModelSwitch(requestID string, model ModelInfo) {
 	a := mc.a
 	pending := &pendingModelSwitch{RequestID: requestID, Model: model}
-	outcome, previousKey := a.gate.ScheduleOrDefer(pending, func() { mc.applyModelSwitch(pending) })
+	outcome, previousKey := a.gate.QueueOrRunAction(pending, func() { mc.applyModelSwitch(pending) })
 	switch outcome {
 	case ScheduleShutdown:
 		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")

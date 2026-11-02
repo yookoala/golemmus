@@ -65,27 +65,27 @@ func (r *turnRunner) RunTurn(req *Request) {
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
 
 		// Generate on the fly using active configuration
-		r.modelRegistry.ioLock.RLock()
+		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
 		// Setup cancelable context for this generation run
 		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.ctx)
 
 		ctx, l := reqCtx, r.spec.logger
 
-		if r.modelRegistry.activeProviderCfg == nil {
+		if providerCfg == nil {
 			l.Error("Active provider is not configured")
-			r.modelRegistry.ioLock.RUnlock()
+			unlockRoute()
 			finishRequest()
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 			break
 		}
 
-		providerConfig := *r.modelRegistry.activeProviderCfg
+		providerConfig := *providerCfg
 		llm := provider.NewCustomOpenAILLM(
 			providerConfig.APIKey,
 			providerConfig.BaseURL,
-			r.modelRegistry.activeModel,
+			activeModel,
 		)
-		r.modelRegistry.ioLock.RUnlock()
+		unlockRoute()
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 		activity := newInferenceActivity()
 		monitorStop := make(chan struct{})
@@ -280,16 +280,10 @@ func (r *turnRunner) CompactConversation() {
 		return
 	}
 
-	r.modelRegistry.ioLock.RLock()
+	providerConfig, model, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
 	compactor := r.compactor
-	var providerConfig *provider.ProviderConfig
-	model := r.modelRegistry.activeModel
 	useDefaultCompactor := compactor == nil
-	if r.modelRegistry.activeProviderCfg != nil {
-		configCopy := *r.modelRegistry.activeProviderCfg
-		providerConfig = &configCopy
-	}
-	r.modelRegistry.ioLock.RUnlock()
+	unlockRoute()
 	if compactor == nil {
 		if providerConfig == nil {
 			err = errors.New("active provider is not configured")

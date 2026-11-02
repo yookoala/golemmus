@@ -42,6 +42,19 @@ func (r *modelRegistry) SetDB(database *db.DB) {
 	r.ioLock.Unlock()
 }
 
+// SnapshotActiveRoute acquires a read lock on ioLock and returns a copy of the
+// active provider configuration (or nil), the active model ID, and an unlock
+// function that must be called by the caller.
+func (r *modelRegistry) SnapshotActiveRoute() (*provider.ProviderConfig, string, func()) {
+	r.ioLock.RLock()
+	var cfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		cfg = &copyCfg
+	}
+	return cfg, r.activeModel, r.ioLock.RUnlock
+}
+
 // --- candidates ---
 
 // ListAllModels queries all active providers and groups models into a single list
