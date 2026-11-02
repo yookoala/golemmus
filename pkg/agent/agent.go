@@ -429,7 +429,13 @@ func (a *Agent) Receive() (*Event, error) {
 }
 
 func (a *Agent) Subscribe() (<-chan *Event, func()) {
-	return a.events.Subscribe(a.ActiveModelState(), a.spec.AgentState())
+	modelState, agentState := a.ActiveModelState(), a.spec.AgentState()
+	if publisher, ok := a.events.(agentStateSubscriber); ok {
+		return publisher.subscribeWithAgentState(modelState, agentState)
+	}
+	events, unsubscribe := a.events.Subscribe(modelState)
+	a.events.EmitStandalone(&Event{Kind: EventKindAgentState, AgentState: &agentState})
+	return events, unsubscribe
 }
 
 // Send sends a message to the agent.
