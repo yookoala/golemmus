@@ -173,6 +173,64 @@ func TestToolsEnforceSecurityContextBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestPlannerImplementerAndReviewerPolicies(t *testing.T) {
+	workDir := t.TempDir()
+	for _, policy := range []struct {
+		name        string
+		rules       []tool.PermissionRule
+		allowWrite  bool
+		allowGitLog bool
+	}{
+		{
+			name: "planner",
+			rules: []tool.PermissionRule{
+				{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+				{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+				{Action: "edit", Resource: "docs/**", Effect: tool.EffectAllow},
+				{Action: "git", Resource: "log*", Effect: tool.EffectAllow},
+			},
+			allowGitLog: true,
+		},
+		{
+			name: "implementer",
+			rules: []tool.PermissionRule{
+				{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+				{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+				{Action: "write", Resource: "src/**", Effect: tool.EffectAllow},
+				{Action: "git", Resource: "status*", Effect: tool.EffectAllow},
+				{Action: "bash", Resource: "go test*", Effect: tool.EffectAllow},
+			},
+			allowWrite: true,
+		},
+		{
+			name: "reviewer",
+			rules: []tool.PermissionRule{
+				{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+				{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+				{Action: "git", Resource: "log*", Effect: tool.EffectAllow},
+				{Action: "git", Resource: "diff*", Effect: tool.EffectAllow},
+				{Action: "git", Resource: "status*", Effect: tool.EffectAllow},
+			},
+			allowGitLog: true,
+		},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{AgentName: policy.name, WorkDir: workDir, Rules: policy.rules})
+			if tool.CanUseTool(ctx, "read") != true || tool.CanUseTool(ctx, "bash") != (policy.name == "implementer") {
+				t.Fatalf("unexpected tool visibility: read=%v bash=%v", tool.CanUseTool(ctx, "read"), tool.CanUseTool(ctx, "bash"))
+			}
+			writeErr := tool.CheckPathPermission(ctx, "write_file", filepath.Join(workDir, "src", "main.go"))
+			if (writeErr == nil) != policy.allowWrite {
+				t.Fatalf("write permission error = %v", writeErr)
+			}
+			gitErr := tool.CheckCommandPermission(ctx, "git", "log --oneline")
+			if (gitErr == nil) != policy.allowGitLog {
+				t.Fatalf("git log permission error = %v", gitErr)
+			}
+		})
+	}
+}
+
 func quoteJSON(s string) string {
 	encoded, _ := json.Marshal(s)
 	return string(encoded)
