@@ -544,7 +544,7 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 	if command == nil {
 		return
 	}
-	if command.Name == agent.CommandModel && command.Status == agent.CommandStatusAccepted && command.Code == "selection_required" {
+	if (command.Name == agent.CommandModel || command.Name == agent.CommandAgents) && command.Status == agent.CommandStatusAccepted && command.Code == "selection_required" {
 		return
 	}
 	if command.Name == agent.CommandCompact && command.Status == agent.CommandStatusAccepted {
