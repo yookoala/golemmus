@@ -304,6 +304,7 @@ func WithConversationCompactor(compactor session.ConversationCompactor) AgentOpt
 func WithDB(database *db.DB) AgentOption {
 	return newAgentOption(fmt.Sprintf("set database connection (nil=%t)", database == nil), func(a *Agent) error {
 		a.spec.SetDB(database)
+		a.modelRegistry.SetDB(database)
 		return nil
 	})
 }

@@ -17,11 +17,6 @@ type TurnMonitor interface {
 	Monitor(ctx context.Context, stopped <-chan struct{}, activity *inferenceActivity, cfg *provider.ProviderConfig, emit func(*Event))
 }
 
-// InferenceActivity is the exported name for the activity handle passed to a
-// TurnMonitor, allowing monitors implemented outside this package to satisfy
-// the interface.
-type InferenceActivity = inferenceActivity
-
 type TurnMonitorOptions struct {
 	IdleWarningAfter    time.Duration
 	PingDelayAfterIdle  time.Duration
