@@ -161,12 +161,12 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 	}
 	ready := make(chan struct{})
 	if a.commands.TryRunWorker(func() {
+		<-ready
 		defer func() {
 			if request.modelSelectionTracked {
 				mc.resolveSelection(request)
 			}
 		}()
-		<-ready
 		if a.gate.IsShuttingDown() {
 			return
 		}
