@@ -75,6 +75,27 @@ func (s *Session) Initialize(systemPrompt string) {
 	publish()
 }
 
+// SetSystemPrompt updates the conversation's system prompt and publishes the change.
+func (s *Session) SetSystemPrompt(prompt string) {
+	s.historyMu.Lock()
+	system := llms.TextParts(llms.ChatMessageTypeSystem, prompt)
+	switch {
+	case len(s.messages) == 0:
+		s.messages = []llms.MessageContent{system}
+	case s.messages[0].Role == llms.ChatMessageTypeSystem:
+		s.messages[0] = system
+	default:
+		s.messages = append([]llms.MessageContent{system}, s.messages...)
+		if s.lastUserIndex >= 0 {
+			s.lastUserIndex++
+		}
+	}
+	s.historyVersion++
+	publish := s.historyPublicationLocked()
+	s.historyMu.Unlock()
+	publish()
+}
+
 // Messages returns a cloned snapshot of the conversation, or nil when history
 // has not been initialized.
 func (s *Session) Messages() []llms.MessageContent {
