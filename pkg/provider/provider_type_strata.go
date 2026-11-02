@@ -60,8 +60,18 @@ func strataURL(p *ProviderConfig, path string) (string, error) {
 	// or "http://localhost:8080/v1" while ensuring consistent paths for
 	// both root endpoints (/health, /props, /metrics) and /v1 endpoints.
 	root := *baseURL
-	trimmedPath := strings.TrimSuffix(strings.TrimSuffix(root.Path, "/"), "/v1")
+	trimmedPath := strings.TrimSuffix(root.Path, "/")
+	if trimmedPath != "/providers/v1" {
+		trimmedPath = strings.TrimSuffix(trimmedPath, "/v1")
+	}
 	root.Path = trimmedPath
+	if root.RawPath != "" {
+		trimmedRawPath := strings.TrimSuffix(root.RawPath, "/")
+		if trimmedRawPath != "/providers/v1" {
+			trimmedRawPath = strings.TrimSuffix(trimmedRawPath, "/v1")
+		}
+		root.RawPath = trimmedRawPath
+	}
 
 	return root.JoinPath(path).String(), nil
 }

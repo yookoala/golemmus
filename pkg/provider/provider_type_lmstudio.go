@@ -5,7 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 )
+
+func lmStudioNativeURL(baseURL, path string) string {
+	trimmed := strings.TrimRight(baseURL, "/")
+	if strings.HasSuffix(trimmed, "/v1") && !strings.HasSuffix(trimmed, "/providers/v1") {
+		trimmed = strings.TrimSuffix(trimmed, "/v1")
+	}
+	return trimmed + path
+}
 
 // lmStudioModelsResponse maps to the response from LM Studio's /v1/models endpoint (OpenAI compatible).
 type lmStudioModelsResponse struct {
@@ -104,12 +113,7 @@ func LmStudioGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*Pro
 	// We'll fallback to standard OpenAI attributes if the /api/v1 query fails (for some proxies)
 
 	// Create native endpoint. Example: /v1 -> /api/v1/models. If they didn't map /v1, map properly.
-	var nativeURL string
-	if len(p.BaseURL) > 3 && p.BaseURL[len(p.BaseURL)-3:] == "/v1" {
-		nativeURL = p.BaseURL[:len(p.BaseURL)-3] + "/api/v1/models"
-	} else {
-		nativeURL = p.BaseURL + "/api/v1/models" // Best guess fallback
-	}
+	nativeURL := lmStudioNativeURL(p.BaseURL, "/api/v1/models")
 
 	req, err := http.NewRequest("GET", nativeURL, nil)
 	if err != nil {
@@ -201,12 +205,7 @@ func LmStudioLoadModel(c *http.Client, p *ProviderConfig, model string) error {
 		return fmt.Errorf("no base URL provided for LmStudio provider")
 	}
 
-	var nativeURL string
-	if len(p.BaseURL) > 3 && p.BaseURL[len(p.BaseURL)-3:] == "/v1" {
-		nativeURL = p.BaseURL[:len(p.BaseURL)-3] + "/api/v1/models/load"
-	} else {
-		nativeURL = p.BaseURL + "/api/v1/models/load"
-	}
+	nativeURL := lmStudioNativeURL(p.BaseURL, "/api/v1/models/load")
 
 	// Payload expected for LM Studio native /api/v1/models/load
 	payload := []byte(fmt.Sprintf(`{"model": "%s", "echo_load_config": true}`, model))
@@ -241,12 +240,7 @@ func LmStudioUnloadModel(c *http.Client, p *ProviderConfig, model string) error 
 		return fmt.Errorf("no base URL provided for LmStudio provider")
 	}
 
-	var nativeURL string
-	if len(p.BaseURL) > 3 && p.BaseURL[len(p.BaseURL)-3:] == "/v1" {
-		nativeURL = p.BaseURL[:len(p.BaseURL)-3] + "/api/v1/models/unload"
-	} else {
-		nativeURL = p.BaseURL + "/api/v1/models/unload"
-	}
+	nativeURL := lmStudioNativeURL(p.BaseURL, "/api/v1/models/unload")
 
 	// Payload expected for LM Studio native /api/v1/models/unload
 	payload := []byte(fmt.Sprintf(`{"model": "%s"}`, model))

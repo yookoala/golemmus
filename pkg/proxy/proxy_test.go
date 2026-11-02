@@ -307,3 +307,145 @@ func TestProviderOperationsAndOpenAIStreamingThroughProxy(t *testing.T) {
 		t.Fatalf("only %d upstream requests were received: %v", len(upstreamRequests), upstreamRequests)
 	}
 }
+
+func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
+	for _, basePath := range []string{"", "/v1"} {
+		t.Run("strata upstream "+basePath, func(t *testing.T) {
+			var requests []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method+" "+r.URL.Path)
+				switch r.URL.Path {
+				case "/health":
+					w.WriteHeader(http.StatusOK)
+				case "/v1/models":
+					fmt.Fprint(w, `{"data":[{"id":"strata-model"}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer upstream.Close()
+
+			cfg, server := discoverProvider(t, "v1", provider.ProviderConfig{Type: "strata", BaseURL: upstream.URL + basePath})
+			defer server.Close()
+			if got := cfg.Providers["v1"].BaseURL; !strings.HasSuffix(got, "/providers/v1/v1") {
+				t.Fatalf("discovered strata URL = %q, want /providers/v1/v1 suffix", got)
+			}
+			strata := cfg.Providers["v1"]
+			if err := provider.StrataPing(server.Client(), &strata); err != nil {
+				t.Fatalf("StrataPing: %v", err)
+			}
+			models, err := provider.StrataGetModelIds(server.Client(), &strata)
+			if err != nil || len(models) != 1 || models[0] != "strata-model" {
+				t.Fatalf("StrataGetModelIds = %v, %v", models, err)
+			}
+			if strings.Join(requests, ",") != "GET /health,GET /v1/models" {
+				t.Fatalf("upstream requests = %v", requests)
+			}
+		})
+	}
+
+	t.Run("lmstudio key v1", func(t *testing.T) {
+		var requests []string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests = append(requests, r.Method+" "+r.URL.Path)
+			switch r.URL.Path {
+			case "/api/v1/models":
+				fmt.Fprint(w, `{"models":[{"key":"lm-model","max_context_length":8192,"publisher":"test","architecture":"transformer"}]}`)
+			case "/api/v1/models/load":
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+
+		cfg, server := discoverProvider(t, "v1", provider.ProviderConfig{Type: "lmstudio", BaseURL: upstream.URL})
+		defer server.Close()
+		if got := cfg.Providers["v1"].BaseURL; !strings.HasSuffix(got, "/providers/v1") {
+			t.Fatalf("discovered lmstudio URL = %q, want /providers/v1 suffix", got)
+		}
+		lmstudio := cfg.Providers["v1"]
+		info, err := provider.LmStudioGetModelInfo(server.Client(), &lmstudio, "lm-model")
+		if err != nil || info.Id != "lm-model" || info.ContextSize != 8192 {
+			t.Fatalf("LmStudioGetModelInfo = %+v, %v", info, err)
+		}
+		if err := provider.LmStudioLoadModel(server.Client(), &lmstudio, "lm-model"); err != nil {
+			t.Fatalf("LmStudioLoadModel: %v", err)
+		}
+		if strings.Join(requests, ",") != "GET /api/v1/models,POST /api/v1/models/load" {
+			t.Fatalf("upstream requests = %v", requests)
+		}
+	})
+
+	t.Run("escaped provider key and path", func(t *testing.T) {
+		var escapedPaths []string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			escapedPaths = append(escapedPaths, r.URL.EscapedPath())
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models":
+				fmt.Fprint(w, `{"data":[{"id":"strata-model"}]}`)
+			case "/v1/chat/completions":
+				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"complete"},"finish_reason":"stop"}]}`)
+			case "/v1/models/model/with-slash":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+
+		cfg, server := discoverProvider(t, "team/strata", provider.ProviderConfig{Type: "strata", BaseURL: upstream.URL})
+		defer server.Close()
+		prov := cfg.Providers["team/strata"]
+		if !strings.Contains(prov.BaseURL, "/providers/team%2Fstrata/v1") {
+			t.Fatalf("discovered escaped provider URL = %q", prov.BaseURL)
+		}
+		if err := provider.StrataPing(server.Client(), &prov); err != nil {
+			t.Fatalf("StrataPing: %v", err)
+		}
+		models, err := provider.StrataGetModelIds(server.Client(), &prov)
+		if err != nil || len(models) != 1 || models[0] != "strata-model" {
+			t.Fatalf("StrataGetModelIds = %v, %v", models, err)
+		}
+		llm := provider.NewCustomOpenAILLM(prov.APIKey, prov.BaseURL, "test-model")
+		response, err := llm.GenerateContent(context.Background(), nil)
+		if err != nil || len(response.Choices) != 1 || response.Choices[0].Content != "complete" {
+			t.Fatalf("CustomOpenAILLM response = %+v, %v", response, err)
+		}
+		request, err := http.NewRequest(http.MethodGet, prov.BaseURL+"/models/model%2Fwith-slash", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := server.Client().Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("escaped path status = %d", resp.StatusCode)
+		}
+		if strings.Join(escapedPaths, ",") != "/health,/v1/models,/v1/chat/completions,/v1/models/model%2Fwith-slash" {
+			t.Fatalf("upstream escaped paths = %v", escapedPaths)
+		}
+	})
+}
+
+func discoverProvider(t *testing.T, key string, providerConfig provider.ProviderConfig) (*config.Config, *httptest.Server) {
+	t.Helper()
+	handler, err := NewHandler(&config.Config{
+		DefaultProvider: key,
+		Providers:       map[string]provider.ProviderConfig{key: providerConfig},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	cfg, err := FetchConfig(context.Background(), server.Client(), server.URL, "")
+	if err != nil {
+		server.Close()
+		t.Fatalf("FetchConfig: %v", err)
+	}
+	return cfg, server
+}
