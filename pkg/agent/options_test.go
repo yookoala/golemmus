@@ -167,17 +167,21 @@ func TestOptionsFromConfig(t *testing.T) {
 	apiKey := strings.Join([]string{"test", "key"}, "-")
 	eventPublisher := testEventPublisher{}
 	monitor := testTurnMonitor{}
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	compactor := testConversationCompactor{}
 	configOptions := OptionsFromConfig(AgentConfig{
-		Context:          context.Background(),
-		ActorType:        ActorTypeAgent,
-		AppConfig:        &config.Config{DefaultProvider: "primary", Providers: map[string]provider.ProviderConfig{"primary": {APIKey: apiKey}}},
-		SystemPrompt:     "configured prompt",
-		UnfinishedToken:  "[END]",
-		FirstMessage:     "start",
-		Skills:           tool.SkillInfos{"one": {Name: "one"}},
-		Tools:            tool.NewRegistry(),
-		DB:               &db.DB{},
-		SessionDirectory: "/tmp/configured-sessions",
+		Context:               context.Background(),
+		ActorType:             ActorTypeAgent,
+		AppConfig:             &config.Config{DefaultProvider: "primary", Providers: map[string]provider.ProviderConfig{"primary": {APIKey: apiKey}}},
+		Logger:                logger,
+		SystemPrompt:          "configured prompt",
+		UnfinishedToken:       "[END]",
+		FirstMessage:          "start",
+		Skills:                tool.SkillInfos{"one": {Name: "one"}},
+		Tools:                 tool.NewRegistry(),
+		ConversationCompactor: compactor,
+		DB:                    &db.DB{},
+		SessionDirectory:      "/tmp/configured-sessions",
 		TurnMonitorOptions: &TurnMonitorOptions{
 			IdleWarningAfter: time.Second, PingDelayAfterIdle: time.Second, MinimumPingInterval: time.Second,
 		},
@@ -188,11 +192,13 @@ func TestOptionsFromConfig(t *testing.T) {
 		"set base context (nil=false)",
 		"set actor type to ActorType(Agent)",
 		"set app config (default provider: \"primary\", providers: 1)",
+		"set logger (nil=false)",
 		"set system prompt (17 chars)",
 		"set unfinished token to \"[END]\"",
 		"set first message (5 chars)",
 		"set skills (1 skills)",
 		"set custom tool registry (nil=false)",
+		"set conversation compactor (agent.testConversationCompactor)",
 		"set database connection (nil=false)",
 		"set session directory to \"/tmp/configured-sessions\"",
 		"set turn monitor options (idle=1s, delay=1s, minPing=1s)",
@@ -211,17 +217,8 @@ func TestOptionsFromConfig(t *testing.T) {
 		t.Fatalf("OptionsFromConfig(empty) returned %d options, want none", len(got))
 	}
 
-	loggerOption := OptionsFromConfig(AgentConfig{Logger: slog.Default()})
-	if len(loggerOption) != 1 || loggerOption[0].String() != "set logger (nil=false)" {
-		t.Fatalf("OptionsFromConfig(Logger) = %+v", loggerOption)
-	}
-	compactorOption := OptionsFromConfig(AgentConfig{ConversationCompactor: testConversationCompactor{}})
-	if len(compactorOption) != 1 || compactorOption[0].String() != "set conversation compactor (agent.testConversationCompactor)" {
-		t.Fatalf("OptionsFromConfig(ConversationCompactor) = %+v", compactorOption)
-	}
-
 	a := NewAgent(configOptions...)
-	if a.spec.ID() == uuid.Nil || a.spec.SystemPrompt() != "configured prompt" || a.spec.FirstMessage() != "start" || a.spec.ActorType() != ActorTypeAgent || a.events != eventPublisher || a.runner.monitor != monitor {
+	if a.spec.ID() == uuid.Nil || a.spec.Logger() != logger || a.runner.compactor != compactor || a.spec.SystemPrompt() != "configured prompt" || a.spec.FirstMessage() != "start" || a.spec.ActorType() != ActorTypeAgent || a.events != eventPublisher || a.runner.monitor != monitor {
 		t.Fatal("OptionsFromConfig options did not configure agent")
 	}
 }
