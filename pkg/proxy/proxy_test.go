@@ -327,8 +327,8 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 
 			cfg, server := discoverProvider(t, "v1", provider.ProviderConfig{Type: "strata", BaseURL: upstream.URL + basePath})
 			defer server.Close()
-			if got := cfg.Providers["v1"].BaseURL; !strings.HasSuffix(got, "/providers/v1/v1") {
-				t.Fatalf("discovered strata URL = %q, want /providers/v1/v1 suffix", got)
+			if got, want := cfg.Providers["v1"].BaseURL, "/providers/v1"+basePath; !strings.HasSuffix(got, want) {
+				t.Fatalf("discovered strata URL = %q, want %s suffix", got, want)
 			}
 			strata := cfg.Providers["v1"]
 			if err := provider.StrataPing(server.Client(), &strata); err != nil {
@@ -396,10 +396,10 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 		}))
 		defer upstream.Close()
 
-		cfg, server := discoverProvider(t, "team/strata", provider.ProviderConfig{Type: "strata", BaseURL: upstream.URL})
+		cfg, server := discoverProvider(t, "team/strata", provider.ProviderConfig{Type: "strata", BaseURL: upstream.URL + "/v1"})
 		defer server.Close()
 		prov := cfg.Providers["team/strata"]
-		if !strings.Contains(prov.BaseURL, "/providers/team%2Fstrata/v1") {
+		if !strings.HasSuffix(prov.BaseURL, "/providers/team%2Fstrata/v1") {
 			t.Fatalf("discovered escaped provider URL = %q", prov.BaseURL)
 		}
 		if err := provider.StrataPing(server.Client(), &prov); err != nil {
@@ -430,6 +430,106 @@ func TestProviderRoutingWithV1KeysAndEscapedKeys(t *testing.T) {
 			t.Fatalf("upstream escaped paths = %v", escapedPaths)
 		}
 	})
+
+	for _, providerType := range []string{"ollama", "llama-server"} {
+		for _, key := range []string{"v1", "team/v1"} {
+			for _, basePath := range []string{"", "/v1"} {
+				t.Run(providerType+" key "+key+" upstream "+basePath, func(t *testing.T) {
+					var requests []string
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						requests = append(requests, r.Method+" "+r.URL.Path)
+						if providerType == "ollama" {
+							switch r.URL.Path {
+							case "/api/tags":
+								fmt.Fprint(w, `{"models":[{"name":"ollama-model"}]}`)
+							case "/api/show":
+								fmt.Fprint(w, `{"details":{},"model_info":{}}`)
+							case basePath + "/chat/completions":
+								fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"complete"},"finish_reason":"stop"}]}`)
+							default:
+								w.WriteHeader(http.StatusOK)
+							}
+							return
+						}
+
+						switch r.URL.Path {
+						case "/v1/models":
+							fmt.Fprint(w, `{"data":[{"id":"llama-model"}]}`)
+						case "/props":
+							fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":8192},"model_path":"llama-model.gguf","total_slots":1}`)
+						case basePath + "/chat/completions":
+							fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"complete"},"finish_reason":"stop"}]}`)
+						default:
+							w.WriteHeader(http.StatusOK)
+						}
+					}))
+					defer upstream.Close()
+
+					cfg, server := discoverProvider(t, key, provider.ProviderConfig{Type: providerType, BaseURL: upstream.URL + basePath})
+					defer server.Close()
+					prov := cfg.Providers[key]
+
+					if providerType == "ollama" {
+						if err := provider.OllamaPing(server.Client(), &prov); err != nil {
+							t.Errorf("OllamaPing: %v", err)
+						}
+						models, err := provider.OllamaGetModelIds(server.Client(), &prov)
+						if err != nil || len(models) != 1 || models[0] != "ollama-model" {
+							t.Errorf("OllamaGetModelIds = %v, %v", models, err)
+						}
+						if info, err := provider.OllamaGetModelInfo(server.Client(), &prov, "ollama-model"); err != nil || info == nil || info.Id != "ollama-model" {
+							t.Errorf("OllamaGetModelInfo = %+v, %v", info, err)
+						}
+						if err := provider.OllamaLoadModel(server.Client(), &prov, "ollama-model"); err != nil {
+							t.Errorf("OllamaLoadModel: %v", err)
+						}
+						if err := provider.OllamaUnloadModel(server.Client(), &prov, "ollama-model"); err != nil {
+							t.Errorf("OllamaUnloadModel: %v", err)
+						}
+					} else {
+						if err := provider.LlamaServerPing(server.Client(), &prov); err != nil {
+							t.Errorf("LlamaServerPing: %v", err)
+						}
+						models, err := provider.LlamaServerGetModelIds(server.Client(), &prov)
+						if err != nil || len(models) != 1 || models[0] != "llama-model" {
+							t.Errorf("LlamaServerGetModelIds = %v, %v", models, err)
+						}
+						if info, err := provider.LlamaServerGetModelInfo(server.Client(), &prov, "llama-model"); err != nil || info == nil || info.ContextSize != 8192 {
+							t.Errorf("LlamaServerGetModelInfo = %+v, %v", info, err)
+						}
+					}
+
+					llm := provider.NewCustomOpenAILLM(prov.APIKey, prov.BaseURL, "test-model")
+					response, err := llm.GenerateContent(context.Background(), nil)
+					if err != nil || response == nil || len(response.Choices) != 1 || response.Choices[0].Content != "complete" {
+						t.Errorf("CustomOpenAILLM response = %+v, %v", response, err)
+					}
+
+					wantRequests := []string{}
+					if providerType == "ollama" {
+						wantRequests = []string{
+							"GET /api/version",
+							"GET /api/tags",
+							"POST /api/show",
+							"POST /api/generate",
+							"POST /api/generate",
+							"POST " + basePath + "/chat/completions",
+						}
+					} else {
+						wantRequests = []string{
+							"GET /health",
+							"GET /v1/models",
+							"GET /props",
+							"POST " + basePath + "/chat/completions",
+						}
+					}
+					if strings.Join(requests, ",") != strings.Join(wantRequests, ",") {
+						t.Errorf("upstream requests = %v, want %v", requests, wantRequests)
+					}
+				})
+			}
+		}
+	}
 }
 
 func discoverProvider(t *testing.T, key string, providerConfig provider.ProviderConfig) (*config.Config, *httptest.Server) {

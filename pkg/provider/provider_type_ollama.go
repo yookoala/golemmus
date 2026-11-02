@@ -20,7 +20,7 @@ func OllamaPing(c *http.Client, p *ProviderConfig) error {
 		return fmt.Errorf("no base URL provided for Ollama provider")
 	}
 
-	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/version", p.BaseURL), nil)
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/version", trimProviderV1BaseURL(p.BaseURL)), nil)
 	if err != nil {
 		return fmt.Errorf("failed to create Ollama health request: %w", err)
 	}
@@ -41,17 +41,11 @@ func OllamaPing(c *http.Client, p *ProviderConfig) error {
 
 // OllamaGetModelIds returns a list of available models for the Ollama provider.
 func OllamaGetModelIds(c *http.Client, p *ProviderConfig) ([]string, error) {
-	// Start with BaseURL from the initialized pointer, fallback to providerCfg, or fallback to default
-	url := p.BaseURL
-	if url == "" {
-		url = p.BaseURL
-	}
-	if url == "" {
-		err := fmt.Errorf("no base URL provided for Ollama provider")
-		return nil, err
+	if p.BaseURL == "" {
+		return nil, fmt.Errorf("no base URL provided for Ollama provider")
 	}
 
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/tags", url), nil)
+	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/tags", trimProviderV1BaseURL(p.BaseURL)), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request for ollama models: %w", err)
 	}
@@ -93,14 +87,15 @@ type ollamaShowResponse struct {
 
 // OllamaGetModelInfo returns attributes for a specific model in the Ollama provider.
 func OllamaGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*ProviderModelInfo, error) {
-	// For model attributes, we need to know where the Ollama server is.
-	// We'll rely on the standard local default here, since OllamaShow doesn't take Provider pointer natively
-	url := p.BaseURL
+	if p.BaseURL == "" {
+		return nil, fmt.Errorf("no base URL provided for Ollama provider")
+	}
+	baseURL := trimProviderV1BaseURL(p.BaseURL)
 
 	// Payload expected for /api/show
 	payload := []byte(fmt.Sprintf(`{"name": "%s"}`, model))
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/show", url), bytes.NewBuffer(payload))
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/show", baseURL), bytes.NewBuffer(payload))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request for ollama show: %w", err)
 	}
@@ -153,7 +148,7 @@ func OllamaLoadModel(c *http.Client, p *ProviderConfig, model string) error {
 	// Payload expected for /api/generate with keep_alive -1
 	payload := []byte(fmt.Sprintf(`{"model": "%s", "keep_alive": -1}`, model))
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/generate", url), bytes.NewBuffer(payload))
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/generate", trimProviderV1BaseURL(p.BaseURL)), bytes.NewBuffer(payload))
 	if err != nil {
 		return fmt.Errorf("failed to create request for ollama load: %w", err)
 	}
@@ -186,7 +181,7 @@ func OllamaUnloadModel(c *http.Client, p *ProviderConfig, model string) error {
 	// Payload expected for /api/generate with keep_alive 0
 	payload := []byte(fmt.Sprintf(`{"model": "%s", "keep_alive": 0}`, model))
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/generate", url), bytes.NewBuffer(payload))
+	req, err := http.NewRequest("POST", fmt.Sprintf("%s/api/generate", trimProviderV1BaseURL(p.BaseURL)), bytes.NewBuffer(payload))
 	if err != nil {
 		return fmt.Errorf("failed to create request for ollama unload: %w", err)
 	}

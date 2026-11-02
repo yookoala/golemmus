@@ -5,15 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 )
 
 func lmStudioNativeURL(baseURL, path string) string {
-	trimmed := strings.TrimRight(baseURL, "/")
-	if strings.HasSuffix(trimmed, "/v1") && !strings.HasSuffix(trimmed, "/providers/v1") {
-		trimmed = strings.TrimSuffix(trimmed, "/v1")
-	}
-	return trimmed + path
+	return trimProviderV1BaseURL(baseURL) + path
 }
 
 // lmStudioModelsResponse maps to the response from LM Studio's /v1/models endpoint (OpenAI compatible).

@@ -2,7 +2,44 @@ package provider
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 )
+
+func trimProviderV1URL(rawBaseURL string) (*url.URL, error) {
+	u, err := url.Parse(rawBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	root := *u
+	escaped := strings.TrimSuffix(root.EscapedPath(), "/")
+	if strings.HasSuffix(escaped, "/v1") && !(strings.HasPrefix(escaped, "/providers/") && strings.Count(escaped, "/") == 2) {
+		escaped = strings.TrimSuffix(escaped, "/v1")
+	}
+	unescaped, err := url.PathUnescape(escaped)
+	if err != nil {
+		return nil, err
+	}
+	root.Path = unescaped
+	if escaped != unescaped {
+		root.RawPath = escaped
+	} else {
+		root.RawPath = ""
+	}
+	return &root, nil
+}
+
+func trimProviderV1BaseURL(rawBaseURL string) string {
+	u, err := trimProviderV1URL(rawBaseURL)
+	if err != nil {
+		trimmed := strings.TrimRight(rawBaseURL, "/")
+		if strings.HasSuffix(trimmed, "/v1") && !strings.HasSuffix(trimmed, "/providers/v1") {
+			return strings.TrimSuffix(trimmed, "/v1")
+		}
+		return trimmed
+	}
+	return strings.TrimRight(u.String(), "/")
+}
 
 type ProviderConfig struct {
 	Name                string                 `yaml:"name" json:"name,omitempty"` // Optional: Human-readable name. Will default to the provider's key if empty.

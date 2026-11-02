@@ -51,7 +51,7 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 			for key, p := range cfg.Providers {
 				p.APIKey = ""
 				suffix := ""
-				if p.Type == "strata" || strings.HasSuffix(strings.TrimRight(upstreams[key].Path, "/"), "/v1") {
+				if strings.HasSuffix(strings.TrimRight(upstreams[key].Path, "/"), "/v1") {
 					suffix = "/v1"
 				}
 				p.BaseURL = fmt.Sprintf("%s/providers/%s%s", proxyBase, url.PathEscape(key), suffix)

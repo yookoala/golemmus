@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 )
 
 type llamaServerModelsResponse struct {
@@ -27,11 +26,11 @@ func llamaServerURL(p *ProviderConfig, path string) (string, error) {
 		return "", fmt.Errorf("no base URL provided for llama-server provider")
 	}
 
-	baseURL, err := url.Parse(p.BaseURL)
+	root, err := trimProviderV1URL(p.BaseURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid base URL for llama-server provider: %w", err)
 	}
-	return baseURL.JoinPath(path).String(), nil
+	return root.JoinPath(path).String(), nil
 }
 
 func llamaServerRequest(c *http.Client, p *ProviderConfig, path string, result interface{}) error {
