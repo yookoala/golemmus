@@ -1,0 +1,187 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/tool"
+)
+
+type testConversationCompactor struct{}
+
+func (testConversationCompactor) Compact(context.Context, session.CompactionInput) (session.CompactionResult, error) {
+	return session.CompactionResult{}, nil
+}
+
+func TestAgentOptionsString(t *testing.T) {
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	apiKey := strings.Join([]string{"example", "key"}, "-")
+	appConfig := &config.Config{
+		DefaultProvider: "primary",
+		Providers: map[string]provider.ProviderConfig{
+			"primary":   {APIKey: apiKey},
+			"secondary": {},
+		},
+	}
+	tools := tool.NewRegistry()
+	compactor := testConversationCompactor{}
+	database := &db.DB{}
+	options := []struct {
+		option AgentOption
+		want   string
+	}{
+		{WithTurnMonitorOptions(TurnMonitorOptions{IdleWarningAfter: time.Second, PingDelayAfterIdle: 2 * time.Second, MinimumPingInterval: 3 * time.Second}), "set turn monitor options (idle=1s, delay=2s, minPing=3s)"},
+		{WithActorType(ActorTypeAgent), "set actor type to ActorType(Agent)"},
+		{WithAppConfig(nil), "set app config to <nil>"},
+		{WithAppConfig(appConfig), "set app config (default provider: \"primary\", providers: 2)"},
+		{WithLogger(nil), "set logger (nil=true)"},
+		{WithLogger(logger), "set logger (nil=false)"},
+		{WithSystemPrompt("prompt"), "set system prompt (6 chars)"},
+		{WithUnfinishedToken("[STOP]"), "set unfinished token to \"[STOP]\""},
+		{WithContext(nil), "set base context (nil=true)"},
+		{WithContext(ctx), "set base context (nil=false)"},
+		{WithFirstMessage("hello"), "set first message (5 chars)"},
+		{WithSkills(tool.SkillInfos{"one": {Name: "one"}}), "set skills (1 skills)"},
+		{WithTools(nil), "set custom tool registry (nil=true)"},
+		{WithTools(tools), "set custom tool registry (nil=false)"},
+		{WithConversationCompactor(compactor), "set conversation compactor (agent.testConversationCompactor)"},
+		{WithDB(nil), "set database connection (nil=true)"},
+		{WithDB(database), "set database connection (nil=false)"},
+		{WithSessionDirectory("/tmp/sessions"), "set session directory to \"/tmp/sessions\""},
+	}
+
+	for _, test := range options {
+		t.Run(test.want, func(t *testing.T) {
+			if got := test.option.String(); got != test.want {
+				t.Fatalf("String() = %q, want %q", got, test.want)
+			}
+			if strings.Contains(test.option.String(), apiKey) {
+				t.Fatal("option description leaked the provider API key")
+			}
+		})
+	}
+}
+
+func TestAgentOptionsApply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	appConfig := &config.Config{
+		DefaultProvider: "primary",
+		Providers:       map[string]provider.ProviderConfig{"primary": {Model: "model-a"}},
+	}
+	skills := tool.SkillInfos{"one": {Name: "one"}}
+	tools := tool.NewRegistry()
+	database := &db.DB{}
+	compactor := testConversationCompactor{}
+	monitorOptions := TurnMonitorOptions{IdleWarningAfter: time.Second, PingDelayAfterIdle: 2 * time.Second, MinimumPingInterval: 3 * time.Second}
+	options := []AgentOption{
+		WithTurnMonitorOptions(monitorOptions),
+		WithActorType(ActorTypeAgent),
+		WithAppConfig(appConfig),
+		WithLogger(logger),
+		WithSystemPrompt("custom system prompt"),
+		WithUnfinishedToken("[STOP]"),
+		WithContext(ctx),
+		WithFirstMessage("first message"),
+		WithSkills(skills),
+		WithTools(tools),
+		WithConversationCompactor(compactor),
+		WithDB(database),
+		WithSessionDirectory("/tmp/sessions"),
+	}
+	a := NewAgent()
+	for _, option := range options {
+		if err := option.Apply(a); err != nil {
+			t.Fatalf("Apply(%q): %v", option, err)
+		}
+	}
+
+	if a.monitorOptions != monitorOptions || a.spec.agentType != ActorTypeAgent || a.modelRegistry.appConfig != appConfig || a.spec.logger != logger || a.spec.sysPrompt != "custom system prompt" || a.sess.UnfinishedToken() != "[STOP]" || a.spec.ctx != ctx || a.spec.firstMsg != "first message" || a.spec.skills["one"].Name != "one" || a.tools != tools || a.conversationCompactor != compactor || a.spec.db != database || a.spec.startupDirectory != "/tmp/sessions" {
+		t.Fatal("one or more options did not configure the agent")
+	}
+	if state := a.modelRegistry.ActiveModelState(); state.ProviderKey != "primary" || state.ModelID != "model-a" {
+		t.Fatalf("active route = %#v, want primary/model-a", state)
+	}
+}
+
+func TestAgentOptionsValidateOnApply(t *testing.T) {
+	invalidMonitor := WithTurnMonitorOptions(TurnMonitorOptions{PingDelayAfterIdle: -time.Second})
+	if err := invalidMonitor.Apply(NewAgent()); err == nil || err.Error() != "invalid turn monitor timing options" {
+		t.Fatalf("invalid turn monitor Apply() error = %v", err)
+	}
+	invalidCompactor := WithConversationCompactor(nil)
+	if err := invalidCompactor.Apply(NewAgent()); err == nil || err.Error() != "conversation compactor cannot be nil" {
+		t.Fatalf("nil compactor Apply() error = %v", err)
+	}
+}
+
+func TestOptionsFromConfig(t *testing.T) {
+	apiKey := strings.Join([]string{"test", "key"}, "-")
+	configOptions := OptionsFromConfig(AgentConfig{
+		Context:          context.Background(),
+		ActorType:        ActorTypeAgent,
+		AppConfig:        &config.Config{DefaultProvider: "primary", Providers: map[string]provider.ProviderConfig{"primary": {APIKey: apiKey}}},
+		SystemPrompt:     "configured prompt",
+		UnfinishedToken:  "[END]",
+		FirstMessage:     "start",
+		Skills:           tool.SkillInfos{"one": {Name: "one"}},
+		Tools:            tool.NewRegistry(),
+		DB:               &db.DB{},
+		SessionDirectory: "/tmp/configured-sessions",
+		TurnMonitorOptions: &TurnMonitorOptions{
+			IdleWarningAfter: time.Second, PingDelayAfterIdle: time.Second, MinimumPingInterval: time.Second,
+		},
+	})
+	wantDescriptions := []string{
+		"set base context (nil=false)",
+		"set actor type to ActorType(Agent)",
+		"set app config (default provider: \"primary\", providers: 1)",
+		"set system prompt (17 chars)",
+		"set unfinished token to \"[END]\"",
+		"set first message (5 chars)",
+		"set skills (1 skills)",
+		"set custom tool registry (nil=false)",
+		"set database connection (nil=false)",
+		"set session directory to \"/tmp/configured-sessions\"",
+		"set turn monitor options (idle=1s, delay=1s, minPing=1s)",
+	}
+	if len(configOptions) != len(wantDescriptions) {
+		t.Fatalf("OptionsFromConfig() returned %d options, want %d", len(configOptions), len(wantDescriptions))
+	}
+	for i, option := range configOptions {
+		if got := option.String(); got != wantDescriptions[i] {
+			t.Errorf("option %d String() = %q, want %q", i, got, wantDescriptions[i])
+		}
+	}
+	if got := OptionsFromConfig(AgentConfig{}); len(got) != 0 {
+		t.Fatalf("OptionsFromConfig(empty) returned %d options, want none", len(got))
+	}
+
+	a := NewAgent(configOptions...)
+	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent {
+		t.Fatal("OptionsFromConfig options did not configure agent")
+	}
+}
+
+func TestAgentSpecComposedSystemPrompt(t *testing.T) {
+	spec := agentSpec{sysPrompt: "base", skills: tool.SkillInfos{"one": {Name: "one", Description: "skill description"}}}
+	got := spec.ComposedSystemPrompt()
+	if !strings.HasPrefix(got, "base\n\n") || !strings.Contains(got, "skill description") {
+		t.Fatalf("ComposedSystemPrompt() = %q", got)
+	}
+}
+
+func TestNewAgentDoesNotPanicWhenOptionFailsAfterNilLogger(t *testing.T) {
+	_ = NewAgent(WithLogger(nil), WithTurnMonitorOptions(TurnMonitorOptions{}))
+}

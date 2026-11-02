@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
-	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -32,22 +31,9 @@ type ModelInfo struct {
 // and other initialization parameters. It manages the interaction between an agent
 // and its caller (user or other agent).
 type Agent struct {
-
-	// Unique identifier for the agent, useful for logging and tracking.
-	id uuid.UUID
-
-	// Type of the agent, which can be used to differentiate between different kinds of agents.
-	agentType ActorType
-
-	// basic fields for the agent
-
-	ctx       context.Context
-	db        *db.DB
-	logger    *slog.Logger
-	sysPrompt string
-	skills    tool.SkillInfos
-	tools     *tool.Registry
-	firstMsg  string
+	// spec groups the agent's identity and startup configuration.
+	spec  agentSpec
+	tools *tool.Registry
 
 	// sess owns the in-memory conversation history state.
 	sess *session.Session
@@ -55,11 +41,6 @@ type Agent struct {
 	// manager owns the persisted conversation session lifecycle. It is nil
 	// when the database is absent or the startup directory cannot be resolved.
 	manager *session.Manager
-
-	// startupDirectory is the canonical startup directory supplied by
-	// WithSessionDirectory. NewAgent consumes it to build manager and clears
-	// it; runtime code reads the directory from manager.
-	startupDirectory string
 
 	// modelRegistry owns the agent's provider/model binding: the candidate
 	// list, the active route, and the persisted selection history behind
@@ -149,9 +130,6 @@ func (s *eventSubscriber) stop() {
 	})
 }
 
-// AgentOption is an interface that defines a method for applying configuration changes to an agent.
-type AgentOption func(*Agent) error
-
 type TurnPhase string
 
 const (
@@ -186,25 +164,6 @@ func DefaultTurnMonitorOptions() TurnMonitorOptions {
 	}
 }
 
-func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
-	return func(a *Agent) error {
-		if options.IdleWarningAfter <= 0 || options.PingDelayAfterIdle < 0 || options.MinimumPingInterval <= 0 {
-			return fmt.Errorf("invalid turn monitor timing options")
-		}
-		a.monitorOptions = options
-		return nil
-	}
-}
-
-// WithActorType applies the actor type to an agent
-func WithActorType(actorType ActorType) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with actor type", "id", a.id, "actorType", actorType)
-		a.agentType = actorType
-		return nil
-	}
-}
-
 func (a *Agent) emitEvent(event *Event) {
 	a.emitEventWithContext(event, true)
 }
@@ -222,8 +181,8 @@ func (a *Agent) emitEventWithContext(event *Event, inheritContext bool) {
 		event.GenerationID = a.eventGenerationID
 	}
 	a.eventContextMu.RUnlock()
-	event.ActorID = a.id
-	event.ActorType = a.agentType
+	event.ActorID = a.spec.id
+	event.ActorType = a.spec.agentType
 	event.OccurredAt = time.Now()
 	if event.Kind == "" {
 		event.Kind = EventKindTurn
@@ -269,117 +228,6 @@ func (a *Agent) setEventContext(turnID, generationID string) {
 	a.eventTurnID = turnID
 	a.eventGenerationID = generationID
 	a.eventContextMu.Unlock()
-}
-
-// WithAppConfig applies the global app configuration to the agent
-func WithAppConfig(appConfig *config.Config) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with app config", "id", a.id)
-		a.modelRegistry.appConfig = appConfig
-
-		if appConfig != nil {
-			a.modelRegistry.activeProviderKey = appConfig.DefaultProvider
-			// Set the default model from the active provider if config exists
-			if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
-				a.modelRegistry.activeModel = p.Model
-				a.modelRegistry.activeProviderCfg = &p
-			}
-		}
-
-		return nil
-	}
-}
-
-// WithLogger would apply a logger to an agent
-func WithLogger(logger *slog.Logger) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with logger", "id", a.id, "logger", logger)
-		a.logger = logger
-		return nil
-	}
-}
-
-// WithSystemPrompt would apply a system prompt to an agent
-func WithSystemPrompt(prompt string) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with system prompt", "id", a.id, "prompt", prompt)
-		a.sysPrompt = prompt
-		return nil
-	}
-}
-
-// WithUnfinishedToken sets the special token to append to interrupted generations
-func WithUnfinishedToken(token string) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with unfinished token", "id", a.id, "token", token)
-		a.sess.SetUnfinishedToken(token)
-		return nil
-	}
-}
-
-// WithContext would apply a context to an agent
-func WithContext(ctx context.Context) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with context", "id", a.id, "context", ctx)
-		a.ctx = ctx
-		return nil
-	}
-}
-
-// WithFirstMessage would apply a first message to an agent
-func WithFirstMessage(message string) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with first message", "id", a.id, "message", message)
-		a.firstMsg = message
-		return nil
-	}
-}
-
-// WithSkills would apply a list of skills to an agent
-func WithSkills(skills tool.SkillInfos) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with skills", "id", a.id, "skills", skills)
-		a.skills = skills
-		return nil
-	}
-}
-
-// WithTools applies a custom tool registry to an agent.
-func WithTools(registry *tool.Registry) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with tools", "id", a.id)
-		a.tools = registry
-		return nil
-	}
-}
-
-func WithConversationCompactor(compactor session.ConversationCompactor) AgentOption {
-	return func(a *Agent) error {
-		if compactor == nil {
-			return fmt.Errorf("conversation compactor cannot be nil")
-		}
-		a.conversationCompactor = compactor
-		return nil
-	}
-}
-
-// WithDB applies the database connection to the agent
-func WithDB(database *db.DB) AgentOption {
-	return func(a *Agent) error {
-		slog.Debug("with db", "id", a.id)
-		a.db = database
-		return nil
-	}
-}
-
-// WithSessionDirectory supplies the canonical startup directory used to
-// build the agent's session.Manager. When it is not applied and a database
-// is present, NewAgent resolves the current working directory instead.
-func WithSessionDirectory(canonicalDirectory string) AgentOption {
-	return func(a *Agent) error {
-		a.startupDirectory = canonicalDirectory
-		return nil
-	}
 }
 
 // EventType specifies the type of communication from an agent to its caller (user or other agent).
@@ -530,8 +378,7 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		id:               uuid.New(),
-		sysPrompt:        "You are a helpful assistant.",
+		spec:             agentSpec{id: uuid.New(), logger: slog.Default(), sysPrompt: "You are a helpful assistant."},
 		sess:             session.NewSession(slog.Default(), "[UNFINISHED]"),
 		chRequests:       make(chan *Request),
 		chCommands:       make(chan *Request, 32),
@@ -552,47 +399,55 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	}
 
 	// Apply the provided configurations to the agent.
-	for _, config := range opts {
-		if err := config(a); err != nil {
-			a.logger.Error("Failed to apply agent config", "error", err)
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		slog.Debug("apply agent option", "id", a.spec.id, "option", opt.String())
+		if err := opt.Apply(a); err != nil {
+			logger := a.spec.logger
+			if logger == nil {
+				logger = slog.Default()
+			}
+			logger.Error("Failed to apply agent config", "error", err)
 		}
 	}
 
 	// The model registry shares the agent's database reference; the app
 	// config is supplied to it directly by WithAppConfig.
-	a.modelRegistry.db = a.db
+	a.modelRegistry.SetDB(a.spec.db)
 
 	// Ensure some of the fields exists for agent to proper function.
-	if a.ctx == nil {
-		a.ctx = context.Background()
+	if a.spec.ctx == nil {
+		a.spec.ctx = context.Background()
 	}
-	if a.logger == nil {
-		a.logger = slog.Default()
+	if a.spec.logger == nil {
+		a.spec.logger = slog.Default()
 	}
-	a.sess.SetLogger(a.logger)
-	if a.db != nil {
-		directory := a.startupDirectory
+	a.sess.SetLogger(a.spec.logger)
+	if a.spec.db != nil {
+		directory := a.spec.startupDirectory
 		if directory == "" {
 			resolved, err := db.CanonicalDirectory(".")
 			if err != nil {
-				a.logger.Error("Failed to resolve session directory", "error", err)
+				a.spec.logger.Error("Failed to resolve session directory", "error", err)
 			} else {
 				directory = resolved
 			}
 		}
 		if directory != "" {
-			manager, err := session.New(a.db, directory, a.logger)
+			manager, err := session.New(a.spec.db, directory, a.spec.logger)
 			if err != nil {
-				a.logger.Error("Failed to configure session manager", "error", err)
+				a.spec.logger.Error("Failed to configure session manager", "error", err)
 			} else {
 				a.manager = manager
 			}
 		}
 	}
-	a.startupDirectory = ""
+	a.spec.startupDirectory = ""
 	if a.tools == nil {
-		if a.skills != nil {
-			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.skills)...)
+		if a.spec.skills != nil {
+			a.tools = tool.NewRegistry(tool.AllToolsWithSkills(a.spec.skills)...)
 		} else {
 			a.tools = tool.NewRegistry(tool.AllTools()...)
 		}
@@ -603,7 +458,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 // SetSystemPrompt sets the system prompt for the agent, which is used to
 // guide the behavior of the LLM for the agent.
 func (a *Agent) SetSystemPrompt(prompt string) {
-	a.sysPrompt = prompt
+	a.spec.sysPrompt = prompt
 }
 
 // ListAllModels queries all active providers and groups models into a single list
@@ -643,7 +498,7 @@ func (a *Agent) EncodeHistory() ([]byte, error) {
 
 // InitializeHistory installs the composed system prompt as the initial history.
 func (a *Agent) InitializeHistory() {
-	a.sess.Initialize(fmt.Sprintf("%s\n\n%s", a.sysPrompt, a.skills))
+	a.sess.Initialize(a.spec.ComposedSystemPrompt())
 }
 
 func (a *Agent) SubscribeHistory(listener func(session.HistoryMutation)) func() {
@@ -706,7 +561,7 @@ func (a *Agent) Run() {
 				// Generate on the fly using active configuration
 				a.modelRegistry.ioLock.RLock()
 				// Setup cancelable context for this generation run
-				reqCtx, cancel := context.WithCancel(a.ctx)
+				reqCtx, cancel := context.WithCancel(a.spec.ctx)
 				a.cancelMu.Lock()
 				a.cancelFunc = cancel
 				a.cancelMu.Unlock()
@@ -717,7 +572,7 @@ func (a *Agent) Run() {
 					a.cancelMu.Unlock()
 				}
 
-				ctx, l := reqCtx, a.logger
+				ctx, l := reqCtx, a.spec.logger
 
 				if a.modelRegistry.activeProviderCfg == nil {
 					l.Error("Active provider is not configured")
@@ -910,7 +765,7 @@ func (a *Agent) Run() {
 }
 
 func (a *Agent) compactConversation() {
-	ctx, cancel := context.WithCancel(a.ctx)
+	ctx, cancel := context.WithCancel(a.spec.ctx)
 	a.cancelMu.Lock()
 	a.cancelFunc = cancel
 	a.cancelMu.Unlock()
@@ -1248,8 +1103,8 @@ func (a *Agent) Subscribe() (<-chan *Event, func()) {
 		subscriber.publish(&Event{
 			Kind:       EventKindModelState,
 			ModelState: &state,
-			ActorID:    a.id,
-			ActorType:  a.agentType,
+			ActorID:    a.spec.id,
+			ActorType:  a.spec.agentType,
 			OccurredAt: time.Now(),
 		})
 	}

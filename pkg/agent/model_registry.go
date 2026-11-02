@@ -22,6 +22,26 @@ type modelRegistry struct {
 	activeModel       string
 }
 
+func (r *modelRegistry) ConfigureApp(appConfig *config.Config) {
+	r.ioLock.Lock()
+	defer r.ioLock.Unlock()
+	r.appConfig = appConfig
+	if appConfig == nil {
+		return
+	}
+	r.activeProviderKey = appConfig.DefaultProvider
+	if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
+		r.activeModel = p.Model
+		r.activeProviderCfg = &p
+	}
+}
+
+func (r *modelRegistry) SetDB(database *db.DB) {
+	r.ioLock.Lock()
+	r.db = database
+	r.ioLock.Unlock()
+}
+
 // --- candidates ---
 
 // ListAllModels queries all active providers and groups models into a single list
