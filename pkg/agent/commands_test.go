@@ -628,10 +628,10 @@ func TestSessionRestoreRejectsBusyOperation(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
 	target := fixture.create(t, fixture.directory, "target")
 	selection := fixture.list(t, "busy-restore")
-	if !fixture.client.gate.TryBeginCommand() {
+	if !fixture.client.tryBeginCommandOperation() {
 		t.Fatal("establish active operation")
 	}
-	defer fixture.client.gate.FinishOperation()
+	defer fixture.client.finishOperation()
 	rejected := fixture.reply(t, selection, CommandUIResult{OptionID: target.ID, Action: "resume"})
 	if rejected.Status != CommandStatusRejected || rejected.Code != "busy" {
 		t.Fatalf("busy restore = %+v, want rejection", rejected)
@@ -731,10 +731,10 @@ func TestSessionRestoreFailuresPreserveHistoryAndLeases(t *testing.T) {
 			if got.LeaseToken != expectedOwner {
 				t.Fatalf("target owner after failure = %q, want %q", got.LeaseToken, expectedOwner)
 			}
-			if !fixture.client.gate.TryBeginCommand() {
+			if !fixture.client.tryBeginCommandOperation() {
 				t.Fatal("failed restore retained idle-operation boundary")
 			}
-			fixture.client.gate.FinishOperation()
+			fixture.client.finishOperation()
 		})
 	}
 }
@@ -789,8 +789,8 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	})
 	handoff := event.SessionHandoff
 	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
-	if fixture.client.gate.TryBeginCommand() {
-		fixture.client.gate.FinishOperation()
+	if fixture.client.tryBeginCommandOperation() {
+		fixture.client.finishOperation()
 		t.Fatal("restore released idle boundary before acknowledgment")
 	}
 	acquired := handoff.Session()
@@ -802,8 +802,8 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 		t.Fatalf("acquired transcript was not normalized: %+v", normalized)
 	}
 	if err := handoff.Commit(func() error {
-		if fixture.client.gate.TryBeginCommand() {
-			fixture.client.gate.FinishOperation()
+		if fixture.client.tryBeginCommandOperation() {
+			fixture.client.finishOperation()
 			t.Error("idle boundary released during adoption")
 		}
 		return nil
@@ -826,10 +826,10 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 	if err := handoff.Commit(func() error { t.Error("replayed handoff called installer"); return nil }); err == nil {
 		t.Fatal("replayed restore handoff was accepted")
 	}
-	if !fixture.client.gate.TryBeginCommand() {
+	if !fixture.client.tryBeginCommandOperation() {
 		t.Fatal("successful restore retained idle boundary")
 	}
-	fixture.client.gate.FinishOperation()
+	fixture.client.finishOperation()
 }
 
 func TestSessionRestoreDoesNotRestartSavedProviderOrToolWork(t *testing.T) {
@@ -1118,7 +1118,7 @@ func TestCompactCommandRejectsWhileOperationIsActive(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	if !a.gate.TryBeginCommand() {
+	if !a.tryBeginCommandOperation() {
 		t.Fatal("failed to establish active operation")
 	}
 	a.handleUserCommand(&Request{ID: "compact-1", Command: &UserCommand{Name: CommandCompact}})
@@ -1126,19 +1126,19 @@ func TestCompactCommandRejectsWhileOperationIsActive(t *testing.T) {
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" || event.End {
 		t.Fatalf("busy compaction event = %+v", event)
 	}
-	a.gate.FinishOperation()
+	a.finishOperation()
 }
 
 func TestPendingModelSwitchUsesLatestAcceptedSelection(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	if !a.gate.TryBeginCommand() {
+	if !a.tryBeginCommandOperation() {
 		t.Fatal("failed to establish active operation")
 	}
 	a.commands.modelCmd.queueModelSwitch("first", ModelInfo{ProviderKey: "provider-a", ID: "model-a"})
 	a.commands.modelCmd.queueModelSwitch("second", ModelInfo{ProviderKey: "provider-b", ID: "model-b"})
-	a.gate.FinishOperation()
+	a.finishOperation()
 	if state := a.ActiveModelState(); state.ProviderKey != "provider-b" || state.ModelID != "model-b" {
 		t.Fatalf("latest pending switch did not win: %+v", state)
 	}
@@ -1207,7 +1207,7 @@ func TestAcceptedModelSelectionResolvesBeforeNextOperation(t *testing.T) {
 	t.Cleanup(func() { _ = a.Exit() })
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
-	if !a.gate.TryBeginCommand() {
+	if !a.tryBeginCommandOperation() {
 		t.Fatal("failed to establish active operation")
 	}
 	go a.runCommandLoop()
@@ -1241,11 +1241,11 @@ func TestAcceptedModelSelectionResolvesBeforeNextOperation(t *testing.T) {
 validationStarted:
 	operationFinished := make(chan struct{})
 	go func() {
-		a.gate.FinishOperation()
+		a.finishOperation()
 		close(operationFinished)
 	}()
 	nextOperationStarted := make(chan bool, 1)
-	go func() { nextOperationStarted <- a.gate.BeginOperation() }()
+	go func() { nextOperationStarted <- a.beginOperation() }()
 	select {
 	case <-nextOperationStarted:
 		t.Fatal("next operation started before finalized selection validation")
@@ -1263,7 +1263,7 @@ validationStarted:
 	if state := a.ActiveModelState(); state.ModelID != "next" {
 		t.Fatalf("next operation started before model switch completed: %+v", state)
 	}
-	a.gate.FinishOperation()
+	a.finishOperation()
 	select {
 	case <-operationFinished:
 	case <-time.After(time.Second):

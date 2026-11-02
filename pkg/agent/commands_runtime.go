@@ -57,6 +57,18 @@ func (a *Agent) handleUserCommand(request *Request) {
 	a.commands.Dispatch(request)
 }
 
+func (a *Agent) tryBeginCommandOperation() bool {
+	return a.gate.TryBeginCommand()
+}
+
+func (a *Agent) beginOperation() bool {
+	return a.gate.BeginOperation()
+}
+
+func (a *Agent) finishOperation() {
+	a.gate.FinishOperation()
+}
+
 func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 	a := c.a
 	if len(request.Command.Arguments) != 0 {
