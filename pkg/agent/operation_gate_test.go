@@ -30,12 +30,8 @@ func TestOperationGateScheduleDefersAndSupersedesActions(t *testing.T) {
 
 func TestOperationGateTrackedCommandDrainsBeforeOperation(t *testing.T) {
 	gate := newOperationGate()
-	reserved := false
 	enqueued := false
-	if err := gate.TrackCommandSend(func() { reserved = true }, func() error {
-		if !reserved {
-			t.Fatal("enqueue callback ran before reservation")
-		}
+	if err := gate.TrackCommandSend(func() error {
 		enqueued = true
 		return nil
 	}); err != nil {
@@ -57,7 +53,7 @@ func TestOperationGateTrackedCommandDrainsBeforeOperation(t *testing.T) {
 func TestOperationGateTrackCommandSendRollsBackOnEnqueueError(t *testing.T) {
 	gate := newOperationGate()
 	wantErr := errors.New("command intake is busy")
-	if err := gate.TrackCommandSend(func() {}, func() error { return wantErr }); !errors.Is(err, wantErr) {
+	if err := gate.TrackCommandSend(func() error { return wantErr }); !errors.Is(err, wantErr) {
 		t.Fatalf("TrackCommandSend() error = %v, want %v", err, wantErr)
 	}
 	if !gate.TryBeginCommand() {
@@ -76,7 +72,7 @@ func TestOperationGateShutdownAndCancelContext(t *testing.T) {
 		t.Fatal("Terminate() did not cancel the active context")
 	}
 	cleanup()
-	if err := gate.TrackCommandSend(func() {}, func() error { return nil }); err != nil {
+	if err := gate.TrackCommandSend(func() error { return nil }); err != nil {
 		t.Fatalf("TrackCommandSend() before shutdown error = %v", err)
 	}
 	gate.ResolveTrackedCommand()
@@ -84,7 +80,7 @@ func TestOperationGateShutdownAndCancelContext(t *testing.T) {
 	if !gate.IsShuttingDown() {
 		t.Fatal("IsShuttingDown() = false after Exit(), want true")
 	}
-	if err := gate.TrackCommandSend(func() {}, func() error { return nil }); err == nil {
+	if err := gate.TrackCommandSend(func() error { return nil }); err == nil {
 		t.Fatal("TrackCommandSend() after shutdown error = nil, want an error")
 	}
 }
