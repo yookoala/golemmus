@@ -61,27 +61,7 @@ type Agent struct {
 	// events publishes side effects to observers and preserves legacy delivery.
 	events EventPublisher
 
-	// chDone is the channel for signaling that the agent has completed its operations and is ready to exit.
-	chDone   chan int
-	exitOnce sync.Once
-
-	// pendingAction is the operation gate's generic deferred-action slot:
-	// a command may queue an action to run at the gate's next safe point.
-	// pendingActionKey is an opaque token naming the queued action; the gate
-	// clears it together with the action so the owning command can tell that
-	// its queued action is still pending, was superseded, or was consumed.
-	// They are guarded by operationMu together with the gate state below.
-	operationMu      sync.Mutex
-	operationActive  bool
-	operationDone    chan struct{}
-	pendingAction    func()
-	pendingActionKey any
-	commandInFlight  int
-	commandsResolved chan struct{}
-
-	// cancelFunc is used to cancel ongoing LLM generation.
-	cancelFunc     context.CancelFunc
-	cancelMu       sync.Mutex
+	gate           *operationGate
 	monitorOptions TurnMonitorOptions
 	lastPingMu     sync.Mutex
 	lastPingAt     time.Time
@@ -289,7 +269,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		chRequests:     make(chan *Request),
 		chCommands:     make(chan *Request, 32),
 		commandWorkers: make(chan struct{}, 4),
-		chDone:         make(chan int),
+		gate:           newOperationGate(),
 		modelRegistry: &modelRegistry{
 			ioLock:            new(sync.RWMutex),
 			activeProviderKey: "default",
@@ -317,7 +297,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		}
 	}
 	if a.events == nil {
-		a.events = newEventBus(&a.spec, a.chDone)
+		a.events = newEventBus(&a.spec, a.gate.Done())
 	}
 
 	// The model registry shares the agent's database reference; the app
@@ -439,10 +419,10 @@ func (a *Agent) Run() {
 	// pass responses from the LLM to the user.
 	for {
 		select {
-		case <-a.chDone:
+		case <-a.gate.Done():
 			return
 		case i := <-a.chRequests:
-			if !a.beginOperation() {
+			if !a.gate.BeginOperation() {
 				return
 			}
 			turnID := i.TurnID
@@ -451,7 +431,7 @@ func (a *Agent) Run() {
 			}
 			a.setEventContext(turnID, "")
 			if i.Content == "" {
-				a.finishOperation()
+				a.gate.FinishOperation()
 				continue
 			}
 
@@ -468,16 +448,7 @@ func (a *Agent) Run() {
 				// Generate on the fly using active configuration
 				a.modelRegistry.ioLock.RLock()
 				// Setup cancelable context for this generation run
-				reqCtx, cancel := context.WithCancel(a.spec.ctx)
-				a.cancelMu.Lock()
-				a.cancelFunc = cancel
-				a.cancelMu.Unlock()
-				finishRequest := func() {
-					cancel()
-					a.cancelMu.Lock()
-					a.cancelFunc = nil
-					a.cancelMu.Unlock()
-				}
+				reqCtx, finishRequest := a.gate.WithCancelContext(a.spec.ctx)
 
 				ctx, l := reqCtx, a.spec.logger
 
@@ -666,22 +637,14 @@ func (a *Agent) Run() {
 				}
 				a.emitEvent(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 			}
-			a.finishOperation()
+			a.gate.FinishOperation()
 		}
 	}
 }
 
 func (a *Agent) compactConversation() {
-	ctx, cancel := context.WithCancel(a.spec.ctx)
-	a.cancelMu.Lock()
-	a.cancelFunc = cancel
-	a.cancelMu.Unlock()
-	defer func() {
-		cancel()
-		a.cancelMu.Lock()
-		a.cancelFunc = nil
-		a.cancelMu.Unlock()
-	}()
+	ctx, cleanup := a.gate.WithCancelContext(a.spec.ctx)
+	defer cleanup()
 
 	// Pre-check the compaction anchor so the "Nothing to compact" phases are
 	// decided before any compactor is selected. Session.Compact re-snapshots
@@ -999,7 +962,7 @@ func (a *Agent) Send(req *Request) error {
 			return a.modelCmd.sendFinalizedModelSelection(req)
 		}
 		select {
-		case <-a.chDone:
+		case <-a.gate.Done():
 			return fmt.Errorf("agent is done")
 		case a.chCommands <- req:
 			return nil
@@ -1008,7 +971,7 @@ func (a *Agent) Send(req *Request) error {
 		}
 	}
 	select {
-	case <-a.chDone:
+	case <-a.gate.Done():
 		return fmt.Errorf("agent is done")
 	case a.chRequests <- req:
 		return nil
@@ -1017,20 +980,13 @@ func (a *Agent) Send(req *Request) error {
 
 // Exit signals the agent to stop its main loop and exit gracefully.
 func (a *Agent) Exit() error {
-	a.exitOnce.Do(func() {
-		close(a.chDone)
-		a.events.Close()
-	})
+	a.gate.Exit(a.events.Close)
 	return nil
 }
 
 // Terminate interrupts the currently ongoing inference or tool call.
 func (a *Agent) Terminate() {
-	a.cancelMu.Lock()
-	defer a.cancelMu.Unlock()
-	if a.cancelFunc != nil {
-		a.cancelFunc()
-	}
+	a.gate.Terminate()
 }
 
 // Peek returns the last generated message, or an error if there's no history.

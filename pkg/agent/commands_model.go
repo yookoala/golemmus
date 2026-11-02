@@ -52,49 +52,25 @@ func (mc *modelCommand) isFinalizedModelSelection(request *Request) bool {
 
 func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 	a := mc.a
-	a.operationMu.Lock()
-	defer a.operationMu.Unlock()
-	select {
-	case <-a.chDone:
-		return fmt.Errorf("agent is done")
-	default:
-	}
-	request.modelSelectionOrder = mc.reserveModelSelectionOrder()
-	request.modelSelectionTracked = true
-	if a.commandInFlight == 0 {
-		a.commandsResolved = make(chan struct{})
-	}
-	a.commandInFlight++
-	select {
-	case <-a.chDone:
-		mc.resolveModelSelectionLocked(request)
-		return fmt.Errorf("agent is done")
-	case a.chCommands <- request:
-		return nil
-	default:
-		mc.resolveModelSelectionLocked(request)
-		return fmt.Errorf("agent command intake is busy")
-	}
-}
-
-func (mc *modelCommand) resolveModelSelectionLocked(request *Request) {
-	a := mc.a
-	if !request.modelSelectionTracked {
-		return
-	}
-	request.modelSelectionTracked = false
-	a.commandInFlight--
-	if a.commandInFlight == 0 {
-		close(a.commandsResolved)
-		a.commandsResolved = nil
-	}
+	return a.gate.TrackCommandSend(func() {
+		request.modelSelectionOrder = mc.reserveModelSelectionOrder()
+		request.modelSelectionTracked = true
+	}, func() error {
+		select {
+		case <-a.gate.Done():
+			request.modelSelectionTracked = false
+			return fmt.Errorf("agent is done")
+		case a.chCommands <- request:
+			return nil
+		default:
+			request.modelSelectionTracked = false
+			return fmt.Errorf("agent command intake is busy")
+		}
+	})
 }
 
 func (mc *modelCommand) resolveSelection(request *Request) {
-	a := mc.a
-	a.operationMu.Lock()
-	mc.resolveModelSelectionLocked(request)
-	a.operationMu.Unlock()
+	mc.a.gate.ResolveTrackedSelection(request)
 }
 
 func (mc *modelCommand) rejectModelSelection(request *Request, status CommandStatus, code, message string) {
@@ -158,7 +134,7 @@ func (mc *modelCommand) handle(request *Request) {
 func (mc *modelCommand) startModelDiscovery(request *Request) {
 	a := mc.a
 	select {
-	case <-a.chDone:
+	case <-a.gate.Done():
 		return
 	case a.commandWorkers <- struct{}{}:
 		go func() {
@@ -189,7 +165,7 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		return
 	}
 	select {
-	case <-a.chDone:
+	case <-a.gate.Done():
 		return
 	case a.commandWorkers <- struct{}{}:
 		if request.modelSelectionTracked {
@@ -202,7 +178,7 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 					mc.resolveSelection(request)
 				}
 			}()
-			if a.isShuttingDown() {
+			if a.gate.IsShuttingDown() {
 				return
 			}
 			for _, available := range a.ListAllModels() {
@@ -220,11 +196,11 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 
 func (mc *modelCommand) discoverModelsForCommand(request *Request) {
 	a := mc.a
-	if a.isShuttingDown() {
+	if a.gate.IsShuttingDown() {
 		return
 	}
 	models := a.ListAllModels()
-	if a.isShuttingDown() {
+	if a.gate.IsShuttingDown() {
 		return
 	}
 	if len(request.Command.Arguments) == 2 {
@@ -329,31 +305,25 @@ func (mc *modelCommand) completeModelSelection(request *Request, model *ModelInf
 func (mc *modelCommand) queueModelSwitch(requestID string, model ModelInfo) {
 	a := mc.a
 	pending := &pendingModelSwitch{RequestID: requestID, Model: model}
-	a.operationMu.Lock()
-	if a.isShuttingDown() {
-		a.operationMu.Unlock()
+	outcome, previousKey := a.gate.ScheduleOrDefer(pending, func() { mc.applyModelSwitch(pending) })
+	switch outcome {
+	case ScheduleShutdown:
 		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusCanceled, "shutdown", "model switch canceled during shutdown")
 		return
-	}
-	if a.operationActive {
-		previous, _ := a.pendingActionKey.(*pendingModelSwitch)
-		a.pendingActionKey = pending
-		a.pendingAction = func() { mc.applyModelSwitch(pending) }
-		a.operationMu.Unlock()
+	case ScheduleDeferred:
+		previous, _ := previousKey.(*pendingModelSwitch)
 		if previous != nil {
 			a.emitCommandEvent(&Request{ID: previous.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSuperseded, "", "a newer model selection was received")
 		}
 		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusPending, "", "model change will apply after the current operation")
 		return
+	case ScheduleImmediate:
+		a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "model change started")
+		go func() {
+			mc.applyModelSwitch(pending)
+			a.gate.FinishOperation()
+		}()
 	}
-	a.operationActive = true
-	a.operationDone = make(chan struct{})
-	a.operationMu.Unlock()
-	a.emitCommandEvent(&Request{ID: requestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusAccepted, "", "model change started")
-	go func() {
-		mc.applyModelSwitch(pending)
-		a.finishOperation()
-	}()
 }
 
 func (mc *modelCommand) applyModelSwitch(pending *pendingModelSwitch) {
