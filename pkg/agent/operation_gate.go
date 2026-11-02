@@ -78,6 +78,12 @@ func (g *operationGate) Terminate() {
 func (g *operationGate) BeginOperation() bool {
 	for {
 		g.operationMu.Lock()
+		if g.IsShuttingDown() {
+			g.pendingAction = nil
+			g.pendingActionKey = nil
+			g.operationMu.Unlock()
+			return false
+		}
 		if g.operationActive {
 			done := g.operationDone
 			g.operationMu.Unlock()

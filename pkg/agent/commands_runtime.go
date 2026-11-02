@@ -14,6 +14,10 @@ type sessionsCommand struct {
 	a *Agent
 }
 
+func newSessionsCommand(a *Agent) *sessionsCommand {
+	return &sessionsCommand{a: a}
+}
+
 func (c *sessionsCommand) Name() CommandName { return CommandSessions }
 
 func (c *sessionsCommand) Handle(request *Request) {
@@ -28,7 +32,7 @@ func (c *sessionsCommand) prepareSessionRestore(id string) (*session.SessionRest
 	}
 	handoff, err := a.manager.PrepareRestore(id, session.PrepareOptions{
 		Target:     a.sess,
-		Ctx:        a.spec.ctx,
+		Ctx:        a.spec.Context(),
 		AgentDone:  a.gate.Done(),
 		OnResolve:  a.gate.FinishOperation,
 		OnRestored: func() { a.setEventContext("", "") },
@@ -41,6 +45,10 @@ func (c *sessionsCommand) prepareSessionRestore(id string) (*session.SessionRest
 
 type compactCommand struct {
 	a *Agent
+}
+
+func newCompactCommand(a *Agent) *compactCommand {
+	return &compactCommand{a: a}
 }
 
 func (c *compactCommand) Name() CommandName { return CommandCompact }
@@ -83,7 +91,7 @@ func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_result", "selection result requires continuation metadata")
 		return
 	}
-	if a.spec.db == nil {
+	if a.spec.DB() == nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_unavailable", "conversation storage is unavailable")
 		return
 	}
@@ -137,7 +145,7 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		return
 	}
 	state, ok := a.manager.TakeSelection(request.ID, token)
-	if !ok || a.spec.db == nil || state.Directory != a.manager.Directory() {
+	if !ok || a.spec.DB() == nil || state.Directory != a.manager.Directory() {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session selection is no longer pending")
 		return
 	}
@@ -222,7 +230,7 @@ func (a *Agent) PrepareSessionRestore(id string) (*session.SessionRestoreHandoff
 }
 
 func (a *Agent) prepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
-	return (&sessionsCommand{a: a}).prepareSessionRestore(id)
+	return newSessionsCommand(a).prepareSessionRestore(id)
 }
 
 func (c *compactCommand) handleCompactCommand(request *Request) {
