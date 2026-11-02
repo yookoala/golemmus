@@ -132,7 +132,7 @@ func (mc *modelCommand) Handle(request *Request) {
 
 func (mc *modelCommand) startModelDiscovery(request *Request) {
 	a := mc.a
-	if a.commands.TryRunWorker(nil, func() { mc.discoverModelsForCommand(request) }) {
+	if a.commands.TryRunWorker(func() { mc.discoverModelsForCommand(request) }) {
 		return
 	}
 	if !a.gate.IsShuttingDown() {
