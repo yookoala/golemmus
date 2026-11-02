@@ -20,6 +20,25 @@ func (c *sessionsCommand) Handle(request *Request) {
 	c.handleSessionsCommand(request)
 }
 
+func (c *sessionsCommand) prepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
+	a := c.a
+	if a.manager == nil || a.gate.IsShuttingDown() {
+		a.gate.FinishOperation()
+		return nil, errors.New("conversation restoration is unavailable")
+	}
+	handoff, err := a.manager.PrepareRestore(id, session.PrepareOptions{
+		Target:     a.sess,
+		Ctx:        a.spec.ctx,
+		AgentDone:  a.gate.Done(),
+		OnResolve:  a.gate.FinishOperation,
+		OnRestored: func() { a.setEventContext("", "") },
+	})
+	if err != nil {
+		a.gate.FinishOperation()
+	}
+	return handoff, err
+}
+
 type compactCommand struct {
 	a *Agent
 }
@@ -157,7 +176,7 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		}
 		a.emitCommandEvent(request, CommandStatusAccepted, "restore_pending", "restoring conversation session")
 		go func() {
-			handoff, err := a.prepareSessionRestore(sess.ID)
+			handoff, err := c.prepareSessionRestore(sess.ID)
 			if err != nil {
 				a.emitCommandEvent(request, CommandStatusFailed, "restore_failed", err.Error())
 				return
@@ -191,21 +210,7 @@ func (a *Agent) PrepareSessionRestore(id string) (*session.SessionRestoreHandoff
 }
 
 func (a *Agent) prepareSessionRestore(id string) (*session.SessionRestoreHandoff, error) {
-	if a.manager == nil || a.gate.IsShuttingDown() {
-		a.gate.FinishOperation()
-		return nil, errors.New("conversation restoration is unavailable")
-	}
-	handoff, err := a.manager.PrepareRestore(id, session.PrepareOptions{
-		Target:     a.sess,
-		Ctx:        a.spec.ctx,
-		AgentDone:  a.gate.Done(),
-		OnResolve:  a.gate.FinishOperation,
-		OnRestored: func() { a.setEventContext("", "") },
-	})
-	if err != nil {
-		a.gate.FinishOperation()
-	}
-	return handoff, err
+	return (&sessionsCommand{a: a}).prepareSessionRestore(id)
 }
 
 func (c *compactCommand) handleCompactCommand(request *Request) {

@@ -67,7 +67,8 @@ func (mc *modelCommand) resolveSelection(request *Request) {
 	if request == nil || !request.modelSelectionTracked {
 		return
 	}
-	mc.a.gate.ResolveTrackedSelection(request)
+	request.modelSelectionTracked = false
+	mc.a.gate.ResolveTrackedCommand()
 }
 
 func (mc *modelCommand) rejectModelSelection(request *Request, status CommandStatus, code, message string) {
@@ -158,11 +159,13 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "unknown_option", "selected model option is not available")
 		return
 	}
-	if a.commands.tryRunWorker(func() {
+	if request.modelSelectionTracked {
+		request.modelSelectionAsync = true
+	}
+	if a.commands.TryRunWorker(func() {
 		if request.modelSelectionTracked {
-			request.modelSelectionAsync = true
+			defer mc.resolveSelection(request)
 		}
-	}, func() {
 		if a.gate.IsShuttingDown() {
 			return
 		}
@@ -173,12 +176,11 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 			}
 		}
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "model_unavailable", "selected model is no longer available")
-	}, func() {
-		if request.modelSelectionTracked {
-			mc.resolveSelection(request)
-		}
 	}) {
 		return
+	}
+	if request.modelSelectionTracked {
+		request.modelSelectionAsync = false
 	}
 	if !a.gate.IsShuttingDown() {
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "busy", "model selection validation is busy; try again shortly")
