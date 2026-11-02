@@ -281,8 +281,8 @@ func (r *turnRunner) CompactConversation() {
 		return
 	}
 
-	compactor := r.compactor
 	providerConfig, model, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
+	compactor := r.compactor
 	useDefaultCompactor := compactor == nil
 	unlockRoute()
 	if compactor == nil {
