@@ -64,10 +64,16 @@ func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 }
 
 func (mc *modelCommand) resolveSelection(request *Request) {
-	if request == nil || !request.modelSelectionTracked {
+	if request == nil {
+		return
+	}
+	mc.mu.Lock()
+	if !request.modelSelectionTracked {
+		mc.mu.Unlock()
 		return
 	}
 	request.modelSelectionTracked = false
+	mc.mu.Unlock()
 	mc.a.gate.ResolveTrackedCommand()
 }
 
