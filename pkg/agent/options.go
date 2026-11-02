@@ -1,0 +1,213 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+
+	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/tool"
+)
+
+// AgentOption applies one configuration change to an Agent and describes it
+// for startup diagnostics.
+type AgentOption interface {
+	Apply(*Agent) error
+	String() string
+}
+
+type agentOption struct {
+	description string
+	apply       func(*Agent) error
+}
+
+func newAgentOption(description string, apply func(*Agent) error) AgentOption {
+	return agentOption{description: description, apply: apply}
+}
+
+func (o agentOption) Apply(a *Agent) error { return o.apply(a) }
+func (o agentOption) String() string       { return o.description }
+
+type agentSpec struct {
+	id               uuid.UUID
+	agentType        ActorType
+	ctx              context.Context
+	logger           *slog.Logger
+	sysPrompt        string
+	skills           tool.SkillInfos
+	firstMsg         string
+	startupDirectory string
+	db               *db.DB
+}
+
+func (s *agentSpec) ComposedSystemPrompt() string {
+	return fmt.Sprintf("%s\n\n%s", s.sysPrompt, s.skills)
+}
+
+// AgentConfig declaratively describes the startup configuration of an Agent.
+// Zero and nil fields are skipped when converted to AgentOption values.
+type AgentConfig struct {
+	Context               context.Context
+	ActorType             ActorType
+	AppConfig             *config.Config
+	Logger                *slog.Logger
+	SystemPrompt          string
+	UnfinishedToken       string
+	FirstMessage          string
+	Skills                tool.SkillInfos
+	Tools                 *tool.Registry
+	ConversationCompactor session.ConversationCompactor
+	DB                    *db.DB
+	SessionDirectory      string
+	TurnMonitorOptions    *TurnMonitorOptions
+}
+
+// OptionsFromConfig converts a declarative AgentConfig into options in stable
+// field order, omitting values that were not configured.
+func OptionsFromConfig(cfg AgentConfig) []AgentOption {
+	options := make([]AgentOption, 0, 13)
+	if cfg.Context != nil {
+		options = append(options, WithContext(cfg.Context))
+	}
+	if cfg.ActorType != ActorTypeUnknown {
+		options = append(options, WithActorType(cfg.ActorType))
+	}
+	if cfg.AppConfig != nil {
+		options = append(options, WithAppConfig(cfg.AppConfig))
+	}
+	if cfg.Logger != nil {
+		options = append(options, WithLogger(cfg.Logger))
+	}
+	if cfg.SystemPrompt != "" {
+		options = append(options, WithSystemPrompt(cfg.SystemPrompt))
+	}
+	if cfg.UnfinishedToken != "" {
+		options = append(options, WithUnfinishedToken(cfg.UnfinishedToken))
+	}
+	if cfg.FirstMessage != "" {
+		options = append(options, WithFirstMessage(cfg.FirstMessage))
+	}
+	if cfg.Skills != nil {
+		options = append(options, WithSkills(cfg.Skills))
+	}
+	if cfg.Tools != nil {
+		options = append(options, WithTools(cfg.Tools))
+	}
+	if cfg.ConversationCompactor != nil {
+		options = append(options, WithConversationCompactor(cfg.ConversationCompactor))
+	}
+	if cfg.DB != nil {
+		options = append(options, WithDB(cfg.DB))
+	}
+	if cfg.SessionDirectory != "" {
+		options = append(options, WithSessionDirectory(cfg.SessionDirectory))
+	}
+	if cfg.TurnMonitorOptions != nil {
+		options = append(options, WithTurnMonitorOptions(*cfg.TurnMonitorOptions))
+	}
+	return options
+}
+
+func WithTurnMonitorOptions(options TurnMonitorOptions) AgentOption {
+	return newAgentOption(fmt.Sprintf("set turn monitor options (idle=%s, delay=%s, minPing=%s)", options.IdleWarningAfter, options.PingDelayAfterIdle, options.MinimumPingInterval), func(a *Agent) error {
+		if options.IdleWarningAfter <= 0 || options.PingDelayAfterIdle < 0 || options.MinimumPingInterval <= 0 {
+			return fmt.Errorf("invalid turn monitor timing options")
+		}
+		a.monitorOptions = options
+		return nil
+	})
+}
+
+func WithActorType(actorType ActorType) AgentOption {
+	return newAgentOption(fmt.Sprintf("set actor type to %s", actorType), func(a *Agent) error {
+		a.spec.agentType = actorType
+		return nil
+	})
+}
+
+func WithAppConfig(appConfig *config.Config) AgentOption {
+	description := "set app config to <nil>"
+	if appConfig != nil {
+		description = fmt.Sprintf("set app config (default provider: %q, providers: %d)", appConfig.DefaultProvider, len(appConfig.Providers))
+	}
+	return newAgentOption(description, func(a *Agent) error {
+		a.modelRegistry.ConfigureApp(appConfig)
+		return nil
+	})
+}
+
+func WithLogger(logger *slog.Logger) AgentOption {
+	return newAgentOption(fmt.Sprintf("set logger (nil=%t)", logger == nil), func(a *Agent) error {
+		a.spec.logger = logger
+		return nil
+	})
+}
+
+func WithSystemPrompt(prompt string) AgentOption {
+	return newAgentOption(fmt.Sprintf("set system prompt (%d chars)", len(prompt)), func(a *Agent) error {
+		a.spec.sysPrompt = prompt
+		return nil
+	})
+}
+
+func WithUnfinishedToken(token string) AgentOption {
+	return newAgentOption(fmt.Sprintf("set unfinished token to %q", token), func(a *Agent) error {
+		a.sess.SetUnfinishedToken(token)
+		return nil
+	})
+}
+
+func WithContext(ctx context.Context) AgentOption {
+	return newAgentOption(fmt.Sprintf("set base context (nil=%t)", ctx == nil), func(a *Agent) error {
+		a.spec.ctx = ctx
+		return nil
+	})
+}
+
+func WithFirstMessage(message string) AgentOption {
+	return newAgentOption(fmt.Sprintf("set first message (%d chars)", len(message)), func(a *Agent) error {
+		a.spec.firstMsg = message
+		return nil
+	})
+}
+
+func WithSkills(skills tool.SkillInfos) AgentOption {
+	return newAgentOption(fmt.Sprintf("set skills (%d skills)", len(skills)), func(a *Agent) error {
+		a.spec.skills = skills
+		return nil
+	})
+}
+
+func WithTools(registry *tool.Registry) AgentOption {
+	return newAgentOption(fmt.Sprintf("set custom tool registry (nil=%t)", registry == nil), func(a *Agent) error {
+		a.tools = registry
+		return nil
+	})
+}
+
+func WithConversationCompactor(compactor session.ConversationCompactor) AgentOption {
+	return newAgentOption(fmt.Sprintf("set conversation compactor (%T)", compactor), func(a *Agent) error {
+		if compactor == nil {
+			return fmt.Errorf("conversation compactor cannot be nil")
+		}
+		a.conversationCompactor = compactor
+		return nil
+	})
+}
+
+func WithDB(database *db.DB) AgentOption {
+	return newAgentOption(fmt.Sprintf("set database connection (nil=%t)", database == nil), func(a *Agent) error {
+		a.spec.db = database
+		return nil
+	})
+}
+
+func WithSessionDirectory(canonicalDirectory string) AgentOption {
+	return newAgentOption(fmt.Sprintf("set session directory to %q", canonicalDirectory), func(a *Agent) error {
+		a.spec.startupDirectory = canonicalDirectory
+		return nil
+	})
+}

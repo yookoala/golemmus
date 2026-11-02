@@ -283,7 +283,7 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
 		os.Exit(1)
 	}
-	agent.WithSystemPrompt(systemPrompt)(a)
+	_ = agent.WithSystemPrompt(systemPrompt).Apply(a)
 	var restored *db.ConversationSession
 	if resume {
 		restored, _ = newestResumableSession(database, directory)
