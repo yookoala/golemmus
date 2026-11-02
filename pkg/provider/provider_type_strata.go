@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
 )
 
 type strataModelsResponse struct {
@@ -50,27 +48,9 @@ func strataURL(p *ProviderConfig, path string) (string, error) {
 		return "", fmt.Errorf("no base URL provided for strata provider")
 	}
 
-	baseURL, err := url.Parse(p.BaseURL)
+	root, err := trimProviderV1URL(p.BaseURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid base URL for strata provider: %w", err)
-	}
-
-	// Normalize root URL by removing trailing "/v1" or "/v1/" if present.
-	// This allows users to configure BaseURL as either "http://localhost:8080"
-	// or "http://localhost:8080/v1" while ensuring consistent paths for
-	// both root endpoints (/health, /props, /metrics) and /v1 endpoints.
-	root := *baseURL
-	trimmedPath := strings.TrimSuffix(root.Path, "/")
-	if trimmedPath != "/providers/v1" {
-		trimmedPath = strings.TrimSuffix(trimmedPath, "/v1")
-	}
-	root.Path = trimmedPath
-	if root.RawPath != "" {
-		trimmedRawPath := strings.TrimSuffix(root.RawPath, "/")
-		if trimmedRawPath != "/providers/v1" {
-			trimmedRawPath = strings.TrimSuffix(trimmedRawPath, "/v1")
-		}
-		root.RawPath = trimmedRawPath
 	}
 
 	return root.JoinPath(path).String(), nil
