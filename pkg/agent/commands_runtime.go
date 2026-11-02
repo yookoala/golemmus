@@ -28,7 +28,7 @@ func (c *sessionsCommand) prepareSessionRestore(id string) (*session.SessionRest
 	}
 	handoff, err := a.manager.PrepareRestore(id, session.PrepareOptions{
 		Target:     a.sess,
-		Ctx:        a.spec.Context(),
+		Ctx:        a.spec.ctx,
 		AgentDone:  a.gate.Done(),
 		OnResolve:  a.gate.FinishOperation,
 		OnRestored: func() { a.setEventContext("", "") },
@@ -83,7 +83,7 @@ func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_result", "selection result requires continuation metadata")
 		return
 	}
-	if a.spec.DB() == nil {
+	if a.spec.db == nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_unavailable", "conversation storage is unavailable")
 		return
 	}
@@ -137,7 +137,7 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		return
 	}
 	state, ok := a.manager.TakeSelection(request.ID, token)
-	if !ok || a.spec.DB() == nil || state.Directory != a.manager.Directory() {
+	if !ok || a.spec.db == nil || state.Directory != a.manager.Directory() {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session selection is no longer pending")
 		return
 	}
