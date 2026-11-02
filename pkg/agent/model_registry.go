@@ -26,13 +26,13 @@ func (r *modelRegistry) ConfigureApp(appConfig *config.Config) {
 	r.ioLock.Lock()
 	defer r.ioLock.Unlock()
 	r.appConfig = appConfig
-	if appConfig == nil {
-		return
-	}
-	r.activeProviderKey = appConfig.DefaultProvider
-	if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
-		r.activeModel = p.Model
-		r.activeProviderCfg = &p
+	if appConfig != nil {
+		r.activeProviderKey = appConfig.DefaultProvider
+		// Set the default model from the active provider if config exists
+		if p, ok := appConfig.Providers[appConfig.DefaultProvider]; ok {
+			r.activeModel = p.Model
+			r.activeProviderCfg = &p
+		}
 	}
 }
 
