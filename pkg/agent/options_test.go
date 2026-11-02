@@ -211,6 +211,15 @@ func TestOptionsFromConfig(t *testing.T) {
 		t.Fatalf("OptionsFromConfig(empty) returned %d options, want none", len(got))
 	}
 
+	loggerOption := OptionsFromConfig(AgentConfig{Logger: slog.Default()})
+	if len(loggerOption) != 1 || loggerOption[0].String() != "set logger (nil=false)" {
+		t.Fatalf("OptionsFromConfig(Logger) = %+v", loggerOption)
+	}
+	compactorOption := OptionsFromConfig(AgentConfig{ConversationCompactor: testConversationCompactor{}})
+	if len(compactorOption) != 1 || compactorOption[0].String() != "set conversation compactor (agent.testConversationCompactor)" {
+		t.Fatalf("OptionsFromConfig(ConversationCompactor) = %+v", compactorOption)
+	}
+
 	a := NewAgent(configOptions...)
 	if a.spec.id == uuid.Nil || a.spec.sysPrompt != "configured prompt" || a.spec.firstMsg != "start" || a.spec.agentType != ActorTypeAgent || a.events != eventPublisher || a.runner.monitor != monitor {
 		t.Fatal("OptionsFromConfig options did not configure agent")
