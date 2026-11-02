@@ -109,6 +109,21 @@ func TestModelSelectorRendersLoadingMessage(t *testing.T) {
 	}
 }
 
+func TestModelSelectorRendersDiagnosticDescriptionAndExpands(t *testing.T) {
+	model := NewModelSelectorModel([]agent.SelectionOption{{ID: "back", Label: "Back"}})
+	model.Description = "broken.md:2:1: unknown field\n2 | unknown: true\n  | ^"
+	model.SetSize(120, 40)
+	if model.Width != 88 || model.Height != 22 {
+		t.Fatalf("expanded selector size = %dx%d, want 88x22", model.Width, model.Height)
+	}
+	view := model.View()
+	for _, text := range []string{"broken.md:2:1: unknown field", "2 | unknown: true", "^", "Back"} {
+		if !strings.Contains(view, text) {
+			t.Errorf("selector view missing %q: %q", text, view)
+		}
+	}
+}
+
 func TestModelSelectorHandlesEmptyAndSingleItemLists(t *testing.T) {
 	empty := NewModelSelectorModel(nil)
 	if empty.View() == "" {

@@ -304,6 +304,12 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
+		if msg.event.Kind == agent.EventKindAgentState && msg.event.AgentState != nil {
+			g.AgentName = msg.event.AgentState.Name
+			g.AgentDescription = msg.event.AgentState.Description
+			effect.Command = g.waitForNextEvent(msg.events)
+			return effect
+		}
 		if msg.event.Kind == agent.EventKindSession {
 			effect.Command = g.waitForNextEvent(msg.events)
 			handoff := msg.event.SessionHandoff

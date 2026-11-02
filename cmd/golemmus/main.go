@@ -52,6 +52,7 @@ func main() {
 	var simMinParagraphs int
 	var simMaxParagraphs int
 	var resume bool
+	var agentName string
 	var proxyURL, proxyAPIKey string
 	var tuiCmd = &cobra.Command{
 		Use:   "tui [message]",
@@ -62,7 +63,7 @@ func main() {
 			if len(args) > 0 {
 				firstMessage = strings.Join(args, " ")
 			}
-			runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume, proxyURL, proxyAPIKey)
+			runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume, proxyURL, proxyAPIKey, agentName)
 		},
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			if !simStream {
@@ -78,6 +79,7 @@ func main() {
 	tuiCmd.Flags().IntVar(&simMinParagraphs, "sim-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
 	tuiCmd.Flags().IntVar(&simMaxParagraphs, "sim-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
 	tuiCmd.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
+	tuiCmd.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
 	tuiCmd.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	tuiCmd.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 
@@ -311,8 +313,16 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 	runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, "", "")
 }
 
-func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string) {
+func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, agentName ...string) {
+	selectedAgent := ""
+	if len(agentName) > 0 {
+		selectedAgent = agentName[0]
+	}
 	if simStream {
+		if selectedAgent != "" {
+			fmt.Fprintln(os.Stderr, "Error: --agent is unavailable with --sim-stream")
+			return
+		}
 		prompt := firstMessage
 		if prompt == "" {
 			prompt = "simulation stream"
@@ -378,6 +388,11 @@ func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string,
 		os.Exit(1)
 	}
 	a.SetSystemPrompt(systemPrompt)
+	if err := applyStartupAgent(a, directory, selectedAgent); err != nil {
+		l.Error("Agent profile initialization failed", "error", err)
+		fmt.Fprintf(os.Stderr, "Error selecting agent: %v\n", err)
+		return
+	}
 	var restored *db.ConversationSession
 	if resume {
 		restored, _ = newestResumableSession(database, directory)
@@ -401,6 +416,25 @@ func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string,
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
+}
+
+func applyStartupAgent(a *agent.Agent, workDir, name string) error {
+	if name == "" {
+		return nil
+	}
+	if name == "default" {
+		return a.ApplyAgentProfile(&agent.AgentProfile{Name: "default"})
+	}
+	for _, entry := range agent.DiscoverAgentProfiles(agent.DefaultAgentDirs(workDir)...) {
+		if entry.Name != name {
+			continue
+		}
+		if entry.Err != nil {
+			return entry.Err
+		}
+		return a.ApplyAgentProfile(entry.Profile)
+	}
+	return fmt.Errorf("agent profile %q not found", name)
 }
 
 func newestResumableSession(database *db.DB, directory string) (*db.ConversationSession, error) {

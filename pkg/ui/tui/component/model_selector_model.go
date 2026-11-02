@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	modelSelectorDefaultWidth  = 48
-	modelSelectorDefaultHeight = 12
-	modelSelectorMaxWidth      = 64
-	modelSelectorMaxHeight     = 12
+	modelSelectorDefaultWidth        = 48
+	modelSelectorDefaultHeight       = 12
+	modelSelectorMaxWidth            = 64
+	modelSelectorMaxHeight           = 12
+	modelSelectorDiagnosticMaxWidth  = 88
+	modelSelectorDiagnosticMaxHeight = 22
 )
 
 type ModelSelectorSelectedMsg struct {
@@ -32,6 +34,7 @@ type ModelSelectorModel struct {
 	Focused        bool
 	LoadingMessage string
 	Title          string
+	Description    string
 	Cancellable    bool
 
 	selected int
@@ -104,6 +107,12 @@ func (m *ModelSelectorModel) Blur() {
 }
 
 func (m *ModelSelectorModel) SetSize(width, height int) {
+	if m.Description != "" {
+		m.Width = min(max(1, width-2), modelSelectorDiagnosticMaxWidth)
+		m.Height = min(max(1, height-2), modelSelectorDiagnosticMaxHeight)
+		m.keepSelectionVisible()
+		return
+	}
 	m.Width = min(max(1, width), modelSelectorMaxWidth)
 	m.Height = min(max(1, height), modelSelectorMaxHeight)
 	m.keepSelectionVisible()
@@ -112,9 +121,12 @@ func (m *ModelSelectorModel) SetSize(width, height int) {
 func (m ModelSelectorModel) View() string {
 	innerWidth := max(1, m.Width-2)
 	innerHeight := max(1, m.Height-2)
-	visibleRows := max(0, innerHeight-1)
+	visibleRows := max(0, innerHeight-1-m.descriptionHeight())
 	end := min(len(m.Options), m.first+visibleRows)
 	lines := []string{modelSelectorTitle.Render(strings.ToUpper(m.Title))}
+	if m.Description != "" {
+		lines = append(lines, "", m.Description, "")
+	}
 	if m.LoadingMessage != "" {
 		lines = append(lines, m.LoadingMessage)
 	} else {
@@ -158,13 +170,20 @@ func (m *ModelSelectorModel) move(delta int) {
 }
 
 func (m *ModelSelectorModel) keepSelectionVisible() {
-	visibleRows := max(1, m.Height-3)
+	visibleRows := max(1, m.Height-3-m.descriptionHeight())
 	if m.selected < m.first {
 		m.first = m.selected
 	}
 	if m.selected >= m.first+visibleRows {
 		m.first = m.selected - visibleRows + 1
 	}
+}
+
+func (m ModelSelectorModel) descriptionHeight() int {
+	if m.Description == "" {
+		return 0
+	}
+	return len(strings.Split(m.Description, "\n")) + 2
 }
 
 var (
