@@ -68,12 +68,15 @@ func TestSecurityContextRules(t *testing.T) {
 func TestCheckPathPermissionBlocksSymlinkEscape(t *testing.T) {
 	workDir := t.TempDir()
 	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	secret := filepath.Join(outside, "secret.txt")
 	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(workDir, "outside")
-	if err := os.Symlink(outside, link); err != nil {
+	if err := os.Symlink(filepath.Join(outside, "child"), link); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
@@ -82,6 +85,26 @@ func TestCheckPathPermissionBlocksSymlinkEscape(t *testing.T) {
 	})
 	if err := tool.CheckPathPermission(ctx, "read", filepath.Join(link, "secret.txt")); err == nil {
 		t.Fatal("symlink escape was allowed")
+	}
+	traversal := link + string(filepath.Separator) + ".." + string(filepath.Separator) + "secret.txt"
+	if err := tool.CheckPathPermission(ctx, "read", traversal); err == nil {
+		t.Fatal("symlink followed by .. traversal was allowed")
+	}
+}
+
+func TestCheckPathPermissionBlocksDanglingSymlinkEscape(t *testing.T) {
+	workDir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "not-created-yet")
+	link := filepath.Join(workDir, "outside")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		WorkDir: workDir,
+		Rules:   []tool.PermissionRule{{Action: "write_file", Resource: "**", Effect: tool.EffectAllow}},
+	})
+	if err := tool.CheckPathPermission(ctx, "write_file", link); err == nil {
+		t.Fatal("dangling symlink escape was allowed")
 	}
 }
 
