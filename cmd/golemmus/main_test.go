@@ -171,14 +171,14 @@ func TestLoadAppConfigProxyFlagOverridesEnvironmentAndLocalConfig(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.DefaultProvider != "from-flag" || cfg.Providers["from-flag"].APIKey != "flag-key" || cfg.Providers["local-only"].BaseURL != "http://local.example" {
+	if cfg.DefaultProvider != "from-flag" || cfg.Providers["from-flag"].APIKey != "flag-key" || len(cfg.Providers) != 1 {
 		t.Fatalf("resolved config = %+v", cfg)
 	}
 	if cfg.Database.BackupInterval != "24h0m0s" || cfg.Session.Retention != "30d" {
 		t.Fatalf("local policy defaults were not preserved: %+v", cfg)
 	}
 	cfg, err = loadAppConfigWithProxy(slog.Default(), "", "")
-	if err != nil || cfg.DefaultProvider != "from-env" || cfg.Providers["from-env"].APIKey != "env-key" || cfg.Providers["local-only"].BaseURL != "http://local.example" {
+	if err != nil || cfg.DefaultProvider != "from-env" || cfg.Providers["from-env"].APIKey != "env-key" || len(cfg.Providers) != 1 {
 		t.Fatalf("environment proxy did not override local settings: cfg=%+v err=%v", cfg, err)
 	}
 }

@@ -471,9 +471,6 @@ func loadAppConfigWithProxy(l *slog.Logger, proxyURL, proxyAPIKey string) (*conf
 	}
 	proxyConfig.Database = cfg.Database
 	proxyConfig.Session = cfg.Session
-	for key, localProvider := range cfg.Providers {
-		proxyConfig.Providers[key] = localProvider
-	}
 	return proxyConfig, nil
 }
 
