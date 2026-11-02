@@ -56,16 +56,11 @@ func (mc *modelCommand) sendFinalizedModelSelection(request *Request) error {
 		request.modelSelectionOrder = mc.reserveModelSelectionOrder()
 		request.modelSelectionTracked = true
 	}, func() error {
-		select {
-		case <-a.gate.Done():
+		if err := a.commands.EnqueueTracked(request); err != nil {
 			request.modelSelectionTracked = false
-			return fmt.Errorf("agent is done")
-		case a.chCommands <- request:
-			return nil
-		default:
-			request.modelSelectionTracked = false
-			return fmt.Errorf("agent command intake is busy")
+			return err
 		}
+		return nil
 	})
 }
 
@@ -81,7 +76,9 @@ func (mc *modelCommand) rejectModelSelection(request *Request, status CommandSta
 	mc.a.emitCommandEvent(request, status, code, message)
 }
 
-func (mc *modelCommand) handle(request *Request) {
+func (mc *modelCommand) Name() CommandName { return CommandModel }
+
+func (mc *modelCommand) Handle(request *Request) {
 	a := mc.a
 	command := request.Command
 	if len(command.Continuation) == 0 {
@@ -133,15 +130,10 @@ func (mc *modelCommand) handle(request *Request) {
 
 func (mc *modelCommand) startModelDiscovery(request *Request) {
 	a := mc.a
-	select {
-	case <-a.gate.Done():
+	if a.commands.TryRunWorker(nil, func() { mc.discoverModelsForCommand(request) }) {
 		return
-	case a.commandWorkers <- struct{}{}:
-		go func() {
-			defer func() { <-a.commandWorkers }()
-			mc.discoverModelsForCommand(request)
-		}()
-	default:
+	}
+	if !a.gate.IsShuttingDown() {
 		a.emitCommandEvent(request, CommandStatusRejected, "busy", "model discovery is busy; try again shortly")
 	}
 }
@@ -164,32 +156,29 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "unknown_option", "selected model option is not available")
 		return
 	}
-	select {
-	case <-a.gate.Done():
-		return
-	case a.commandWorkers <- struct{}{}:
+	if a.commands.tryRunWorker(func() {
 		if request.modelSelectionTracked {
 			request.modelSelectionAsync = true
 		}
-		go func() {
-			defer func() {
-				<-a.commandWorkers
-				if request.modelSelectionTracked {
-					mc.resolveSelection(request)
-				}
-			}()
-			if a.gate.IsShuttingDown() {
+	}, func() {
+		if a.gate.IsShuttingDown() {
+			return
+		}
+		for _, available := range a.ListAllModels() {
+			if available.ProviderKey == selected.ProviderKey && available.ID == selected.ID {
+				mc.completeModelSelection(request, &available, CommandStatusAccepted, "", "")
 				return
 			}
-			for _, available := range a.ListAllModels() {
-				if available.ProviderKey == selected.ProviderKey && available.ID == selected.ID {
-					mc.completeModelSelection(request, &available, CommandStatusAccepted, "", "")
-					return
-				}
-			}
-			mc.completeModelSelection(request, nil, CommandStatusRejected, "model_unavailable", "selected model is no longer available")
-		}()
-	default:
+		}
+		mc.completeModelSelection(request, nil, CommandStatusRejected, "model_unavailable", "selected model is no longer available")
+	}, func() {
+		if request.modelSelectionTracked {
+			mc.resolveSelection(request)
+		}
+	}) {
+		return
+	}
+	if !a.gate.IsShuttingDown() {
 		mc.completeModelSelection(request, nil, CommandStatusRejected, "busy", "model selection validation is busy; try again shortly")
 	}
 }

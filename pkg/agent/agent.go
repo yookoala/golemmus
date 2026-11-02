@@ -27,38 +27,16 @@ type ModelInfo struct {
 // and other initialization parameters. It manages the interaction between an agent
 // and its caller (user or other agent).
 type Agent struct {
-	// spec groups the agent's identity and startup configuration.
-	spec  agentSpec
-	tools *tool.Registry
-
-	// sess owns the in-memory conversation history state.
-	sess *session.Session
-
-	// manager owns the persisted conversation session lifecycle. It is nil
-	// when the database is absent or the startup directory cannot be resolved.
-	manager *session.Manager
-
-	// modelRegistry owns the agent's provider/model binding: the candidate
-	// list, the active route, and the persisted selection history behind
-	// switching.
+	spec          agentSpec
+	sess          *session.Session
+	manager       *session.Manager
 	modelRegistry *modelRegistry
-
-	// channels for communication between the agent and its caller (user or other agent).
-
-	// chRequests is the channel for receiving input messages from the caller.
-	chRequests     chan *Request
-	chCommands     chan *Request
-	commandWorkers chan struct{}
-
-	// modelCmd owns the /model command's local state: selection ordering,
-	// completion dispatch, and supersede bookkeeping.
-	modelCmd *modelCommand
-
-	// events publishes side effects to observers and preserves legacy delivery.
-	events EventPublisher
-
-	gate   *operationGate
-	runner *turnRunner
+	tools         *tool.Registry
+	events        EventPublisher
+	gate          *operationGate
+	commands      *commandRouter
+	runner        *turnRunner
+	chRequests    chan *Request
 }
 
 type TurnPhase string
@@ -241,12 +219,10 @@ type ToolCallEvent struct {
 // and logger.
 func NewAgent(opts ...AgentOption) (a *Agent) {
 	a = &Agent{
-		spec:           agentSpec{id: uuid.New(), logger: slog.Default(), sysPrompt: "You are a helpful assistant."},
-		sess:           session.NewSession(slog.Default(), "[UNFINISHED]"),
-		chRequests:     make(chan *Request),
-		chCommands:     make(chan *Request, 32),
-		commandWorkers: make(chan struct{}, 4),
-		gate:           newOperationGate(),
+		spec:       agentSpec{id: uuid.New(), logger: slog.Default(), sysPrompt: "You are a helpful assistant."},
+		sess:       session.NewSession(slog.Default(), "[UNFINISHED]"),
+		chRequests: make(chan *Request),
+		gate:       newOperationGate(),
 		modelRegistry: &modelRegistry{
 			ioLock:            new(sync.RWMutex),
 			activeProviderKey: "default",
@@ -261,11 +237,13 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		monitor:        defaultMonitor,
 		defaultMonitor: defaultMonitor,
 	}
-	a.modelCmd = &modelCommand{
+	modelCmd := &modelCommand{
 		a:         a,
 		nextOrder: 1,
 		results:   make(map[uint64]modelSelectionCompletion),
 	}
+	a.commands = newCommandRouter(a.gate, modelCmd)
+	a.commands.Register(modelCmd, &sessionsCommand{a: a}, &compactCommand{a: a})
 
 	// Apply the provided configurations to the agent.
 	for _, opt := range opts {
@@ -284,6 +262,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if a.events == nil {
 		a.events = newEventBus(&a.spec, a.gate.Done())
 	}
+	a.commands.SetEvents(a.events)
 	a.runner.SetEvents(a.events)
 
 	// The model registry shares the agent's database reference; the app
@@ -433,17 +412,7 @@ func (a *Agent) Send(req *Request) error {
 		return fmt.Errorf("request cannot be nil")
 	}
 	if req.Kind == RequestKindCommand {
-		if a.modelCmd.isFinalizedModelSelection(req) {
-			return a.modelCmd.sendFinalizedModelSelection(req)
-		}
-		select {
-		case <-a.gate.Done():
-			return fmt.Errorf("agent is done")
-		case a.chCommands <- req:
-			return nil
-		default:
-			return fmt.Errorf("agent command intake is busy")
-		}
+		return a.commands.Send(req)
 	}
 	select {
 	case <-a.gate.Done():
