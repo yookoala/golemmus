@@ -64,6 +64,21 @@ func TestLoadBackupPolicyDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+func TestConfigEnterKeyModeValidation(t *testing.T) {
+	cfg, err := ParseBytes([]byte("default_provider: openai\nproviders: {}\ntui:\n  enter_key_mode: newline\n"))
+	if err != nil {
+		t.Fatalf("expected valid tui.enter_key_mode, got %v", err)
+	}
+	mode, err := cfg.EnterKeyMode()
+	if err != nil || mode != "newline" {
+		t.Fatalf("EnterKeyMode() = %q, %v; want newline, nil", mode, err)
+	}
+
+	if _, err := ParseBytes([]byte("default_provider: openai\nproviders: {}\ntui:\n  enter_key_mode: invalid\n")); err == nil {
+		t.Fatal("expected invalid tui.enter_key_mode to fail validation")
+	}
+}
+
 func TestLoadSessionRetentionDefaultsAndValidation(t *testing.T) {
 	writeConfig := func(t *testing.T, content string) string {
 		t.Helper()

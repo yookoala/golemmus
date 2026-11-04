@@ -301,6 +301,8 @@ Top-level options
       or the --proxy-api-key flag overrides this value.
   listen (string, optional)
       Address for golemmus proxy to listen on; defaults to 127.0.0.1:8090.
+  tui.enter_key_mode (string, optional)
+      Enter key behavior in the TUI input: submit (default) or newline.
 
 Providers: providers.<key>
   name (string, optional)
@@ -373,6 +375,8 @@ providers:
 database:
   backup_interval: 24h
   backup_keep: 7
+tui:
+  enter_key_mode: submit
 session:
   retention: 30d
   compaction:

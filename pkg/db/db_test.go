@@ -41,6 +41,35 @@ func TestPromptHistoryRoundTripAndOrdering(t *testing.T) {
 	}
 }
 
+func TestTUISettingsPersistenceAcrossInstances(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "golemmus.db")
+	firstDB, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB first instance: %v", err)
+	}
+	if err := firstDB.SetTUISetting("enter_key_mode", "newline"); err != nil {
+		t.Fatalf("SetTUISetting enter_key_mode: %v", err)
+	}
+	if err := firstDB.SetTUISetting("reasoning_output", "collapsed"); err != nil {
+		t.Fatalf("SetTUISetting reasoning_output: %v", err)
+	}
+	if err := firstDB.SetTUISetting("enter_key_mode", "submit"); err != nil {
+		t.Fatalf("SetTUISetting update enter_key_mode: %v", err)
+	}
+
+	secondDB, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB second instance: %v", err)
+	}
+	settings, err := secondDB.GetTUISettings()
+	if err != nil {
+		t.Fatalf("GetTUISettings: %v", err)
+	}
+	if settings["enter_key_mode"] != "submit" || settings["reasoning_output"] != "collapsed" {
+		t.Fatalf("unexpected settings across instances: %+v", settings)
+	}
+}
+
 func TestPromptHistoryOrdersEqualTimestampsByID(t *testing.T) {
 	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
 	if err != nil {
