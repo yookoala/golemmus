@@ -229,7 +229,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a.runner = newTurnRunner(&a.spec, a.sess, a.modelRegistry, a.gate, newProviderPingMonitor(DefaultTurnMonitorOptions()))
 	modelCmd := newModelCommand(a)
 	a.commands = newCommandRouter(a.gate, modelCmd)
-	a.commands.Register(modelCmd, newSessionsCommand(a), newCompactCommand(a), newAgentsCommand(a))
+	a.commands.Register(modelCmd, newSessionsCommand(a), newCompactCommand(a), newCompactFlushCommand(a), newAgentsCommand(a))
 
 	// Apply the provided configurations to the agent.
 	for _, opt := range opts {

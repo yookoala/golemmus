@@ -922,6 +922,19 @@ func TestAcceptedCompactCommandStartsItsOwnUITurn(t *testing.T) {
 	}
 }
 
+func TestStandaloneCompactFlushNoticeClosesSyntheticTranscriptTurn(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Conversation = component.NewConversationModel()
+	model.handleCommandEvent(&agent.CommandEvent{
+		Name: agent.CommandCompactFlush, Status: agent.CommandStatusSucceeded,
+		Message: "model context size cache flushed",
+	})
+	snapshot := model.Conversation.Transcript.Snapshot()
+	if len(snapshot.Turns) != 1 || snapshot.Turns[0].State != transcript.StateSucceeded {
+		t.Fatalf("standalone command notice left an open synthetic turn: %+v", snapshot.Turns)
+	}
+}
+
 func TestAcceptedCompactCommandClearsPriorCancellationIntent(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()

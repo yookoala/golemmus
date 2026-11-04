@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +29,8 @@ type DatabaseConfig struct {
 }
 
 type SessionConfig struct {
-	Retention string `yaml:"retention"`
+	Retention  string           `yaml:"retention"`
+	Compaction CompactionConfig `yaml:"compaction"`
 }
 
 type BackupPolicy struct {
@@ -36,7 +39,45 @@ type BackupPolicy struct {
 }
 
 type SessionPolicy struct {
-	Retention time.Duration
+	Retention  time.Duration
+	Compaction CompactionPolicy
+}
+
+type CompactionConfig struct {
+	Auto         *bool                `yaml:"auto"`
+	Threshold    *CompactionThreshold `yaml:"threshold"`
+	RefreshTurns int                  `yaml:"refresh_turns"`
+	Rules        []CompactionRule     `yaml:"rules"`
+}
+
+type CompactionRule struct {
+	Match     CompactionMatches    `yaml:"match"`
+	Auto      *bool                `yaml:"auto"`
+	Threshold *CompactionThreshold `yaml:"threshold"`
+}
+
+// CompactionMatches accepts either one match entry or a sequence of entries.
+type CompactionMatches []CompactionMatch
+
+type CompactionMatch struct {
+	ID           string
+	Provider     string
+	ProviderType string
+}
+
+// CompactionThreshold contains either a relative percentage or an absolute
+// token limit. Its YAML form is deliberately explicit to avoid interpreting
+// bare floating-point values as percentages.
+type CompactionThreshold struct {
+	ratio  float64
+	tokens int
+}
+
+type CompactionPolicy struct {
+	Auto         bool
+	Threshold    CompactionThreshold
+	RefreshTurns int
+	Rules        []CompactionRule
 }
 
 func DefaultBackupPolicy() BackupPolicy {
@@ -44,7 +85,12 @@ func DefaultBackupPolicy() BackupPolicy {
 }
 
 func DefaultSessionPolicy() SessionPolicy {
-	return SessionPolicy{Retention: 30 * 24 * time.Hour}
+	return SessionPolicy{
+		Retention: 30 * 24 * time.Hour,
+		Compaction: CompactionPolicy{
+			Auto: true, Threshold: CompactionThreshold{ratio: 0.8}, RefreshTurns: 5,
+		},
+	}
 }
 
 func (cfg Config) SessionPolicy() (SessionPolicy, error) {
@@ -59,7 +105,231 @@ func (cfg Config) SessionPolicy() (SessionPolicy, error) {
 	if retention <= 0 {
 		return SessionPolicy{}, fmt.Errorf("session.retention must be positive")
 	}
-	return SessionPolicy{Retention: retention}, nil
+	compaction, err := cfg.CompactionPolicy()
+	if err != nil {
+		return SessionPolicy{}, err
+	}
+	return SessionPolicy{Retention: retention, Compaction: compaction}, nil
+}
+
+func (cfg Config) CompactionPolicy() (CompactionPolicy, error) {
+	defaults := CompactionPolicy{Auto: true, Threshold: CompactionThreshold{ratio: 0.8}, RefreshTurns: 5}
+	configured := cfg.Session.Compaction
+	if configured.Auto != nil {
+		defaults.Auto = *configured.Auto
+	}
+	if configured.Threshold != nil {
+		defaults.Threshold = *configured.Threshold
+	}
+	if configured.RefreshTurns < 0 {
+		return CompactionPolicy{}, fmt.Errorf("session.compaction.refresh_turns must not be negative")
+	}
+	if configured.RefreshTurns > 0 {
+		defaults.RefreshTurns = configured.RefreshTurns
+	}
+	defaults.Rules = append([]CompactionRule(nil), configured.Rules...)
+	for i, rule := range defaults.Rules {
+		if len(rule.Match) == 0 {
+			return CompactionPolicy{}, fmt.Errorf("session.compaction.rules[%d].match must not be empty", i)
+		}
+		if rule.Auto == nil && rule.Threshold == nil {
+			return CompactionPolicy{}, fmt.Errorf("session.compaction.rules[%d] must set auto or threshold", i)
+		}
+	}
+	return defaults, nil
+}
+
+func (cfg Config) ResolveCompactionPolicy(providerKey, providerType, modelID string) (CompactionPolicy, error) {
+	sessionPolicy, err := cfg.SessionPolicy()
+	if err != nil {
+		return CompactionPolicy{}, err
+	}
+	return sessionPolicy.ResolveCompactionPolicy(providerKey, providerType, modelID), nil
+}
+
+func (p SessionPolicy) ResolveCompactionPolicy(providerKey, providerType, modelID string) CompactionPolicy {
+	return p.Compaction.Resolve(providerKey, providerType, modelID)
+}
+
+func (p SessionPolicy) TriggerTokens(contextSize int) int {
+	return p.Compaction.TriggerTokens(contextSize)
+}
+
+func (p SessionPolicy) NeedsContextSize() bool {
+	return p.Compaction.NeedsContextSize()
+}
+
+func (p CompactionPolicy) Resolve(providerKey, providerType, modelID string) CompactionPolicy {
+	resolved := p
+	resolved.Rules = nil
+	for _, rule := range p.Rules {
+		matched := false
+		for _, match := range rule.Match {
+			if match.Matches(providerKey, providerType, modelID) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if rule.Auto != nil {
+			resolved.Auto = *rule.Auto
+		}
+		if rule.Threshold != nil {
+			resolved.Threshold = *rule.Threshold
+		}
+	}
+	return resolved
+}
+
+func (m CompactionMatch) Matches(providerKey, providerType, modelID string) bool {
+	return wildcardMatch(m.ID, modelID) &&
+		(m.Provider == "" || wildcardMatch(m.Provider, providerKey)) &&
+		(m.ProviderType == "" || wildcardMatch(m.ProviderType, providerType))
+}
+
+func (p CompactionPolicy) TriggerTokens(contextSize int) int {
+	if !p.Auto {
+		return 0
+	}
+	if p.Threshold.IsPercentage() {
+		if contextSize <= 0 {
+			return 0
+		}
+		return int(float64(contextSize) * p.Threshold.ratio)
+	}
+	return p.Threshold.tokens
+}
+
+func (p CompactionPolicy) NeedsContextSize() bool {
+	return p.Auto && p.Threshold.IsPercentage()
+}
+
+func (t CompactionThreshold) IsPercentage() bool { return t.ratio > 0 }
+
+func (t CompactionThreshold) TokenLimit() int { return t.tokens }
+
+func (t CompactionThreshold) Ratio() float64 { return t.ratio }
+
+func (t *CompactionThreshold) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("threshold must be a scalar percentage or token limit")
+	}
+	value := strings.TrimSpace(node.Value)
+	if strings.HasSuffix(value, "%") {
+		percentage, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimSuffix(value, "%")), 64)
+		if err != nil || math.IsNaN(percentage) || math.IsInf(percentage, 0) || percentage <= 0 || percentage > 100 {
+			return fmt.Errorf("threshold percentage %q must be greater than 0 and at most 100%%", node.Value)
+		}
+		t.ratio, t.tokens = percentage/100, 0
+		return nil
+	}
+	if node.Tag == "!!int" {
+		tokens, err := strconv.ParseInt(value, 0, 64)
+		if err != nil || tokens <= 0 || tokens > int64(maxInt()) {
+			return fmt.Errorf("threshold token limit %q must be a positive integer", node.Value)
+		}
+		t.tokens, t.ratio = int(tokens), 0
+		return nil
+	}
+	if strings.HasSuffix(value, "k") || strings.HasSuffix(value, "K") {
+		number := strings.TrimSpace(value[:len(value)-1])
+		count, err := strconv.ParseFloat(number, 64)
+		if err != nil || math.IsNaN(count) || math.IsInf(count, 0) || count <= 0 {
+			return fmt.Errorf("threshold %q must be a positive token count with k/K suffix", node.Value)
+		}
+		scaled := count * 1000
+		if scaled < 1 || scaled >= float64(maxInt()) {
+			return fmt.Errorf("threshold %q must resolve to a positive token count", node.Value)
+		}
+		t.tokens, t.ratio = int(scaled), 0
+		return nil
+	}
+	// Quoted decimal integers are useful in generated configuration, but quoted
+	// floats remain invalid just like YAML floating-point scalars.
+	tokens, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || tokens <= 0 || tokens > int64(maxInt()) {
+		return fmt.Errorf("threshold %q must be a positive integer, a percentage ending in %%, or a k/K token count", node.Value)
+	}
+	t.tokens, t.ratio = int(tokens), 0
+	return nil
+}
+
+func maxInt() int { return int(^uint(0) >> 1) }
+
+func (m *CompactionMatches) UnmarshalYAML(node *yaml.Node) error {
+	var nodes []*yaml.Node
+	if node.Kind == yaml.SequenceNode {
+		nodes = node.Content
+	} else {
+		nodes = []*yaml.Node{node}
+	}
+	entries := make(CompactionMatches, 0, len(nodes))
+	for i, entry := range nodes {
+		match, err := parseCompactionMatch(entry)
+		if err != nil {
+			return fmt.Errorf("match[%d]: %w", i, err)
+		}
+		entries = append(entries, match)
+	}
+	*m = entries
+	return nil
+}
+
+func parseCompactionMatch(node *yaml.Node) (CompactionMatch, error) {
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!str" {
+		pattern := strings.TrimSpace(node.Value)
+		if pattern == "" {
+			return CompactionMatch{}, fmt.Errorf("model ID pattern must not be empty")
+		}
+		return CompactionMatch{ID: pattern}, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return CompactionMatch{}, fmt.Errorf("match entry must be a string or mapping")
+	}
+	values := make(map[string]string, 3)
+	for i := 0; i < len(node.Content); i += 2 {
+		key, value := node.Content[i].Value, node.Content[i+1]
+		if key != "id" && key != "provider" && key != "provider_type" {
+			return CompactionMatch{}, fmt.Errorf("unknown match field %q", key)
+		}
+		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
+			return CompactionMatch{}, fmt.Errorf("match field %q must be a string", key)
+		}
+		if strings.TrimSpace(value.Value) == "" {
+			return CompactionMatch{}, fmt.Errorf("match field %q must not be empty", key)
+		}
+		values[key] = value.Value
+	}
+	if len(values) == 0 {
+		return CompactionMatch{}, fmt.Errorf("match mapping must specify id, provider, or provider_type")
+	}
+	if values["id"] == "" {
+		values["id"] = "*"
+	}
+	return CompactionMatch{ID: values["id"], Provider: values["provider"], ProviderType: values["provider_type"]}, nil
+}
+
+func wildcardMatch(pattern, value string) bool {
+	if pattern == "" {
+		return false
+	}
+	var expression strings.Builder
+	expression.WriteString("^")
+	for _, character := range pattern {
+		switch character {
+		case '*':
+			expression.WriteString(".*")
+		case '?':
+			expression.WriteByte('.')
+		default:
+			expression.WriteString(regexp.QuoteMeta(string(character)))
+		}
+	}
+	expression.WriteString("$")
+	matched, err := regexp.MatchString(expression.String(), value)
+	return err == nil && matched
 }
 
 func parseSessionDuration(value string) (time.Duration, error) {

@@ -18,7 +18,9 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
+	"gopkg.in/yaml.v3"
 )
 
 func TestOpenAICompactionRequestIsToolFreeAndTokenBounded(t *testing.T) {
@@ -47,6 +49,251 @@ func TestOpenAICompactionRequestIsToolFreeAndTokenBounded(t *testing.T) {
 	}
 	if summary != "summary" {
 		t.Fatalf("summary = %q", summary)
+	}
+}
+
+func TestRunTurnAutoCompactsBeforeStartingGeneration(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests.Add(1)
+		writeTestCompletion(writer, map[string]any{"content": "answer"}, "stop")
+	}))
+	defer server.Close()
+	var appConfig config.Config
+	configuration := fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  compaction:\n    threshold: 1\n", server.URL)
+	if err := yaml.Unmarshal([]byte(configuration), &appConfig); err != nil {
+		t.Fatal(err)
+	}
+	compactor := &fixedConversationCompactor{result: session.CompactionResult{PriorContext: "prior summary", PostPromptWork: "recent summary"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a := NewAgent(
+		WithContext(ctx),
+		WithAppConfig(&appConfig),
+		WithConversationCompactor(compactor),
+		WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }),
+		WithTools(tool.NewRegistry()),
+	)
+	a.InitializeHistory()
+	a.sess.InstallRestored([]llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "old prompt"),
+		llms.TextParts(llms.ChatMessageTypeAI, "old answer"),
+	}, 2)
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() {
+		a.runner.RunTurn(&Request{Content: "new prompt", TurnID: "auto-turn"})
+		close(done)
+	}()
+	var turnEvents []*Event
+	for {
+		select {
+		case event := <-events:
+			if event.Kind != EventKindTurn || event.TurnID != "auto-turn" {
+				continue
+			}
+			turnEvents = append(turnEvents, event)
+			if event.End {
+				<-done
+				goto finished
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for auto-compacted turn")
+		}
+	}
+finished:
+	if requests.Load() != 1 || len(compactor.input.BeforeLastUser) != 2 {
+		t.Fatalf("generation/compaction did not run once: requests=%d input=%+v", requests.Load(), compactor.input)
+	}
+	compactedAt, startedAt := -1, -1
+	for i, event := range turnEvents {
+		if event.Phase == TurnPhaseCompacted {
+			compactedAt = i
+			if event.End {
+				t.Fatal("automatic compaction ended the user turn")
+			}
+		}
+		if event.Phase == TurnPhaseCompacting && event.End {
+			t.Fatal("automatic compaction progress ended the user turn")
+		}
+		if event.GenerationState == GenerationStateStarted {
+			startedAt = i
+		}
+	}
+	if compactedAt < 0 || startedAt <= compactedAt {
+		t.Fatalf("generation started before automatic compaction completed: %+v", turnEvents)
+	}
+}
+
+func TestRunTurnAutoCompactsToolWorkBeforeFollowupGeneration(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("call-1", tool.NewReadFile().Info().Function.Name, `{"filename":"file.txt"}`)}}, "tool_calls")
+			return
+		}
+		writeTestCompletion(writer, map[string]any{"content": "done"}, "stop")
+	}))
+	defer server.Close()
+	var appConfig config.Config
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  compaction:\n    threshold: 1\n", server.URL)), &appConfig); err != nil {
+		t.Fatal(err)
+	}
+	readTool := &recordingReadTool{}
+	compactor := &fixedConversationCompactor{result: session.CompactionResult{PriorContext: "prior summary", PostPromptWork: "recent summary"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry(readTool)))
+	a.InitializeHistory()
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() { a.runner.RunTurn(&Request{Content: "read the file", TurnID: "tool-auto-turn"}); close(done) }()
+	var turnEvents []*Event
+	for {
+		select {
+		case event := <-events:
+			if event.Kind != EventKindTurn || event.TurnID != "tool-auto-turn" {
+				continue
+			}
+			turnEvents = append(turnEvents, event)
+			if event.End {
+				<-done
+				goto finished
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for follow-up generation")
+		}
+	}
+finished:
+	starts, compactions := []int{}, []int{}
+	for index, event := range turnEvents {
+		if event.GenerationState == GenerationStateStarted {
+			starts = append(starts, index)
+		}
+		if event.Phase == TurnPhaseCompacted {
+			compactions = append(compactions, index)
+		}
+	}
+	if requests.Load() != 2 || len(readTool.inputs) != 1 || len(starts) != 2 || len(compactions) != 1 || compactions[0] <= starts[0] || compactions[0] >= starts[1] {
+		t.Fatalf("tool work was not compacted between generations: requests=%d toolCalls=%d events=%+v", requests.Load(), len(readTool.inputs), turnEvents)
+	}
+	if len(compactor.input.AfterLastUser) != 2 || !hasToolParts(compactor.input.AfterLastUser[0]) || !hasToolParts(compactor.input.AfterLastUser[1]) {
+		t.Fatalf("compactor did not receive the tool exchange: %+v", compactor.input.AfterLastUser)
+	}
+}
+
+func TestRunTurnContinuesWhenAutoCompactionFails(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		writeTestCompletion(writer, map[string]any{"content": "answer"}, "stop")
+	}))
+	defer server.Close()
+	var appConfig config.Config
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  compaction:\n    threshold: 1\n", server.URL)), &appConfig); err != nil {
+		t.Fatal(err)
+	}
+	compactor := &fixedConversationCompactor{err: fmt.Errorf("summary service unavailable")}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry()))
+	a.InitializeHistory()
+	a.sess.InstallRestored([]llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "old prompt"),
+		llms.TextParts(llms.ChatMessageTypeAI, "old answer"),
+	}, 2)
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() { a.runner.RunTurn(&Request{Content: "new prompt", TurnID: "failed-auto-turn"}); close(done) }()
+	var turnEvents []*Event
+	for {
+		select {
+		case event := <-events:
+			if event.Kind != EventKindTurn || event.TurnID != "failed-auto-turn" {
+				continue
+			}
+			turnEvents = append(turnEvents, event)
+			if event.End {
+				<-done
+				goto finished
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for turn after compaction failure")
+		}
+	}
+finished:
+	started, warning := false, false
+	for _, event := range turnEvents {
+		started = started || event.GenerationState == GenerationStateStarted
+		warning = warning || strings.HasPrefix(event.Content, "[Auto-compaction skipped: ") && !event.End
+	}
+	if requests.Load() != 1 || !started || !warning || turnEvents[len(turnEvents)-1].Phase != TurnPhaseCompleted {
+		t.Fatalf("failed auto-compaction did not fall back to generation: requests=%d events=%+v", requests.Load(), turnEvents)
+	}
+}
+
+type cancelingConversationCompactor struct{ started chan struct{} }
+
+func (c cancelingConversationCompactor) Compact(ctx context.Context, _ session.CompactionInput) (session.CompactionResult, error) {
+	close(c.started)
+	<-ctx.Done()
+	return session.CompactionResult{}, ctx.Err()
+}
+
+func TestRunTurnCancellationDuringAutoCompactionEndsTurnWithoutGeneration(t *testing.T) {
+	var appConfig config.Config
+	if err := yaml.Unmarshal([]byte("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: http://127.0.0.1:1\n    model: test\nsession:\n  compaction:\n    threshold: 1\n"), &appConfig); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	compactor := cancelingConversationCompactor{started: make(chan struct{})}
+	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry()))
+	a.InitializeHistory()
+	a.sess.InstallRestored([]llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		llms.TextParts(llms.ChatMessageTypeHuman, "old prompt"),
+		llms.TextParts(llms.ChatMessageTypeAI, "old answer"),
+	}, 2)
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	done := make(chan struct{})
+	go func() { a.runner.RunTurn(&Request{Content: "new prompt", TurnID: "canceled-auto-turn"}); close(done) }()
+	select {
+	case <-compactor.started:
+		a.Terminate()
+	case <-ctx.Done():
+		t.Fatal("auto-compactor was not started")
+	}
+	var terminal *Event
+	for terminal == nil {
+		select {
+		case event := <-events:
+			if event.Kind == EventKindTurn && event.TurnID == "canceled-auto-turn" && event.End {
+				terminal = event
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for cancellation event")
+		}
+	}
+	<-done
+	if terminal.Phase != TurnPhaseCanceled || terminal.Detail != "context canceled" {
+		t.Fatalf("canceled auto-compaction terminal event = %+v", terminal)
+	}
+	for {
+		select {
+		case event := <-events:
+			if event.Kind == EventKindTurn && event.TurnID == "canceled-auto-turn" && event.GenerationState == GenerationStateStarted {
+				t.Fatal("generation started after cancellation during auto-compaction")
+			}
+		default:
+			return
+		}
 	}
 }
 
