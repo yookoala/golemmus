@@ -258,6 +258,14 @@ func (r *modelRegistry) ListAllModels() []ModelInfo {
 
 // SwitchActiveModel changes the active configuration settings
 func (r *modelRegistry) switchActiveModel(providerKey, modelID string) error {
+	return r.switchActiveModelInternal(providerKey, modelID, true)
+}
+
+func (r *modelRegistry) switchActiveModelWithoutRecording(providerKey, modelID string) error {
+	return r.switchActiveModelInternal(providerKey, modelID, false)
+}
+
+func (r *modelRegistry) switchActiveModelInternal(providerKey, modelID string, recordChoice bool) error {
 	r.ioLock.Lock()
 	defer r.ioLock.Unlock()
 	if r.appConfig == nil {
@@ -344,7 +352,7 @@ func (r *modelRegistry) switchActiveModel(providerKey, modelID string) error {
 		previousUnloaded = true
 	}
 
-	if r.db != nil {
+	if recordChoice && r.db != nil {
 		if err := r.db.RecordChoice("model", modelID, providerKey); err != nil {
 			var rollbackErr error
 			if previousUnloaded {
@@ -361,6 +369,52 @@ func (r *modelRegistry) switchActiveModel(providerKey, modelID string) error {
 	r.activeProviderCfg = &newProvider
 	r.activeModel = modelID
 	return nil
+}
+
+func (r *modelRegistry) validateModel(providerKey, modelID string) error {
+	r.ioLock.RLock()
+	appConfig := r.appConfig
+	var providerConfig provider.ProviderConfig
+	if appConfig != nil {
+		var exists bool
+		providerConfig, exists = appConfig.Providers[providerKey]
+		if !exists {
+			r.ioLock.RUnlock()
+			return fmt.Errorf("provider %s not found", providerKey)
+		}
+	}
+	r.ioLock.RUnlock()
+	if appConfig == nil {
+		return fmt.Errorf("application configuration is not available")
+	}
+	if modelID == "" {
+		return fmt.Errorf("model ID is required")
+	}
+	if len(providerConfig.Models) > 0 {
+		for _, model := range providerConfig.Models {
+			if model == modelID {
+				return nil
+			}
+		}
+		return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
+	}
+	if providerConfig.Model == modelID {
+		return nil
+	}
+	providerType, ok := provider.Index.Get(providerConfig.Type)
+	if !ok {
+		return fmt.Errorf("provider type %q is not registered", providerConfig.Type)
+	}
+	models, err := providerType.GetModelIds(&providerConfig)
+	if err != nil {
+		return fmt.Errorf("list models for provider %s: %w", providerKey, err)
+	}
+	for _, model := range models {
+		if model == modelID {
+			return nil
+		}
+	}
+	return fmt.Errorf("model %s is not available for provider %s", modelID, providerKey)
 }
 
 func (r *modelRegistry) ActiveModelState() ModelState {

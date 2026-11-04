@@ -97,6 +97,7 @@ const (
 	EventKindModelState EventKind = "model_state"
 	EventKindSession    EventKind = "session"
 	EventKindAgentState EventKind = "agent_state"
+	EventKindSubagent   EventKind = "subagent"
 )
 
 type ParsedUserInput struct {

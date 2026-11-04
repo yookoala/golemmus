@@ -138,6 +138,40 @@ func TestBasicStateModel_Update(t *testing.T) {
 	}
 }
 
+func TestGlobalStateIgnoresSubagentEventsAndContinuesReading(t *testing.T) {
+	for _, event := range []*agent.Event{
+		{Kind: agent.EventKindSubagent, Content: "subagent lifecycle"},
+		{SubagentID: "child-1", Content: "subagent output"},
+	} {
+		state := GlobalState{
+			Conversation: component.NewConversationModel(),
+			TurnState:    TurnState{TurnPhase: agent.TurnPhaseStreamingText},
+			LatestToken:  "primary token",
+		}
+		before := state.Conversation.Transcript.Snapshot()
+		events := make(chan *agent.Event, 1)
+		next := &agent.Event{Kind: agent.EventKindTurn, Content: "next primary event"}
+		events <- next
+		effect := state.Update(agentEventMsg{event: event, events: events})
+		if !effect.Handled || effect.RefreshConversation || effect.TokenPeek != "" {
+			t.Fatalf("subagent event effect = %+v, want handled without transcript refresh", effect)
+		}
+		if state.TurnPhase != agent.TurnPhaseStreamingText || state.LatestToken != "primary token" {
+			t.Fatalf("subagent event changed primary turn state: phase=%q token=%q", state.TurnPhase, state.LatestToken)
+		}
+		if got := state.Conversation.Transcript.Snapshot(); !reflect.DeepEqual(got, before) {
+			t.Fatalf("subagent event changed primary transcript: got %+v, want %+v", got, before)
+		}
+		if effect.Command == nil {
+			t.Fatal("subagent event did not schedule the next event read")
+		}
+		message, ok := effect.Command().(agentEventMsg)
+		if !ok || message.event != next {
+			t.Fatalf("next event command = %#v, want scheduled read of next event", message)
+		}
+	}
+}
+
 func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
