@@ -77,6 +77,244 @@ func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
 	}
 }
 
+func TestConfigWithoutSubcommandPrintsSubcommandHelp(t *testing.T) {
+	command := newConfigCommand()
+	if command.Run != nil || command.RunE != nil {
+		t.Fatal("naked config command must not launch the wizard")
+	}
+	var output bytes.Buffer
+	command.SetOut(&output)
+	if err := command.Execute(); err != nil {
+		t.Fatalf("execute naked config command: %v", err)
+	}
+	for _, want := range []string{"help", "wizard"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("config help missing %q: %s", want, output.String())
+		}
+	}
+}
+
+func TestConfigWizardCreatesConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "config.yaml")
+	output := executeConfigWizard(t, path, "9\n", "never")
+	if !strings.Contains(output, "Mode:   CREATE") {
+		t.Fatalf("wizard did not show CREATE mode:\n%s", output)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("wizard did not create config file: %v", err)
+	}
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("created config is invalid: %v", err)
+	}
+}
+
+func TestConfigWizardAcceptsShortConfigFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "short-flag.yaml")
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConfigCommand())
+	var output bytes.Buffer
+	root.SetIn(strings.NewReader("9\n"))
+	root.SetOut(&output)
+	root.SetArgs([]string{"config", "wizard", "-c", path, "--color=never"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute config wizard with -c: %v", err)
+	}
+	if _, err := config.Load(path); err != nil {
+		t.Fatalf("short --config alias did not create valid config: %v", err)
+	}
+}
+
+func TestConfigWizardEditsAllSections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const initial = `# preserved header
+default_provider: old
+providers:
+  old:
+    type: ollama
+database:
+  backup_interval: 24h
+  backup_keep: 7
+session:
+  retention: 30d
+  compaction:
+    auto: true
+    threshold: 80%
+    refresh_turns: 5
+`
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input := strings.Join([]string{
+		"1", "local", "Local Provider", "ollama", "", "provider-key", "qwen", "qwen,qwen-coder", "y",
+		"2", "old",
+		"3", "local", "https://proxy.example", "proxy-key", "127.0.0.1:8090",
+		"4", "6h", "3",
+		"5", "14d", "false", "70%", "9",
+		"6", "1", "qwen-*", "", "60%",
+		"6", "2", "gpt-*", "remote", "openai", "false", "16k",
+		"7", "9",
+	}, "\n") + "\n"
+	output := executeConfigWizard(t, path, input, "never")
+	if !strings.Contains(output, "Mode:   EDIT") {
+		t.Fatalf("wizard did not show EDIT mode:\n%s", output)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load edited config: %v", err)
+	}
+	local, exists := cfg.Providers["local"]
+	if !exists || local.Name != "Local Provider" || local.Type != "ollama" || local.BaseURL != "http://localhost:11434" || local.APIKey != "provider-key" || local.Model != "qwen" || len(local.Models) != 2 || !local.ModelSelfManagement {
+		t.Fatalf("provider config = %+v, exists %t", local, exists)
+	}
+	if _, exists := cfg.Providers["old"]; exists {
+		t.Fatal("removed provider remains in config")
+	}
+	if cfg.DefaultProvider != "local" || cfg.ProxyURL != "https://proxy.example" || cfg.APIKey != "proxy-key" || cfg.Listen != "127.0.0.1:8090" {
+		t.Fatalf("top-level config = %+v", cfg)
+	}
+	if cfg.Database.BackupInterval != "6h" || cfg.Database.BackupKeep == nil || *cfg.Database.BackupKeep != 3 {
+		t.Fatalf("database config = %+v", cfg.Database)
+	}
+	if cfg.Session.Retention != "14d" || cfg.Session.Compaction.Auto == nil || *cfg.Session.Compaction.Auto || cfg.Session.Compaction.RefreshTurns != 9 || len(cfg.Session.Rules) != 2 {
+		t.Fatalf("session config = %+v", cfg.Session)
+	}
+	if got := cfg.Session.Rules[0].Match[0].ID; got != "qwen-*" {
+		t.Errorf("Scheme A match = %q", got)
+	}
+	if got := cfg.Session.Rules[1].Match[0]; got.ID != "gpt-*" || got.Provider != "remote" || got.ProviderType != "openai" {
+		t.Errorf("Scheme B match = %+v", got)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(contents), "# preserved header") {
+		t.Fatalf("existing comment not preserved: err=%v contents:\n%s", err, contents)
+	}
+	if !strings.Contains(output, "CURRENT CONFIGURATION") {
+		t.Fatal("menu action 7 did not display YAML preview")
+	}
+}
+
+func TestConfigWizardReadOnlyPrintsResultWithoutWritingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const initial = "default_provider: \"\"\nproviders: {}\n"
+	if err := os.WriteFile(path, []byte(initial), 0400); err != nil {
+		t.Fatal(err)
+	}
+	output := executeConfigWizard(t, path, "3\nlocal\nhttps://proxy.example\nsecret\n127.0.0.1:9000\n9\n", "never")
+	if !strings.Contains(output, "READ-ONLY (STDOUT)") || !strings.Contains(output, "--- RESULTING CONFIG.YAML ---") {
+		t.Fatalf("read-only wizard output missing mode or result:\n%s", output)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil || string(contents) != initial {
+		t.Fatalf("read-only mode changed disk file: err=%v contents=%q", err, contents)
+	}
+	resultStart := strings.Index(output, "--- RESULTING CONFIG.YAML ---")
+	result := output[resultStart+len("--- RESULTING CONFIG.YAML ---"):]
+	if !strings.Contains(result, "proxy_url: https://proxy.example") || !strings.Contains(result, "api_key: secret") || !strings.Contains(result, "listen: 127.0.0.1:9000") {
+		t.Fatalf("read-only output does not contain updated YAML:\n%s", result)
+	}
+}
+
+func TestConfigWizardReadOnlyMissingTargetPrintsValidInitialYAML(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0500); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "config.yaml")
+	output := executeConfigWizard(t, path, "9\n", "never")
+	if !strings.Contains(output, "READ-ONLY (STDOUT)") || !strings.Contains(output, "default_provider:") || !strings.Contains(output, "providers:") {
+		t.Fatalf("read-only missing target did not print initial config YAML:\n%s", output)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("read-only mode created target file: %v", err)
+	}
+}
+
+func TestConfigWizardReadOnlyRedirectKeepsStdoutAsYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("default_provider: \"\"\nproviders: {}\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	stdoutPath := filepath.Join(t.TempDir(), "stdout.yaml")
+	stdout, err := os.Create(stdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	if err := runConfigWizardWithIO(path, strings.NewReader("9\n"), stdout, &stderr, "auto"); err != nil {
+		stdout.Close()
+		t.Fatalf("run read-only wizard: %v", err)
+	}
+	if err := stdout.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := os.ReadFile(stdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(result), "default_provider:") || strings.Contains(string(result), "Actions") || !strings.Contains(stderr.String(), "READ-ONLY (STDOUT)") {
+		t.Fatalf("redirected stdout/UI separation failed: stdout=%q stderr=%q", result, stderr.String())
+	}
+	if _, err := config.ParseBytes(result); err != nil {
+		t.Fatalf("redirected stdout is not valid YAML: %v", err)
+	}
+}
+
+func TestConfigWizardColorModes(t *testing.T) {
+	always := executeConfigWizard(t, filepath.Join(t.TempDir(), "always.yaml"), "9\n", "always")
+	never := executeConfigWizard(t, filepath.Join(t.TempDir(), "never.yaml"), "9\n", "never")
+	for _, style := range []string{
+		"\x1b[1;36mGolemmus Configuration Wizard\x1b[0m",
+		"\x1b[1;36mTop-Level & Proxy\x1b[0m",
+		"\x1b[1;33mdefault_provider\x1b[0m",
+		"\x1b[35m80%\x1b[0m",
+	} {
+		if !strings.Contains(always, style) {
+			t.Errorf("--color=always output missing style %q:\n%s", style, always)
+		}
+	}
+	if strings.Contains(never, "\x1b[") {
+		t.Fatalf("--color=never emitted ANSI sequences:\n%s", never)
+	}
+}
+
+func TestConfigWizardDoesNotRevealExistingAPIKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const initial = `api_key: proxy-super-secret
+providers:
+  local:
+    type: ollama
+    api_key: provider-super-secret
+`
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	output := executeConfigWizard(t, path, "3\n\n\n\n\n9\n", "never")
+	for _, secret := range []string{"proxy-super-secret", "provider-super-secret"} {
+		if strings.Contains(output, secret) {
+			t.Errorf("wizard output exposed %q:\n%s", secret, output)
+		}
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(contents), "proxy-super-secret") || !strings.Contains(string(contents), "provider-super-secret") {
+		t.Fatalf("blank secret prompts did not preserve existing keys: err=%v contents=%s", err, contents)
+	}
+}
+
+func executeConfigWizard(t *testing.T, path, input, colorMode string) string {
+	t.Helper()
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConfigCommand())
+	var output, errorOutput bytes.Buffer
+	root.SetIn(strings.NewReader(input))
+	root.SetOut(&output)
+	root.SetErr(&errorOutput)
+	root.SetArgs([]string{"config", "wizard", "--config", path, "--color=" + colorMode})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute config wizard: %v; stderr=%s", err, errorOutput.String())
+	}
+	return output.String()
+}
+
 func TestConfigHelpCommandRejectsExtraArguments(t *testing.T) {
 	root := &cobra.Command{Use: "golemmus"}
 	root.AddCommand(newConfigCommand())
