@@ -51,6 +51,7 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseChildren) }) }
 	wakeupResults := make(chan SubagentResult, 2)
+	wakeupMessages := make(chan string, 2)
 	var parentGenerations atomic.Int32
 	var profileRequestSeen atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -98,9 +99,14 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 			}
 			writeTestCompletion(writer, map[string]any{"content": output}, "stop")
 			return
+		case latestUser == "Follow-up prompt while children run":
+			writeTestCompletion(writer, map[string]any{"content": "Follow-up accepted"}, "stop")
+			return
 		default:
+			_, resultJSON, found := strings.Cut(latestUser, "Result (JSON):\n")
 			var result SubagentResult
-			if err := json.Unmarshal([]byte(latestUser), &result); err == nil && result.SubagentID != "" {
+			if found && json.Unmarshal([]byte(resultJSON), &result) == nil && result.SubagentID != "" {
+				wakeupMessages <- latestUser
 				wakeupResults <- result
 				writeTestCompletion(writer, map[string]any{"content": "Parent acknowledged subagent result"}, "stop")
 				return
@@ -156,11 +162,11 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 		case event := <-events:
 			recordLifecycle(event)
 			if event != nil && event.ToolCall != nil && event.ToolCall.Name == "spawn_subagent" && event.ToolCall.State == ToolCallStateSucceeded {
-				var response SpawnSubagentResponse
+				var response map[string]any
 				if err := json.Unmarshal([]byte(event.ToolCall.Result), &response); err != nil {
 					t.Fatalf("spawn_subagent response %q is invalid JSON: %v", event.ToolCall.Result, err)
 				}
-				if response.Status != "spawned" || response.SubagentID == "" {
+				if response["status"] != "spawned" || response["subagent_id"] == "" || !strings.Contains(fmt.Sprint(response["message"]), "notified automatically") {
 					t.Fatalf("spawn_subagent response = %+v, want immediate spawned status and ID", response)
 				}
 				spawned++
@@ -194,16 +200,37 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 		t.Errorf("unconfigured child system prompt = %q, want inherited parent prompt", inheritStart.systemPrompt)
 	}
 
-	waitingSeen := false
-	for !waitingSeen {
+	parentEnded := false
+	for !parentEnded {
 		select {
 		case event := <-events:
 			recordLifecycle(event)
-			if event != nil && event.TurnID == "parent-turn" && event.Phase == TurnPhaseWaitingForSubagent && !event.End {
-				waitingSeen = true
+			if event != nil && event.TurnID == "parent-turn" && event.End {
+				if event.Phase != TurnPhaseCompleted {
+					t.Fatalf("primary turn ended in phase %q, want %q", event.Phase, TurnPhaseCompleted)
+				}
+				parentEnded = true
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatal("parent did not emit a non-terminal waiting_for_subagent turn event")
+			t.Fatal("primary turn did not end while spawned children were still running")
+		}
+	}
+	if !root.subagents.HasActiveChildren() {
+		t.Fatal("spawned subagents completed before the primary turn ended")
+	}
+	if err := root.Send(&Request{Content: "Follow-up prompt while children run", TurnID: "follow-up-turn"}); err != nil {
+		t.Fatalf("Send() follow-up prompt error = %v", err)
+	}
+	followUpEnded := false
+	for !followUpEnded {
+		select {
+		case event := <-events:
+			recordLifecycle(event)
+			if event != nil && event.TurnID == "follow-up-turn" && event.End {
+				followUpEnded = true
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("primary agent did not handle a follow-up prompt while subagents were running")
 		}
 	}
 	release()
@@ -211,8 +238,10 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 	childTurnSubagents := make(map[string]bool)
 	results := map[string]SubagentResult{}
 	parentWakeups := 0
+	wakeupNotices := 0
+	wakeupMessageCount := 0
 	deadline := time.After(8 * time.Second)
-	for len(results) < 2 || parentWakeups < 2 || len(childTurnSubagents) < 2 || !profileRequestSeen.Load() {
+	for len(results) < 2 || parentWakeups < 2 || wakeupNotices < 2 || wakeupMessageCount < 2 || len(childTurnSubagents) < 2 || !profileRequestSeen.Load() {
 		select {
 		case event := <-events:
 			if event == nil {
@@ -234,6 +263,9 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 					results[id] = *event.Subagent.Result
 				}
 			}
+			if event.Kind == EventKindTurn && event.Type == EventTypeOperation && strings.HasPrefix(event.Content, "[Subagent ") && strings.Contains(event.Content, " completed (") {
+				wakeupNotices++
+			}
 		case result := <-wakeupResults:
 			parentWakeups++
 			if result.Status != "success" {
@@ -245,6 +277,11 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 			if strings.Contains(result.Output, "INTERMEDIATE TOOL CONTENT") || strings.Contains(result.Output, "thinking") {
 				t.Errorf("parent wakeup leaked non-final child content: %q", result.Output)
 			}
+		case message := <-wakeupMessages:
+			wakeupMessageCount++
+			if !strings.Contains(message, " completed (succeeded)]\nResult (JSON):\n{") {
+				t.Errorf("parent wakeup message = %q, want clear completion notice followed by JSON result", message)
+			}
 		case <-deadline:
 			t.Fatalf("timed out: got %d terminal results and %d parent wakeups", len(results), parentWakeups)
 		}
@@ -252,6 +289,9 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 
 	if len(results) != 2 {
 		t.Fatalf("terminal child results = %d, want 2", len(results))
+	}
+	if wakeupNotices != 2 {
+		t.Errorf("visible parent wakeup operation notices = %d, want 2", wakeupNotices)
 	}
 	for id, statusEvents := range lifecycle {
 		if !statusEvents[SubagentStatusRunning] || !statusEvents[SubagentStatusSucceeded] {

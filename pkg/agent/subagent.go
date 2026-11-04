@@ -59,6 +59,7 @@ type SpawnSubagentParams struct {
 type SpawnSubagentResponse struct {
 	SubagentID string `json:"subagent_id"`
 	Status     string `json:"status"`
+	Message    string `json:"message"`
 }
 
 type subagentRecord struct {
@@ -234,7 +235,11 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		_ = child.Exit()
 		return SpawnSubagentResponse{}, fmt.Errorf("start subagent: %w", err)
 	}
-	return SpawnSubagentResponse{SubagentID: id, Status: "spawned"}, nil
+	return SpawnSubagentResponse{
+		SubagentID: id,
+		Status:     "spawned",
+		Message:    "Subagent spawned in background; you will be notified automatically when it completes.",
+	}, nil
 }
 
 func withSubagentDepth(depth, maxDepth int) AgentOption {
@@ -334,7 +339,8 @@ func (m *SubagentManager) complete(record *subagentRecord, outcome TurnOutcome) 
 	m.emit(record, status, result)
 
 	content, _ := json.Marshal(result)
-	_ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: string(content)})
+	notice := fmt.Sprintf("[Subagent %s completed (%s)]\nResult (JSON):\n%s", record.id, status, content)
+	_ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: notice})
 }
 
 func (m *SubagentManager) emit(record *subagentRecord, status SubagentStatus, result *SubagentResult) {
@@ -381,7 +387,8 @@ func (p *subagentWaitPublisher) SetContext(turnID, generationID string) {
 }
 
 func (p *subagentWaitPublisher) Emit(event *Event) {
-	if event != nil && event.End && event.SubagentID == "" && event.Kind != EventKindSubagent && p.manager.HasActiveChildren() {
+	if event != nil && event.End && event.SubagentID == "" && event.Kind != EventKindSubagent &&
+		p.manager.parent.spec.ActorType() == ActorTypeSubAgent && p.manager.HasActiveChildren() {
 		event.End = false
 		event.Phase = TurnPhaseWaitingForSubagent
 	}

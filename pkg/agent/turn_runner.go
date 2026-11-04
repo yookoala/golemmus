@@ -101,6 +101,13 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		turnID = uuid.NewString()
 	}
 	r.events.SetContext(turnID, "")
+	if req.Kind == RequestKindSubagentEvent {
+		notice := strings.SplitN(req.Content, "\n", 2)[0]
+		if notice == "" {
+			notice = "[Subagent completed]"
+		}
+		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting, Content: notice})
+	}
 	if req.Content == "" {
 		return outcome
 	}

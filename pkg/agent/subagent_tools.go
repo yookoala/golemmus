@@ -18,7 +18,7 @@ func (spawnSubagentTool) Info() llms.Tool {
 		Type: "function",
 		Function: &llms.FunctionDefinition{
 			Name:        "spawn_subagent",
-			Description: "Starts an independent subagent to work on a task and returns immediately with its ID.",
+			Description: "Starts an independent subagent in the background and returns immediately. Do not poll or spin after spawning; continue other useful work or end your turn. You will be notified automatically when it completes.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
