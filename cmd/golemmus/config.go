@@ -43,6 +43,41 @@ func newConfigHelpCommand(colorMode *string) *cobra.Command {
 	return command
 }
 
+func newProxyConfigCommand() *cobra.Command {
+	var colorMode string
+	command := &cobra.Command{
+		Use:   "config",
+		Short: "Inspect proxy configuration reference",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return printProxyConfigHelp(cmd.OutOrStdout(), colorMode)
+		},
+	}
+	command.PersistentFlags().StringVar(&colorMode, "color", "auto", "Colorize output: auto, always, or never")
+	command.AddCommand(newProxyConfigHelpCommand(&colorMode))
+	return command
+}
+
+func newProxyConfigHelpCommand(colorMode *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "help",
+		Short: "Describe all supported proxy.yaml options",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return printProxyConfigHelp(cmd.OutOrStdout(), *colorMode)
+		},
+	}
+}
+
+func printProxyConfigHelp(out io.Writer, colorMode string) error {
+	colorize, err := shouldColorizeConfigHelp(out, colorMode)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(out, renderProxyConfigHelp(colorize))
+	return err
+}
+
 func printConfigHelp(out io.Writer, colorMode string) error {
 	colorize, err := shouldColorizeConfigHelp(out, colorMode)
 	if err != nil {
@@ -77,16 +112,30 @@ func shouldColorizeConfigHelp(out io.Writer, colorMode string) (bool, error) {
 }
 
 func renderConfigHelp(colorize bool) string {
-	if !colorize {
-		return configHelpText
-	}
+	return renderHelpText(configHelpText, colorize)
+}
 
+func renderProxyConfigHelp(colorize bool) string {
+	return renderHelpText(proxyConfigHelpText, colorize)
+}
+
+func renderHelpText(raw string, colorize bool) string {
+	if !colorize {
+		return raw
+	}
 	const yamlFence = "```yaml\n"
-	start := strings.Index(configHelpText, yamlFence)
-	end := strings.Index(configHelpText[start+len(yamlFence):], "\n```") + start + len(yamlFence)
-	prose := colorizeConfigHelpProse(configHelpText[:start])
-	yaml := colorizeConfigHelpYAML(configHelpText[start : end+len("\n```")])
-	return prose + yaml + configHelpText[end+len("\n```"):]
+	start := strings.Index(raw, yamlFence)
+	if start < 0 {
+		return colorizeConfigHelpProse(raw)
+	}
+	end := strings.Index(raw[start+len(yamlFence):], "\n```")
+	if end < 0 {
+		return colorizeConfigHelpProse(raw[:start]) + colorizeConfigHelpYAML(raw[start:])
+	}
+	end += start + len(yamlFence)
+	prose := colorizeConfigHelpProse(raw[:start])
+	yaml := colorizeConfigHelpYAML(raw[start : end+len("\n```")])
+	return prose + yaml + raw[end+len("\n```"):]
 }
 
 func colorizeConfigHelpProse(prose string) string {
@@ -100,7 +149,7 @@ func colorizeConfigHelpProse(prose string) string {
 	headings := map[string]struct{}{}
 	for _, heading := range []string{
 		"Configuration files", "Top-level options", "Providers: providers.<key>", "Database: database",
-		"Sessions and automatic context compaction: session", "Example config.yaml",
+		"Sessions and automatic context compaction: session", "Example config.yaml", "Example proxy.yaml",
 	} {
 		headings[heading] = struct{}{}
 	}
@@ -325,6 +374,62 @@ session:
       - match:
           - provider_type: ollama
         auto: false
+` + "```\n"
+
+const proxyConfigHelpText = `Configuration files
+  Default proxy configuration: ~/.config/golemmus/proxy.yaml. If it is absent,
+  golemmus proxy falls back to ~/.config/golemmus/config.yaml. The -c / --config
+  flag selects a different file.
+  Values may expand environment variables using ${VAR} or $VAR syntax, for
+  example: api_key: ${PROXY_API_KEY}.
+
+Top-level options
+  listen (string, optional)
+      TCP address for golemmus proxy; defaults to 127.0.0.1:8090. The -l / --listen
+      flag overrides this value.
+  api_key (string, optional)
+      Shared bearer token required from clients connecting to the proxy. Clients
+      send it in the Authorization: Bearer <api_key> header.
+  default_provider (string)
+      Key of the provider advertised as the default by GET /providers.
+
+Providers: providers.<key>
+  name (string, optional)
+      Human-readable label; defaults to the provider key.
+  type (string)
+      Provider adapter: ollama, lmstudio, llama-server, strata, or openai.
+  base_url (string)
+      Upstream provider API base URL using http:// or https://. The proxy rewrites
+      this to /providers/<key>/v1 in GET /providers responses.
+  api_key (string, optional)
+      Upstream provider API key injected when forwarding requests. It is stripped
+      from GET /providers responses so upstream secrets are not exposed.
+  model (string, optional)
+      Default model ID advertised for this provider.
+  models ([]string, optional)
+      Static model IDs advertised for this provider.
+  model_self_management (bool, optional)
+      Advertise model load/unload management to clients when switching models.
+  extra (map, optional)
+      Additional provider-specific attributes kept private on the proxy server.
+
+Example proxy.yaml
+` + "```yaml\n" + `listen: 127.0.0.1:8090
+api_key: ${PROXY_API_KEY}
+default_provider: openai
+providers:
+  openai:
+    name: OpenAI
+    type: openai
+    base_url: https://api.openai.com/v1
+    api_key: ${OPENAI_API_KEY}
+    models: [gpt-4o-mini]
+  local:
+    name: Local Ollama
+    type: ollama
+    base_url: http://localhost:11434
+    model: llama3.2
+    model_self_management: true
 ` + "```\n"
 
 func runConfigWizard() {
