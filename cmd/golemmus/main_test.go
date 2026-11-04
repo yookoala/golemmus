@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -87,6 +88,141 @@ func TestConfigCommandHelpSubcommandCanBeExecutedDirectly(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "default_provider") {
 		t.Fatalf("direct config help output missing config reference: %q", output.String())
+	}
+}
+
+func TestConfigHelpCommandColorModes(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		colorMode string
+		force     string
+		noColor   string
+		term      string
+		wantColor bool
+	}{
+		{name: "auto defaults to plain for a buffer", wantColor: false},
+		{name: "never disables color", colorMode: "never", force: "1", wantColor: false},
+		{name: "always enables color", colorMode: "always", noColor: "1", wantColor: true},
+		{name: "force color enables auto", force: "1", wantColor: true},
+		{name: "no color takes precedence over force color", force: "1", noColor: "1", wantColor: false},
+		{name: "dumb terminal takes precedence over force color", force: "1", term: "dumb", wantColor: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("FORCE_COLOR", test.force)
+			t.Setenv("NO_COLOR", test.noColor)
+			t.Setenv("TERM", test.term)
+
+			root := &cobra.Command{Use: "golemmus"}
+			root.AddCommand(newConfigCommand())
+			var output bytes.Buffer
+			root.SetOut(&output)
+			args := []string{"config", "help"}
+			if test.colorMode != "" {
+				args = append(args, "--color="+test.colorMode)
+			}
+			root.SetArgs(args)
+			if err := root.Execute(); err != nil {
+				t.Fatalf("execute config help: %v", err)
+			}
+
+			got := output.String()
+			if gotColor := strings.Contains(got, "\x1b["); gotColor != test.wantColor {
+				t.Fatalf("output has ANSI color = %t, want %t", gotColor, test.wantColor)
+			}
+			plain := ansi.Strip(got)
+			if test.wantColor {
+				exampleHeading := strings.Index(got, "Example config.yaml")
+				yamlStart := strings.Index(got, "```yaml")
+				if exampleHeading < 0 || yamlStart < 0 {
+					t.Fatal("colorized output is missing the prose heading or YAML block")
+				}
+				yamlEnd := strings.Index(got[yamlStart+len("```yaml"):], "```")
+				if yamlEnd < 0 {
+					t.Fatal("colorized output is missing the closing YAML fence")
+				}
+				if !strings.Contains(got[:exampleHeading], "\x1b[") {
+					t.Fatal("help prose was not colorized")
+				}
+				if !strings.Contains(got[yamlStart:yamlStart+len("```yaml")+yamlEnd], "\x1b[") {
+					t.Fatal("YAML block was not colorized")
+				}
+				for _, style := range []string{
+					"\x1b[1;36mConfiguration files", "\x1b[1;33mdefault_provider", "\x1b[38;5;245m(string)",
+					"\x1b[1;32mScheme A", "\x1b[38;5;245m```yaml", "\x1b[36mdefault_provider",
+					"\x1b[1;33m-\x1b[0m", "\x1b[32mopenai\x1b[0m", "\x1b[35m24h\x1b[0m",
+				} {
+					if !strings.Contains(got, style) {
+						t.Errorf("colorized output is missing expected style %q", style)
+					}
+				}
+				plainOutput := executeConfigHelp(t, "never")
+				if stripped := ansi.Strip(got); stripped != plainOutput {
+					t.Fatal("stripping ANSI sequences did not reproduce plain help text")
+				}
+			}
+			assertConfigHelpExampleParses(t, plain)
+		})
+	}
+}
+
+func TestConfigHelpYAMLColorizationStylesCommentsWithoutChangingText(t *testing.T) {
+	const plain = "# full-line comment\nkey: value # inline comment\n"
+	colored := colorizeConfigHelpYAML(plain)
+	if stripped := ansi.Strip(colored); stripped != plain {
+		t.Fatalf("stripped YAML = %q, want %q", stripped, plain)
+	}
+	for _, style := range []string{"\x1b[38;5;245m# full-line comment", "\x1b[38;5;245m# inline comment"} {
+		if !strings.Contains(colored, style) {
+			t.Errorf("colorized YAML is missing comment style %q", style)
+		}
+	}
+}
+
+func executeConfigHelp(t *testing.T, colorMode string) string {
+	t.Helper()
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConfigCommand())
+	var output bytes.Buffer
+	root.SetOut(&output)
+	args := []string{"config", "help"}
+	if colorMode != "" {
+		args = append(args, "--color="+colorMode)
+	}
+	root.SetArgs(args)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute config help: %v", err)
+	}
+	return output.String()
+}
+
+func TestConfigHelpCommandRejectsInvalidColor(t *testing.T) {
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConfigCommand())
+	root.SetArgs([]string{"config", "help", "--color=invalid"})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "invalid --color value") {
+		t.Fatalf("invalid color mode error = %v", err)
+	}
+}
+
+func assertConfigHelpExampleParses(t *testing.T, content string) {
+	t.Helper()
+	const exampleStart = "```yaml\n"
+	const exampleEnd = "\n```"
+	start := strings.Index(content, exampleStart)
+	if start < 0 {
+		t.Fatal("config help output does not contain a YAML example")
+	}
+	start += len(exampleStart)
+	end := strings.Index(content[start:], exampleEnd)
+	if end < 0 {
+		t.Fatal("config help YAML example is missing its closing fence")
+	}
+	exampleFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(exampleFile, []byte(content[start:start+end]), 0600); err != nil {
+		t.Fatalf("write config help example: %v", err)
+	}
+	if _, err := config.Load(exampleFile); err != nil {
+		t.Fatalf("parse config help example: %v", err)
 	}
 }
 

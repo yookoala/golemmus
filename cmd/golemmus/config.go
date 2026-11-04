@@ -5,8 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 
 	"github.com/chzyer/readline"
+	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -27,20 +30,187 @@ func newConfigCommand() *cobra.Command {
 }
 
 func newConfigHelpCommand() *cobra.Command {
-	return &cobra.Command{
+	var colorMode string
+	command := &cobra.Command{
 		Use:   "help",
 		Short: "Describe all supported config.yaml options",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return printConfigHelp(cmd.OutOrStdout())
+			return printConfigHelp(cmd.OutOrStdout(), colorMode)
 		},
 	}
+	command.Flags().StringVar(&colorMode, "color", "auto", "Colorize output: auto, always, or never")
+	return command
 }
 
-func printConfigHelp(out io.Writer) error {
-	_, err := fmt.Fprint(out, configHelpText)
+func printConfigHelp(out io.Writer, colorMode string) error {
+	colorize, err := shouldColorizeConfigHelp(out, colorMode)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(out, renderConfigHelp(colorize))
 	return err
 }
+
+func shouldColorizeConfigHelp(out io.Writer, colorMode string) (bool, error) {
+	switch colorMode {
+	case "always":
+		return true, nil
+	case "never":
+		return false, nil
+	case "", "auto":
+	default:
+		return false, fmt.Errorf("invalid --color value %q (must be auto, always, or never)", colorMode)
+	}
+
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false, nil
+	}
+	if forceColor := os.Getenv("FORCE_COLOR"); forceColor != "" && forceColor != "0" {
+		return true, nil
+	}
+	if file, ok := out.(interface{ Fd() uintptr }); ok {
+		fd := file.Fd()
+		return isatty.IsTerminal(fd) || isatty.IsCygwinTerminal(fd), nil
+	}
+	return false, nil
+}
+
+func renderConfigHelp(colorize bool) string {
+	if !colorize {
+		return configHelpText
+	}
+
+	const yamlFence = "```yaml\n"
+	start := strings.Index(configHelpText, yamlFence)
+	end := strings.Index(configHelpText[start+len(yamlFence):], "\n```") + start + len(yamlFence)
+	prose := colorizeConfigHelpProse(configHelpText[:start])
+	yaml := colorizeConfigHelpYAML(configHelpText[start : end+len("\n```")])
+	return prose + yaml + configHelpText[end+len("\n```"):]
+}
+
+func colorizeConfigHelpProse(prose string) string {
+	const (
+		boldCyan   = "\x1b[1;36m"
+		boldGreen  = "\x1b[1;32m"
+		boldYellow = "\x1b[1;33m"
+		muted      = "\x1b[38;5;245m"
+	)
+	for _, annotation := range []string{
+		"(string)", "(string, optional)", "([]string, optional)", "(bool, optional)",
+		"(map, optional)", "(duration, optional)", "(int, optional)", "(string or int, optional)", "([]rule, optional)",
+	} {
+		prose = strings.ReplaceAll(prose, annotation, muted+annotation+"\x1b[0m")
+	}
+	for _, option := range []string{
+		"default_provider", "proxy_url", "api_key", "listen", "name", "type", "base_url", "model",
+		"models", "model_self_management", "extra", "backup_interval", "backup_keep", "retention",
+		"compaction.auto", "compaction.threshold", "compaction.refresh_turns", "compaction.rules",
+		"rules", "match", "id", "provider", "provider_type", "threshold", "auto",
+	} {
+		pattern := regexp.MustCompile(`\b` + regexp.QuoteMeta(option) + `\b`)
+		prose = pattern.ReplaceAllString(prose, boldYellow+option+"\x1b[0m")
+	}
+	prose = strings.ReplaceAll(prose, "Scheme A", boldGreen+"Scheme A"+"\x1b[0m")
+	prose = strings.ReplaceAll(prose, "Scheme B", boldGreen+"Scheme B"+"\x1b[0m")
+	for _, heading := range []string{
+		"Configuration files", "Top-level options", "Providers: providers.<key>", "Database: database",
+		"Sessions and automatic context compaction: session", "Example config.yaml",
+	} {
+		prose = strings.ReplaceAll(prose, heading, boldCyan+heading+"\x1b[0m")
+	}
+	return prose
+}
+
+func colorizeConfigHelpYAML(block string) string {
+	const (
+		muted      = "\x1b[38;5;245m"
+		cyan       = "\x1b[36m"
+		boldYellow = "\x1b[1;33m"
+		green      = "\x1b[32m"
+		magenta    = "\x1b[35m"
+		reset      = "\x1b[0m"
+	)
+	var output strings.Builder
+	for index, line := range strings.Split(block, "\n") {
+		if index > 0 {
+			output.WriteByte('\n')
+		}
+		switch {
+		case line == "```yaml" || line == "```":
+			output.WriteString(muted + line + reset)
+		case strings.HasPrefix(strings.TrimSpace(line), "#"):
+			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
+			output.WriteString(indent + muted + strings.TrimLeft(line, " \t") + reset)
+		default:
+			output.WriteString(colorizeConfigHelpYAMLLine(line, cyan, boldYellow, green, magenta, reset))
+		}
+	}
+	return output.String()
+}
+
+func colorizeConfigHelpYAMLLine(line, cyan, boldYellow, green, magenta, reset string) string {
+	content, comment := splitConfigHelpYAMLComment(line)
+	leading := content[:len(content)-len(strings.TrimLeft(content, " \t"))]
+	body := strings.TrimLeft(content, " \t")
+	if body == "" {
+		return line
+	}
+
+	listMarker := ""
+	if strings.HasPrefix(body, "- ") {
+		listMarker = boldYellow + "-" + reset + body[1:2]
+		body = body[2:]
+	}
+	if keyMatch := configHelpYAMLKey.FindStringSubmatchIndex(body); keyMatch != nil {
+		key := body[keyMatch[2]:keyMatch[3]]
+		colon := body[keyMatch[4]:keyMatch[5]]
+		value := body[keyMatch[1]:]
+		return leading + listMarker + cyan + key + reset + colon + colorizeConfigHelpYAMLValue(value, green, magenta, reset) + comment
+	}
+	return leading + listMarker + colorizeConfigHelpYAMLValue(body, green, magenta, reset) + comment
+}
+
+var configHelpYAMLKey = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*)(:)`)
+
+func splitConfigHelpYAMLComment(line string) (string, string) {
+	quoted := byte(0)
+	for index := 0; index < len(line); index++ {
+		switch line[index] {
+		case '\'', '"':
+			if quoted == 0 {
+				quoted = line[index]
+			} else if quoted == line[index] {
+				quoted = 0
+			}
+		case '#':
+			if quoted == 0 && (index == 0 || line[index-1] == ' ' || line[index-1] == '\t') {
+				return line[:index], "\x1b[38;5;245m" + line[index:] + "\x1b[0m"
+			}
+		}
+	}
+	return line, ""
+}
+
+func colorizeConfigHelpYAMLValue(value, green, magenta, reset string) string {
+	whitespace := value[:len(value)-len(strings.TrimLeft(value, " \t"))]
+	trimmed := strings.TrimRight(value, " \t\r")
+	trailing := value[len(trimmed):]
+	scalar := strings.TrimSpace(trimmed)
+	if scalar == "" {
+		return value
+	}
+	color := green
+	if scalar == "true" || scalar == "false" || configHelpNumericValue.MatchString(scalar) || configHelpDurationValue.MatchString(scalar) {
+		color = magenta
+	}
+	return whitespace + color + scalar + reset + trailing
+}
+
+var (
+	configHelpNumericValue  = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d+)?)(?:%|[kK])?$`)
+	configHelpDurationValue = regexp.MustCompile(`^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h|d))+$`)
+)
 
 const configHelpText = `Configuration files
   Main configuration: ~/.config/golemmus/config.yaml
