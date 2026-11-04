@@ -31,6 +31,7 @@ type DatabaseConfig struct {
 type SessionConfig struct {
 	Retention  string           `yaml:"retention"`
 	Compaction CompactionConfig `yaml:"compaction"`
+	Rules      []SessionRule    `yaml:"rules"`
 }
 
 type BackupPolicy struct {
@@ -47,7 +48,28 @@ type CompactionConfig struct {
 	Auto         *bool                `yaml:"auto"`
 	Threshold    *CompactionThreshold `yaml:"threshold"`
 	RefreshTurns int                  `yaml:"refresh_turns"`
-	Rules        []CompactionRule     `yaml:"rules"`
+}
+
+func (c *CompactionConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.MappingNode {
+		for i := 0; i < len(node.Content); i += 2 {
+			if node.Content[i].Value == "rules" {
+				return fmt.Errorf("session.compaction.rules has moved to session.rules")
+			}
+		}
+	}
+	type compactionConfig CompactionConfig
+	return node.Decode((*compactionConfig)(c))
+}
+
+type SessionRule struct {
+	Match      CompactionMatches  `yaml:"match"`
+	Compaction CompactionOverride `yaml:"compaction"`
+}
+
+type CompactionOverride struct {
+	Auto      *bool                `yaml:"auto"`
+	Threshold *CompactionThreshold `yaml:"threshold"`
 }
 
 type CompactionRule struct {
@@ -127,14 +149,17 @@ func (cfg Config) CompactionPolicy() (CompactionPolicy, error) {
 	if configured.RefreshTurns > 0 {
 		defaults.RefreshTurns = configured.RefreshTurns
 	}
-	defaults.Rules = append([]CompactionRule(nil), configured.Rules...)
-	for i, rule := range defaults.Rules {
+	defaults.Rules = make([]CompactionRule, 0, len(cfg.Session.Rules))
+	for i, rule := range cfg.Session.Rules {
 		if len(rule.Match) == 0 {
-			return CompactionPolicy{}, fmt.Errorf("session.compaction.rules[%d].match must not be empty", i)
+			return CompactionPolicy{}, fmt.Errorf("session.rules[%d].match must not be empty", i)
 		}
-		if rule.Auto == nil && rule.Threshold == nil {
-			return CompactionPolicy{}, fmt.Errorf("session.compaction.rules[%d] must set auto or threshold", i)
+		if rule.Compaction.Auto == nil && rule.Compaction.Threshold == nil {
+			return CompactionPolicy{}, fmt.Errorf("session.rules[%d].compaction must set auto or threshold", i)
 		}
+		defaults.Rules = append(defaults.Rules, CompactionRule{
+			Match: rule.Match, Auto: rule.Compaction.Auto, Threshold: rule.Compaction.Threshold,
+		})
 	}
 	return defaults, nil
 }

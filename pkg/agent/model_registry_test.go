@@ -42,8 +42,13 @@ providers:
 default_provider: local
 session:
   compaction:
-    threshold: 80%
     refresh_turns: 5
+  rules:
+    - match:
+        id: model-a
+        provider: local
+      compaction:
+        threshold: 80%
 `), &appConfig); err != nil {
 		t.Fatal(err)
 	}
@@ -75,11 +80,11 @@ func TestModelRegistrySkipsContextSizeForConcreteAndDisabledPolicies(t *testing.
 		want         int
 	}{
 		{"concrete", "threshold: 12k", 12000},
-		{"disabled", "auto: false\n    threshold: 80%", 0},
+		{"disabled", "auto: false\n        threshold: 80%", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var appConfig config.Config
-			content := "providers:\n  local:\n    type: context-size-test\n    model: model-a\ndefault_provider: local\nsession:\n  compaction:\n    " + tc.config + "\n"
+			content := "providers:\n  local:\n    type: context-size-test\n    model: model-a\ndefault_provider: local\nsession:\n  rules:\n    - match: model-a\n      compaction:\n        " + tc.config + "\n"
 			if err := yaml.Unmarshal([]byte(content), &appConfig); err != nil {
 				t.Fatal(err)
 			}

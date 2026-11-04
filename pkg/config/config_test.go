@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -193,10 +194,6 @@ func TestLoadRejectsInvalidCompactionThresholdsAndRules(t *testing.T) {
 	}
 	for _, extra := range []string{
 		"refresh_turns: -1",
-		"rules:\n      - match: []\n        auto: false",
-		"rules:\n      - match: model-*",
-		"rules:\n      - match:\n          - provider: ' ' \n        auto: false",
-		"rules:\n      - match:\n          - provider: x\n            extra: y\n        auto: false",
 	} {
 		t.Run(extra, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -209,6 +206,41 @@ func TestLoadRejectsInvalidCompactionThresholdsAndRules(t *testing.T) {
 			}
 		})
 	}
+	for _, rules := range []string{
+		"- match: []\n  compaction:\n    auto: false",
+		"- match: model-*\n  compaction: {}",
+		"- match:\n    - provider: ' '\n  compaction:\n    auto: false",
+		"- match:\n    - provider: x\n      extra: y\n  compaction:\n    auto: false",
+	} {
+		t.Run(rules, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "session:\n  rules:\n    " + strings.ReplaceAll(rules, "\n", "\n    ") + "\n"
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("Load accepted invalid session rule/config:\n%s", content)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name, rules, wantError string
+	}{
+		{name: "empty match", rules: "- match: []\n  compaction:\n    auto: false", wantError: "session.rules[0].match must not be empty"},
+		{name: "empty override", rules: "- match: model-*\n  compaction: {}", wantError: "session.rules[0].compaction must set auto or threshold"},
+	} {
+		t.Run(test.name+" error path", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "session:\n  rules:\n    " + strings.ReplaceAll(test.rules, "\n", "\n    ") + "\n"
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("Load error = %v, want %q", err, test.wantError)
+			}
+		})
+	}
 }
 
 func TestCompactionRulesResolveBothMatchSchemesInOrder(t *testing.T) {
@@ -217,17 +249,20 @@ func TestCompactionRulesResolveBothMatchSchemesInOrder(t *testing.T) {
   compaction:
     auto: true
     threshold: 80%
-    rules:
-      - match: ["model/*", "qwen-?"]
+  rules:
+    - match: ["model/*", "qwen-?"]
+      compaction:
         threshold: 60%
-      - match:
-          - id: "*"
-            provider: "local-*"
-          - provider_type: ollama
+    - match:
+        - id: "*"
+          provider: "local-*"
+        - provider_type: ollama
+      compaction:
         auto: false
-      - match:
-          id: "model/*"
-          provider: local-main
+    - match:
+        id: "model/*"
+        provider: local-main
+      compaction:
         auto: true
         threshold: 12k
 `
@@ -259,5 +294,21 @@ func TestCompactionRulesResolveBothMatchSchemesInOrder(t *testing.T) {
 	}
 	if policy.NeedsContextSize() {
 		t.Fatal("disabled policy must not need context size")
+	}
+}
+
+func TestLoadRejectsLegacyCompactionRulesPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := `session:
+  compaction:
+    rules:
+      - match: model-*
+        threshold: 12k
+`
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "session.compaction.rules has moved to session.rules") {
+		t.Fatalf("Load error = %v, want legacy rules migration error", err)
 	}
 }

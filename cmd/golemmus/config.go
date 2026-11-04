@@ -327,9 +327,11 @@ Sessions and automatic context compaction: session
   compaction.refresh_turns (int, optional)
       Re-inspect the provider ContextSize every N turns; defaults to 5 and must
       not be negative. Zero uses the default refresh interval.
-  compaction.rules ([]rule, optional)
-      Ordered overrides for auto and/or threshold. Later matching rules win.
-      Each rule's match can use either of these forms:
+  rules ([]rule, optional)
+      session.rules are ordered overrides for automatic compaction and
+      threshold; later matching rules win. Each rule has a match list and a
+      nested compaction block that must set auto and/or threshold. The match can
+      use either of these forms:
         Scheme A — model ID pattern string, such as "lmstudio-community/*" or
         "qwen4-*". * and ? are wildcards and patterns match model IDs across
         providers.
@@ -360,19 +362,22 @@ session:
     auto: true
     threshold: 80%
     refresh_turns: 5
-    rules:
-      - match:
-          - "lmstudio-community/*"
-          - "google/*"
+  rules:
+    - match:
+        - "lmstudio-community/*"
+        - "google/*"
+      compaction:
         threshold: 16k
-      - match:
-          - id: "openai/*"
-            provider: ollama-local
-          - id: "qwen-*"
-            provider: llama-server
+    - match:
+        - id: "openai/*"
+          provider: ollama-local
+        - id: "qwen-*"
+          provider: llama-server
+      compaction:
         threshold: 12k
-      - match:
-          - provider_type: ollama
+    - match:
+        - provider_type: ollama
+      compaction:
         auto: false
 ` + "```\n"
 
