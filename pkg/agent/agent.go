@@ -444,19 +444,16 @@ func (a *Agent) runSubagent() {
 	for {
 		select {
 		case <-a.gate.Done():
-			for a.subagents.HasActiveChildren() {
-				changed := a.subagents.waitForChildren()
-				<-changed
-			}
-			if a.subagentParent != nil {
-				a.subagentParent.complete(a.subagentRecord, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
-			}
+			a.completeCanceledSubagent()
 			return
 		case request := <-a.chRequests:
 			if request == nil {
 				continue
 			}
 			if !a.gate.BeginOperation() {
+				if a.gate.IsShuttingDown() {
+					a.completeCanceledSubagent()
+				}
 				return
 			}
 			outcome := a.runner.RunTurnWithOutcome(request)
@@ -472,6 +469,16 @@ func (a *Agent) runSubagent() {
 			}
 			return
 		}
+	}
+}
+
+func (a *Agent) completeCanceledSubagent() {
+	for a.subagents.HasActiveChildren() {
+		changed := a.subagents.waitForChildren()
+		<-changed
+	}
+	if a.subagentParent != nil {
+		a.subagentParent.complete(a.subagentRecord, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
 	}
 }
 

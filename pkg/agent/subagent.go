@@ -77,9 +77,10 @@ type SubagentManager struct {
 	depth    int
 	maxDepth int
 
-	mu      sync.RWMutex
-	records map[string]*subagentRecord
-	changed chan struct{}
+	mu          sync.RWMutex
+	records     map[string]*subagentRecord
+	changed     chan struct{}
+	cancelEpoch uint64
 }
 
 func newSubagentManager(parent *Agent, depth, maxDepth int) *SubagentManager {
@@ -107,6 +108,12 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return SpawnSubagentResponse{}, fmt.Errorf("spawn subagent: %w", err)
+	}
+	m.mu.RLock()
+	spawnEpoch := m.cancelEpoch
+	m.mu.RUnlock()
 
 	var profile *AgentProfile
 	if params.Agent != "" {
@@ -200,18 +207,22 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	child := NewAgent(options...)
 	child.spec.SetAgentProfile(profileName, profileDescription, security)
 	child.subagentParent = m
-	state := ModelState{ProviderKey: providerKey, ModelID: modelID}
 	if err := child.modelRegistry.switchActiveModelWithoutRecording(providerKey, modelID); err != nil {
 		cancel()
 		return SpawnSubagentResponse{}, fmt.Errorf("configure subagent model %q: %w", model, err)
 	}
-	state = child.ActiveModelState()
+	state := child.ActiveModelState()
 	registerSubagentTool(child.tools, child.subagents)
 	child.runner.SetTools(child.tools)
 
 	record := &subagentRecord{id: id, name: name, model: state, status: SubagentStatusRunning, agent: child, cancel: cancel}
 	child.subagentRecord = record
 	m.mu.Lock()
+	if spawnEpoch != m.cancelEpoch || ctx.Err() != nil || m.parent.gate.IsShuttingDown() {
+		m.mu.Unlock()
+		cancel()
+		return SpawnSubagentResponse{}, fmt.Errorf("parent agent is terminating")
+	}
 	m.records[id] = record
 	m.notifyChangedLocked()
 	m.mu.Unlock()
@@ -269,14 +280,15 @@ func (m *SubagentManager) TerminateAll() {
 	if m == nil {
 		return
 	}
-	m.mu.RLock()
+	m.mu.Lock()
+	m.cancelEpoch++
 	children := make([]*subagentRecord, 0, len(m.records))
 	for _, record := range m.records {
 		if record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent {
 			children = append(children, record)
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	for _, record := range children {
 		record.cancel()
 		record.agent.Terminate()
