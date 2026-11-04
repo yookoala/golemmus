@@ -37,6 +37,15 @@ type GlobalState struct {
 	// MouseMode indicates whether the TUI has enabled terminal mouse tracking.
 	MouseMode bool
 
+	// EnterKeyMode controls whether Enter submits the prompt or inserts a newline.
+	EnterKeyMode component.EnterKeyMode
+
+	// ReasoningCollapsed controls the default presentation of reasoning output.
+	ReasoningCollapsed bool
+
+	// SidebarVisible controls whether the sidebar is rendered.
+	SidebarVisible bool
+
 	// TokenPeekVisible indicates whether views should present latest-token activity.
 	TokenPeekVisible bool
 

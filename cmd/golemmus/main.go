@@ -432,6 +432,16 @@ func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string,
 		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
 		return
 	}
+	enterKeyMode := "submit"
+	if cfg != nil {
+		enterKeyMode, err = cfg.EnterKeyMode()
+		if err != nil {
+			l.Error("Invalid TUI enter key mode", "error", err)
+			fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
+			return
+		}
+	}
+	tui.SetDefaultEnterKeyMode(enterKeyMode)
 	backupPolicy := config.DefaultBackupPolicy()
 	if cfg != nil {
 		backupPolicy, err = cfg.BackupPolicy()

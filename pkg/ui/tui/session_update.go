@@ -2,8 +2,10 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ type sessionRuntime struct {
 	cancelSubscription       func()
 	subscriptionStarted      bool
 	historyLoadStarted       bool
+	settingsLoadStarted      bool
 	initialMessageDispatched bool
 	initialMessageConsumed   bool
 	pendingInitialMessage    string
@@ -63,6 +66,7 @@ type SessionUpdate struct {
 	ClearPromptDraft     bool
 	Selection            *agent.SelectionRequest
 	TokenPeek            string
+	TUISettingsChanged   bool
 	RestoredConversation *component.ConversationModel
 	RestoredSession      *SessionCoordinator
 	RestoreHandoff       *session.SessionRestoreHandoff
@@ -94,6 +98,10 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 	if g.Database != nil && !runtime.historyLoadStarted {
 		runtime.historyLoadStarted = true
 		commands = append(commands, loadPromptHistory(g.Database, g.PromptHistoryVersion))
+	}
+	if g.Database != nil && !runtime.settingsLoadStarted {
+		runtime.settingsLoadStarted = true
+		commands = append(commands, loadTUISettings(g.Database))
 	}
 	if g.Agent != nil && !runtime.subscriptionStarted {
 		runtime.events, runtime.cancelSubscription = g.Agent.Subscribe()
@@ -230,6 +238,30 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		g.PromptHistoryVersion++
 		g.mergePromptHistory([]db.PromptHistory{msg.prompt})
+	case tuiSettingsLoadMsg:
+		effect.Handled = true
+		if msg.err != nil {
+			slog.Warn("load TUI settings failed", "error", msg.err)
+			return effect
+		}
+		previousMouseMode := g.MouseMode
+		g.applyTUISettings(msg.settings)
+		effect.TUISettingsChanged = true
+		if previousMouseMode != g.MouseMode {
+			if g.MouseMode {
+				effect.Command = tea.EnableMouseCellMotion
+			} else {
+				effect.Command = tea.DisableMouse
+			}
+		}
+	case tuiSettingSaveMsg:
+		effect.Handled = true
+		if msg.err != nil {
+			slog.Warn("save TUI setting failed", "key", msg.key, "error", msg.err)
+			g.ensureConversation()
+			g.Conversation.AppendError(fmt.Errorf("save TUI setting %q: %w", msg.key, msg.err))
+			effect.RefreshConversation = true
+		}
 	case agentSendResultMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -431,16 +463,18 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.appendSubmission(&effect, g.submitPendingInitialMessage())
 		}
 	case tea.KeyMsg:
-		if msg.Type == tea.KeyCtrlP {
-			g.TokenPeekVisible = !g.TokenPeekVisible
-			effect.Handled = true
-		} else if msg.Type == tea.KeyCtrlE {
+		if msg.Type == tea.KeyCtrlE {
 			g.MouseMode = !g.MouseMode
 			effect.Handled = true
+			effect.TUISettingsChanged = true
 			if g.MouseMode {
 				effect.Command = tea.EnableMouseCellMotion
 			} else {
 				effect.Command = tea.DisableMouse
+			}
+			if g.Database != nil {
+				value := strconv.FormatBool(g.MouseMode)
+				effect.Command = tea.Batch(effect.Command, saveTUISetting(g.Database, component.SettingKeyMouseMode, value))
 			}
 		}
 	}
@@ -669,4 +703,58 @@ func (g *GlobalState) mergePromptHistory(prompts []db.PromptHistory) {
 		}
 		return g.PromptHistory[i].CreatedAt.After(g.PromptHistory[j].CreatedAt)
 	})
+}
+
+type tuiSettingsLoadMsg struct {
+	settings map[string]string
+	err      error
+}
+
+type tuiSettingSaveMsg struct {
+	key   string
+	value string
+	err   error
+}
+
+func loadTUISettings(database *db.DB) tea.Cmd {
+	return func() tea.Msg {
+		settings, err := database.GetTUISettings()
+		return tuiSettingsLoadMsg{settings: settings, err: err}
+	}
+}
+
+func saveTUISetting(database *db.DB, key, value string) tea.Cmd {
+	return func() tea.Msg {
+		return tuiSettingSaveMsg{key: key, value: value, err: database.SetTUISetting(key, value)}
+	}
+}
+
+func (g *GlobalState) applyTUISettings(settings map[string]string) {
+	for key, value := range settings {
+		switch key {
+		case component.SettingKeyEnterMode:
+			if value == string(component.EnterKeyModeSubmit) || value == string(component.EnterKeyModeNewline) {
+				g.EnterKeyMode = component.EnterKeyMode(value)
+			}
+		case component.SettingKeyReasoningOutput:
+			switch value {
+			case "expanded":
+				g.ReasoningCollapsed = false
+			case "collapsed":
+				g.ReasoningCollapsed = true
+			}
+		case component.SettingKeySidebarVisible:
+			if visible, err := strconv.ParseBool(value); err == nil {
+				g.SidebarVisible = visible
+			}
+		case component.SettingKeyTokenPeek:
+			if visible, err := strconv.ParseBool(value); err == nil {
+				g.TokenPeekVisible = visible
+			}
+		case component.SettingKeyMouseMode:
+			if enabled, err := strconv.ParseBool(value); err == nil {
+				g.MouseMode = enabled
+			}
+		}
+	}
 }

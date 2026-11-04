@@ -18,6 +18,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	sasha "github.com/sashabaranov/go-openai"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -107,6 +108,16 @@ func TestNewBasicStateModel(t *testing.T) {
 	m2 := NewBasicStateModel(initialText)
 	if m2.InputBox.Value() != initialText {
 		t.Fatalf("expected %q, got %q", initialText, m2.InputBox.Value())
+	}
+}
+
+func TestBasicStateModelUsesConfiguredEnterKeyMode(t *testing.T) {
+	SetDefaultEnterKeyMode(string(component.EnterKeyModeNewline))
+	t.Cleanup(func() { SetDefaultEnterKeyMode(string(component.EnterKeyModeSubmit)) })
+
+	model := NewBasicStateModel()
+	if model.EnterKeyMode != component.EnterKeyModeNewline || model.InputBox.EnterKeyMode != component.EnterKeyModeNewline {
+		t.Fatalf("configured default enter mode = %q input=%q", model.EnterKeyMode, model.InputBox.EnterKeyMode)
 	}
 }
 
@@ -725,7 +736,7 @@ func TestStartupSendFailureIsVisibleAndNotRetried(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelFocusRoutesScrollingOnlyToOutput(t *testing.T) {
+func TestBasicStateModelPgUpPgDnScrollOutputWhileKeepingInputFocus(t *testing.T) {
 	model := NewBasicStateModel()
 	model.OutputBox.SetSize(40, 5)
 	model.OutputBox.AppendEvent(&agent.Event{
@@ -733,38 +744,59 @@ func TestBasicStateModelFocusRoutesScrollingOnlyToOutput(t *testing.T) {
 		Content: strings.Repeat("line\n", 20),
 	})
 	bottomOffset := model.OutputBox.Viewport.YOffset
-
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyPgUp})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.Viewport.YOffset != bottomOffset {
-		t.Fatal("output should not scroll while input has focus")
+	if bottomOffset == 0 {
+		t.Fatal("test output did not overflow viewport")
 	}
 
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusOutputBox || model.InputBox.Focused {
-		t.Fatal("Tab should move focus from input to output")
+	if model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatal("Tab should keep focus in the input")
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyPgUp})
 	model = updated.(BasicStateModel)
-	if model.OutputBox.Viewport.YOffset >= bottomOffset {
-		t.Fatal("output should scroll up while output has focus")
+	if model.OutputBox.Viewport.YOffset >= bottomOffset || model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatalf("PgUp did not scroll output while preserving input focus: offset=%d focus=%v inputFocused=%t", model.OutputBox.Viewport.YOffset, model.Focus, model.InputBox.Focused)
+	}
+	model.OutputBox.Viewport.SetYOffset(0)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.Viewport.YOffset <= 0 || model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatalf("PgDn did not scroll down while preserving input focus: offset=%d focus=%v inputFocused=%t", model.OutputBox.Viewport.YOffset, model.Focus, model.InputBox.Focused)
 	}
 
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model.InputBox.SetValue("draft")
+	model.InputBox.CursorToInputStart()
+	model.PromptHistory = []db.PromptHistory{{ID: 1, Content: "previous"}}
+	offset := model.OutputBox.Viewport.YOffset
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatal("Tab should return focus to input")
+	if model.InputBox.Value() != "previous" || model.OutputBox.Viewport.YOffset != offset {
+		t.Fatalf("Up did not navigate input history independently: input=%q offset=%d", model.InputBox.Value(), model.OutputBox.Viewport.YOffset)
+	}
+	model.InputBox.CursorToLineEnd()
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "draft" || model.OutputBox.Viewport.YOffset != offset {
+		t.Fatalf("Down did not return input history draft independently: input=%q offset=%d", model.InputBox.Value(), model.OutputBox.Viewport.YOffset)
 	}
 }
 
 func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) {
 	model := NewBasicStateModel()
 	model.InputBox.SetValue("draft")
-	updated, peekCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, settingsCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	model = updated.(BasicStateModel)
-	if model.TokenPeekVisible || model.Sidebar.TokenPeekVisible || peekCmd != nil {
-		t.Fatalf("Ctrl+P did not disable token peeking: visible=%t sidebar=%t command:%t", model.TokenPeekVisible, model.Sidebar.TokenPeekVisible, peekCmd != nil)
+	if !model.SettingsPaletteVisible || model.Focus != FocusSettingsPalette {
+		t.Fatalf("Ctrl+P did not open settings palette: visible=%t focus=%v", model.SettingsPaletteVisible, model.Focus)
+	}
+	if settingsCmd != nil {
+		t.Fatal("opening settings without a database should not schedule a load command")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if model.SettingsPaletteVisible || model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatal("Esc did not close settings and restore input focus")
 	}
 	updated, enableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
@@ -779,21 +811,16 @@ func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) 
 	if model.MouseMode || model.Sidebar.MouseMode || disableCmd == nil || disableCmd() == nil {
 		t.Fatalf("Ctrl+E did not disable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, disableCmd)
 	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
-	model = updated.(BasicStateModel)
 	updated, enableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
 	if !model.MouseMode || enableCmd == nil || enableCmd() == nil {
-		t.Fatal("Ctrl+E should toggle mouse mode while output has focus")
+		t.Fatal("Ctrl+E should toggle mouse mode while input has focus")
 	}
 	updated, disableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
 	if model.MouseMode || disableCmd == nil || disableCmd() == nil {
-		t.Fatal("Ctrl+E should disable mouse mode while output has focus")
+		t.Fatal("Ctrl+E should disable mouse mode while input has focus")
 	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
-	model = updated.(BasicStateModel)
-
 	updated, submitCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
 	if submitCmd == nil {
@@ -802,6 +829,133 @@ func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) 
 	if submitted, ok := submitCmd().(component.InputSubmitMsg); !ok || submitted.Value != "draft" {
 		t.Fatalf("Enter result = %#v; want draft submission", submitCmd())
 	}
+}
+
+func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	instance1 := NewBasicStateModelWithDB(database)
+	updated, _ := instance1.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	instance1 = updated.(BasicStateModel)
+	updated, loadCommand := instance1.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	instance1 = updated.(BasicStateModel)
+	if !instance1.SettingsPaletteVisible || instance1.Focus != FocusSettingsPalette || loadCommand == nil {
+		t.Fatalf("Ctrl+P did not open and load settings: visible=%t focus=%v cmd=%t", instance1.SettingsPaletteVisible, instance1.Focus, loadCommand != nil)
+	}
+	loadMsg, ok := loadCommand().(tuiSettingsLoadMsg)
+	if !ok {
+		t.Fatalf("settings load command message = %T", loadCommand())
+	}
+	updated, _ = instance1.Update(loadMsg)
+	instance1 = updated.(BasicStateModel)
+	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "STATUS / API") {
+		t.Fatalf("settings overlay did not preserve the underlying view: %q", view)
+	}
+
+	wantValues := map[string]string{
+		component.SettingKeyEnterMode:       "Enter newline (Ctrl+S submits)",
+		component.SettingKeyReasoningOutput: "Collapsed",
+		component.SettingKeySidebarVisible:  "Hidden",
+	}
+	for _, key := range []string{component.SettingKeyEnterMode, component.SettingKeyReasoningOutput, component.SettingKeySidebarVisible} {
+		updated, saveCommand := instance1.Update(component.SettingsPaletteToggleMsg{Key: key})
+		instance1 = updated.(BasicStateModel)
+		if saveCommand == nil {
+			t.Fatalf("toggle %q did not schedule persistence", key)
+		}
+		saveMsg, ok := saveCommand().(tuiSettingSaveMsg)
+		if !ok {
+			t.Fatalf("toggle %q save command message = %T", key, saveMsg)
+		}
+		if saveMsg.err != nil {
+			t.Fatalf("save setting %q: %v", key, saveMsg.err)
+		}
+		updated, _ = instance1.Update(saveMsg)
+		instance1 = updated.(BasicStateModel)
+		if got := settingsPaletteValue(instance1.SettingsPalette.Items, key); got != wantValues[key] {
+			t.Fatalf("palette value for %q = %q, want %q", key, got, wantValues[key])
+		}
+	}
+	if instance1.SidebarVisible || strings.Contains(ansi.Strip(instance1.View()), "STATUS / API") || !instance1.OutputBox.ReasoningCollapsed {
+		t.Fatalf("settings not applied to first instance: sidebar=%t reasoningCollapsed=%t view=%q", instance1.SidebarVisible, instance1.OutputBox.ReasoningCollapsed, instance1.View())
+	}
+	for _, setting := range []struct {
+		key   string
+		value string
+	}{
+		{component.SettingKeyTokenPeek, "Off"},
+		{component.SettingKeyMouseMode, "On"},
+	} {
+		updated, saveCommand := instance1.Update(component.SettingsPaletteToggleMsg{Key: setting.key})
+		instance1 = updated.(BasicStateModel)
+		for _, command := range commandList(t, saveCommand) {
+			if saveMsg, ok := command().(tuiSettingSaveMsg); ok {
+				if saveMsg.err != nil {
+					t.Fatalf("save setting %q: %v", setting.key, saveMsg.err)
+				}
+				updated, _ = instance1.Update(saveMsg)
+				instance1 = updated.(BasicStateModel)
+			}
+		}
+		if got := settingsPaletteValue(instance1.SettingsPalette.Items, setting.key); got != setting.value {
+			t.Fatalf("palette value for %q = %q, want %q", setting.key, got, setting.value)
+		}
+	}
+	updated, ctrlECmd := instance1.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
+	instance1 = updated.(BasicStateModel)
+	for _, command := range commandList(t, ctrlECmd) {
+		if saveMsg, ok := command().(tuiSettingSaveMsg); ok {
+			if saveMsg.err != nil {
+				t.Fatalf("Ctrl+E save: %v", saveMsg.err)
+			}
+			updated, _ = instance1.Update(saveMsg)
+			instance1 = updated.(BasicStateModel)
+		}
+	}
+	settings, err := database.GetTUISettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settings[component.SettingKeyEnterMode] != "newline" || settings[component.SettingKeyReasoningOutput] != "collapsed" || settings[component.SettingKeySidebarVisible] != "false" || settings[component.SettingKeyTokenPeek] != "false" || settings[component.SettingKeyMouseMode] != "false" {
+		t.Fatalf("persisted settings = %#v", settings)
+	}
+
+	instance2 := NewBasicStateModelWithDB(database)
+	var loaded bool
+	for _, command := range instance2.GlobalState.InitCommands() {
+		if msg, ok := command().(tuiSettingsLoadMsg); ok {
+			updated, _ = instance2.Update(msg)
+			instance2 = updated.(BasicStateModel)
+			loaded = true
+			break
+		}
+	}
+	if !loaded {
+		t.Fatal("InitCommands did not load persisted TUI settings")
+	}
+	if instance2.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !instance2.ReasoningCollapsed || instance2.SidebarVisible || instance2.TokenPeekVisible || instance2.MouseMode {
+		t.Fatalf("second instance did not load settings: enter=%q collapsed=%t sidebar=%t tokenPeek=%t mouse=%t", instance2.InputBox.EnterKeyMode, instance2.ReasoningCollapsed, instance2.SidebarVisible, instance2.TokenPeekVisible, instance2.MouseMode)
+	}
+}
+
+func settingsPaletteValue(items []component.SettingsPaletteItem, key string) string {
+	for _, item := range items {
+		if item.Key == key {
+			return item.Value
+		}
+	}
+	return ""
+}
+
+func commandList(t *testing.T, command tea.Cmd) tea.BatchMsg {
+	t.Helper()
+	if command == nil {
+		t.Fatal("expected command")
+	}
+	message := command()
+	if batch, ok := message.(tea.BatchMsg); ok {
+		return batch
+	}
+	return tea.BatchMsg{func() tea.Msg { return message }}
 }
 
 func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
@@ -833,8 +987,8 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	click := tea.MouseMsg{X: 2, Y: row, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
 	updated, _ = model.Update(click)
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusOutputBox || model.InputBox.Focused || model.OutputBox.SelectedItemID != reasoningID {
-		t.Fatalf("output click did not focus/select item: focus=%v selected=%q", model.Focus, model.OutputBox.SelectedItemID)
+	if model.Focus != FocusInputBox || !model.InputBox.Focused || model.OutputBox.SelectedItemID != reasoningID {
+		t.Fatalf("output click did not preserve input focus and select item: focus=%v selected=%q", model.Focus, model.OutputBox.SelectedItemID)
 	}
 	updated, _ = model.Update(click)
 	model = updated.(BasicStateModel)
@@ -846,8 +1000,8 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	model.InputBox.Focused = true
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusOutputBox || model.OutputBox.SelectedItemID != reasoningID {
-		t.Fatal("clicking the output title should focus it without changing selection")
+	if model.Focus != FocusInputBox || !model.InputBox.Focused || model.OutputBox.SelectedItemID != reasoningID {
+		t.Fatal("clicking the output title should preserve input focus without changing selection")
 	}
 	var toolID string
 	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
@@ -899,6 +1053,9 @@ func TestBasicStateModelMouseWheelScrollsOutput(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if model.OutputBox.Viewport.YOffset >= before {
 		t.Fatalf("wheel up offset = %d, want less than %d", model.OutputBox.Viewport.YOffset, before)
+	}
+	if model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatalf("wheel scrolling changed keyboard focus: focus=%v inputFocused=%t", model.Focus, model.InputBox.Focused)
 	}
 }
 

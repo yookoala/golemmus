@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -23,16 +24,18 @@ type AgentClient interface {
 
 type BasicStateModel struct {
 	GlobalState
-	Focus                 BasicStateFocus
-	InputBox              component.InputBoxCompModel
-	OutputBox             component.OutputBoxCompModel
-	Sidebar               component.SidebarCompModel
-	ModelSelector         component.ModelSelectorModel
-	StopConfirmationUntil time.Time
-	ModelSelectorVisible  bool
-	Selection             *agent.SelectionRequest
-	PromptHistoryIndex    int
-	PromptHistoryDraft    string
+	Focus                  BasicStateFocus
+	InputBox               component.InputBoxCompModel
+	OutputBox              component.OutputBoxCompModel
+	Sidebar                component.SidebarCompModel
+	ModelSelector          component.ModelSelectorModel
+	SettingsPalette        component.SettingsPaletteModel
+	StopConfirmationUntil  time.Time
+	ModelSelectorVisible   bool
+	SettingsPaletteVisible bool
+	Selection              *agent.SelectionRequest
+	PromptHistoryIndex     int
+	PromptHistoryDraft     string
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -45,7 +48,29 @@ const (
 	FocusOutputBox
 	FocusSidebar
 	FocusModelSelector
+	FocusSettingsPalette
 )
+
+var (
+	defaultEnterKeyModeMu sync.RWMutex
+	defaultEnterKeyMode   = component.EnterKeyModeSubmit
+)
+
+// SetDefaultEnterKeyMode sets the config-derived mode used before persisted DB settings load.
+func SetDefaultEnterKeyMode(mode string) {
+	if mode != string(component.EnterKeyModeSubmit) && mode != string(component.EnterKeyModeNewline) {
+		return
+	}
+	defaultEnterKeyModeMu.Lock()
+	defaultEnterKeyMode = component.EnterKeyMode(mode)
+	defaultEnterKeyModeMu.Unlock()
+}
+
+func configuredDefaultEnterKeyMode() component.EnterKeyMode {
+	defaultEnterKeyModeMu.RLock()
+	defer defaultEnterKeyModeMu.RUnlock()
+	return defaultEnterKeyMode
+}
 
 type initialPromptMsg struct {
 	content string
@@ -92,15 +117,20 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 		AgentName:        "default",
 		Conversation:     outputBox.Conversation,
 		PromptDraft:      initMsg,
+		EnterKeyMode:     configuredDefaultEnterKeyMode(),
+		SidebarVisible:   true,
 		TokenPeekVisible: true,
 		runtime:          &sessionRuntime{},
 	}
+	inputBox := component.NewInputBoxModel(initMsg)
+	inputBox.SetEnterKeyMode(global.EnterKeyMode)
 	return BasicStateModel{
 		GlobalState:        global,
 		Focus:              FocusInputBox,
-		InputBox:           component.NewInputBoxModel(initMsg),
+		InputBox:           inputBox,
 		OutputBox:          outputBox,
 		Sidebar:            component.NewSidebarModel(),
+		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		PromptHistoryIndex: -1,
 	}
 }
@@ -114,8 +144,13 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		InputBox:           component.NewInputBoxModel(global.PromptDraft),
 		OutputBox:          component.NewOutputBoxModelWithConversation(global.Conversation),
 		Sidebar:            component.NewSidebarModel(),
+		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		PromptHistoryIndex: -1,
 	}
+	if model.EnterKeyMode == "" {
+		model.EnterKeyMode = configuredDefaultEnterKeyMode()
+	}
+	model.InputBox.SetEnterKeyMode(model.EnterKeyMode)
 	model.bindActiveConversation(true)
 	model.syncViewedTab(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
@@ -126,6 +161,134 @@ func (m *BasicStateModel) SetInput(text string) {
 	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue(text)
 	m.PromptDraft = text
+}
+
+func (m *BasicStateModel) applyTUISettingsToView(previous GlobalState) {
+	if previous.EnterKeyMode != m.EnterKeyMode && m.EnterKeyMode != "" {
+		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
+	}
+	if previous.ReasoningCollapsed != m.ReasoningCollapsed {
+		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
+	}
+	if previous.SidebarVisible != m.SidebarVisible {
+		m.resize(m.ViewWidth, m.ViewHeight)
+	}
+	m.refreshSettingsPalette()
+}
+
+func (m *BasicStateModel) refreshSettingsPalette() {
+	enterMode := "Enter submits"
+	if m.EnterKeyMode == component.EnterKeyModeNewline {
+		enterMode = "Enter newline (Ctrl+S submits)"
+	}
+	reasoning := "Expanded"
+	if m.ReasoningCollapsed {
+		reasoning = "Collapsed"
+	}
+	sidebar := "Shown"
+	if !m.SidebarVisible {
+		sidebar = "Hidden"
+	}
+	tokenPeek := "On"
+	if !m.TokenPeekVisible {
+		tokenPeek = "Off"
+	}
+	mouseMode := "Off"
+	if m.MouseMode {
+		mouseMode = "On"
+	}
+	m.SettingsPalette.Items = []component.SettingsPaletteItem{
+		{Key: component.SettingKeyEnterMode, Label: "Enter Key Mode", Value: enterMode},
+		{Key: component.SettingKeyReasoningOutput, Label: "Reasoning Output", Value: reasoning},
+		{Key: component.SettingKeySidebarVisible, Label: "Sidebar", Value: sidebar},
+		{Key: component.SettingKeyTokenPeek, Label: "Token Peek", Value: tokenPeek},
+		{Key: component.SettingKeyMouseMode, Label: "Mouse Mode", Value: mouseMode},
+	}
+	if m.SettingsPalette.Selected >= len(m.SettingsPalette.Items) {
+		m.SettingsPalette.Selected = max(0, len(m.SettingsPalette.Items)-1)
+	}
+	if m.ViewWidth > 0 {
+		m.SettingsPalette.Width = min(48, m.ViewWidth)
+	}
+	if m.ViewHeight > 0 {
+		m.SettingsPalette.Height = min(len(m.SettingsPalette.Items), m.ViewHeight)
+	}
+}
+
+func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
+	m.SettingsPaletteVisible = false
+	m.Focus = FocusInputBox
+	return *m, m.InputBox.Focus()
+}
+
+func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
+	value := ""
+	var command tea.Cmd
+	switch key {
+	case component.SettingKeyEnterMode:
+		if m.EnterKeyMode == component.EnterKeyModeNewline {
+			m.EnterKeyMode = component.EnterKeyModeSubmit
+		} else {
+			m.EnterKeyMode = component.EnterKeyModeNewline
+		}
+		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
+		value = string(m.EnterKeyMode)
+	case component.SettingKeyReasoningOutput:
+		m.ReasoningCollapsed = !m.ReasoningCollapsed
+		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
+		value = "expanded"
+		if m.ReasoningCollapsed {
+			value = "collapsed"
+		}
+	case component.SettingKeySidebarVisible:
+		m.SidebarVisible = !m.SidebarVisible
+		m.resize(m.ViewWidth, m.ViewHeight)
+		value = strconv.FormatBool(m.SidebarVisible)
+	case component.SettingKeyTokenPeek:
+		m.TokenPeekVisible = !m.TokenPeekVisible
+		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
+		value = strconv.FormatBool(m.TokenPeekVisible)
+	case component.SettingKeyMouseMode:
+		m.MouseMode = !m.MouseMode
+		m.Sidebar.MouseMode = m.MouseMode
+		if m.MouseMode {
+			command = tea.EnableMouseCellMotion
+		} else {
+			command = tea.DisableMouse
+		}
+		value = strconv.FormatBool(m.MouseMode)
+	default:
+		return *m, nil
+	}
+	m.refreshSettingsPalette()
+	if m.Database != nil {
+		command = tea.Batch(command, saveTUISetting(m.Database, key, value))
+	}
+	return *m, command
+}
+
+func overlayModal(view, modal string, width, height int) string {
+	if modal == "" || width <= 0 || height <= 0 {
+		return view
+	}
+	modalWidth, modalHeight := lipgloss.Width(modal), lipgloss.Height(modal)
+	if modalWidth > width || modalHeight > height {
+		return view
+	}
+	left := max(0, (width-modalWidth)/2)
+	top := max(0, (height-modalHeight)/2)
+	lines := strings.Split(view, "\n")
+	for index, modalLine := range strings.Split(modal, "\n") {
+		row := top + index
+		if row >= len(lines) || row >= height {
+			break
+		}
+		prefix := ansi.Cut(lines[row], 0, left)
+		prefix += strings.Repeat(" ", max(0, left-ansi.StringWidth(prefix)))
+		suffix := ansi.Cut(lines[row], left+modalWidth, width)
+		lines[row] = prefix + modalLine + suffix
+	}
+	return strings.Join(lines, "\n")
 }
 
 func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) error {
@@ -221,6 +384,7 @@ func (m BasicStateModel) Init() tea.Cmd {
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	previousSubagentCount := len(m.Subagents)
+	previousGlobalState := m.GlobalState
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
@@ -242,6 +406,13 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.Sidebar.MouseMode = m.MouseMode
 		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
+		if sessionUpdate.TUISettingsChanged {
+			if _, isSettingsLoad := msg.(tuiSettingsLoadMsg); isSettingsLoad {
+				m.applyTUISettingsToView(previousGlobalState)
+			} else {
+				m.refreshSettingsPalette()
+			}
+		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
 			m.resize(windowSize.Width, windowSize.Height)
@@ -300,8 +471,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.submitSelection(&agent.CommandUIResult{Cancelled: true})
+	case component.SettingsPaletteToggleMsg:
+		return m.toggleSetting(msg.Key)
+	case component.SettingsPaletteCloseMsg:
+		return m.closeSettingsPalette()
 	case tea.MouseMsg:
-		if !m.MouseMode || m.ModelSelectorVisible || msg.Action != tea.MouseActionPress {
+		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
 		tabBarVisible := len(m.Subagents) > 0
@@ -327,9 +502,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if isWheel && !inViewport {
 			return m, nil
 		}
-		m.InputBox.Blur()
-		m.Focus = FocusOutputBox
-		m.OutputBox.Focused = true
 		if !inViewport {
 			return m, nil
 		}
@@ -367,6 +539,27 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
 			return m, cmd
 		}
+		if msg.Type == tea.KeyCtrlP {
+			if m.SettingsPaletteVisible {
+				return m.closeSettingsPalette()
+			}
+			m.SettingsPaletteVisible = true
+			m.Focus = FocusSettingsPalette
+			m.InputBox.Blur()
+			m.refreshSettingsPalette()
+			if m.Database != nil {
+				return m, loadTUISettings(m.Database)
+			}
+			return m, nil
+		}
+		if m.SettingsPaletteVisible {
+			if msg.String() == "esc" {
+				return m.closeSettingsPalette()
+			}
+			var cmd tea.Cmd
+			m.SettingsPalette, cmd = m.SettingsPalette.Update(msg)
+			return m, cmd
+		}
 		if msg.String() == "ctrl+f" {
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}
@@ -382,16 +575,13 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateTurnStatus(now)
 			return m, nil
 		}
-		if msg.String() == "tab" {
-			if m.Focus == FocusInputBox {
-				m.InputBox.Blur()
-				m.Focus = FocusOutputBox
-				m.OutputBox.Focused = true
-				return m, nil
-			}
-			m.OutputBox.Focused = false
-			m.Focus = FocusInputBox
-			return m, m.InputBox.Focus()
+		if msg.String() == "tab" && m.Focus == FocusInputBox {
+			return m, nil
+		}
+		if m.Focus == FocusInputBox && (msg.Type == tea.KeyPgUp || msg.Type == tea.KeyPgDown) {
+			var cmd tea.Cmd
+			m.OutputBox, cmd = m.OutputBox.Update(msg)
+			return m, cmd
 		}
 		if m.Focus == FocusInputBox && (msg.String() == "up" || msg.String() == "down") {
 			if msg.String() == "up" && m.InputBox.CursorAtInputStart() {
@@ -727,9 +917,12 @@ func (m *BasicStateModel) resize(width, height int) {
 		return
 	}
 
-	sidebarWidth := min(32, max(22, width/4))
-	if sidebarWidth > width-1 {
-		sidebarWidth = max(1, width/3)
+	sidebarWidth := 0
+	if m.SidebarVisible {
+		sidebarWidth = min(32, max(22, width/4))
+		if sidebarWidth > width-1 {
+			sidebarWidth = max(1, width/3)
+		}
 	}
 	mainWidth := max(1, width-sidebarWidth)
 
@@ -747,6 +940,8 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.InputBox.SetSize(max(1, mainWidth-2), max(1, inputHeight-2))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
+	m.SettingsPalette.Width = min(48, width)
+	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items), height)
 }
 
 func (m BasicStateModel) View() string {
@@ -771,8 +966,15 @@ func (m BasicStateModel) View() string {
 		output = lipgloss.JoinVertical(lipgloss.Left, m.tabBarView(), output)
 	}
 	main := lipgloss.JoinVertical(lipgloss.Left, output, m.InputBox.View())
-	view := lipgloss.JoinHorizontal(lipgloss.Top, main, m.Sidebar.View())
-	return strings.TrimRight(view, "\n")
+	view := main
+	if m.SidebarVisible {
+		view = lipgloss.JoinHorizontal(lipgloss.Top, main, m.Sidebar.View())
+	}
+	view = strings.TrimRight(view, "\n")
+	if m.SettingsPaletteVisible {
+		view = overlayModal(view, m.SettingsPalette.View(), m.ViewWidth, m.ViewHeight)
+	}
+	return view
 }
 
 func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {

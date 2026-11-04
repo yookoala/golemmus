@@ -54,6 +54,9 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if key.Type == tea.KeyCtrlP {
 			m.TokenPeekVisible = !m.TokenPeekVisible
+			if m.Database != nil {
+				return m, saveTUISetting(m.Database, component.SettingKeyTokenPeek, strconv.FormatBool(m.TokenPeekVisible))
+			}
 			return m, nil
 		}
 		if key.String() == "ctrl+n" && m.CycleTab(1) {
