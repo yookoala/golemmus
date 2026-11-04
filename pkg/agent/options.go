@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
@@ -196,28 +197,45 @@ func (s *agentSpec) ComposedSystemPrompt() string {
 // AgentConfig declaratively describes the startup configuration of an Agent.
 // Zero and nil fields are skipped when converted to AgentOption values.
 type AgentConfig struct {
-	Context               context.Context
-	ActorType             ActorType
-	AppConfig             *config.Config
-	Logger                *slog.Logger
-	SystemPrompt          string
-	UnfinishedToken       string
-	FirstMessage          string
-	Skills                tool.SkillInfos
-	Tools                 *tool.Registry
-	ConversationCompactor session.ConversationCompactor
-	DB                    *db.DB
-	SessionDirectory      string
-	TurnMonitorOptions    *TurnMonitorOptions
-	TurnMonitor           TurnMonitor
-	EventPublisher        EventPublisher
-	TokenEstimator        func([]llms.MessageContent, []llms.Tool) int
+	Context                 context.Context
+	ActorType               ActorType
+	AppConfig               *config.Config
+	Logger                  *slog.Logger
+	SystemPrompt            string
+	UnfinishedToken         string
+	FirstMessage            string
+	Skills                  tool.SkillInfos
+	Tools                   *tool.Registry
+	ConversationCompactor   session.ConversationCompactor
+	DB                      *db.DB
+	SessionDirectory        string
+	TurnMonitorOptions      *TurnMonitorOptions
+	SubagentWatchdogOptions *SubagentWatchdogOptions
+	TurnMonitor             TurnMonitor
+	EventPublisher          EventPublisher
+	TokenEstimator          func([]llms.MessageContent, []llms.Tool) int
+}
+
+// SubagentWatchdogOptions controls subagent nesting and inactivity handling.
+type SubagentWatchdogOptions struct {
+	MaxDepth            int
+	StallWarningAfter   time.Duration
+	StallTerminateAfter time.Duration
+}
+
+// DefaultSubagentWatchdogOptions returns the standard nesting and stall limits.
+func DefaultSubagentWatchdogOptions() SubagentWatchdogOptions {
+	return SubagentWatchdogOptions{
+		MaxDepth:            defaultSubagentMaxDepth,
+		StallWarningAfter:   30 * time.Second,
+		StallTerminateAfter: 90 * time.Second,
+	}
 }
 
 // OptionsFromConfig converts a declarative AgentConfig into options in stable
 // field order, omitting values that were not configured.
 func OptionsFromConfig(cfg AgentConfig) []AgentOption {
-	options := make([]AgentOption, 0, 16)
+	options := make([]AgentOption, 0, 17)
 	if cfg.Context != nil {
 		options = append(options, WithContext(cfg.Context))
 	}
@@ -257,6 +275,9 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 	if cfg.TurnMonitorOptions != nil {
 		options = append(options, WithTurnMonitorOptions(*cfg.TurnMonitorOptions))
 	}
+	if cfg.SubagentWatchdogOptions != nil {
+		options = append(options, WithSubagentWatchdogOptions(*cfg.SubagentWatchdogOptions))
+	}
 	if cfg.TurnMonitor != nil {
 		options = append(options, WithTurnMonitor(cfg.TurnMonitor))
 	}
@@ -267,6 +288,22 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 		options = append(options, WithTokenEstimator(cfg.TokenEstimator))
 	}
 	return options
+}
+
+// WithSubagentWatchdogOptions configures subagent depth and inactivity limits.
+func WithSubagentWatchdogOptions(options SubagentWatchdogOptions) AgentOption {
+	return newAgentOption(fmt.Sprintf("set subagent watchdog options (depth=%d, warning=%s, terminate=%s)", options.MaxDepth, options.StallWarningAfter, options.StallTerminateAfter), func(a *Agent) error {
+		if options.MaxDepth < 0 || options.StallWarningAfter < 0 || options.StallTerminateAfter < 0 {
+			return fmt.Errorf("invalid subagent watchdog options")
+		}
+		if options.MaxDepth == 0 {
+			options.MaxDepth = defaultSubagentMaxDepth
+		}
+		copy := options
+		a.subagentWatchdogOptions = &copy
+		a.subagentMaxDepth = options.MaxDepth
+		return nil
+	})
 }
 
 func WithEventPublisher(publisher EventPublisher) AgentOption {

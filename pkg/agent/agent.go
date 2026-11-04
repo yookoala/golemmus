@@ -27,21 +27,22 @@ type ModelInfo struct {
 // and other initialization parameters. It manages the interaction between an agent
 // and its caller (user or other agent).
 type Agent struct {
-	spec             agentSpec
-	sess             *session.Session
-	manager          *session.Manager
-	modelRegistry    *modelRegistry
-	tools            *tool.Registry
-	events           EventPublisher
-	gate             *operationGate
-	commands         *commandRouter
-	runner           *turnRunner
-	chRequests       chan *Request
-	subagents        *SubagentManager
-	subagentDepth    int
-	subagentMaxDepth int
-	subagentParent   *SubagentManager
-	subagentRecord   *subagentRecord
+	spec                    agentSpec
+	sess                    *session.Session
+	manager                 *session.Manager
+	modelRegistry           *modelRegistry
+	tools                   *tool.Registry
+	events                  EventPublisher
+	gate                    *operationGate
+	commands                *commandRouter
+	runner                  *turnRunner
+	chRequests              chan *Request
+	subagents               *SubagentManager
+	subagentDepth           int
+	subagentMaxDepth        int
+	subagentWatchdogOptions *SubagentWatchdogOptions
+	subagentParent          *SubagentManager
+	subagentRecord          *subagentRecord
 }
 
 type TurnPhase string
@@ -304,7 +305,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	if maxDepth <= 0 {
 		maxDepth = defaultSubagentMaxDepth
 	}
-	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth)
+	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth, a.subagentWatchdogOptions)
 	a.commands.SetEvents(a.events)
 	a.runner.SetEvents(&subagentWaitPublisher{parent: a.events, manager: a.subagents})
 	registerSubagentTool(a.tools, a.subagents)

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -33,6 +35,24 @@ type SubagentResult struct {
 	Output      string `json:"output,omitempty"`
 	Error       string `json:"error,omitempty"`
 	FailureCode string `json:"failure_code,omitempty"`
+}
+
+// SubagentHealth is a point-in-time view of a subagent and its active subtree.
+type SubagentHealth struct {
+	SubagentID              string          `json:"subagent_id"`
+	ParentID                string          `json:"parent_id,omitempty"`
+	Name                    string          `json:"name"`
+	Model                   string          `json:"model"`
+	Status                  SubagentStatus  `json:"status"`
+	Phase                   TurnPhase       `json:"phase"`
+	LastTokenAt             *time.Time      `json:"last_token_at,omitempty"`
+	EffectiveLastActivityAt time.Time       `json:"effective_last_activity_at"`
+	IdleDuration            string          `json:"idle_duration"`
+	RecentMessages          []string        `json:"recent_messages,omitempty"`
+	RecentThinking          string          `json:"recent_thinking,omitempty"`
+	ActiveChildren          []string        `json:"active_children,omitempty"`
+	HealthWarnings          []string        `json:"health_warnings,omitempty"`
+	Result                  *SubagentResult `json:"result,omitempty"`
 }
 
 // SubagentEvent reports a child agent's lifecycle to its parent event stream.
@@ -75,6 +95,16 @@ type subagentRecord struct {
 	done         chan struct{}
 	backgrounded chan struct{}
 	background   bool // protected by SubagentManager.mu
+	manager      *SubagentManager
+
+	activityMu     sync.RWMutex
+	phase          TurnPhase
+	lastActivityAt time.Time
+	lastTokenAt    *time.Time
+	recentThinking string
+	thinkingTurnID string
+	healthWarnings []string
+	warningSent    bool
 }
 
 // SubagentManager owns a parent's child agents and their lifecycle.
@@ -82,6 +112,7 @@ type SubagentManager struct {
 	parent   *Agent
 	depth    int
 	maxDepth int
+	watchdog SubagentWatchdogOptions
 
 	mu          sync.RWMutex
 	records     map[string]*subagentRecord
@@ -89,12 +120,22 @@ type SubagentManager struct {
 	cancelEpoch uint64
 }
 
-func newSubagentManager(parent *Agent, depth, maxDepth int) *SubagentManager {
+func newSubagentManager(parent *Agent, depth, maxDepth int, watchdog *SubagentWatchdogOptions) *SubagentManager {
 	if maxDepth <= 0 {
 		maxDepth = defaultSubagentMaxDepth
 	}
+	watchdogOptions := DefaultSubagentWatchdogOptions()
+	if watchdog != nil {
+		watchdogOptions = *watchdog
+		if watchdogOptions.MaxDepth <= 0 {
+			watchdogOptions.MaxDepth = defaultSubagentMaxDepth
+		}
+	}
+	if watchdogOptions.MaxDepth != maxDepth {
+		maxDepth = watchdogOptions.MaxDepth
+	}
 	return &SubagentManager{
-		parent: parent, depth: depth, maxDepth: maxDepth,
+		parent: parent, depth: depth, maxDepth: maxDepth, watchdog: watchdogOptions,
 		records: make(map[string]*subagentRecord), changed: make(chan struct{}),
 	}
 }
@@ -208,6 +249,8 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		WithLogger(m.parent.spec.Logger()),
 		withSubagentDepth(m.depth+1, m.maxDepth),
 	}
+	watchdogOptions := m.watchdog
+	options = append(options, WithSubagentWatchdogOptions(watchdogOptions))
 	if appConfig := m.parent.modelRegistry.AppConfig(); appConfig != nil {
 		options = append(options, WithAppConfig(appConfig))
 	}
@@ -226,11 +269,13 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		id: id, name: name, model: state, status: SubagentStatusRunning,
 		agent: child, cancel: cancel, done: make(chan struct{}),
 		backgrounded: make(chan struct{}), background: params.Background,
+		manager: m, lastActivityAt: time.Now(),
 	}
 	if params.Background {
 		close(record.backgrounded)
 	}
 	child.subagentRecord = record
+	forwarder.record = record
 	m.mu.Lock()
 	if spawnEpoch != m.cancelEpoch || ctx.Err() != nil || m.parent.gate.IsShuttingDown() {
 		m.mu.Unlock()
@@ -243,6 +288,7 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	m.emit(record, SubagentStatusRunning, nil)
 
 	go child.Run()
+	go m.watchSubagent(record)
 	if err := child.Send(&Request{Kind: RequestKindUser, Content: params.Prompt}); err != nil {
 		child.Terminate()
 		_ = child.Exit()
@@ -284,6 +330,351 @@ func spawnedSubagentResponse(id string) SpawnSubagentResponse {
 	return SpawnSubagentResponse{
 		SubagentID: id, Status: "spawned", Background: true,
 		Message: "Subagent spawned in background; you will be notified automatically when it completes.",
+	}
+}
+
+// Inspect returns the current health and recent conversation for a subagent
+// owned by this manager or any manager below it.
+func (m *SubagentManager) Inspect(subagentID string, recentTurns int) (SubagentHealth, error) {
+	if m == nil {
+		return SubagentHealth{}, fmt.Errorf("subagent manager is not configured")
+	}
+	if recentTurns <= 0 {
+		recentTurns = 4
+	}
+	record := m.findSubagent(subagentID)
+	if record == nil {
+		return SubagentHealth{}, fmt.Errorf("subagent %q not found", subagentID)
+	}
+	owner := record.manager
+	owner.mu.RLock()
+	status := record.status
+	var result *SubagentResult
+	if record.result != nil {
+		resultCopy := *record.result
+		result = &resultCopy
+	}
+	owner.mu.RUnlock()
+
+	record.activityMu.RLock()
+	phase := record.phase
+	lastActivity := record.lastActivityAt
+	var lastTokenAt *time.Time
+	if record.lastTokenAt != nil {
+		lastTokenCopy := *record.lastTokenAt
+		lastTokenAt = &lastTokenCopy
+	}
+	thinking := record.recentThinking
+	warnings := append([]string(nil), record.healthWarnings...)
+	record.activityMu.RUnlock()
+
+	effective := record.EffectiveLastActivityAt()
+	idle := time.Duration(0)
+	if !effective.IsZero() {
+		idle = time.Since(effective)
+		if idle < 0 {
+			idle = 0
+		}
+	}
+	if effective.IsZero() {
+		effective = lastActivity
+	}
+	activeChildren := record.activeChildIDs()
+	parentID := ""
+	if owner != nil && owner.parent != nil {
+		parentID = owner.parent.spec.ID().String()
+	}
+	model := strings.Trim(strings.TrimSpace(record.model.ProviderKey+"/"+record.model.ModelID), "/")
+	var messages []string
+	if record.agent != nil && record.agent.sess != nil {
+		messages = formatRecentSubagentMessages(record.agent.sess.Messages(), recentTurns)
+	}
+	return SubagentHealth{
+		SubagentID: record.id, ParentID: parentID, Name: record.name, Model: model,
+		Status: status, Phase: phase, LastTokenAt: lastTokenAt,
+		EffectiveLastActivityAt: effective, IdleDuration: idle.String(),
+		RecentMessages: messages, RecentThinking: thinking,
+		ActiveChildren: activeChildren, HealthWarnings: warnings, Result: result,
+	}, nil
+}
+
+// Terminate cancels a subagent and every active descendant it owns.
+func (m *SubagentManager) Terminate(subagentID, reason string) (SubagentResult, error) {
+	if m == nil {
+		return SubagentResult{}, fmt.Errorf("subagent manager is not configured")
+	}
+	record := m.findSubagent(subagentID)
+	if record == nil {
+		return SubagentResult{}, fmt.Errorf("subagent %q not found", subagentID)
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "terminated by parent"
+	}
+	m.terminateRecord(record, TurnOutcome{Status: "failure", FailureCode: "canceled", Error: reason, Phase: TurnPhaseCanceled})
+	owner := record.manager
+	owner.mu.RLock()
+	defer owner.mu.RUnlock()
+	if record.result == nil {
+		return SubagentResult{}, fmt.Errorf("subagent %q terminated without a result", subagentID)
+	}
+	return *record.result, nil
+}
+
+func (m *SubagentManager) findSubagent(id string) *subagentRecord {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	record := m.records[id]
+	children := make([]*subagentRecord, 0, len(m.records))
+	if record == nil {
+		for _, candidate := range m.records {
+			if candidate.agent != nil && candidate.agent.subagents != nil {
+				children = append(children, candidate)
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if record != nil {
+		return record
+	}
+	for _, candidate := range children {
+		if found := candidate.agent.subagents.findSubagent(id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func (m *SubagentManager) terminateRecord(record *subagentRecord, outcome TurnOutcome) {
+	if record == nil {
+		return
+	}
+	if record.agent != nil && record.agent.subagents != nil {
+		record.agent.subagents.mu.RLock()
+		children := make([]*subagentRecord, 0, len(record.agent.subagents.records))
+		for _, child := range record.agent.subagents.records {
+			if child.status == SubagentStatusRunning || child.status == SubagentStatusWaitingForSubagent {
+				children = append(children, child)
+			}
+		}
+		record.agent.subagents.mu.RUnlock()
+		for _, child := range children {
+			record.agent.subagents.terminateRecord(child, TurnOutcome{Status: "failure", FailureCode: "canceled", Error: "ancestor subagent terminated", Phase: TurnPhaseCanceled})
+		}
+	}
+	if record.cancel != nil {
+		record.cancel()
+	}
+	if record.agent != nil {
+		record.agent.Terminate()
+	}
+	record.manager.complete(record, outcome)
+}
+
+func formatRecentSubagentMessages(messages []llms.MessageContent, limit int) []string {
+	filtered := make([]llms.MessageContent, 0, len(messages))
+	for _, message := range messages {
+		if message.Role != llms.ChatMessageTypeSystem {
+			filtered = append(filtered, message)
+		}
+	}
+	if len(filtered) > limit {
+		filtered = filtered[len(filtered)-limit:]
+	}
+	formatted := make([]string, 0, len(filtered))
+	for _, message := range filtered {
+		role := string(message.Role)
+		if role == "human" {
+			role = "user"
+		} else if role == "ai" {
+			role = "assistant"
+		}
+		parts := make([]string, 0, len(message.Parts))
+		for _, part := range message.Parts {
+			switch value := part.(type) {
+			case llms.TextContent:
+				if value.Text != "" {
+					parts = append(parts, value.Text)
+				}
+			case llms.ToolCall:
+				if value.FunctionCall != nil {
+					parts = append(parts, fmt.Sprintf("[tool call: %s(%s)]", value.FunctionCall.Name, value.FunctionCall.Arguments))
+				}
+			case llms.ToolCallResponse:
+				parts = append(parts, fmt.Sprintf("[tool result: %s]", value.Content))
+			}
+		}
+		formatted = append(formatted, fmt.Sprintf("%s: %s", role, strings.Join(parts, " ")))
+	}
+	return formatted
+}
+
+func (record *subagentRecord) activeChildIDs() []string {
+	if record == nil || record.agent == nil || record.agent.subagents == nil {
+		return nil
+	}
+	manager := record.agent.subagents
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	ids := make([]string, 0)
+	for _, child := range manager.records {
+		if child.status == SubagentStatusRunning || child.status == SubagentStatusWaitingForSubagent {
+			ids = append(ids, child.id)
+		}
+	}
+	return ids
+}
+
+// EffectiveLastActivityAt includes activity from every active descendant.
+func (record *subagentRecord) EffectiveLastActivityAt() time.Time {
+	if record == nil {
+		return time.Time{}
+	}
+	record.activityMu.RLock()
+	latest := record.lastActivityAt
+	record.activityMu.RUnlock()
+	if record.agent == nil || record.agent.subagents == nil {
+		return latest
+	}
+	manager := record.agent.subagents
+	manager.mu.RLock()
+	children := make([]*subagentRecord, 0, len(manager.records))
+	for _, child := range manager.records {
+		if child.status == SubagentStatusRunning || child.status == SubagentStatusWaitingForSubagent {
+			children = append(children, child)
+		}
+	}
+	manager.mu.RUnlock()
+	for _, child := range children {
+		if activity := child.EffectiveLastActivityAt(); activity.After(latest) {
+			latest = activity
+		}
+	}
+	return latest
+}
+
+func (record *subagentRecord) touchActivity(event *Event) {
+	if record == nil {
+		return
+	}
+	now := time.Now()
+	record.activityMu.Lock()
+	record.lastActivityAt = now
+	if event != nil {
+		record.phase = event.Phase
+		if event.Phase == TurnPhaseProviderUnavailable {
+			record.healthWarnings = appendUnique(record.healthWarnings, "provider_unavailable")
+		}
+		streamingPhase := event.Phase == TurnPhaseStreamingText || event.Phase == TurnPhaseStreamingReasoning || event.Phase == TurnPhaseStreamingToolCall
+		if event.Content != "" && (streamingPhase || event.Type == EventTypeReasoning || event.Type == EventTypeText) {
+			lastToken := now
+			record.lastTokenAt = &lastToken
+		}
+		if event.Type == EventTypeReasoning && event.Content != "" {
+			if event.TurnID != "" && event.TurnID != record.thinkingTurnID {
+				record.recentThinking = ""
+				record.thinkingTurnID = event.TurnID
+			}
+			record.recentThinking = capRecentThinking(record.recentThinking+event.Content, 8192)
+		}
+	}
+	record.healthWarnings = removeWarning(record.healthWarnings, "no_recent_activity")
+	record.warningSent = false
+	record.activityMu.Unlock()
+
+	if record.manager != nil && record.manager.parent != nil && record.manager.parent.subagentRecord != nil {
+		record.manager.parent.subagentRecord.touchActivity(nil)
+	}
+}
+
+func capRecentThinking(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) > maxRunes {
+		runes = runes[len(runes)-maxRunes:]
+	}
+	return string(runes)
+}
+
+func appendUnique(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
+}
+
+func removeWarning(values []string, warning string) []string {
+	filtered := values[:0]
+	for _, value := range values {
+		if value != warning {
+			filtered = append(filtered, value)
+		}
+	}
+	return filtered
+}
+
+func (m *SubagentManager) watchSubagent(record *subagentRecord) {
+	if m == nil || record == nil || (m.watchdog.StallWarningAfter <= 0 && m.watchdog.StallTerminateAfter <= 0) {
+		return
+	}
+	interval := 250 * time.Millisecond
+	for _, threshold := range []time.Duration{m.watchdog.StallWarningAfter, m.watchdog.StallTerminateAfter} {
+		if threshold > 0 && threshold/10 < interval {
+			interval = threshold / 10
+		}
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-record.done:
+			return
+		case <-ticker.C:
+		}
+		m.mu.RLock()
+		active := record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent
+		m.mu.RUnlock()
+		if !active {
+			return
+		}
+		lastActivity := record.EffectiveLastActivityAt()
+		if lastActivity.IsZero() {
+			continue
+		}
+		idle := time.Since(lastActivity)
+		if m.watchdog.StallWarningAfter > 0 && idle >= m.watchdog.StallWarningAfter {
+			lastActivity = record.EffectiveLastActivityAt()
+			idle = time.Since(lastActivity)
+			if idle < m.watchdog.StallWarningAfter {
+				continue
+			}
+			record.activityMu.Lock()
+			record.healthWarnings = appendUnique(record.healthWarnings, "no_recent_activity")
+			shouldSend := !record.warningSent && m.parent != nil && !m.parent.gate.IsBusy()
+			if shouldSend && m.parent.spec.ActorType() != ActorTypeSubAgent {
+				record.warningSent = true
+			} else {
+				shouldSend = false
+			}
+			record.activityMu.Unlock()
+			if shouldSend {
+				content := fmt.Sprintf("[Subagent %s has had no recent activity for %s]", record.id, idle.Round(time.Second))
+				go func() { _ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: content}) }()
+			}
+		}
+		if m.watchdog.StallTerminateAfter > 0 && idle >= m.watchdog.StallTerminateAfter {
+			lastActivity = record.EffectiveLastActivityAt()
+			if time.Since(lastActivity) < m.watchdog.StallTerminateAfter {
+				continue
+			}
+			m.terminateRecord(record, TurnOutcome{Status: "failure", FailureCode: "stalled", Error: "subagent stalled with no activity", Phase: TurnPhaseFailed})
+			return
+		}
 	}
 }
 
@@ -446,11 +837,9 @@ func (m *SubagentManager) emit(record *subagentRecord, status SubagentStatus, re
 func cloneSubagentTools(parent *tool.Registry) *tool.Registry {
 	tools := make([]tool.Tool, 0)
 	for _, registered := range parent.Tools() {
-		info := registered.Info()
-		if info.Function != nil && info.Function.Name == "spawn_subagent" {
-			if _, ok := registered.(*spawnSubagentTool); ok {
-				continue
-			}
+		switch registered.(type) {
+		case *spawnSubagentTool, *inspectSubagentTool, *terminateSubagentTool:
+			continue
 		}
 		tools = append(tools, registered)
 	}
@@ -463,6 +852,12 @@ func registerSubagentTool(registry *tool.Registry, manager *SubagentManager) {
 	}
 	if _, exists := registry.Get("spawn_subagent"); !exists {
 		registry.Register(&spawnSubagentTool{manager: manager})
+	}
+	if _, exists := registry.Get("inspect_subagent"); !exists {
+		registry.Register(&inspectSubagentTool{manager: manager})
+	}
+	if _, exists := registry.Get("terminate_subagent"); !exists {
+		registry.Register(&terminateSubagentTool{manager: manager})
 	}
 }
 
@@ -504,6 +899,7 @@ type subagentEventPublisher struct {
 	parent        EventPublisher
 	subagentID    string
 	parentActorID uuid.UUID
+	record        *subagentRecord
 
 	mu           sync.RWMutex
 	turnID       string
@@ -548,6 +944,7 @@ func (p *subagentEventPublisher) Emit(event *Event) {
 	}
 	copy := *event
 	p.stamp(&copy)
+	p.record.touchActivity(&copy)
 	p.parent.EmitStandalone(&copy)
 }
 
@@ -557,6 +954,7 @@ func (p *subagentEventPublisher) EmitStandalone(event *Event) {
 	}
 	copy := *event
 	p.stamp(&copy)
+	p.record.touchActivity(&copy)
 	p.parent.EmitStandalone(&copy)
 }
 

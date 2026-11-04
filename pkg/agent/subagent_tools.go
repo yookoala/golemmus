@@ -62,3 +62,93 @@ func (t *spawnSubagentTool) Use(ctx context.Context, input string) (any, error) 
 	}
 	return t.manager.Spawn(ctx, params)
 }
+
+type inspectSubagentTool struct {
+	manager *SubagentManager
+}
+
+func (inspectSubagentTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{
+		Name: "inspect_subagent", Description: "Inspect the live status, activity, and recent conversation of a subagent.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"subagent_id":  map[string]any{"type": "string", "description": "The ID of the subagent to inspect"},
+				"recent_turns": map[string]any{"type": "integer", "description": "Number of recent non-system messages to include (default 4)"},
+			},
+			"required": []string{"subagent_id"},
+		},
+	}}
+}
+
+func (inspectSubagentTool) Describe(_ context.Context, input string) string {
+	var params struct {
+		SubagentID string `json:"subagent_id"`
+	}
+	if json.Unmarshal([]byte(input), &params) != nil || strings.TrimSpace(params.SubagentID) == "" {
+		return "Inspect a subagent without a valid subagent ID"
+	}
+	return fmt.Sprintf("Inspect subagent %s", params.SubagentID)
+}
+
+func (t *inspectSubagentTool) Use(_ context.Context, input string) (any, error) {
+	var params struct {
+		SubagentID  string `json:"subagent_id"`
+		RecentTurns int    `json:"recent_turns"`
+	}
+	if err := json.Unmarshal([]byte(input), &params); err != nil {
+		return nil, fmt.Errorf("decode inspect_subagent arguments: %w", err)
+	}
+	if strings.TrimSpace(params.SubagentID) == "" {
+		return nil, fmt.Errorf("subagent_id is required")
+	}
+	if t == nil || t.manager == nil {
+		return nil, fmt.Errorf("subagent manager is not configured")
+	}
+	return t.manager.Inspect(params.SubagentID, params.RecentTurns)
+}
+
+type terminateSubagentTool struct {
+	manager *SubagentManager
+}
+
+func (terminateSubagentTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{
+		Name: "terminate_subagent", Description: "Cancel a subagent and all of its active descendants.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"subagent_id": map[string]any{"type": "string", "description": "The ID of the subagent to terminate"},
+				"reason":      map[string]any{"type": "string", "description": "Optional explanation for cancellation"},
+			},
+			"required": []string{"subagent_id"},
+		},
+	}}
+}
+
+func (terminateSubagentTool) Describe(_ context.Context, input string) string {
+	var params struct {
+		SubagentID string `json:"subagent_id"`
+	}
+	if json.Unmarshal([]byte(input), &params) != nil || strings.TrimSpace(params.SubagentID) == "" {
+		return "Terminate a subagent without a valid subagent ID"
+	}
+	return fmt.Sprintf("Terminate subagent %s", params.SubagentID)
+}
+
+func (t *terminateSubagentTool) Use(_ context.Context, input string) (any, error) {
+	var params struct {
+		SubagentID string `json:"subagent_id"`
+		Reason     string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(input), &params); err != nil {
+		return nil, fmt.Errorf("decode terminate_subagent arguments: %w", err)
+	}
+	if strings.TrimSpace(params.SubagentID) == "" {
+		return nil, fmt.Errorf("subagent_id is required")
+	}
+	if t == nil || t.manager == nil {
+		return nil, fmt.Errorf("subagent manager is not configured")
+	}
+	return t.manager.Terminate(params.SubagentID, params.Reason)
+}
