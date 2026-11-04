@@ -21,6 +21,22 @@ type Config struct {
 	Providers       map[string]provider.ProviderConfig `yaml:"providers"`
 	Database        DatabaseConfig                     `yaml:"database"`
 	Session         SessionConfig                      `yaml:"session"`
+	TUI             TUIConfig                          `yaml:"tui,omitempty"`
+}
+
+type TUIConfig struct {
+	EnterKeyMode string `yaml:"enter_key_mode,omitempty"`
+}
+
+func (cfg Config) EnterKeyMode() (string, error) {
+	switch cfg.TUI.EnterKeyMode {
+	case "", "submit":
+		return "submit", nil
+	case "newline":
+		return "newline", nil
+	default:
+		return "", fmt.Errorf("tui.enter_key_mode must be either submit or newline")
+	}
 }
 
 type DatabaseConfig struct {
@@ -412,6 +428,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	if _, err := cfg.SessionPolicy(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.EnterKeyMode(); err != nil {
 		return nil, err
 	}
 

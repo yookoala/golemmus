@@ -6,6 +6,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -28,6 +29,12 @@ type PromptHistory struct {
 	CreatedAt time.Time `gorm:"autoCreateTime"`
 }
 
+type TUISetting struct {
+	Key       string    `gorm:"primaryKey"`
+	Value     string    `gorm:"not null"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime"`
+}
+
 // Result struct for grouping usage counts
 type UsageCount struct {
 	ChoiceID string
@@ -45,11 +52,31 @@ func InitDB(dbPath string) (*DB, error) {
 	}
 
 	// Migrate the schema
-	if err := database.AutoMigrate(&UserChoice{}, &PromptHistory{}, &ConversationSession{}); err != nil {
+	if err := database.AutoMigrate(&UserChoice{}, &PromptHistory{}, &ConversationSession{}, &TUISetting{}); err != nil {
 		return nil, fmt.Errorf("failed to migrate tables: %w", err)
 	}
 
 	return &DB{DB: database}, nil
+}
+
+func (db *DB) SetTUISetting(key, value string) error {
+	setting := TUISetting{Key: key, Value: value}
+	return db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+	}).Create(&setting).Error
+}
+
+func (db *DB) GetTUISettings() (map[string]string, error) {
+	var stored []TUISetting
+	if err := db.Find(&stored).Error; err != nil {
+		return nil, err
+	}
+	settings := make(map[string]string, len(stored))
+	for _, setting := range stored {
+		settings[setting.Key] = setting.Value
+	}
+	return settings, nil
 }
 
 func (db *DB) RecordPrompt(content string) error {

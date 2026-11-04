@@ -33,6 +33,9 @@ func ParseBytes(data []byte) (*Config, error) {
 	if _, err := cfg.SessionPolicy(); err != nil {
 		return nil, err
 	}
+	if _, err := cfg.EnterKeyMode(); err != nil {
+		return nil, err
+	}
 	for key, providerConfig := range cfg.Providers {
 		if providerConfig.Name == "" {
 			providerConfig.Name = key
