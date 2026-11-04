@@ -12,6 +12,29 @@ import (
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
+func TestFullScreenCtrlPPersistsTokenPeekSetting(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	global := GlobalState{
+		Database:         database,
+		Conversation:     component.NewConversationModel(),
+		TokenPeekVisible: true,
+	}
+	full := NewFullScreenOutputStateModel(global, component.NewOutputBoxModel())
+	updated, command := full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	full = updated.(FullScreenOutputStateModel)
+	if full.TokenPeekVisible || command == nil {
+		t.Fatalf("Ctrl+P did not toggle and persist token peek: visible=%t command=%t", full.TokenPeekVisible, command != nil)
+	}
+	message, ok := command().(tuiSettingSaveMsg)
+	if !ok || message.err != nil {
+		t.Fatalf("Ctrl+P persistence result = %#v", message)
+	}
+	settings, err := database.GetTUISettings()
+	if err != nil || settings[component.SettingKeyTokenPeek] != "false" {
+		t.Fatalf("persisted token peek setting = %#v, %v", settings, err)
+	}
+}
+
 func TestFullScreenOutputSwitchesSubagentConversations(t *testing.T) {
 	primary := component.NewConversationModel()
 	primary.AppendUserMessage("primary transcript")
