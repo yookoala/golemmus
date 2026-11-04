@@ -79,6 +79,114 @@ func TestConfigHelpCommandRejectsExtraArguments(t *testing.T) {
 	}
 }
 
+func TestProxyConfigHelpCommandDocumentsAndValidatesExample(t *testing.T) {
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newProxyCommand())
+	var output bytes.Buffer
+	root.SetOut(&output)
+	root.SetArgs([]string{"proxy", "config", "help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute proxy config help: %v", err)
+	}
+
+	for _, option := range []string{
+		"proxy.yaml", "listen", "api_key", "default_provider", "providers", "base_url", "model_self_management",
+	} {
+		if !strings.Contains(output.String(), option) {
+			t.Errorf("proxy config help output does not document %q", option)
+		}
+	}
+
+	content := output.String()
+	const exampleStart = "```yaml\n"
+	const exampleEnd = "\n```"
+	start := strings.Index(content, exampleStart)
+	if start < 0 {
+		t.Fatal("proxy config help output does not contain a YAML example")
+	}
+	start += len(exampleStart)
+	end := strings.Index(content[start:], exampleEnd)
+	if end < 0 {
+		t.Fatal("proxy config help YAML example is missing its closing fence")
+	}
+	exampleFile := filepath.Join(t.TempDir(), "proxy.yaml")
+	if err := os.WriteFile(exampleFile, []byte(content[start:start+end]), 0600); err != nil {
+		t.Fatalf("write proxy config help example: %v", err)
+	}
+	cfg, err := config.Load(exampleFile)
+	if err != nil {
+		t.Fatalf("parse proxy config help example: %v", err)
+	}
+	if _, err := proxy.NewHandler(cfg); err != nil {
+		t.Fatalf("create proxy handler from help example: %v", err)
+	}
+}
+
+func TestProxyConfigHelpPersistentColorFlag(t *testing.T) {
+	var outputs []string
+	for _, args := range [][]string{
+		{"proxy", "config", "--color=always", "help"},
+		{"proxy", "config", "help", "--color=always"},
+	} {
+		root := &cobra.Command{Use: "golemmus"}
+		root.AddCommand(newProxyCommand())
+		var output bytes.Buffer
+		root.SetOut(&output)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("execute %v: %v", args, err)
+		}
+		outputs = append(outputs, output.String())
+	}
+	if outputs[0] != outputs[1] {
+		t.Fatal("color flag before and after help produced different output")
+	}
+	if !strings.Contains(outputs[0], "\x1b[") {
+		t.Fatal("--color=always did not colorize proxy config help")
+	}
+	plain := executeProxyConfigHelp(t, "never")
+	if stripped := ansi.Strip(outputs[0]); stripped != plain {
+		t.Fatal("stripping ANSI sequences did not reproduce plain proxy config help")
+	}
+	if !strings.Contains(outputs[0], "\x1b[1;36mExample proxy.yaml\x1b[0m") {
+		t.Fatal("proxy YAML example heading was not highlighted")
+	}
+}
+
+func TestProxyConfigHelpCommandRejectsInvalidColorAndExtraArguments(t *testing.T) {
+	for _, args := range [][]string{
+		{"proxy", "config", "help", "--color=invalid"},
+		{"proxy", "config", "help", "extra"},
+		{"proxy", "config", "extra"},
+	} {
+		root := &cobra.Command{Use: "golemmus"}
+		root.AddCommand(newProxyCommand())
+		root.SetArgs(args)
+		if err := root.Execute(); err == nil {
+			t.Errorf("proxy config command accepted unexpected arguments %v", args)
+		} else if strings.Contains(strings.Join(args, " "), "color=invalid") && !strings.Contains(err.Error(), "invalid --color value") {
+			t.Errorf("invalid color error = %v", err)
+		}
+	}
+}
+
+func executeProxyConfigHelp(t *testing.T, colorMode string) string {
+	t.Helper()
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newProxyCommand())
+	var output bytes.Buffer
+	root.SetOut(&output)
+	args := []string{"proxy", "config", "help"}
+	if colorMode != "" {
+		args = append(args, "--color="+colorMode)
+	}
+	root.SetArgs(args)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute proxy config help: %v", err)
+	}
+	return output.String()
+}
+
 func TestConfigCommandHelpSubcommandCanBeExecutedDirectly(t *testing.T) {
 	command := newConfigCommand()
 	var output bytes.Buffer

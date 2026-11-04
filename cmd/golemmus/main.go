@@ -200,6 +200,7 @@ func newProxyCommand() *cobra.Command {
 	}
 	command.Flags().StringVarP(&configPath, "config", "c", "", "Path to the proxy configuration file")
 	command.Flags().StringVarP(&listenAddr, "listen", "l", "", "Proxy listen address")
+	command.AddCommand(newProxyConfigCommand())
 	return command
 }
 
