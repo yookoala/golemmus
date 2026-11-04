@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yookoala/golemmus/pkg/provider"
 )
 
 func TestLoadBackupPolicyDefaultsAndValidation(t *testing.T) {
@@ -312,3 +314,117 @@ func TestLoadRejectsLegacyCompactionRulesPath(t *testing.T) {
 		t.Fatalf("Load error = %v, want legacy rules migration error", err)
 	}
 }
+
+func TestInMemoryYAMLMutationHelpersPreserveCommentsAndValidate(t *testing.T) {
+	const initial = `# root comment
+default_provider: old # keep this comment
+providers:
+  old:
+    type: ollama
+  local:
+    type: stale # preserve provider field comment
+    vendor_option: keep
+database:
+  backup_interval: 24h
+  backup_keep: 7
+session:
+  retention: 30d
+  compaction:
+    auto: true
+    threshold: 80%
+    refresh_turns: 5
+  rules:
+    - match: "old-*"
+      compaction:
+        auto: false
+`
+
+	data, err := UpsertProviderBytes([]byte(initial), "local", provider.ProviderConfig{
+		Name: "Local models", Type: "ollama", BaseURL: "http://localhost:11434", APIKey: "token",
+		Model: "qwen", Models: []string{"qwen", "llama"}, ModelSelfManagement: true,
+	})
+	if err != nil {
+		t.Fatalf("upsert provider: %v", err)
+	}
+	for _, want := range []string{
+		"# root comment", "# keep this comment", "# preserve provider field comment", "vendor_option: keep", "name: Local models", "models:", "- qwen", "model_self_management: true",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("upserted YAML missing %q:\n%s", want, data)
+		}
+	}
+	data, err = UpdateTopLevelBytes(data, "local", "https://proxy.example", "proxy-key", "127.0.0.1:8090")
+	if err != nil {
+		t.Fatalf("update top-level settings: %v", err)
+	}
+	keep := 3
+	data, err = UpdateDatabaseBytes(data, "6h", &keep)
+	if err != nil {
+		t.Fatalf("update database settings: %v", err)
+	}
+	auto, refresh := false, 9
+	data, err = UpdateSessionCompactionBytes(data, "14d", &auto, "12k", &refresh)
+	if err != nil {
+		t.Fatalf("update session settings: %v", err)
+	}
+	data, err = AddSessionRuleBytes(data, SessionRuleInput{
+		Match: []CompactionMatch{{ID: "gpt-*", Provider: "remote", ProviderType: "openai"}},
+		Auto:  boolPointer(true), Threshold: "16k",
+	})
+	if err != nil {
+		t.Fatalf("add Scheme B session rule: %v", err)
+	}
+	data, err = AddSessionRuleBytes(data, SessionRuleInput{
+		Match: []CompactionMatch{{ID: "qwen-*"}}, Threshold: "70%",
+	})
+	if err != nil {
+		t.Fatalf("add Scheme A session rule: %v", err)
+	}
+	data, err = RemoveSessionRuleBytes(data, 0)
+	if err != nil {
+		t.Fatalf("remove session rule: %v", err)
+	}
+	data, err = RemoveProviderBytes(data, "old")
+	if err != nil {
+		t.Fatalf("remove provider: %v", err)
+	}
+	parsed, err := ParseBytes(data)
+	if err != nil {
+		t.Fatalf("parse mutated YAML: %v\n%s", err, data)
+	}
+	if parsed.DefaultProvider != "local" || parsed.ProxyURL != "https://proxy.example" || parsed.APIKey != "proxy-key" || parsed.Listen != "127.0.0.1:8090" {
+		t.Fatalf("top-level settings = %+v", parsed)
+	}
+	providerConfig, ok := parsed.Providers["local"]
+	if !ok || providerConfig.Name != "Local models" || len(providerConfig.Models) != 2 || !providerConfig.ModelSelfManagement {
+		t.Fatalf("provider config = %+v, exists %t", providerConfig, ok)
+	}
+	if _, ok := parsed.Providers["old"]; ok {
+		t.Fatal("removed provider remains")
+	}
+	if parsed.Database.BackupInterval != "6h" || parsed.Database.BackupKeep == nil || *parsed.Database.BackupKeep != 3 {
+		t.Fatalf("database settings = %+v", parsed.Database)
+	}
+	if parsed.Session.Retention != "14d" || parsed.Session.Compaction.Auto == nil || *parsed.Session.Compaction.Auto || parsed.Session.Compaction.RefreshTurns != 9 || len(parsed.Session.Rules) != 2 {
+		t.Fatalf("session settings = %+v", parsed.Session)
+	}
+	policy, err := parsed.SessionPolicy()
+	if err != nil || len(policy.Compaction.Rules) != 2 || policy.Compaction.Rules[0].Match[0].Provider != "remote" {
+		t.Fatalf("session policy = %+v, err %v", policy, err)
+	}
+	if !strings.Contains(string(data), "# root comment") || !strings.Contains(string(data), "# keep this comment") {
+		t.Fatalf("mutations discarded comments:\n%s", data)
+	}
+
+	if _, err := UpdateDatabaseBytes(data, "not-a-duration", &keep); err == nil {
+		t.Fatal("UpdateDatabaseBytes accepted an invalid backup interval")
+	}
+	if _, err := UpdateSessionCompactionBytes(data, "30d", nil, "101%", nil); err == nil {
+		t.Fatal("UpdateSessionCompactionBytes accepted an invalid threshold")
+	}
+	if _, err := RemoveSessionRuleBytes(data, 99); err == nil {
+		t.Fatal("RemoveSessionRuleBytes accepted an out-of-range index")
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
