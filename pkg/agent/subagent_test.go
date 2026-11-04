@@ -427,6 +427,10 @@ func runSubagentModeTest(t *testing.T, background, detach bool) {
 		if parentGenerations.Load() != 1 {
 			t.Fatalf("parent performed extra generation before child completion: %d", parentGenerations.Load())
 		}
+		lastMsg, err := root.Peek()
+		if err != nil || lastMsg.Role != llms.ChatMessageTypeAI {
+			t.Fatalf("expected parent history to end on synthetic AI message after hard yield, got %+v (err=%v)", lastMsg, err)
+		}
 	} else {
 		select {
 		case event := <-events:

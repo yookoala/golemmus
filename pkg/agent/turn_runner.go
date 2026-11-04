@@ -367,6 +367,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			return failedTurn(detail, "generation_failed", TurnPhaseFailed)
 		}
 		if allBackgroundedSubagentCalls && !failedTools {
+			r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, "[Subagent running in background; waiting for completion notification.]"))
 			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 			return outcome
 		}
