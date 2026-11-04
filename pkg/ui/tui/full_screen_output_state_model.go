@@ -74,6 +74,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.RestoreHandoff != nil {
 			m.GlobalState.completeSessionRestore(&sessionUpdate, func() {
 				m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
+				m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 				m.bindActiveConversation()
 				m.HelpVisible = false
 				m.peekActive = false

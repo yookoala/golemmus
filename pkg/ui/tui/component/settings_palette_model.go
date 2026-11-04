@@ -98,15 +98,13 @@ func renderSettingsPaletteRow(item SettingsPaletteItem, width int, selected bool
 		foreground = lipgloss.Color("#0F172A")
 		valueForeground = foreground
 	}
-	value := ansi.Truncate(item.Value, width, "")
-	labelWidth := max(0, width-ansi.StringWidth(value)-1)
-	label := ansi.Truncate(item.Label, labelWidth, "")
-	padding := max(1, width-ansi.StringWidth(label)-ansi.StringWidth(value))
-	content := label + strings.Repeat(" ", padding) + lipgloss.NewStyle().Foreground(valueForeground).Render(value)
-	content = ansi.Truncate(content, width, "")
-	style := lipgloss.NewStyle().Width(width).Background(background).Foreground(foreground)
-	if selected {
-		style = style.Bold(true)
-	}
-	return style.Render(content)
+	labelWidth := min(17, width/2)
+	valueWidth := max(0, width-labelWidth)
+	label := ansi.Truncate(item.Label, max(0, labelWidth-1), "")
+	labelSegment := label + strings.Repeat(" ", max(0, labelWidth-ansi.StringWidth(label)))
+	value := ansi.Truncate(item.Value, valueWidth, "")
+	valueSegment := value + strings.Repeat(" ", max(0, valueWidth-ansi.StringWidth(value)))
+	labelStyle := lipgloss.NewStyle().Background(background).Foreground(foreground).Bold(selected)
+	valueStyle := lipgloss.NewStyle().Background(background).Foreground(valueForeground).Bold(selected)
+	return labelStyle.Render(labelSegment) + valueStyle.Render(valueSegment)
 }
