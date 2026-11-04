@@ -599,8 +599,11 @@ func runConfigWizardWithIO(configPath string, in io.Reader, out, errOut io.Write
 			fmt.Fprintln(uiOut, wizardStyle("--- CURRENT CONFIGURATION ---", "\x1b[1;36m", colorize))
 			writeConfigYAML(uiOut, data, colorize)
 			continue
-		case "9", "exit", "quit":
+		case "9", "save", "exit", "quit":
 			return finishConfigWizard(configPath, mode, data, uiOut, out, colorize)
+		case "0", "abort", "discard":
+			fmt.Fprintln(uiOut, wizardStyle("[Canceled] Exited without saving changes.", "\x1b[1;33m", colorize))
+			return nil
 		default:
 			fmt.Fprintf(uiOut, "%s\n", wizardStyle("[Error] Choose an action from the menu.", "\x1b[31m", colorize))
 			continue
@@ -613,12 +616,6 @@ func runConfigWizardWithIO(configPath string, in io.Reader, out, errOut io.Write
 			continue
 		}
 		data = updated
-		if mode != configModeReadOnlyStdout {
-			if err := os.WriteFile(configPath, data, 0644); err != nil {
-				return fmt.Errorf("save config: %w", err)
-			}
-			mode = configModeEditWritable
-		}
 		fmt.Fprintln(uiOut, wizardStyle("[Success] Configuration updated.", "\x1b[1;32m", colorize))
 	}
 }
@@ -715,6 +712,7 @@ func printWizardMenu(out io.Writer, mode configTargetMode, colorize bool) {
 	} else {
 		fmt.Fprintf(out, "%s Save & Exit\n", wizardStyle("9.", "\x1b[1;33m", colorize))
 	}
+	fmt.Fprintf(out, "%s Exit without Saving\n", wizardStyle("0.", "\x1b[1;33m", colorize))
 }
 
 func wizardStyle(text, code string, enabled bool) string {
