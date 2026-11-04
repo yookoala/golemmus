@@ -14,6 +14,8 @@ const (
 	SettingKeySidebarVisible  = "sidebar_visible"
 	SettingKeyTokenPeek       = "token_peek_visible"
 	SettingKeyMouseMode       = "mouse_mode"
+
+	settingsPaletteHorizontalPadding = 2
 )
 
 type SettingsPaletteItem struct {
@@ -36,7 +38,7 @@ type SettingsPaletteModel struct {
 }
 
 func NewSettingsPaletteModel(items []SettingsPaletteItem) SettingsPaletteModel {
-	return SettingsPaletteModel{Items: items, Width: 50, Height: len(items) + 2}
+	return SettingsPaletteModel{Items: items, Width: 52, Height: len(items) + 2}
 }
 
 func (m SettingsPaletteModel) Update(msg tea.Msg) (SettingsPaletteModel, tea.Cmd) {
@@ -70,14 +72,14 @@ func (m SettingsPaletteModel) View() string {
 	}
 	width := m.Width
 	if width <= 0 {
-		width = 50
+		width = 52
 	}
 
 	rowWidth := width
 	pad := ""
-	if width >= 3 {
-		rowWidth = width - 2
-		pad = lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(" ")
+	if width >= settingsPaletteHorizontalPadding*2+1 {
+		rowWidth = width - settingsPaletteHorizontalPadding*2
+		pad = lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", settingsPaletteHorizontalPadding))
 	}
 
 	visibleItems := len(m.Items)
