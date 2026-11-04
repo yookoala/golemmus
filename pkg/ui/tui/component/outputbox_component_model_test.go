@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
@@ -336,5 +338,51 @@ func TestOutputBoxWrapsLongANSIStyledOutput(t *testing.T) {
 	visibleOutput := strings.ReplaceAll(ansi.Strip(model.Viewport.View()), "\n", "")
 	if !strings.Contains(visibleOutput, "abcdefghijklmnopq") {
 		t.Fatalf("expected wrapped viewport to retain output, got %q", model.Viewport.View())
+	}
+}
+
+func TestOutputBoxPreservesReasoningANSIFormattingWhenScrolledPastBlockStart(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	model := NewOutputBoxModel()
+	model.SetSize(20, 4)
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1",
+		Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning,
+		Content: "line one of thinking\nline two of thinking\nline three of thinking\nline four of thinking",
+	})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateSucceeded})
+
+	var reasoningID string
+	for _, item := range model.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindReasoning {
+			reasoningID = string(item.ID)
+			break
+		}
+	}
+	span := model.ItemRows[reasoningID]
+	model.Viewport.SetYOffset(span.Start + 2)
+
+	viewportLines := strings.Split(model.Viewport.View(), "\n")
+	if strings.Contains(ansi.Strip(model.Viewport.View()), "Thinking:") {
+		t.Fatalf("expected block start to be scrolled out of viewport, got %q", model.Viewport.View())
+	}
+	for index, line := range viewportLines {
+		if strings.TrimSpace(ansi.Strip(line)) == "" {
+			continue
+		}
+		if !strings.Contains(line, "\x1b[38;5;245m") || !strings.HasSuffix(strings.TrimRight(line, " "), "\x1b[0m") {
+			t.Fatalf("scrolled viewport line %d lost reasoning ANSI formatting: %q", index, line)
+		}
+	}
+	panelView := model.View()
+	if strings.Count(panelView, "\x1b[38;5;245m") < len(viewportLines) {
+		t.Fatalf("expected OutputBox.View() to preserve grey SGR on every visible scrolled line, got %q", panelView)
 	}
 }

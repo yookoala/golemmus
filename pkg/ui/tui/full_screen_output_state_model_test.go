@@ -399,3 +399,32 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 		t.Fatalf("continued stream was lost after selection return: token=%q output=%q", returned.LatestToken, returned.OutputBox.Content)
 	}
 }
+
+func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockStart(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth = 24
+	model.ViewHeight = 4
+	model.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1",
+		Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning,
+		Content: "first thinking row\nsecond thinking row\nthird thinking row\nfourth thinking row",
+	})
+	model.resize(model.ViewWidth, model.ViewHeight)
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	full.OutputBox.Viewport.SetYOffset(2)
+
+	viewLines := strings.Split(full.View(), "\n")
+	contentLines := viewLines[:len(viewLines)-1]
+	if strings.Contains(ansi.Strip(strings.Join(contentLines, "\n")), "Thinking:") {
+		t.Fatalf("expected Thinking: prefix to be scrolled above view, got %q", contentLines)
+	}
+	for row, line := range contentLines {
+		if strings.TrimSpace(ansi.Strip(line)) == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "\x1b[38;5;245m") || !strings.HasSuffix(line, "\x1b[0m") {
+			t.Fatalf("full-screen row %d lost reasoning ANSI formatting: %q", row, line)
+		}
+	}
+}
