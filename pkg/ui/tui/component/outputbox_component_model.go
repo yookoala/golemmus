@@ -5,7 +5,6 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
@@ -133,7 +132,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 }
 
 func (m *OutputBoxCompModel) setViewportContent() {
-	m.Viewport.SetContent(ansi.Wrap(m.Content, max(1, m.Viewport.Width), " "))
+	m.Viewport.SetContent(m.Content)
 }
 
 func (m *OutputBoxCompModel) Refresh() {

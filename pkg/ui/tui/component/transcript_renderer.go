@@ -86,7 +86,7 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 				if selected {
 					text = "* " + text
 				}
-				wrapped := ansi.Wrap(text, width, " ")
+				wrapped := sealANSILines(ansi.Wrap(text, width, " "))
 				entry = transcriptRenderCacheEntry{
 					key:      key,
 					wrapped:  wrapped,
@@ -233,4 +233,54 @@ func safeTranscriptText(text string) string {
 		safe.WriteRune(character)
 	}
 	return safe.String()
+}
+
+func sealANSILines(wrapped string) string {
+	if !strings.Contains(wrapped, "\x1b[") || !strings.Contains(wrapped, "\n") {
+		return wrapped
+	}
+	lines := strings.Split(wrapped, "\n")
+	active := ""
+	for index, line := range lines {
+		lineStartActive := active
+		active = advanceANSIState(active, line)
+		if ansi.Strip(line) == "" {
+			lines[index] = ""
+			continue
+		}
+		if lineStartActive != "" && !strings.HasPrefix(line, "\x1b[0m") && !strings.HasPrefix(line, "\x1b[m") && !strings.HasPrefix(line, lineStartActive) {
+			line = lineStartActive + line
+		}
+		if active != "" && !strings.HasSuffix(line, "\x1b[0m") && !strings.HasSuffix(line, "\x1b[m") {
+			line += "\x1b[0m"
+		}
+		lines[index] = line
+	}
+	return strings.Join(lines, "\n")
+}
+
+func advanceANSIState(active, line string) string {
+	for index := 0; index < len(line); {
+		escapeIndex := strings.Index(line[index:], "\x1b[")
+		if escapeIndex < 0 {
+			break
+		}
+		start := index + escapeIndex
+		end := start + 2
+		for end < len(line) && ((line[end] >= '0' && line[end] <= '9') || line[end] == ';') {
+			end++
+		}
+		if end < len(line) && line[end] == 'm' {
+			seq := line[start : end+1]
+			if seq == "\x1b[0m" || seq == "\x1b[m" {
+				active = ""
+			} else {
+				active += seq
+			}
+			index = end + 1
+			continue
+		}
+		index = start + 2
+	}
+	return active
 }

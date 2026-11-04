@@ -434,3 +434,89 @@ func TestTranscriptRenderCacheMatchesUncachedOutputAfterUpdates(t *testing.T) {
 	snapshot.Items[3].Tool.Intent = "Updated read intent"
 	check(snapshot, 17, "tool", map[string]bool{"tool": true}, map[string]bool{"reasoning": true})
 }
+
+func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *testing.T) {
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("reasoning", "turn-1", "generation-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("reasoning", "first thinking line wraps\n\nsecond paragraph also wraps"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishGeneration("turn-1", "generation-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{"path":"a.txt"}`, "Read a very long file path that wraps across lines"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishTool("tool", "ok", "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AddNoticeWithState("error", "turn-1", "failure notice that wraps across multiple lines", transcript.StateFailed); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderTranscript(model.Snapshot(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(rendered.Content, "\n")
+
+	reasoningSpan := rendered.ItemRows["reasoning"]
+	if reasoningSpan.End-reasoningSpan.Start < 5 {
+		t.Fatalf("expected reasoning to span at least 5 rows, got %+v", reasoningSpan)
+	}
+	for row := reasoningSpan.Start; row < reasoningSpan.End; row++ {
+		line := lines[row]
+		if ansi.Strip(line) == "" {
+			if line != "" {
+				t.Fatalf("expected blank line within reasoning to have no ANSI codes, got %q", line)
+			}
+			continue
+		}
+		if !strings.Contains(line, "\x1b[38;5;245m") || !strings.HasSuffix(line, "\x1b[0m") {
+			t.Fatalf("reasoning row %d lacks self-contained grey SGR formatting: %q", row, line)
+		}
+	}
+
+	toolSpan := rendered.ItemRows["tool"]
+	if toolSpan.End-toolSpan.Start < 2 {
+		t.Fatalf("expected tool summary to wrap across multiple rows, got %+v", toolSpan)
+	}
+	for row := toolSpan.Start; row < toolSpan.End; row++ {
+		line := lines[row]
+		if !strings.HasPrefix(line, "\x1b[32m") || !strings.HasSuffix(line, "\x1b[0m") {
+			t.Fatalf("tool row %d lacks self-contained green SGR formatting: %q", row, line)
+		}
+	}
+
+	errorSpan := rendered.ItemRows["error"]
+	if errorSpan.End-errorSpan.Start < 2 {
+		t.Fatalf("expected error notice to wrap across multiple rows, got %+v", errorSpan)
+	}
+	for row := errorSpan.Start; row < errorSpan.End; row++ {
+		line := lines[row]
+		if !strings.HasPrefix(line, "\x1b[31m") || !strings.HasSuffix(line, "\x1b[0m") {
+			t.Fatalf("error row %d lacks self-contained red SGR formatting: %q", row, line)
+		}
+	}
+
+	narrow, err := RenderTranscript(model.Snapshot(), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrowLines := strings.Split(narrow.Content, "\n")
+	narrowReasoning := narrow.ItemRows["reasoning"]
+	if !strings.HasPrefix(narrowLines[narrowReasoning.Start], "\x1b[37m") || !strings.HasSuffix(narrowLines[narrowReasoning.Start], "\x1b[0m") {
+		t.Fatalf("expected narrow wrapped Thinking prefix row to seal \\x1b[37m: %q", narrowLines[narrowReasoning.Start])
+	}
+	if !strings.HasPrefix(narrowLines[narrowReasoning.End-1], "\x1b[38;5;245m") || !strings.HasSuffix(narrowLines[narrowReasoning.End-1], "\x1b[0m") {
+		t.Fatalf("expected narrow wrapped reasoning body row to seal \\x1b[38;5;245m: %q", narrowLines[narrowReasoning.End-1])
+	}
+}
