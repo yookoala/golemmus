@@ -179,7 +179,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		runtime := g.ensureRuntime()
 		runtime.activityTickScheduled = false
 		effect.Handled = true
-		if g.Receiving {
+		if g.hasReceivingActivity() {
 			effect.ActivityTick = true
 			effect.Command = g.ensureActivityTick()
 		}
@@ -272,8 +272,62 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
-		if msg.event.Kind == agent.EventKindSubagent || msg.event.SubagentID != "" {
-			effect.Command = g.waitForNextEvent(msg.events)
+		if msg.event.Kind == agent.EventKindSubagent && msg.event.Subagent != nil {
+			if subagent := msg.event.Subagent; subagent.SubagentID != "" {
+				tab, _ := g.ensureSubagentTab(subagent.SubagentID)
+				tab.ParentID = subagent.ParentID
+				tab.Name = subagent.Name
+				if tab.Name == "" {
+					tab.Name = "subagent"
+				}
+				tab.ProviderName = subagent.ProviderName
+				tab.ModelID = subagent.ModelID
+				tab.Status = subagent.Status
+				tab.Receiving = subagent.Status == agent.SubagentStatusRunning || subagent.Status == agent.SubagentStatusWaitingForSubagent
+				switch subagent.Status {
+				case agent.SubagentStatusWaitingForSubagent:
+					tab.TurnPhase = agent.TurnPhaseWaitingForSubagent
+				case agent.SubagentStatusSucceeded:
+					tab.TurnPhase = agent.TurnPhaseCompleted
+				case agent.SubagentStatusCanceled:
+					tab.TurnPhase = agent.TurnPhaseCanceled
+				case agent.SubagentStatusFailed:
+					tab.TurnPhase = agent.TurnPhaseFailed
+				}
+				if subagent.Result != nil && subagent.Result.Error != "" {
+					tab.Error = subagent.Result.Error
+				}
+			}
+			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
+			return effect
+		}
+		if msg.event.SubagentID != "" {
+			tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
+			tab.TurnPhase = msg.event.Phase
+			tab.TurnDetail = msg.event.Detail
+			streamingToken := (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != ""
+			if streamingToken {
+				tab.LatestToken = msg.event.Content
+			}
+			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
+				tab.LastActivity = msg.event.OccurredAt
+			}
+			switch msg.event.Phase {
+			case agent.TurnPhaseCompleted, agent.TurnPhaseFailed, agent.TurnPhaseCanceled:
+				tab.Receiving = false
+			default:
+				tab.Receiving = true
+			}
+			if err := tab.Conversation.AppendEvent(msg.event); err != nil {
+				tab.Conversation.AppendErrorForTurn(msg.event.TurnID, err)
+			}
+			if g.ActiveTabID == tab.ID {
+				effect.RefreshConversation = true
+				if streamingToken {
+					effect.TokenPeek = msg.event.Content
+				}
+			}
+			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
 			return effect
 		}
 		if msg.event.SubagentID == "" && (msg.event.Kind == "" || msg.event.Kind == agent.EventKindTurn) && !msg.event.End && !g.Receiving {
@@ -404,6 +458,8 @@ func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView 
 		g.Session = effect.RestoredSession
 		g.Conversation = effect.RestoredConversation
 		g.TurnState = TurnState{}
+		g.Subagents = nil
+		g.ActiveTabID = ""
 		g.LatestToken = ""
 		g.PromptDraft = ""
 		g.SessionError = ""
@@ -534,7 +590,7 @@ func (g *GlobalState) waitForNextEvent(events <-chan *agent.Event) tea.Cmd {
 }
 
 func (g *GlobalState) ensureActivityTick() tea.Cmd {
-	if !g.Receiving {
+	if !g.hasReceivingActivity() {
 		return nil
 	}
 	runtime := g.ensureRuntime()
@@ -543,6 +599,18 @@ func (g *GlobalState) ensureActivityTick() tea.Cmd {
 	}
 	runtime.activityTickScheduled = true
 	return activityTick()
+}
+
+func (g *GlobalState) hasReceivingActivity() bool {
+	if g.Receiving {
+		return true
+	}
+	for _, tab := range g.Subagents {
+		if tab != nil && tab.Receiving {
+			return true
+		}
+	}
+	return false
 }
 
 func sessionHeartbeat() tea.Cmd {

@@ -21,6 +21,7 @@ type SidebarCompModel struct {
 	Provider         string
 	Model            string
 	APIStatus        string
+	SubagentSummary  string
 	Active           bool
 	MouseMode        bool
 	TokenPeekVisible bool
@@ -41,6 +42,10 @@ func (m *SidebarCompModel) AdvanceSpinner() {
 func (m *SidebarCompModel) SetTokenPeek(token string) {
 	peek := FormatTokenPeek(token)
 	if peek == "" {
+		m.peekToken = ""
+		return
+	}
+	if peek == m.peekToken {
 		return
 	}
 	m.peekToken = peek
@@ -54,6 +59,7 @@ func NewSidebarModel() SidebarCompModel {
 		Provider:         "-",
 		Model:            "-",
 		APIStatus:        "-",
+		SubagentSummary:  "-",
 		TokenPeekVisible: true,
 		spinner:          spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(spinnerStyle)),
 	}
@@ -89,6 +95,9 @@ func (m SidebarCompModel) View() string {
 		"",
 		sidebarLabel.Render("API"),
 		m.APIStatus,
+		"",
+		sidebarLabel.Render("SUBAGENTS"),
+		m.SubagentSummary,
 	)
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
 }

@@ -32,13 +32,14 @@ import (
 )
 
 type testAgentClient struct {
-	requests   []*agent.Request
-	events     []*agent.Event
-	sendErr    error
-	terminated int
-	subscribed int
-	canceled   int
-	background int
+	requests         []*agent.Request
+	events           []*agent.Event
+	sendErr          error
+	terminated       int
+	subscribed       int
+	canceled         int
+	background       int
+	backgroundResult bool
 }
 
 func (a *testAgentClient) Send(request *agent.Request) error {
@@ -61,7 +62,7 @@ func (a *testAgentClient) Terminate() {
 
 func (a *testAgentClient) BackgroundSubagents() bool {
 	a.background++
-	return true
+	return a.backgroundResult
 }
 
 type alternateTestState struct {
@@ -144,37 +145,142 @@ func TestBasicStateModel_Update(t *testing.T) {
 	}
 }
 
-func TestGlobalStateIgnoresSubagentEventsAndContinuesReading(t *testing.T) {
-	for _, event := range []*agent.Event{
-		{Kind: agent.EventKindSubagent, Content: "subagent lifecycle"},
-		{SubagentID: "child-1", Content: "subagent output"},
-	} {
-		state := GlobalState{
-			Conversation: component.NewConversationModel(),
-			TurnState:    TurnState{TurnPhase: agent.TurnPhaseStreamingText},
-			LatestToken:  "primary token",
-		}
-		before := state.Conversation.Transcript.Snapshot()
-		events := make(chan *agent.Event, 1)
-		next := &agent.Event{Kind: agent.EventKindTurn, Content: "next primary event"}
-		events <- next
-		effect := state.Update(agentEventMsg{event: event, events: events})
-		if !effect.Handled || effect.RefreshConversation || effect.TokenPeek != "" {
-			t.Fatalf("subagent event effect = %+v, want handled without transcript refresh", effect)
-		}
-		if state.TurnPhase != agent.TurnPhaseStreamingText || state.LatestToken != "primary token" {
-			t.Fatalf("subagent event changed primary turn state: phase=%q token=%q", state.TurnPhase, state.LatestToken)
-		}
-		if got := state.Conversation.Transcript.Snapshot(); !reflect.DeepEqual(got, before) {
-			t.Fatalf("subagent event changed primary transcript: got %+v, want %+v", got, before)
-		}
-		if effect.Command == nil {
-			t.Fatal("subagent event did not schedule the next event read")
-		}
-		message, ok := effect.Command().(agentEventMsg)
-		if !ok || message.event != next {
-			t.Fatalf("next event command = %#v, want scheduled read of next event", message)
-		}
+func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	primary := model.Conversation
+	primary.AppendUserMessage("primary transcript")
+	model.Agent = nil // ctrl+b should navigate tabs rather than detach a foreground subagent.
+
+	updated, activityCommand := model.Update(agentEventMsg{event: &agent.Event{
+		Kind:       agent.EventKindSubagent,
+		SubagentID: "child-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "child-1", ParentID: "parent-1", Name: "researcher",
+			ProviderName: "provider-child", ModelID: "model-child", Status: agent.SubagentStatusRunning,
+		},
+	}})
+	model = updated.(BasicStateModel)
+	if len(model.Subagents) != 1 {
+		t.Fatalf("subagent tabs = %d, want one", len(model.Subagents))
+	}
+	child := model.Subagents[0]
+	if child.Name != "researcher" || child.ParentID != "parent-1" || !child.Receiving {
+		t.Fatalf("subagent lifecycle state = %+v", child)
+	}
+	if activityCommand == nil {
+		t.Fatal("running subagent did not schedule an activity tick")
+	}
+	updated, nextActivityCommand := model.Update(activityTickMsg(time.Now()))
+	model = updated.(BasicStateModel)
+	if nextActivityCommand == nil {
+		t.Fatal("activity tick stopped while the subagent was still receiving")
+	}
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseStreamingReasoning
+	model.LatestToken = "primary token"
+	primaryTurn, primaryToken := model.TurnState, model.LatestToken
+
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn",
+		Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "child response",
+	}})
+	model = updated.(BasicStateModel)
+	if got := primary.Transcript.Snapshot().Items; len(got) != 1 || got[0].Text != "primary transcript" {
+		t.Fatalf("primary transcript received subagent content: %+v", got)
+	}
+	if got := child.Conversation.Transcript.Snapshot().Items; len(got) != 1 || got[0].Text != "child response" {
+		t.Fatalf("subagent transcript = %+v, want child response only", got)
+	}
+	if model.TurnState != primaryTurn || model.LatestToken != primaryToken {
+		t.Fatalf("child turn changed primary state: turn=%+v token=%q", model.TurnState, model.LatestToken)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	model = updated.(BasicStateModel)
+	if model.ActiveTabID != child.ID || model.OutputBox.Conversation != child.Conversation {
+		t.Fatalf("next tab = %q, conversation bound to child: %t", model.ActiveTabID, model.OutputBox.Conversation == child.Conversation)
+	}
+	view := model.View()
+	if !strings.Contains(view, "[#1 researcher") || !strings.Contains(view, "SUBAGENTS") || !strings.Contains(view, "1 running") {
+		t.Fatalf("subagent tab/sidebar summary missing from view: %q", view)
+	}
+	if model.Sidebar.AgentName != "researcher" || model.Sidebar.Provider != "provider-child" || model.Sidebar.Model != "model-child" {
+		t.Fatalf("sidebar does not describe selected subagent: %+v", model.Sidebar)
+	}
+
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn",
+		Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: " continued",
+	}})
+	model = updated.(BasicStateModel)
+	if !strings.Contains(model.OutputBox.Content, "child response") || !strings.Contains(model.OutputBox.Content, "continued") {
+		t.Fatalf("active subagent transcript not refreshed: %q", model.OutputBox.Content)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	model = updated.(BasicStateModel)
+	if model.ActiveTabID != "" || model.OutputBox.Conversation != primary {
+		t.Fatalf("previous tab did not return to primary: active=%q primary-bound=%t", model.ActiveTabID, model.OutputBox.Conversation == primary)
+	}
+	if strings.Contains(model.OutputBox.Content, "child response") || !strings.Contains(model.OutputBox.Content, "primary transcript") {
+		t.Fatalf("primary output mixed in child transcript: %q", model.OutputBox.Content)
+	}
+	model.MouseMode = true
+	updated, _ = model.Update(tea.MouseMsg{X: 10, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.ActiveTabID != child.ID || model.OutputBox.Conversation != child.Conversation {
+		t.Fatalf("tab-bar click did not select subagent: active=%q", model.ActiveTabID)
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent,
+		Subagent: &agent.SubagentEvent{
+			SubagentID: child.ID, Name: child.Name, Status: agent.SubagentStatusWaitingForSubagent,
+		},
+	}})
+	model = updated.(BasicStateModel)
+	if !child.Receiving || child.TurnPhase != agent.TurnPhaseWaitingForSubagent || model.Sidebar.Status != "Waiting for subagent" {
+		t.Fatalf("waiting subagent state = receiving:%t phase:%q sidebar:%q", child.Receiving, child.TurnPhase, model.Sidebar.Status)
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent,
+		Subagent: &agent.SubagentEvent{
+			SubagentID: child.ID, Name: child.Name, Status: agent.SubagentStatusSucceeded,
+		},
+	}})
+	model = updated.(BasicStateModel)
+	if child.Receiving || child.TurnPhase != agent.TurnPhaseCompleted {
+		t.Fatalf("successful subagent terminal state = receiving:%t phase:%q", child.Receiving, child.TurnPhase)
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent,
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "child-2", Name: "reviewer", Status: agent.SubagentStatusFailed,
+			Result: &agent.SubagentResult{Error: "provider failed"},
+		},
+	}})
+	model = updated.(BasicStateModel)
+	if len(model.Subagents) != 2 || model.Subagents[1].Error != "provider failed" || model.Subagents[1].TurnPhase != agent.TurnPhaseFailed {
+		t.Fatalf("failed subagent state = %+v", model.Subagents)
+	}
+	if model.Sidebar.SubagentSummary != "1 done · 1 failed" {
+		t.Fatalf("terminal subagent summary = %q", model.Sidebar.SubagentSummary)
+	}
+}
+
+func TestBasicStateModelIgnoresClicksOutsideVisibleTabBar(t *testing.T) {
+	model := NewBasicStateModel()
+	model.MouseMode = true
+	model.OutputBox.SetSize(20, 10)
+	model.Subagents = []*SubagentTabState{
+		{ID: "child-1", Name: "one"},
+		{ID: "child-2", Name: "two"},
+	}
+	updated, _ := model.Update(tea.MouseMsg{X: 30, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.ActiveTabID != "" {
+		t.Fatalf("click outside visible tab bar selected hidden tab %q", model.ActiveTabID)
 	}
 }
 
@@ -1420,6 +1526,7 @@ func TestBasicStateModelRoutesCommandsWhileReceiving(t *testing.T) {
 
 func TestBasicStateModelBackgroundsSubagentsWithCtrlBWhileReceiving(t *testing.T) {
 	client := &testAgentClient{}
+	client.backgroundResult = true
 	model := NewBasicStateModel()
 	model.Agent = client
 	model.Receiving = true
@@ -1430,6 +1537,24 @@ func TestBasicStateModelBackgroundsSubagentsWithCtrlBWhileReceiving(t *testing.T
 	}
 	if !updated.(BasicStateModel).Receiving {
 		t.Fatal("backgrounding subagents should not directly alter the active turn state")
+	}
+}
+
+func TestBasicStateModelCtrlBCyclesWhenBackgroundingIsDeclined(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Receiving = true
+	child := &SubagentTabState{ID: "child-1", Conversation: component.NewConversationModel()}
+	model.Subagents = []*SubagentTabState{child}
+	model.ActiveTabID = child.ID
+	model.OutputBox.Conversation = child.Conversation
+	model.OutputBox.Transcript = child.Conversation.Transcript
+
+	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	model = updated.(BasicStateModel)
+	if command != nil || client.background != 1 || model.ActiveTabID != "" || model.OutputBox.Conversation != model.Conversation {
+		t.Fatalf("ctrl+b fallback: calls=%d active=%q primary-bound=%t command=%t", client.background, model.ActiveTabID, model.OutputBox.Conversation == model.Conversation, command != nil)
 	}
 }
 
@@ -1829,6 +1954,8 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 	model.StopConfirmationUntil = time.Now().Add(time.Hour)
 	model.PromptHistoryIndex = 1
 	model.PromptHistoryDraft = "stale history draft"
+	model.Subagents = []*SubagentTabState{{ID: "stale-child", Conversation: component.NewConversationModel()}}
+	model.ActiveTabID = "stale-child"
 	model.Initialized = true
 	model.ViewWidth = 100
 	model.ViewHeight = 30
@@ -1839,7 +1966,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 	if err != nil || string(current) != string(target.History) {
 		t.Fatalf("view did not acknowledge target history: %s, %v", current, err)
 	}
-	if model.Session.ID() != target.ID || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
+	if model.Session.ID() != target.ID || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || len(model.Subagents) != 0 || model.ActiveTabID != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
 		t.Fatalf("restore did not install and reset the basic view: %+v", model.GlobalState)
 	}
 	old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)

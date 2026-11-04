@@ -2,11 +2,13 @@ package tui
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -114,15 +116,8 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		Sidebar:            component.NewSidebarModel(),
 		PromptHistoryIndex: -1,
 	}
-	model.Sidebar.MouseMode = global.MouseMode
-	model.Sidebar.TokenPeekVisible = global.TokenPeekVisible
-	model.Sidebar.Provider = global.ProviderName
-	model.Sidebar.Model = global.ModelID
-	if global.AgentName != "" {
-		model.Sidebar.AgentName = global.AgentName
-	}
-	model.Sidebar.SetTokenPeek(global.LatestToken)
-	model.updateTurnStatus(time.Now())
+	model.bindActiveConversation(true)
+	model.syncViewedTab(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
 }
@@ -225,13 +220,19 @@ func (m BasicStateModel) Init() tea.Cmd {
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	previousSubagentCount := len(m.Subagents)
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	if sessionUpdate.Handled {
+		statusTime := time.Now()
 		if sessionUpdate.RestoreHandoff != nil {
 			m.applySessionRestore(&sessionUpdate)
 		}
-		if sessionUpdate.RefreshConversation {
-			m.OutputBox.Refresh()
+		subagentTabsChanged := len(m.Subagents) != previousSubagentCount
+		if sessionUpdate.RefreshConversation || subagentTabsChanged {
+			m.bindActiveConversation(true)
+		}
+		if subagentTabsChanged {
+			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		if _, ok := msg.(component.InputSubmitMsg); ok {
 			m.resetPromptHistoryNavigation()
@@ -241,19 +242,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.Sidebar.MouseMode = m.MouseMode
 		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
-		m.Sidebar.Provider = m.ProviderName
-		m.Sidebar.Model = m.ModelID
-		if m.AgentName != "" {
-			m.Sidebar.AgentName = m.AgentName
-		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
 			m.resize(windowSize.Width, windowSize.Height)
 		}
 		if sessionUpdate.ActivityTick {
+			statusTime = time.Time(msg.(activityTickMsg))
 			m.Sidebar.AdvanceSpinner()
 			m.OutputBox.AdvanceToolSpinner()
-			m.updateTurnStatus(time.Time(msg.(activityTickMsg)))
 		}
 		if sessionUpdate.TokenPeek != "" {
 			m.Sidebar.SetTokenPeek(sessionUpdate.TokenPeek)
@@ -269,21 +265,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		switch msg := msg.(type) {
-		case sessionPersistenceMsg, sessionHeartbeatMsg:
-			m.updateTurnStatus(time.Now())
-		case component.InputSubmitMsg:
-			m.updateTurnStatus(time.Now())
 		case agentEventMsg:
 			if msg.err != nil || (msg.event != nil && msg.event.End) {
 				m.StopConfirmationUntil = time.Time{}
 			}
-			m.updateTurnStatus(time.Now())
 		case agentSendResultMsg:
 			if msg.err != nil {
 				m.StopConfirmationUntil = time.Time{}
 			}
-			m.updateTurnStatus(time.Now())
 		}
+		m.syncViewedTab(statusTime)
 		return m, sessionUpdate.Command
 	}
 	switch msg := msg.(type) {
@@ -313,10 +304,21 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.MouseMode || m.ModelSelectorVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
-		if msg.X < 0 || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= m.OutputBox.Height+2 {
+		tabBarVisible := len(m.Subagents) > 0
+		if tabBarVisible && msg.Y == 0 && msg.Button == tea.MouseButtonLeft {
+			if tabID, ok := m.tabAtX(msg.X); ok && m.SelectTab(tabID) {
+				m.activateCurrentTab()
+			}
 			return m, nil
 		}
-		viewportOriginX, viewportOriginY := 1, 2
+		tabBarOffset := 0
+		if tabBarVisible {
+			tabBarOffset = 1
+		}
+		if msg.X < 0 || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= m.OutputBox.Height+2+tabBarOffset {
+			return m, nil
+		}
+		viewportOriginX, viewportOriginY := 1, 2+tabBarOffset
 		isWheel := tea.MouseEvent(msg).IsWheel()
 		if msg.Button != tea.MouseButtonLeft && !isWheel {
 			return m, nil
@@ -339,9 +341,18 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+b" && m.Receiving {
 			if bg, ok := m.Agent.(interface{ BackgroundSubagents() bool }); ok {
-				bg.BackgroundSubagents()
-				return m, nil
+				if bg.BackgroundSubagents() {
+					return m, nil
+				}
 			}
+		}
+		if msg.String() == "ctrl+n" && m.CycleTab(1) {
+			m.activateCurrentTab()
+			return m, nil
+		}
+		if msg.String() == "ctrl+b" && m.CycleTab(-1) {
+			m.activateCurrentTab()
+			return m, nil
 		}
 		if msg.String() == "ctrl+c" {
 			if m.Receiving {
@@ -443,38 +454,53 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 }
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {
-	m.Sidebar.Active = m.Receiving
-	if warning := persistenceWarningText(m.SessionError); warning != "" {
+	state := m.viewedGlobalState()
+	if state.AgentName == "" {
+		state.AgentName = "default"
+	}
+	if state.ProviderName == "" {
+		state.ProviderName = "-"
+	}
+	if state.ModelID == "" {
+		state.ModelID = "-"
+	}
+	m.Sidebar.AgentName = state.AgentName
+	m.Sidebar.Provider = state.ProviderName
+	m.Sidebar.Model = state.ModelID
+	m.Sidebar.SubagentSummary = m.SubagentSummary()
+	m.Sidebar.SetTokenPeek(state.LatestToken)
+	m.Sidebar.Active = state.Receiving
+	if warning := persistenceWarningText(state.SessionError); warning != "" {
 		m.Sidebar.Status = "Save warning"
 		m.Sidebar.APIStatus = warning
 		return
 	}
-	if m.stopConfirmationActive(now) {
+	if m.ActiveSubagentTab() == nil && m.stopConfirmationActive(now) {
 		m.Sidebar.Status = "Press again to stop the current response"
 		m.Sidebar.APIStatus = "Esc again within 2s"
 		return
 	}
-	if m.Receiving && m.CancelRequested {
+	if state.Receiving && state.CancelRequested {
 		m.Sidebar.Status = "Canceling"
 		m.Sidebar.APIStatus = "Stopping current response"
 		return
 	}
-	if m.SessionError != "" {
+	if state.SessionError != "" {
 		m.Sidebar.Status = "Failed"
-		m.Sidebar.APIStatus = m.SessionError
+		m.Sidebar.APIStatus = state.SessionError
 		return
 	}
 	m.StopConfirmationUntil = time.Time{}
 	elapsed := time.Duration(0)
-	if !m.LastActivity.IsZero() && now.After(m.LastActivity) {
-		elapsed = now.Sub(m.LastActivity).Round(time.Second)
+	if !state.LastActivity.IsZero() && now.After(state.LastActivity) {
+		elapsed = now.Sub(state.LastActivity).Round(time.Second)
 	}
-	if m.TurnPhase == agent.TurnPhaseNoRecentActivity {
+	if state.TurnPhase == agent.TurnPhaseNoRecentActivity {
 		m.Sidebar.Status = "No activity · " + elapsed.String()
 		m.Sidebar.APIStatus = "No activity observed"
 		return
 	}
-	switch m.TurnPhase {
+	switch state.TurnPhase {
 	case agent.TurnPhaseConnecting:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Connecting", "Active · "+elapsed.String()
 	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
@@ -482,9 +508,15 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	case agent.TurnPhaseStreamingToolCall:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Receiving tool call", "Active · "+elapsed.String()
 	case agent.TurnPhaseExecutingTool:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Running "+m.currentToolDetail(), "Active · "+elapsed.String()
+		toolDetail := state.TurnDetail
+		if toolDetail == "" {
+			toolDetail = "tool"
+		}
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Running "+toolDetail, "Active · "+elapsed.String()
 	case agent.TurnPhaseWaitingForModel:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Active · "+elapsed.String()
+	case agent.TurnPhaseWaitingForSubagent:
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for subagent", "Active · "+elapsed.String()
 	case agent.TurnPhaseCheckingProvider:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Checking provider"
 	case agent.TurnPhaseProviderReachable:
@@ -492,7 +524,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	case agent.TurnPhaseProviderUnavailable:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable"
 	case agent.TurnPhaseCompacting:
-		if m.TurnDetail == string(session.CompactionStagePriorContext) {
+		if state.TurnDetail == string(session.CompactionStagePriorContext) {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting prior context", "Active · "+elapsed.String()
 		} else {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting recent work", "Active · "+elapsed.String()
@@ -506,7 +538,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	case agent.TurnPhaseFailed:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Failed", "Request failed"
 	default:
-		if m.Receiving {
+		if state.Receiving {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Active · "+elapsed.String()
 		} else {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
@@ -514,15 +546,118 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	}
 }
 
-func (m BasicStateModel) stopConfirmationActive(now time.Time) bool {
-	return !m.StopConfirmationUntil.IsZero() && now.Before(m.StopConfirmationUntil)
+func (m BasicStateModel) viewedGlobalState() GlobalState {
+	state := m.GlobalState
+	if tab := m.ActiveSubagentTab(); tab != nil {
+		state.AgentName = tab.Name
+		state.ProviderName = tab.ProviderName
+		state.ModelID = tab.ModelID
+		state.SessionError = tab.Error
+		state.LatestToken = tab.LatestToken
+		state.TurnState = tab.TurnState
+	}
+	return state
 }
 
-func (m BasicStateModel) currentToolDetail() string {
-	if m.TurnDetail != "" {
-		return m.TurnDetail
+func (m *BasicStateModel) syncViewedTab(now time.Time) {
+	m.Sidebar.MouseMode = m.MouseMode
+	m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
+	m.updateTurnStatus(now)
+}
+
+func (m *BasicStateModel) bindActiveConversation(refresh bool) {
+	conversation := m.ActiveConversation()
+	if conversation == nil {
+		return
 	}
-	return "tool"
+	m.OutputBox.Conversation = conversation
+	m.OutputBox.Transcript = conversation.Transcript
+	if refresh {
+		m.OutputBox.Refresh()
+	}
+}
+
+func (m *BasicStateModel) activateCurrentTab() {
+	m.bindActiveConversation(true)
+	m.syncViewedTab(time.Now())
+	m.resize(m.ViewWidth, m.ViewHeight)
+}
+
+type tabBarEntry struct {
+	id     string
+	label  string
+	active bool
+}
+
+func (m BasicStateModel) tabBarEntries() []tabBarEntry {
+	entries := []tabBarEntry{{id: "", label: "[Primary]", active: m.ActiveTabID == ""}}
+	for index, tab := range m.Subagents {
+		if tab == nil {
+			continue
+		}
+		name := tab.Name
+		if name == "" {
+			name = "subagent"
+		}
+		name = ansi.Truncate(name, 16, "…")
+		entries = append(entries, tabBarEntry{
+			id: tab.ID, label: "[#" + strconv.Itoa(index+1) + " " + name + " " + subagentStatusIcon(tab.Status) + "]",
+			active: m.ActiveTabID == tab.ID,
+		})
+	}
+	return entries
+}
+
+func (m BasicStateModel) tabBarView() string {
+	entries := m.tabBarEntries()
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		style := inactiveTabStyle
+		if entry.active {
+			style = activeTabStyle
+		}
+		parts = append(parts, style.Render(entry.label))
+	}
+	width := max(1, lipgloss.Width(m.OutputBox.View()))
+	return ansi.Truncate(strings.Join(parts, " "), width, "")
+}
+
+func (m BasicStateModel) tabAtX(x int) (string, bool) {
+	if x < 0 || x >= max(1, lipgloss.Width(m.OutputBox.View())) {
+		return "", false
+	}
+	for _, entry := range m.tabBarEntries() {
+		width := lipgloss.Width(entry.label)
+		if x < width {
+			return entry.id, true
+		}
+		x -= width + 1 // one separating space
+	}
+	return "", false
+}
+
+func subagentStatusIcon(status agent.SubagentStatus) string {
+	switch status {
+	case agent.SubagentStatusRunning:
+		return "●"
+	case agent.SubagentStatusWaitingForSubagent:
+		return "…"
+	case agent.SubagentStatusSucceeded:
+		return "✓"
+	case agent.SubagentStatusFailed:
+		return "!"
+	case agent.SubagentStatusCanceled:
+		return "×"
+	default:
+		return "○"
+	}
+}
+
+var activeTabStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
+var inactiveTabStyle = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#CBD5E1"})
+
+func (m BasicStateModel) stopConfirmationActive(now time.Time) bool {
+	return !m.StopConfirmationUntil.IsZero() && now.Before(m.StopConfirmationUntil)
 }
 
 func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Model, tea.Cmd) {
@@ -602,7 +737,11 @@ func (m *BasicStateModel) resize(width, height int) {
 	if height == 1 {
 		inputHeight = 1
 	}
-	outputHeight := max(0, height-inputHeight)
+	tabBarHeight := 0
+	if len(m.Subagents) > 0 {
+		tabBarHeight = 1
+	}
+	outputHeight := max(0, height-inputHeight-tabBarHeight)
 
 	m.Sidebar.SetSize(max(1, sidebarWidth-2), max(1, height-2))
 	m.InputBox.SetSize(max(1, mainWidth-2), max(1, inputHeight-2))
@@ -627,7 +766,11 @@ func (m BasicStateModel) View() string {
 		)
 	}
 
-	main := lipgloss.JoinVertical(lipgloss.Left, m.OutputBox.View(), m.InputBox.View())
+	output := m.OutputBox.View()
+	if len(m.Subagents) > 0 {
+		output = lipgloss.JoinVertical(lipgloss.Left, m.tabBarView(), output)
+	}
+	main := lipgloss.JoinVertical(lipgloss.Left, output, m.InputBox.View())
 	view := lipgloss.JoinHorizontal(lipgloss.Top, main, m.Sidebar.View())
 	return strings.TrimRight(view, "\n")
 }

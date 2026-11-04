@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -65,8 +67,142 @@ type GlobalState struct {
 	// PromptHistoryState contains persisted prompts and protects against stale loads.
 	PromptHistoryState
 
+	// Subagents contains child-agent tabs in the order they were first observed.
+	Subagents []*SubagentTabState
+
+	// ActiveTabID is empty for the primary conversation and otherwise identifies a subagent tab.
+	ActiveTabID string
+
 	// runtime tracks session-only subscriptions and one-time command scheduling.
 	runtime *sessionRuntime
+}
+
+// SubagentTabState stores a child agent's transcript and turn activity separately
+// from the primary conversation.
+type SubagentTabState struct {
+	ID           string
+	ParentID     string
+	Name         string
+	ProviderName string
+	ModelID      string
+	Status       agent.SubagentStatus
+	Error        string
+	LatestToken  string
+	Conversation *component.ConversationModel
+	TurnState
+}
+
+// SelectTab selects the primary tab or an existing subagent tab.
+func (g *GlobalState) SelectTab(tabID string) bool {
+	if tabID == "" {
+		changed := g.ActiveTabID != ""
+		g.ActiveTabID = ""
+		return changed
+	}
+	for _, tab := range g.Subagents {
+		if tab != nil && tab.ID == tabID {
+			changed := g.ActiveTabID != tabID
+			g.ActiveTabID = tabID
+			return changed
+		}
+	}
+	return false
+}
+
+// CycleTab selects the next or previous tab, wrapping around the primary tab.
+func (g *GlobalState) CycleTab(delta int) bool {
+	count := len(g.Subagents) + 1
+	if count <= 1 || delta == 0 {
+		return false
+	}
+	current := 0
+	for index, tab := range g.Subagents {
+		if tab != nil && tab.ID == g.ActiveTabID {
+			current = index + 1
+			break
+		}
+	}
+	next := (current + delta%count + count) % count
+	if next == 0 {
+		return g.SelectTab("")
+	}
+	for index, tab := range g.Subagents {
+		if index+1 == next && tab != nil {
+			return g.SelectTab(tab.ID)
+		}
+	}
+	return false
+}
+
+// ActiveSubagentTab returns the selected child tab, if any.
+func (g *GlobalState) ActiveSubagentTab() *SubagentTabState {
+	if g.ActiveTabID == "" {
+		return nil
+	}
+	for _, tab := range g.Subagents {
+		if tab != nil && tab.ID == g.ActiveTabID {
+			return tab
+		}
+	}
+	return nil
+}
+
+// ActiveConversation returns the transcript for the selected tab.
+func (g *GlobalState) ActiveConversation() *component.ConversationModel {
+	if tab := g.ActiveSubagentTab(); tab != nil && tab.Conversation != nil {
+		return tab.Conversation
+	}
+	return g.Conversation
+}
+
+// SubagentSummary returns a compact count of the observed child-agent states.
+func (g *GlobalState) SubagentSummary() string {
+	if len(g.Subagents) == 0 {
+		return "-"
+	}
+	counts := map[string]int{}
+	for _, tab := range g.Subagents {
+		if tab == nil {
+			continue
+		}
+		switch tab.Status {
+		case agent.SubagentStatusRunning:
+			counts["running"]++
+		case agent.SubagentStatusWaitingForSubagent:
+			counts["waiting"]++
+		case agent.SubagentStatusSucceeded:
+			counts["done"]++
+		case agent.SubagentStatusFailed:
+			counts["failed"]++
+		case agent.SubagentStatusCanceled:
+			counts["canceled"]++
+		}
+	}
+	var parts []string
+	for _, status := range []string{"running", "waiting", "done", "failed", "canceled"} {
+		if counts[status] > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", counts[status], status))
+		}
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (g *GlobalState) ensureSubagentTab(id string) (*SubagentTabState, bool) {
+	for _, tab := range g.Subagents {
+		if tab != nil && tab.ID == id {
+			return tab, false
+		}
+	}
+	tab := &SubagentTabState{
+		ID:           id,
+		Name:         "subagent",
+		Conversation: component.NewConversationModel(),
+	}
+	g.Subagents = append(g.Subagents, tab)
+	return tab, true
 }
 
 // TurnState contains the latest progress and activity data for an agent turn.
