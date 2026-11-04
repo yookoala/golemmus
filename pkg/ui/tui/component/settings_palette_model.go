@@ -36,7 +36,7 @@ type SettingsPaletteModel struct {
 }
 
 func NewSettingsPaletteModel(items []SettingsPaletteItem) SettingsPaletteModel {
-	return SettingsPaletteModel{Items: items, Width: 48, Height: len(items)}
+	return SettingsPaletteModel{Items: items, Width: 50, Height: len(items) + 2}
 }
 
 func (m SettingsPaletteModel) Update(msg tea.Msg) (SettingsPaletteModel, tea.Cmd) {
@@ -70,21 +70,41 @@ func (m SettingsPaletteModel) View() string {
 	}
 	width := m.Width
 	if width <= 0 {
-		width = 48
+		width = 50
 	}
-	if m.Height > 0 && m.Height < len(m.Items) {
-		start := min(max(0, m.Selected), max(0, len(m.Items)-m.Height))
-		end := min(len(m.Items), start+m.Height)
-		items := m.Items[start:end]
-		lines := make([]string, len(items))
-		for i, item := range items {
-			lines[i] = renderSettingsPaletteRow(item, width, start+i == m.Selected)
+
+	rowWidth := width
+	pad := ""
+	if width >= 3 {
+		rowWidth = width - 2
+		pad = lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(" ")
+	}
+
+	visibleItems := len(m.Items)
+	verticalPadding := m.Height <= 0 || m.Height >= 3
+	if verticalPadding && m.Height > 0 {
+		visibleItems = min(visibleItems, m.Height-2)
+	} else if m.Height > 0 {
+		visibleItems = min(visibleItems, m.Height)
+	}
+	start := 0
+	if visibleItems < len(m.Items) {
+		start = min(max(0, m.Selected), max(0, len(m.Items)-visibleItems))
+	}
+	end := min(len(m.Items), start+visibleItems)
+	lines := make([]string, 0, visibleItems+2)
+	if verticalPadding {
+		lines = append(lines, lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", width)))
+	}
+	for i, item := range m.Items[start:end] {
+		row := renderSettingsPaletteRow(item, rowWidth, start+i == m.Selected)
+		if pad != "" {
+			row = pad + row + pad
 		}
-		return strings.Join(lines, "\n")
+		lines = append(lines, row)
 	}
-	lines := make([]string, len(m.Items))
-	for i, item := range m.Items {
-		lines[i] = renderSettingsPaletteRow(item, width, i == m.Selected)
+	if verticalPadding {
+		lines = append(lines, lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", width)))
 	}
 	return strings.Join(lines, "\n")
 }

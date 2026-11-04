@@ -20,6 +20,9 @@ func TestSettingsPaletteRendersBorderlessUniformBackgroundAndSingleRowHighlight(
 		{Key: SettingKeyReasoningOutput, Label: "Reasoning Output", Value: "Expanded"},
 		{Key: SettingKeySidebarVisible, Label: "Sidebar", Value: "Shown"},
 	})
+	if palette.Width != 50 || palette.Height != len(palette.Items)+2 {
+		t.Fatalf("expected default palette size 50x%d, got %dx%d", len(palette.Items)+2, palette.Width, palette.Height)
+	}
 	view := palette.View()
 	for _, borderRune := range []string{"╭", "╮", "╰", "╯", "│", "─"} {
 		if strings.Contains(view, borderRune) {
@@ -28,8 +31,23 @@ func TestSettingsPaletteRendersBorderlessUniformBackgroundAndSingleRowHighlight(
 	}
 
 	lines := strings.Split(view, "\n")
+	if len(lines) != len(palette.Items)+2 {
+		t.Fatalf("expected %d rendered rows including vertical padding, got %d", len(palette.Items)+2, len(lines))
+	}
+	darkPad := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(" ")
+	for _, line := range []string{lines[0], lines[len(lines)-1]} {
+		if ansi.Strip(line) != strings.Repeat(" ", palette.Width) || !strings.Contains(line, "48;2;28;30;36") {
+			t.Fatalf("expected blank full-width #1C1E24 vertical padding row, got %q", line)
+		}
+	}
 	highlightedRows := 0
-	for _, line := range lines {
+	for _, line := range lines[1 : len(lines)-1] {
+		if !strings.HasPrefix(line, darkPad) || !strings.HasSuffix(line, darkPad) {
+			t.Fatalf("expected each item row to have #1C1E24 left and right padding: %q", line)
+		}
+		if ansi.StringWidth(ansi.Strip(line)) != palette.Width {
+			t.Fatalf("expected item row width %d including padding, got %d: %q", palette.Width, ansi.StringWidth(ansi.Strip(line)), line)
+		}
 		// #E2E8F0 light highlight background: 48;2;226;232;240
 		if strings.Contains(line, "48;2;226;232;240") {
 			highlightedRows++
