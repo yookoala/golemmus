@@ -911,6 +911,7 @@ func TestResolveVersion(t *testing.T) {
 		want      string
 	}{
 		{name: "tagged commit", tag: " v0.6.4 ", commit: " 2e84007 ", want: "v0.6.4 (2e84007)"},
+		{name: "commit following a tag", tag: "v0.6.5+", commit: "3f15d22", want: "v0.6.5+ (3f15d22)"},
 		{name: "untagged commit", commit: " 3f15d22 ", want: "3f15d22"},
 		{name: "build info revision and version", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "v0.6.4"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "2e84007abcdef"}}}, buildOK: true, want: "v0.6.4 (2e84007)"},
 		{name: "build info revision only", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "3f15d22abcdef"}}}, buildOK: true, want: "3f15d22"},
