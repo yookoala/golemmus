@@ -214,6 +214,74 @@ func TestConfigWizardReadOnlyPrintsResultWithoutWritingFile(t *testing.T) {
 	}
 }
 
+func TestConfigWizardExitWithoutSaving(t *testing.T) {
+	t.Run("edit mode leaves existing file untouched", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		const initial = "default_provider: old\nproviders: {}\n"
+		if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		output := executeConfigWizard(t, path, "3\nlocal\nhttps://proxy.example\nsecret\n127.0.0.1:9000\n0\n", "never")
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(contents) != initial {
+			t.Fatalf("discard changed existing config: got %q, want %q", contents, initial)
+		}
+		if !strings.Contains(output, "0. Exit without Saving") || !strings.Contains(output, "[Canceled] Exited without saving changes.") {
+			t.Fatalf("wizard did not show or report the discard action:\n%s", output)
+		}
+	})
+
+	t.Run("create mode leaves target uncreated", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nested", "config.yaml")
+		output := executeConfigWizard(t, path, "3\nlocal\nhttps://proxy.example\nsecret\n127.0.0.1:9000\n0\n", "never")
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("discard created config file: %v", err)
+		}
+		if !strings.Contains(output, "[Canceled] Exited without saving changes.") {
+			t.Fatalf("wizard did not report discard:\n%s", output)
+		}
+	})
+
+	t.Run("read-only mode does not print YAML to stdout", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		const initial = "default_provider: \"\"\nproviders: {}\n"
+		if err := os.WriteFile(path, []byte(initial), 0400); err != nil {
+			t.Fatal(err)
+		}
+		stdoutPath := filepath.Join(t.TempDir(), "stdout")
+		stdout, err := os.Create(stdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if err := runConfigWizardWithIO(path, strings.NewReader("3\nlocal\nhttps://proxy.example\nsecret\n127.0.0.1:9000\n0\n"), stdout, &stderr, "never"); err != nil {
+			stdout.Close()
+			t.Fatalf("run read-only wizard: %v", err)
+		}
+		if err := stdout.Close(); err != nil {
+			t.Fatal(err)
+		}
+		result, err := os.ReadFile(stdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result) != 0 {
+			t.Fatalf("discard printed YAML to stdout: %q", result)
+		}
+		contents, err := os.ReadFile(path)
+		if err != nil || string(contents) != initial {
+			t.Fatalf("discard changed read-only config: err=%v contents=%q", err, contents)
+		}
+		if !strings.Contains(stderr.String(), "READ-ONLY (STDOUT)") || !strings.Contains(stderr.String(), "[Canceled] Exited without saving changes.") {
+			t.Fatalf("read-only wizard did not report discard:\n%s", stderr.String())
+		}
+	})
+}
+
 func TestConfigWizardReadOnlyMissingTargetPrintsValidInitialYAML(t *testing.T) {
 	directory := t.TempDir()
 	if err := os.Chmod(directory, 0500); err != nil {
