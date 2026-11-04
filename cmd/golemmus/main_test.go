@@ -41,7 +41,7 @@ func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
 	for _, section := range []string{
 		"default_provider", "proxy_url", "api_key", "listen", "providers",
 		"model_self_management", "database", "backup_interval", "backup_keep",
-		"session", "retention", "compaction", "threshold", "refresh_turns",
+		"session", "retention", "compaction", "threshold", "refresh_turns", "session.rules",
 		"rules", "provider_type",
 	} {
 		if !strings.Contains(output.String(), section) {
@@ -65,8 +65,15 @@ func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
 	if err := os.WriteFile(exampleFile, []byte(content[start:start+end]), 0600); err != nil {
 		t.Fatalf("write config help example: %v", err)
 	}
-	if _, err := config.Load(exampleFile); err != nil {
+	cfg, err := config.Load(exampleFile)
+	if err != nil {
 		t.Fatalf("parse config help example: %v", err)
+	}
+	if len(cfg.Session.Rules) != 3 || cfg.Session.Rules[0].Compaction.Threshold == nil || cfg.Session.Rules[1].Compaction.Threshold == nil || cfg.Session.Rules[2].Compaction.Auto == nil {
+		t.Fatalf("config help example does not use session.rules with nested compaction overrides: %+v", cfg.Session.Rules)
+	}
+	if strings.Contains(content, "compaction.rules") {
+		t.Fatal("config help documents the obsolete session.compaction.rules path")
 	}
 }
 

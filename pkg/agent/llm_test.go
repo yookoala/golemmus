@@ -60,7 +60,7 @@ func TestRunTurnAutoCompactsBeforeStartingGeneration(t *testing.T) {
 	}))
 	defer server.Close()
 	var appConfig config.Config
-	configuration := fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  compaction:\n    threshold: 1\n", server.URL)
+	configuration := fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  rules:\n    - match:\n        id: test\n        provider: test\n      compaction:\n        threshold: 1\n", server.URL)
 	if err := yaml.Unmarshal([]byte(configuration), &appConfig); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestRunTurnAutoCompactsToolWorkBeforeFollowupGeneration(t *testing.T) {
 	}))
 	defer server.Close()
 	var appConfig config.Config
-	if err := yaml.Unmarshal([]byte(fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  compaction:\n    threshold: 1\n", server.URL)), &appConfig); err != nil {
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  rules:\n    - match:\n        id: test\n        provider: test\n      compaction:\n        threshold: 1\n", server.URL)), &appConfig); err != nil {
 		t.Fatal(err)
 	}
 	readTool := &recordingReadTool{}
@@ -193,7 +193,7 @@ func TestRunTurnContinuesWhenAutoCompactionFails(t *testing.T) {
 	}))
 	defer server.Close()
 	var appConfig config.Config
-	if err := yaml.Unmarshal([]byte(fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  compaction:\n    threshold: 1\n", server.URL)), &appConfig); err != nil {
+	if err := yaml.Unmarshal([]byte(fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: %s\n    api_key: dummy\n    model: test\nsession:\n  rules:\n    - match:\n        id: test\n        provider: test\n      compaction:\n        threshold: 1\n", server.URL)), &appConfig); err != nil {
 		t.Fatal(err)
 	}
 	compactor := &fixedConversationCompactor{err: fmt.Errorf("summary service unavailable")}
@@ -247,7 +247,7 @@ func (c cancelingConversationCompactor) Compact(ctx context.Context, _ session.C
 
 func TestRunTurnCancellationDuringAutoCompactionEndsTurnWithoutGeneration(t *testing.T) {
 	var appConfig config.Config
-	if err := yaml.Unmarshal([]byte("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: http://127.0.0.1:1\n    model: test\nsession:\n  compaction:\n    threshold: 1\n"), &appConfig); err != nil {
+	if err := yaml.Unmarshal([]byte("default_provider: test\nproviders:\n  test:\n    type: openai\n    base_url: http://127.0.0.1:1\n    model: test\nsession:\n  rules:\n    - match:\n        id: test\n        provider: test\n      compaction:\n        threshold: 1\n"), &appConfig); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
