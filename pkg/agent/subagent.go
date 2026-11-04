@@ -53,6 +53,7 @@ type SpawnSubagentParams struct {
 	SystemPrompt string                `json:"system_prompt,omitempty"`
 	Model        string                `json:"model,omitempty"`
 	Permissions  []tool.PermissionRule `json:"permissions,omitempty"`
+	Background   bool                  `json:"background,omitempty"`
 }
 
 // SpawnSubagentResponse confirms that a subagent was admitted for execution.
@@ -60,16 +61,20 @@ type SpawnSubagentResponse struct {
 	SubagentID string `json:"subagent_id"`
 	Status     string `json:"status"`
 	Message    string `json:"message"`
+	Background bool   `json:"background,omitempty"`
 }
 
 type subagentRecord struct {
-	id     string
-	name   string
-	model  ModelState
-	status SubagentStatus
-	result *SubagentResult
-	agent  *Agent
-	cancel context.CancelFunc
+	id           string
+	name         string
+	model        ModelState
+	status       SubagentStatus
+	result       *SubagentResult
+	agent        *Agent
+	cancel       context.CancelFunc
+	done         chan struct{}
+	backgrounded chan struct{}
+	background   bool // protected by SubagentManager.mu
 }
 
 // SubagentManager owns a parent's child agents and their lifecycle.
@@ -94,9 +99,10 @@ func newSubagentManager(parent *Agent, depth, maxDepth int) *SubagentManager {
 	}
 }
 
-// Spawn validates the requested child configuration and starts its execution
-// asynchronously. The returned status describes admission, not completion.
-func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams) (SpawnSubagentResponse, error) {
+// Spawn validates the requested child configuration and starts its execution.
+// Foreground calls wait for and return the final result; background calls
+// return as soon as the child has been admitted.
+func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams) (any, error) {
 	if m == nil || m.parent == nil {
 		return SpawnSubagentResponse{}, fmt.Errorf("subagent manager is not configured")
 	}
@@ -216,7 +222,14 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	registerSubagentTool(child.tools, child.subagents)
 	child.runner.SetTools(child.tools)
 
-	record := &subagentRecord{id: id, name: name, model: state, status: SubagentStatusRunning, agent: child, cancel: cancel}
+	record := &subagentRecord{
+		id: id, name: name, model: state, status: SubagentStatusRunning,
+		agent: child, cancel: cancel, done: make(chan struct{}),
+		backgrounded: make(chan struct{}), background: params.Background,
+	}
+	if params.Background {
+		close(record.backgrounded)
+	}
 	child.subagentRecord = record
 	m.mu.Lock()
 	if spawnEpoch != m.cancelEpoch || ctx.Err() != nil || m.parent.gate.IsShuttingDown() {
@@ -235,11 +248,43 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		_ = child.Exit()
 		return SpawnSubagentResponse{}, fmt.Errorf("start subagent: %w", err)
 	}
+	if params.Background {
+		return spawnedSubagentResponse(id), nil
+	}
+	select {
+	case <-record.done:
+		m.mu.RLock()
+		background := record.background
+		result := record.result
+		m.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			cancel()
+			child.Terminate()
+			_ = child.Exit()
+			return nil, err
+		}
+		if background {
+			return spawnedSubagentResponse(id), nil
+		}
+		if result == nil {
+			return nil, fmt.Errorf("subagent %s completed without a result", id)
+		}
+		return result, nil
+	case <-record.backgrounded:
+		return spawnedSubagentResponse(id), nil
+	case <-ctx.Done():
+		cancel()
+		child.Terminate()
+		_ = child.Exit()
+		return nil, ctx.Err()
+	}
+}
+
+func spawnedSubagentResponse(id string) SpawnSubagentResponse {
 	return SpawnSubagentResponse{
-		SubagentID: id,
-		Status:     "spawned",
-		Message:    "Subagent spawned in background; you will be notified automatically when it completes.",
-	}, nil
+		SubagentID: id, Status: "spawned", Background: true,
+		Message: "Subagent spawned in background; you will be notified automatically when it completes.",
+	}
 }
 
 func withSubagentDepth(depth, maxDepth int) AgentOption {
@@ -261,6 +306,40 @@ func (m *SubagentManager) HasActiveChildren() bool {
 		}
 	}
 	return false
+}
+
+// BackgroundActive detaches every active foreground child, including active
+// descendants, so their waiting spawn_subagent calls can return immediately.
+func (m *SubagentManager) BackgroundActive() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	children := make([]*Agent, 0, len(m.records))
+	backgrounded := false
+	for _, record := range m.records {
+		if record.status != SubagentStatusRunning && record.status != SubagentStatusWaitingForSubagent {
+			continue
+		}
+		if !record.background {
+			record.background = true
+			backgrounded = true
+			if record.backgrounded != nil {
+				close(record.backgrounded)
+			}
+		}
+		if record.agent != nil {
+			children = append(children, record.agent)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, child := range children {
+		if child.subagents != nil && child.subagents.BackgroundActive() {
+			backgrounded = true
+		}
+	}
+	return backgrounded
 }
 
 func (m *SubagentManager) waitForChildren() <-chan struct{} {
@@ -332,15 +411,25 @@ func (m *SubagentManager) complete(record *subagentRecord, outcome TurnOutcome) 
 		}
 	}
 	m.mu.Lock()
+	if record.status == SubagentStatusSucceeded || record.status == SubagentStatusFailed || record.status == SubagentStatusCanceled {
+		m.mu.Unlock()
+		return
+	}
 	record.status = status
 	record.result = result
+	background := record.background
 	m.notifyChangedLocked()
 	m.mu.Unlock()
 	m.emit(record, status, result)
 
-	content, _ := json.Marshal(result)
-	notice := fmt.Sprintf("[Subagent %s completed (%s)]\nResult (JSON):\n%s", record.id, status, content)
-	_ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: notice})
+	if background {
+		content, _ := json.Marshal(result)
+		notice := fmt.Sprintf("[Subagent %s completed (%s)]\nResult (JSON):\n%s", record.id, status, content)
+		_ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: notice})
+	}
+	if record.done != nil {
+		close(record.done)
+	}
 }
 
 func (m *SubagentManager) emit(record *subagentRecord, status SubagentStatus, result *SubagentResult) {

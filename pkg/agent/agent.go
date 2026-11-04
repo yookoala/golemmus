@@ -538,6 +538,15 @@ func (a *Agent) Terminate() {
 	}
 }
 
+// BackgroundSubagents detaches active foreground child agents so their
+// spawn_subagent tool calls can return without waiting for completion.
+func (a *Agent) BackgroundSubagents() bool {
+	if a == nil || a.subagents == nil {
+		return false
+	}
+	return a.subagents.BackgroundActive()
+}
+
 // Peek returns the last generated message, or an error if there's no history.
 func (a *Agent) Peek() (llms.MessageContent, error) {
 	return a.sess.Peek()

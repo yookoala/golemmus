@@ -299,6 +299,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			return outcome
 		}
 		failedTools := false
+		allBackgroundedSubagentCalls := len(choice.ToolCalls) > 0
 		for _, call := range choice.ToolCalls {
 			toolName := call.FunctionCall.Name
 			intent := fmt.Sprintf("Use tool %q", toolName)
@@ -332,6 +333,16 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				toolOutcome.Result = toolResult
 				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &toolOutcome})
 			}
+			if toolName != "spawn_subagent" || toolErr != nil {
+				allBackgroundedSubagentCalls = false
+			} else {
+				var response struct {
+					Status string `json:"status"`
+				}
+				if json.Unmarshal([]byte(toolResult), &response) != nil || response.Status != "spawned" {
+					allBackgroundedSubagentCalls = false
+				}
+			}
 			r.sess.Append(llms.MessageContent{
 				Role:  llms.ChatMessageTypeTool,
 				Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
@@ -354,6 +365,10 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			logger.Error("Tool recovery limit reached", "model", activeModel)
 			r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
 			return failedTurn(detail, "generation_failed", TurnPhaseFailed)
+		}
+		if allBackgroundedSubagentCalls && !failedTools {
+			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
+			return outcome
 		}
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 	}
