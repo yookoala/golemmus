@@ -208,12 +208,8 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 	if m.SettingsPalette.Selected >= len(m.SettingsPalette.Items) {
 		m.SettingsPalette.Selected = max(0, len(m.SettingsPalette.Items)-1)
 	}
-	if m.ViewWidth > 0 {
-		m.SettingsPalette.Width = min(48, m.ViewWidth)
-	}
-	if m.ViewHeight > 0 {
-		m.SettingsPalette.Height = min(len(m.SettingsPalette.Items), m.ViewHeight)
-	}
+	m.SettingsPalette.Width = min(50, m.ViewWidth)
+	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, m.ViewHeight)
 }
 
 func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
@@ -943,8 +939,8 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.InputBox.SetSize(max(1, mainWidth-2), max(1, inputHeight-2))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
-	m.SettingsPalette.Width = min(48, width)
-	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items), height)
+	m.SettingsPalette.Width = min(50, width)
+	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
 }
 
 func (m BasicStateModel) View() string {

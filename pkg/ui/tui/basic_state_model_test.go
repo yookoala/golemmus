@@ -73,6 +73,21 @@ type alternateTestState struct {
 
 type returnToBasicTestMsg struct{}
 
+func TestSettingsPaletteSizingIncludesPadding(t *testing.T) {
+	model := NewBasicStateModel()
+	model.ViewWidth = 120
+	model.ViewHeight = 6
+	model.refreshSettingsPalette()
+	if model.SettingsPalette.Width != 50 || model.SettingsPalette.Height != 6 {
+		t.Fatalf("expected refreshed settings palette size 50x6, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
+	}
+
+	model.resize(40, 4)
+	if model.SettingsPalette.Width != 40 || model.SettingsPalette.Height != 4 {
+		t.Fatalf("expected resized settings palette size 40x4, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
+	}
+}
+
 func (m alternateTestState) Init() tea.Cmd {
 	return tea.Batch(m.GlobalState.InitCommands()...)
 }
