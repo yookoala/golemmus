@@ -172,6 +172,34 @@ func TestGlobalStateIgnoresSubagentEventsAndContinuesReading(t *testing.T) {
 	}
 }
 
+func TestGlobalStateTracksSubagentWakeupTurn(t *testing.T) {
+	state := GlobalState{
+		Conversation: component.NewConversationModel(),
+		TurnState:    TurnState{CancelRequested: true},
+	}
+	const turnID = "subagent-wakeup-turn"
+	const notice = "[Subagent child-1 completed (succeeded)]"
+	effect := state.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: turnID, Type: agent.EventTypeOperation,
+		Phase: agent.TurnPhaseConnecting, Content: notice,
+	}})
+	if !effect.Handled || !state.Receiving || state.ActiveTurnID != turnID || state.CancelRequested {
+		t.Fatalf("wakeup start state = receiving:%t turn:%q cancel:%t; want receiving, tracked turn, and cleared cancellation", state.Receiving, state.ActiveTurnID, state.CancelRequested)
+	}
+	items := state.Conversation.Transcript.Snapshot().Items
+	if len(items) != 1 || items[0].Text != notice {
+		t.Fatalf("wakeup transcript items = %+v, want visible notice %q", items, notice)
+	}
+
+	state.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: turnID, Type: agent.EventTypeText,
+		Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	if state.Receiving || state.ActiveTurnID != "" {
+		t.Fatalf("wakeup completion state = receiving:%t turn:%q; want idle", state.Receiving, state.ActiveTurnID)
+	}
+}
+
 func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
