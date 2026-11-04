@@ -32,6 +32,39 @@ func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
 	}
 }
 
+func TestOutputBoxGlobalReasoningCollapsedSetting(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(60, 10)
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateStarted})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "detailed chain of thought"})
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateSucceeded})
+
+	if !strings.Contains(ansi.Strip(model.Content), "Thinking: detailed chain of thought") {
+		t.Fatalf("expected expanded reasoning by default, got %q", ansi.Strip(model.Content))
+	}
+
+	model.SetReasoningCollapsed(true)
+	if !strings.Contains(ansi.Strip(model.Content), "Thinking: [collapsed]") {
+		t.Fatalf("expected collapsed reasoning after SetReasoningCollapsed(true), got %q", ansi.Strip(model.Content))
+	}
+
+	model.SelectedItemID = string(model.Transcript.Snapshot().Items[0].ID)
+	model.toggleSelectedItem()
+	if !strings.Contains(ansi.Strip(model.Content), "Thinking: detailed chain of thought") {
+		t.Fatalf("expected selected reasoning to toggle open under global collapse, got %q", ansi.Strip(model.Content))
+	}
+
+	model.SetReasoningCollapsed(true)
+	if !strings.Contains(ansi.Strip(model.Content), "Thinking: [collapsed]") {
+		t.Fatalf("expected global setting to clear per-item overrides, got %q", ansi.Strip(model.Content))
+	}
+
+	model.SetReasoningCollapsed(false)
+	if !strings.Contains(ansi.Strip(model.Content), "Thinking: detailed chain of thought") {
+		t.Fatalf("expected re-expanded reasoning after SetReasoningCollapsed(false), got %q", ansi.Strip(model.Content))
+	}
+}
+
 func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(80, 12)

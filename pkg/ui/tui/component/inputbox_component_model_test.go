@@ -26,6 +26,30 @@ func TestInputBoxEnterSubmitsWithoutInsertingNewline(t *testing.T) {
 	}
 }
 
+func TestInputBoxNewlineModeUsesEnterForNewlineAndCtrlSToSubmit(t *testing.T) {
+	model := NewInputBoxModel("first line")
+	model.SetEnterKeyMode(EnterKeyModeNewline)
+
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		if _, ok := cmd().(InputSubmitMsg); ok {
+			t.Fatal("Enter should not submit when EnterKeyModeNewline is active")
+		}
+	}
+	if updated.Value() != "first line\n" {
+		t.Fatalf("expected Enter to insert newline in EnterKeyModeNewline, got %q", updated.Value())
+	}
+
+	updated, submitCmd := updated.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if submitCmd == nil {
+		t.Fatal("expected Ctrl+S to emit submit command in EnterKeyModeNewline")
+	}
+	msg, ok := submitCmd().(InputSubmitMsg)
+	if !ok || msg.Value != "first line\n" {
+		t.Fatalf("expected InputSubmitMsg with %q, got %#v", "first line\n", submitCmd())
+	}
+}
+
 func TestInputBoxCtrlJInsertsNewline(t *testing.T) {
 	model := NewInputBoxModel("hello")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlJ})

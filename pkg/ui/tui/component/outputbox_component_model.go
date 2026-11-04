@@ -10,19 +10,20 @@ import (
 )
 
 type OutputBoxCompModel struct {
-	Content        string
-	Width          int
-	Height         int
-	Focused        bool
-	Viewport       viewport.Model
-	Conversation   *ConversationModel
-	Transcript     *transcript.Transcript
-	ItemRows       map[string]RowSpan
-	SelectedItemID string
-	ExpandedItems  map[string]bool
-	CollapsedItems map[string]bool
-	renderCache    transcriptRenderCache
-	toolSpinner    spinner.Model
+	Content            string
+	Width              int
+	Height             int
+	Focused            bool
+	Viewport           viewport.Model
+	Conversation       *ConversationModel
+	Transcript         *transcript.Transcript
+	ItemRows           map[string]RowSpan
+	SelectedItemID     string
+	ExpandedItems      map[string]bool
+	CollapsedItems     map[string]bool
+	ReasoningCollapsed bool
+	renderCache        transcriptRenderCache
+	toolSpinner        spinner.Model
 }
 
 type scrollAnchor struct {
@@ -117,7 +118,17 @@ func (m *OutputBoxCompModel) AppendErrorForTurn(turnID string, err error) {
 }
 
 func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset int) {
-	rendered, err := renderTranscriptWithCacheAndRunner(m.Transcript.Snapshot(), max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, m.CollapsedItems, &m.renderCache, m.toolSpinner.View())
+	snapshot := m.Transcript.Snapshot()
+	effectiveCollapsedItems := make(map[string]bool, len(m.CollapsedItems)+len(snapshot.Items))
+	for _, item := range snapshot.Items {
+		if item.Kind == transcript.KindReasoning {
+			effectiveCollapsedItems[string(item.ID)] = m.ReasoningCollapsed
+		}
+	}
+	for itemID, collapsed := range m.CollapsedItems {
+		effectiveCollapsedItems[itemID] = collapsed
+	}
+	rendered, err := renderTranscriptWithCacheAndRunner(snapshot, max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, m.toolSpinner.View())
 	if err != nil {
 		return
 	}
@@ -129,6 +140,16 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	} else {
 		m.Viewport.SetYOffset(currentOffset)
 	}
+}
+
+func (m *OutputBoxCompModel) SetReasoningCollapsed(collapsed bool) {
+	m.ReasoningCollapsed = collapsed
+	for _, item := range m.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindReasoning {
+			delete(m.CollapsedItems, string(item.ID))
+		}
+	}
+	m.Refresh()
 }
 
 func (m *OutputBoxCompModel) setViewportContent() {
@@ -266,10 +287,15 @@ func (m *OutputBoxCompModel) toggleSelectedItem() {
 		}
 		switch item.Kind {
 		case transcript.KindReasoning:
-			if m.CollapsedItems[m.SelectedItemID] {
+			collapsed, hasOverride := m.CollapsedItems[m.SelectedItemID]
+			if !hasOverride {
+				collapsed = m.ReasoningCollapsed
+			}
+			nextCollapsed := !collapsed
+			if nextCollapsed == m.ReasoningCollapsed {
 				delete(m.CollapsedItems, m.SelectedItemID)
 			} else {
-				m.CollapsedItems[m.SelectedItemID] = true
+				m.CollapsedItems[m.SelectedItemID] = nextCollapsed
 			}
 		case transcript.KindToolInvocation:
 			m.ExpandedItems[m.SelectedItemID] = !m.ExpandedItems[m.SelectedItemID]
