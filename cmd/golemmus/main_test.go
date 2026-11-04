@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -24,6 +25,70 @@ import (
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
+
+func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConfigCommand())
+	var output bytes.Buffer
+	root.SetOut(&output)
+	root.SetArgs([]string{"config", "help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("execute config help: %v", err)
+	}
+
+	for _, section := range []string{
+		"default_provider", "proxy_url", "api_key", "listen", "providers",
+		"model_self_management", "database", "backup_interval", "backup_keep",
+		"session", "retention", "compaction", "threshold", "refresh_turns",
+		"rules", "provider_type",
+	} {
+		if !strings.Contains(output.String(), section) {
+			t.Errorf("config help output does not document %q", section)
+		}
+	}
+
+	const exampleStart = "```yaml\n"
+	const exampleEnd = "\n```"
+	content := output.String()
+	start := strings.Index(content, exampleStart)
+	if start < 0 {
+		t.Fatal("config help output does not contain a YAML example")
+	}
+	start += len(exampleStart)
+	end := strings.Index(content[start:], exampleEnd)
+	if end < 0 {
+		t.Fatal("config help YAML example is missing its closing fence")
+	}
+	exampleFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(exampleFile, []byte(content[start:start+end]), 0600); err != nil {
+		t.Fatalf("write config help example: %v", err)
+	}
+	if _, err := config.Load(exampleFile); err != nil {
+		t.Fatalf("parse config help example: %v", err)
+	}
+}
+
+func TestConfigHelpCommandRejectsExtraArguments(t *testing.T) {
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConfigCommand())
+	root.SetArgs([]string{"config", "help", "extra"})
+	if err := root.Execute(); err == nil {
+		t.Fatal("config help accepted an unexpected argument")
+	}
+}
+
+func TestConfigCommandHelpSubcommandCanBeExecutedDirectly(t *testing.T) {
+	command := newConfigCommand()
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetArgs([]string{"help"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("execute config help directly: %v", err)
+	}
+	if !strings.Contains(output.String(), "default_provider") {
+		t.Fatalf("direct config help output missing config reference: %q", output.String())
+	}
+}
 
 func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	home := t.TempDir()
