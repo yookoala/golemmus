@@ -230,6 +230,12 @@ func (g *operationGate) IsOperationActive() bool {
 	return g.operationActive
 }
 
+func (g *operationGate) IsBusy() bool {
+	g.operationMu.Lock()
+	defer g.operationMu.Unlock()
+	return g.operationActive || g.commandInFlight != 0 || g.pendingAction != nil
+}
+
 func (g *operationGate) ScheduleOrDefer(key any, action func()) (ScheduleOutcome, any) {
 	g.operationMu.Lock()
 	if g.IsShuttingDown() {

@@ -516,6 +516,279 @@ func TestSpawnSubagentToolExposesBackgroundOption(t *testing.T) {
 	}
 }
 
+func TestSubagentInspectionAndTerminationToolsAreRegistered(t *testing.T) {
+	agent := NewAgent()
+	for _, name := range []string{"spawn_subagent", "inspect_subagent", "terminate_subagent"} {
+		if _, ok := agent.tools.Get(name); !ok {
+			t.Errorf("subagent tool %q is not registered", name)
+		}
+	}
+	defaults := DefaultSubagentWatchdogOptions()
+	if defaults.MaxDepth != 3 || defaults.StallWarningAfter != 30*time.Second || defaults.StallTerminateAfter != 90*time.Second {
+		t.Fatalf("default watchdog options = %+v", defaults)
+	}
+}
+
+func TestInspectSubagentReportsLiveConversationThinkingAndLastTokenTime(t *testing.T) {
+	parent := NewAgent()
+	child := NewAgent(WithActorType(ActorTypeSubAgent))
+	child.sess.Append(llms.TextParts(llms.ChatMessageTypeHuman, "latest request"))
+	child.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, "partial answer"))
+	record := &subagentRecord{
+		id: "inspect-child", name: "worker", model: ModelState{ProviderKey: "test", ModelID: "small"},
+		status: SubagentStatusRunning, agent: child, manager: parent.subagents, lastActivityAt: time.Now().Add(-time.Minute),
+	}
+	child.subagentRecord = record
+	parent.subagents.mu.Lock()
+	parent.subagents.records[record.id] = record
+	parent.subagents.mu.Unlock()
+	publisher := &subagentEventPublisher{parent: parent.events, subagentID: record.id, record: record}
+	publisher.SetContext("inspect-turn", "generation")
+	publisher.Emit(&Event{Type: EventTypeReasoning, Phase: TurnPhaseStreamingReasoning, Content: "thinking chunk"})
+
+	health, err := parent.subagents.Inspect(record.id, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.SubagentID != record.id || health.Status != SubagentStatusRunning || health.Phase != TurnPhaseStreamingReasoning {
+		t.Fatalf("inspection identity/state = %+v", health)
+	}
+	if health.LastTokenAt == nil || time.Since(*health.LastTokenAt) > time.Second {
+		t.Fatalf("last token time = %v, want a recent timestamp", health.LastTokenAt)
+	}
+	if !strings.Contains(health.RecentThinking, "thinking chunk") {
+		t.Fatalf("recent thinking = %q, want streamed reasoning", health.RecentThinking)
+	}
+	if len(health.RecentMessages) != 2 || !strings.Contains(health.RecentMessages[0], "latest request") || !strings.Contains(health.RecentMessages[1], "partial answer") {
+		t.Fatalf("recent messages = %#v, want the latest user and assistant messages", health.RecentMessages)
+	}
+	record.activityMu.RLock()
+	lastActivityAt := record.lastActivityAt
+	record.activityMu.RUnlock()
+	if health.EffectiveLastActivityAt.Before(lastActivityAt) || health.IdleDuration == "" {
+		t.Fatalf("effective activity/idle = %v/%q", health.EffectiveLastActivityAt, health.IdleDuration)
+	}
+}
+
+func TestTerminateSubagentCancelsDescendantsAndReturnsCanceledResult(t *testing.T) {
+	root := NewAgent()
+	middleContext, cancelMiddle := context.WithCancel(context.Background())
+	middle := NewAgent(WithContext(middleContext), WithActorType(ActorTypeSubAgent))
+	middleRecord := &subagentRecord{
+		id: "terminate-middle", name: "middle", status: SubagentStatusRunning,
+		agent: middle, cancel: cancelMiddle, done: make(chan struct{}), manager: root.subagents,
+		lastActivityAt: time.Now(),
+	}
+	middle.subagentRecord = middleRecord
+	root.subagents.mu.Lock()
+	root.subagents.records[middleRecord.id] = middleRecord
+	root.subagents.mu.Unlock()
+
+	grandchildContext, cancelGrandchild := context.WithCancel(context.Background())
+	grandchild := NewAgent(WithContext(grandchildContext), WithActorType(ActorTypeSubAgent))
+	grandchildRecord := &subagentRecord{
+		id: "terminate-grandchild", name: "grandchild", status: SubagentStatusRunning,
+		agent: grandchild, cancel: cancelGrandchild, done: make(chan struct{}), manager: middle.subagents,
+		lastActivityAt: time.Now(),
+	}
+	grandchild.subagentRecord = grandchildRecord
+	middle.subagents.mu.Lock()
+	middle.subagents.records[grandchildRecord.id] = grandchildRecord
+	middle.subagents.mu.Unlock()
+
+	result, err := root.subagents.Terminate(middleRecord.id, "requested stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SubagentID != middleRecord.id || result.Status != "failure" || result.FailureCode != "canceled" || result.Error != "requested stop" {
+		t.Fatalf("terminate result = %+v, want canceled failure with the supplied reason", result)
+	}
+	if middleRecord.status != SubagentStatusCanceled || grandchildRecord.status != SubagentStatusCanceled {
+		t.Fatalf("terminated statuses = middle:%s grandchild:%s", middleRecord.status, grandchildRecord.status)
+	}
+	select {
+	case <-middleContext.Done():
+	default:
+		t.Fatal("middle context was not canceled")
+	}
+	select {
+	case <-grandchildContext.Done():
+	default:
+		t.Fatal("grandchild context was not canceled")
+	}
+}
+
+func TestNestedSubagentAntiStallBubblesChildActivityAndAutoTerminatesStalledGrandchild(t *testing.T) {
+	grandchildStarted := make(chan struct{}, 1)
+	middleStarted := make(chan struct{}, 1)
+	continueMiddle := make(chan struct{})
+	var middleGenerations atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload subagentTestChatRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, message := range payload.Messages {
+			if message.Role == "user" {
+				latestUser = message.Content
+			}
+		}
+		switch latestUser {
+		case "middle task":
+			if middleGenerations.Add(1) == 1 {
+				middleStarted <- struct{}{}
+				select {
+				case <-continueMiddle:
+				case <-request.Context().Done():
+					return
+				}
+			}
+			if !hasToolResponse(payload.Messages, "spawn_subagent") {
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{
+					testCall("spawn-grandchild", "spawn_subagent", `{"prompt":"grandchild task","background":true}`),
+				}}, "tool_calls")
+				return
+			}
+			writeTestCompletion(writer, map[string]any{"content": "middle finished"}, "stop")
+		case "grandchild task":
+			select {
+			case grandchildStarted <- struct{}{}:
+			default:
+			}
+			<-request.Context().Done()
+		default:
+			if strings.HasPrefix(latestUser, "[Subagent ") {
+				writeTestCompletion(writer, map[string]any{"content": "middle consumed stalled child result"}, "stop")
+				return
+			}
+			http.Error(writer, "unexpected model request for "+latestUser, http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	options := SubagentWatchdogOptions{MaxDepth: 3, StallWarningAfter: time.Second, StallTerminateAfter: 3 * time.Second}
+	root := NewAgent(
+		WithContext(ctx),
+		WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
+			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "parent", Models: []string{"parent"}},
+		}}),
+		WithSubagentWatchdogOptions(options),
+	)
+	defer root.Exit()
+
+	spawnResult := make(chan any, 1)
+	spawnError := make(chan error, 1)
+	go func() {
+		result, err := root.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "middle task"})
+		if err != nil {
+			spawnError <- err
+			return
+		}
+		spawnResult <- result
+	}()
+
+	var middle *subagentRecord
+	deadline := time.After(3 * time.Second)
+	for middle == nil {
+		root.subagents.mu.RLock()
+		for _, record := range root.subagents.records {
+			middle = record
+			break
+		}
+		root.subagents.mu.RUnlock()
+		if middle != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("middle subagent was not registered")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	select {
+	case <-middleStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("middle subagent inference did not start")
+	}
+	// Give the middle agent a shorter child watchdog while keeping its own
+	// watchdog long enough to prove the descendant keeps the parent alive.
+	middle.agent.subagents.watchdog = SubagentWatchdogOptions{
+		MaxDepth: 3, StallWarningAfter: 500 * time.Millisecond, StallTerminateAfter: 900 * time.Millisecond,
+	}
+	close(continueMiddle)
+	select {
+	case <-grandchildStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("grandchild inference did not start")
+	}
+
+	var grandchild *subagentRecord
+	deadline = time.After(3 * time.Second)
+	for grandchild == nil {
+		middle.agent.subagents.mu.RLock()
+		for _, record := range middle.agent.subagents.records {
+			grandchild = record
+			break
+		}
+		middle.agent.subagents.mu.RUnlock()
+		if grandchild != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("grandchild subagent was not registered")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// Simulate a provider activity chunk after the parent has entered its wait.
+	grandchild.agent.events.Emit(&Event{Type: EventTypeText, Phase: TurnPhaseStreamingText, Content: "still working"})
+	childActivityAt := grandchild.EffectiveLastActivityAt()
+	time.Sleep(300 * time.Millisecond)
+	middle.activityMu.RLock()
+	middleActivityAt := middle.lastActivityAt
+	middle.activityMu.RUnlock()
+	if middleActivityAt.Before(childActivityAt) {
+		t.Fatalf("middle activity %v did not bubble from grandchild activity %v", middleActivityAt, childActivityAt)
+	}
+	middleHealth, err := root.subagents.Inspect(middle.id, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if middleHealth.EffectiveLastActivityAt.Before(childActivityAt) {
+		t.Fatalf("middle effective activity %v did not include grandchild activity %v", middleHealth.EffectiveLastActivityAt, childActivityAt)
+	}
+	for _, warning := range middleHealth.HealthWarnings {
+		if warning == "no_recent_activity" {
+			t.Fatalf("middle was marked stalled despite grandchild activity: %+v", middleHealth)
+		}
+	}
+
+	select {
+	case err := <-spawnError:
+		t.Fatalf("foreground middle spawn failed: %v", err)
+	case result := <-spawnResult:
+		resultValue, ok := result.(*SubagentResult)
+		if !ok || resultValue.Status != "success" {
+			t.Fatalf("middle result = %#v, want successful completion after child termination", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("middle subagent did not finish after stalled grandchild termination")
+	}
+
+	health, err := root.subagents.Inspect(grandchild.id, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if health.Status != SubagentStatusFailed || health.Result == nil || health.Result.FailureCode != "stalled" || health.Result.Error != "subagent stalled with no activity" {
+		t.Fatalf("grandchild health/result = %+v, want auto-terminated stalled failure", health)
+	}
+}
+
 func TestParentTerminationCascadesToActiveSubagents(t *testing.T) {
 	for _, terminate := range []struct {
 		name string
