@@ -83,18 +83,9 @@ func main() {
 	tuiCmd.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	tuiCmd.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 
-	var configCmd = &cobra.Command{
-		Use:   "config",
-		Short: "Open the interactive configuration wizard",
-		Long:  `Interactively bootstrap configurations parsing YAML context setups securely.`,
-		Run: func(cmd *cobra.Command, args []string) {
-			runConfigWizard()
-		},
-	}
-
 	rootCmd.AddCommand(tuiCmd)
 	rootCmd.AddCommand(newProxyCommand())
-	rootCmd.AddCommand(configCmd)
+	rootCmd.AddCommand(newConfigCommand())
 	rootCmd.AddCommand(newSessionCommand())
 
 	if err := rootCmd.Execute(); err != nil {
