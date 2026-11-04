@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
@@ -15,25 +16,36 @@ import (
 )
 
 type turnRunner struct {
-	spec           *agentSpec
-	sess           *session.Session
-	modelRegistry  *modelRegistry
-	tools          *tool.Registry
-	events         EventPublisher
-	gate           *operationGate
-	monitor        TurnMonitor
-	compactor      session.ConversationCompactor
-	tokenEstimator func([]llms.MessageContent, []llms.Tool) int
+	spec               *agentSpec
+	sess               *session.Session
+	modelRegistry      *modelRegistry
+	tools              *tool.Registry
+	events             EventPublisher
+	gate               *operationGate
+	monitor            TurnMonitor
+	compactor          session.ConversationCompactor
+	tokenEstimator     func([]llms.MessageContent, []llms.Tool) int
+	maxToolGenerations int
+}
+
+// TurnOutcome summarizes the terminal result of a single user turn.
+type TurnOutcome struct {
+	Status      string
+	FinalOutput string
+	Error       string
+	FailureCode string
+	Phase       TurnPhase
 }
 
 func newTurnRunner(spec *agentSpec, sess *session.Session, modelRegistry *modelRegistry, gate *operationGate, monitor TurnMonitor) *turnRunner {
 	return &turnRunner{
-		spec:           spec,
-		sess:           sess,
-		modelRegistry:  modelRegistry,
-		gate:           gate,
-		monitor:        monitor,
-		tokenEstimator: EstimateTokens,
+		spec:               spec,
+		sess:               sess,
+		modelRegistry:      modelRegistry,
+		gate:               gate,
+		monitor:            monitor,
+		tokenEstimator:     EstimateTokens,
+		maxToolGenerations: 25,
 	}
 }
 
@@ -57,26 +69,43 @@ func (r *turnRunner) SetTokenEstimator(estimator func([]llms.MessageContent, []l
 	r.tokenEstimator = estimator
 }
 
+func (r *turnRunner) SetMaxToolGenerations(max int) {
+	if max > 0 {
+		r.maxToolGenerations = max
+	}
+}
+
 func (r *turnRunner) SetEvents(events EventPublisher) { r.events = events }
 
 func (r *turnRunner) MonitorInference(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig) {
+	r.monitorInference(ctx, stopped, activity, cfg, r.events.Emit)
+}
+
+func (r *turnRunner) monitorInference(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig, emit func(*Event)) {
 	if r.monitor != nil {
-		r.monitor.Monitor(ctx, stopped, activity, cfg, r.events.Emit)
+		r.monitor.Monitor(ctx, stopped, activity, cfg, emit)
 	}
 }
 
 func (r *turnRunner) RunTurn(req *Request) {
+	_ = r.RunTurnWithOutcome(req)
+}
+
+func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
+	if req == nil {
+		return failedTurn("request cannot be nil", "generation_failed", TurnPhaseFailed)
+	}
+	outcome := TurnOutcome{Status: "success", Phase: TurnPhaseCompleted}
 	turnID := req.TurnID
 	if turnID == "" {
 		turnID = uuid.NewString()
 	}
 	r.events.SetContext(turnID, "")
 	if req.Content == "" {
-		return
+		return outcome
 	}
 
 	r.sess.AppendUserPrompt(req.Content)
-
 	refreshTurns := 5
 	if appConfig := r.modelRegistry.AppConfig(); appConfig != nil {
 		if policy, err := appConfig.SessionPolicy(); err == nil {
@@ -88,6 +117,8 @@ func (r *turnRunner) RunTurn(req *Request) {
 	var lastCompactedVersion uint64
 	recoveryAttempts := 0
 	toolFailureAttempts := 0
+	toolGenerations := 0
+	consecutiveSignatures := make(map[string]int)
 	for {
 		var fullResponse string
 		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
@@ -101,7 +132,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 				if ctx.Err() != nil {
 					finishRequest()
 					r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn canceled]", Phase: TurnPhaseCanceled, Detail: "context canceled", End: true})
-					break
+					return failedTurn("context canceled", "canceled", TurnPhaseCanceled)
 				}
 				logger.Error("Automatic context compaction failed; continuing without compaction", "error", err)
 				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompacting, Content: "[Auto-compaction skipped: " + err.Error() + "]"})
@@ -113,71 +144,63 @@ func (r *turnRunner) RunTurn(req *Request) {
 		generationID := uuid.NewString()
 		r.events.SetContext(turnID, generationID)
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
-
-		// Generate on the fly using active configuration
 		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
-		// Setup cancelable context for this generation run
-		l := logger
 
 		if providerCfg == nil {
-			l.Error("Active provider is not configured")
+			logger.Error("Active provider is not configured")
 			unlockRoute()
 			finishRequest()
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
-			break
+			return failedTurn("active provider is not configured", "generation_failed", TurnPhaseFailed)
 		}
 
 		providerConfig := *providerCfg
-		llm := provider.NewCustomOpenAILLM(
-			providerConfig.APIKey,
-			providerConfig.BaseURL,
-			activeModel,
-		)
+		llm := provider.NewCustomOpenAILLM(providerConfig.APIKey, providerConfig.BaseURL, activeModel)
 		unlockRoute()
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 		activity := newInferenceActivity()
+		providerUnavailable := &atomic.Bool{}
 		monitorStop := make(chan struct{})
 		monitorExited := make(chan struct{})
 		go func() {
 			defer close(monitorExited)
-			r.MonitorInference(ctx, monitorStop, activity, &providerConfig)
+			r.monitorInference(ctx, monitorStop, activity, &providerConfig, func(event *Event) {
+				if event != nil && event.Phase == TurnPhaseProviderUnavailable {
+					providerUnavailable.Store(true)
+				}
+				r.events.Emit(event)
+			})
 		}()
 
-		// Call GenerateContent with the streaming function option and tools
 		history, _, _ = r.sess.Snapshot()
 		completion, err := llm.GenerateContent(ctx, history,
 			llms.WithTools(r.tools.InfoForContext(ctx)),
-			llms.WithStreamingFunc(
-				func(ctx context.Context, chunk []byte) error {
-					text := string(chunk)
-
-					contentType, _ := ctx.Value(provider.StreamContextKey).(provider.StreamContentType)
-					if contentType == provider.StreamContentTypeText {
-						fullResponse += text
-					}
-					eventType := EventTypeText
-					phase := TurnPhaseStreamingText
-
-					switch contentType {
-					case provider.StreamContentTypeToolCall:
-						eventType = EventTypeToolCallRequest
-						phase = TurnPhaseStreamingToolCall
-					case provider.StreamContentTypeReasoning:
-						eventType = EventTypeReasoning
-						phase = TurnPhaseStreamingReasoning
-					}
-
-					activity.touch()
-					r.events.Emit(&Event{Type: eventType, Content: text, Phase: phase})
-					return nil
-				},
-			),
+			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+				text := string(chunk)
+				contentType, _ := ctx.Value(provider.StreamContextKey).(provider.StreamContentType)
+				if contentType == provider.StreamContentTypeText {
+					fullResponse += text
+				}
+				eventType := EventTypeText
+				phase := TurnPhaseStreamingText
+				switch contentType {
+				case provider.StreamContentTypeToolCall:
+					eventType = EventTypeToolCallRequest
+					phase = TurnPhaseStreamingToolCall
+				case provider.StreamContentTypeReasoning:
+					eventType = EventTypeReasoning
+					phase = TurnPhaseStreamingReasoning
+				}
+				activity.touch()
+				r.events.Emit(&Event{Type: eventType, Content: text, Phase: phase})
+				return nil
+			}),
 		)
 		close(monitorStop)
 		<-monitorExited
 
 		if err != nil {
-			l.Error("Model generation failed", "model", activeModel, "error", err)
+			logger.Error("Model generation failed", "model", activeModel, "error", err)
 			phase := TurnPhaseFailed
 			content := fmt.Sprintf("[Error: %s]", err)
 			detail := err.Error()
@@ -191,43 +214,65 @@ func (r *turnRunner) RunTurn(req *Request) {
 				}
 			}
 			generationState := GenerationStateFailed
+			failureCode := "generation_failed"
 			if phase == TurnPhaseCanceled {
-				generationState = GenerationStateCanceled
+				generationState, failureCode = GenerationStateCanceled, "canceled"
+			} else if isContextWindowDepletion(detail) {
+				failureCode = "context_window_deplete"
+			} else if providerUnavailable.Load() {
+				failureCode = "provider_unavailable"
 			}
 			r.events.Emit(&Event{Type: EventTypeText, Content: content, Phase: phase, Detail: detail, GenerationState: generationState, End: true})
 			finishRequest()
-			break // break inner loop, let user try again
+			return failedTurn(detail, failureCode, phase)
 		}
 		if completion == nil || len(completion.Choices) == 0 || completion.Choices[0] == nil {
-			l.Error("Model returned no choices", "model", activeModel)
+			logger.Error("Model returned no choices", "model", activeModel)
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: model returned no choices]", Phase: TurnPhaseFailed, Detail: "model returned no choices", GenerationState: GenerationStateFailed, End: true})
 			finishRequest()
-			break
+			return failedTurn("model returned no choices", "generation_failed", TurnPhaseFailed)
 		}
 
 		choice := completion.Choices[0]
-
 		if choice.StopReason == "length" || choice.StopReason == "content_filter" {
 			detail := fmt.Sprintf("Provider stopped with finish reason %q; no tools executed. Retry with a smaller request or adjust provider limits.", choice.StopReason)
-			l.Error("Incomplete model response", "model", activeModel, "finish_reason", choice.StopReason)
+			logger.Error("Incomplete model response", "model", activeModel, "finish_reason", choice.StopReason)
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateIncomplete, End: true})
 			finishRequest()
-			break
+			failureCode := "generation_failed"
+			if choice.StopReason == "length" {
+				failureCode = "context_window_deplete"
+			}
+			return failedTurn(detail, failureCode, TurnPhaseFailed)
 		}
 		if err := r.validateToolCalls(choice); err != nil {
 			recoveryAttempts++
-			l.Error("Invalid model tool call", "model", activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
+			logger.Error("Invalid model tool call", "model", activeModel, "finish_reason", choice.StopReason, "attempt", recoveryAttempts, "error", err)
 			detail := fmt.Sprintf("Invalid tool call: %s", err)
 			if recoveryAttempts > 2 {
 				r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "; correction limit reached]", Phase: TurnPhaseFailed, Detail: detail + "; correction limit reached", GenerationState: GenerationStateFailed, End: true})
 				finishRequest()
-				break
+				return failedTurn(detail+"; correction limit reached", "generation_failed", TurnPhaseFailed)
 			}
 			r.events.Emit(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
-			r.sess.Append(llms.TextParts(llms.ChatMessageTypeHuman,
-				"Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
+			r.sess.Append(llms.TextParts(llms.ChatMessageTypeHuman, "Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
 			finishRequest()
 			continue
+		}
+		if len(choice.ToolCalls) > 0 {
+			toolGenerations++
+			if toolGenerations > r.maxToolGenerations {
+				detail := fmt.Sprintf("tool generation limit exceeded (%d)", r.maxToolGenerations)
+				r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateFailed, End: true})
+				finishRequest()
+				return failedTurn(detail, "infinite_loop", TurnPhaseFailed)
+			}
+			if repeated := repeatedToolCallSignature(choice.ToolCalls, consecutiveSignatures); repeated != "" {
+				detail := fmt.Sprintf("tool call %s repeated in three consecutive generations", repeated)
+				r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateFailed, End: true})
+				finishRequest()
+				return failedTurn(detail, "infinite_loop", TurnPhaseFailed)
+			}
 		}
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
 		assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
@@ -243,7 +288,8 @@ func (r *turnRunner) RunTurn(req *Request) {
 		if len(choice.ToolCalls) == 0 {
 			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 			finishRequest()
-			break
+			outcome.FinalOutput = choice.Content
+			return outcome
 		}
 		failedTools := false
 		for _, call := range choice.ToolCalls {
@@ -264,20 +310,20 @@ func (r *turnRunner) RunTurn(req *Request) {
 			}
 			if toolErr != nil {
 				failedTools = true
-				l.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
-				outcome := *callEvent
-				outcome.State = ToolCallStateFailed
+				logger.Error("Tool execution failed", "tool", toolName, "call_id", call.ID, "error", toolErr)
+				toolOutcome := *callEvent
+				toolOutcome.State = ToolCallStateFailed
 				if errors.Is(toolErr, context.Canceled) {
-					outcome.State = ToolCallStateCanceled
+					toolOutcome.State = ToolCallStateCanceled
 				}
-				outcome.Result = toolResult
-				outcome.Error = toolErr.Error()
-				r.events.Emit(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &outcome})
+				toolOutcome.Result = toolResult
+				toolOutcome.Error = toolErr.Error()
+				r.events.Emit(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &toolOutcome})
 			} else {
-				outcome := *callEvent
-				outcome.State = ToolCallStateSucceeded
-				outcome.Result = toolResult
-				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &outcome})
+				toolOutcome := *callEvent
+				toolOutcome.State = ToolCallStateSucceeded
+				toolOutcome.Result = toolResult
+				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &toolOutcome})
 			}
 			r.sess.Append(llms.MessageContent{
 				Role:  llms.ChatMessageTypeTool,
@@ -288,7 +334,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 			detail := ctx.Err().Error()
 			finishRequest()
 			r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn canceled: " + detail + "]", Phase: TurnPhaseCanceled, Detail: detail, End: true})
-			break
+			return failedTurn(detail, "canceled", TurnPhaseCanceled)
 		}
 		finishRequest()
 		if failedTools {
@@ -298,12 +344,55 @@ func (r *turnRunner) RunTurn(req *Request) {
 		}
 		if toolFailureAttempts >= 3 {
 			detail := "Tools failed in three consecutive responses; stopping to prevent an error loop. Check the tool errors above before retrying."
-			l.Error("Tool recovery limit reached", "model", activeModel)
+			logger.Error("Tool recovery limit reached", "model", activeModel)
 			r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
-			break
+			return failedTurn(detail, "generation_failed", TurnPhaseFailed)
 		}
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
 	}
+}
+
+func failedTurn(detail, code string, phase TurnPhase) TurnOutcome {
+	return TurnOutcome{Status: "failure", Error: detail, FailureCode: code, Phase: phase}
+}
+
+func isContextWindowDepletion(message string) bool {
+	message = strings.ToLower(message)
+	for _, marker := range []string{"context_length_exceeded", "maximum context length", "context window", "prompt is too long"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func repeatedToolCallSignature(calls []llms.ToolCall, consecutive map[string]int) string {
+	current := make(map[string]bool)
+	for _, call := range calls {
+		if call.FunctionCall == nil || call.FunctionCall.Name == "inspect_subagent" {
+			continue
+		}
+		arguments := call.FunctionCall.Arguments
+		var value any
+		if json.Unmarshal([]byte(arguments), &value) == nil {
+			if canonical, err := json.Marshal(value); err == nil {
+				arguments = string(canonical)
+			}
+		}
+		current[call.FunctionCall.Name+":"+arguments] = true
+	}
+	for signature := range consecutive {
+		if !current[signature] {
+			delete(consecutive, signature)
+		}
+	}
+	for signature := range current {
+		consecutive[signature]++
+		if consecutive[signature] >= 3 {
+			return signature
+		}
+	}
+	return ""
 }
 
 func (r *turnRunner) CompactConversation() {

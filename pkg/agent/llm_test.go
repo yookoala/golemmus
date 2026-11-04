@@ -52,6 +52,182 @@ func TestOpenAICompactionRequestIsToolFreeAndTokenBounded(t *testing.T) {
 	}
 }
 
+func TestTurnRunnerExtractsOnlyFinalOutputAndDetectsInfiniteLoopAndContextDepletion(t *testing.T) {
+	t.Run("final output excludes reasoning and intermediate tool generation", func(t *testing.T) {
+		var requests atomic.Int32
+		outcome, _, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, _ *http.Request) {
+			if requests.Add(1) == 1 {
+				writeTestCompletion(writer, map[string]any{
+					"content":           "intermediate assistant text",
+					"reasoning_content": "private thinking",
+					"tool_calls":        []any{testCall("call-1", "read", `{"filename":"a"}`)},
+				}, "tool_calls")
+				return
+			}
+			writeTestCompletion(writer, map[string]any{"content": "final assistant text"}, "stop")
+		}, &recordingReadTool{}, 0, nil)
+		if outcome.Status != "success" || outcome.FinalOutput != "final assistant text" || outcome.Phase != TurnPhaseCompleted {
+			t.Fatalf("outcome = %+v; want only final assistant text", outcome)
+		}
+	})
+
+	t.Run("three identical calls stop before executing the third", func(t *testing.T) {
+		var requests atomic.Int32
+		stub := &recordingReadTool{}
+		outcome, events, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, _ *http.Request) {
+			id := fmt.Sprintf("call-%d", requests.Add(1))
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read", `{"filename":"same"}`)}}, "tool_calls")
+		}, stub, 0, nil)
+		assertInfiniteLoopOutcome(t, outcome, events)
+		if requests.Load() != 3 || len(stub.inputs) != 2 {
+			t.Fatalf("requests=%d, executed tool calls=%d; want third repeated generation blocked", requests.Load(), len(stub.inputs))
+		}
+	})
+
+	t.Run("inspect_subagent repeats are exempt", func(t *testing.T) {
+		var requests atomic.Int32
+		stub := outcomeTestTool{name: "inspect_subagent"}
+		outcome, _, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, _ *http.Request) {
+			if requests.Add(1) <= 3 {
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(fmt.Sprintf("call-%d", requests.Load()), stub.name, `{"subagent_id":"child"}`)}}, "tool_calls")
+				return
+			}
+			writeTestCompletion(writer, map[string]any{"content": "inspected"}, "stop")
+		}, stub, 0, nil)
+		if outcome.Status != "success" || outcome.FinalOutput != "inspected" || requests.Load() != 4 {
+			t.Fatalf("outcome = %+v, requests = %d; inspect_subagent repeats should be allowed", outcome, requests.Load())
+		}
+	})
+
+	t.Run("maximum tool generations stops the next generation", func(t *testing.T) {
+		var requests atomic.Int32
+		stub := &recordingReadTool{}
+		outcome, events, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, _ *http.Request) {
+			index := requests.Add(1)
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(fmt.Sprintf("call-%d", index), "read", fmt.Sprintf(`{"filename":"file-%d"}`, index))}}, "tool_calls")
+		}, stub, 2, nil)
+		assertInfiniteLoopOutcome(t, outcome, events)
+		if requests.Load() != 3 || len(stub.inputs) != 2 {
+			t.Fatalf("requests=%d, executed tool calls=%d; want third tool generation blocked", requests.Load(), len(stub.inputs))
+		}
+	})
+
+	t.Run("stop reason and context errors report depletion", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			handler http.HandlerFunc
+		}{
+			{name: "length", handler: func(writer http.ResponseWriter, _ *http.Request) {
+				writeTestCompletion(writer, map[string]any{"content": "partial"}, "length")
+			}},
+		}
+		for _, message := range []string{"context_length_exceeded", "maximum context length", "context window", "prompt is too long"} {
+			message := message
+			tests = append(tests, struct {
+				name    string
+				handler http.HandlerFunc
+			}{name: message, handler: func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Content-Type", "application/json")
+				writer.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(writer, `{"error":{"message":%q,"type":"invalid_request_error"}}`, message)
+			}})
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				outcome, _, _ := runTurnWithOutcomeTest(t, test.handler, &recordingReadTool{}, 0, nil)
+				if outcome.Status != "failure" || outcome.FailureCode != "context_window_deplete" || outcome.Phase != TurnPhaseFailed {
+					t.Fatalf("outcome = %+v; want context-window depletion", outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("provider unavailability is preserved on generation failure", func(t *testing.T) {
+		unavailable := make(chan struct{})
+		monitor := outcomeTurnMonitor{phase: TurnPhaseProviderUnavailable, emitted: unavailable}
+		outcome, _, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, request *http.Request) {
+			<-unavailable
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(writer, `{"error":{"message":"generation failed"}}`)
+		}, &recordingReadTool{}, 0, monitor)
+		if outcome.Status != "failure" || outcome.FailureCode != "provider_unavailable" {
+			t.Fatalf("outcome = %+v; want provider_unavailable", outcome)
+		}
+	})
+}
+
+type outcomeTestTool struct{ name string }
+
+func (stub outcomeTestTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{Name: stub.name}}
+}
+func (outcomeTestTool) Describe(context.Context, string) string  { return "test subagent inspection" }
+func (outcomeTestTool) Use(context.Context, string) (any, error) { return "ok", nil }
+
+type outcomeTurnMonitor struct {
+	phase   TurnPhase
+	emitted chan struct{}
+}
+
+func (monitor outcomeTurnMonitor) Monitor(_ context.Context, _ <-chan struct{}, _ *InferenceActivity, _ *provider.ProviderConfig, emit func(*Event)) {
+	emit(&Event{Type: EventTypeOperation, Phase: monitor.phase})
+	if monitor.emitted != nil {
+		close(monitor.emitted)
+	}
+}
+
+func runTurnWithOutcomeTest(t *testing.T, handler http.HandlerFunc, stub tool.Tool, maxToolGenerations int, monitor TurnMonitor) (TurnOutcome, []*Event, []llms.MessageContent) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	a := NewAgent(WithContext(ctx), WithTools(tool.NewRegistry(stub)), WithAppConfig(&config.Config{
+		DefaultProvider: "test",
+		Providers: map[string]provider.ProviderConfig{
+			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
+		},
+	}))
+	if maxToolGenerations > 0 {
+		a.runner.SetMaxToolGenerations(maxToolGenerations)
+	}
+	if monitor != nil {
+		a.runner.SetMonitor(monitor)
+	}
+	a.InitializeHistory()
+	eventStream, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	outcome := a.runner.RunTurnWithOutcome(&Request{Content: "Run the requested operation", TurnID: "outcome-test"})
+	var events []*Event
+	for {
+		select {
+		case event, ok := <-eventStream:
+			if !ok {
+				return outcome, events, a.sess.Messages()
+			}
+			if event.Kind == EventKindTurn {
+				events = append(events, event)
+			}
+		default:
+			return outcome, events, a.sess.Messages()
+		}
+	}
+}
+
+func assertInfiniteLoopOutcome(t *testing.T, outcome TurnOutcome, events []*Event) {
+	t.Helper()
+	if outcome.Status != "failure" || outcome.FailureCode != "infinite_loop" || outcome.Phase != TurnPhaseFailed || outcome.Error == "" {
+		t.Fatalf("outcome = %+v; want infinite-loop failure", outcome)
+	}
+	for _, event := range events {
+		if event.Type == EventTypeError && event.Phase == TurnPhaseFailed {
+			return
+		}
+	}
+	t.Fatalf("events = %+v; want EventTypeError in failed phase", events)
+}
+
 func TestRunTurnAutoCompactsBeforeStartingGeneration(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -634,14 +810,15 @@ func TestAgentReportsAndBoundsToolErrors(t *testing.T) {
 	stub := &recordingReadTool{fail: true}
 	var requests atomic.Int32
 	events, history, logs := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
-		id := fmt.Sprintf("call_%d", requests.Add(1))
-		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read", `{"filename":"missing"}`)}}, "tool_calls")
+		attempt := requests.Add(1)
+		id := fmt.Sprintf("call_%d", attempt)
+		writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(id, "read", fmt.Sprintf(`{"filename":"missing-%d"}`, attempt))}}, "tool_calls")
 	}, stub, nil)
 	var structuredFailures int
 	for _, event := range events {
 		if event.ToolCall != nil && event.ToolCall.State == ToolCallStateFailed && event.ToolCall.Error == "file not found" && strings.Contains(event.ToolCall.Result, "file not found") {
 			structuredFailures++
-			if event.Content != "" || event.ToolCall.Intent != `Read file "missing"` {
+			if event.Content != "" || event.ToolCall.Intent != fmt.Sprintf(`Read file "missing-%d"`, structuredFailures) {
 				t.Errorf("tool failure duplicated or lost intent: %+v", event)
 			}
 		}

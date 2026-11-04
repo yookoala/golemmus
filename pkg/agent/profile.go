@@ -230,8 +230,8 @@ func invalidPermission(document *yaml.Node, rules []tool.PermissionRule) (line, 
 			line, column := permissionValueLocation(nodes, i, "effect")
 			return line, column, "effect must be allow or deny"
 		}
-		knownAction := rule.Action == "*" || rule.Action == "read" || rule.Action == "edit" || rule.Action == "write" || rule.Action == "shell"
-		for _, name := range []string{"read", "write_file", "edit_file", "append_file", "delete_file", "glob_search", "grep", "find", "git", "bash", "skill", "list_skills"} {
+		knownAction := rule.Action == "*" || rule.Action == "read" || rule.Action == "edit" || rule.Action == "write" || rule.Action == "shell" || rule.Action == "subagent"
+		for _, name := range []string{"read", "write_file", "edit_file", "append_file", "delete_file", "glob_search", "grep", "find", "git", "bash", "skill", "list_skills", "spawn_subagent", "inspect_subagent", "terminate_subagent"} {
 			knownAction = knownAction || rule.Action == name
 		}
 		if !knownAction || strings.TrimSpace(rule.Action) == "" {
