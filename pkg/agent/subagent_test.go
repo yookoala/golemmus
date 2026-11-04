@@ -289,6 +289,40 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 	}
 }
 
+func TestParentTerminationCascadesToActiveSubagents(t *testing.T) {
+	for _, terminate := range []struct {
+		name string
+		run  func(*Agent)
+	}{
+		{name: "terminate", run: func(parent *Agent) { parent.Terminate() }},
+		{name: "exit", run: func(parent *Agent) { _ = parent.Exit() }},
+	} {
+		t.Run(terminate.name, func(t *testing.T) {
+			parent := NewAgent()
+			childContext, cancelChild := context.WithCancel(context.Background())
+			child := NewAgent(WithContext(childContext), WithActorType(ActorTypeSubAgent))
+			record := &subagentRecord{
+				id: "active-child", status: SubagentStatusRunning, agent: child, cancel: cancelChild,
+			}
+			parent.subagents.mu.Lock()
+			parent.subagents.records[record.id] = record
+			parent.subagents.mu.Unlock()
+
+			terminate.run(parent)
+			select {
+			case <-child.gate.Done():
+			case <-time.After(time.Second):
+				t.Fatal("parent termination did not exit the active child")
+			}
+			select {
+			case <-childContext.Done():
+			case <-time.After(time.Second):
+				t.Fatal("parent termination did not cancel the active child context")
+			}
+		})
+	}
+}
+
 func hasToolResponse(messages []subagentTestChatMessage, toolName string) bool {
 	for _, message := range messages {
 		if message.Role == "tool" && message.Name == toolName {
