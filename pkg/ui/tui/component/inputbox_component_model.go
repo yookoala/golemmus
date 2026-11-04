@@ -13,11 +13,19 @@ type InputSubmitMsg struct {
 	Value string
 }
 
+type EnterKeyMode string
+
+const (
+	EnterKeyModeSubmit  EnterKeyMode = "submit"
+	EnterKeyModeNewline EnterKeyMode = "newline"
+)
+
 type InputBoxCompModel struct {
-	TextArea textarea.Model
-	Width    int
-	Height   int
-	Focused  bool
+	TextArea     textarea.Model
+	Width        int
+	Height       int
+	Focused      bool
+	EnterKeyMode EnterKeyMode
 }
 
 func NewInputBoxModel(initialText ...string) InputBoxCompModel {
@@ -28,7 +36,6 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea.Prompt = "> "
 	textArea.ShowLineNumbers = false
 	textArea.KeyMap.LinePrevious = key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "previous line"))
-	textArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j"))
 	textArea.Focus()
 
 	if len(initialText) > 0 && initialText[0] != "" {
@@ -36,7 +43,9 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 		textArea.CursorEnd()
 	}
 
-	return InputBoxCompModel{TextArea: textArea, Focused: true}
+	model := InputBoxCompModel{TextArea: textArea, Focused: true}
+	model.SetEnterKeyMode(EnterKeyModeSubmit)
+	return model
 }
 
 func (m InputBoxCompModel) Init() tea.Cmd {
@@ -44,13 +53,28 @@ func (m InputBoxCompModel) Init() tea.Cmd {
 }
 
 func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
-	if keyMsg, ok := msg.(tea.KeyMsg); ok && keyMsg.String() == "enter" {
-		return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
+	if keyMsg, ok := msg.(tea.KeyMsg); ok {
+		shouldSubmit := keyMsg.String() == "enter"
+		if m.EnterKeyMode == EnterKeyModeNewline {
+			shouldSubmit = keyMsg.Type == tea.KeyCtrlS || keyMsg.String() == "ctrl+s"
+		}
+		if shouldSubmit {
+			return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
+		}
 	}
 
 	var cmd tea.Cmd
 	m.TextArea, cmd = m.TextArea.Update(msg)
 	return m, cmd
+}
+
+func (m *InputBoxCompModel) SetEnterKeyMode(mode EnterKeyMode) {
+	m.EnterKeyMode = mode
+	if mode == EnterKeyModeNewline {
+		m.TextArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("enter", "shift+enter", "ctrl+j"))
+		return
+	}
+	m.TextArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j"))
 }
 
 func (m *InputBoxCompModel) SetValue(text string) {
