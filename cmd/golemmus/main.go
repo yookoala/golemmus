@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -26,6 +27,11 @@ import (
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
+)
+
+var (
+	versionTag string
+	commitHash string
 )
 
 func main() {
@@ -87,10 +93,98 @@ func main() {
 	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(newConfigCommand())
 	rootCmd.AddCommand(newSessionCommand())
+	rootCmd.AddCommand(newVersionCommand())
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
+	}
+}
+
+func resolveVersion(tag, commit string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	tag = strings.TrimSpace(tag)
+	commit = strings.TrimSpace(commit)
+	if (tag == "" || commit == "") && readBuildInfo != nil {
+		if info, ok := readBuildInfo(); ok && info != nil {
+			if commit == "" {
+				for _, setting := range info.Settings {
+					if setting.Key == "vcs.revision" {
+						commit = strings.TrimSpace(setting.Value)
+						if len(commit) > 7 {
+							commit = commit[:7]
+						}
+						break
+					}
+				}
+			}
+			if tag == "" {
+				buildVersion := strings.TrimSpace(info.Main.Version)
+				if buildVersion != "" && buildVersion != "(devel)" && !strings.HasPrefix(buildVersion, "v0.0.0-") && !isGoPseudoVersion(buildVersion) {
+					tag = buildVersion
+				}
+			}
+		}
+	}
+
+	switch {
+	case tag != "" && commit != "":
+		return fmt.Sprintf("%s (%s)", tag, commit)
+	case tag != "":
+		return tag
+	case commit != "":
+		return commit
+	default:
+		return "dev"
+	}
+}
+
+func isGoPseudoVersion(version string) bool {
+	for _, marker := range []string{"-0.", ".0."} {
+		index := strings.LastIndex(version, marker)
+		if index < 0 {
+			continue
+		}
+		suffix := version[index+len(marker):]
+		if metadata := strings.IndexByte(suffix, '+'); metadata >= 0 {
+			suffix = suffix[:metadata]
+		}
+		parts := strings.SplitN(suffix, "-", 2)
+		if len(parts) != 2 || len(parts[0]) != 14 || len(parts[1]) < 7 {
+			continue
+		}
+		valid := true
+		for _, digit := range parts[0] {
+			if digit < '0' || digit > '9' {
+				valid = false
+				break
+			}
+		}
+		for _, character := range parts[1] {
+			if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return true
+		}
+	}
+	return false
+}
+
+func currentVersion() string {
+	return resolveVersion(versionTag, commitHash, debug.ReadBuildInfo)
+}
+
+func newVersionCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print the version tag or commit hash of golemmus",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), currentVersion())
+			return err
+		},
 	}
 }
 

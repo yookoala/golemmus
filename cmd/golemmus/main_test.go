@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -897,5 +898,55 @@ func TestTerminalReceivingEndsOnlyOnEndEvent(t *testing.T) {
 	}
 	if receiving.Load() {
 		t.Fatal("terminal compaction did not release the prompt")
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		tag       string
+		commit    string
+		buildInfo *debug.BuildInfo
+		buildOK   bool
+		want      string
+	}{
+		{name: "tagged commit", tag: " v0.6.4 ", commit: " 2e84007 ", want: "v0.6.4 (2e84007)"},
+		{name: "untagged commit", commit: " 3f15d22 ", want: "3f15d22"},
+		{name: "build info revision and version", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "v0.6.4"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "2e84007abcdef"}}}, buildOK: true, want: "v0.6.4 (2e84007)"},
+		{name: "build info revision only", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "3f15d22abcdef"}}}, buildOK: true, want: "3f15d22"},
+		{name: "Go pseudo-version falls back to revision", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "v0.6.5-0.20261104101946-3f15d2209e37+dirty"}, Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "3f15d2209e37"}}}, buildOK: true, want: "3f15d22"},
+		{name: "dev fallback", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}}, buildOK: true, want: "dev"},
+		{name: "pseudo version is not a tag", buildInfo: &debug.BuildInfo{Main: debug.Module{Version: "v0.0.0-20261104000000-abcdef123456"}}, buildOK: true, want: "dev"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			readBuildInfo := func() (*debug.BuildInfo, bool) { return test.buildInfo, test.buildOK }
+			if got := resolveVersion(test.tag, test.commit, readBuildInfo); got != test.want {
+				t.Errorf("resolveVersion() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	oldTag, oldCommit := versionTag, commitHash
+	versionTag, commitHash = "v0.6.4", "2e84007"
+	t.Cleanup(func() { versionTag, commitHash = oldTag, oldCommit })
+
+	command := newVersionCommand()
+	var output bytes.Buffer
+	command.SetOut(&output)
+	if err := command.Execute(); err != nil {
+		t.Fatalf("execute version command: %v", err)
+	}
+	if got, want := output.String(), "v0.6.4 (2e84007)\n"; got != want {
+		t.Errorf("version output = %q, want %q", got, want)
+	}
+}
+
+func TestVersionCommandRejectsExtraArguments(t *testing.T) {
+	command := newVersionCommand()
+	command.SetArgs([]string{"extra"})
+	if err := command.Execute(); err == nil {
+		t.Fatal("version command accepted an unexpected argument")
 	}
 }
