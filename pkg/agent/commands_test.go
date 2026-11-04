@@ -36,6 +36,7 @@ func TestParseUserInput(t *testing.T) {
 		{name: "model command", input: "  /models  ", wantCommand: &UserCommand{Name: CommandModel}},
 		{name: "model arguments", input: "/models local model-a", wantCommand: &UserCommand{Name: CommandModel, Arguments: []string{"local", "model-a"}}},
 		{name: "compact command", input: "/compact", wantCommand: &UserCommand{Name: CommandCompact}},
+		{name: "compact flush command", input: "/compact:flush", wantCommand: &UserCommand{Name: CommandCompactFlush}},
 		{name: "agents command", input: "/agents", wantCommand: &UserCommand{Name: CommandAgents}},
 		{name: "agent argument", input: "/agents planner", wantCommand: &UserCommand{Name: CommandAgents, Arguments: []string{"planner"}}},
 		{name: "agents rejects extra arguments", input: "/agents planner extra", wantErr: true, wantErrMsg: "usage: /agents [name]"},
@@ -44,6 +45,7 @@ func TestParseUserInput(t *testing.T) {
 		{name: "legacy model command is unknown", input: "/model", wantErr: true, wantErrMsg: `unknown command "/model"`},
 		{name: "invalid model arguments", input: "/models local", wantErr: true, wantErrMsg: "usage: /models [provider model]"},
 		{name: "compact rejects arguments", input: "/compact now", wantErr: true},
+		{name: "compact flush rejects arguments", input: "/compact:flush now", wantErr: true, wantErrMsg: "usage: /compact:flush"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1270,6 +1272,56 @@ func TestCompactCommandRejectsWhileOperationIsActive(t *testing.T) {
 	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand })
 	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" || event.End {
 		t.Fatalf("busy compaction event = %+v", event)
+	}
+	a.finishOperation()
+}
+
+func TestCompactFlushCommandFlushesCacheAndRejectsInvalidOrBusyRequests(t *testing.T) {
+	a := newCommandTestAgent()
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+	a.modelRegistry.contextSizeCache["provider\x00model"] = cachedContextSize{contextSize: 4096}
+	a.handleUserCommand(&Request{ID: "flush", Command: &UserCommand{Name: CommandCompactFlush}})
+	event := receiveEvent(t, events, func(event *Event) bool { return event.Kind == EventKindCommand && event.Command != nil })
+	if event.Command.Status != CommandStatusSucceeded || event.Command.Code != "" || event.Command.Message != "model context size cache flushed" {
+		t.Fatalf("flush result = %+v", event.Command)
+	}
+	if len(a.modelRegistry.contextSizeCache) != 0 {
+		t.Fatalf("cache not empty after flush: %#v", a.modelRegistry.contextSizeCache)
+	}
+	a.handleUserCommand(&Request{ID: "flush-invalid", Command: &UserCommand{Name: CommandCompactFlush, Arguments: []string{"extra"}}})
+	event = receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "flush-invalid"
+	})
+	if event.Command.Status != CommandStatusRejected || event.Command.Code != "invalid_arguments" || event.Command.Message != "usage: /compact:flush" {
+		t.Fatalf("invalid flush result = %+v", event.Command)
+	}
+	for _, tc := range []struct {
+		name    string
+		command *UserCommand
+	}{
+		{"continuation", &UserCommand{Name: CommandCompactFlush, Continuation: json.RawMessage(`{}`)}},
+		{"result", &UserCommand{Name: CommandCompactFlush, Result: &CommandUIResult{}}},
+	} {
+		a.modelRegistry.contextSizeCache["provider\x00model"] = cachedContextSize{contextSize: 4096}
+		requestID := "flush-invalid-" + tc.name
+		a.handleUserCommand(&Request{ID: requestID, Command: tc.command})
+		event = receiveEvent(t, events, func(event *Event) bool {
+			return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == requestID
+		})
+		if event.Command.Status != CommandStatusRejected || event.Command.Code != "invalid_arguments" || len(a.modelRegistry.contextSizeCache) != 1 {
+			t.Fatalf("invalid flush %s result/cache = %+v/%#v", tc.name, event.Command, a.modelRegistry.contextSizeCache)
+		}
+	}
+	if !a.tryBeginCommandOperation() {
+		t.Fatal("failed to establish active operation")
+	}
+	a.handleUserCommand(&Request{ID: "flush-busy", Command: &UserCommand{Name: CommandCompactFlush}})
+	event = receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "flush-busy"
+	})
+	if event.Command.Status != CommandStatusRejected || event.Command.Code != "busy" || event.Command.Message != "/compact:flush is unavailable while the agent is busy" {
+		t.Fatalf("busy flush result = %+v", event.Command)
 	}
 	a.finishOperation()
 }

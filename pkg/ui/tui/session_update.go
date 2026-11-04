@@ -567,7 +567,7 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
 		if command.Message != "" {
 			g.ensureConversation()
-			if err := g.Conversation.AppendEvent(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message}); err != nil {
+			if err := g.Conversation.AppendEvent(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message, End: !g.Receiving}); err != nil {
 				g.Conversation.AppendError(err)
 			}
 		}

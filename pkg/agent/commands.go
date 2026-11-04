@@ -9,10 +9,11 @@ import (
 type CommandName string
 
 const (
-	CommandModel    CommandName = "models"
-	CommandCompact  CommandName = "compact"
-	CommandSessions CommandName = "sessions"
-	CommandAgents   CommandName = "agents"
+	CommandModel        CommandName = "models"
+	CommandCompact      CommandName = "compact"
+	CommandCompactFlush CommandName = "compact:flush"
+	CommandSessions     CommandName = "sessions"
+	CommandAgents       CommandName = "agents"
 )
 
 const CommandContinuationVersion = 1
@@ -129,6 +130,10 @@ func ParseUserInput(input string) (ParsedUserInput, error) {
 	case CommandCompact:
 		if len(fields) != 1 {
 			return ParsedUserInput{}, fmt.Errorf("usage: /compact")
+		}
+	case CommandCompactFlush:
+		if len(fields) != 1 {
+			return ParsedUserInput{}, fmt.Errorf("usage: /compact:flush")
 		}
 	case CommandSessions:
 		if len(fields) != 1 {

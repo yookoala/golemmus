@@ -121,3 +121,143 @@ func TestLoadProxySettingsFromEnvironment(t *testing.T) {
 		t.Fatalf("proxy settings = listen %q, api_key %q, proxy_url %q", cfg.Listen, cfg.APIKey, cfg.ProxyURL)
 	}
 }
+
+func TestCompactionThresholdParsingAndDefaults(t *testing.T) {
+	write := func(content string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cases := []struct {
+		value string
+		want  int
+	}{
+		{"80%", 800}, {"60%", 600}, {"16000", 16000}, {"\"16000\"", 16000}, {"16k", 16000}, {"12.5K", 12500},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			cfg, err := Load(write("session:\n  compaction:\n    threshold: " + tc.value + "\n"))
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			policy, err := cfg.SessionPolicy()
+			if err != nil {
+				t.Fatalf("SessionPolicy: %v", err)
+			}
+			trigger := policy.Compaction.TriggerTokens(1000)
+			if trigger != tc.want {
+				t.Fatalf("TriggerTokens(1000) = %d, want %d", trigger, tc.want)
+			}
+		})
+	}
+	cfg, err := Load(write("providers: {}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := cfg.SessionPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !policy.Compaction.Auto || policy.Compaction.RefreshTurns != 5 || !policy.Compaction.Threshold.IsPercentage() || policy.Compaction.TriggerTokens(1000) != 800 {
+		t.Fatalf("default compaction policy = %#v", policy.Compaction)
+	}
+	if got := DefaultSessionPolicy().Compaction.RefreshTurns; got != 5 {
+		t.Fatalf("DefaultSessionPolicy refresh turns = %d, want 5", got)
+	}
+	zeroRefreshPath := write("session:\n  compaction:\n    refresh_turns: 0\n")
+	zeroRefresh, err := Load(zeroRefreshPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroPolicy, err := zeroRefresh.SessionPolicy()
+	if err != nil || zeroPolicy.Compaction.RefreshTurns != 5 {
+		t.Fatalf("zero refresh turns policy = %#v, err = %v", zeroPolicy.Compaction, err)
+	}
+}
+
+func TestLoadRejectsInvalidCompactionThresholdsAndRules(t *testing.T) {
+	for _, yamlValue := range []string{"0", "-1", "0.5", "0.8", "1.5", ".nan", "101%", "0%", "-5%", "0k", "-2k", "0.0001k"} {
+		t.Run(yamlValue, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "session:\n  compaction:\n    threshold: " + yamlValue + "\n"
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("Load accepted invalid threshold %q", yamlValue)
+			}
+		})
+	}
+	for _, extra := range []string{
+		"refresh_turns: -1",
+		"rules:\n      - match: []\n        auto: false",
+		"rules:\n      - match: model-*",
+		"rules:\n      - match:\n          - provider: ' ' \n        auto: false",
+		"rules:\n      - match:\n          - provider: x\n            extra: y\n        auto: false",
+	} {
+		t.Run(extra, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			content := "session:\n  compaction:\n    " + extra + "\n"
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("Load accepted invalid compaction rule/config:\n%s", content)
+			}
+		})
+	}
+}
+
+func TestCompactionRulesResolveBothMatchSchemesInOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	content := `session:
+  compaction:
+    auto: true
+    threshold: 80%
+    rules:
+      - match: ["model/*", "qwen-?"]
+        threshold: 60%
+      - match:
+          - id: "*"
+            provider: "local-*"
+          - provider_type: ollama
+        auto: false
+      - match:
+          id: "model/*"
+          provider: local-main
+        auto: true
+        threshold: 12k
+`
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := cfg.ResolveCompactionPolicy("local-main", "ollama", "model/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !policy.Auto || policy.TriggerTokens(1000) != 12000 {
+		t.Fatalf("later structured rule did not override: %#v", policy)
+	}
+	policy, err = cfg.ResolveCompactionPolicy("remote", "openai", "model/a")
+	if err != nil || policy.TriggerTokens(1000) != 600 {
+		t.Fatalf("string rule not matched across providers: %#v, %v", policy, err)
+	}
+	policy, err = cfg.ResolveCompactionPolicy("remote", "openai", "qwen-x")
+	if err != nil || policy.TriggerTokens(1000) != 600 {
+		t.Fatalf("question-mark wildcard did not match one character: %#v, %v", policy, err)
+	}
+	policy, err = cfg.ResolveCompactionPolicy("other", "ollama", "other-model")
+	if err != nil || policy.Auto {
+		t.Fatalf("provider_type rule not matched: %#v, %v", policy, err)
+	}
+	if policy.NeedsContextSize() {
+		t.Fatal("disabled policy must not need context size")
+	}
+}

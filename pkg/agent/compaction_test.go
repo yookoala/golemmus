@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -165,5 +166,41 @@ func TestLLMCompactorLeavesPriorSummaryOutWhenPostPromptCallFails(t *testing.T) 
 	})
 	if err == nil || len(generator.sources) != 2 {
 		t.Fatalf("expected both calls and an error, got calls=%d err=%v", len(generator.sources), err)
+	}
+}
+
+func TestEstimateTokensCountsUTF8MessagePartsAndTools(t *testing.T) {
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeHuman, "abc"),
+		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "id", Name: "tool", Content: "世界"}}},
+	}
+	tools := []llms.Tool{{Type: "function", Function: &llms.FunctionDefinition{Name: "test"}}}
+	encodedTools, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 4 + 1 + 4 + (len("世界")+3)/4 + (len(encodedTools)+3)/4
+	if got := EstimateTokens(messages, tools); got != want {
+		t.Fatalf("EstimateTokens() = %d, want %d", got, want)
+	}
+}
+
+func TestHasCompactableWorkOnlyForUnsummarizedSegmentsOrToolWork(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history []llms.MessageContent
+		last    int
+		want    bool
+	}{
+		{"prior history", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "old"), llms.TextParts(llms.ChatMessageTypeAI, "answer"), llms.TextParts(llms.ChatMessageTypeHuman, "latest")}, 3, true},
+		{"already summarized", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeSystem, "summary"), llms.TextParts(llms.ChatMessageTypeHuman, "latest"), llms.TextParts(llms.ChatMessageTypeAI, "note")}, 2, false},
+		{"recent tool work", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "latest"), {Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{Content: "result"}}}}, 1, true},
+		{"invalid anchor", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system")}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasCompactableWork(tc.history, tc.last); got != tc.want {
+				t.Fatalf("hasCompactableWork() = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 
@@ -20,13 +21,111 @@ type modelRegistry struct {
 	activeProviderKey string
 	activeProviderCfg *provider.ProviderConfig
 	activeModel       string
+	contextSizeMu     sync.Mutex
+	contextSizeCache  map[string]cachedContextSize
+}
+
+type cachedContextSize struct {
+	contextSize    int
+	turnsRemaining int
 }
 
 func newModelRegistry() *modelRegistry {
 	return &modelRegistry{
 		ioLock:            new(sync.RWMutex),
 		activeProviderKey: "default",
+		contextSizeCache:  make(map[string]cachedContextSize),
 	}
+}
+
+// ResolveTriggerTokens returns the effective compaction trigger for the active
+// route. Context metadata is only inspected when an enabled percentage policy
+// requires it.
+func (r *modelRegistry) ResolveTriggerTokens(logger *slog.Logger, turnsPerRefresh int) int {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	r.ioLock.RLock()
+	appConfig := r.appConfig
+	providerKey := r.activeProviderKey
+	modelID := r.activeModel
+	var providerCfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		providerCfg = &copyCfg
+	}
+	r.ioLock.RUnlock()
+	if appConfig == nil || providerCfg == nil {
+		return 0
+	}
+	policy, err := appConfig.ResolveCompactionPolicy(providerKey, providerCfg.Type, modelID)
+	if err != nil {
+		logger.Warn("unable to resolve compaction policy", "error", err)
+		return 0
+	}
+	if !policy.NeedsContextSize() {
+		return policy.TriggerTokens(0)
+	}
+	return policy.TriggerTokens(r.resolveContextSizeForRoute(logger, providerKey, providerCfg, modelID, turnsPerRefresh))
+}
+
+// ResolveContextSize returns the active model's cached context size, refreshing
+// metadata at most once per configured number of turns. Provider I/O is done
+// without holding either registry lock.
+func (r *modelRegistry) ResolveContextSize(turnsPerRefresh int) int {
+	r.ioLock.RLock()
+	providerKey := r.activeProviderKey
+	modelID := r.activeModel
+	var providerCfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		providerCfg = &copyCfg
+	}
+	r.ioLock.RUnlock()
+	return r.resolveContextSizeForRoute(slog.Default(), providerKey, providerCfg, modelID, turnsPerRefresh)
+}
+
+func (r *modelRegistry) resolveContextSizeForRoute(logger *slog.Logger, providerKey string, providerCfg *provider.ProviderConfig, modelID string, turnsPerRefresh int) int {
+	if providerCfg == nil || modelID == "" {
+		return 0
+	}
+	if turnsPerRefresh < 1 {
+		turnsPerRefresh = 1
+	}
+	key := providerKey + "\x00" + modelID
+	r.contextSizeMu.Lock()
+	if cached, ok := r.contextSizeCache[key]; ok && cached.turnsRemaining > 0 {
+		cached.turnsRemaining--
+		r.contextSizeCache[key] = cached
+		r.contextSizeMu.Unlock()
+		return cached.contextSize
+	}
+	r.contextSizeMu.Unlock()
+
+	contextSize := 0
+	providerType, ok := provider.Index.Get(providerCfg.Type)
+	if !ok {
+		logger.Debug("provider type unavailable for context-size inspection", "provider", providerKey, "type", providerCfg.Type, "model", modelID)
+	} else {
+		info, err := providerType.GetModelInfo(providerCfg, modelID)
+		if err != nil {
+			logger.Warn("failed to inspect model context size", "provider", providerKey, "model", modelID, "error", err)
+		} else if info == nil {
+			logger.Debug("provider returned no model metadata", "provider", providerKey, "model", modelID)
+		} else {
+			contextSize = info.ContextSize
+		}
+	}
+	r.contextSizeMu.Lock()
+	r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh - 1}
+	r.contextSizeMu.Unlock()
+	return contextSize
+}
+
+func (r *modelRegistry) FlushContextSizeCache() {
+	r.contextSizeMu.Lock()
+	r.contextSizeCache = make(map[string]cachedContextSize)
+	r.contextSizeMu.Unlock()
 }
 
 func (r *modelRegistry) AppConfig() *config.Config {

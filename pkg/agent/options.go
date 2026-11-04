@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -221,12 +222,13 @@ type AgentConfig struct {
 	TurnMonitorOptions    *TurnMonitorOptions
 	TurnMonitor           TurnMonitor
 	EventPublisher        EventPublisher
+	TokenEstimator        func([]llms.MessageContent, []llms.Tool) int
 }
 
 // OptionsFromConfig converts a declarative AgentConfig into options in stable
 // field order, omitting values that were not configured.
 func OptionsFromConfig(cfg AgentConfig) []AgentOption {
-	options := make([]AgentOption, 0, 15)
+	options := make([]AgentOption, 0, 16)
 	if cfg.Context != nil {
 		options = append(options, WithContext(cfg.Context))
 	}
@@ -271,6 +273,9 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 	}
 	if cfg.EventPublisher != nil {
 		options = append(options, WithEventPublisher(cfg.EventPublisher))
+	}
+	if cfg.TokenEstimator != nil {
+		options = append(options, WithTokenEstimator(cfg.TokenEstimator))
 	}
 	return options
 }
@@ -381,6 +386,16 @@ func WithConversationCompactor(compactor session.ConversationCompactor) AgentOpt
 			return fmt.Errorf("conversation compactor cannot be nil")
 		}
 		a.runner.SetCompactor(compactor)
+		return nil
+	})
+}
+
+func WithTokenEstimator(estimator func([]llms.MessageContent, []llms.Tool) int) AgentOption {
+	return newAgentOption("set custom token estimator", func(a *Agent) error {
+		if estimator == nil {
+			return fmt.Errorf("token estimator cannot be nil")
+		}
+		a.runner.SetTokenEstimator(estimator)
 		return nil
 	})
 }

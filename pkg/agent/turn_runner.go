@@ -15,23 +15,25 @@ import (
 )
 
 type turnRunner struct {
-	spec          *agentSpec
-	sess          *session.Session
-	modelRegistry *modelRegistry
-	tools         *tool.Registry
-	events        EventPublisher
-	gate          *operationGate
-	monitor       TurnMonitor
-	compactor     session.ConversationCompactor
+	spec           *agentSpec
+	sess           *session.Session
+	modelRegistry  *modelRegistry
+	tools          *tool.Registry
+	events         EventPublisher
+	gate           *operationGate
+	monitor        TurnMonitor
+	compactor      session.ConversationCompactor
+	tokenEstimator func([]llms.MessageContent, []llms.Tool) int
 }
 
 func newTurnRunner(spec *agentSpec, sess *session.Session, modelRegistry *modelRegistry, gate *operationGate, monitor TurnMonitor) *turnRunner {
 	return &turnRunner{
-		spec:          spec,
-		sess:          sess,
-		modelRegistry: modelRegistry,
-		gate:          gate,
-		monitor:       monitor,
+		spec:           spec,
+		sess:           sess,
+		modelRegistry:  modelRegistry,
+		gate:           gate,
+		monitor:        monitor,
+		tokenEstimator: EstimateTokens,
 	}
 }
 
@@ -50,6 +52,10 @@ func (r *turnRunner) Compactor() session.ConversationCompactor { return r.compac
 func (r *turnRunner) SetCompactor(compactor session.ConversationCompactor) { r.compactor = compactor }
 
 func (r *turnRunner) SetTools(tools *tool.Registry) { r.tools = tools }
+
+func (r *turnRunner) SetTokenEstimator(estimator func([]llms.MessageContent, []llms.Tool) int) {
+	r.tokenEstimator = estimator
+}
 
 func (r *turnRunner) SetEvents(events EventPublisher) { r.events = events }
 
@@ -71,10 +77,39 @@ func (r *turnRunner) RunTurn(req *Request) {
 
 	r.sess.AppendUserPrompt(req.Content)
 
+	refreshTurns := 5
+	if appConfig := r.modelRegistry.AppConfig(); appConfig != nil {
+		if policy, err := appConfig.SessionPolicy(); err == nil {
+			refreshTurns = policy.Compaction.RefreshTurns
+		}
+	}
+	logger := r.spec.Logger()
+	triggerTokens := r.modelRegistry.ResolveTriggerTokens(logger, refreshTurns)
+	var lastCompactedVersion uint64
 	recoveryAttempts := 0
 	toolFailureAttempts := 0
 	for {
 		var fullResponse string
+		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
+		ctx := tool.WithSecurityContext(reqCtx, r.spec.SecurityContext())
+		r.events.SetContext(turnID, "")
+		history, lastUserIndex, version := r.sess.Snapshot()
+		toolsForContext := r.tools.InfoForContext(ctx)
+		if triggerTokens > 0 && version != lastCompactedVersion && hasCompactableWork(history, lastUserIndex) && r.tokenEstimator(history, toolsForContext) >= triggerTokens {
+			err := r.runCompaction(ctx, false)
+			if err != nil {
+				if ctx.Err() != nil {
+					finishRequest()
+					r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn canceled]", Phase: TurnPhaseCanceled, Detail: "context canceled", End: true})
+					break
+				}
+				logger.Error("Automatic context compaction failed; continuing without compaction", "error", err)
+				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompacting, Content: "[Auto-compaction skipped: " + err.Error() + "]"})
+				lastCompactedVersion = version
+			} else {
+				_, _, lastCompactedVersion = r.sess.Snapshot()
+			}
+		}
 		generationID := uuid.NewString()
 		r.events.SetContext(turnID, generationID)
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
@@ -82,9 +117,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 		// Generate on the fly using active configuration
 		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
 		// Setup cancelable context for this generation run
-		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
-		ctx := tool.WithSecurityContext(reqCtx, r.spec.SecurityContext())
-		l := r.spec.Logger()
+		l := logger
 
 		if providerCfg == nil {
 			l.Error("Active provider is not configured")
@@ -111,7 +144,7 @@ func (r *turnRunner) RunTurn(req *Request) {
 		}()
 
 		// Call GenerateContent with the streaming function option and tools
-		history, _, _ := r.sess.Snapshot()
+		history, _, _ = r.sess.Snapshot()
 		completion, err := llm.GenerateContent(ctx, history,
 			llms.WithTools(r.tools.InfoForContext(ctx)),
 			llms.WithStreamingFunc(
@@ -276,23 +309,28 @@ func (r *turnRunner) RunTurn(req *Request) {
 func (r *turnRunner) CompactConversation() {
 	ctx, cleanup := r.gate.WithCancelContext(r.spec.Context())
 	defer cleanup()
+	_ = r.runCompaction(ctx, true)
+}
 
+func (r *turnRunner) runCompaction(ctx context.Context, endTurn bool) error {
 	// Pre-check the compaction anchor so the "Nothing to compact" phases are
 	// decided before any compactor is selected. Session.Compact re-snapshots
 	// the history and guards its rewrite with its own version check.
 	history, lastUserIndex, _ := r.sess.Snapshot()
 	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
-		r.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt")
-		return
+		r.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt", endTurn)
+		return nil
 	}
 	_, input, err := session.SegmentConversation(history, lastUserIndex)
 	if err != nil {
-		r.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
+		if endTurn {
+			r.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error(), true)
+		}
+		return err
 	}
 	if len(input.BeforeLastUser) == 0 && len(input.AfterLastUser) == 0 {
-		r.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize")
-		return
+		r.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no messages to summarize", endTurn)
+		return nil
 	}
 
 	providerConfig, model, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
@@ -307,8 +345,10 @@ func (r *turnRunner) CompactConversation() {
 		}
 	}
 	if err != nil {
-		r.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error())
-		return
+		if endTurn {
+			r.emitCompactionEnd(TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]", err.Error(), true)
+		}
+		return err
 	}
 
 	activity := newInferenceActivity()
@@ -335,22 +375,25 @@ func (r *turnRunner) CompactConversation() {
 	close(monitorStop)
 	<-monitorExited
 	if err != nil {
-		phase, content := TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]"
-		if errors.Is(err, context.Canceled) {
-			phase, content = TurnPhaseCanceled, "[Compaction canceled]"
+		if endTurn {
+			phase, content := TurnPhaseFailed, "[Compaction failed: "+err.Error()+"]"
+			if errors.Is(err, context.Canceled) {
+				phase, content = TurnPhaseCanceled, "[Compaction canceled]"
+			}
+			r.emitCompactionEnd(phase, content, err.Error(), true)
 		}
-		r.emitCompactionEnd(phase, content, err.Error())
-		return
+		return err
 	}
-	r.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "")
+	r.emitCompactionEnd(TurnPhaseCompacted, "[Conversation compacted]", "", endTurn)
+	return nil
 }
 
-func (r *turnRunner) emitCompactionEnd(phase TurnPhase, content, detail string) {
+func (r *turnRunner) emitCompactionEnd(phase TurnPhase, content, detail string, endTurn bool) {
 	typeOfEvent := EventTypeOperation
 	if phase == TurnPhaseFailed || phase == TurnPhaseCanceled {
 		typeOfEvent = EventTypeError
 	}
-	r.events.Emit(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: true})
+	r.events.Emit(&Event{Type: typeOfEvent, Content: content, Phase: phase, Detail: detail, End: endTurn})
 }
 
 func (r *turnRunner) validateToolCalls(choice *llms.ContentChoice) error {

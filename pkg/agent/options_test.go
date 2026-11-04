@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -169,6 +170,7 @@ func TestOptionsFromConfig(t *testing.T) {
 	monitor := testTurnMonitor{}
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	compactor := testConversationCompactor{}
+	estimator := func([]llms.MessageContent, []llms.Tool) int { return 7 }
 	configOptions := OptionsFromConfig(AgentConfig{
 		Context:               context.Background(),
 		ActorType:             ActorTypeAgent,
@@ -187,6 +189,7 @@ func TestOptionsFromConfig(t *testing.T) {
 		},
 		EventPublisher: eventPublisher,
 		TurnMonitor:    monitor,
+		TokenEstimator: estimator,
 	})
 	wantDescriptions := []string{
 		"set base context (nil=false)",
@@ -204,6 +207,7 @@ func TestOptionsFromConfig(t *testing.T) {
 		"set turn monitor options (idle=1s, delay=1s, minPing=1s)",
 		"set custom turn monitor (agent.testTurnMonitor)",
 		"set custom event publisher (agent.testEventPublisher)",
+		"set custom token estimator",
 	}
 	if len(configOptions) != len(wantDescriptions) {
 		t.Fatalf("OptionsFromConfig() returned %d options, want %d", len(configOptions), len(wantDescriptions))
@@ -218,7 +222,7 @@ func TestOptionsFromConfig(t *testing.T) {
 	}
 
 	a := NewAgent(configOptions...)
-	if a.spec.ID() == uuid.Nil || a.spec.Logger() != logger || a.runner.Compactor() != compactor || a.spec.SystemPrompt() != "configured prompt" || a.spec.FirstMessage() != "start" || a.spec.ActorType() != ActorTypeAgent || a.events != eventPublisher || a.runner.Monitor() != monitor {
+	if a.spec.ID() == uuid.Nil || a.spec.Logger() != logger || a.runner.Compactor() != compactor || a.runner.tokenEstimator(nil, nil) != 7 || a.spec.SystemPrompt() != "configured prompt" || a.spec.FirstMessage() != "start" || a.spec.ActorType() != ActorTypeAgent || a.events != eventPublisher || a.runner.Monitor() != monitor {
 		t.Fatal("OptionsFromConfig options did not configure agent")
 	}
 }

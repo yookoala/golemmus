@@ -47,6 +47,10 @@ type compactCommand struct {
 	a *Agent
 }
 
+type compactFlushCommand struct {
+	a *Agent
+}
+
 func newCompactCommand(a *Agent) *compactCommand {
 	return &compactCommand{a: a}
 }
@@ -55,6 +59,28 @@ func (c *compactCommand) Name() CommandName { return CommandCompact }
 
 func (c *compactCommand) Handle(request *Request) {
 	c.handleCompactCommand(request)
+}
+
+func newCompactFlushCommand(a *Agent) *compactFlushCommand {
+	return &compactFlushCommand{a: a}
+}
+
+func (c *compactFlushCommand) Name() CommandName { return CommandCompactFlush }
+
+func (c *compactFlushCommand) Handle(request *Request) {
+	a := c.a
+	command := request.Command
+	if len(command.Arguments) != 0 || len(command.Continuation) != 0 || command.Result != nil {
+		a.emitCommandEvent(request, CommandStatusRejected, "invalid_arguments", "usage: /compact:flush")
+		return
+	}
+	if !a.gate.TryBeginCommand() {
+		a.emitCommandEvent(request, CommandStatusRejected, "busy", "/compact:flush is unavailable while the agent is busy")
+		return
+	}
+	a.modelRegistry.FlushContextSizeCache()
+	a.gate.FinishOperation()
+	a.emitCommandEvent(request, CommandStatusSucceeded, "", "model context size cache flushed")
 }
 
 func (a *Agent) runCommandLoop() {
