@@ -337,6 +337,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.OutputBox, cmd = m.OutputBox.Update(msg)
 		return m, cmd
 	case tea.KeyMsg:
+		if msg.String() == "ctrl+b" && m.Receiving {
+			if bg, ok := m.Agent.(interface{ BackgroundSubagents() bool }); ok {
+				bg.BackgroundSubagents()
+				return m, nil
+			}
+		}
 		if msg.String() == "ctrl+c" {
 			if m.Receiving {
 				m.GlobalState.requestCancellation()

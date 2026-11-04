@@ -38,6 +38,7 @@ type testAgentClient struct {
 	terminated int
 	subscribed int
 	canceled   int
+	background int
 }
 
 func (a *testAgentClient) Send(request *agent.Request) error {
@@ -56,6 +57,11 @@ func (a *testAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 
 func (a *testAgentClient) Terminate() {
 	a.terminated++
+}
+
+func (a *testAgentClient) BackgroundSubagents() bool {
+	a.background++
+	return true
 }
 
 type alternateTestState struct {
@@ -1409,6 +1415,21 @@ func TestBasicStateModelRoutesCommandsWhileReceiving(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if promptCmd != nil || len(client.requests) != 1 || !model.Receiving {
 		t.Fatal("ordinary prompt should remain blocked while receiving")
+	}
+}
+
+func TestBasicStateModelBackgroundsSubagentsWithCtrlBWhileReceiving(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.Receiving = true
+
+	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	if command != nil || client.background != 1 {
+		t.Fatalf("ctrl+b while receiving: background calls=%d command=%t, want one call and no command", client.background, command != nil)
+	}
+	if !updated.(BasicStateModel).Receiving {
+		t.Fatal("backgrounding subagents should not directly alter the active turn state")
 	}
 }
 

@@ -73,10 +73,10 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 		switch {
 		case latestUser == "Spawn two independent tasks":
 			if parentGenerations.Add(1) == 1 {
-				inheritCall := testCall("spawn-inherit", "spawn_subagent", `{"prompt":"INHERIT_TASK"}`)
+				inheritCall := testCall("spawn-inherit", "spawn_subagent", `{"prompt":"INHERIT_TASK","background":true}`)
 				inheritCall["index"] = 1
 				writeTestCompletion(writer, map[string]any{"tool_calls": []any{
-					testCall("spawn-profile", "spawn_subagent", `{"prompt":"PROFILE_TASK","agent":"worker","system_prompt":"Custom child instructions","model":"test/alternate","permissions":[{"action":"bash","resource":"*","effect":"allow"}]}`),
+					testCall("spawn-profile", "spawn_subagent", `{"prompt":"PROFILE_TASK","agent":"worker","system_prompt":"Custom child instructions","model":"test/alternate","permissions":[{"action":"bash","resource":"*","effect":"allow"}],"background":true}`),
 					inheritCall,
 				}}, "tool_calls")
 				return
@@ -166,7 +166,7 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 				if err := json.Unmarshal([]byte(event.ToolCall.Result), &response); err != nil {
 					t.Fatalf("spawn_subagent response %q is invalid JSON: %v", event.ToolCall.Result, err)
 				}
-				if response["status"] != "spawned" || response["subagent_id"] == "" || !strings.Contains(fmt.Sprint(response["message"]), "notified automatically") {
+				if response["status"] != "spawned" || response["subagent_id"] == "" || response["background"] != true || !strings.Contains(fmt.Sprint(response["message"]), "notified automatically") {
 					t.Fatalf("spawn_subagent response = %+v, want immediate spawned status and ID", response)
 				}
 				spawned++
@@ -326,6 +326,189 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 	}
 	if choice, err := database.GetLastChoice("model"); err != nil || choice != nil {
 		t.Errorf("subagent model selection persisted a parent model choice: choice=%+v error=%v", choice, err)
+	}
+}
+
+func TestSpawnSubagentDefaultsToForegroundAndReturnsResultWithoutWakeup(t *testing.T) {
+	runSubagentModeTest(t, false, false)
+}
+
+func TestSpawnSubagentBackgroundYieldsUntilCompletionWakeup(t *testing.T) {
+	runSubagentModeTest(t, true, false)
+}
+
+func TestBackgroundSubagentsDetachesForegroundSpawn(t *testing.T) {
+	runSubagentModeTest(t, false, true)
+}
+
+func runSubagentModeTest(t *testing.T, background, detach bool) {
+	t.Helper()
+	childStarted := make(chan struct{}, 1)
+	releaseChild := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseChild) }) }
+	var parentGenerations atomic.Int32
+	var wakeupRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload subagentTestChatRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, message := range payload.Messages {
+			if message.Role == "user" {
+				latestUser = message.Content
+			}
+		}
+		switch {
+		case latestUser == "start child":
+			parentGenerations.Add(1)
+			if !hasToolResponse(payload.Messages, "spawn_subagent") {
+				args := `{"prompt":"child task"}`
+				if background {
+					args = `{"prompt":"child task","background":true}`
+				}
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("spawn", "spawn_subagent", args)}}, "tool_calls")
+				return
+			}
+			writeTestCompletion(writer, map[string]any{"content": "parent consumed child result"}, "stop")
+		case latestUser == "child task":
+			childStarted <- struct{}{}
+			<-releaseChild
+			writeTestCompletion(writer, map[string]any{"content": "child final output"}, "stop")
+		case strings.HasPrefix(latestUser, "[Subagent "):
+			wakeupRequests.Add(1)
+			writeTestCompletion(writer, map[string]any{"content": "parent handled wakeup"}, "stop")
+		default:
+			http.Error(writer, "unexpected model request for "+latestUser, http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	defer release()
+
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "subagent-mode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	permissions := make(chan subagentTestPermissionSnapshot, 1)
+	root, cancel := newSubagentTestAgent(t, server.URL, t.TempDir(), database, permissions)
+	defer cancel()
+	defer root.Exit()
+	eventsCh, unsubscribe := root.Subscribe()
+	defer unsubscribe()
+	events := make(chan *Event, 256)
+	go func() {
+		for event := range eventsCh {
+			events <- event
+		}
+	}()
+	go root.Run()
+	if err := root.Send(&Request{Content: "start child", TurnID: "parent-turn"}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-childStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child did not start")
+	}
+	if parentGenerations.Load() != 1 {
+		t.Fatalf("parent generated %d times while child was blocked, want exactly once", parentGenerations.Load())
+	}
+	if detach {
+		if !root.BackgroundSubagents() {
+			t.Fatal("BackgroundSubagents() returned false for an active foreground child")
+		}
+	}
+
+	if background || detach {
+		waitForTurnEnd(t, events, "parent-turn")
+		if parentGenerations.Load() != 1 {
+			t.Fatalf("parent performed extra generation before child completion: %d", parentGenerations.Load())
+		}
+	} else {
+		select {
+		case event := <-events:
+			if event != nil && event.ToolCall != nil && event.ToolCall.Name == "spawn_subagent" && event.ToolCall.State == ToolCallStateSucceeded {
+				t.Fatalf("foreground spawn returned before child completion: %s", event.ToolCall.Result)
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if parentGenerations.Load() != 1 {
+			t.Fatalf("parent generated %d times before foreground child completed, want exactly once", parentGenerations.Load())
+		}
+	}
+
+	release()
+	if background || detach {
+		deadline := time.After(5 * time.Second)
+		for wakeupRequests.Load() == 0 {
+			select {
+			case <-deadline:
+				t.Fatal("background child completion did not wake the parent")
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	} else {
+		gotResult := false
+		deadline := time.After(5 * time.Second)
+		for !gotResult {
+			select {
+			case event := <-events:
+				if event == nil || event.ToolCall == nil || event.ToolCall.Name != "spawn_subagent" || event.ToolCall.State != ToolCallStateSucceeded {
+					continue
+				}
+				var result SubagentResult
+				if err := json.Unmarshal([]byte(event.ToolCall.Result), &result); err != nil {
+					t.Fatalf("foreground result is invalid JSON %q: %v", event.ToolCall.Result, err)
+				}
+				if result.Status != "success" || result.Output != "child final output" {
+					t.Fatalf("foreground tool result = %+v, want completed child result", result)
+				}
+				gotResult = true
+			case <-deadline:
+				t.Fatal("foreground spawn did not return the child result")
+			}
+		}
+		waitForTurnEnd(t, events, "parent-turn")
+		time.Sleep(100 * time.Millisecond)
+		if wakeupRequests.Load() != 0 {
+			t.Fatalf("foreground child queued %d duplicate wakeups", wakeupRequests.Load())
+		}
+		if parentGenerations.Load() != 2 {
+			t.Fatalf("parent generations = %d, want initial and result-consuming generations", parentGenerations.Load())
+		}
+	}
+}
+
+func waitForTurnEnd(t *testing.T, events <-chan *Event, turnID string) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event != nil && event.TurnID == turnID && event.End {
+				if event.Phase != TurnPhaseCompleted {
+					t.Fatalf("turn %q ended in phase %q, want completed", turnID, event.Phase)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("turn %q did not end", turnID)
+		}
+	}
+}
+
+func TestSpawnSubagentToolExposesBackgroundOption(t *testing.T) {
+	parameters, ok := spawnSubagentTool{}.Info().Function.Parameters.(map[string]any)
+	if !ok {
+		t.Fatalf("spawn_subagent parameters have type %T, want map", spawnSubagentTool{}.Info().Function.Parameters)
+	}
+	properties := parameters["properties"].(map[string]any)
+	background, ok := properties["background"].(map[string]any)
+	if !ok || background["type"] != "boolean" {
+		t.Fatalf("background schema = %#v, want boolean property", properties["background"])
 	}
 }
 

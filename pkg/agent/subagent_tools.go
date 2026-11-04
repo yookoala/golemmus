@@ -18,7 +18,7 @@ func (spawnSubagentTool) Info() llms.Tool {
 		Type: "function",
 		Function: &llms.FunctionDefinition{
 			Name:        "spawn_subagent",
-			Description: "Starts an independent subagent in the background and returns immediately. Do not poll or spin after spawning; continue other useful work or end your turn. You will be notified automatically when it completes.",
+			Description: "Starts a subagent. By default, wait for the final result; set background=true to return immediately and receive a notification on completion.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -26,6 +26,7 @@ func (spawnSubagentTool) Info() llms.Tool {
 					"agent":         map[string]any{"type": "string", "description": "Optional stock agent profile name"},
 					"system_prompt": map[string]any{"type": "string", "description": "Optional custom system prompt"},
 					"model":         map[string]any{"type": "string", "description": "Optional provider/model override"},
+					"background":    map[string]any{"type": "boolean", "description": "Run in background and return immediately (default false waits for completion)"},
 					"permissions": map[string]any{
 						"type": "array",
 						"items": map[string]any{"type": "object", "properties": map[string]any{
