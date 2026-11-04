@@ -138,10 +138,18 @@ session:
     threshold: 80%
     refresh_turns: 5
     rules:
-      - match: "lmstudio-community/*"
+      - match:
+          - "lmstudio-community/*"
+          - "google/*"
         threshold: 16k
       - match:
-          provider_type: ollama
+          - id: "openai/*"
+            provider: ollama-local
+          - id: "qwen-*"
+            provider: llama-server
+        threshold: 12k
+      - match:
+          - provider_type: ollama
         auto: false
 ` + "```\n"
 
