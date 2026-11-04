@@ -23,6 +23,11 @@ type FullScreenOutputStateModel struct {
 }
 
 func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBoxCompModel) FullScreenOutputStateModel {
+	if conversation := global.ActiveConversation(); conversation != nil {
+		output.Conversation = conversation
+		output.Transcript = conversation.Transcript
+		output.Refresh()
+	}
 	model := FullScreenOutputStateModel{
 		GlobalState: global,
 		OutputBox:   output,
@@ -51,6 +56,14 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.TokenPeekVisible = !m.TokenPeekVisible
 			return m, nil
 		}
+		if key.String() == "ctrl+n" && m.CycleTab(1) {
+			m.bindActiveConversation()
+			return m, nil
+		}
+		if key.String() == "ctrl+b" && m.CycleTab(-1) {
+			m.bindActiveConversation()
+			return m, nil
+		}
 	}
 	previousToken := m.LatestToken
 	sessionUpdate := (&m.GlobalState).Update(msg)
@@ -58,6 +71,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.RestoreHandoff != nil {
 			m.GlobalState.completeSessionRestore(&sessionUpdate, func() {
 				m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
+				m.bindActiveConversation()
 				m.HelpVisible = false
 				m.peekActive = false
 				m.peekFrame = 0
@@ -73,7 +87,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.peekActive = false
 		}
 		if sessionUpdate.RefreshConversation {
-			m.OutputBox.Refresh()
+			m.bindActiveConversation()
 		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
@@ -146,6 +160,14 @@ func (m *FullScreenOutputStateModel) resize(width, height int) {
 		return
 	}
 	m.OutputBox.SetSize(width, height)
+}
+
+func (m *FullScreenOutputStateModel) bindActiveConversation() {
+	if conversation := m.ActiveConversation(); conversation != nil {
+		m.OutputBox.Conversation = conversation
+		m.OutputBox.Transcript = conversation.Transcript
+		m.OutputBox.Refresh()
+	}
 }
 
 func (m *FullScreenOutputStateModel) scroll(delta int) {
@@ -251,6 +273,7 @@ func fullScreenTurnIsActive(global GlobalState) bool {
 		agent.TurnPhaseStreamingToolCall,
 		agent.TurnPhaseExecutingTool,
 		agent.TurnPhaseWaitingForModel,
+		agent.TurnPhaseWaitingForSubagent,
 		agent.TurnPhaseCheckingProvider,
 		agent.TurnPhaseProviderReachable,
 		agent.TurnPhaseProviderUnavailable,
@@ -306,7 +329,7 @@ func compactFullScreenTurnStatus(global GlobalState) string {
 		return "Stream"
 	case agent.TurnPhaseStreamingToolCall, agent.TurnPhaseExecutingTool:
 		return "Tool"
-	case agent.TurnPhaseWaitingForModel, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderReachable, agent.TurnPhaseProviderUnavailable:
+	case agent.TurnPhaseWaitingForModel, agent.TurnPhaseWaitingForSubagent, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderReachable, agent.TurnPhaseProviderUnavailable:
 		return "Wait"
 	case agent.TurnPhaseCompacting:
 		return "Compact"
@@ -422,6 +445,8 @@ func fullScreenTurnStatus(global GlobalState) string {
 		return "Running tool"
 	case agent.TurnPhaseWaitingForModel, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderReachable, agent.TurnPhaseProviderUnavailable:
 		return "Waiting for model"
+	case agent.TurnPhaseWaitingForSubagent:
+		return "Waiting for subagent"
 	case agent.TurnPhaseCompacting:
 		return "Compacting"
 	case agent.TurnPhaseNoRecentActivity:

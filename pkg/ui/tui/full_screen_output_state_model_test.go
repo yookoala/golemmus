@@ -9,7 +9,37 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
+
+func TestFullScreenOutputSwitchesSubagentConversations(t *testing.T) {
+	primary := component.NewConversationModel()
+	primary.AppendUserMessage("primary transcript")
+	childConversation := component.NewConversationModel()
+	childConversation.AppendUserMessage("child transcript")
+	global := GlobalState{
+		Conversation: primary,
+		Subagents: []*SubagentTabState{{
+			ID: "child-1", Name: "researcher", Conversation: childConversation,
+		}},
+		ActiveTabID: "child-1",
+	}
+	full := NewFullScreenOutputStateModel(global, component.NewOutputBoxModelWithConversation(primary))
+	if full.OutputBox.Conversation != childConversation || !strings.Contains(full.OutputBox.Content, "child transcript") {
+		t.Fatalf("full-screen output did not bind selected subagent: conversation=%p content=%q", full.OutputBox.Conversation, full.OutputBox.Content)
+	}
+
+	updated, _ := full.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	full = updated.(FullScreenOutputStateModel)
+	if full.ActiveTabID != "" || full.OutputBox.Conversation != primary || !strings.Contains(full.OutputBox.Content, "primary transcript") {
+		t.Fatalf("Ctrl+B did not switch full-screen output to primary: active=%q content=%q", full.ActiveTabID, full.OutputBox.Content)
+	}
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	full = updated.(FullScreenOutputStateModel)
+	if full.ActiveTabID != "child-1" || full.OutputBox.Conversation != childConversation {
+		t.Fatalf("Ctrl+N did not switch full-screen output to subagent: active=%q", full.ActiveTabID)
+	}
+}
 
 func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 	model := NewBasicStateModel()

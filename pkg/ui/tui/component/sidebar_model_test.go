@@ -26,6 +26,18 @@ func TestSidebarShowsActiveAgent(t *testing.T) {
 	}
 }
 
+func TestSidebarRendersSubagentSummary(t *testing.T) {
+	model := NewSidebarModel()
+	if model.SubagentSummary != "-" {
+		t.Fatalf("default subagent summary = %q, want -", model.SubagentSummary)
+	}
+	model.SubagentSummary = "1 running · 2 done"
+	view := model.View()
+	if !strings.Contains(view, "SUBAGENTS") || !strings.Contains(view, "1 running · 2 done") {
+		t.Fatalf("subagent summary missing from sidebar: %q", view)
+	}
+}
+
 func TestSidebarSpinnerAdvancesOnlyWhileActive(t *testing.T) {
 	model := NewSidebarModel()
 	initialView := model.spinner.View()
