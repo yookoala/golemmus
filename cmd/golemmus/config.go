@@ -16,6 +16,7 @@ import (
 )
 
 func newConfigCommand() *cobra.Command {
+	var colorMode string
 	command := &cobra.Command{
 		Use:   "config",
 		Short: "Open the interactive configuration wizard",
@@ -25,21 +26,20 @@ func newConfigCommand() *cobra.Command {
 			runConfigWizard()
 		},
 	}
-	command.AddCommand(newConfigHelpCommand())
+	command.PersistentFlags().StringVar(&colorMode, "color", "auto", "Colorize output: auto, always, or never")
+	command.AddCommand(newConfigHelpCommand(&colorMode))
 	return command
 }
 
-func newConfigHelpCommand() *cobra.Command {
-	var colorMode string
+func newConfigHelpCommand(colorMode *string) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "help",
 		Short: "Describe all supported config.yaml options",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return printConfigHelp(cmd.OutOrStdout(), colorMode)
+			return printConfigHelp(cmd.OutOrStdout(), *colorMode)
 		},
 	}
-	command.Flags().StringVar(&colorMode, "color", "auto", "Colorize output: auto, always, or never")
 	return command
 }
 
@@ -96,31 +96,35 @@ func colorizeConfigHelpProse(prose string) string {
 		boldYellow = "\x1b[1;33m"
 		muted      = "\x1b[38;5;245m"
 	)
-	for _, annotation := range []string{
-		"(string)", "(string, optional)", "([]string, optional)", "(bool, optional)",
-		"(map, optional)", "(duration, optional)", "(int, optional)", "(string or int, optional)", "([]rule, optional)",
-	} {
-		prose = strings.ReplaceAll(prose, annotation, muted+annotation+"\x1b[0m")
-	}
-	for _, option := range []string{
-		"default_provider", "proxy_url", "api_key", "listen", "name", "type", "base_url", "model",
-		"models", "model_self_management", "extra", "backup_interval", "backup_keep", "retention",
-		"compaction.auto", "compaction.threshold", "compaction.refresh_turns", "compaction.rules",
-		"rules", "match", "id", "provider", "provider_type", "threshold", "auto",
-	} {
-		pattern := regexp.MustCompile(`\b` + regexp.QuoteMeta(option) + `\b`)
-		prose = pattern.ReplaceAllString(prose, boldYellow+option+"\x1b[0m")
-	}
-	prose = strings.ReplaceAll(prose, "Scheme A", boldGreen+"Scheme A"+"\x1b[0m")
-	prose = strings.ReplaceAll(prose, "Scheme B", boldGreen+"Scheme B"+"\x1b[0m")
+	const reset = "\x1b[0m"
+	headings := map[string]struct{}{}
 	for _, heading := range []string{
 		"Configuration files", "Top-level options", "Providers: providers.<key>", "Database: database",
 		"Sessions and automatic context compaction: session", "Example config.yaml",
 	} {
-		prose = strings.ReplaceAll(prose, heading, boldCyan+heading+"\x1b[0m")
+		headings[heading] = struct{}{}
 	}
-	return prose
+	var output strings.Builder
+	for index, line := range strings.Split(prose, "\n") {
+		if index > 0 {
+			output.WriteByte('\n')
+		}
+		if _, ok := headings[line]; ok {
+			output.WriteString(boldCyan + line + reset)
+			continue
+		}
+		if match := configHelpOptionHeader.FindStringSubmatch(line); match != nil {
+			output.WriteString("  " + boldYellow + match[1] + reset + " " + muted + match[2] + reset)
+			continue
+		}
+		line = strings.ReplaceAll(line, "Scheme A", boldGreen+"Scheme A"+reset)
+		line = strings.ReplaceAll(line, "Scheme B", boldGreen+"Scheme B"+reset)
+		output.WriteString(line)
+	}
+	return output.String()
 }
+
+var configHelpOptionHeader = regexp.MustCompile(`^  ([a-z0-9_.]+) (\([^)]+\))$`)
 
 func colorizeConfigHelpYAML(block string) string {
 	const (

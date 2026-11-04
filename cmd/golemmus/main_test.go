@@ -165,6 +165,44 @@ func TestConfigHelpCommandColorModes(t *testing.T) {
 	}
 }
 
+func TestConfigHelpPersistentColorFlag(t *testing.T) {
+	outputs := make([]string, 0, 2)
+	for _, args := range [][]string{
+		{"config", "--color=always", "help"},
+		{"config", "help", "--color=always"},
+	} {
+		root := &cobra.Command{Use: "golemmus"}
+		root.AddCommand(newConfigCommand())
+		var output bytes.Buffer
+		root.SetOut(&output)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("execute %v: %v", args, err)
+		}
+		outputs = append(outputs, output.String())
+	}
+	if outputs[0] != outputs[1] {
+		t.Fatal("color flag before and after help produced different output")
+	}
+	if !strings.Contains(outputs[0], "\x1b[") {
+		t.Fatal("--color=always did not colorize config help")
+	}
+	if strings.Contains(outputs[0], "\x1b[1;33mcompaction.\x1b[1;33m") {
+		t.Fatal("colorized config help contains nested highlighting for compaction.auto")
+	}
+
+	command := newConfigCommand()
+	var helpOutput bytes.Buffer
+	command.SetOut(&helpOutput)
+	command.SetArgs([]string{"--help"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("execute config --help: %v", err)
+	}
+	if !strings.Contains(helpOutput.String(), "--color") {
+		t.Fatal("config --help does not list the persistent --color flag")
+	}
+}
+
 func TestConfigHelpYAMLColorizationStylesCommentsWithoutChangingText(t *testing.T) {
 	const plain = "# full-line comment\nkey: value # inline comment\n"
 	colored := colorizeConfigHelpYAML(plain)
