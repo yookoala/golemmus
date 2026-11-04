@@ -272,6 +272,10 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
+		if msg.event.Kind == agent.EventKindSubagent || msg.event.SubagentID != "" {
+			effect.Command = g.waitForNextEvent(msg.events)
+			return effect
+		}
 		if msg.event.Kind == agent.EventKindCommand {
 			command := msg.event.Command
 			if command != nil && command.Name == agent.CommandSessions {

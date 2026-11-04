@@ -27,16 +27,21 @@ type ModelInfo struct {
 // and other initialization parameters. It manages the interaction between an agent
 // and its caller (user or other agent).
 type Agent struct {
-	spec          agentSpec
-	sess          *session.Session
-	manager       *session.Manager
-	modelRegistry *modelRegistry
-	tools         *tool.Registry
-	events        EventPublisher
-	gate          *operationGate
-	commands      *commandRouter
-	runner        *turnRunner
-	chRequests    chan *Request
+	spec             agentSpec
+	sess             *session.Session
+	manager          *session.Manager
+	modelRegistry    *modelRegistry
+	tools            *tool.Registry
+	events           EventPublisher
+	gate             *operationGate
+	commands         *commandRouter
+	runner           *turnRunner
+	chRequests       chan *Request
+	subagents        *SubagentManager
+	subagentDepth    int
+	subagentMaxDepth int
+	subagentParent   *SubagentManager
+	subagentRecord   *subagentRecord
 }
 
 type TurnPhase string
@@ -130,8 +135,9 @@ type Request struct {
 type RequestKind string
 
 const (
-	RequestKindUser    RequestKind = "user"
-	RequestKindCommand RequestKind = "user_command"
+	RequestKindUser          RequestKind = "user"
+	RequestKindCommand       RequestKind = "user_command"
+	RequestKindSubagentEvent RequestKind = "subagent_event"
 )
 
 type ActorType int
@@ -178,6 +184,9 @@ type Event struct {
 	Session           *db.ConversationSession
 	SessionLeaseToken string
 	SessionHandoff    *session.SessionRestoreHandoff
+	SubagentID        string
+	ParentActorID     uuid.UUID
+	Subagent          *SubagentEvent
 
 	Content    string
 	Type       EventType
@@ -291,6 +300,14 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			a.tools = tool.NewRegistry(tool.AllTools()...)
 		}
 	}
+	maxDepth := a.subagentMaxDepth
+	if maxDepth <= 0 {
+		maxDepth = defaultSubagentMaxDepth
+	}
+	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth)
+	a.commands.SetEvents(a.events)
+	a.runner.SetEvents(&subagentWaitPublisher{parent: a.events, manager: a.subagents})
+	registerSubagentTool(a.tools, a.subagents)
 	a.runner.SetTools(a.tools)
 	return
 }
@@ -401,6 +418,10 @@ func (a *Agent) appendUserPrompt(content string) {
 // generate responses using the OpenAI API.
 func (a *Agent) Run() {
 	a.InitializeHistory()
+	if a.spec.ActorType() == ActorTypeSubAgent {
+		a.runSubagent()
+		return
+	}
 	go a.runCommandLoop()
 	for {
 		select {
@@ -412,6 +433,44 @@ func (a *Agent) Run() {
 			}
 			a.runner.RunTurn(req)
 			a.gate.FinishOperation()
+		}
+	}
+}
+
+func (a *Agent) runSubagent() {
+	if a.subagentRecord != nil && a.subagentRecord.cancel != nil {
+		defer a.subagentRecord.cancel()
+	}
+	for {
+		select {
+		case <-a.gate.Done():
+			for a.subagents.HasActiveChildren() {
+				changed := a.subagents.waitForChildren()
+				<-changed
+			}
+			if a.subagentParent != nil {
+				a.subagentParent.complete(a.subagentRecord, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
+			}
+			return
+		case request := <-a.chRequests:
+			if request == nil {
+				continue
+			}
+			if !a.gate.BeginOperation() {
+				return
+			}
+			outcome := a.runner.RunTurnWithOutcome(request)
+			a.gate.FinishOperation()
+			if a.subagents.HasActiveChildren() {
+				if a.subagentParent != nil {
+					a.subagentParent.setWaiting(a.subagentRecord)
+				}
+				continue
+			}
+			if a.subagentParent != nil {
+				a.subagentParent.complete(a.subagentRecord, outcome)
+			}
+			return
 		}
 	}
 }
@@ -457,6 +516,9 @@ func (a *Agent) Send(req *Request) error {
 
 // Exit signals the agent to stop its main loop and exit gracefully.
 func (a *Agent) Exit() error {
+	if a.subagents != nil {
+		a.subagents.TerminateAll()
+	}
 	a.gate.Exit(a.events.Close)
 	return nil
 }
@@ -464,6 +526,9 @@ func (a *Agent) Exit() error {
 // Terminate interrupts the currently ongoing inference or tool call.
 func (a *Agent) Terminate() {
 	a.gate.Terminate()
+	if a.subagents != nil {
+		a.subagents.TerminateAll()
+	}
 }
 
 // Peek returns the last generated message, or an error if there's no history.
