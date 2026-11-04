@@ -121,6 +121,42 @@ func TestBasicStateModelUsesConfiguredEnterKeyMode(t *testing.T) {
 	}
 }
 
+func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing.T) {
+	t.Run("from global state", func(t *testing.T) {
+		global := GlobalState{
+			Conversation:       component.NewConversationModel(),
+			EnterKeyMode:       component.EnterKeyModeNewline,
+			ReasoningCollapsed: true,
+			SidebarVisible:     true,
+			TokenPeekVisible:   true,
+		}
+		model := NewBasicStateModelFromGlobalState(global)
+		if model.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !model.OutputBox.ReasoningCollapsed {
+			t.Fatalf("reconstructed component settings: enter=%q reasoningCollapsed=%t", model.InputBox.EnterKeyMode, model.OutputBox.ReasoningCollapsed)
+		}
+	})
+
+	t.Run("after session restore", func(t *testing.T) {
+		model, _, _, handoff := newSessionRestoreViewFixture(t)
+		model.EnterKeyMode = component.EnterKeyModeNewline
+		model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
+		model.ReasoningCollapsed = true
+		model.OutputBox.SetReasoningCollapsed(true)
+		model.Initialized = true
+		model.ViewWidth, model.ViewHeight = 100, 30
+
+		leased := handoff.Session()
+		updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+			Kind: agent.EventKindSession, Session: &leased,
+			SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff,
+		}})
+		model = updated.(BasicStateModel)
+		if model.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !model.OutputBox.ReasoningCollapsed {
+			t.Fatalf("restored component settings: enter=%q reasoningCollapsed=%t", model.InputBox.EnterKeyMode, model.OutputBox.ReasoningCollapsed)
+		}
+	})
+}
+
 func TestBasicStateModel_Update(t *testing.T) {
 	m := NewBasicStateModel("initial prompt")
 
@@ -2137,6 +2173,9 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 
 func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) {
 	model, client, target, handoff := newSessionRestoreViewFixture(t)
+	model.EnterKeyMode = component.EnterKeyModeNewline
+	model.ReasoningCollapsed = true
+	model.OutputBox.SetReasoningCollapsed(true)
 	model.Initialized = true
 	model.ViewWidth = 100
 	model.ViewHeight = 30
@@ -2160,8 +2199,11 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) 
 	if full.TurnState != (TurnState{}) || full.LatestToken != "" || full.PromptDraft != "" || full.HelpVisible || full.peekActive || full.peekFrame != 0 || full.peekColorIndex != 0 {
 		t.Fatalf("full-screen restore retained transient state: %+v", full)
 	}
+	if !full.ReasoningCollapsed || !full.OutputBox.ReasoningCollapsed || full.EnterKeyMode != component.EnterKeyModeNewline {
+		t.Fatalf("full-screen restore lost preferences: global reasoning=%t output reasoning=%t enter=%q", full.ReasoningCollapsed, full.OutputBox.ReasoningCollapsed, full.EnterKeyMode)
+	}
 	returned := full.returnToBasic(nil)
-	if returned.InputBox.Value() != "" || returned.ModelSelectorVisible || returned.Selection != nil {
+	if returned.InputBox.Value() != "" || returned.ModelSelectorVisible || returned.Selection != nil || returned.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !returned.OutputBox.ReasoningCollapsed {
 		t.Fatal("returning to basic view revived transient restore state")
 	}
 	if strings.Count(full.OutputBox.Content, "[Session interrupted]") != 1 {

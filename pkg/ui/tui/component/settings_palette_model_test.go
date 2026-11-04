@@ -33,11 +33,16 @@ func TestSettingsPaletteRendersBorderlessUniformBackgroundAndSingleRowHighlight(
 		// #E2E8F0 light highlight background: 48;2;226;232;240
 		if strings.Contains(line, "48;2;226;232;240") {
 			highlightedRows++
+			if strings.Count(line, "48;2;226;232;240") < 2 {
+				t.Fatalf("highlighted label and value segments must both retain their background: %q", line)
+			}
 			if !strings.Contains(ansi.Strip(line), "Enter Key Mode") {
 				t.Fatalf("unexpected highlighted row content: %q", ansi.Strip(line))
 			}
 		} else if !strings.Contains(line, "48;2;28;30;36") {
 			t.Fatalf("non-highlighted row missing uniform #1C1E24 dark grey background: %q", line)
+		} else if strings.Count(line, "48;2;28;30;36") < 2 {
+			t.Fatalf("unfocused label and value segments must both retain their background: %q", line)
 		}
 	}
 	if highlightedRows != 1 {

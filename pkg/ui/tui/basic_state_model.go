@@ -151,6 +151,7 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		model.EnterKeyMode = configuredDefaultEnterKeyMode()
 	}
 	model.InputBox.SetEnterKeyMode(model.EnterKeyMode)
+	model.OutputBox.SetReasoningCollapsed(model.ReasoningCollapsed)
 	model.bindActiveConversation(true)
 	model.syncViewedTab(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
@@ -630,7 +631,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 	m.GlobalState.completeSessionRestore(effect, func() {
 		m.InputBox = component.NewInputBoxModel()
+		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
 		m.OutputBox = component.NewOutputBoxModelWithConversation(effect.RestoredConversation)
+		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 		m.Sidebar = component.NewSidebarModel()
 		m.ModelSelector = component.NewModelSelectorModel(nil)
 		m.ModelSelectorVisible = false
