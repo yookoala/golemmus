@@ -65,6 +65,103 @@ func TestSecurityContextRules(t *testing.T) {
 	}
 }
 
+func TestNarrowSecurityContextInheritsAndNeverExpandsParentPermissions(t *testing.T) {
+	workDir := t.TempDir()
+	parent := &tool.SecurityContext{
+		AgentName: "parent",
+		WorkDir:   workDir,
+		Rules: []tool.PermissionRule{
+			{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+			{Action: "git", Resource: "status*", Effect: tool.EffectAllow},
+		},
+	}
+	child := tool.NarrowSecurityContext(parent, "child", "", []tool.PermissionRule{
+		{Action: "*", Resource: "*", Effect: tool.EffectAllow},
+	})
+	if child == nil || child.AgentName != "child" || child.WorkDir != workDir || child.Parent == nil {
+		t.Fatalf("NarrowSecurityContext() = %#v; want child inheriting parent work directory and policy", child)
+	}
+	ctx := tool.WithSecurityContext(context.Background(), child)
+	if tool.CanUseTool(ctx, "bash") {
+		t.Fatal("child wildcard allow expanded the parent's denied tool permissions")
+	}
+	if err := tool.CheckPathPermission(ctx, "write_file", filepath.Join(workDir, "file.txt")); err == nil {
+		t.Fatal("child wildcard allow expanded the parent's denied path permissions")
+	}
+	if err := tool.CheckCommandPermission(ctx, "git", "push origin main"); err == nil {
+		t.Fatal("child wildcard allow expanded the parent's denied command permissions")
+	}
+	if !tool.CanUseTool(ctx, "read") {
+		t.Fatal("child wildcard allow removed the parent's read permission")
+	}
+	if err := tool.CheckPathPermission(ctx, "read", filepath.Join(workDir, "notes.txt")); err != nil {
+		t.Fatalf("inherited read permission denied: %v", err)
+	}
+	if err := tool.CheckCommandPermission(ctx, "git", "status --short"); err != nil {
+		t.Fatalf("inherited git status permission denied: %v", err)
+	}
+
+	narrowed := tool.NarrowSecurityContext(parent, "narrowed", "", []tool.PermissionRule{
+		{Action: "*", Resource: "*", Effect: tool.EffectAllow},
+		{Action: "bash", Resource: "*", Effect: tool.EffectDeny},
+		{Action: "read", Resource: "private/**", Effect: tool.EffectDeny},
+		{Action: "git", Resource: "push*", Effect: tool.EffectDeny},
+	})
+	narrowedCtx := tool.WithSecurityContext(context.Background(), narrowed)
+	if tool.CanUseTool(narrowedCtx, "bash") {
+		t.Fatal("child deny rule did not narrow tool permissions")
+	}
+	if err := tool.CheckPathPermission(narrowedCtx, "read", filepath.Join(workDir, "private", "secret.txt")); err == nil {
+		t.Fatal("child deny rule did not narrow path permissions")
+	}
+	if err := tool.CheckPathPermission(narrowedCtx, "read", filepath.Join(workDir, "public.txt")); err != nil {
+		t.Fatalf("child deny rule also denied an allowed path: %v", err)
+	}
+	if err := tool.CheckCommandPermission(narrowedCtx, "git", "push origin main"); err == nil {
+		t.Fatal("child deny rule did not narrow command permissions")
+	}
+	if err := tool.CheckCommandPermission(narrowedCtx, "git", "status --short"); err != nil {
+		t.Fatalf("child deny rule also denied an allowed command: %v", err)
+	}
+
+	grandparent := &tool.SecurityContext{AgentName: "grandparent", Rules: []tool.PermissionRule{{Action: "read", Resource: "**", Effect: tool.EffectAllow}}}
+	parent.Parent = grandparent
+	childRules := []tool.PermissionRule{{Action: "read", Resource: "**", Effect: tool.EffectAllow}}
+	deepChild := tool.NarrowSecurityContext(parent, "deep-child", "", childRules)
+	parent.Rules[0].Effect = tool.EffectDeny
+	grandparent.Rules[0].Effect = tool.EffectDeny
+	childRules[0].Effect = tool.EffectDeny
+	if deepChild.Rules[0].Effect != tool.EffectAllow || deepChild.Parent.Rules[0].Effect != tool.EffectDeny || deepChild.Parent.Parent.Rules[0].Effect != tool.EffectAllow {
+		t.Fatalf("NarrowSecurityContext did not deep-copy rules and parent chain: %#v", deepChild)
+	}
+	if deepChild.Parent == parent || deepChild.Parent.Parent == grandparent {
+		t.Fatal("NarrowSecurityContext retained an input parent pointer")
+	}
+
+	noRules := tool.NarrowSecurityContext(nil, "", "", nil)
+	if noRules != nil {
+		t.Fatalf("NarrowSecurityContext(nil, no rules) = %#v, want nil", noRules)
+	}
+}
+
+func TestSubagentActionGroupMatchesSubagentTools(t *testing.T) {
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		Rules: []tool.PermissionRule{
+			{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "subagent", Resource: "*", Effect: tool.EffectAllow},
+		},
+	})
+	for _, name := range []string{"spawn_subagent", "inspect_subagent", "terminate_subagent"} {
+		if !tool.CanUseTool(ctx, name) {
+			t.Errorf("CanUseTool(%q) = false; want subagent action group allow", name)
+		}
+	}
+	if tool.CanUseTool(ctx, "bash") {
+		t.Fatal("subagent action group allowed an unrelated tool")
+	}
+}
+
 func TestCheckPathPermissionBlocksSymlinkEscape(t *testing.T) {
 	workDir := t.TempDir()
 	outside := t.TempDir()

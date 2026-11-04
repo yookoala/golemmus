@@ -48,6 +48,7 @@ const (
 	TurnPhaseStreamingToolCall   TurnPhase = "streaming_tool_call"
 	TurnPhaseExecutingTool       TurnPhase = "executing_tool"
 	TurnPhaseWaitingForModel     TurnPhase = "waiting_for_model"
+	TurnPhaseWaitingForSubagent  TurnPhase = "waiting_for_subagent"
 	TurnPhaseNoRecentActivity    TurnPhase = "no_recent_activity"
 	TurnPhaseCheckingProvider    TurnPhase = "checking_provider"
 	TurnPhaseProviderReachable   TurnPhase = "provider_reachable"

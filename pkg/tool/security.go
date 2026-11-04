@@ -25,6 +25,35 @@ type SecurityContext struct {
 	AgentName string
 	WorkDir   string
 	Rules     []PermissionRule
+	Parent    *SecurityContext
+}
+
+// CloneSecurityContext returns a deep copy of a security context and its parent chain.
+func CloneSecurityContext(sc *SecurityContext) *SecurityContext {
+	if sc == nil {
+		return nil
+	}
+	clone := *sc
+	clone.Rules = append([]PermissionRule(nil), sc.Rules...)
+	clone.Parent = CloneSecurityContext(sc.Parent)
+	return &clone
+}
+
+// NarrowSecurityContext creates a child security context whose permissions are
+// constrained by a deep copy of the parent's context.
+func NarrowSecurityContext(parent *SecurityContext, agentName, workDir string, rules []PermissionRule) *SecurityContext {
+	if parent == nil && len(rules) == 0 {
+		return nil
+	}
+	if workDir == "" && parent != nil {
+		workDir = parent.WorkDir
+	}
+	return &SecurityContext{
+		AgentName: agentName,
+		WorkDir:   workDir,
+		Rules:     append([]PermissionRule(nil), rules...),
+		Parent:    CloneSecurityContext(parent),
+	}
 }
 
 type securityContextKey struct{}
@@ -39,10 +68,11 @@ func SecurityContextFrom(ctx context.Context) *SecurityContext {
 }
 
 var actionGroups = map[string][]string{
-	"read":  {"read", "glob_search", "grep", "find"},
-	"edit":  {"write_file", "edit_file", "append_file", "delete_file"},
-	"write": {"write_file", "edit_file", "append_file", "delete_file"},
-	"shell": {"bash"},
+	"read":     {"read", "glob_search", "grep", "find"},
+	"edit":     {"write_file", "edit_file", "append_file", "delete_file"},
+	"write":    {"write_file", "edit_file", "append_file", "delete_file"},
+	"shell":    {"bash"},
+	"subagent": {"spawn_subagent", "inspect_subagent", "terminate_subagent"},
 }
 
 func actionMatches(action, toolName string) bool {
@@ -62,8 +92,17 @@ func actionMatches(action, toolName string) bool {
 
 // CanUseTool reports whether a tool has any potentially permitted operation.
 func CanUseTool(ctx context.Context, toolName string) bool {
-	sc := SecurityContextFrom(ctx)
-	if sc == nil || len(sc.Rules) == 0 {
+	return canUseTool(SecurityContextFrom(ctx), toolName)
+}
+
+func canUseTool(sc *SecurityContext, toolName string) bool {
+	if sc == nil {
+		return true
+	}
+	if sc.Parent != nil && !canUseTool(sc.Parent, toolName) {
+		return false
+	}
+	if len(sc.Rules) == 0 {
 		return true
 	}
 	denied := false
@@ -82,8 +121,11 @@ func CanUseTool(ctx context.Context, toolName string) bool {
 
 // CheckPathPermission checks a filesystem target against the active rules.
 func CheckPathPermission(ctx context.Context, toolName, targetPath string) error {
-	sc := SecurityContextFrom(ctx)
-	if sc == nil || len(sc.Rules) == 0 {
+	return checkPathPermission(SecurityContextFrom(ctx), toolName, targetPath)
+}
+
+func checkPathPermission(sc *SecurityContext, toolName, targetPath string) error {
+	if sc == nil {
 		return nil
 	}
 	workDir := sc.WorkDir
@@ -104,6 +146,14 @@ func CheckPathPermission(ctx context.Context, toolName, targetPath string) error
 	targetPath, err = canonicalPath(targetPath)
 	if err != nil {
 		return fmt.Errorf("resolve target path: %w", err)
+	}
+	if sc.Parent != nil {
+		if err := checkPathPermission(sc.Parent, toolName, targetPath); err != nil {
+			return err
+		}
+	}
+	if len(sc.Rules) == 0 {
+		return nil
 	}
 	relative, relErr := filepath.Rel(workDir, targetPath)
 	inside := relErr == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
@@ -136,8 +186,19 @@ func CheckPathPermission(ctx context.Context, toolName, targetPath string) error
 
 // CheckCommandPermission checks a normalized command or skill name against rules.
 func CheckCommandPermission(ctx context.Context, toolName, resource string) error {
-	sc := SecurityContextFrom(ctx)
-	if sc == nil || len(sc.Rules) == 0 {
+	return checkCommandPermission(SecurityContextFrom(ctx), toolName, resource)
+}
+
+func checkCommandPermission(sc *SecurityContext, toolName, resource string) error {
+	if sc == nil {
+		return nil
+	}
+	if sc.Parent != nil {
+		if err := checkCommandPermission(sc.Parent, toolName, resource); err != nil {
+			return err
+		}
+	}
+	if len(sc.Rules) == 0 {
 		return nil
 	}
 	resource = strings.Join(strings.Fields(resource), " ")

@@ -142,12 +142,7 @@ func (s *agentSpec) WorkDir() string {
 func (s *agentSpec) SecurityContext() *tool.SecurityContext {
 	s.profile.mu.RLock()
 	defer s.profile.mu.RUnlock()
-	if s.profile.security == nil {
-		return nil
-	}
-	copy := *s.profile.security
-	copy.Rules = append([]tool.PermissionRule(nil), copy.Rules...)
-	return &copy
+	return tool.CloneSecurityContext(s.profile.security)
 }
 
 func (s *agentSpec) SetAgentProfile(name, description string, security *tool.SecurityContext) {
@@ -155,13 +150,7 @@ func (s *agentSpec) SetAgentProfile(name, description string, security *tool.Sec
 	defer s.profile.mu.Unlock()
 	s.profile.name = name
 	s.profile.description = description
-	if security == nil {
-		s.profile.security = nil
-	} else {
-		copy := *security
-		copy.Rules = append([]tool.PermissionRule(nil), security.Rules...)
-		s.profile.security = &copy
-	}
+	s.profile.security = tool.CloneSecurityContext(security)
 }
 
 func (s *agentSpec) Skills() tool.SkillInfos {
