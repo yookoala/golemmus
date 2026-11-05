@@ -36,7 +36,7 @@ CAPTURE_PARENT_BACKGROUND = KITTY_PARENT_BACKGROUND
 GEOMETRIES = ((162, 38), (100, 40))
 TIMEOUT = 45
 CAPTURE_PARAMETERS = {
-    "command": ["tui", "--sim-stream", "--sim-seed", "42", "--sim-min-paragraphs", "1", "--sim-max-paragraphs", "1", "--sim-interval", "1ms", "Testing"],
+    "command": ["tui", "mock", "--sim-stream-seed", "42", "--sim-stream-min-paragraphs", "1", "--sim-stream-max-paragraphs", "1", "--sim-stream-interval", "1ms"],
     "idle_state": "Ready after observed Streaming",
     "stable_sidebar_frames": 3,
     "geometries": [[162, 38], [100, 40]],
@@ -520,8 +520,8 @@ def start_xterm(binary, env, artifacts):
         f"tty > {shlex.quote(str(pty_path))}; "
         "export COLORTERM=truecolor; "
         f"printf '%s\\n' \"$TERM\" \"$COLORTERM\" > {shlex.quote(str(child_env_path))}; "
-        f"exec {shlex.quote(str(binary))} tui --sim-stream --sim-seed 42 "
-        "--sim-min-paragraphs 1 --sim-max-paragraphs 1 --sim-interval 1ms Testing"
+        f"exec {shlex.quote(str(binary))} tui mock --sim-stream-seed 42 "
+        "--sim-stream-min-paragraphs 1 --sim-stream-max-paragraphs 1 --sim-stream-interval 1ms"
     )
     stdout_log = (artifacts / "xterm-launch.log").open("w")
     try:
@@ -603,7 +603,7 @@ def run_sidebar_capture(args):
         manifest = {
             "binary": str(binary),
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-            "command": [str(binary), "tui", "--sim-stream", "--sim-seed", "42", "--sim-min-paragraphs", "1", "--sim-max-paragraphs", "1", "--sim-interval", "1ms", "Testing"],
+            "command": [str(binary), "tui", "mock", "--sim-stream-seed", "42", "--sim-stream-min-paragraphs", "1", "--sim-stream-max-paragraphs", "1", "--sim-stream-interval", "1ms"],
             "environment": environment,
             "capture_parameters": CAPTURE_PARAMETERS,
             "captures": {},
@@ -797,8 +797,8 @@ def start_kitty(binary, fixture_binary, fixture_mode, env, artifacts, title, geo
     log_path = artifacts / f"{title_safe}.terminal.log"
     socket_path = INPUT_RAW_ROOT / f"kitty-{os.getpid()}-{title_safe}.sock"
     if actual_cli:
-        command = [str(binary), "tui", "--sim-stream", "--sim-seed", "42", "--sim-min-paragraphs", "1",
-                   "--sim-max-paragraphs", "1", "--sim-interval", "120ms", "Visual capture"]
+        command = [str(binary), "tui", "mock", "--sim-stream-seed", "42", "--sim-stream-min-paragraphs", "1",
+                   "--sim-stream-max-paragraphs", "1", "--sim-stream-interval", "120ms"]
     else:
         command = [str(fixture_binary), fixture_mode]
     shell = f"printf '%s\\n' \"$KITTY_WINDOW_ID\" > {shlex.quote(str(id_path))}; "

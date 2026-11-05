@@ -51,45 +51,7 @@ func main() {
 	defer stop()
 	rootCmd.SetContext(ctx)
 
-	var systemPrompt string
-	var simStream bool
-	var simSeed int64
-	var simInterval time.Duration
-	var simMinParagraphs int
-	var simMaxParagraphs int
-	var resume bool
-	var agentName string
-	var proxyURL, proxyAPIKey string
-	var tuiCmd = &cobra.Command{
-		Use:   "tui [message]",
-		Short: "Start the conversation agent TUI",
-		Long:  `Boot up the interactive terminal user interface. If an argument is provided, it serves as the initial prompt message.`,
-		Run: func(cmd *cobra.Command, args []string) {
-			firstMessage := ""
-			if len(args) > 0 {
-				firstMessage = strings.Join(args, " ")
-			}
-			runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume, proxyURL, proxyAPIKey, agentName)
-		},
-		PreRunE: func(cmd *cobra.Command, args []string) error {
-			if !simStream {
-				return nil
-			}
-			return validateSimParagraphLimits(simMinParagraphs, simMaxParagraphs)
-		},
-	}
-	tuiCmd.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
-	tuiCmd.Flags().BoolVar(&simStream, "sim-stream", false, "Run a deterministic simulation stream without an AI provider")
-	tuiCmd.Flags().Int64Var(&simSeed, "sim-seed", tui.DefaultSimSeed, "Seed for simulation output")
-	tuiCmd.Flags().DurationVar(&simInterval, "sim-interval", tui.DefaultSimInterval, "Delay between simulation chunks")
-	tuiCmd.Flags().IntVar(&simMinParagraphs, "sim-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
-	tuiCmd.Flags().IntVar(&simMaxParagraphs, "sim-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
-	tuiCmd.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
-	tuiCmd.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
-	tuiCmd.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
-	tuiCmd.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
-
-	rootCmd.AddCommand(tuiCmd)
+	rootCmd.AddCommand(newTUICommand())
 	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(newConfigCommand())
 	rootCmd.AddCommand(newSessionCommand())
@@ -373,22 +335,63 @@ func configureFileLogger() (*os.File, error) {
 	return file, nil
 }
 
-func runTUICommand(firstMessage, systemPrompt string) {
-	runTUICommandWithMode(firstMessage, systemPrompt, false, 0, 0, tui.DefaultSimMinParagraphs, tui.DefaultSimMaxParagraphs, false)
+func newTUICommand() *cobra.Command {
+	var systemPrompt string
+	var resume bool
+	var agentName string
+	var proxyURL, proxyAPIKey string
+	command := &cobra.Command{
+		Use:   "tui [message]",
+		Short: "Start the conversation agent TUI",
+		Long:  `Boot up the interactive terminal user interface. If an argument is provided, it serves as the initial prompt message.`,
+		Run: func(cmd *cobra.Command, args []string) {
+			firstMessage := ""
+			if len(args) > 0 {
+				firstMessage = strings.Join(args, " ")
+			}
+			runTUICommand(firstMessage, systemPrompt, false, 0, 0, 0, 0, tui.Run, resume, proxyURL, proxyAPIKey, agentName)
+		},
+	}
+	command.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
+	command.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
+	command.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
+	command.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
+	command.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
+	command.AddCommand(newTUICommandMock())
+	return command
+}
+
+func newTUICommandMock() *cobra.Command {
+	var simSeed int64
+	var simInterval time.Duration
+	var simMinParagraphs int
+	var simMaxParagraphs int
+	command := &cobra.Command{
+		Use:   "mock",
+		Short: "Run the TUI with a deterministic simulation stream",
+		Args:  cobra.NoArgs,
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			return validateSimParagraphLimits(simMinParagraphs, simMaxParagraphs)
+		},
+		Run: func(cmd *cobra.Command, args []string) {
+			runTUICommand("", "", true, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, false, "", "")
+		},
+	}
+	command.Flags().Int64Var(&simSeed, "sim-stream-seed", tui.DefaultSimSeed, "Seed for simulation output")
+	command.Flags().DurationVar(&simInterval, "sim-stream-interval", tui.DefaultSimInterval, "Delay between simulation chunks")
+	command.Flags().IntVar(&simMinParagraphs, "sim-stream-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
+	command.Flags().IntVar(&simMaxParagraphs, "sim-stream-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
+	return command
 }
 
 func validateSimParagraphLimits(minimum, maximum int) error {
 	if minimum < 1 {
-		return fmt.Errorf("--sim-min-paragraphs must be at least 1")
+		return fmt.Errorf("--sim-stream-min-paragraphs must be at least 1")
 	}
 	if maximum < minimum {
-		return fmt.Errorf("--sim-max-paragraphs must be greater than or equal to --sim-min-paragraphs")
+		return fmt.Errorf("--sim-stream-max-paragraphs must be greater than or equal to --sim-stream-min-paragraphs")
 	}
 	return nil
-}
-
-func runTUICommandWithMode(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, resume bool) {
-	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, resume)
 }
 
 func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
@@ -396,19 +399,15 @@ func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, 
 }
 
 func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool) {
-	runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, "", "")
+	runTUICommand(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, "", "")
 }
 
-func runTUICommandWithProxyAndRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, agentName ...string) {
+func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, agentName ...string) {
 	selectedAgent := ""
 	if len(agentName) > 0 {
 		selectedAgent = agentName[0]
 	}
 	if simStream {
-		if selectedAgent != "" {
-			fmt.Fprintln(os.Stderr, "Error: --agent is unavailable with --sim-stream")
-			return
-		}
 		prompt := firstMessage
 		if prompt == "" {
 			prompt = "simulation stream"
