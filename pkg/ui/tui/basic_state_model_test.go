@@ -19,6 +19,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/google/uuid"
 	sasha "github.com/sashabaranov/go-openai"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -138,6 +139,63 @@ func TestBasicStateModelUsesConfiguredEnterKeyMode(t *testing.T) {
 	model := NewBasicStateModel()
 	if model.EnterKeyMode != component.EnterKeyModeNewline || model.InputBox.EnterKeyMode != component.EnterKeyModeNewline {
 		t.Fatalf("configured default enter mode = %q input=%q", model.EnterKeyMode, model.InputBox.EnterKeyMode)
+	}
+}
+
+func TestBasicStateModelWithRestoredConversationAcceptsNewTurn(t *testing.T) {
+	const turnID = "018f4e3a-7b2c-7a11-8c31-5d6e7f8091a2"
+	const generationID = "018f4e3a-7b2c-7a11-8c31-5d6e7f8091a3"
+	snapshot := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns:   []transcript.Turn{{ID: transcript.TurnID(turnID), State: transcript.StateSucceeded}},
+		Generations: []transcript.Generation{{
+			ID: transcript.GenerationID(generationID), TurnID: transcript.TurnID(turnID), State: transcript.StateSucceeded,
+		}},
+		Items: []transcript.Item{
+			{ID: "018f4e3a-7b2c-7a11-8c31-5d6e7f8091a4", TurnID: transcript.TurnID(turnID), Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "Earlier question"},
+			{ID: "018f4e3a-7b2c-7a11-8c31-5d6e7f8091a5", TurnID: transcript.TurnID(turnID), GenerationID: transcript.GenerationID(generationID), Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "Earlier answer"},
+		},
+	}
+	normalized, err := transcript.NormalizeInterrupted(snapshot)
+	if err != nil {
+		t.Fatalf("normalize transcript snapshot: %v", err)
+	}
+	conversation, err := component.RestoreConversationModel(normalized)
+	if err != nil {
+		t.Fatalf("restore conversation model: %v", err)
+	}
+	model := newBasicStateModelWithConversation(nil, conversation, "")
+	model.OutputBox.Refresh()
+	if got := model.Conversation.Transcript.Snapshot().Items; len(got) != 2 || got[0].Text != "Earlier question" || got[1].Text != "Earlier answer" {
+		t.Fatalf("restored conversation items = %+v", got)
+	}
+	if !strings.Contains(model.OutputBox.Content, "Earlier question") || !strings.Contains(model.OutputBox.Content, "Earlier answer") {
+		t.Fatalf("output does not render restored conversation: %q", model.OutputBox.Content)
+	}
+
+	client := &testAgentClient{}
+	model.Agent = client
+	updated, send := model.Update(component.InputSubmitMsg{Value: "A new question"})
+	model = updated.(BasicStateModel)
+	if send == nil {
+		t.Fatal("sending a new prompt returned no command")
+	}
+	executeSessionRestoreTestCommand(send)
+	if len(client.requests) != 1 || client.requests[0].Content != "A new question" {
+		t.Fatalf("sent requests = %+v", client.requests)
+	}
+	final := model.Conversation.Transcript.Snapshot()
+	if len(final.Items) != 3 || len(final.Turns) != 2 {
+		t.Fatalf("snapshot after new turn has %d items and %d turns, want 3 items and 2 turns", len(final.Items), len(final.Turns))
+	}
+	if final.Items[2].Kind != transcript.KindUserMessage || final.Items[2].Text != "A new question" || string(final.Items[2].TurnID) == turnID {
+		t.Fatalf("new item does not start a fresh turn: %+v", final.Items[2])
+	}
+	if _, err := uuid.Parse(string(final.Items[2].TurnID)); err != nil {
+		t.Fatalf("new turn ID %q is not a UUID: %v", final.Items[2].TurnID, err)
+	}
+	if model.SessionError != "" {
+		t.Fatalf("new turn reported an ID error: %q", model.SessionError)
 	}
 }
 
