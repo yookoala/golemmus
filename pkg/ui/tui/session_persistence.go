@@ -47,7 +47,7 @@ type SessionCoordinator struct {
 func newSessionCoordinator(database *db.DB, session db.ConversationSession, leaseToken string, history historySnapshotClient) *SessionCoordinator {
 	return &SessionCoordinator{
 		database: database, directory: session.Directory, sessionID: session.ID, leaseToken: leaseToken, history: history,
-		snapshot: db.SessionSnapshot{History: append([]byte(nil), session.History...), Transcript: append([]byte(nil), session.Transcript...), Preview: session.Preview},
+		snapshot: db.SessionSnapshot{History: append([]byte(nil), session.History...), Transcript: append([]byte(nil), session.Transcript...), Preview: session.Preview, Title: session.Title},
 		changed:  make(chan struct{}, 1), done: make(chan struct{}),
 	}
 }
@@ -217,6 +217,20 @@ func (s *SessionCoordinator) receiveTranscript(snapshot transcript.Snapshot) {
 	_ = s.saveLocked()
 }
 
+func (s *SessionCoordinator) SetTitle(title string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.paused {
+		return
+	}
+	s.snapshot.Title = title
+	_ = s.saveLocked()
+	s.notifyLocked()
+}
+
 func (s *SessionCoordinator) Save(conversation *component.ConversationModel) error {
 	if s == nil || conversation == nil {
 		return nil
@@ -378,11 +392,15 @@ func sessionSnapshot(history historySnapshotClient, conversation *component.Conv
 func sessionPreview(snapshot transcript.Snapshot) string {
 	for _, item := range snapshot.Items {
 		if item.Kind == transcript.KindUserMessage {
-			if len(item.Text) > 80 {
-				return item.Text[:80]
-			}
-			return item.Text
+			return truncateSessionTitle(item.Text)
 		}
 	}
 	return "New conversation"
+}
+
+func truncateSessionTitle(title string) string {
+	if len(title) > 80 {
+		return title[:80]
+	}
+	return title
 }

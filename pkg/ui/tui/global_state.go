@@ -34,6 +34,9 @@ type GlobalState struct {
 	// InitialMessage is the startup prompt, dispatched at most once by the session.
 	InitialMessage string
 
+	// SessionTitle is the TUI-level title shown for the active conversation.
+	SessionTitle string
+
 	// MouseMode indicates whether the TUI has enabled terminal mouse tracking.
 	MouseMode bool
 

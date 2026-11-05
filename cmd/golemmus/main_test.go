@@ -733,6 +733,7 @@ func TestTUIMockCommandFlags(t *testing.T) {
 		"sim-stream-max-paragraphs": {strconv.Itoa(tui.DefaultSimMaxParagraphs), "int"},
 		"sim-stream-auto-start":     {"true", "bool"},
 		"transcript-file":           {"", "string"},
+		"session-title":             {"", "string"},
 	}
 	flags := command.Flags()
 	count := 0

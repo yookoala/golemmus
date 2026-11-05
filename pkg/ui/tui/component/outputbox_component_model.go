@@ -11,6 +11,7 @@ import (
 
 type OutputBoxCompModel struct {
 	Content            string
+	Title              string
 	Width              int
 	Height             int
 	Focused            bool
@@ -41,6 +42,7 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 	}
 	return OutputBoxCompModel{
 		Width:          80,
+		Title:          "OUTPUT",
 		Viewport:       viewport.New(80, 0),
 		Conversation:   conversation,
 		Transcript:     conversation.Transcript,
@@ -332,7 +334,11 @@ func (m OutputBoxCompModel) View() string {
 	if m.Focused {
 		title = title.Underline(true)
 	}
-	content := lipgloss.JoinVertical(lipgloss.Left, title.Render("OUTPUT"), outputTextStyle.Render(m.Viewport.View()))
+	label := m.Title
+	if label == "" {
+		label = "OUTPUT"
+	}
+	content := lipgloss.JoinVertical(lipgloss.Left, title.Render(label), outputTextStyle.Render(m.Viewport.View()))
 	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
 }
 

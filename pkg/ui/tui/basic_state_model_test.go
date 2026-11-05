@@ -199,6 +199,250 @@ func TestBasicStateModelWithRestoredConversationAcceptsNewTurn(t *testing.T) {
 	}
 }
 
+func TestFirstPromptTitleSummaryHoldsAndReleasesOriginalPrompt(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	SetTitleSummarizer(func(prompt string) (string, error) {
+		if prompt != "A first question" {
+			t.Errorf("summarizer prompt = %q", prompt)
+		}
+		close(entered)
+		<-release
+		return "First question", nil
+	})
+	t.Cleanup(func() { SetTitleSummarizer(nil) })
+
+	client := &testAgentClient{}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	updated, summarize := model.Update(component.InputSubmitMsg{Value: "A first question"})
+	model = updated.(BasicStateModel)
+	if summarize == nil || !model.Receiving || len(client.requests) != 0 || len(model.Conversation.Transcript.Snapshot().Items) != 0 {
+		t.Fatalf("first prompt was not held during title summary: receiving=%t requests=%d transcript=%+v", model.Receiving, len(client.requests), model.Conversation.Transcript.Snapshot())
+	}
+
+	result := make(chan tea.Msg, 1)
+	go func() { result <- summarize() }()
+	<-entered
+	if len(client.requests) != 0 {
+		t.Fatal("agent request was sent before title summary completed")
+	}
+	close(release)
+	updated, send := model.Update(<-result)
+	model = updated.(BasicStateModel)
+	if model.OutputBox.Title != "First question" || send == nil {
+		t.Fatalf("resolved title=%q send command=%t", model.OutputBox.Title, send != nil)
+	}
+	if msg := send(); msg == nil {
+		t.Fatal("released agent request returned no result")
+	}
+	if len(client.requests) != 1 || client.requests[0].Content != "A first question" {
+		t.Fatalf("released requests = %+v", client.requests)
+	}
+}
+
+func TestFirstPromptTitleSummaryPreservesInputTypedDuringPrePhase(t *testing.T) {
+	SetTitleSummarizer(func(string) (string, error) { return "Pre phase", nil })
+	t.Cleanup(func() { SetTitleSummarizer(nil) })
+	client := &testAgentClient{}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	updated, summarize := model.Update(component.InputSubmitMsg{Value: "first prompt"})
+	model = updated.(BasicStateModel)
+	if summarize == nil {
+		t.Fatal("first prompt was not held during title summary")
+	}
+	model.SetInput("typed during pre-phase")
+	updated, send := model.Update(summarize())
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "typed during pre-phase" || model.PromptDraft != "typed during pre-phase" {
+		t.Fatalf("input typed during pre-phase lost on release: box=%q draft=%q", model.InputBox.Value(), model.PromptDraft)
+	}
+	if model.OutputBox.Title != "Pre phase" || send == nil {
+		t.Fatalf("title=%q send=%t", model.OutputBox.Title, send != nil)
+	}
+	if msg := send(); msg == nil {
+		t.Fatal("released agent request returned no result")
+	}
+	if len(client.requests) != 1 || client.requests[0].Content != "first prompt" {
+		t.Fatalf("released requests = %+v", client.requests)
+	}
+}
+
+func TestFirstPromptTitleSummaryPreservesEscapedSlashMessage(t *testing.T) {
+	SetTitleSummarizer(func(prompt string) (string, error) {
+		if prompt != "/literal" {
+			t.Errorf("summarizer prompt = %q, want %q", prompt, "/literal")
+		}
+		return "Literal slash", nil
+	})
+	t.Cleanup(func() { SetTitleSummarizer(nil) })
+	client := &testAgentClient{}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	updated, summarize := model.Update(component.InputSubmitMsg{Value: "//literal"})
+	model = updated.(BasicStateModel)
+	updated, send := model.Update(summarize())
+	model = updated.(BasicStateModel)
+	if send == nil {
+		t.Fatal("released escaped-slash message returned no command")
+	}
+	_ = send()
+	if len(client.requests) != 1 {
+		t.Fatalf("released escaped-slash request count = %d", len(client.requests))
+	}
+	if client.requests[0].Kind == agent.RequestKindCommand || client.requests[0].Content != "/literal" {
+		t.Fatalf("released escaped-slash request = %+v", *client.requests[0])
+	}
+}
+
+func TestFirstPromptTitleSummaryFailureUsesFallback(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		title string
+		err   error
+	}{
+		{name: "error", err: errors.New("summary failed")},
+		{name: "empty result"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			SetTitleSummarizer(func(string) (string, error) { return test.title, test.err })
+			t.Cleanup(func() { SetTitleSummarizer(nil) })
+			client := &testAgentClient{}
+			model := newBasicStateModelWithConversation(nil, nil, "")
+			model.Agent = client
+			updated, summarize := model.Update(component.InputSubmitMsg{Value: "A prompt whose summary fails"})
+			model = updated.(BasicStateModel)
+			if summarize == nil {
+				t.Fatal("title summary command is nil")
+			}
+			updated, send := model.Update(summarize())
+			model = updated.(BasicStateModel)
+			if model.OutputBox.Title != "A prompt whose summary fails" || send == nil {
+				t.Fatalf("fallback title=%q send command=%t", model.OutputBox.Title, send != nil)
+			}
+			_ = send()
+			if len(client.requests) != 1 || client.requests[0].Content != "A prompt whose summary fails" {
+				t.Fatalf("fallback requests = %+v", client.requests)
+			}
+		})
+	}
+}
+
+func TestFirstPromptWithoutSummarizerSetsFallbackSynchronously(t *testing.T) {
+	SetTitleSummarizer(nil)
+	client := &testAgentClient{}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	prompt := strings.Repeat("a", 85)
+	updated, send := model.Update(component.InputSubmitMsg{Value: prompt})
+	model = updated.(BasicStateModel)
+	if send == nil || !model.Receiving || model.OutputBox.Title != prompt[:80] {
+		t.Fatalf("synchronous fallback title=%q receiving=%t send=%t", model.OutputBox.Title, model.Receiving, send != nil)
+	}
+	items := model.Conversation.Transcript.Snapshot().Items
+	if len(items) != 1 || items[0].Text != prompt {
+		t.Fatalf("prompt was not submitted immediately: %+v", items)
+	}
+	_ = send()
+	if len(client.requests) != 1 || client.requests[0].Content != prompt {
+		t.Fatalf("requests = %+v", client.requests)
+	}
+}
+
+func TestTitleSummaryRunsOnlyForFirstPromptOfFreshUntitledSession(t *testing.T) {
+	t.Run("non-empty conversation", func(t *testing.T) {
+		calls := 0
+		SetTitleSummarizer(func(string) (string, error) { calls++; return "unused", nil })
+		t.Cleanup(func() { SetTitleSummarizer(nil) })
+		conversation := component.NewConversationModel()
+		conversation.AppendUserMessage("previous prompt")
+		client := &testAgentClient{}
+		model := newBasicStateModelWithConversation(nil, conversation, "")
+		model.Agent = client
+		updated, command := model.Update(component.InputSubmitMsg{Value: "next prompt"})
+		model = updated.(BasicStateModel)
+		if calls != 0 || command == nil {
+			t.Fatalf("resume summary calls=%d command=%t", calls, command != nil)
+		}
+		_ = command()
+	})
+
+	t.Run("second message", func(t *testing.T) {
+		calls := 0
+		SetTitleSummarizer(func(string) (string, error) { calls++; return "first", nil })
+		t.Cleanup(func() { SetTitleSummarizer(nil) })
+		client := &testAgentClient{}
+		model := newBasicStateModelWithConversation(nil, nil, "")
+		model.Agent = client
+		updated, first := model.Update(component.InputSubmitMsg{Value: "first"})
+		model = updated.(BasicStateModel)
+		updated, send := model.Update(first())
+		model = updated.(BasicStateModel)
+		_ = send()
+		model.Receiving = false
+		updated, second := model.Update(component.InputSubmitMsg{Value: "second"})
+		model = updated.(BasicStateModel)
+		if calls != 1 || second == nil {
+			t.Fatalf("second prompt summary calls=%d command=%t", calls, second != nil)
+		}
+		_ = second()
+	})
+
+	t.Run("pre-set title", func(t *testing.T) {
+		calls := 0
+		SetTitleSummarizer(func(string) (string, error) { calls++; return "unused", nil })
+		t.Cleanup(func() { SetTitleSummarizer(nil) })
+		client := &testAgentClient{}
+		model := newBasicStateModelWithConversation(nil, nil, "")
+		model.Agent = client
+		model.setInitialSessionTitle("Injected title")
+		updated, command := model.Update(component.InputSubmitMsg{Value: "first"})
+		model = updated.(BasicStateModel)
+		if calls != 0 || command == nil || model.OutputBox.Title != "Injected title" {
+			t.Fatalf("pre-set title=%q summary calls=%d command=%t", model.OutputBox.Title, calls, command != nil)
+		}
+		_ = command()
+	})
+}
+
+func TestCommandDoesNotConsumeFirstPromptTitleSummary(t *testing.T) {
+	calls := 0
+	SetTitleSummarizer(func(string) (string, error) { calls++; return "First prompt", nil })
+	t.Cleanup(func() { SetTitleSummarizer(nil) })
+	client := &testAgentClient{}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	updated, command := model.Update(component.InputSubmitMsg{Value: "/compact"})
+	model = updated.(BasicStateModel)
+	if command == nil || calls != 0 {
+		t.Fatalf("command request=%t summary calls=%d", command != nil, calls)
+	}
+	_ = command()
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "command completed",
+		},
+	}})
+	model = updated.(BasicStateModel)
+	if len(model.Conversation.Transcript.Snapshot().Items) == 0 {
+		t.Fatal("command event did not add its output to the transcript")
+	}
+	model.Receiving = false
+	updated, summary := model.Update(component.InputSubmitMsg{Value: "first user prompt"})
+	model = updated.(BasicStateModel)
+	if summary == nil || calls != 0 || !model.Receiving {
+		t.Fatalf("first user prompt summary command=%t calls=%d receiving=%t", summary != nil, calls, model.Receiving)
+	}
+	updated, send := model.Update(summary())
+	model = updated.(BasicStateModel)
+	if calls != 1 || model.OutputBox.Title != "First prompt" || send == nil {
+		t.Fatalf("resolved title=%q calls=%d send=%t", model.OutputBox.Title, calls, send != nil)
+	}
+	_ = send()
+}
+
 func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing.T) {
 	t.Run("from global state", func(t *testing.T) {
 		global := GlobalState{
@@ -2382,7 +2626,7 @@ func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestor
 	if err != nil {
 		t.Fatalf("encode target transcript: %v", err)
 	}
-	target, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: targetHistory, Transcript: transcriptData, Preview: "saved target"})
+	target, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: targetHistory, Transcript: transcriptData, Preview: "saved target", Title: "Saved target title"})
 	if err != nil {
 		t.Fatalf("create restore target: %v", err)
 	}
@@ -2423,7 +2667,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 	if err != nil || string(current) != string(target.History) {
 		t.Fatalf("view did not acknowledge target history: %s, %v", current, err)
 	}
-	if model.Session.ID() != target.ID || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || len(model.Subagents) != 0 || model.ActiveTabID != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
+	if model.Session.ID() != target.ID || model.OutputBox.Title != "Saved target title" || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || len(model.Subagents) != 0 || model.ActiveTabID != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
 		t.Fatalf("restore did not install and reset the basic view: %+v", model.GlobalState)
 	}
 	old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
@@ -2457,7 +2701,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) 
 	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
 	full = updated.(FullScreenOutputStateModel)
 	current, err := client.EncodeHistory()
-	if err != nil || string(current) != string(target.History) || full.Session.ID() != target.ID || full.OutputBox.Conversation != full.Conversation {
+	if err != nil || string(current) != string(target.History) || full.Session.ID() != target.ID || full.OutputBox.Title != "Saved target title" || full.OutputBox.Conversation != full.Conversation {
 		t.Fatalf("full-screen view did not install acquired aggregate: %s, %v", current, err)
 	}
 	if full.TurnState != (TurnState{}) || full.LatestToken != "" || full.PromptDraft != "" || full.HelpVisible || full.peekActive || full.peekFrame != 0 || full.peekColorIndex != 0 {
@@ -3270,6 +3514,31 @@ func TestSessionCoordinatorKeepsCanonicalStartupDirectory(t *testing.T) {
 				t.Fatalf("adopt canonical session = %+v, %v", adopted, err)
 			}
 		})
+	}
+}
+
+func TestSessionCoordinatorSetTitlePersistsTitle(t *testing.T) {
+	database := newTestPromptDatabase(t)
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve directory: %v", err)
+	}
+	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
+	client.InitializeHistory()
+	t.Cleanup(func() { _ = client.Exit() })
+	coordinator, err := NewSessionCoordinator(database, directory, client, component.NewConversationModel())
+	if err != nil {
+		t.Fatalf("create session coordinator: %v", err)
+	}
+	t.Cleanup(func() { _ = coordinator.Close() })
+
+	coordinator.SetTitle("Persisted title")
+	saved, err := database.GetConversationSession(coordinator.ID(), directory)
+	if err != nil {
+		t.Fatalf("get saved session: %v", err)
+	}
+	if saved.Title != "Persisted title" {
+		t.Fatalf("saved title = %q, want %q", saved.Title, "Persisted title")
 	}
 }
 
