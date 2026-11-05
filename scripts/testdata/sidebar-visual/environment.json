@@ -26,16 +26,15 @@
   "capture": {
     "command": [
       "tui",
-      "--sim-stream",
-      "--sim-seed",
+      "mock",
+      "--sim-stream-seed",
       "42",
-      "--sim-min-paragraphs",
+      "--sim-stream-min-paragraphs",
       "1",
-      "--sim-max-paragraphs",
+      "--sim-stream-max-paragraphs",
       "1",
-      "--sim-interval",
-      "1ms",
-      "Testing"
+      "--sim-stream-interval",
+      "1ms"
     ],
     "idle_state": "Ready after observed Streaming",
     "stable_sidebar_frames": 3,

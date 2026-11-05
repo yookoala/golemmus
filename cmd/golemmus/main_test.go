@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -712,6 +714,67 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	}
 }
 
+func TestTUIMockCommandFlags(t *testing.T) {
+	command := newTUICommandMock()
+	if command.Use != "mock" {
+		t.Fatalf("mock command use = %q, want %q", command.Use, "mock")
+	}
+	if command.Args == nil || command.Args(command, []string{"unexpected"}) == nil {
+		t.Fatal("mock command must reject positional arguments")
+	}
+
+	wantFlags := map[string]struct {
+		defaultValue string
+		typeName     string
+	}{
+		"sim-stream-seed":           {strconv.FormatInt(tui.DefaultSimSeed, 10), "int64"},
+		"sim-stream-interval":       {tui.DefaultSimInterval.String(), "duration"},
+		"sim-stream-min-paragraphs": {strconv.Itoa(tui.DefaultSimMinParagraphs), "int"},
+		"sim-stream-max-paragraphs": {strconv.Itoa(tui.DefaultSimMaxParagraphs), "int"},
+	}
+	flags := command.Flags()
+	count := 0
+	flags.VisitAll(func(flag *pflag.Flag) {
+		count++
+		want, ok := wantFlags[flag.Name]
+		if !ok {
+			t.Errorf("unexpected mock flag --%s", flag.Name)
+		} else {
+			if flag.DefValue != want.defaultValue {
+				t.Errorf("--%s default = %q, want %q", flag.Name, flag.DefValue, want.defaultValue)
+			}
+			if flag.Value.Type() != want.typeName {
+				t.Errorf("--%s type = %q, want %q", flag.Name, flag.Value.Type(), want.typeName)
+			}
+		}
+	})
+	if count != len(wantFlags) {
+		t.Errorf("mock flag count = %d, want %d", count, len(wantFlags))
+	}
+}
+
+func TestTUIRejectsSimulationFlags(t *testing.T) {
+	for _, flag := range []string{
+		"--sim-stream",
+		"--sim-seed",
+		"--sim-interval",
+		"--sim-min-paragraphs",
+		"--sim-max-paragraphs",
+		"--sim-stream-seed",
+		"--sim-stream-interval",
+		"--sim-stream-min-paragraphs",
+		"--sim-stream-max-paragraphs",
+	} {
+		t.Run(flag, func(t *testing.T) {
+			command := newTUICommand()
+			command.SetArgs([]string{flag})
+			if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "unknown flag") {
+				t.Fatalf("execute tui with %s error = %v, want unknown flag", flag, err)
+			}
+		})
+	}
+}
+
 func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -1208,17 +1271,23 @@ func TestValidateSimParagraphLimits(t *testing.T) {
 		name      string
 		minimum   int
 		maximum   int
-		wantError bool
+		wantError string
 	}{
 		{name: "valid bounds", minimum: 10, maximum: 20},
 		{name: "equal bounds", minimum: 4, maximum: 4},
-		{name: "minimum below one", minimum: 0, maximum: 20, wantError: true},
-		{name: "maximum below minimum", minimum: 10, maximum: 9, wantError: true},
+		{name: "minimum below one", minimum: 0, maximum: 20, wantError: "--sim-stream-min-paragraphs must be at least 1"},
+		{name: "maximum below minimum", minimum: 10, maximum: 9, wantError: "--sim-stream-max-paragraphs must be greater than or equal to --sim-stream-min-paragraphs"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			err := validateSimParagraphLimits(test.minimum, test.maximum)
-			if (err != nil) != test.wantError {
-				t.Fatalf("validation error = %v, wantError %t", err, test.wantError)
+			if test.wantError == "" {
+				if err != nil {
+					t.Fatalf("validation error = %v, want none", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != test.wantError {
+				t.Fatalf("validation error = %v, want %q", err, test.wantError)
 			}
 		})
 	}
