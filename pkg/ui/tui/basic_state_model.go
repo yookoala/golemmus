@@ -935,7 +935,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	}
 	outputHeight := max(0, height-inputHeight-tabBarHeight)
 
-	m.Sidebar.SetSize(max(1, sidebarWidth-2), max(1, height-2))
+	m.Sidebar.SetSize(sidebarWidth, height)
 	m.InputBox.SetSize(max(1, mainWidth-2), max(1, inputHeight-2))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))

@@ -1,0 +1,102 @@
+{
+  "environment": {
+    "tools": {
+      "Xvfb": "xorg-x11-server-Xvfb-21.1.25-2.fc44",
+      "xterm": "XTerm(411)",
+      "scrot": "scrot version 1.12.1",
+      "xdotool": "xdotool version 3.20211022.1"
+    },
+    "python": "3.14.10",
+    "pillow": "12.3.0",
+    "font_match": "DejaVu Sans Mono|Regular|/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "font": "DejaVu Sans Mono, 14pt",
+    "font_fallback": "DejaVu Sans Mono",
+    "dpi": 100,
+    "cursor_blink": false,
+    "xterm_border_pixels": 0,
+    "scrollbar": false,
+    "locale": "C.UTF-8",
+    "terminfo": "xterm-direct",
+    "child_term": "xterm-direct",
+    "child_colorterm": "truecolor",
+    "terminal_background": "#0B1014",
+    "terminal_foreground": "#E2E8F0",
+    "xvfb_screen": "2560x1800x24"
+  },
+  "capture": {
+    "command": [
+      "tui",
+      "--sim-stream",
+      "--sim-seed",
+      "42",
+      "--sim-min-paragraphs",
+      "1",
+      "--sim-max-paragraphs",
+      "1",
+      "--sim-interval",
+      "1ms",
+      "Testing"
+    ],
+    "idle_state": "Ready after observed Streaming",
+    "stable_sidebar_frames": 3,
+    "geometries": [
+      [
+        162,
+        38
+      ],
+      [
+        100,
+        40
+      ]
+    ],
+    "required_background_rgb": [
+      28,
+      30,
+      36
+    ]
+  },
+  "metrics": {
+    "162x38": {
+      "requested_columns": 162,
+      "requested_rows": 38,
+      "actual_columns": 162,
+      "actual_rows": 38,
+      "sidebar_columns": 32,
+      "cell_width": 12,
+      "cell_height": 24,
+      "full_size": [
+        1944,
+        912
+      ],
+      "xterm_client_rect": [
+        1944,
+        912
+      ],
+      "sidebar_size": [
+        384,
+        912
+      ]
+    },
+    "100x40": {
+      "requested_columns": 100,
+      "requested_rows": 40,
+      "actual_columns": 100,
+      "actual_rows": 40,
+      "sidebar_columns": 25,
+      "cell_width": 12,
+      "cell_height": 24,
+      "full_size": [
+        1200,
+        960
+      ],
+      "xterm_client_rect": [
+        1200,
+        960
+      ],
+      "sidebar_size": [
+        300,
+        960
+      ]
+    }
+  }
+}
