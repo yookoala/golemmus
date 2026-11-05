@@ -1,10 +1,398 @@
 package component
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
+
+func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	previousBackground := lipgloss.HasDarkBackground()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	lipgloss.SetHasDarkBackground(true)
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(previousProfile)
+		lipgloss.SetHasDarkBackground(previousBackground)
+	})
+
+	for _, size := range []struct{ width, height, viewport int }{{60, 5, 1}, {60, 10, 6}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			model := NewInputBoxModel()
+			model.SetSize(size.width, size.height)
+			view := model.View()
+			rows := strings.Split(view, "\n")
+			if len(rows) != size.height {
+				t.Fatalf("rendered %d rows, want %d: %q", len(rows), size.height, view)
+			}
+			for index, row := range rows {
+				if got := ansi.StringWidth(row); got != size.width {
+					t.Fatalf("row %d width = %d, want %d: %q", index, got, size.width, row)
+				}
+			}
+			plain := ansi.Strip(view)
+			if strings.Contains(plain, "PROMPT") || strings.Contains(plain, "> ") || strings.ContainsAny(plain, "╭╮╰╯│─") {
+				t.Fatalf("input retains a heading, editor prefix, or outline: %q", plain)
+			}
+			plainRows := strings.Split(plain, "\n")
+			if strings.TrimSpace(plainRows[0]) != "" {
+				t.Fatalf("top padding row is not blank: %q", plainRows[0])
+			}
+			if got := strings.Index(plainRows[1], "Type a prompt or command"); got != 3 {
+				t.Fatalf("placeholder starts at column %d, want accent + two padding cells: %q", got, plainRows[1])
+			}
+			separator := size.height - 3
+			footer := size.height - 2
+			bottom := size.height - 1
+			if strings.TrimSpace(plainRows[separator]) != "" {
+				t.Fatalf("separator row is not blank: %q", plainRows[separator])
+			}
+			if !strings.Contains(plainRows[footer], "- · -") {
+				t.Fatalf("footer missing fallback identity: %q", plainRows[footer])
+			}
+			if !strings.Contains(rows[bottom], "▀") {
+				t.Fatalf("bottom row has no half-painted surface: %q", rows[bottom])
+			}
+			if model.TextArea.Height() != size.viewport {
+				t.Fatalf("editable viewport height = %d, want %d", model.TextArea.Height(), size.viewport)
+			}
+		})
+	}
+
+	focused := NewInputBoxModel()
+	focused.SetSize(60, 5)
+	blurred := focused
+	blurred.Blur()
+	focusedAccent := lipgloss.NewStyle().Background(lipgloss.Color("#5EEAD4")).Render(" ")
+	blurredAccent := lipgloss.NewStyle().Background(lipgloss.Color("#64748B")).Render(" ")
+	if !strings.Contains(focused.View(), focusedAccent) {
+		t.Fatal("focused input is missing the #5EEAD4 accent")
+	}
+	if !strings.Contains(blurred.View(), blurredAccent) {
+		t.Fatal("blurred input is missing the #64748B accent")
+	}
+
+	multiline := NewInputBoxModel("first\nsecond\nthird\nfourth")
+	multiline.SetSize(60, 5)
+	if multiline.TextArea.Height() != 1 || multiline.TextArea.Line() != 3 {
+		t.Fatalf("multiline viewport did not keep one visible row at the cursor: height=%d line=%d", multiline.TextArea.Height(), multiline.TextArea.Line())
+	}
+	if !strings.Contains(ansi.Strip(multiline.View()), "fourth") {
+		t.Fatalf("multiline viewport lost its cursor line while scrolling: view=%q textarea=%q", ansi.Strip(multiline.View()), ansi.Strip(multiline.TextArea.View()))
+	}
+}
+
+func TestInputBoxViewFitsSmallSizesAndMetadata(t *testing.T) {
+	for height := 1; height <= 5; height++ {
+		for width := 1; width <= 6; width++ {
+			t.Run(fmt.Sprintf("%dx%d", width, height), func(t *testing.T) {
+				model := NewInputBoxModel("模型e\u0301🙂\na\nb")
+				model.Model, model.Provider = "模型e\u0301🙂", "提供者"
+				model.SetSize(width, height)
+				view := model.View()
+				rows := strings.Split(view, "\n")
+				if len(rows) != height {
+					t.Fatalf("rendered %d rows, want %d: %q", len(rows), height, view)
+				}
+				for row, line := range rows {
+					if got := ansi.StringWidth(line); got > width {
+						t.Fatalf("row %d width %d exceeds allocation %d: %q", row, got, width, line)
+					}
+				}
+				if model.TextArea.Width() < 1 || model.TextArea.Height() < 1 {
+					t.Fatalf("positive allocation left no editable cell: %dx%d", model.TextArea.Width(), model.TextArea.Height())
+				}
+				if height >= 4 {
+					lastRow := rows[len(rows)-1]
+					if lipgloss.ColorProfile() != termenv.Ascii && !strings.Contains(lastRow, "▀") {
+						t.Fatalf("height %d should retain the half-painted bottom row: %q", height, lastRow)
+					}
+					if lipgloss.ColorProfile() == termenv.Ascii && strings.Contains(lastRow, "▀") {
+						t.Fatalf("Ascii height %d has a half-block artifact: %q", height, lastRow)
+					}
+				}
+				if height == 3 && strings.Contains(view, "▀") {
+					t.Fatalf("height 3 must omit bottom treatment: %q", view)
+				}
+			})
+		}
+	}
+
+	model := NewInputBoxModel()
+	model.SetSize(60, 10)
+	model.Model, model.Provider = strings.Repeat("m", 40), strings.Repeat("p", 40)
+	footer := strings.Split(ansi.Strip(model.View()), "\n")[8]
+	if !strings.Contains(footer, "…") || !strings.Contains(footer, " · ") {
+		t.Fatalf("long names were not independently truncated around a separator: %q", footer)
+	}
+	parts := strings.Split(strings.TrimSpace(footer), " · ")
+	if len(parts) != 2 || !strings.HasPrefix(parts[0], "m") || !strings.HasSuffix(parts[0], "…") || !strings.HasPrefix(parts[1], "p") || !strings.HasSuffix(parts[1], "…") {
+		t.Fatalf("model and provider were not independently allocated/truncated: %q", footer)
+	}
+	if ansi.StringWidth(footer) != 60 {
+		t.Fatalf("long-name footer width = %d, want 60: %q", ansi.StringWidth(footer), footer)
+	}
+
+	model.Model, model.Provider = "模型e\u0301🙂", "提供者"
+	footer = strings.Split(ansi.Strip(model.View()), "\n")[8]
+	if ansi.StringWidth(footer) > 60 || !strings.Contains(footer, "模型") || !strings.Contains(footer, "提供者") || !strings.Contains(footer, " · ") {
+		t.Fatalf("wide/combining footer text overflowed or lost separator: %q", footer)
+	}
+
+	model.SetSize(6, 5)
+	model.Model, model.Provider = "very-long-model-name", "very-long-provider-name"
+	footer = strings.Split(ansi.Strip(model.View()), "\n")[3]
+	if ansi.StringWidth(footer) > 6 {
+		t.Fatalf("narrow fallback footer exceeds six cells: %q", footer)
+	}
+
+	unset := NewInputBoxModel()
+	if view := unset.View(); view == "" || len(strings.Split(view, "\n")) < 5 {
+		t.Fatalf("unset dimensions did not produce a natural-size view: %q", view)
+	}
+	unset.SetSize(0, 0)
+	if view := unset.View(); view == "" || len(strings.Split(view, "\n")) < 5 {
+		t.Fatalf("nonpositive SetSize did not preserve a natural-size view: %q", view)
+	}
+}
+
+func TestInputBoxViewHonorsColorProfiles(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	previousBackground := lipgloss.HasDarkBackground()
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(previousProfile)
+		lipgloss.SetHasDarkBackground(previousBackground)
+	})
+
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.ANSI256, termenv.ANSI} {
+		lipgloss.SetColorProfile(profile)
+		lipgloss.SetHasDarkBackground(false) // The lower half must remain the renderer's default parent background.
+		model := NewInputBoxModel()
+		model.SetSize(60, 5)
+		view := model.View()
+		backgroundSegment := lipgloss.NewStyle().Background(lipgloss.Color("#262626")).Render(" ")
+		start := strings.Index(backgroundSegment, "\x1b[")
+		if start < 0 {
+			t.Fatalf("profile %v did not render an input background segment: %q", profile, backgroundSegment)
+		}
+		end := strings.IndexByte(backgroundSegment[start:], 'm')
+		if end < 0 {
+			t.Fatalf("profile %v did not terminate its input background segment: %q", profile, backgroundSegment)
+		}
+		prefix := backgroundSegment[start : start+end+1]
+		if !strings.Contains(view, prefix) {
+			t.Fatalf("profile %v output omitted its renderer-generated background %q: %q", profile, prefix, view)
+		}
+		inputBG := terminalCellColors(backgroundSegment)[0].background
+		accentBG := terminalCellColors(lipgloss.NewStyle().Background(lipgloss.Color("#5EEAD4")).Render(" "))[0].background
+		for rowIndex, row := range strings.Split(view, "\n")[:4] {
+			cells := terminalCellColors(row)
+			if len(cells) != 60 {
+				t.Fatalf("profile %v row %d has %d styled cells, want 60: %q", profile, rowIndex, len(cells), row)
+			}
+			if cells[0].background != accentBG {
+				t.Fatalf("profile %v row %d accent background = %q, want %q", profile, rowIndex, cells[0].background, accentBG)
+			}
+			for column := 1; column < len(cells); column++ {
+				if cells[column].background != inputBG {
+					t.Fatalf("profile %v row %d cell %d background = %q, want input background %q", profile, rowIndex, column, cells[column].background, inputBG)
+				}
+			}
+		}
+		bottom := strings.Split(view, "\n")[4]
+		if strings.Contains(bottom, "48;") || !strings.Contains(bottom, "▀") {
+			t.Fatalf("profile %v bottom row must use an input-colored upper half and default parent lower half: %q", profile, bottom)
+		}
+		bottomCells := terminalCellColors(bottom)
+		accentFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color("#5EEAD4")).Render("▀"))[0].foreground
+		inputFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color("#262626")).Render("▀"))[0].foreground
+		for column, cell := range bottomCells {
+			wantFG := inputFG
+			if column == 0 {
+				wantFG = accentFG
+			}
+			if cell.foreground != wantFG || cell.background != "default" {
+				t.Fatalf("profile %v half-row cell %d = fg %q/bg %q, want fg %q/default", profile, column, cell.foreground, cell.background, wantFG)
+			}
+		}
+		if strings.Contains(view, "#0B1014") {
+			t.Fatalf("profile %v hard-coded the screenshot's parent background", profile)
+		}
+		if !strings.Contains(ansi.Strip(view), "Type a prompt or command") {
+			t.Fatalf("profile %v did not exercise the placeholder cursor line: %q", profile, view)
+		}
+		resetSample := inputSurface("\x1b[38;5;1;48;5;4mselected\x1b[0mplain")
+		if !strings.Contains(resetSample, prefix+"plain") {
+			t.Fatalf("profile %v did not restore its rendered background after an ANSI reset: %q", profile, resetSample)
+		}
+		for cell, color := range terminalCellColors(resetSample) {
+			if color.background != inputBG {
+				t.Fatalf("profile %v styled selection cell %d background = %q, want input background %q", profile, cell, color.background, inputBG)
+			}
+		}
+	}
+
+	lipgloss.SetColorProfile(termenv.Ascii)
+	model := NewInputBoxModel()
+	model.SetSize(60, 5)
+	view := model.View()
+	if strings.Contains(view, "\x1b[") || strings.Contains(view, "▀") {
+		t.Fatalf("Ascii output contains color escapes or half-block artifacts: %q", view)
+	}
+}
+
+func TestInputBoxCursorContrastAcrossColorProfiles(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	previousBackground := lipgloss.HasDarkBackground()
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(previousProfile)
+		lipgloss.SetHasDarkBackground(previousBackground)
+	})
+
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.ANSI256, termenv.ANSI} {
+		lipgloss.SetColorProfile(profile)
+		inputBG := terminalCellColors(lipgloss.NewStyle().Background(lipgloss.Color(inputBackground)).Render(" "))[0].background
+		inputFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render("x"))[0].foreground
+		for _, tc := range []struct {
+			name       string
+			value      string
+			atEnd      bool
+			blink      bool
+			cursorCell int
+		}{
+			{name: "text-start-on", value: "abc", cursorCell: 3},
+			{name: "text-start-off", value: "abc", blink: true, cursorCell: 3},
+			{name: "end-space-on", value: "abc", atEnd: true, cursorCell: 6},
+			{name: "end-space-off", value: "abc", atEnd: true, blink: true, cursorCell: 6},
+			{name: "placeholder-on", cursorCell: 3},
+			{name: "placeholder-off", blink: true, cursorCell: 3},
+		} {
+			t.Run(fmt.Sprintf("%v/%s", profile, tc.name), func(t *testing.T) {
+				model := NewInputBoxModel(tc.value)
+				model.SetSize(30, 5)
+				if tc.atEnd {
+					model.TextArea.CursorEnd()
+				} else {
+					model.TextArea.CursorStart()
+				}
+				model.TextArea.Cursor.Blink = tc.blink
+				rows := strings.Split(model.View(), "\n")
+				cells := terminalCellColors(rows[1])
+				if tc.cursorCell >= len(cells) {
+					t.Fatalf("cursor cell %d outside %d styled cells", tc.cursorCell, len(cells))
+				}
+				cursor := cells[tc.cursorCell]
+				if cursor.background != inputBG || cursor.foreground != inputFG || cursor.foreground == cursor.background {
+					t.Fatalf("cursor contrast lost under %v: fg=%q bg=%q; want fg=%q/bg=%q", profile, cursor.foreground, cursor.background, inputFG, inputBG)
+				}
+				if cursor.underline != !tc.blink {
+					t.Fatalf("cursor phase under %v underline=%t, want %t", profile, cursor.underline, !tc.blink)
+				}
+				if tc.value != "" && !strings.Contains(ansi.Strip(rows[1]), tc.value) {
+					t.Fatalf("cursor phase hid the underlying text: %q", ansi.Strip(rows[1]))
+				}
+				if tc.atEnd && !tc.blink && !strings.Contains(ansi.Strip(rows[1]), "▏") {
+					t.Fatalf("active end-of-input cursor has no visible caret: %q", ansi.Strip(rows[1]))
+				}
+			})
+		}
+	}
+}
+
+type terminalCellColor struct {
+	foreground string
+	background string
+	underline  bool
+}
+
+func terminalCellColors(row string) []terminalCellColor {
+	foreground, background := "default", "default"
+	reverse, underline := false, false
+	cells := make([]terminalCellColor, 0, ansi.StringWidth(row))
+	for index := 0; index < len(row); {
+		if row[index] == '\x1b' && index+1 < len(row) && row[index+1] == '[' {
+			end := strings.IndexByte(row[index+2:], 'm')
+			if end < 0 {
+				break
+			}
+			end += index + 2
+			parameters := strings.TrimSuffix(row[index+2:end+1], "m")
+			parts := strings.Split(parameters, ";")
+			values := make([]int, 0, len(parts))
+			for _, part := range parts {
+				value, _ := strconv.Atoi(part)
+				values = append(values, value)
+			}
+			for partIndex := 0; partIndex < len(values); partIndex++ {
+				value := values[partIndex]
+				switch {
+				case value == 0:
+					foreground, background, reverse, underline = "default", "default", false, false
+				case value == 7:
+					reverse = true
+				case value == 27:
+					reverse = false
+				case value == 4:
+					underline = true
+				case value == 24:
+					underline = false
+				case value == 39:
+					foreground = "default"
+				case value == 49:
+					background = "default"
+				case value == 38 || value == 48:
+					color := &foreground
+					if value == 48 {
+						color = &background
+					}
+					if partIndex+1 < len(values) && values[partIndex+1] == 5 && partIndex+2 < len(values) {
+						*color = fmt.Sprintf("ansi256:%d", values[partIndex+2])
+						partIndex += 2
+					} else if partIndex+1 < len(values) && values[partIndex+1] == 2 && partIndex+4 < len(values) {
+						*color = fmt.Sprintf("#%02X%02X%02X", values[partIndex+2], values[partIndex+3], values[partIndex+4])
+						partIndex += 4
+					}
+				case value >= 30 && value <= 37:
+					foreground = fmt.Sprintf("ansi:%d", value-30)
+				case value >= 40 && value <= 47:
+					background = fmt.Sprintf("ansi:%d", value-40)
+				case value >= 90 && value <= 97:
+					foreground = fmt.Sprintf("ansi:%d", value-90+8)
+				case value >= 100 && value <= 107:
+					background = fmt.Sprintf("ansi:%d", value-100+8)
+				}
+			}
+			index = end + 1
+			continue
+		}
+		r, size := rune(row[index]), 1
+		if r >= 0x80 {
+			r, size = decodeRune(row[index:])
+		}
+		width := ansi.StringWidth(string(r))
+		fg, bg := foreground, background
+		if reverse {
+			fg, bg = bg, fg
+		}
+		for cell := 0; cell < width; cell++ {
+			cells = append(cells, terminalCellColor{foreground: fg, background: bg, underline: underline})
+		}
+		index += size
+	}
+	return cells
+}
+
+func decodeRune(value string) (rune, int) {
+	r, size := utf8.DecodeRuneInString(value)
+	return r, size
+}
 
 func TestInputBoxEnterSubmitsWithoutInsertingNewline(t *testing.T) {
 	model := NewInputBoxModel("hello")
