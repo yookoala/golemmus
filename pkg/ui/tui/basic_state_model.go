@@ -111,11 +111,18 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 	if len(initialMessage) > 0 {
 		initMsg = initialMessage[0]
 	}
-	outputBox := component.NewOutputBoxModel()
+	return newBasicStateModelWithConversation(database, component.NewConversationModel(), initMsg)
+}
+
+func newBasicStateModelWithConversation(database *db.DB, conversation *component.ConversationModel, initMsg string) BasicStateModel {
+	if conversation == nil {
+		conversation = component.NewConversationModel()
+	}
+	outputBox := component.NewOutputBoxModelWithConversation(conversation)
 	global := GlobalState{
 		Database:         database,
 		AgentName:        "default",
-		Conversation:     outputBox.Conversation,
+		Conversation:     conversation,
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
 		SidebarVisible:   true,
@@ -299,6 +306,21 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 	m := NewBasicStateModelWithDB(database)
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
+	return runBasicStateModel(m)
+}
+
+func RunWithConversation(initialMessage string, agentClient AgentClient, conversation *component.ConversationModel, databases ...*db.DB) error {
+	var database *db.DB
+	if len(databases) > 0 {
+		database = databases[0]
+	}
+	m := newBasicStateModelWithConversation(database, conversation, "")
+	m.Agent = agentClient
+	m.InitialMessage = initialMessage
+	return runBasicStateModel(m)
+}
+
+func runBasicStateModel(m BasicStateModel) error {
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	p := tea.NewProgram(m, tea.WithAltScreen())

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,7 +27,9 @@ import (
 	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
 var (
@@ -366,21 +369,60 @@ func newTUICommandMock() *cobra.Command {
 	var simInterval time.Duration
 	var simMinParagraphs int
 	var simMaxParagraphs int
+	var simAutoStart bool
+	var transcriptFile string
+	var conversation *component.ConversationModel
 	command := &cobra.Command{
 		Use:   "mock",
 		Short: "Run the TUI with a deterministic simulation stream",
 		Args:  cobra.NoArgs,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			return validateSimParagraphLimits(simMinParagraphs, simMaxParagraphs)
+			if err := validateSimParagraphLimits(simMinParagraphs, simMaxParagraphs); err != nil {
+				return err
+			}
+			if transcriptFile == "" {
+				conversation = nil
+				return nil
+			}
+			data, err := os.ReadFile(transcriptFile)
+			if err != nil {
+				return fmt.Errorf("--transcript-file: %w", err)
+			}
+			var snapshot transcript.Snapshot
+			if err := json.Unmarshal(data, &snapshot); err != nil {
+				return fmt.Errorf("--transcript-file: %w", err)
+			}
+			normalized, err := transcript.NormalizeInterrupted(snapshot)
+			if err != nil {
+				return fmt.Errorf("--transcript-file: %w", err)
+			}
+			conversation, err = component.RestoreConversationModel(normalized)
+			if err != nil {
+				return fmt.Errorf("--transcript-file: %w", err)
+			}
+			return nil
 		},
 		Run: func(cmd *cobra.Command, args []string) {
-			runTUICommand("", "", true, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, tui.Run, false, "", "")
+			prompt := ""
+			if simAutoStart {
+				prompt = "simulation stream"
+			}
+			runTUI := tui.Run
+			if conversation != nil {
+				conv := conversation
+				runTUI = func(message string, client tui.AgentClient, _ ...*db.DB) error {
+					return tui.RunWithConversation(message, client, conv)
+				}
+			}
+			runTUICommand(prompt, "", true, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, false, "", "")
 		},
 	}
 	command.Flags().Int64Var(&simSeed, "sim-stream-seed", tui.DefaultSimSeed, "Seed for simulation output")
 	command.Flags().DurationVar(&simInterval, "sim-stream-interval", tui.DefaultSimInterval, "Delay between simulation chunks")
 	command.Flags().IntVar(&simMinParagraphs, "sim-stream-min-paragraphs", tui.DefaultSimMinParagraphs, "Minimum paragraphs per simulation response")
 	command.Flags().IntVar(&simMaxParagraphs, "sim-stream-max-paragraphs", tui.DefaultSimMaxParagraphs, "Maximum paragraphs per simulation response")
+	command.Flags().BoolVar(&simAutoStart, "sim-stream-auto-start", true, "Start the simulation stream automatically at startup")
+	command.Flags().StringVar(&transcriptFile, "transcript-file", "", "Path to a JSON transcript snapshot to prefill the TUI with")
 	return command
 }
 
@@ -408,17 +450,13 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		selectedAgent = agentName[0]
 	}
 	if simStream {
-		prompt := firstMessage
-		if prompt == "" {
-			prompt = "simulation stream"
-		}
 		client := tui.NewSimAgentClient(tui.SimAgentConfig{
 			Seed:          simSeed,
 			Interval:      simInterval,
 			MinParagraphs: simMinParagraphs,
 			MaxParagraphs: simMaxParagraphs,
 		})
-		if err := runTUI(prompt, client); err != nil {
+		if err := runTUI(firstMessage, client); err != nil {
 			slog.Error("TUI failed", "error", err)
 			fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		}

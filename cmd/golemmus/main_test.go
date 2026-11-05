@@ -692,10 +692,10 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	called := false
-	runTUICommandWithRunner("", "", true, 13, 5*time.Millisecond, 10, 20, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+	runTUICommandWithRunner("simulation stream", "", true, 13, 5*time.Millisecond, 10, 20, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
 		called = true
 		if prompt != "simulation stream" {
-			t.Errorf("simulation prompt = %q, want default harness prompt", prompt)
+			t.Errorf("simulation prompt = %q, want selected mock prompt", prompt)
 		}
 		if _, ok := client.(*tui.SimAgentClient); !ok {
 			t.Errorf("client type = %T, want simulation client", client)
@@ -731,6 +731,8 @@ func TestTUIMockCommandFlags(t *testing.T) {
 		"sim-stream-interval":       {tui.DefaultSimInterval.String(), "duration"},
 		"sim-stream-min-paragraphs": {strconv.Itoa(tui.DefaultSimMinParagraphs), "int"},
 		"sim-stream-max-paragraphs": {strconv.Itoa(tui.DefaultSimMaxParagraphs), "int"},
+		"sim-stream-auto-start":     {"true", "bool"},
+		"transcript-file":           {"", "string"},
 	}
 	flags := command.Flags()
 	count := 0
@@ -750,6 +752,35 @@ func TestTUIMockCommandFlags(t *testing.T) {
 	})
 	if count != len(wantFlags) {
 		t.Errorf("mock flag count = %d, want %d", count, len(wantFlags))
+	}
+}
+
+func TestTUIMockCommandTranscriptFilePreRunErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		missing bool
+	}{
+		{name: "missing file", missing: true},
+		{name: "invalid JSON", content: "{"},
+		{name: "invalid snapshot", content: `{"version":999}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "transcript.json")
+			if !test.missing {
+				if err := os.WriteFile(path, []byte(test.content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := newTUICommandMock()
+			if err := command.Flags().Set("transcript-file", path); err != nil {
+				t.Fatalf("set transcript file flag: %v", err)
+			}
+			if err := command.PreRunE(command, nil); err == nil || !strings.Contains(err.Error(), "--transcript-file") {
+				t.Fatalf("PreRunE error = %v, want --transcript-file error", err)
+			}
+		})
 	}
 }
 
