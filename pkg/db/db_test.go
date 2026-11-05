@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -223,13 +224,59 @@ func TestConversationSessionsPersistOrderAndRespectDirectory(t *testing.T) {
 	if len(sessions) != 2 || sessions[0].ID != expectedIDs[0] || sessions[1].ID != expectedIDs[1] {
 		t.Fatalf("sessions = %#v, want descending IDs for equal timestamps", sessions)
 	}
-	if err := database.SaveConversationSession(first.ID, "owner", SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed"}); err != nil {
+	if err := database.SaveConversationSession(first.ID, "owner", SessionSnapshot{History: []byte("changed history"), Transcript: []byte("changed transcript"), Preview: "changed", Title: "Saved title"}); err != nil {
 		t.Fatalf("save session: %v", err)
 	}
 	got, err := database.GetConversationSession(first.ID, directory)
-	if err != nil || string(got.History) != "changed history" || got.Preview != "changed" {
+	if err != nil || string(got.History) != "changed history" || got.Preview != "changed" || got.Title != "Saved title" {
 		t.Fatalf("get saved session = %#v, err = %v", got, err)
 	}
+}
+
+func TestConversationSessionsMigrateTitleColumnAsNullable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing.db")
+	legacy, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	if err := legacy.Exec(`CREATE TABLE conversation_sessions (
+		id text PRIMARY KEY, directory text NOT NULL, created_at datetime, updated_at datetime,
+		version integer NOT NULL, history blob NOT NULL, transcript blob NOT NULL,
+		preview text NOT NULL, lease_token text, lease_expires_at datetime
+	)`).Error; err != nil {
+		t.Fatalf("create legacy session schema: %v", err)
+	}
+	if err := legacy.Exec(`INSERT INTO conversation_sessions
+		(id, directory, version, history, transcript, preview) VALUES (?, ?, ?, ?, ?, ?)`,
+		"legacy", t.TempDir(), ConversationSessionVersion, []byte("history"), []byte("transcript"), "preview").Error; err != nil {
+		t.Fatalf("insert legacy session: %v", err)
+	}
+
+	database, err := InitDB(path)
+	if err != nil {
+		t.Fatalf("migrate legacy database: %v", err)
+	}
+	var migrated ConversationSession
+	if err := database.First(&migrated, "id = ?", "legacy").Error; err != nil {
+		t.Fatalf("read migrated legacy session: %v", err)
+	}
+	if migrated.Title != "" {
+		t.Fatalf("legacy title = %q, want empty", migrated.Title)
+	}
+	columns, err := database.Migrator().ColumnTypes(&ConversationSession{})
+	if err != nil {
+		t.Fatalf("read migrated column metadata: %v", err)
+	}
+	for _, column := range columns {
+		if column.Name() == "title" {
+			nullable, ok := column.Nullable()
+			if !ok || !nullable {
+				t.Fatalf("title column nullable = %t (known=%t), want true", nullable, ok)
+			}
+			return
+		}
+	}
+	t.Fatal("migrated schema has no title column")
 }
 
 func TestConversationSessionExpiredOwnerCannotSaveOrRenew(t *testing.T) {

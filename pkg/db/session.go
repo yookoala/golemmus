@@ -28,14 +28,15 @@ const (
 )
 
 type ConversationSession struct {
-	ID             string     `gorm:"primaryKey"`
-	Directory      string     `gorm:"index;not null"`
-	CreatedAt      time.Time  `gorm:"autoCreateTime"`
-	UpdatedAt      time.Time  `gorm:"autoUpdateTime;index"`
-	Version        int        `gorm:"not null"`
-	History        []byte     `gorm:"not null"`
-	Transcript     []byte     `gorm:"not null"`
-	Preview        string     `gorm:"not null"`
+	ID             string    `gorm:"primaryKey"`
+	Directory      string    `gorm:"index;not null"`
+	CreatedAt      time.Time `gorm:"autoCreateTime"`
+	UpdatedAt      time.Time `gorm:"autoUpdateTime;index"`
+	Version        int       `gorm:"not null"`
+	History        []byte    `gorm:"not null"`
+	Transcript     []byte    `gorm:"not null"`
+	Preview        string    `gorm:"not null"`
+	Title          string
 	LeaseToken     string     `gorm:"index"`
 	LeaseExpiresAt *time.Time `gorm:"index"`
 }
@@ -44,6 +45,7 @@ type SessionSnapshot struct {
 	History    []byte
 	Transcript []byte
 	Preview    string
+	Title      string
 }
 
 func CanonicalDirectory(directory string) (string, error) {
@@ -80,6 +82,7 @@ func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapsh
 		History:    append([]byte(nil), snapshot.History...),
 		Transcript: append([]byte(nil), snapshot.Transcript...),
 		Preview:    snapshot.Preview,
+		Title:      snapshot.Title,
 	}
 	if err := db.Create(&session).Error; err != nil {
 		return ConversationSession{}, err
@@ -101,6 +104,7 @@ func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSna
 			"history":    append([]byte(nil), snapshot.History...),
 			"transcript": append([]byte(nil), snapshot.Transcript...),
 			"preview":    snapshot.Preview,
+			"title":      snapshot.Title,
 			"version":    ConversationSessionVersion,
 		})
 	if result.Error != nil {

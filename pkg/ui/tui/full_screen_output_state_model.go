@@ -70,10 +70,15 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	previousToken := m.LatestToken
 	sessionUpdate := (&m.GlobalState).Update(msg)
+	if m.SessionTitle == "" {
+		m.SessionTitle = "OUTPUT"
+	}
+	m.OutputBox.Title = m.SessionTitle
 	if sessionUpdate.Handled {
 		if sessionUpdate.RestoreHandoff != nil {
 			m.GlobalState.completeSessionRestore(&sessionUpdate, func() {
 				m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
+				m.OutputBox.Title = m.SessionTitle
 				m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 				m.bindActiveConversation()
 				m.HelpVisible = false

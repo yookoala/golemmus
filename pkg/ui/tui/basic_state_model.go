@@ -54,6 +54,8 @@ const (
 var (
 	defaultEnterKeyModeMu sync.RWMutex
 	defaultEnterKeyMode   = component.EnterKeyModeSubmit
+	titleSummarizerMu     sync.RWMutex
+	titleSummarizer       func(string) (string, error)
 )
 
 // SetDefaultEnterKeyMode sets the config-derived mode used before persisted DB settings load.
@@ -70,6 +72,19 @@ func configuredDefaultEnterKeyMode() component.EnterKeyMode {
 	defaultEnterKeyModeMu.RLock()
 	defer defaultEnterKeyModeMu.RUnlock()
 	return defaultEnterKeyMode
+}
+
+// SetTitleSummarizer configures the optional one-shot session title generator.
+func SetTitleSummarizer(summarizer func(string) (string, error)) {
+	titleSummarizerMu.Lock()
+	titleSummarizer = summarizer
+	titleSummarizerMu.Unlock()
+}
+
+func configuredTitleSummarizer() func(string) (string, error) {
+	titleSummarizerMu.RLock()
+	defer titleSummarizerMu.RUnlock()
+	return titleSummarizer
 }
 
 type initialPromptMsg struct {
@@ -123,11 +138,12 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 		Database:         database,
 		AgentName:        "default",
 		Conversation:     conversation,
+		SessionTitle:     "OUTPUT",
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
 		SidebarVisible:   true,
 		TokenPeekVisible: true,
-		runtime:          &sessionRuntime{},
+		runtime:          &sessionRuntime{titleEligible: len(conversation.Transcript.Snapshot().Items) == 0},
 	}
 	inputBox := component.NewInputBoxModel(initMsg)
 	inputBox.SetEnterKeyMode(global.EnterKeyMode)
@@ -147,6 +163,9 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	global.ensureRuntime()
 	global.ensureConversation()
+	if global.SessionTitle == "" {
+		global.SessionTitle = "OUTPUT"
+	}
 	model := BasicStateModel{
 		GlobalState:        global,
 		Focus:              FocusInputBox,
@@ -156,6 +175,7 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		PromptHistoryIndex: -1,
 	}
+	model.OutputBox.Title = global.SessionTitle
 	model.syncPromptIdentity()
 	if model.EnterKeyMode == "" {
 		model.EnterKeyMode = configuredDefaultEnterKeyMode()
@@ -172,6 +192,13 @@ func (m *BasicStateModel) SetInput(text string) {
 	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue(text)
 	m.PromptDraft = text
+}
+
+func (m *BasicStateModel) syncSessionTitle() {
+	if m.SessionTitle == "" {
+		m.SessionTitle = "OUTPUT"
+	}
+	m.OutputBox.Title = m.SessionTitle
 }
 
 func (m *BasicStateModel) applyTUISettingsToView(previous GlobalState) {
@@ -309,12 +336,14 @@ func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) er
 	return runBasicStateModel(m)
 }
 
-func RunWithConversation(initialMessage string, agentClient AgentClient, conversation *component.ConversationModel, databases ...*db.DB) error {
+func RunWithConversation(initialMessage, initialTitle string, agentClient AgentClient, conversation *component.ConversationModel, databases ...*db.DB) error {
 	var database *db.DB
 	if len(databases) > 0 {
 		database = databases[0]
 	}
 	m := newBasicStateModelWithConversation(database, conversation, "")
+	m.setInitialSessionTitle(initialTitle)
+	m.OutputBox.Title = m.SessionTitle
 	m.Agent = agentClient
 	m.InitialMessage = initialMessage
 	return runBasicStateModel(m)
@@ -368,7 +397,7 @@ func RunWithRestoredSession(initialMessage string, agentClient AgentClient, data
 	if err != nil {
 		return err
 	}
-	effect := SessionUpdate{RestoreHandoff: handoff, RestoredConversation: conversation, RestoredSession: coordinator}
+	effect := SessionUpdate{RestoreHandoff: handoff, RestoredConversation: conversation, RestoredSession: coordinator, RestoredTitle: restored.Title}
 	m.applySessionRestore(&effect)
 	if err := handoff.Wait(); err != nil {
 		return err
@@ -408,6 +437,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	previousSubagentCount := len(m.Subagents)
 	previousGlobalState := m.GlobalState
 	sessionUpdate := (&m.GlobalState).Update(msg)
+	m.syncSessionTitle()
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
 		if sessionUpdate.RestoreHandoff != nil {
@@ -656,6 +686,7 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
 		m.syncPromptIdentity()
 		m.OutputBox = component.NewOutputBoxModelWithConversation(effect.RestoredConversation)
+		m.OutputBox.Title = m.SessionTitle
 		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 		m.Sidebar = component.NewSidebarModel()
 		m.ModelSelector = component.NewModelSelectorModel(nil)

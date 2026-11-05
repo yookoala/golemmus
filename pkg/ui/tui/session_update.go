@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,10 +32,40 @@ type sessionRuntime struct {
 	restorePending           bool
 	lastSessionHandoff       *session.SessionRestoreHandoff
 	persistenceSession       *SessionCoordinator
+	pendingTitleContent      string
+	pendingTitlePrompt       string
+	titleInFlight            bool
+	titleResolved            bool
+	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
 }
 
 type sessionPersistenceMsg struct {
 	session *SessionCoordinator
+}
+
+type titleSummaryMsg struct {
+	title string
+	err   error
+}
+
+const titleSummaryTimeout = 30 * time.Second
+
+func summarizeSessionTitle(summarizer func(string) (string, error), prompt string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), titleSummaryTimeout)
+		defer cancel()
+		result := make(chan titleSummaryMsg, 1)
+		go func() {
+			title, err := summarizer(prompt)
+			result <- titleSummaryMsg{title: title, err: err}
+		}()
+		select {
+		case summary := <-result:
+			return summary
+		case <-ctx.Done():
+			return titleSummaryMsg{err: ctx.Err()}
+		}
+	}
 }
 
 func waitForSessionPersistence(session *SessionCoordinator) tea.Cmd {
@@ -69,6 +100,7 @@ type SessionUpdate struct {
 	TUISettingsChanged   bool
 	RestoredConversation *component.ConversationModel
 	RestoredSession      *SessionCoordinator
+	RestoredTitle        string
 	RestoreHandoff       *session.SessionRestoreHandoff
 }
 
@@ -81,7 +113,11 @@ type promptSubmission struct {
 
 func (g *GlobalState) ensureRuntime() *sessionRuntime {
 	if g.runtime == nil {
-		g.runtime = &sessionRuntime{}
+		titleEligible := true
+		if g.Conversation != nil {
+			titleEligible = len(g.Conversation.Transcript.Snapshot().Items) == 0
+		}
+		g.runtime = &sessionRuntime{titleEligible: titleEligible}
 	}
 	return g.runtime
 }
@@ -238,6 +274,33 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		g.PromptHistoryVersion++
 		g.mergePromptHistory([]db.PromptHistory{msg.prompt})
+	case titleSummaryMsg:
+		effect.Handled = true
+		runtime := g.ensureRuntime()
+		if !runtime.titleInFlight {
+			return effect
+		}
+		content, prompt := runtime.pendingTitleContent, runtime.pendingTitlePrompt
+		runtime.pendingTitleContent = ""
+		runtime.pendingTitlePrompt = ""
+		runtime.titleInFlight = false
+		g.Receiving = false
+		g.CancelRequested = false
+		title := strings.TrimSpace(msg.title)
+		if msg.err != nil || title == "" {
+			if msg.err != nil {
+				slog.Warn("session title summary failed; using prompt fallback", "error", msg.err)
+			}
+			title = fallbackSessionTitle(prompt)
+		}
+		g.setSessionTitle(title)
+		// Release without the original clearPromptDraft: the input box no
+		// longer holds the held content, and the user may have typed a new
+		// draft during the pre-phase.
+		submission := g.submitPrompt(content, false)
+		effect.Command = submission.Command
+		effect.RefreshConversation = submission.Refresh
+		effect.ClearPromptDraft = submission.ClearPromptDraft
 	case tuiSettingsLoadMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -427,6 +490,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.RestoreHandoff = handoff
 			effect.RestoredConversation = conversation
 			effect.RestoredSession = coordinator
+			effect.RestoredTitle = handoff.Session().Title
 			return effect
 		}
 		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
@@ -490,6 +554,12 @@ func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView 
 			}
 		}
 		g.Session = effect.RestoredSession
+		g.SessionTitle = effect.RestoredTitle
+		if g.SessionTitle == "" {
+			g.SessionTitle = "OUTPUT"
+		}
+		g.ensureRuntime().titleResolved = true
+		g.ensureRuntime().titleEligible = false
 		g.Conversation = effect.RestoredConversation
 		g.TurnState = TurnState{}
 		g.Subagents = nil
@@ -567,9 +637,29 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		g.Conversation.AppendError(errors.New("agent is not configured"))
 		return promptSubmission{Attempted: true, Refresh: true}
 	}
+	g.ensureConversation()
+	runtime := g.ensureRuntime()
+	if runtime.titleEligible && !runtime.titleResolved && !runtime.titleInFlight {
+		if summarizer := configuredTitleSummarizer(); summarizer != nil {
+			runtime.pendingTitleContent = content
+			runtime.pendingTitlePrompt = parsed.Text
+			runtime.titleInFlight = true
+			if clearPromptDraft {
+				g.PromptDraft = ""
+			}
+			g.Receiving = true
+			g.CancelRequested = false
+			g.TurnPhase = agent.TurnPhaseConnecting
+			return promptSubmission{
+				Command:          summarizeSessionTitle(summarizer, parsed.Text),
+				ClearPromptDraft: clearPromptDraft,
+				Attempted:        true,
+			}
+		}
+		g.setSessionTitle(fallbackSessionTitle(parsed.Text))
+	}
 
 	turnID := uuid.NewString()
-	g.ensureConversation()
 	if err := g.Conversation.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text); err != nil {
 		g.Conversation.AppendError(err)
 		return promptSubmission{Attempted: true, Refresh: true}
@@ -608,6 +698,31 @@ func (g *GlobalState) submitPendingInitialMessage() promptSubmission {
 		runtime.pendingInitialMessage = ""
 	}
 	return submission
+}
+
+func fallbackSessionTitle(prompt string) string {
+	return truncateSessionTitle(prompt)
+}
+
+func (g *GlobalState) setSessionTitle(title string) {
+	if title == "" {
+		title = "OUTPUT"
+	}
+	g.SessionTitle = title
+	runtime := g.ensureRuntime()
+	runtime.titleResolved = true
+	runtime.titleEligible = false
+	if g.Session != nil {
+		g.Session.SetTitle(title)
+	}
+}
+
+func (g *GlobalState) setInitialSessionTitle(title string) {
+	if title == "" {
+		g.SessionTitle = "OUTPUT"
+		return
+	}
+	g.setSessionTitle(title)
 }
 
 func (g *GlobalState) appendSubmission(effect *SessionUpdate, submission promptSubmission) {

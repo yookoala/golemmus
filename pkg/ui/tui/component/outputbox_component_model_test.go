@@ -14,6 +14,17 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
+func TestOutputBoxUsesSessionTitle(t *testing.T) {
+	model := NewOutputBoxModel()
+	if model.Title != "OUTPUT" {
+		t.Fatalf("default title = %q, want OUTPUT", model.Title)
+	}
+	model.Title = "Session title"
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "Session title") || strings.Contains(view, "OUTPUT") {
+		t.Fatalf("view title = %q, want only Session title", view)
+	}
+}
+
 func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(40, 8)
