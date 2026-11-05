@@ -1,0 +1,137 @@
+{
+  "environment": {
+    "tools": {
+      "Xvfb": "xorg-x11-server-Xvfb-21.1.25-2.fc44",
+      "kitty": "kitty 0.47.1 created by Kovid Goyal",
+      "kitty_package": "kitty-0.47.1-1.fc44",
+      "xdotool": "xdotool version 3.20211022.1",
+      "scrot": "scrot version 1.12.1",
+      "mesa": "mesa-dri-drivers-26.2.6-1.fc44.x86_64"
+    },
+    "python": "3.14.10",
+    "pillow": "12.3.0",
+    "font_match": "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf | DejaVu Sans Mono | Regular,Book",
+    "font": "DejaVu Sans Mono, 14pt",
+    "dpi": 96,
+    "locale": "C.UTF-8",
+    "terminal": "xterm-kitty",
+    "colorterm": "truecolor",
+    "software_renderer_environment": {
+      "LIBGL_ALWAYS_SOFTWARE": "1",
+      "MESA_LOADER_DRIVER_OVERRIDE": "llvmpipe"
+    },
+    "parent_background": "#123456",
+    "foreground": "#E2E8F0",
+    "xvfb_screen": "2560x1800x24"
+  },
+  "capture": {
+    "backend": "Kitty under private Xvfb; no ANSI-to-image synthesis",
+    "kitty": [
+      "--config",
+      "NONE",
+      "linux_display_server=x11"
+    ],
+    "font": "DejaVu Sans Mono 14pt",
+    "modify_font": "cell_height 1px",
+    "xvfb_dpi": 96,
+    "software_renderer": {
+      "LIBGL_ALWAYS_SOFTWARE": "1",
+      "MESA_LOADER_DRIVER_OVERRIDE": "llvmpipe"
+    },
+    "parent_background": "#123456",
+    "parent_background_source": "Kitty @ get-colors queried for each live terminal window",
+    "foreground": "#E2E8F0",
+    "window_padding_width": 0,
+    "window_margin_width": 0,
+    "shell_integration": "disabled",
+    "cursor_blink_interval": 0,
+    "geometries": [
+      [
+        162,
+        38
+      ],
+      [
+        100,
+        40
+      ]
+    ],
+    "fixture_golden_scenarios": [
+      "ordinary",
+      "unicode"
+    ],
+    "stable_fixture_frames": 3
+  },
+  "metrics": {
+    "ordinary-162x38": {
+      "cell_width": 11,
+      "cell_height": 24,
+      "input_crop_size": [
+        1419,
+        216
+      ],
+      "full_size": [
+        1783,
+        913
+      ],
+      "main_width_cells": 129
+    },
+    "ordinary-100x40": {
+      "cell_width": 11,
+      "cell_height": 24,
+      "input_crop_size": [
+        814,
+        240
+      ],
+      "full_size": [
+        1100,
+        960
+      ],
+      "main_width_cells": 74
+    },
+    "unicode-162x38": {
+      "cell_width": 11,
+      "cell_height": 24,
+      "input_crop_size": [
+        1419,
+        216
+      ],
+      "full_size": [
+        1783,
+        913
+      ],
+      "main_width_cells": 129
+    },
+    "unicode-100x40": {
+      "cell_width": 11,
+      "cell_height": 24,
+      "input_crop_size": [
+        814,
+        240
+      ],
+      "full_size": [
+        1100,
+        960
+      ],
+      "main_width_cells": 74
+    }
+  },
+  "review_status": "APPROVED",
+  "approval_note": "Independent Task 3 and whole-change review directly inspected these four PNGs and approved their actual pixels; controller recorded that decision after review.",
+  "reviewed_golden_sha256": {
+    "idle-ordinary-162x38.png": "9f33d941193bae780f627433e1996c125e7ba0a2e4d81ed387d035a04c84d109",
+    "idle-ordinary-100x40.png": "4d07f472c0e023536bae260f3fac1c7cfb51685e73bb9a4f7f7b059943b1c6ac",
+    "idle-unicode-162x38.png": "eeec74851d21774684f7b21a0114ea7942e3cd2e3e6eb3efebe42abc935b59fc",
+    "idle-unicode-100x40.png": "c33fb4575cdd605675cbb748b1c9ce4045bdd81d375092f7168da777036000db"
+  },
+  "xterm_sidebar_goldens_unchanged": true,
+  "known_xterm_input_seam": "font-rasterized upper block differs by a pixel; Kitty is the input pixel backend per progress.md ruling",
+  "accent_serialization": {
+    "source": "#5EEAD4",
+    "rendered_rgb": [
+      94,
+      234,
+      211
+    ],
+    "note": "termenv TrueColor serialization rounds blue to 211"
+  }
+}
