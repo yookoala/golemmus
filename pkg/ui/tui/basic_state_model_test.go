@@ -218,13 +218,13 @@ func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
 			model = updated.(BasicStateModel)
-			mainWidth := size.width - size.sidebarWidth
+			mainWidth := size.width - size.sidebarWidth - 1
 			inputHeight := min(size.height-1, max(5, size.height/4))
 			outputHeight := size.height - inputHeight
 			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
 				t.Fatalf("sidebar outer size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
 			}
-			if model.InputBox.Width != mainWidth-2 || model.OutputBox.Width != mainWidth-2 || model.InputBox.Height != inputHeight-2 || model.OutputBox.Height != outputHeight-2 {
+			if model.InputBox.Width != mainWidth || model.OutputBox.Width != mainWidth-2 || model.InputBox.Height != inputHeight || model.OutputBox.Height != outputHeight-2 {
 				t.Fatalf("main-panel dimensions changed: input=%dx%d output=%dx%d", model.InputBox.Width, model.InputBox.Height, model.OutputBox.Width, model.OutputBox.Height)
 			}
 			for _, row := range strings.Split(model.View(), "\n") {
@@ -237,7 +237,7 @@ func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 			model.Sidebar.SubagentSummary = "1 running · 2 done"
 			updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
 			model = updated.(BasicStateModel)
-			if model.SidebarVisible || model.InputBox.Width != size.width-2 || model.OutputBox.Width != size.width-2 {
+			if model.SidebarVisible || model.InputBox.Width != size.width || model.OutputBox.Width != size.width-2 {
 				t.Fatal("hiding the sidebar did not restore the full main-panel allocation")
 			}
 			if model.Sidebar.Width != 0 || model.Sidebar.Height != size.height {
@@ -253,6 +253,149 @@ func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
+	if got := ansi.Strip(NewBasicStateModel().InputBox.View()); !strings.Contains(got, "- · -") {
+		t.Fatalf("startup footer missing fallback identity: %q", got)
+	}
+
+	model := NewBasicStateModelFromGlobalState(GlobalState{
+		ModelID: "main-model", ProviderName: "main-provider", SidebarVisible: true,
+	})
+	model.resize(100, 30)
+	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "main-model · main-provider") {
+		t.Fatalf("initial prompt footer does not use submission identity: %q", got)
+	}
+
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
+		Kind:       agent.EventKindModelState,
+		ModelState: &agent.ModelState{ModelID: "updated-model", ProviderName: "updated-provider"},
+	}})
+	model = updated.(BasicStateModel)
+	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "updated-model · updated-provider") {
+		t.Fatalf("model/provider update did not refresh prompt footer: %q", got)
+	}
+
+	child := &SubagentTabState{
+		ID: "child", Name: "researcher", ModelID: "child-model", ProviderName: "child-provider",
+		Conversation: component.NewConversationModel(),
+	}
+	model.Subagents = []*SubagentTabState{child}
+	model.ActiveTabID = child.ID
+	model.syncViewedTab(time.Now())
+	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "updated-model · updated-provider") || strings.Contains(got, "child-model · child-provider") {
+		t.Fatalf("viewing a subagent changed the submitting session footer: %q", got)
+	}
+	if model.Sidebar.Model != "child-model" || model.Sidebar.Provider != "child-provider" {
+		t.Fatalf("sidebar no longer follows the viewed subagent: model=%q provider=%q", model.Sidebar.Model, model.Sidebar.Provider)
+	}
+
+	restored, _, _, handoff := newSessionRestoreViewFixture(t)
+	restored.ModelID, restored.ProviderName = "restored-model", "restored-provider"
+	restored.ViewWidth, restored.ViewHeight = 100, 30
+	leased := handoff.Session()
+	updated, _ = restored.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSession, Session: &leased,
+		SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff,
+	}})
+	restored = updated.(BasicStateModel)
+	restored.InputBox.SetSize(100, 10)
+	if got := ansi.Strip(restored.InputBox.View()); !strings.Contains(got, "restored-model · restored-provider") {
+		t.Fatalf("restored prompt lost submission identity: %q", got)
+	}
+}
+
+func TestBasicStateMainPanelsHaveConditionalSidebarGutter(t *testing.T) {
+	for _, width := range []int{100, 160} {
+		model := NewBasicStateModel()
+		updated, _ := model.Update(tea.WindowSizeMsg{Width: width, Height: 40})
+		model = updated.(BasicStateModel)
+		mainWidth, sidebarWidth, gutterWidth := width-model.Sidebar.Width-1, model.Sidebar.Width, 1
+		if model.InputBox.Width != mainWidth || model.OutputBox.Width+2 != mainWidth || sidebarWidth+mainWidth+gutterWidth != width {
+			t.Fatalf("visible pane allocation = input %d output %d sidebar %d gutter %d, want main %d + 1 + sidebar = %d", model.InputBox.Width, model.OutputBox.Width+2, sidebarWidth, gutterWidth, mainWidth, width)
+		}
+		assertMainSidebarGap(t, model.View(), mainWidth, width)
+
+		model.Subagents = []*SubagentTabState{{ID: "child", Name: "researcher"}}
+		model.resize(width, 40)
+		assertMainSidebarGap(t, model.View(), mainWidth, width)
+
+		model.MouseMode = true
+		model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80))
+		model.OutputBox.Viewport.SetYOffset(10)
+		before := model.OutputBox.Viewport.YOffset
+		updated, _ = model.Update(tea.MouseMsg{X: mainWidth, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		model = updated.(BasicStateModel)
+		if model.ActiveTabID != "" {
+			t.Fatalf("gutter click selected a tab: %q", model.ActiveTabID)
+		}
+		updated, _ = model.Update(tea.MouseMsg{X: mainWidth, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+		model = updated.(BasicStateModel)
+		if model.OutputBox.Viewport.YOffset != before {
+			t.Fatalf("gutter wheel changed output scroll offset from %d to %d", before, model.OutputBox.Viewport.YOffset)
+		}
+
+		updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
+		model = updated.(BasicStateModel)
+		if model.SidebarVisible || model.InputBox.Width != width || model.OutputBox.Width+2 != width {
+			t.Fatalf("hidden sidebar did not reclaim gutter: visible=%t input=%d output=%d width=%d", model.SidebarVisible, model.InputBox.Width, model.OutputBox.Width+2, width)
+		}
+		for _, row := range strings.Split(model.View(), "\n") {
+			if got := ansi.StringWidth(row); got > width {
+				t.Fatalf("hidden-sidebar row width %d exceeds %d: %q", got, width, row)
+			}
+		}
+	}
+
+	resized := NewBasicStateModel()
+	updated, _ := resized.Update(tea.WindowSizeMsg{Width: 100, Height: 35})
+	resized = updated.(BasicStateModel)
+	updated, _ = resized.Update(tea.WindowSizeMsg{Width: 80, Height: 32})
+	resized = updated.(BasicStateModel)
+	mainWidth, sidebarWidth, _ := basicPaneWidths(80, true)
+	if resized.InputBox.Width != mainWidth || resized.OutputBox.Width+2 != mainWidth || resized.Sidebar.Width != sidebarWidth {
+		t.Fatalf("runtime resize did not recompute panes: input=%d output=%d sidebar=%d, want %d/%d/%d", resized.InputBox.Width, resized.OutputBox.Width+2, resized.Sidebar.Width, mainWidth, mainWidth, sidebarWidth)
+	}
+	assertMainSidebarGap(t, resized.View(), mainWidth, 80)
+
+	for _, width := range []int{1, 2, 3, 4, 5, 6, 18} {
+		model := NewBasicStateModel()
+		updated, _ := model.Update(tea.WindowSizeMsg{Width: width, Height: 12})
+		model = updated.(BasicStateModel)
+		if width < 3 && model.Sidebar.Width != 0 {
+			t.Fatalf("width %d allocated a sidebar despite lacking room for both panels and a gutter: %d", width, model.Sidebar.Width)
+		}
+		if width >= 3 && model.Sidebar.Width+model.InputBox.Width+1 != width {
+			t.Fatalf("width %d panes do not retain one main cell and a gutter: main=%d gutter=1 sidebar=%d", width, model.InputBox.Width, model.Sidebar.Width)
+		}
+		for _, row := range strings.Split(model.View(), "\n") {
+			if got := ansi.StringWidth(row); got > width {
+				t.Fatalf("degenerate width %d rendered %d cells: %q", width, got, row)
+			}
+		}
+	}
+}
+
+func assertMainSidebarGap(t *testing.T, view string, mainWidth, totalWidth int) {
+	t.Helper()
+	for index, row := range strings.Split(view, "\n") {
+		plain := []rune(ansi.Strip(row))
+		if got := ansi.StringWidth(row); got > totalWidth {
+			t.Fatalf("row %d width %d exceeds terminal %d: %q", index, got, totalWidth, row)
+		}
+		if len(plain) <= mainWidth+3 || !strings.Contains(string(plain[mainWidth+3:]), "STATUS / API") {
+			continue
+		}
+		if plain[mainWidth] != ' ' {
+			t.Fatalf("main/sidebar gutter at cell %d is not whitespace: %q", mainWidth, row)
+		}
+		if mainWidth > 0 && plain[mainWidth-1] == ' ' {
+			t.Fatalf("main pane does not end immediately before gutter: %q", row)
+		}
+		return
+	}
+	t.Fatalf("could not find sidebar content after expected gutter at main width %d: %q", mainWidth, view)
 }
 
 func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(t *testing.T) {

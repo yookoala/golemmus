@@ -124,7 +124,7 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 	}
 	inputBox := component.NewInputBoxModel(initMsg)
 	inputBox.SetEnterKeyMode(global.EnterKeyMode)
-	return BasicStateModel{
+	model := BasicStateModel{
 		GlobalState:        global,
 		Focus:              FocusInputBox,
 		InputBox:           inputBox,
@@ -133,6 +133,8 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		PromptHistoryIndex: -1,
 	}
+	model.syncPromptIdentity()
+	return model
 }
 
 func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
@@ -147,6 +149,7 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		PromptHistoryIndex: -1,
 	}
+	model.syncPromptIdentity()
 	if model.EnterKeyMode == "" {
 		model.EnterKeyMode = configuredDefaultEnterKeyMode()
 	}
@@ -477,6 +480,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		tabBarVisible := len(m.Subagents) > 0
+		mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
 		if tabBarVisible && msg.Y == 0 && msg.Button == tea.MouseButtonLeft {
 			if tabID, ok := m.tabAtX(msg.X); ok && m.SelectTab(tabID) {
 				m.activateCurrentTab()
@@ -487,7 +491,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if tabBarVisible {
 			tabBarOffset = 1
 		}
-		if msg.X < 0 || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= m.OutputBox.Height+2+tabBarOffset {
+		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= m.OutputBox.Height+2+tabBarOffset {
 			return m, nil
 		}
 		viewportOriginX, viewportOriginY := 1, 2+tabBarOffset
@@ -628,6 +632,7 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 	m.GlobalState.completeSessionRestore(effect, func() {
 		m.InputBox = component.NewInputBoxModel()
 		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
+		m.syncPromptIdentity()
 		m.OutputBox = component.NewOutputBoxModelWithConversation(effect.RestoredConversation)
 		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 		m.Sidebar = component.NewSidebarModel()
@@ -749,9 +754,21 @@ func (m BasicStateModel) viewedGlobalState() GlobalState {
 }
 
 func (m *BasicStateModel) syncViewedTab(now time.Time) {
+	m.syncPromptIdentity()
 	m.Sidebar.MouseMode = m.MouseMode
 	m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 	m.updateTurnStatus(now)
+}
+
+func (m *BasicStateModel) syncPromptIdentity() {
+	m.InputBox.Model = m.ModelID
+	if m.InputBox.Model == "" {
+		m.InputBox.Model = "-"
+	}
+	m.InputBox.Provider = m.ProviderName
+	if m.InputBox.Provider == "" {
+		m.InputBox.Provider = "-"
+	}
 }
 
 func (m *BasicStateModel) bindActiveConversation(refresh bool) {
@@ -807,12 +824,14 @@ func (m BasicStateModel) tabBarView() string {
 		}
 		parts = append(parts, style.Render(entry.label))
 	}
-	width := max(1, lipgloss.Width(m.OutputBox.View()))
+	width, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
+	width = max(1, width)
 	return ansi.Truncate(strings.Join(parts, " "), width, "")
 }
 
 func (m BasicStateModel) tabAtX(x int) (string, bool) {
-	if x < 0 || x >= max(1, lipgloss.Width(m.OutputBox.View())) {
+	width, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
+	if x < 0 || x >= width {
 		return "", false
 	}
 	for _, entry := range m.tabBarEntries() {
@@ -916,14 +935,7 @@ func (m *BasicStateModel) resize(width, height int) {
 		return
 	}
 
-	sidebarWidth := 0
-	if m.SidebarVisible {
-		sidebarWidth = min(32, max(22, width/4))
-		if sidebarWidth > width-1 {
-			sidebarWidth = max(1, width/3)
-		}
-	}
-	mainWidth := max(1, width-sidebarWidth)
+	mainWidth, sidebarWidth, _ := basicPaneWidths(width, m.SidebarVisible)
 
 	inputHeight := min(height-1, max(5, height/4))
 	if height == 1 {
@@ -936,11 +948,28 @@ func (m *BasicStateModel) resize(width, height int) {
 	outputHeight := max(0, height-inputHeight-tabBarHeight)
 
 	m.Sidebar.SetSize(sidebarWidth, height)
-	m.InputBox.SetSize(max(1, mainWidth-2), max(1, inputHeight-2))
+	m.InputBox.SetSize(mainWidth, max(1, inputHeight))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
+}
+
+func basicPaneWidths(width int, sidebarVisible bool) (mainWidth, sidebarWidth, gutterWidth int) {
+	if width <= 0 {
+		return 0, 0, 0
+	}
+	if !sidebarVisible || width < 3 {
+		return width, 0, 0
+	}
+	gutterWidth = 1
+	sidebarWidth = min(32, max(22, width/4))
+	if sidebarWidth > width-gutterWidth-1 {
+		sidebarWidth = max(1, width/3)
+	}
+	sidebarWidth = min(sidebarWidth, width-gutterWidth-1)
+	mainWidth = width - sidebarWidth - gutterWidth
+	return mainWidth, sidebarWidth, gutterWidth
 }
 
 func (m BasicStateModel) View() string {
@@ -965,15 +994,31 @@ func (m BasicStateModel) View() string {
 		output = lipgloss.JoinVertical(lipgloss.Left, m.tabBarView(), output)
 	}
 	main := lipgloss.JoinVertical(lipgloss.Left, output, m.InputBox.View())
+	mainWidth, sidebarWidth, gutterWidth := basicPaneWidths(m.GlobalState.ViewWidth, m.SidebarVisible)
+	main = truncateLayoutWidth(main, mainWidth)
 	view := main
-	if m.SidebarVisible {
-		view = lipgloss.JoinHorizontal(lipgloss.Top, main, m.Sidebar.View())
+	if sidebarWidth > 0 && gutterWidth > 0 {
+		gutter := strings.TrimSuffix(strings.Repeat(" \n", m.GlobalState.ViewHeight), "\n")
+		view = lipgloss.JoinHorizontal(lipgloss.Top, main, gutter, m.Sidebar.View())
 	}
 	view = strings.TrimRight(view, "\n")
 	if m.SettingsPaletteVisible {
 		view = overlayModal(view, m.SettingsPalette.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
+}
+
+func truncateLayoutWidth(view string, width int) string {
+	if width <= 0 {
+		return view
+	}
+	rows := strings.Split(view, "\n")
+	for index := range rows {
+		if ansi.StringWidth(rows[index]) > width {
+			rows[index] = ansi.Truncate(rows[index], width, "")
+		}
+	}
+	return strings.Join(rows, "\n")
 }
 
 func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {
