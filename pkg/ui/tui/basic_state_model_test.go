@@ -212,6 +212,49 @@ func TestBasicStateModel_Update(t *testing.T) {
 	}
 }
 
+func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
+	for _, size := range []struct{ width, height, sidebarWidth int }{{100, 40, 25}, {160, 45, 32}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			model := NewBasicStateModel()
+			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+			model = updated.(BasicStateModel)
+			mainWidth := size.width - size.sidebarWidth
+			inputHeight := min(size.height-1, max(5, size.height/4))
+			outputHeight := size.height - inputHeight
+			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
+				t.Fatalf("sidebar outer size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
+			}
+			if model.InputBox.Width != mainWidth-2 || model.OutputBox.Width != mainWidth-2 || model.InputBox.Height != inputHeight-2 || model.OutputBox.Height != outputHeight-2 {
+				t.Fatalf("main-panel dimensions changed: input=%dx%d output=%dx%d", model.InputBox.Width, model.InputBox.Height, model.OutputBox.Width, model.OutputBox.Height)
+			}
+			for _, row := range strings.Split(model.View(), "\n") {
+				if got := ansi.StringWidth(row); got > size.width {
+					t.Fatalf("joined layout row is %d cells wide, terminal width is %d: %q", got, size.width, row)
+				}
+			}
+
+			model.Sidebar.AgentName = "subagent-researcher"
+			model.Sidebar.SubagentSummary = "1 running · 2 done"
+			updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
+			model = updated.(BasicStateModel)
+			if model.SidebarVisible || model.InputBox.Width != size.width-2 || model.OutputBox.Width != size.width-2 {
+				t.Fatal("hiding the sidebar did not restore the full main-panel allocation")
+			}
+			if model.Sidebar.Width != 0 || model.Sidebar.Height != size.height {
+				t.Fatalf("hidden sidebar allocation = %dx%d, want reserved size 0x%d", model.Sidebar.Width, model.Sidebar.Height, size.height)
+			}
+			updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
+			model = updated.(BasicStateModel)
+			if !model.SidebarVisible || model.Sidebar.AgentName != "subagent-researcher" || model.Sidebar.SubagentSummary != "1 running · 2 done" {
+				t.Fatalf("showing sidebar lost visibility or subagent details: visible=%t agent=%q summary=%q", model.SidebarVisible, model.Sidebar.AgentName, model.Sidebar.SubagentSummary)
+			}
+			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
+				t.Fatalf("restored sidebar size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
+			}
+		})
+	}
+}
+
 func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(t *testing.T) {
 	model := NewBasicStateModel()
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
