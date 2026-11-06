@@ -101,7 +101,7 @@ func TestSimAgentClientEmitsToolBetweenParagraphs(t *testing.T) {
 			t.Fatalf("append simulation event %+v: %v", event, err)
 		}
 		switch {
-		case event.Type == agent.EventTypeText:
+		case event.Type == agent.EventTypeText || event.Type == agent.EventTypeReasoning:
 			paragraphEnded = strings.HasSuffix(event.Content, "\n\n")
 		case event.GenerationState == agent.GenerationStateSucceeded:
 			if !paragraphEnded {
@@ -147,6 +147,101 @@ func TestSimAgentClientEmitsToolBetweenParagraphs(t *testing.T) {
 		}
 	}
 	t.Fatal("seeded stream did not emit a fake tool within 1000 chunks")
+}
+
+func TestSimAgentClientEmitsThinkingBeforeAnswer(t *testing.T) {
+	events := runSimTurn(t, 417, 5)
+	started := events[0]
+	if started.TurnID != "section-turn" || started.GenerationState != agent.GenerationStateStarted || started.Phase != agent.TurnPhaseStreamingReasoning {
+		t.Fatalf("turn did not start streaming reasoning: %+v", started)
+	}
+	reasoningParagraphs, textParagraphs := assertSimSectionOrder(t, events)
+	if reasoningParagraphs == 0 {
+		t.Fatal("stream contained no thinking paragraphs")
+	}
+	if textParagraphs < 2 || textParagraphs > 3 {
+		t.Fatalf("stream contained %d text paragraphs, want 2..3", textParagraphs)
+	}
+	if total := reasoningParagraphs + textParagraphs; total != 5 {
+		t.Fatalf("stream contained %d paragraphs, want 5", total)
+	}
+}
+
+func TestSimAgentClientClampsThinkingAndAnswerSections(t *testing.T) {
+	t.Run("single paragraph streams as plain answer", func(t *testing.T) {
+		events := runSimTurn(t, 417, 1)
+		if events[0].Phase != agent.TurnPhaseStreamingText {
+			t.Fatalf("turn started in phase %q, want streaming text", events[0].Phase)
+		}
+		reasoningParagraphs, textParagraphs := assertSimSectionOrder(t, events)
+		if reasoningParagraphs != 0 || textParagraphs != 1 {
+			t.Fatalf("sections = %d reasoning + %d text, want 0 + 1", reasoningParagraphs, textParagraphs)
+		}
+	})
+	t.Run("two paragraphs split thinking then answer", func(t *testing.T) {
+		events := runSimTurn(t, 417, 2)
+		reasoningParagraphs, textParagraphs := assertSimSectionOrder(t, events)
+		if reasoningParagraphs != 1 || textParagraphs != 1 {
+			t.Fatalf("sections = %d reasoning + %d text, want 1 + 1", reasoningParagraphs, textParagraphs)
+		}
+	})
+}
+
+func runSimTurn(t *testing.T, seed int64, paragraphs int) []*agent.Event {
+	t.Helper()
+	ticks := make(chan time.Time)
+	client := NewSimAgentClient(SimAgentConfig{Seed: seed, MinParagraphs: paragraphs, MaxParagraphs: paragraphs, ticks: ticks})
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{TurnID: "section-turn"}); err != nil {
+		t.Fatal(err)
+	}
+	collected := make([]*agent.Event, 0, 128)
+	for {
+		event := receiveSimEvent(t, events)
+		collected = append(collected, event)
+		if event.End {
+			return collected
+		}
+		ticks <- time.Time{}
+	}
+}
+
+func assertSimSectionOrder(t *testing.T, events []*agent.Event) (reasoningParagraphs, textParagraphs int) {
+	t.Helper()
+	pendingStartPhase := agent.TurnPhase("")
+	sawTextParagraph := false
+	for _, event := range events {
+		switch {
+		case event.Type == agent.EventTypeReasoning || event.Type == agent.EventTypeText:
+			wantPhase := agent.TurnPhaseStreamingReasoning
+			if event.Type == agent.EventTypeText {
+				wantPhase = agent.TurnPhaseStreamingText
+			}
+			if event.Phase != wantPhase {
+				t.Errorf("%s event carried phase %q, want %q", event.Type, event.Phase, wantPhase)
+			}
+			if pendingStartPhase != "" && event.Phase != pendingStartPhase {
+				t.Errorf("streaming section changed mid-generation: started %q then streamed %q", pendingStartPhase, event.Phase)
+			}
+			pendingStartPhase = ""
+			if !strings.HasSuffix(event.Content, "\n\n") {
+				continue
+			}
+			if event.Type == agent.EventTypeReasoning {
+				if sawTextParagraph {
+					t.Error("reasoning paragraph streamed after a text paragraph")
+				}
+				reasoningParagraphs++
+			} else {
+				sawTextParagraph = true
+				textParagraphs++
+			}
+		case event.GenerationState == agent.GenerationStateStarted:
+			pendingStartPhase = event.Phase
+		}
+	}
+	return reasoningParagraphs, textParagraphs
 }
 
 func TestSimAgentClientCompletesBoundedSegmentAndAcceptsNextPrompt(t *testing.T) {
@@ -203,7 +298,7 @@ func completeSimSegment(t *testing.T, client *SimAgentClient, events <-chan *age
 	paragraphCount := 0
 	lastParagraphEvent := -1
 	for index, event := range segmentEvents {
-		if event.Type == agent.EventTypeText && strings.HasSuffix(event.Content, "\n\n") {
+		if (event.Type == agent.EventTypeText || event.Type == agent.EventTypeReasoning) && strings.HasSuffix(event.Content, "\n\n") {
 			paragraphCount++
 			lastParagraphEvent = index
 		}
@@ -257,7 +352,7 @@ func collectSimChunks(t *testing.T, seed int64) []string {
 	for range 5 {
 		ticks <- time.Time{}
 		event := receiveSimEvent(t, events)
-		if event.TurnID != started.TurnID || event.GenerationID != started.GenerationID || event.Phase != agent.TurnPhaseStreamingText {
+		if event.TurnID != started.TurnID || event.GenerationID != started.GenerationID || (event.Phase != agent.TurnPhaseStreamingText && event.Phase != agent.TurnPhaseStreamingReasoning) {
 			t.Fatalf("unexpected stream event: %+v", event)
 		}
 		chunks = append(chunks, event.Content)
