@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -164,8 +165,8 @@ func TestSimAgentClientEmitsThinkingBeforeAnswer(t *testing.T) {
 	if reasoningParagraphs == 0 {
 		t.Fatal("stream contained no thinking paragraphs")
 	}
-	if textParagraphs != 3 {
-		t.Fatalf("stream contained %d text paragraphs, want 3", textParagraphs)
+	if textParagraphs < 2 || textParagraphs > 3 {
+		t.Fatalf("stream contained %d text paragraphs, want 2..3", textParagraphs)
 	}
 	if total := reasoningParagraphs + textParagraphs; total != 5 {
 		t.Fatalf("stream contained %d paragraphs, want 5", total)
@@ -183,14 +184,11 @@ func TestSimAgentClientClampsThinkingAndAnswerSections(t *testing.T) {
 			t.Fatalf("sections = %d reasoning + %d text, want 0 + 1", reasoningParagraphs, textParagraphs)
 		}
 	})
-	t.Run("three paragraphs are all answer", func(t *testing.T) {
+	t.Run("three paragraphs are mostly answer", func(t *testing.T) {
 		events := runSimTurn(t, 417, 3)
-		if events[0].Phase != agent.TurnPhaseStreamingText {
-			t.Fatalf("turn started in phase %q, want streaming text", events[0].Phase)
-		}
 		reasoningParagraphs, textParagraphs := assertSimSectionOrder(t, events)
-		if reasoningParagraphs != 0 || textParagraphs != 3 {
-			t.Fatalf("sections = %d reasoning + %d text, want 0 + 3", reasoningParagraphs, textParagraphs)
+		if reasoningParagraphs > 1 || textParagraphs < 2 {
+			t.Fatalf("sections = %d reasoning + %d text, want <=1 reasoning + >=2 text", reasoningParagraphs, textParagraphs)
 		}
 	})
 }
@@ -313,13 +311,23 @@ func TestSimAgentClientInlineParagraphSections(t *testing.T) {
 			}
 			boldCount := 0
 			italicCount := 0
+			codeCount := 0
 			for _, section := range plan.sections {
-				if length := section.end - section.start + 1; length < minimumSimInlineSectionWords || length > maximumSimInlineSectionWords {
+				length := section.end - section.start + 1
+				if section.kind == simSectionCode {
+					codeCount++
+					if length != 1 {
+						t.Errorf("code section at word %d has %d words, want 1", section.start, length)
+					}
+					if !slices.Contains(defaultSimCodeWords, plan.words[section.start]) {
+						t.Errorf("code section word %q is not from the code pool", plan.words[section.start])
+					}
+				} else if length < minimumSimInlineSectionWords || length > maximumSimInlineSectionWords {
 					t.Errorf("section at word %d has %d words, want %d..%d", section.start, length, minimumSimInlineSectionWords, maximumSimInlineSectionWords)
 				}
 				if section.kind == simSectionBold {
 					boldCount++
-				} else {
+				} else if section.kind == simSectionItalic {
 					italicCount++
 				}
 				if chunk := chunks[section.start]; !strings.HasPrefix(chunk, section.marker()) {
@@ -328,6 +336,9 @@ func TestSimAgentClientInlineParagraphSections(t *testing.T) {
 				if chunk := chunks[section.end]; !strings.Contains(chunk, section.marker()) {
 					t.Errorf("section end chunk %q lacks marker %q", chunk, section.marker())
 				}
+			}
+			if codeCount > maximumSimCodeSpans {
+				t.Fatalf("code sections = %d, want <= %d", codeCount, maximumSimCodeSpans)
 			}
 			for index := 1; index < len(plan.sections); index++ {
 				if !simSectionsCompatible(plan.sections[index-1], plan.sections[index]) {
@@ -379,6 +390,11 @@ func TestSimAgentClientListParagraphs(t *testing.T) {
 			if plan.proseWords+listWords != words {
 				t.Fatalf("paragraph words = %d prose + %d list, want %d total", plan.proseWords, listWords, words)
 			}
+			for index := plan.proseWords; index < words; index++ {
+				if strings.Contains(chunks[index], "`") {
+					t.Errorf("list item chunk %d %q carries a code marker", index-plan.proseWords, chunks[index])
+				}
+			}
 			if chunk := chunks[plan.proseWords-1]; !strings.HasSuffix(chunk, "\n") {
 				t.Errorf("last prose chunk %q does not break the line before the list", chunk)
 			}
@@ -398,24 +414,88 @@ func TestSimAgentClientListParagraphs(t *testing.T) {
 	}
 }
 
-func TestSimAgentClientAnswerParagraphsCoverBoldItalicAndLists(t *testing.T) {
-	events := runSimTurn(t, 417, 6)
-	answerParagraphs := collectSimAnswerParagraphs(events)
-	if len(answerParagraphs) != 3 {
-		t.Fatalf("turn contained %d answer paragraphs, want 3", len(answerParagraphs))
+func TestSimAgentClientAnswerShapeIsProseOptionalCodeThenList(t *testing.T) {
+	sawCodeBlock := false
+	sawProseOnlyList := false
+	for seed := int64(1); seed <= 12; seed++ {
+		answerParagraphs := collectSimAnswerParagraphs(runSimTurn(t, seed, 6))
+		if len(answerParagraphs) < 2 || len(answerParagraphs) > 3 {
+			t.Fatalf("seed %d answer has %d paragraphs, want 2..3", seed, len(answerParagraphs))
+		}
+		prose, list := answerParagraphs[0], answerParagraphs[len(answerParagraphs)-1]
+		if !strings.Contains(prose, "*") {
+			t.Errorf("seed %d answer prose lacks a bold/italic section: %q", seed, prose)
+		}
+		if !strings.Contains(list, "1. ") && !strings.Contains(list, "- ") {
+			t.Errorf("seed %d answer list is missing: %q", seed, list)
+		}
+		if len(answerParagraphs) == 3 {
+			middle := answerParagraphs[1]
+			if !strings.HasPrefix(middle, "```") || !strings.Contains(middle, "```\n\n") {
+				t.Errorf("seed %d middle answer paragraph is not a code block: %q", seed, middle)
+			}
+			sawCodeBlock = true
+		} else {
+			sawProseOnlyList = true
+		}
 	}
-	prose, ordered, unordered := answerParagraphs[0], answerParagraphs[1], answerParagraphs[2]
-	if !strings.Contains(prose, "**") {
-		t.Errorf("answer prose lacks a bold section: %q", prose)
+	if !sawCodeBlock || !sawProseOnlyList {
+		t.Fatalf("answer shapes did not vary across seeds: codeBlock=%t proseList=%t", sawCodeBlock, sawProseOnlyList)
 	}
-	if strings.Count(strings.ReplaceAll(prose, "**", ""), "*") < 2 {
-		t.Errorf("answer prose lacks an italic section: %q", prose)
+}
+
+func TestSimAgentClientCodeBlockParagraphs(t *testing.T) {
+	plan, chunks := collectSimParagraph(t, simStyleCodeBlock)
+	if plan.style != simStyleCodeBlock {
+		t.Fatalf("plan style = %v, want code-block", plan.style)
 	}
-	if !strings.Contains(ordered, "1. ") || !strings.Contains(ordered, "2. ") {
-		t.Errorf("answer ordered list is missing: %q", ordered)
+	if plan.lang == "" && len(plan.lines) == 0 {
+		t.Fatal("code block plan is empty")
 	}
-	if !strings.Contains(unordered, "- ") {
-		t.Errorf("answer unordered list is missing: %q", unordered)
+	if len(chunks) != len(plan.lines)+2 {
+		t.Fatalf("code block streamed %d chunks, want %d (fence + %d lines + close)", len(chunks), len(plan.lines)+2, len(plan.lines))
+	}
+	if !strings.HasPrefix(chunks[0], "```") || !strings.HasSuffix(chunks[0], "\n") {
+		t.Errorf("opening fence chunk %q is malformed", chunks[0])
+	}
+	if !slices.Contains(simCodeBlockLanguages, chunks[0][3:len(chunks[0])-1]) {
+		t.Errorf("opening fence language %q is not from the language pool", chunks[0][3:len(chunks[0])-1])
+	}
+	for index, line := range plan.lines {
+		if chunk := chunks[index+1]; chunk != line+"\n" {
+			t.Errorf("line %d chunk %q, want %q", index+1, chunk, line+"\n")
+		}
+	}
+	if chunk := chunks[len(chunks)-1]; chunk != "```\n\n" {
+		t.Errorf("closing fence chunk %q, want %q", chunk, "```\n\n")
+	}
+}
+
+func TestSimAgentClientThinkingCanStreamCodeBlocks(t *testing.T) {
+	sawCodeBlock := false
+	for seed := int64(1); seed <= 6 && !sawCodeBlock; seed++ {
+		for _, event := range runSimTurn(t, seed, 8) {
+			if event.Type == agent.EventTypeReasoning && strings.HasSuffix(event.Content, "\n\n") && strings.HasPrefix(event.Content, "```") {
+				sawCodeBlock = true
+				break
+			}
+		}
+	}
+	if !sawCodeBlock {
+		t.Fatal("no thinking code block across six 8-paragraph turns")
+	}
+}
+
+func TestSimAgentClientCodeSpansSkipChineseParagraphs(t *testing.T) {
+	client := NewSimAgentClient(SimAgentConfig{Seed: 417})
+	for range 8 {
+		paragraph := collectSimParagraphFrom(client, simStylePlain)
+		if !containsTraditionalChineseRune(paragraph) {
+			continue
+		}
+		if strings.Contains(paragraph, "`") {
+			t.Fatalf("Chinese paragraph carries a code span: %q", paragraph)
+		}
 	}
 }
 
@@ -428,6 +508,17 @@ func collectSimParagraph(t *testing.T, style simParagraphStyle) (simParagraphPla
 		chunks = append(chunks, chunk)
 		if strings.HasSuffix(chunk, "\n\n") {
 			return client.simParagraph, chunks
+		}
+	}
+}
+
+func collectSimParagraphFrom(client *SimAgentClient, style simParagraphStyle) string {
+	var paragraph string
+	for {
+		chunk := client.nextChunk(style)
+		paragraph += chunk
+		if strings.HasSuffix(chunk, "\n\n") {
+			return paragraph
 		}
 	}
 }

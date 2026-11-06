@@ -26,6 +26,9 @@ const (
 	maximumSimInlineSectionWords       = 15
 	minimumSimListItems                = 3
 	maximumSimListItems                = 5
+	maximumSimCodeSpans                = 2
+	minimumSimCodeLines                = 2
+	maximumSimCodeLines                = 5
 )
 
 type simSectionKind int
@@ -33,6 +36,7 @@ type simSectionKind int
 const (
 	simSectionBold simSectionKind = iota
 	simSectionItalic
+	simSectionCode
 )
 
 type simSection struct {
@@ -45,7 +49,10 @@ func (s simSection) marker() string {
 	if s.kind == simSectionBold {
 		return "**"
 	}
-	return "*"
+	if s.kind == simSectionItalic {
+		return "*"
+	}
+	return "`"
 }
 
 // simSectionsCompatible reports whether two inline sections may coexist:
@@ -73,6 +80,7 @@ const (
 	simStyleBoldItalic
 	simStyleOrderedList
 	simStyleUnorderedList
+	simStyleCodeBlock
 )
 
 var simThinkingStyles = []simParagraphStyle{
@@ -82,12 +90,14 @@ var simThinkingStyles = []simParagraphStyle{
 	simStyleBoldItalic,
 	simStyleOrderedList,
 	simStyleUnorderedList,
+	simStyleCodeBlock,
 }
 
-var simAnswerStyles = []simParagraphStyle{
+// simAnswerProseStyles is the style pool for the opening answer paragraph.
+var simAnswerProseStyles = []simParagraphStyle{
+	simStyleBold,
+	simStyleItalic,
 	simStyleBoldItalic,
-	simStyleOrderedList,
-	simStyleUnorderedList,
 }
 
 func (s simParagraphStyle) String() string {
@@ -104,18 +114,23 @@ func (s simParagraphStyle) String() string {
 		return "ordered-list"
 	case simStyleUnorderedList:
 		return "unordered-list"
+	case simStyleCodeBlock:
+		return "code-block"
 	}
 	return "unknown"
 }
 
 // simParagraphPlan is one generated paragraph before streaming: its words,
-// inline section ranges (word indices), and list item sizes.
+// inline section ranges (word indices), list item sizes, and — for code blocks —
+// the fence language and code lines.
 type simParagraphPlan struct {
 	style      simParagraphStyle
 	words      []string
 	sections   []simSection
 	itemSizes  []int
 	proseWords int
+	lang       string
+	lines      []string
 }
 
 var defaultSimWords = []string{
@@ -125,6 +140,33 @@ var defaultSimWords = []string{
 	"violet", "willow", "xenon", "yellow", "zephyr",
 	"01234567890123456789012345678901234567890123456789012345678901234567890123456789",
 	"\x1b[31mcontrol\x1b[0m",
+}
+
+// defaultSimCodeWords are single word units that read like code references.
+var defaultSimCodeWords = []string{
+	"nextChunk", "buildSimParagraph", "rand.Intn", "context.WithCancel",
+	"sim_agent_client.go", "main.go", "--sim-stream-seed", "--sim-stream-interval",
+	"go test ./... -count=1", "golemmus tui mock", "strings.TrimSpace",
+	"25 * time.Millisecond",
+}
+
+// simCodeBlockLanguages are the fence language tags; the empty tag is allowed.
+var simCodeBlockLanguages = []string{"go", "bash", ""}
+
+// simCodeBlockLines are template code lines for code blocks, one chunk per line.
+var simCodeBlockLines = []string{
+	"func main() {",
+	"ctx, cancel := context.WithCancel(ctx)",
+	"defer cancel()",
+	"for _, word := range words {",
+	"\tlog.Println(word)",
+	"}",
+	"seed := rand.New(rand.NewSource(42))",
+	"interval := 25 * time.Millisecond",
+	"if err := client.Send(request); err != nil {",
+	"\treturn err",
+	"golemmus tui mock --sim-stream-seed 42",
+	"go test ./pkg/ui/tui/... -count=1",
 }
 
 var defaultSimTraditionalChineseWords = []string{
@@ -312,8 +354,7 @@ func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string
 		c.mu.Unlock()
 	}()
 
-	reasoningParagraphs := paragraphCount - simTextParagraphCount(paragraphCount)
-	turnStyles := c.planTurnStyles(paragraphCount)
+	turnStyles, reasoningParagraphs := c.planTurnStyles(paragraphCount)
 	if !c.publish(c.subscriptionContext, &agent.Event{
 		Kind:            agent.EventKindTurn,
 		TurnID:          turnID,
@@ -595,6 +636,10 @@ func (c *SimAgentClient) nextChunk(style simParagraphStyle) string {
 
 func (c *SimAgentClient) buildSimParagraph(style simParagraphStyle) {
 	chinese := c.traditionalChineseParagraph
+	if style == simStyleCodeBlock {
+		c.buildSimCodeBlock(chinese)
+		return
+	}
 	totalWords := minimumSimParagraphWords + c.random.Intn(maximumSimParagraphWords-minimumSimParagraphWords+1)
 
 	var itemSizes []int
@@ -624,7 +669,12 @@ func (c *SimAgentClient) buildSimParagraph(style simParagraphStyle) {
 			plan.words = append(plan.words, nextWord())
 		}
 	}
-	plan.sections = c.placeSimSections(style, proseWords)
+	plan.sections = c.placeSimSections(style, proseWords, !chinese)
+	for _, section := range plan.sections {
+		if section.kind == simSectionCode {
+			plan.words[section.start] = defaultSimCodeWords[c.random.Intn(len(defaultSimCodeWords))]
+		}
+	}
 	c.traditionalChineseParagraph = !chinese
 
 	chunks := make([]string, 0, len(plan.words))
@@ -696,6 +746,28 @@ func (c *SimAgentClient) buildSimParagraph(style simParagraphStyle) {
 	c.simParagraphIndex = 0
 }
 
+// buildSimCodeBlock builds a fenced code block paragraph. Content is English
+// code even on Chinese turns, like real model output; the language toggle keeps
+// the surrounding prose alternating.
+func (c *SimAgentClient) buildSimCodeBlock(chinese bool) {
+	lang := simCodeBlockLanguages[c.random.Intn(len(simCodeBlockLanguages))]
+	lineCount := minimumSimCodeLines + c.random.Intn(maximumSimCodeLines-minimumSimCodeLines+1)
+	lines := make([]string, lineCount)
+	for index := range lines {
+		lines[index] = simCodeBlockLines[c.random.Intn(len(simCodeBlockLines))]
+	}
+	c.traditionalChineseParagraph = !chinese
+	chunks := make([]string, 0, lineCount+2)
+	chunks = append(chunks, "```"+lang+"\n")
+	for _, line := range lines {
+		chunks = append(chunks, line+"\n")
+	}
+	chunks = append(chunks, "```\n\n")
+	c.simParagraph = simParagraphPlan{style: simStyleCodeBlock, lang: lang, lines: lines}
+	c.simParagraphChunks = chunks
+	c.simParagraphIndex = 0
+}
+
 func (c *SimAgentClient) isSimListItemEnd(plan simParagraphPlan, index int) bool {
 	if index < plan.proseWords {
 		return false
@@ -710,7 +782,7 @@ func (c *SimAgentClient) isSimListItemEnd(plan simParagraphPlan, index int) bool
 	return false
 }
 
-func (c *SimAgentClient) placeSimSections(style simParagraphStyle, proseWords int) []simSection {
+func (c *SimAgentClient) placeSimSections(style simParagraphStyle, proseWords int, allowCode bool) []simSection {
 	boldCount := 0
 	italicCount := 0
 	switch style {
@@ -724,18 +796,23 @@ func (c *SimAgentClient) placeSimSections(style simParagraphStyle, proseWords in
 	}
 	var sections []simSection
 	for range boldCount {
-		sections = c.placeSimSection(sections, simSectionBold, proseWords)
+		sections = c.placeSimSection(sections, simSectionBold, minimumSimInlineSectionWords, maximumSimInlineSectionWords, proseWords)
 	}
 	for range italicCount {
-		sections = c.placeSimSection(sections, simSectionItalic, proseWords)
+		sections = c.placeSimSection(sections, simSectionItalic, minimumSimInlineSectionWords, maximumSimInlineSectionWords, proseWords)
+	}
+	if allowCode {
+		for range c.random.Intn(maximumSimCodeSpans + 1) {
+			sections = c.placeSimSection(sections, simSectionCode, 1, 1, proseWords)
+		}
 	}
 	return sections
 }
 
-func (c *SimAgentClient) placeSimSection(sections []simSection, kind simSectionKind, proseWords int) []simSection {
+func (c *SimAgentClient) placeSimSection(sections []simSection, kind simSectionKind, minLength, maxLength, proseWords int) []simSection {
 	var candidates []simSection
 	for start := 0; start < proseWords; start++ {
-		for length := minimumSimInlineSectionWords; length <= maximumSimInlineSectionWords; length++ {
+		for length := minLength; length <= maxLength; length++ {
 			end := start + length - 1
 			if end >= proseWords {
 				break
@@ -759,26 +836,41 @@ func (c *SimAgentClient) placeSimSection(sections []simSection, kind simSectionK
 	return append(sections, candidates[c.random.Intn(len(candidates))])
 }
 
-func (c *SimAgentClient) planTurnStyles(paragraphCount int) []simParagraphStyle {
+// planTurnStyles returns the per-paragraph styles for a turn and the count of
+// leading thinking paragraphs. The answer is planned first (prose, optional
+// code block, then a list), truncated to the turn, and thinking fills the rest.
+func (c *SimAgentClient) planTurnStyles(paragraphCount int) ([]simParagraphStyle, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	answerStyles := c.planAnswerStylesLocked()
+	if len(answerStyles) > paragraphCount {
+		answerStyles = answerStyles[:paragraphCount]
+	}
+	thinkingParagraphs := paragraphCount - len(answerStyles)
 	styles := make([]simParagraphStyle, paragraphCount)
-	thinkingParagraphs := paragraphCount - simTextParagraphCount(paragraphCount)
 	for index := range styles {
 		if index < thinkingParagraphs {
 			styles[index] = simThinkingStyles[c.random.Intn(len(simThinkingStyles))]
 			continue
 		}
-		styles[index] = simAnswerStyles[index-thinkingParagraphs]
+		styles[index] = answerStyles[index-thinkingParagraphs]
 	}
-	return styles
+	return styles, thinkingParagraphs
 }
 
-func simTextParagraphCount(paragraphCount int) int {
-	if paragraphCount > len(simAnswerStyles) {
-		return len(simAnswerStyles)
+// planAnswerStylesLocked plans a natural answer shape: opening prose, an
+// optional code block, then one list. Caller holds c.mu.
+func (c *SimAgentClient) planAnswerStylesLocked() []simParagraphStyle {
+	styles := []simParagraphStyle{simAnswerProseStyles[c.random.Intn(len(simAnswerProseStyles))]}
+	if c.random.Intn(2) == 0 {
+		styles = append(styles, simStyleCodeBlock)
 	}
-	return paragraphCount
+	if c.random.Intn(2) == 0 {
+		styles = append(styles, simStyleOrderedList)
+	} else {
+		styles = append(styles, simStyleUnorderedList)
+	}
+	return styles
 }
 
 func (c *SimAgentClient) cancelSubscriptionAndWait() {
