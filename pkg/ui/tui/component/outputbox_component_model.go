@@ -81,6 +81,17 @@ func (m *OutputBoxCompModel) SetSize(width, height int) {
 	}
 }
 
+// SyncViewportHeight sizes the viewport so the rendered box (title row when
+// present plus viewport) fills the basic-mode allocation of Height+2 rows,
+// so the stacked input box is never lifted off the bottom.
+func (m *OutputBoxCompModel) SyncViewportHeight() {
+	rows := m.Height + 2
+	if m.Title != "" {
+		rows--
+	}
+	m.Viewport.Height = max(1, rows)
+}
+
 func (m *OutputBoxCompModel) BeginTurn(turnID string) error {
 	err := m.Conversation.BeginTurn(turnID)
 	if err == nil {
