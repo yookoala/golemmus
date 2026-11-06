@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
@@ -1110,7 +1110,9 @@ func TestApplyStartupAgentLoadsProfileFromWorkingDirectory(t *testing.T) {
 		t.Fatalf("startup agent state = %+v", state)
 	}
 	history, err := a.GetHistory()
-	if err != nil || len(history) == 0 || !strings.HasPrefix(history[0].Parts[0].(llms.TextContent).Text, "Plan the work.") {
+	// Avoid importing llms in cmd/: check the part type by name; TextContent's String form is its text.
+	if err != nil || len(history) == 0 || fmt.Sprintf("%T", history[0].Parts[0]) != "llms.TextContent" ||
+		!strings.HasPrefix(fmt.Sprint(history[0].Parts[0]), "Plan the work.") {
 		t.Fatalf("startup agent history = %#v, error = %v", history, err)
 	}
 	if err := applyStartupAgent(a, workDir, "missing"); err == nil || !strings.Contains(err.Error(), "not found") {
