@@ -192,6 +192,7 @@ func (m *BasicStateModel) SetInput(text string) {
 
 func (m *BasicStateModel) syncSessionTitle() {
 	m.OutputBox.Title = m.SessionTitle
+	m.OutputBox.SyncViewportHeight()
 }
 
 func (m *BasicStateModel) applyTUISettingsToView(previous GlobalState) {
@@ -1001,7 +1002,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.InputBox.SetSize(mainWidth, max(1, inputHeight))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
 	// Basic mode reclaims the two rows formerly used by the output border.
-	m.OutputBox.Viewport.Height = max(1, m.OutputBox.Height+1)
+	m.OutputBox.SyncViewportHeight()
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)

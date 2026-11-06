@@ -514,6 +514,30 @@ func TestBasicStateModel_Update(t *testing.T) {
 	}
 }
 
+func TestOutputBoxFillsAllocationWithoutGap(t *testing.T) {
+	// The output box must render its full basic-mode allocation whether or
+	// not a title row is shown; a short output box lifts the stacked input
+	// box and leaves a blank row below it.
+	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 29}, {100, 40, 30}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			model := NewBasicStateModel()
+			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+			model = updated.(BasicStateModel)
+			assertFilled := func(state string) {
+				rows := len(strings.Split(model.OutputBox.View(), "\n"))
+				if rows != size.outputRows {
+					t.Fatalf("%s: output box renders %d rows, want %d to fill the allocation", state, rows, size.outputRows)
+				}
+			}
+			assertFilled("without title")
+			model.SessionTitle = "first prompt"
+			updated, _ = model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+			model = updated.(BasicStateModel)
+			assertFilled("with title")
+		})
+	}
+}
+
 func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 	for _, size := range []struct{ width, height, sidebarWidth int }{{100, 40, 25}, {160, 45, 32}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
