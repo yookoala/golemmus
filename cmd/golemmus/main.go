@@ -355,7 +355,7 @@ func newTUICommand() *cobra.Command {
 			return nil
 		},
 		Run: func(cmd *cobra.Command, args []string) {
-			runTUICommand(prompt, systemPrompt, false, 0, 0, 0, 0, tui.Run, resume, proxyURL, proxyAPIKey, agentName)
+			runTUICommand(prompt, systemPrompt, false, 0, 0, 0, 0, tui.Run, resume, proxyURL, proxyAPIKey, "", "", agentName)
 		},
 	}
 	command.Flags().StringVar(&prompt, "prompt", "", "Initial prompt message")
@@ -376,6 +376,8 @@ func newTUICommandMock() *cobra.Command {
 	var simAutoStart bool
 	var transcriptFile string
 	var sessionTitle string
+	var modelName string
+	var modelProviderName string
 	var conversation *component.ConversationModel
 	command := &cobra.Command{
 		Use:   "mock",
@@ -417,7 +419,7 @@ func newTUICommandMock() *cobra.Command {
 			runTUI := func(message string, client tui.AgentClient, _ ...*db.DB) error {
 				return tui.RunWithConversation(message, sessionTitle, client, conv)
 			}
-			runTUICommand(prompt, "", true, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, false, "", "")
+			runTUICommand(prompt, "", true, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, false, "", "", modelName, modelProviderName)
 		},
 	}
 	command.Flags().Int64Var(&simSeed, "sim-stream-seed", tui.DefaultSimSeed, "Seed for simulation output")
@@ -427,6 +429,8 @@ func newTUICommandMock() *cobra.Command {
 	command.Flags().BoolVar(&simAutoStart, "sim-stream-auto-start", true, "Start the simulation stream automatically at startup")
 	command.Flags().StringVar(&transcriptFile, "transcript-file", "", "Path to a JSON transcript snapshot to prefill the TUI with")
 	command.Flags().StringVar(&sessionTitle, "session-title", "", "Set the output title for this mock session")
+	command.Flags().StringVar(&modelName, "model-name", tui.DefaultSimModelName, "Name of the simulated model")
+	command.Flags().StringVar(&modelProviderName, "model-provider-name", tui.DefaultSimProviderName, "Name of the simulated model provider")
 	return command
 }
 
@@ -440,15 +444,15 @@ func validateSimParagraphLimits(minimum, maximum int) error {
 	return nil
 }
 
-func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
-	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, false)
+func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, modelName, modelProviderName string, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
+	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, modelName, modelProviderName, runTUI, false)
 }
 
-func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool) {
-	runTUICommand(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, "", "")
+func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, modelName, modelProviderName string, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool) {
+	runTUICommand(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, "", "", modelName, modelProviderName)
 }
 
-func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, agentName ...string) {
+func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, modelName, modelProviderName string, agentName ...string) {
 	selectedAgent := ""
 	if len(agentName) > 0 {
 		selectedAgent = agentName[0]
@@ -459,6 +463,8 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 			Interval:      simInterval,
 			MinParagraphs: simMinParagraphs,
 			MaxParagraphs: simMaxParagraphs,
+			ModelName:     modelName,
+			ProviderName:  modelProviderName,
 		})
 		if err := runTUI(firstMessage, client); err != nil {
 			slog.Error("TUI failed", "error", err)
