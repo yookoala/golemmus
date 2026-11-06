@@ -169,13 +169,20 @@ func (c *SimAgentClient) Send(request *agent.Request) error {
 		return errors.New("simulation agent request has no turn ID")
 	}
 	paragraphCount := c.config.MinParagraphs + c.random.Intn(c.config.MaxParagraphs-c.config.MinParagraphs+1)
+	textParagraphs := 2 + c.random.Intn(2)
+	if textParagraphs > paragraphCount-1 {
+		textParagraphs = paragraphCount - 1
+	}
+	if textParagraphs < 1 {
+		textParagraphs = 1
+	}
 	c.nextGeneration++
 	generationID := fmt.Sprintf("sim-generation-%d", c.nextGeneration)
 	generationContext, cancelGeneration := context.WithCancel(c.subscriptionContext)
 	c.activeGenerationID = generationID
 	c.cancelGeneration = cancelGeneration
 	c.workers.Add(1)
-	go c.stream(generationContext, turnID, generationID, paragraphCount)
+	go c.stream(generationContext, turnID, generationID, paragraphCount, textParagraphs)
 	return nil
 }
 
@@ -188,7 +195,7 @@ func (c *SimAgentClient) Terminate() {
 	}
 }
 
-func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {
+func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount, textParagraphs int) {
 	defer c.workers.Done()
 	defer func() {
 		c.mu.Lock()
@@ -199,12 +206,13 @@ func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string
 		c.mu.Unlock()
 	}()
 
+	reasoningParagraphs := paragraphCount - textParagraphs
 	if !c.publish(c.subscriptionContext, &agent.Event{
 		Kind:            agent.EventKindTurn,
 		TurnID:          turnID,
 		GenerationID:    generationID,
 		GenerationState: agent.GenerationStateStarted,
-		Phase:           agent.TurnPhaseStreamingText,
+		Phase:           simStreamingPhase(reasoningParagraphs),
 	}) {
 		if ctx.Err() != nil {
 			c.publishTerminal(turnID, generationID, false)
@@ -307,7 +315,7 @@ func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string
 						TurnID:          turnID,
 						GenerationID:    generationID,
 						GenerationState: agent.GenerationStateStarted,
-						Phase:           agent.TurnPhaseStreamingText,
+						Phase:           simStreamingPhase(reasoningParagraphs),
 					}
 				}
 				if !c.publish(ctx, event) {
@@ -331,13 +339,14 @@ func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string
 			}
 
 			chunk := c.nextChunk()
+			chunkType, chunkPhase := simStreamingSection(reasoningParagraphs)
 			if !c.publish(ctx, &agent.Event{
 				Kind:         agent.EventKindTurn,
 				TurnID:       turnID,
 				GenerationID: generationID,
-				Type:         agent.EventTypeText,
+				Type:         chunkType,
 				Content:      chunk,
-				Phase:        agent.TurnPhaseStreamingText,
+				Phase:        chunkPhase,
 			}) {
 				if ctx.Err() != nil {
 					c.publishTerminal(turnID, generationID, generationOpen)
@@ -345,6 +354,9 @@ func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string
 				return
 			}
 			if strings.HasSuffix(chunk, "\n\n") {
+				if reasoningParagraphs > 0 {
+					reasoningParagraphs--
+				}
 				paragraphsRemaining--
 				if paragraphsRemaining > 0 && c.shouldEmitSimTool() {
 					toolCallNumber++
@@ -377,6 +389,18 @@ func (c *SimAgentClient) nextStreamGenerationID() string {
 	generationID := fmt.Sprintf("sim-generation-%d", c.nextGeneration)
 	c.activeGenerationID = generationID
 	return generationID
+}
+
+func simStreamingSection(reasoningParagraphs int) (agent.EventType, agent.TurnPhase) {
+	if reasoningParagraphs > 0 {
+		return agent.EventTypeReasoning, agent.TurnPhaseStreamingReasoning
+	}
+	return agent.EventTypeText, agent.TurnPhaseStreamingText
+}
+
+func simStreamingPhase(reasoningParagraphs int) agent.TurnPhase {
+	_, phase := simStreamingSection(reasoningParagraphs)
+	return phase
 }
 
 func (c *SimAgentClient) shouldEmitSimTool() bool {
