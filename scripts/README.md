@@ -26,12 +26,25 @@ shown below to make scratch output locations explicit.
   font-rasterized half-row seam differs by a pixel; Kitty is the recorded
   pixel backend for this exact input contract.
 
-For example, on Fedora the relevant package names include
-`xorg-x11-server-Xvfb`, `xterm`, `xdotool`, `scrot`, `fontconfig`,
-`dejavu-sans-mono-fonts`, `ncurses`/terminfo, `kitty`, `mesa-dri-drivers`,
-`python3`, and `python3-pillow`. Package names and availability vary by OS and
-release; this is an example, not a portable installation command. Kitty input
-capture requires exactly the version recorded by the fixture metadata.
+On Fedora, install the prerequisites as root. The `xterm` package also
+provides the `xterm-direct` terminfo entry, and `fontconfig`/`ncurses` supply
+`fc-match`/`infocmp`:
+
+```sh
+dnf install -y xorg-x11-server-Xvfb xterm scrot xdotool dejavu-sans-mono-fonts \
+  fontconfig ncurses python3 python3-pillow
+```
+
+Input scope additionally requires the exact Kitty version recorded by the
+fixture metadata plus Mesa's software renderer:
+
+```sh
+dnf install -y kitty mesa-dri-drivers
+```
+
+Package names and availability vary by OS and release. A distribution `kitty`
+package that resolves to a version other than the pinned one blocks the input
+suite; check `kitty --version` before running it.
 
 Each suite compares the current tool, font, and capture environment with its
 `environment.json`. Matching executable names alone is not sufficient: tool
