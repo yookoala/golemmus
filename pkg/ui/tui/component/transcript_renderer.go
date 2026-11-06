@@ -5,7 +5,9 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -86,7 +88,24 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 				if selected {
 					text = "* " + text
 				}
-				wrapped := sealANSILines(ansi.Wrap(text, width, " "))
+				edgeColor := transcriptEdgeColor(item.Kind)
+				hasEdge := edgeColor != "" && width >= 3
+				wrapWidth := width
+				if hasEdge {
+					wrapWidth = width - 2
+				}
+				wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
+				if hasEdge {
+					edgeCell := " "
+					if lipgloss.ColorProfile() != termenv.Ascii {
+						edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▎")
+					}
+					lines := strings.Split(wrapped, "\n")
+					for index := range lines {
+						lines[index] = edgeCell + " " + lines[index]
+					}
+					wrapped = strings.Join(lines, "\n")
+				}
 				entry = transcriptRenderCacheEntry{
 					key:      key,
 					wrapped:  wrapped,
@@ -143,7 +162,7 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 	switch item.Kind {
 	case transcript.KindUserMessage:
 		text := safeTranscriptText(item.Text)
-		return "> " + text, text != ""
+		return text, text != ""
 	case transcript.KindAssistantText:
 		text := safeTranscriptText(item.Text)
 		return text, text != ""
@@ -190,6 +209,17 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 		return text, true
 	default:
 		return "", false
+	}
+}
+
+func transcriptEdgeColor(kind transcript.Kind) string {
+	switch kind {
+	case transcript.KindUserMessage:
+		return inputAccentFocused
+	case transcript.KindReasoning:
+		return inputBackground
+	default:
+		return ""
 	}
 }
 

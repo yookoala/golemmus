@@ -143,7 +143,7 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"> question", "Thinking: thinking carefully", "answer", `✅  Read file "a.txt"`} {
+	for _, expected := range []string{"question", "Thinking: thinking carefully", "answer", `✅  Read file "a.txt"`} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
@@ -308,7 +308,11 @@ func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
 	}
 	span := model.ItemRows[string(selectedID)]
 	top, bottom := model.Viewport.YOffset, model.Viewport.YOffset+model.Viewport.Height
-	if span.Start < top || span.End > bottom {
+	if span.End-span.Start > model.Viewport.Height {
+		if span.Start != top {
+			t.Fatalf("resize did not position oversized selected item at viewport start: span=%+v viewport=%d..%d", span, top, bottom)
+		}
+	} else if span.Start < top || span.End > bottom {
 		t.Fatalf("resize hid selected item: span=%+v viewport=%d..%d", span, top, bottom)
 	}
 }
