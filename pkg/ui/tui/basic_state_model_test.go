@@ -692,8 +692,8 @@ func assertMainSidebarGap(t *testing.T, view string, mainWidth, totalWidth int) 
 		if plain[mainWidth] != ' ' {
 			t.Fatalf("main/sidebar gutter at cell %d is not whitespace: %q", mainWidth, row)
 		}
-		if mainWidth > 0 && plain[mainWidth-1] == ' ' {
-			t.Fatalf("main pane does not end immediately before gutter: %q", row)
+		if mainWidth > 0 && plain[mainWidth-1] != ' ' {
+			t.Fatalf("output right margin before gutter is not whitespace: %q", row)
 		}
 		return
 	}
@@ -1506,6 +1506,8 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	model := NewBasicStateModel()
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
+	model.SessionTitle = "Session title"
+	model.syncSessionTitle()
 	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", "question")
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
@@ -1527,7 +1529,7 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 		t.Fatal("reasoning item missing")
 	}
 	span := model.OutputBox.ItemRows[reasoningID]
-	row := span.Start + 2
+	row := span.Start + 1
 	click := tea.MouseMsg{X: 2, Y: row, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
 	updated, _ = model.Update(click)
 	model = updated.(BasicStateModel)
@@ -1542,7 +1544,7 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 
 	model.Focus = FocusInputBox
 	model.InputBox.Focused = true
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if model.Focus != FocusInputBox || !model.InputBox.Focused || model.OutputBox.SelectedItemID != reasoningID {
 		t.Fatal("clicking the output title should preserve input focus without changing selection")
@@ -1558,7 +1560,7 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 		t.Fatal("tool item missing")
 	}
 	toolSpan := model.OutputBox.ItemRows[toolID]
-	toolClick := tea.MouseMsg{X: 2, Y: toolSpan.Start - model.OutputBox.Viewport.YOffset + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+	toolClick := tea.MouseMsg{X: 2, Y: toolSpan.Start - model.OutputBox.Viewport.YOffset + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
 	updated, _ = model.Update(toolClick)
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(toolClick)
@@ -1574,11 +1576,42 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	if model.Focus != FocusInputBox {
 		t.Fatal("click outside output panel changed focus")
 	}
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.Viewport.Height + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.SelectedItemID != toolID {
+		t.Fatal("click below output box changed selection")
+	}
 	model.MouseMode = false
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: toolClick.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if model.Focus != FocusInputBox || model.OutputBox.SelectedItemID != toolID {
 		t.Fatal("mouse event changed output while mouse mode was off")
+	}
+}
+
+func TestBasicStateModelMouseRoutesUntitledOutputFromFirstRow(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
+	model.MouseMode = true
+	model.Sidebar.MouseMode = true
+
+	var reasoningID string
+	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindReasoning {
+			reasoningID = string(item.ID)
+			break
+		}
+	}
+	if reasoningID == "" {
+		t.Fatal("reasoning item missing")
+	}
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.ItemRows[reasoningID].Start, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.SelectedItemID != reasoningID {
+		t.Fatalf("first output row click selected %q, want %q", model.OutputBox.SelectedItemID, reasoningID)
 	}
 }
 
@@ -1625,7 +1658,7 @@ func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
 	model.OutputBox.Viewport.SetYOffset(model.OutputBox.ItemRows[reasoningID].Start)
 	span := model.OutputBox.ItemRows[reasoningID]
 	visibleRow := span.Start - model.OutputBox.Viewport.YOffset
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if model.OutputBox.SelectedItemID != reasoningID {
 		t.Fatal("scrolled viewport click did not select reasoning row")
@@ -1638,7 +1671,7 @@ func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
 	if visibleRow < 0 || visibleRow >= model.OutputBox.Viewport.Height {
 		t.Fatalf("selected reasoning row not visible after resize: row=%d viewport=%+v", visibleRow, model.OutputBox.Viewport)
 	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if !model.OutputBox.CollapsedItems[reasoningID] {
 		t.Fatal("resized viewport click did not toggle selected reasoning row")
@@ -1650,7 +1683,7 @@ func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
 	if visibleRow < 0 || visibleRow >= model.OutputBox.Viewport.Height {
 		t.Fatalf("selected reasoning row not visible at narrow size: row=%d viewport=%+v", visibleRow, model.OutputBox.Viewport)
 	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow + 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if model.OutputBox.CollapsedItems[reasoningID] {
 		t.Fatal("narrow viewport click did not toggle selected reasoning row")

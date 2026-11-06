@@ -70,9 +70,6 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	previousToken := m.LatestToken
 	sessionUpdate := (&m.GlobalState).Update(msg)
-	if m.SessionTitle == "" {
-		m.SessionTitle = "OUTPUT"
-	}
 	m.OutputBox.Title = m.SessionTitle
 	if sessionUpdate.Handled {
 		if sessionUpdate.RestoreHandoff != nil {

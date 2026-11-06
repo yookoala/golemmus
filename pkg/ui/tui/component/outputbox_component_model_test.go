@@ -16,12 +16,42 @@ import (
 
 func TestOutputBoxUsesSessionTitle(t *testing.T) {
 	model := NewOutputBoxModel()
-	if model.Title != "OUTPUT" {
-		t.Fatalf("default title = %q, want OUTPUT", model.Title)
+	if model.Title != "" {
+		t.Fatalf("default title = %q, want empty", model.Title)
+	}
+	model.SetSize(38, 6)
+	model.Viewport.Height = model.Height + 1
+	withoutTitle := ansi.Strip(model.View())
+	if strings.Contains(withoutTitle, "OUTPUT") {
+		t.Fatalf("untitled view contains fallback title: %q", withoutTitle)
+	}
+	withoutTitleRows := strings.Split(withoutTitle, "\n")
+	if len(withoutTitleRows) != model.Height+1 {
+		t.Fatalf("untitled view height = %d, want %d", len(withoutTitleRows), model.Height+1)
+	}
+	for index, line := range withoutTitleRows {
+		if width := ansi.StringWidth(line); width != model.Width+2 {
+			t.Errorf("untitled view row %d width = %d, want allocated main width %d: %q", index, width, model.Width+2, line)
+		}
 	}
 	model.Title = "Session title"
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "Session title") || strings.Contains(view, "OUTPUT") {
-		t.Fatalf("view title = %q, want only Session title", view)
+	withTitle := ansi.Strip(model.View())
+	withTitleRows := strings.Split(withTitle, "\n")
+	if len(withTitleRows) != model.Height+2 {
+		t.Fatalf("titled view height = %d, want %d", len(withTitleRows), model.Height+2)
+	}
+	for index, line := range withTitleRows {
+		if width := ansi.StringWidth(line); width != model.Width+2 {
+			t.Errorf("titled view row %d width = %d, want allocated main width %d: %q", index, width, model.Width+2, line)
+		}
+	}
+	if !strings.HasPrefix(withTitleRows[0], " Session title") || strings.Contains(withTitle, "OUTPUT") {
+		t.Fatalf("view title = %q, want Session title indented one column and no fallback", withTitle)
+	}
+	for _, border := range []string{"╭", "╮", "╰", "╯", "│", "─"} {
+		if strings.Contains(withTitle, border) {
+			t.Fatalf("border character %q found in output view: %q", border, withTitle)
+		}
 	}
 }
 

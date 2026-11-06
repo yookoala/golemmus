@@ -555,9 +555,6 @@ func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView 
 		}
 		g.Session = effect.RestoredSession
 		g.SessionTitle = effect.RestoredTitle
-		if g.SessionTitle == "" {
-			g.SessionTitle = "OUTPUT"
-		}
 		g.ensureRuntime().titleResolved = true
 		g.ensureRuntime().titleEligible = false
 		g.Conversation = effect.RestoredConversation
@@ -705,9 +702,6 @@ func fallbackSessionTitle(prompt string) string {
 }
 
 func (g *GlobalState) setSessionTitle(title string) {
-	if title == "" {
-		title = "OUTPUT"
-	}
 	g.SessionTitle = title
 	runtime := g.ensureRuntime()
 	runtime.titleResolved = true
@@ -719,7 +713,7 @@ func (g *GlobalState) setSessionTitle(title string) {
 
 func (g *GlobalState) setInitialSessionTitle(title string) {
 	if title == "" {
-		g.SessionTitle = "OUTPUT"
+		g.SessionTitle = ""
 		return
 	}
 	g.setSessionTitle(title)
