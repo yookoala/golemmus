@@ -88,7 +88,7 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 				if selected {
 					text = "* " + text
 				}
-				edgeColor := transcriptEdgeColor(item.Kind)
+				edgeColor := transcriptEdgeColor(item)
 				hasEdge := edgeColor != "" && width >= 3
 				wrapWidth := width
 				if hasEdge {
@@ -212,15 +212,25 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 	}
 }
 
-func transcriptEdgeColor(kind transcript.Kind) string {
-	switch kind {
+func transcriptEdgeColor(item transcript.Item) string {
+	switch item.Kind {
 	case transcript.KindUserMessage:
 		return inputAccentFocused
 	case transcript.KindReasoning:
 		return inputBackground
+	case transcript.KindToolInvocation:
+		switch item.State {
+		case transcript.StateRunning:
+			return "#854D0E"
+		case transcript.StateSucceeded:
+			return "#166534"
+		case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
+			return "#7F1D1D"
+		}
 	default:
 		return ""
 	}
+	return ""
 }
 
 func toolSummary(item transcript.Item, runner string) string {

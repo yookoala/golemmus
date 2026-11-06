@@ -51,7 +51,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	want := "▎ question\n\n▎ Thinking: thinking\n\nanswer\n\n✅  Read file \"a\"\n\n[Conversation compacted]"
+	want := "▎ question\n\n▎ Thinking: thinking\n\nanswer\n\n▎ ✅  Read file \"a\"\n\n[Conversation compacted]"
 	if visible != want {
 		t.Fatalf("rendered text = %q, want %q", visible, want)
 	}
@@ -341,13 +341,18 @@ func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing
 	if span := rendered.ItemRows["reasoning"]; span.End-span.Start != 1 {
 		t.Fatalf("collapsed reasoning span = %+v, want one row", span)
 	}
-	for _, id := range []string{"answer", "tool", "notice"} {
+	for _, id := range []string{"answer", "notice"} {
 		span := rendered.ItemRows[id]
 		for row := span.Start; row < span.End; row++ {
 			if strings.Contains(lines[row], "▎") {
 				t.Errorf("non-edged %s row %d contains edge glyph: %q", id, row, lines[row])
 			}
 		}
+	}
+	toolLine := lines[rendered.ItemRows["tool"].Start]
+	toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
+	if !strings.HasPrefix(toolLine, toolEdge) {
+		t.Fatalf("succeeded tool line lacks green edge: %q", toolLine)
 	}
 	if !strings.HasSuffix(reasoningLine, "\x1b[0m") {
 		t.Fatalf("reasoning ANSI state is not sealed before following content: %q", reasoningLine)
@@ -474,6 +479,100 @@ func TestRenderTranscriptShowsExplicitToolLifecycleStates(t *testing.T) {
 		if !strings.Contains(rendered.Content, style) {
 			t.Errorf("render missing state style %q: %q", style, rendered.Content)
 		}
+	}
+}
+
+func TestRenderTranscriptUsesStateColorsForToolEdges(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+
+	cases := []struct {
+		name  string
+		state transcript.State
+		color string
+	}{
+		{name: "running", state: transcript.StateRunning, color: "#854D0E"},
+		{name: "succeeded", state: transcript.StateSucceeded, color: "#166534"},
+		{name: "failed", state: transcript.StateFailed, color: "#7F1D1D"},
+		{name: "canceled", state: transcript.StateCanceled, color: "#7F1D1D"},
+		{name: "incomplete", state: transcript.StateIncomplete, color: "#7F1D1D"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := toolTranscriptSnapshot(tc.state)
+			rendered, err := RenderTranscript(snapshot, 80)
+			if err != nil {
+				t.Fatal(err)
+			}
+			line := rendered.Content
+			wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(tc.color)).Render("▎") + " "
+			if !strings.HasPrefix(line, wantEdge) {
+				t.Fatalf("%s tool edge = %q, want prefix %q", tc.state, line, wantEdge)
+			}
+		})
+	}
+}
+
+func TestRenderTranscriptEdgesEveryLineOfExpandedToolBlock(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	snapshot := toolTranscriptSnapshot(transcript.StateFailed)
+	snapshot.Items[0].Tool.Arguments = `{"path":"a long argument value"}`
+	snapshot.Items[0].Tool.Result = "a long result value"
+	snapshot.Items[0].Tool.Error = "a long failure detail"
+	rendered, err := renderTranscriptWithState(snapshot, 18, "", map[string]bool{"tool": true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	span := rendered.ItemRows["tool"]
+	if span.End-span.Start < 6 {
+		t.Fatalf("expanded tool block has %d rows, want multiple summary/argument/result/error rows: %+v", span.End-span.Start, span)
+	}
+	lines := strings.Split(rendered.Content, "\n")
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F1D1D")).Render("▎") + " "
+	for row := span.Start; row < span.End; row++ {
+		if !strings.HasPrefix(lines[row], wantEdge) {
+			t.Errorf("expanded tool row %d lacks red edge %q: %q", row-span.Start, wantEdge, lines[row])
+		}
+	}
+}
+
+func TestRenderTranscriptCacheRefreshesToolEdgeWhenStateChanges(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	snapshot := toolTranscriptSnapshot(transcript.StateRunning)
+	cache := &transcriptRenderCache{}
+	render := func() string {
+		t.Helper()
+		rendered, err := renderTranscriptWithCache(snapshot, 80, "", nil, nil, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rendered.Content
+	}
+	running := render()
+	runningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#854D0E")).Render("▎") + " "
+	if !strings.HasPrefix(running, runningEdge) {
+		t.Fatalf("running edge = %q, want prefix %q", running, runningEdge)
+	}
+
+	snapshot.Items[0].State = transcript.StateSucceeded
+	succeeded := render()
+	succeededEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
+	if !strings.HasPrefix(succeeded, succeededEdge) {
+		t.Fatalf("succeeded edge after state update = %q, want prefix %q", succeeded, succeededEdge)
+	}
+	if succeeded == running {
+		t.Fatal("cached tool output did not change after its state changed")
+	}
+}
+
+func toolTranscriptSnapshot(state transcript.State) transcript.Snapshot {
+	return transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn", State: transcript.StateRunning}},
+		Generations: []transcript.Generation{{ID: "generation", TurnID: "turn", State: transcript.StateRunning}},
+		Items: []transcript.Item{{
+			ID: "tool", TurnID: "turn", GenerationID: "generation", Kind: transcript.KindToolInvocation, State: state,
+			Tool: &transcript.ToolInvocation{CallID: "call", Name: "read_file", Intent: "Read file", Arguments: `{"path":"a"}`},
+		}},
 	}
 }
 
@@ -687,7 +786,8 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	}
 	for row := toolSpan.Start; row < toolSpan.End; row++ {
 		line := lines[row]
-		if !strings.HasPrefix(line, "\x1b[32m") || !strings.HasSuffix(line, "\x1b[0m") {
+		toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
+		if !strings.HasPrefix(line, toolEdge) || !strings.Contains(line, "\x1b[32m") || !strings.HasSuffix(line, "\x1b[0m") {
 			t.Fatalf("tool row %d lacks self-contained green SGR formatting: %q", row, line)
 		}
 	}
