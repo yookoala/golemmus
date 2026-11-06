@@ -42,7 +42,7 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 	}
 	return OutputBoxCompModel{
 		Width:          80,
-		Title:          "OUTPUT",
+		Title:          "",
 		Viewport:       viewport.New(80, 0),
 		Conversation:   conversation,
 		Transcript:     conversation.Transcript,
@@ -330,17 +330,18 @@ func (m *OutputBoxCompModel) ensureSelectedItemVisible() {
 }
 
 func (m OutputBoxCompModel) View() string {
-	title := panelTitle
-	if m.Focused {
-		title = title.Underline(true)
+	content := outputTextStyle.Render(m.Viewport.View())
+	if m.Title != "" {
+		title := panelTitle
+		if m.Focused {
+			title = title.Underline(true)
+		}
+		content = lipgloss.JoinVertical(lipgloss.Left, title.Render(m.Title), content)
 	}
-	label := m.Title
-	if label == "" {
-		label = "OUTPUT"
-	}
-	content := lipgloss.JoinVertical(lipgloss.Left, title.Render(label), outputTextStyle.Render(m.Viewport.View()))
-	return panelStyle.Width(m.Width).Height(m.Height).Render(content)
+	return outputBoxStyle.Width(m.Width + 2).Render(content)
 }
+
+var outputBoxStyle = lipgloss.NewStyle().Padding(0, 1, 0, 1)
 
 var outputTextStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.AdaptiveColor{Light: "#334155", Dark: "#E2E8F0"})

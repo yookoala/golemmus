@@ -404,11 +404,8 @@ func inputFooterText(model, provider string, width int) string {
 }
 
 var (
-	// These shared styles continue to define the output panel appearance.
-	panelStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"})
+	// panelTitle styles the optional output panel title.
 	panelTitle = lipgloss.NewStyle().
-			Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
-			Bold(true)
+		Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
+		Bold(true)
 )

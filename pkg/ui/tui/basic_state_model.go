@@ -138,7 +138,6 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 		Database:         database,
 		AgentName:        "default",
 		Conversation:     conversation,
-		SessionTitle:     "OUTPUT",
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
 		SidebarVisible:   true,
@@ -163,9 +162,6 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	global.ensureRuntime()
 	global.ensureConversation()
-	if global.SessionTitle == "" {
-		global.SessionTitle = "OUTPUT"
-	}
 	model := BasicStateModel{
 		GlobalState:        global,
 		Focus:              FocusInputBox,
@@ -195,9 +191,6 @@ func (m *BasicStateModel) SetInput(text string) {
 }
 
 func (m *BasicStateModel) syncSessionTitle() {
-	if m.SessionTitle == "" {
-		m.SessionTitle = "OUTPUT"
-	}
 	m.OutputBox.Title = m.SessionTitle
 }
 
@@ -543,10 +536,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if tabBarVisible {
 			tabBarOffset = 1
 		}
-		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= m.OutputBox.Height+2+tabBarOffset {
+		titleRows := 0
+		if m.OutputBox.Title != "" {
+			titleRows = 1
+		}
+		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < tabBarOffset || msg.Y >= tabBarOffset+titleRows+m.OutputBox.Viewport.Height {
 			return m, nil
 		}
-		viewportOriginX, viewportOriginY := 1, 2+tabBarOffset
+		viewportOriginX, viewportOriginY := 1, tabBarOffset+titleRows
 		isWheel := tea.MouseEvent(msg).IsWheel()
 		if msg.Button != tea.MouseButtonLeft && !isWheel {
 			return m, nil
@@ -1003,6 +1000,8 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.Sidebar.SetSize(sidebarWidth, height)
 	m.InputBox.SetSize(mainWidth, max(1, inputHeight))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
+	// Basic mode reclaims the two rows formerly used by the output border.
+	m.OutputBox.Viewport.Height = max(1, m.OutputBox.Height+1)
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
