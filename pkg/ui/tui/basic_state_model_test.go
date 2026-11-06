@@ -514,11 +514,8 @@ func TestBasicStateModel_Update(t *testing.T) {
 	}
 }
 
-func TestOutputBoxFillsAllocationWithoutGap(t *testing.T) {
-	// The output box must render its full basic-mode allocation whether or
-	// not a title row is shown; a short output box lifts the stacked input
-	// box and leaves a blank row below it.
-	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 29}, {100, 40, 30}} {
+func TestOutputBoxFillsAllocationWithConditionalMargin(t *testing.T) {
+	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 28}, {100, 40, 29}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -538,6 +535,68 @@ func TestOutputBoxFillsAllocationWithoutGap(t *testing.T) {
 	}
 }
 
+func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
+	for _, size := range []struct {
+		width, height, outputHeight, outputRows int
+		margin                                  bool
+	}{{100, 24, 18, 17, true}, {100, 9, 4, 3, true}, {100, 8, 3, 3, false}} {
+		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
+			model := NewBasicStateModel()
+			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+			model = updated.(BasicStateModel)
+
+			outputRows := strings.Split(model.OutputBox.View(), "\n")
+			if len(outputRows) != size.outputRows {
+				t.Fatalf("output box renders %d rows, want %d", len(outputRows), size.outputRows)
+			}
+			viewRows := strings.Split(model.View(), "\n")
+			if len(viewRows) != size.height {
+				t.Fatalf("layout renders %d rows, want terminal height %d", len(viewRows), size.height)
+			}
+			mainWidth, _, _ := basicPaneWidths(size.width, model.SidebarVisible)
+			inputStart := size.outputRows
+			if size.margin {
+				margin := ansi.Strip(ansi.Truncate(viewRows[inputStart], mainWidth, ""))
+				if strings.TrimSpace(ansi.Strip(margin)) != "" {
+					t.Fatalf("output/input margin row is not blank: %q", margin)
+				}
+				inputStart++
+			}
+			layoutInput := ansi.Strip(ansi.Truncate(viewRows[inputStart], mainWidth, ""))
+			if layoutInput != ansi.Strip(strings.Split(model.InputBox.View(), "\n")[0]) {
+				t.Fatalf("input box starts at row %d, got %q", inputStart, viewRows[inputStart])
+			}
+		})
+	}
+}
+
+func TestBasicOutputMarginIsOutsideOutputMouseBounds(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	model = updated.(BasicStateModel)
+	model.MouseMode = true
+	model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80))
+	model.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1",
+		Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning,
+		Content: strings.Repeat("reasoning row\n", 40),
+	})
+	model.OutputBox.Viewport.SetYOffset(0)
+	before := model.OutputBox.Viewport.YOffset
+	marginY := model.OutputBox.Viewport.Height
+
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: marginY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.SelectedItemID != "" {
+		t.Fatalf("click on output/input margin selected item %q", model.OutputBox.SelectedItemID)
+	}
+	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: marginY, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	model = updated.(BasicStateModel)
+	if model.OutputBox.Viewport.YOffset != before {
+		t.Fatalf("wheel on output/input margin changed output scroll offset from %d to %d", before, model.OutputBox.Viewport.YOffset)
+	}
+}
+
 func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 	for _, size := range []struct{ width, height, sidebarWidth int }{{100, 40, 25}, {160, 45, 32}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
@@ -550,7 +609,7 @@ func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
 				t.Fatalf("sidebar outer size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
 			}
-			if model.InputBox.Width != mainWidth || model.OutputBox.Width != mainWidth-2 || model.InputBox.Height != inputHeight || model.OutputBox.Height != outputHeight-2 {
+			if model.InputBox.Width != mainWidth || model.OutputBox.Width != mainWidth-2 || model.InputBox.Height != inputHeight || model.OutputBox.Height != outputHeight-2-1 {
 				t.Fatalf("main-panel dimensions changed: input=%dx%d output=%dx%d", model.InputBox.Width, model.InputBox.Height, model.OutputBox.Width, model.OutputBox.Height)
 			}
 			for _, row := range strings.Split(model.View(), "\n") {

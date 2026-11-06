@@ -6,11 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	model := transcript.New()
 	if err := model.AddUserMessage("prompt", "turn-1", "question"); err != nil {
 		t.Fatal(err)
@@ -48,7 +51,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	want := "> question\n\nThinking: thinking\n\nanswer\n\n✅  Read file \"a\"\n\n[Conversation compacted]"
+	want := "▎ question\n\n▎ Thinking: thinking\n\nanswer\n\n✅  Read file \"a\"\n\n[Conversation compacted]"
 	if visible != want {
 		t.Fatalf("rendered text = %q, want %q", visible, want)
 	}
@@ -61,6 +64,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 }
 
 func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	model := transcript.New()
 	if err := model.AddUserMessage("prompt", "turn-1", "abc"); err != nil {
 		t.Fatal(err)
@@ -91,12 +95,13 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	if got := ansi.Strip(rendered.Content); got != "> abc\n\n12345678\n9" {
+	if got := ansi.Strip(rendered.Content); got != "▎ abc\n\n12345678\n9" {
 		t.Fatalf("wrapped output = %q", got)
 	}
 }
 
 func TestRenderTranscriptWrapsWideUnicodeAndMultilineText(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	model := transcript.New()
 	if err := model.AddUserMessage("prompt", "turn-1", "界界界\nxy"); err != nil {
 		t.Fatal(err)
@@ -110,7 +115,7 @@ func TestRenderTranscriptWrapsWideUnicodeAndMultilineText(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	if got := strings.ReplaceAll(ansi.Strip(rendered.Content), "\n", ""); got != ">界界界xy" {
+	if got := stripTranscriptEdges(rendered.Content); got != "界界界xy" {
 		t.Fatalf("wide/multiline content = %q", got)
 	}
 	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 0, End: 4}); got != want {
@@ -208,6 +213,7 @@ func TestRenderTranscriptSanitizesFailedToolMetadataAndControlBytes(t *testing.T
 }
 
 func TestRenderTranscriptRemovesTabsAndOmitsSanitizedEmptyText(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	model := transcript.New()
 	if err := model.AddUserMessage("prompt", "turn-1", "left\tright"); err != nil {
 		t.Fatal(err)
@@ -235,9 +241,191 @@ func TestRenderTranscriptRemovesTabsAndOmitsSanitizedEmptyText(t *testing.T) {
 	if strings.Contains(rendered.Content, "\x1b[31m\x1b[0m") || len(rendered.ItemRows) != 1 {
 		t.Fatalf("sanitized-empty text was rendered or assigned a span: %+v / %q", rendered.ItemRows, rendered.Content)
 	}
-	if rendered.Content != "> leftright" {
+	if ansi.Strip(rendered.Content) != "▎ leftright" {
 		t.Fatalf("sanitized prompt = %q", rendered.Content)
 	}
+}
+
+func TestRenderTranscriptDecoratesWrappedUserRowsAndKeepsSelection(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "12345678abcdefgh"); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := RenderTranscript(model.Snapshot(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(rendered.Content, "\n")
+	if len(lines) != 2 {
+		t.Fatalf("wrapped prompt has %d rows, want 2: %q", len(lines), rendered.Content)
+	}
+	edge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▎") + " "
+	var text strings.Builder
+	for row, line := range lines {
+		if !strings.HasPrefix(line, edge) {
+			t.Fatalf("user row %d lacks teal edge and gap %q: %q", row, edge, line)
+		}
+		if got := ansi.StringWidth(line); got != 10 {
+			t.Fatalf("user row %d width = %d, want 10: %q", row, got, line)
+		}
+		text.WriteString(strings.TrimPrefix(ansi.Strip(line), "▎ "))
+	}
+	if got, want := text.String(), "12345678abcdefgh"; got != want {
+		t.Fatalf("wrapped user text = %q, want %q", got, want)
+	}
+	if strings.Contains(rendered.Content, "> ") {
+		t.Fatalf("legacy user prefix remains: %q", rendered.Content)
+	}
+	selected, err := renderTranscriptWithState(model.Snapshot(), 20, "prompt", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := ansi.Strip(selected.Content), "▎ * 12345678abcdefgh"; got != want {
+		t.Fatalf("selected user row = %q, want %q", got, want)
+	}
+}
+
+func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("reasoning", "turn-1", "generation-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("reasoning", "detailed reasoning"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("answer", "turn-1", "generation-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("answer", "assistant response"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTool("tool", "turn-1", "generation-1", "call-1", "read_file", `{}`, "Read a file"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishTool("tool", "result", "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AddNotice("notice", "turn-1", "a notice"); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := renderTranscriptWithState(model.Snapshot(), 80, "", nil, map[string]bool{"reasoning": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(rendered.Content, "\n")
+	userEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▎") + " "
+	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render("▎") + " "
+	userLine := lines[rendered.ItemRows["prompt"].Start]
+	reasoningLine := lines[rendered.ItemRows["reasoning"].Start]
+	if !strings.HasPrefix(userLine, userEdge) {
+		t.Fatalf("user line lacks focused-input edge: %q", userLine)
+	}
+	if !strings.HasPrefix(reasoningLine, reasoningEdge) || !strings.Contains(ansi.Strip(reasoningLine), "Thinking: [collapsed]") {
+		t.Fatalf("collapsed reasoning line lacks dark edge or label: %q", reasoningLine)
+	}
+	if span := rendered.ItemRows["reasoning"]; span.End-span.Start != 1 {
+		t.Fatalf("collapsed reasoning span = %+v, want one row", span)
+	}
+	for _, id := range []string{"answer", "tool", "notice"} {
+		span := rendered.ItemRows[id]
+		for row := span.Start; row < span.End; row++ {
+			if strings.Contains(lines[row], "▎") {
+				t.Errorf("non-edged %s row %d contains edge glyph: %q", id, row, lines[row])
+			}
+		}
+	}
+	if !strings.HasSuffix(reasoningLine, "\x1b[0m") {
+		t.Fatalf("reasoning ANSI state is not sealed before following content: %q", reasoningLine)
+	}
+}
+
+func TestRenderTranscriptUsesSpaceEdgeInASCIITerminal(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.Ascii)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "a wrapped prompt"); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := RenderTranscript(model.Snapshot(), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for row, line := range strings.Split(rendered.Content, "\n") {
+		if !strings.HasPrefix(line, "  ") {
+			t.Fatalf("ASCII user row %d lacks two-cell space edge: %q", row, line)
+		}
+		if strings.Contains(line, "▎") {
+			t.Fatalf("ASCII user row %d contains block glyph: %q", row, line)
+		}
+	}
+}
+
+func TestRenderTranscriptUsesPlainTextForNarrowEdgedItems(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "abc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("reasoning", "turn-1", "generation-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("reasoning", "xyz"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, width := range []int{1, 2} {
+		rendered, err := RenderTranscript(model.Snapshot(), width)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for row, line := range strings.Split(rendered.Content, "\n") {
+			if strings.Contains(line, "▎") {
+				t.Errorf("width %d row %d has an edge glyph: %q", width, row, line)
+			}
+			if got := ansi.StringWidth(line); got > width {
+				t.Errorf("width %d row %d is over-wide (%d cells): %q", width, row, got, line)
+			}
+		}
+		visible := strings.ReplaceAll(ansi.Strip(rendered.Content), "\n", "")
+		if !strings.Contains(visible, "abc") || !strings.Contains(visible, "Thinking:") || !strings.Contains(visible, "xyz") {
+			t.Fatalf("width %d lost narrow user/reasoning content: %q", width, visible)
+		}
+	}
+}
+
+func stripTranscriptEdges(content string) string {
+	lines := strings.Split(ansi.Strip(content), "\n")
+	for index, line := range lines {
+		lines[index] = strings.TrimPrefix(line, "▎ ")
+	}
+	return strings.Join(lines, "")
+}
+
+func setTranscriptTestColorProfile(t *testing.T, profile termenv.Profile) {
+	t.Helper()
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(profile)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
 }
 
 func TestRenderTranscriptRejectsInvalidWidthOrSnapshot(t *testing.T) {
@@ -436,6 +624,7 @@ func TestTranscriptRenderCacheMatchesUncachedOutputAfterUpdates(t *testing.T) {
 }
 
 func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	model := transcript.New()
 	if err := model.AddUserMessage("prompt", "turn-1", "question"); err != nil {
 		t.Fatal(err)
@@ -472,12 +661,19 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	if reasoningSpan.End-reasoningSpan.Start < 5 {
 		t.Fatalf("expected reasoning to span at least 5 rows, got %+v", reasoningSpan)
 	}
+	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render("▎") + " "
 	for row := reasoningSpan.Start; row < reasoningSpan.End; row++ {
 		line := lines[row]
-		if ansi.Strip(line) == "" {
-			if line != "" {
-				t.Fatalf("expected blank line within reasoning to have no ANSI codes, got %q", line)
+		if !strings.HasPrefix(line, reasoningEdge) {
+			t.Fatalf("reasoning row %d lacks dark edge and gap %q: %q", row, reasoningEdge, line)
+		}
+		if strings.Contains(ansi.Strip(line), "Thinking:") {
+			if !strings.Contains(line, "\x1b[37m") || !strings.HasSuffix(line, "\x1b[0m") {
+				t.Fatalf("reasoning label row %d lacks self-contained white SGR formatting: %q", row, line)
 			}
+			continue
+		}
+		if strings.TrimSpace(strings.TrimPrefix(ansi.Strip(line), "▎")) == "" {
 			continue
 		}
 		if !strings.Contains(line, "\x1b[38;5;245m") || !strings.HasSuffix(line, "\x1b[0m") {
@@ -513,10 +709,10 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	}
 	narrowLines := strings.Split(narrow.Content, "\n")
 	narrowReasoning := narrow.ItemRows["reasoning"]
-	if !strings.HasPrefix(narrowLines[narrowReasoning.Start], "\x1b[37m") || !strings.HasSuffix(narrowLines[narrowReasoning.Start], "\x1b[0m") {
+	if !strings.Contains(narrowLines[narrowReasoning.Start], "\x1b[37m") || !strings.HasSuffix(narrowLines[narrowReasoning.Start], "\x1b[0m") {
 		t.Fatalf("expected narrow wrapped Thinking prefix row to seal \\x1b[37m: %q", narrowLines[narrowReasoning.Start])
 	}
-	if !strings.HasPrefix(narrowLines[narrowReasoning.End-1], "\x1b[38;5;245m") || !strings.HasSuffix(narrowLines[narrowReasoning.End-1], "\x1b[0m") {
+	if !strings.Contains(narrowLines[narrowReasoning.End-1], "\x1b[38;5;245m") || !strings.HasSuffix(narrowLines[narrowReasoning.End-1], "\x1b[0m") {
 		t.Fatalf("expected narrow wrapped reasoning body row to seal \\x1b[38;5;245m: %q", narrowLines[narrowReasoning.End-1])
 	}
 }

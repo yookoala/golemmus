@@ -1000,12 +1000,19 @@ func (m *BasicStateModel) resize(width, height int) {
 
 	m.Sidebar.SetSize(sidebarWidth, height)
 	m.InputBox.SetSize(mainWidth, max(1, inputHeight))
-	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2))
+	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
 	// Basic mode reclaims the two rows formerly used by the output border.
 	m.OutputBox.SyncViewportHeight()
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
+}
+
+func basicOutputMargin(outputHeight int) int {
+	if outputHeight >= 4 {
+		return 1
+	}
+	return 0
 }
 
 func basicPaneWidths(width int, sidebarVisible bool) (mainWidth, sidebarWidth, gutterWidth int) {
@@ -1043,10 +1050,18 @@ func (m BasicStateModel) View() string {
 	}
 
 	output := m.OutputBox.View()
+	tabBarHeight := 0
 	if len(m.Subagents) > 0 {
+		tabBarHeight = 1
 		output = lipgloss.JoinVertical(lipgloss.Left, m.tabBarView(), output)
 	}
-	main := lipgloss.JoinVertical(lipgloss.Left, output, m.InputBox.View())
+	outputHeight := m.GlobalState.ViewHeight - m.InputBox.Height - tabBarHeight
+	main := ""
+	if basicOutputMargin(outputHeight) == 1 {
+		main = lipgloss.JoinVertical(lipgloss.Left, output, " ", m.InputBox.View())
+	} else {
+		main = lipgloss.JoinVertical(lipgloss.Left, output, m.InputBox.View())
+	}
 	mainWidth, sidebarWidth, gutterWidth := basicPaneWidths(m.GlobalState.ViewWidth, m.SidebarVisible)
 	main = truncateLayoutWidth(main, mainWidth)
 	view := main

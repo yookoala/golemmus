@@ -454,6 +454,10 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 }
 
 func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockStart(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
 	model := NewBasicStateModel()
 	model.Initialized = true
 	model.ViewWidth = 24
@@ -476,7 +480,7 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 		if strings.TrimSpace(ansi.Strip(line)) == "" {
 			continue
 		}
-		if !strings.HasPrefix(line, "\x1b[38;5;245m") || !strings.HasSuffix(line, "\x1b[0m") {
+		if !strings.HasPrefix(ansi.Strip(line), "▎ ") || !strings.Contains(line, "\x1b[38;5;245m") || !strings.HasSuffix(line, "\x1b[0m") {
 			t.Fatalf("full-screen row %d lost reasoning ANSI formatting: %q", row, line)
 		}
 	}
