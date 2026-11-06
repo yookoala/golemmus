@@ -692,7 +692,7 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	called := false
-	runTUICommandWithRunner("simulation stream", "", true, 13, 5*time.Millisecond, 10, 20, func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+	runTUICommandWithRunner("simulation stream", "", true, 13, 5*time.Millisecond, 10, 20, "", "", func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
 		called = true
 		if prompt != "simulation stream" {
 			t.Errorf("simulation prompt = %q, want selected mock prompt", prompt)
@@ -711,6 +711,37 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	databasePath := filepath.Join(home, ".local", "share", "golemmus", "golemmus.db")
 	if _, err := os.Stat(databasePath); !os.IsNotExist(err) {
 		t.Fatalf("simulation startup created a database: err=%v", err)
+	}
+}
+
+func TestSimTUIStartupForwardsModelNames(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	var modelEvent *agent.ModelState
+	runTUICommandWithRunner("simulation stream", "", true, 13, 5*time.Millisecond, 10, 20, "Custom Model", "Custom Provider", func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+		simClient, ok := client.(*tui.SimAgentClient)
+		if !ok {
+			t.Errorf("client type = %T, want simulation client", client)
+			return nil
+		}
+		events, cancel := simClient.Subscribe()
+		defer cancel()
+		select {
+		case event := <-events:
+			if event.Kind != agent.EventKindModelState || event.ModelState == nil {
+				t.Fatalf("first event = %+v, want model state", event)
+			}
+			modelEvent = event.ModelState
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for model state event")
+		}
+		return nil
+	})
+	if modelEvent == nil {
+		t.Fatal("runner received no model state")
+	}
+	if modelEvent.ModelID != "Custom Model" || modelEvent.ProviderName != "Custom Provider" {
+		t.Fatalf("model state = %+v, want Custom Model/Custom Provider", modelEvent)
 	}
 }
 
@@ -783,6 +814,8 @@ func TestTUIMockCommandFlags(t *testing.T) {
 		"sim-stream-auto-start":     {"true", "bool"},
 		"transcript-file":           {"", "string"},
 		"session-title":             {"", "string"},
+		"model-name":                {tui.DefaultSimModelName, "string"},
+		"model-provider-name":       {tui.DefaultSimProviderName, "string"},
 	}
 	flags := command.Flags()
 	count := 0

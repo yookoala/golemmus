@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +38,7 @@ func TestSimAgentClientAlternatesEnglishAndTraditionalChineseParagraphs(t *testi
 	previousParagraphIsChinese := false
 	havePreviousParagraph := false
 	for len(paragraphLengths) < cap(paragraphLengths) {
-		chunk := client.nextChunk()
+		chunk := client.nextChunk(simStylePlain)
 		chunkIsChinese := containsTraditionalChineseRune(chunk)
 		if !paragraphLanguageSet {
 			paragraphIsChinese = chunkIsChinese
@@ -85,6 +86,10 @@ func TestSimAgentClientEmitsToolBetweenParagraphs(t *testing.T) {
 	conversation := component.NewConversationModel()
 	if err := conversation.AppendUserMessageForTurn("user:tool-turn", "tool-turn", "show simulation tools"); err != nil {
 		t.Fatal(err)
+	}
+	modelState := receiveSimEvent(t, events)
+	if modelState.Kind != agent.EventKindModelState || modelState.ModelState == nil {
+		t.Fatalf("first event = %+v, want model state", modelState)
 	}
 	started := receiveSimEvent(t, events)
 	if err := conversation.AppendEvent(started); err != nil {
@@ -159,8 +164,8 @@ func TestSimAgentClientEmitsThinkingBeforeAnswer(t *testing.T) {
 	if reasoningParagraphs == 0 {
 		t.Fatal("stream contained no thinking paragraphs")
 	}
-	if textParagraphs < 2 || textParagraphs > 3 {
-		t.Fatalf("stream contained %d text paragraphs, want 2..3", textParagraphs)
+	if textParagraphs != 3 {
+		t.Fatalf("stream contained %d text paragraphs, want 3", textParagraphs)
 	}
 	if total := reasoningParagraphs + textParagraphs; total != 5 {
 		t.Fatalf("stream contained %d paragraphs, want 5", total)
@@ -168,7 +173,7 @@ func TestSimAgentClientEmitsThinkingBeforeAnswer(t *testing.T) {
 }
 
 func TestSimAgentClientClampsThinkingAndAnswerSections(t *testing.T) {
-	t.Run("single paragraph streams as plain answer", func(t *testing.T) {
+	t.Run("single paragraph is the first answer paragraph", func(t *testing.T) {
 		events := runSimTurn(t, 417, 1)
 		if events[0].Phase != agent.TurnPhaseStreamingText {
 			t.Fatalf("turn started in phase %q, want streaming text", events[0].Phase)
@@ -178,11 +183,14 @@ func TestSimAgentClientClampsThinkingAndAnswerSections(t *testing.T) {
 			t.Fatalf("sections = %d reasoning + %d text, want 0 + 1", reasoningParagraphs, textParagraphs)
 		}
 	})
-	t.Run("two paragraphs split thinking then answer", func(t *testing.T) {
-		events := runSimTurn(t, 417, 2)
+	t.Run("three paragraphs are all answer", func(t *testing.T) {
+		events := runSimTurn(t, 417, 3)
+		if events[0].Phase != agent.TurnPhaseStreamingText {
+			t.Fatalf("turn started in phase %q, want streaming text", events[0].Phase)
+		}
 		reasoningParagraphs, textParagraphs := assertSimSectionOrder(t, events)
-		if reasoningParagraphs != 1 || textParagraphs != 1 {
-			t.Fatalf("sections = %d reasoning + %d text, want 1 + 1", reasoningParagraphs, textParagraphs)
+		if reasoningParagraphs != 0 || textParagraphs != 3 {
+			t.Fatalf("sections = %d reasoning + %d text, want 0 + 3", reasoningParagraphs, textParagraphs)
 		}
 	})
 }
@@ -199,11 +207,16 @@ func runSimTurn(t *testing.T, seed int64, paragraphs int) []*agent.Event {
 	collected := make([]*agent.Event, 0, 128)
 	for {
 		event := receiveSimEvent(t, events)
+		if event.Kind == agent.EventKindModelState {
+			continue
+		}
 		collected = append(collected, event)
 		if event.End {
 			return collected
 		}
-		ticks <- time.Time{}
+		if event.Kind == agent.EventKindTurn {
+			ticks <- time.Time{}
+		}
 	}
 }
 
@@ -244,6 +257,197 @@ func assertSimSectionOrder(t *testing.T, events []*agent.Event) (reasoningParagr
 	return reasoningParagraphs, textParagraphs
 }
 
+func TestSimAgentClientEmitsModelStateOnSubscribe(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		client := NewSimAgentClient(SimAgentConfig{})
+		events, cancel := client.Subscribe()
+		defer cancel()
+		event := receiveSimEvent(t, events)
+		if event.Kind != agent.EventKindModelState || event.ModelState == nil {
+			t.Fatalf("first event = %+v, want model state", event)
+		}
+		if event.ModelState.ModelID != DefaultSimModelName || event.ModelState.ProviderName != DefaultSimProviderName {
+			t.Fatalf("model state = %+v, want %q/%q", event.ModelState, DefaultSimModelName, DefaultSimProviderName)
+		}
+		if err := client.Send(&agent.Request{TurnID: "model-turn"}); err != nil {
+			t.Fatal(err)
+		}
+		started := receiveSimEvent(t, events)
+		if started.TurnID != "model-turn" || started.GenerationState != agent.GenerationStateStarted {
+			t.Fatalf("event after model state = %+v, want generation start", started)
+		}
+	})
+	t.Run("custom names", func(t *testing.T) {
+		client := NewSimAgentClient(SimAgentConfig{ModelName: "Custom Model", ProviderName: "Custom Provider"})
+		events, cancel := client.Subscribe()
+		defer cancel()
+		event := receiveSimEvent(t, events)
+		if event.Kind != agent.EventKindModelState || event.ModelState == nil {
+			t.Fatalf("first event = %+v, want model state", event)
+		}
+		if event.ModelState.ModelID != "Custom Model" || event.ModelState.ProviderName != "Custom Provider" {
+			t.Fatalf("model state = %+v, want Custom Model/Custom Provider", event.ModelState)
+		}
+	})
+}
+
+func TestSimAgentClientInlineParagraphSections(t *testing.T) {
+	tests := []struct {
+		style        simParagraphStyle
+		boldMinMax   [2]int
+		italicMinMax [2]int
+	}{
+		{simStyleBold, [2]int{1, 2}, [2]int{0, 0}},
+		{simStyleItalic, [2]int{0, 0}, [2]int{1, 2}},
+		{simStyleBoldItalic, [2]int{1, 2}, [2]int{1, 2}},
+	}
+	for _, test := range tests {
+		t.Run(test.style.String(), func(t *testing.T) {
+			plan, chunks := collectSimParagraph(t, test.style)
+			words := len(plan.words)
+			if words < minimumSimParagraphWords || words > maximumSimParagraphWords {
+				t.Fatalf("paragraph has %d words, want %d..%d", words, minimumSimParagraphWords, maximumSimParagraphWords)
+			}
+			if len(chunks) != words {
+				t.Fatalf("paragraph streamed %d chunks, want one per word (%d)", len(chunks), words)
+			}
+			boldCount := 0
+			italicCount := 0
+			for _, section := range plan.sections {
+				if length := section.end - section.start + 1; length < minimumSimInlineSectionWords || length > maximumSimInlineSectionWords {
+					t.Errorf("section at word %d has %d words, want %d..%d", section.start, length, minimumSimInlineSectionWords, maximumSimInlineSectionWords)
+				}
+				if section.kind == simSectionBold {
+					boldCount++
+				} else {
+					italicCount++
+				}
+				if chunk := chunks[section.start]; !strings.HasPrefix(chunk, section.marker()) {
+					t.Errorf("section start chunk %q lacks prefix %q", chunk, section.marker())
+				}
+				if chunk := chunks[section.end]; !strings.Contains(chunk, section.marker()) {
+					t.Errorf("section end chunk %q lacks marker %q", chunk, section.marker())
+				}
+			}
+			for index := 1; index < len(plan.sections); index++ {
+				if !simSectionsCompatible(plan.sections[index-1], plan.sections[index]) {
+					t.Errorf("sections %d and %d partially overlap: %+v", index-1, index, plan.sections)
+				}
+			}
+			if boldCount < test.boldMinMax[0] || boldCount > test.boldMinMax[1] {
+				t.Fatalf("bold sections = %d, want %d..%d", boldCount, test.boldMinMax[0], test.boldMinMax[1])
+			}
+			if italicCount < test.italicMinMax[0] || italicCount > test.italicMinMax[1] {
+				t.Fatalf("italic sections = %d, want %d..%d", italicCount, test.italicMinMax[0], test.italicMinMax[1])
+			}
+		})
+	}
+}
+
+func TestSimAgentClientListParagraphs(t *testing.T) {
+	for _, style := range []simParagraphStyle{simStyleOrderedList, simStyleUnorderedList} {
+		t.Run(style.String(), func(t *testing.T) {
+			plan, chunks := collectSimParagraph(t, style)
+			words := len(plan.words)
+			if words < minimumSimParagraphWords || words > maximumSimParagraphWords {
+				t.Fatalf("paragraph has %d words, want %d..%d", words, minimumSimParagraphWords, maximumSimParagraphWords)
+			}
+			if len(chunks) != words {
+				t.Fatalf("paragraph streamed %d chunks, want one per word (%d)", len(chunks), words)
+			}
+			itemCount := len(plan.itemSizes)
+			if itemCount < minimumSimListItems || itemCount > maximumSimListItems {
+				t.Fatalf("paragraph has %d list items, want %d..%d", itemCount, minimumSimListItems, maximumSimListItems)
+			}
+			listWords := 0
+			offset := 0
+			for item, size := range plan.itemSizes {
+				if size < 1 || size > 3 {
+					t.Fatalf("item %d has %d words, want 1..3", item+1, size)
+				}
+				chunk := chunks[plan.proseWords+offset]
+				wantPrefix := "- "
+				if style == simStyleOrderedList {
+					wantPrefix = fmt.Sprintf("%d. ", item+1)
+				}
+				if !strings.HasPrefix(chunk, wantPrefix) {
+					t.Errorf("item %d first chunk %q lacks prefix %q", item+1, chunk, wantPrefix)
+				}
+				listWords += size
+				offset += size
+			}
+			if plan.proseWords+listWords != words {
+				t.Fatalf("paragraph words = %d prose + %d list, want %d total", plan.proseWords, listWords, words)
+			}
+			if chunk := chunks[plan.proseWords-1]; !strings.HasSuffix(chunk, "\n") {
+				t.Errorf("last prose chunk %q does not break the line before the list", chunk)
+			}
+			offset = 0
+			for item, size := range plan.itemSizes {
+				last := chunks[plan.proseWords+offset+size-1]
+				if item == itemCount-1 {
+					if !strings.HasSuffix(last, "\n\n") {
+						t.Errorf("final item chunk %q does not end the paragraph", last)
+					}
+				} else if !strings.HasSuffix(last, "\n") {
+					t.Errorf("item %d last chunk %q does not break the line", item+1, last)
+				}
+				offset += size
+			}
+		})
+	}
+}
+
+func TestSimAgentClientAnswerParagraphsCoverBoldItalicAndLists(t *testing.T) {
+	events := runSimTurn(t, 417, 6)
+	answerParagraphs := collectSimAnswerParagraphs(events)
+	if len(answerParagraphs) != 3 {
+		t.Fatalf("turn contained %d answer paragraphs, want 3", len(answerParagraphs))
+	}
+	prose, ordered, unordered := answerParagraphs[0], answerParagraphs[1], answerParagraphs[2]
+	if !strings.Contains(prose, "**") {
+		t.Errorf("answer prose lacks a bold section: %q", prose)
+	}
+	if strings.Count(strings.ReplaceAll(prose, "**", ""), "*") < 2 {
+		t.Errorf("answer prose lacks an italic section: %q", prose)
+	}
+	if !strings.Contains(ordered, "1. ") || !strings.Contains(ordered, "2. ") {
+		t.Errorf("answer ordered list is missing: %q", ordered)
+	}
+	if !strings.Contains(unordered, "- ") {
+		t.Errorf("answer unordered list is missing: %q", unordered)
+	}
+}
+
+func collectSimParagraph(t *testing.T, style simParagraphStyle) (simParagraphPlan, []string) {
+	t.Helper()
+	client := NewSimAgentClient(SimAgentConfig{Seed: 417})
+	chunks := make([]string, 0, maximumSimParagraphWords)
+	for {
+		chunk := client.nextChunk(style)
+		chunks = append(chunks, chunk)
+		if strings.HasSuffix(chunk, "\n\n") {
+			return client.simParagraph, chunks
+		}
+	}
+}
+
+func collectSimAnswerParagraphs(events []*agent.Event) []string {
+	var paragraphs []string
+	var current []string
+	for _, event := range events {
+		if event.Type != agent.EventTypeText {
+			continue
+		}
+		current = append(current, event.Content)
+		if strings.HasSuffix(event.Content, "\n\n") {
+			paragraphs = append(paragraphs, strings.Join(current, ""))
+			current = nil
+		}
+	}
+	return paragraphs
+}
+
 func TestSimAgentClientCompletesBoundedSegmentAndAcceptsNextPrompt(t *testing.T) {
 	if DefaultSimMinParagraphs != 10 || DefaultSimMaxParagraphs != 20 {
 		t.Fatalf("default paragraph bounds = %d..%d, want 10..20", DefaultSimMinParagraphs, DefaultSimMaxParagraphs)
@@ -280,6 +484,10 @@ func completeSimSegment(t *testing.T, client *SimAgentClient, events <-chan *age
 	t.Helper()
 	if err := client.Send(&agent.Request{TurnID: turnID}); err != nil {
 		t.Fatal(err)
+	}
+	modelState := receiveSimEvent(t, events)
+	if modelState.Kind != agent.EventKindModelState || modelState.ModelState == nil {
+		t.Fatalf("first event = %+v, want model state", modelState)
 	}
 	started := receiveSimEvent(t, events)
 	if started.TurnID != turnID || started.GenerationState != agent.GenerationStateStarted {
@@ -344,6 +552,9 @@ func collectSimChunks(t *testing.T, seed int64) []string {
 	if err := client.Send(&agent.Request{TurnID: "fixed-turn"}); err != nil {
 		t.Fatal(err)
 	}
+	if event := receiveSimEvent(t, events); event.Kind != agent.EventKindModelState {
+		t.Fatalf("first event = %+v, want model state", event)
+	}
 	started := receiveSimEvent(t, events)
 	if started.TurnID != "fixed-turn" || started.GenerationID != "sim-generation-1" || started.GenerationState != agent.GenerationStateStarted {
 		t.Fatalf("unexpected generation start: %+v", started)
@@ -372,9 +583,12 @@ func TestSimAgentClientCancellationUnblocksBackpressuredStream(t *testing.T) {
 	if err := client.Send(&agent.Request{TurnID: "blocked-turn"}); err != nil {
 		t.Fatal(err)
 	}
+	if event := receiveSimEvent(t, events); event.Kind != agent.EventKindModelState {
+		t.Fatalf("first event = %+v, want model state", event)
+	}
 	started := receiveSimEvent(t, events)
 	if started.GenerationState != agent.GenerationStateStarted {
-		t.Fatalf("first event = %+v, want generation start", started)
+		t.Fatalf("second event = %+v, want generation start", started)
 	}
 	ticks <- time.Time{}
 	client.Terminate()
@@ -403,13 +617,16 @@ func TestSimAgentClientPublishesStartBeforeImmediateCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.Terminate()
+	if event := receiveSimEvent(t, events); event.Kind != agent.EventKindModelState {
+		t.Fatalf("first event = %+v, want model state", event)
+	}
 	started := receiveSimEvent(t, events)
 	if started.GenerationState != agent.GenerationStateStarted {
-		t.Fatalf("first event = %+v, want generation start", started)
+		t.Fatalf("second event = %+v, want generation start", started)
 	}
 	terminal := receiveSimEvent(t, events)
 	if terminal.GenerationState != agent.GenerationStateCanceled || !terminal.End {
-		t.Fatalf("second event = %+v, want canceled terminal event", terminal)
+		t.Fatalf("third event = %+v, want canceled terminal event", terminal)
 	}
 }
 
@@ -420,13 +637,11 @@ func TestSimAgentClientSubscriptionCancellationStopsProducer(t *testing.T) {
 	if err := client.Send(&agent.Request{TurnID: "closing-turn"}); err != nil {
 		t.Fatal(err)
 	}
-	if event := receiveSimEvent(t, events); event.GenerationState != agent.GenerationStateStarted {
-		t.Fatalf("first event = %+v, want generation start", event)
+	if event := receiveSimEvent(t, events); event.Kind != agent.EventKindModelState {
+		t.Fatalf("first event = %+v, want model state", event)
 	}
 	cancel()
-	if _, open := <-events; open {
-		t.Fatal("subscription channel remained open after cancellation")
-	}
+	drainSimEventsUntilClosed(t, events)
 	if err := client.Send(&agent.Request{TurnID: "after-close"}); err == nil {
 		t.Fatal("send after subscription cancellation succeeded")
 	}
@@ -438,8 +653,8 @@ func TestSimAgentClientConcurrentTerminationAndUnsubscribe(t *testing.T) {
 	if err := client.Send(&agent.Request{TurnID: "concurrent-turn"}); err != nil {
 		t.Fatal(err)
 	}
-	if event := receiveSimEvent(t, events); event.GenerationState != agent.GenerationStateStarted {
-		t.Fatalf("first event = %+v, want generation start", event)
+	if event := receiveSimEvent(t, events); event.Kind != agent.EventKindModelState {
+		t.Fatalf("first event = %+v, want model state", event)
 	}
 	var callers sync.WaitGroup
 	callers.Add(3)
@@ -456,9 +671,7 @@ func TestSimAgentClientConcurrentTerminationAndUnsubscribe(t *testing.T) {
 		cancel()
 	}()
 	callers.Wait()
-	if _, open := <-events; open {
-		t.Fatal("subscription channel remained open after concurrent cancellation")
-	}
+	drainSimEventsUntilClosed(t, events)
 }
 
 func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
@@ -486,8 +699,14 @@ func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	if err := client.Send(&agent.Request{TurnID: "view-turn"}); err != nil {
 		t.Fatal(err)
 	}
+	modelState := receiveSimEvent(t, events)
+	if modelState.Kind != agent.EventKindModelState {
+		t.Fatalf("first event = %+v, want model state", modelState)
+	}
+	updated, _ := model.Update(agentEventMsg{event: modelState, events: events})
+	model = updated.(BasicStateModel)
 	start := receiveSimEvent(t, events)
-	updated, _ := model.Update(agentEventMsg{event: start, events: events})
+	updated, _ = model.Update(agentEventMsg{event: start, events: events})
 	model = updated.(BasicStateModel)
 	for range 6 {
 		ticks <- time.Time{}
@@ -582,5 +801,22 @@ func receiveSimEvent(t *testing.T, events <-chan *agent.Event) *agent.Event {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for simulation event")
 		return nil
+	}
+}
+
+// drainSimEventsUntilClosed reads any events left buffered in a closing stream
+// until the channel closes. Safe because the channel is guaranteed closed.
+func drainSimEventsUntilClosed(t *testing.T, events <-chan *agent.Event) {
+	t.Helper()
+	for {
+		select {
+		case _, open := <-events:
+			if !open {
+				return
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out draining simulation events after cancellation")
+			return
+		}
 	}
 }
