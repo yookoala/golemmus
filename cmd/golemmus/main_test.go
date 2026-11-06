@@ -714,6 +714,55 @@ func TestSimTUIStartupSkipsDatabaseAndProviderSetup(t *testing.T) {
 	}
 }
 
+func TestTUICommandFlags(t *testing.T) {
+	command := newTUICommand()
+	if command.Use != "tui" {
+		t.Fatalf("tui command use = %q, want %q", command.Use, "tui")
+	}
+	if command.Args == nil || command.Args(command, []string{"unexpected"}) == nil {
+		t.Fatal("tui command must reject positional arguments")
+	}
+
+	wantFlags := map[string]struct {
+		defaultValue string
+		typeName     string
+	}{
+		"prompt":        {"", "string"},
+		"system-prompt": {"", "string"},
+		"resume":        {"false", "bool"},
+		"agent":         {"", "string"},
+		"proxy":         {"", "string"},
+		"proxy-api-key": {"", "string"},
+	}
+	flags := command.Flags()
+	count := 0
+	flags.VisitAll(func(flag *pflag.Flag) {
+		count++
+		want, ok := wantFlags[flag.Name]
+		if !ok {
+			t.Errorf("unexpected tui flag --%s", flag.Name)
+		} else {
+			if flag.DefValue != want.defaultValue {
+				t.Errorf("--%s default = %q, want %q", flag.Name, flag.DefValue, want.defaultValue)
+			}
+			if flag.Value.Type() != want.typeName {
+				t.Errorf("--%s type = %q, want %q", flag.Name, flag.Value.Type(), want.typeName)
+			}
+		}
+	})
+	if count != len(wantFlags) {
+		t.Errorf("tui flag count = %d, want %d", count, len(wantFlags))
+	}
+}
+
+func TestTUICommandRejectsPositionalMessage(t *testing.T) {
+	command := newTUICommand()
+	command.SetArgs([]string{"hello", "world"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "--prompt") {
+		t.Fatalf("execute tui with positional message error = %v, want --prompt hint", err)
+	}
+}
+
 func TestTUIMockCommandFlags(t *testing.T) {
 	command := newTUICommandMock()
 	if command.Use != "mock" {

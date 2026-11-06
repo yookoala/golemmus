@@ -339,22 +339,26 @@ func configureFileLogger() (*os.File, error) {
 }
 
 func newTUICommand() *cobra.Command {
+	var prompt string
 	var systemPrompt string
 	var resume bool
 	var agentName string
 	var proxyURL, proxyAPIKey string
 	command := &cobra.Command{
-		Use:   "tui [message]",
+		Use:   "tui",
 		Short: "Start the conversation agent TUI",
-		Long:  `Boot up the interactive terminal user interface. If an argument is provided, it serves as the initial prompt message.`,
-		Run: func(cmd *cobra.Command, args []string) {
-			firstMessage := ""
+		Long:  `Boot up the interactive terminal user interface. Use --prompt to set the initial prompt message.`,
+		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
-				firstMessage = strings.Join(args, " ")
+				return fmt.Errorf("the tui command no longer takes a message argument; use --prompt")
 			}
-			runTUICommand(firstMessage, systemPrompt, false, 0, 0, 0, 0, tui.Run, resume, proxyURL, proxyAPIKey, agentName)
+			return nil
+		},
+		Run: func(cmd *cobra.Command, args []string) {
+			runTUICommand(prompt, systemPrompt, false, 0, 0, 0, 0, tui.Run, resume, proxyURL, proxyAPIKey, agentName)
 		},
 	}
+	command.Flags().StringVar(&prompt, "prompt", "", "Initial prompt message")
 	command.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
 	command.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
 	command.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
