@@ -109,7 +109,9 @@ func TestOutputBoxGlobalReasoningCollapsedSetting(t *testing.T) {
 func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(80, 12)
-	model.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question", "qwen3-coder", "llama-remote"); err != nil {
+		t.Fatal(err)
+	}
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking "})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "carefully"})
@@ -131,6 +133,9 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	}
 	if snapshot.Items[0].Kind != transcript.KindUserMessage || snapshot.Items[0].Text != "question" {
 		t.Fatalf("prompt item = %+v", snapshot.Items[0])
+	}
+	if snapshot.Items[0].Model != "qwen3-coder" || snapshot.Items[0].Provider != "llama-remote" {
+		t.Fatalf("prompt model/provider = %q/%q", snapshot.Items[0].Model, snapshot.Items[0].Provider)
 	}
 	if snapshot.Items[1].Kind != transcript.KindReasoning || snapshot.Items[1].Text != "thinking carefully" || snapshot.Items[1].State != transcript.StateSucceeded {
 		t.Fatalf("reasoning item = %+v", snapshot.Items[1])
@@ -156,9 +161,18 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 	}
 }
 
+func TestOutputBoxAppendUserMessageStoresModelAndProvider(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.AppendUserMessage("question", "model-a", "provider-a")
+	items := model.Transcript.Snapshot().Items
+	if len(items) != 1 || items[0].Text != "question" || items[0].Model != "model-a" || items[0].Provider != "provider-a" {
+		t.Fatalf("appended user message = %+v", items)
+	}
+}
+
 func TestOutputBoxAnimatesRunningToolWithDotSpinner(t *testing.T) {
 	model := NewOutputBoxModel()
-	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
@@ -178,7 +192,7 @@ func TestOutputBoxAnimatesRunningToolWithDotSpinner(t *testing.T) {
 
 func TestOutputBoxCoalescesLegacyStreamingChunks(t *testing.T) {
 	model := NewOutputBoxModel()
-	model.AppendUserMessage("question")
+	model.AppendUserMessage("question", "", "")
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "first "})
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "second"})
 
@@ -191,7 +205,7 @@ func TestOutputBoxCoalescesLegacyStreamingChunks(t *testing.T) {
 func TestConversationModelKeepsStreamingAssemblyAcrossOutputViews(t *testing.T) {
 	conversation := NewConversationModel()
 	firstView := NewOutputBoxModelWithConversation(conversation)
-	if err := firstView.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+	if err := firstView.AppendUserMessageForTurn("prompt", "turn-1", "question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	firstView.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
@@ -213,7 +227,7 @@ func TestConversationModelKeepsStreamingAssemblyAcrossOutputViews(t *testing.T) 
 func TestOutputBoxResizePreservesManualScrollItemAndRelativeRow(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(20, 5)
-	model.AppendUserMessage("question")
+	model.AppendUserMessage("question", "", "")
 	for index := 0; index < 4; index++ {
 		if err := model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: strings.Repeat("long transcript row ", 4)}); err != nil {
 			t.Fatal(err)
@@ -238,7 +252,7 @@ func TestOutputBoxResizePreservesManualScrollItemAndRelativeRow(t *testing.T) {
 
 func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	model := NewOutputBoxModel()
-	model.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.AppendUserMessageForTurn("prompt", "turn-1", "question", "", "")
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "private reasoning"})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateSucceeded})
@@ -302,7 +316,7 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(30, 8)
-	model.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long prompt ", 8))
+	model.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long prompt ", 8), "", "")
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -326,7 +340,7 @@ func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
 func TestOutputBoxSelectionScrollsSelectedItemIntoView(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(30, 5)
-	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	for index := 0; index < 6; index++ {
@@ -432,7 +446,7 @@ func TestOutputBoxPreservesReasoningANSIFormattingWhenScrolledPastBlockStart(t *
 
 	model := NewOutputBoxModel()
 	model.SetSize(20, 4)
-	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question"); err != nil {
+	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})

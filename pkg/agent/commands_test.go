@@ -900,7 +900,7 @@ func TestSessionRestoreInstallsAcquiredAggregateAndHoldsIdleBoundary(t *testing.
 		t.Fatalf("encode acquired history: %v", err)
 	}
 	partial := transcript.New()
-	if err := partial.AddUserMessage("saved-user", "saved-turn", "acquired prompt"); err != nil {
+	if err := partial.AddUserMessage("saved-user", "saved-turn", "acquired prompt", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := partial.StartGeneration("saved-turn", "saved-generation"); err != nil {

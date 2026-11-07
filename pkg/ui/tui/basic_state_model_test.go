@@ -175,10 +175,14 @@ func TestBasicStateModelWithRestoredConversationAcceptsNewTurn(t *testing.T) {
 
 	client := &testAgentClient{}
 	model.Agent = client
+	model.ModelID, model.ProviderName = "model-a", "provider-a"
 	updated, send := model.Update(component.InputSubmitMsg{Value: "A new question"})
 	model = updated.(BasicStateModel)
 	if send == nil {
 		t.Fatal("sending a new prompt returned no command")
+	}
+	if !strings.Contains(ansi.Strip(model.OutputBox.Content), "A new question") {
+		t.Fatalf("normal submitted prompt was not rendered before the agent command: %q", ansi.Strip(model.OutputBox.Content))
 	}
 	executeSessionRestoreTestCommand(send)
 	if len(client.requests) != 1 || client.requests[0].Content != "A new question" {
@@ -190,6 +194,9 @@ func TestBasicStateModelWithRestoredConversationAcceptsNewTurn(t *testing.T) {
 	}
 	if final.Items[2].Kind != transcript.KindUserMessage || final.Items[2].Text != "A new question" || string(final.Items[2].TurnID) == turnID {
 		t.Fatalf("new item does not start a fresh turn: %+v", final.Items[2])
+	}
+	if final.Items[2].Model != "model-a" || final.Items[2].Provider != "provider-a" {
+		t.Fatalf("new item model/provider = %q/%q", final.Items[2].Model, final.Items[2].Provider)
 	}
 	if _, err := uuid.Parse(string(final.Items[2].TurnID)); err != nil {
 		t.Fatalf("new turn ID %q is not a UUID: %v", final.Items[2].TurnID, err)
@@ -215,10 +222,15 @@ func TestFirstPromptTitleSummaryHoldsAndReleasesOriginalPrompt(t *testing.T) {
 	client := &testAgentClient{}
 	model := newBasicStateModelWithConversation(nil, nil, "")
 	model.Agent = client
+	model.ModelID, model.ProviderName = "qwen3-coder", "llama-remote"
 	updated, summarize := model.Update(component.InputSubmitMsg{Value: "A first question"})
 	model = updated.(BasicStateModel)
-	if summarize == nil || !model.Receiving || len(client.requests) != 0 || len(model.Conversation.Transcript.Snapshot().Items) != 0 {
-		t.Fatalf("first prompt was not held during title summary: receiving=%t requests=%d transcript=%+v", model.Receiving, len(client.requests), model.Conversation.Transcript.Snapshot())
+	items := model.Conversation.Transcript.Snapshot().Items
+	if summarize == nil || !model.Receiving || len(client.requests) != 0 || len(items) != 1 || items[0].Text != "A first question" {
+		t.Fatalf("first prompt was not visible during title summary: receiving=%t requests=%d transcript=%+v", model.Receiving, len(client.requests), items)
+	}
+	if items[0].Model != "qwen3-coder" || items[0].Provider != "llama-remote" || !strings.Contains(ansi.Strip(model.OutputBox.Content), "A first question") {
+		t.Fatalf("submitted prompt metadata/render missing before agent event: item=%+v content=%q", items[0], ansi.Strip(model.OutputBox.Content))
 	}
 
 	result := make(chan tea.Msg, 1)
@@ -238,6 +250,47 @@ func TestFirstPromptTitleSummaryHoldsAndReleasesOriginalPrompt(t *testing.T) {
 	}
 	if len(client.requests) != 1 || client.requests[0].Content != "A first question" {
 		t.Fatalf("released requests = %+v", client.requests)
+	}
+	if items = model.Conversation.Transcript.Snapshot().Items; len(items) != 1 || client.requests[0].TurnID != string(items[0].TurnID) {
+		t.Fatalf("title release duplicated or changed prompt turn: items=%+v request=%+v", items, client.requests[0])
+	}
+}
+
+func TestFirstPromptTitleSummaryReleasesIntoRestoredConversation(t *testing.T) {
+	SetTitleSummarizer(func(string) (string, error) { return "Restored session prompt", nil })
+	t.Cleanup(func() { SetTitleSummarizer(nil) })
+	client := &testAgentClient{}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	model.ModelID, model.ProviderName = "model-a", "provider-a"
+	updated, summarize := model.Update(component.InputSubmitMsg{Value: "first prompt"})
+	model = updated.(BasicStateModel)
+	originalConversation := model.Conversation
+	originalItems := originalConversation.Transcript.Snapshot().Items
+	if summarize == nil || len(originalItems) != 1 {
+		t.Fatalf("initial prompt was not appended before summary: command=%t items=%+v", summarize != nil, originalItems)
+	}
+
+	restoredConversation := component.NewConversationModel()
+	model.Conversation = restoredConversation
+	updated, send := model.Update(summarize())
+	model = updated.(BasicStateModel)
+	if send == nil {
+		t.Fatal("restored prompt release returned no agent command")
+	}
+	items := model.Conversation.Transcript.Snapshot().Items
+	if len(items) != 1 || items[0].Text != "first prompt" || items[0].Model != "model-a" || items[0].Provider != "provider-a" {
+		t.Fatalf("prompt did not land in restored conversation: %+v", items)
+	}
+	if items[0].TurnID == originalItems[0].TurnID {
+		t.Fatalf("restored prompt reused old turn ID %q", items[0].TurnID)
+	}
+	if got := originalConversation.Transcript.Snapshot().Items; len(got) != 1 {
+		t.Fatalf("original conversation prompt was duplicated: %+v", got)
+	}
+	_ = send()
+	if len(client.requests) != 1 || client.requests[0].TurnID != string(items[0].TurnID) {
+		t.Fatalf("restored prompt request = %+v, item = %+v", client.requests, items[0])
 	}
 }
 
@@ -356,7 +409,7 @@ func TestTitleSummaryRunsOnlyForFirstPromptOfFreshUntitledSession(t *testing.T) 
 		SetTitleSummarizer(func(string) (string, error) { calls++; return "unused", nil })
 		t.Cleanup(func() { SetTitleSummarizer(nil) })
 		conversation := component.NewConversationModel()
-		conversation.AppendUserMessage("previous prompt")
+		conversation.AppendUserMessage("previous prompt", "", "")
 		client := &testAgentClient{}
 		model := newBasicStateModelWithConversation(nil, conversation, "")
 		model.Agent = client
@@ -575,7 +628,7 @@ func TestBasicOutputMarginIsOutsideOutputMouseBounds(t *testing.T) {
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	model = updated.(BasicStateModel)
 	model.MouseMode = true
-	model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80))
+	model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80), "", "")
 	model.OutputBox.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "generation-1",
 		Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning,
@@ -707,7 +760,7 @@ func TestBasicStateMainPanelsHaveConditionalSidebarGutter(t *testing.T) {
 		assertMainSidebarGap(t, model.View(), mainWidth, width)
 
 		model.MouseMode = true
-		model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80))
+		model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80), "", "")
 		model.OutputBox.Viewport.SetYOffset(10)
 		before := model.OutputBox.Viewport.YOffset
 		updated, _ = model.Update(tea.MouseMsg{X: mainWidth, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
@@ -788,7 +841,7 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
 	primary := model.Conversation
-	primary.AppendUserMessage("primary transcript")
+	primary.AppendUserMessage("primary transcript", "", "")
 	model.Agent = nil // ctrl+b should navigate tabs rather than detach a foreground subagent.
 
 	updated, activityCommand := model.Update(agentEventMsg{event: &agent.Event{
@@ -970,7 +1023,7 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 	model.Receiving = true
 	model.ActiveTurnID = "turn-1"
 	model.TurnPhase = agent.TurnPhaseStreamingText
-	if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+	if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := model.Conversation.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted}); err != nil {
@@ -1077,7 +1130,7 @@ func TestAlternateViewTerminalOutcomes(t *testing.T) {
 			model.ActiveTurnID = "turn-1"
 			model.CancelRequested = true
 			model.TurnPhase = agent.TurnPhaseStreamingText
-			if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+			if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			alternate := alternateTestState{GlobalState: model.GlobalState}
@@ -1111,7 +1164,7 @@ func TestAlternateViewToolAssemblyAndSessionUpdates(t *testing.T) {
 	model := NewBasicStateModel()
 	model.Receiving = true
 	model.ActiveTurnID = "turn-1"
-	if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+	if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
@@ -1166,7 +1219,7 @@ func TestCancellationIntentSurvivesAlternateViewUntilActiveTurnEnds(t *testing.T
 			model.Receiving = true
 			model.ActiveTurnID = "turn-1"
 			model.TurnPhase = agent.TurnPhaseStreamingText
-			if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question"); err != nil {
+			if err := model.Conversation.AppendUserMessageForTurn("user-1", "turn-1", "question", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			if key.Type == tea.KeyEsc {
@@ -1215,7 +1268,7 @@ func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) 
 	model.SetInput("unrelated draft")
 	model.Receiving = true
 	model.ActiveTurnID = "busy-turn"
-	if err := model.Conversation.AppendUserMessageForTurn("user-busy", "busy-turn", "current question"); err != nil {
+	if err := model.Conversation.AppendUserMessageForTurn("user-busy", "busy-turn", "current question", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	initCommands := model.GlobalState.InitCommands()
@@ -1591,7 +1644,7 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	model = updated.(BasicStateModel)
 	model.SessionTitle = "Session title"
 	model.syncSessionTitle()
-	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", "question")
+	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", "question", "", "")
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
 	model.OutputBox.AppendEvent(&agent.Event{
@@ -1702,7 +1755,7 @@ func TestBasicStateModelMouseWheelScrollsOutput(t *testing.T) {
 	model := NewBasicStateModel()
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	model.OutputBox.AppendUserMessage(strings.Repeat("scroll line\n", 40))
+	model.OutputBox.AppendUserMessage(strings.Repeat("scroll line\n", 40), "", "")
 	model.MouseMode = true
 	model.Sidebar.MouseMode = true
 	before := model.OutputBox.Viewport.YOffset
@@ -1723,7 +1776,7 @@ func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
 	model := NewBasicStateModel()
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long transcript ", 300))
+	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long transcript ", 300), "", "")
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "inspect this item"})
 	model.MouseMode = true
@@ -1834,7 +1887,7 @@ func TestOutputFocusEnterDoesNotSubmitPrompt(t *testing.T) {
 	model.Agent = client
 	model.Focus = FocusOutputBox
 	model.OutputBox.Focused = true
-	model.OutputBox.AppendUserMessage("existing transcript")
+	model.OutputBox.AppendUserMessage("existing transcript", "", "")
 	before := model.OutputBox.Transcript.Snapshot()
 
 	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -1853,7 +1906,7 @@ func TestBasicStateModelCompactCommandRoutesWithoutChangingTurnState(t *testing.
 	model.Agent = client
 	model.Receiving = true
 	model.ActiveTurnID = "active-turn"
-	model.OutputBox.AppendUserMessage("previous prompt")
+	model.OutputBox.AppendUserMessage("previous prompt", "", "")
 	priorItems := model.OutputBox.Transcript.Snapshot().Items
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: " /compact "})
 	model = updated.(BasicStateModel)
@@ -2735,7 +2788,7 @@ func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestor
 		t.Fatalf("encode target history: %v", err)
 	}
 	targetConversation := component.NewConversationModel()
-	if err := targetConversation.AppendUserMessageForTurn("saved-user", "saved-turn", "saved user prompt"); err != nil {
+	if err := targetConversation.AppendUserMessageForTurn("saved-user", "saved-turn", "saved user prompt", "", ""); err != nil {
 		t.Fatalf("create target transcript: %v", err)
 	}
 	transcriptData, err := json.Marshal(targetConversation.Transcript.Snapshot())
@@ -3031,7 +3084,7 @@ func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
 			if err := client.RestoreHistory(history); err != nil {
 				t.Fatal(err)
 			}
-			if err := global.Conversation.AppendUserMessageForTurn("user", "turn", "prompt"); err != nil {
+			if err := global.Conversation.AppendUserMessageForTurn("user", "turn", "prompt", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			model := global.Conversation.Transcript
@@ -3177,7 +3230,7 @@ func TestSessionShutdownUsesFinalCoordinatorAfterSwitch(t *testing.T) {
 			if global.Session.ID() != target.ID {
 				t.Fatal("switch did not install target coordinator")
 			}
-			if err := global.Conversation.AppendUserMessageForTurn("fresh-user", "fresh-turn", "after switch"); err != nil {
+			if err := global.Conversation.AppendUserMessageForTurn("fresh-user", "fresh-turn", "after switch", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			savedHistory, err := client.EncodeHistory()
@@ -3280,7 +3333,7 @@ func TestSessionCrashRecoveryWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := model.Conversation.AppendUserMessageForTurn("crash-user", "crash-turn", "original crash prompt"); err != nil {
+	if err := model.Conversation.AppendUserMessageForTurn("crash-user", "crash-turn", "original crash prompt", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	model.ActiveTurnID, model.Receiving = "crash-turn", true

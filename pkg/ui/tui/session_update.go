@@ -34,6 +34,8 @@ type sessionRuntime struct {
 	persistenceSession       *SessionCoordinator
 	pendingTitleContent      string
 	pendingTitlePrompt       string
+	pendingTitleTurnID       string
+	pendingTitleConversation *component.ConversationModel
 	titleInFlight            bool
 	titleResolved            bool
 	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
@@ -281,8 +283,11 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			return effect
 		}
 		content, prompt := runtime.pendingTitleContent, runtime.pendingTitlePrompt
+		turnID, conversation := runtime.pendingTitleTurnID, runtime.pendingTitleConversation
 		runtime.pendingTitleContent = ""
 		runtime.pendingTitlePrompt = ""
+		runtime.pendingTitleTurnID = ""
+		runtime.pendingTitleConversation = nil
 		runtime.titleInFlight = false
 		g.Receiving = false
 		g.CancelRequested = false
@@ -294,13 +299,27 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			title = fallbackSessionTitle(prompt)
 		}
 		g.setSessionTitle(title)
-		// Release without the original clearPromptDraft: the input box no
-		// longer holds the held content, and the user may have typed a new
-		// draft during the pre-phase.
-		submission := g.submitPrompt(content, false)
-		effect.Command = submission.Command
-		effect.RefreshConversation = submission.Refresh
-		effect.ClearPromptDraft = submission.ClearPromptDraft
+		if g.Conversation != conversation {
+			// A session restore can replace the conversation while title
+			// summarization is pending. Preserve the existing behavior by
+			// releasing the original prompt into the newly active conversation.
+			submission := g.submitPrompt(content, false)
+			effect.Command = submission.Command
+			effect.RefreshConversation = submission.Refresh
+			effect.ClearPromptDraft = submission.ClearPromptDraft
+			return effect
+		}
+
+		g.ActiveTurnID = turnID
+		g.Receiving = true
+		g.CancelRequested = false
+		g.TurnPhase = agent.TurnPhaseConnecting
+		g.clearSessionErrorIfRecoverable()
+		g.LatestToken = ""
+		effect.Command = sendAgentRequest(g.Agent, &agent.Request{Content: prompt, TurnID: turnID})
+		if g.Database != nil {
+			effect.Command = tea.Batch(effect.Command, recordPrompt(g.Database, content))
+		}
 	case tuiSettingsLoadMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -636,10 +655,17 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	}
 	g.ensureConversation()
 	runtime := g.ensureRuntime()
+	turnID := uuid.NewString()
+	if err := g.Conversation.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text, g.ModelID, g.ProviderName); err != nil {
+		g.Conversation.AppendError(err)
+		return promptSubmission{Attempted: true, Refresh: true}
+	}
 	if runtime.titleEligible && !runtime.titleResolved && !runtime.titleInFlight {
 		if summarizer := configuredTitleSummarizer(); summarizer != nil {
 			runtime.pendingTitleContent = content
 			runtime.pendingTitlePrompt = parsed.Text
+			runtime.pendingTitleTurnID = turnID
+			runtime.pendingTitleConversation = g.Conversation
 			runtime.titleInFlight = true
 			if clearPromptDraft {
 				g.PromptDraft = ""
@@ -649,6 +675,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 			g.TurnPhase = agent.TurnPhaseConnecting
 			return promptSubmission{
 				Command:          summarizeSessionTitle(summarizer, parsed.Text),
+				Refresh:          true,
 				ClearPromptDraft: clearPromptDraft,
 				Attempted:        true,
 			}
@@ -656,11 +683,6 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		g.setSessionTitle(fallbackSessionTitle(parsed.Text))
 	}
 
-	turnID := uuid.NewString()
-	if err := g.Conversation.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text); err != nil {
-		g.Conversation.AppendError(err)
-		return promptSubmission{Attempted: true, Refresh: true}
-	}
 	g.ActiveTurnID = turnID
 	g.Receiving = true
 	g.CancelRequested = false

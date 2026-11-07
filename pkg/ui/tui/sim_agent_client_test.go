@@ -85,7 +85,7 @@ func TestSimAgentClientEmitsToolBetweenParagraphs(t *testing.T) {
 	}
 
 	conversation := component.NewConversationModel()
-	if err := conversation.AppendUserMessageForTurn("user:tool-turn", "tool-turn", "show simulation tools"); err != nil {
+	if err := conversation.AppendUserMessageForTurn("user:tool-turn", "tool-turn", "show simulation tools", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	modelState := receiveSimEvent(t, events)
@@ -839,7 +839,7 @@ func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	model.resize(model.ViewWidth, model.ViewHeight)
 	model.ActiveTurnID = "view-turn"
 	model.Receiving = true
-	if err := model.Conversation.AppendUserMessageForTurn("user:view-turn", "view-turn", "prompt"); err != nil {
+	if err := model.Conversation.AppendUserMessageForTurn("user:view-turn", "view-turn", "prompt", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Send(&agent.Request{TurnID: "view-turn"}); err != nil {
@@ -897,8 +897,8 @@ func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	}
 	updated, _ = full.Update(tea.WindowSizeMsg{Width: 10, Height: 4})
 	full = updated.(FullScreenOutputStateModel)
-	if full.OutputBox.Viewport.YOffset != 0 {
-		t.Fatalf("resize moved the paused logical anchor to offset %d", full.OutputBox.Viewport.YOffset)
+	if full.OutputBox.Viewport.YOffset != 1 {
+		t.Fatalf("resize moved the paused logical anchor to offset %d, want the one-row transcript margin", full.OutputBox.Viewport.YOffset)
 	}
 	for row, line := range strings.Split(ansi.Strip(full.View()), "\n") {
 		if width := ansi.StringWidth(line); width > 10 {

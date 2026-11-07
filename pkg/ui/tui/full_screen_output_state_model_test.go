@@ -37,9 +37,9 @@ func TestFullScreenCtrlPPersistsTokenPeekSetting(t *testing.T) {
 
 func TestFullScreenOutputSwitchesSubagentConversations(t *testing.T) {
 	primary := component.NewConversationModel()
-	primary.AppendUserMessage("primary transcript")
+	primary.AppendUserMessage("primary transcript", "", "")
 	childConversation := component.NewConversationModel()
-	childConversation.AppendUserMessage("child transcript")
+	childConversation.AppendUserMessage("child transcript", "", "")
 	global := GlobalState{
 		Conversation: primary,
 		Subagents: []*SubagentTabState{{
@@ -70,7 +70,7 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 	model.ViewWidth = 80
 	model.ViewHeight = 5
 	model.SetInput("unsent draft")
-	model.OutputBox.AppendUserMessage(strings.Repeat("copyable output ", 8))
+	model.OutputBox.AppendUserMessage(strings.Repeat("copyable output ", 8), "", "")
 	model.resize(model.ViewWidth, model.ViewHeight)
 
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
@@ -111,7 +111,7 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 	model.ViewWidth = 80
 	model.ViewHeight = 4
 	for index := 0; index < 8; index++ {
-		model.OutputBox.AppendUserMessage(strings.Repeat("output ", 20))
+		model.OutputBox.AppendUserMessage(strings.Repeat("output ", 20), "", "")
 	}
 	model.resize(model.ViewWidth, model.ViewHeight)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
@@ -310,7 +310,7 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 	model.ViewHeight = 14
 	model.Receiving = true
 	model.TurnPhase = agent.TurnPhaseStreamingText
-	model.OutputBox.AppendUserMessage(strings.Repeat("transcript line ", 16))
+	model.OutputBox.AppendUserMessage(strings.Repeat("transcript line ", 16), "", "")
 	model.resize(model.ViewWidth, model.ViewHeight)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 
@@ -469,7 +469,7 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 	})
 	model.resize(model.ViewWidth, model.ViewHeight)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-	if got := ansi.Strip(full.OutputBox.Content); !strings.HasPrefix(got, "▎ Thinking: \n▎ first thinking row") {
+	if got := ansi.Strip(full.OutputBox.Content); !strings.HasPrefix(got, "\n▎ Thinking: \n▎ first thinking row") {
 		t.Fatalf("full-screen reasoning label is not on its own row: %q", got)
 	}
 	full.OutputBox.Viewport.SetYOffset(2)

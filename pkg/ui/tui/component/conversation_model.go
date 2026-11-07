@@ -108,15 +108,15 @@ func (m *ConversationModel) BeginTurn(turnID string) error {
 	return nil
 }
 
-func (m *ConversationModel) AppendUserMessage(text string) {
+func (m *ConversationModel) AppendUserMessage(text, model, provider string) {
 	turnID := m.newID("turn")
-	if err := m.AppendUserMessageForTurn(m.newID("user"), turnID, text); err != nil {
+	if err := m.AppendUserMessageForTurn(m.newID("user"), turnID, text, model, provider); err != nil {
 		m.AppendError(err)
 	}
 }
 
-func (m *ConversationModel) AppendUserMessageForTurn(itemID, turnID, text string) error {
-	if err := m.Transcript.AddUserMessage(transcript.ItemID(itemID), transcript.TurnID(turnID), text); err != nil {
+func (m *ConversationModel) AppendUserMessageForTurn(itemID, turnID, text, model, provider string) error {
+	if err := m.Transcript.AddUserMessage(transcript.ItemID(itemID), transcript.TurnID(turnID), text, model, provider); err != nil {
 		return err
 	}
 	m.turns[turnID] = true
