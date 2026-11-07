@@ -85,14 +85,25 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 		if !cached || entry.key != key {
 			text, visible := renderTranscriptItem(item, expanded, collapsed, runner)
 			if visible {
-				if selected {
-					text = "* " + text
-				}
 				edgeColor := transcriptEdgeColor(item)
 				hasEdge := edgeColor != "" && width >= 3
 				wrapWidth := width
 				if hasEdge {
 					wrapWidth = width - 2
+				}
+				if item.Kind == transcript.KindAssistantText {
+					text = markdownToANSI(text, wrapWidth, lipgloss.NewStyle())
+				} else if item.Kind == transcript.KindReasoning {
+					baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+					if collapsed {
+						text = baseStyle.Render(text)
+					} else {
+						text = markdownToANSI(text, wrapWidth, baseStyle)
+					}
+					text = "\x1b[37mThinking: \x1b[0m\n" + text
+				}
+				if selected {
+					text = "* " + text
 				}
 				wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 				if hasEdge {
@@ -172,9 +183,9 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 			return "", false
 		}
 		if collapsed {
-			text = "[collapsed]"
+			return "[collapsed]", true
 		}
-		return "\x1b[37mThinking: \x1b[0m\x1b[38;5;245m" + text + "\x1b[0m", true
+		return text, true
 	case transcript.KindToolInvocation:
 		if item.Tool == nil {
 			return "", false
