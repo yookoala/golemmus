@@ -80,28 +80,28 @@ func TestOutputBoxGlobalReasoningCollapsedSetting(t *testing.T) {
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "detailed chain of thought"})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateSucceeded})
 
-	if !strings.Contains(ansi.Strip(model.Content), "Thinking: detailed chain of thought") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "detailed chain of thought") {
 		t.Fatalf("expected expanded reasoning by default, got %q", ansi.Strip(model.Content))
 	}
 
 	model.SetReasoningCollapsed(true)
-	if !strings.Contains(ansi.Strip(model.Content), "Thinking: [collapsed]") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {
 		t.Fatalf("expected collapsed reasoning after SetReasoningCollapsed(true), got %q", ansi.Strip(model.Content))
 	}
 
 	model.SelectedItemID = string(model.Transcript.Snapshot().Items[0].ID)
 	model.toggleSelectedItem()
-	if !strings.Contains(ansi.Strip(model.Content), "Thinking: detailed chain of thought") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "detailed chain of thought") {
 		t.Fatalf("expected selected reasoning to toggle open under global collapse, got %q", ansi.Strip(model.Content))
 	}
 
 	model.SetReasoningCollapsed(true)
-	if !strings.Contains(ansi.Strip(model.Content), "Thinking: [collapsed]") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {
 		t.Fatalf("expected global setting to clear per-item overrides, got %q", ansi.Strip(model.Content))
 	}
 
 	model.SetReasoningCollapsed(false)
-	if !strings.Contains(ansi.Strip(model.Content), "Thinking: detailed chain of thought") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "detailed chain of thought") {
 		t.Fatalf("expected re-expanded reasoning after SetReasoningCollapsed(false), got %q", ansi.Strip(model.Content))
 	}
 }
@@ -143,10 +143,13 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"question", "Thinking: thinking carefully", "answer", `✅  Read file "a.txt"`} {
+	for _, expected := range []string{"question", "Thinking:", "thinking carefully", "answer", `✅  Read file "a.txt"`} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
+	}
+	if !hasAdjacentOutputLines(visible, "Thinking:", "thinking carefully") {
+		t.Fatalf("reasoning label is not on its own row: %q", visible)
 	}
 	if strings.Contains(visible, "file contents") || strings.Contains(visible, `{"path":"a.txt"}`) {
 		t.Fatalf("tool payload should remain structured and not be rendered as raw text: %q", visible)
@@ -255,11 +258,11 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if model.SelectedItemID != reasoningID {
 		t.Fatalf("first selection = %q, want reasoning item %q", model.SelectedItemID, reasoningID)
 	}
-	if !strings.Contains(ansi.Strip(model.Content), "* Thinking: private reasoning") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "* Thinking:", "private reasoning") {
 		t.Fatalf("selected reasoning is not visibly marked: %q", ansi.Strip(model.Content))
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !strings.Contains(ansi.Strip(model.Content), "Thinking: [collapsed]") {
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {
 		t.Fatalf("reasoning did not collapse: %q", ansi.Strip(model.Content))
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -463,4 +466,14 @@ func TestOutputBoxPreservesReasoningANSIFormattingWhenScrolledPastBlockStart(t *
 	if strings.Count(panelView, "\x1b[38;5;245m") < len(viewportLines) {
 		t.Fatalf("expected OutputBox.View() to preserve grey SGR on every visible scrolled line, got %q", panelView)
 	}
+}
+
+func hasAdjacentOutputLines(content, first, second string) bool {
+	lines := strings.Split(content, "\n")
+	for index := 0; index+1 < len(lines); index++ {
+		if strings.Contains(lines[index], first) && strings.Contains(lines[index+1], second) {
+			return true
+		}
+	}
+	return false
 }

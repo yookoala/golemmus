@@ -51,7 +51,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	want := "▎ question\n\n▎ Thinking: thinking\n\nanswer\n\n▎ ✅  Read file \"a\"\n\n[Conversation compacted]"
+	want := "▎ question\n\n▎ Thinking: \n▎ thinking\n\nanswer\n\n▎ ✅  Read file \"a\"\n\n[Conversation compacted]"
 	if visible != want {
 		t.Fatalf("rendered text = %q, want %q", visible, want)
 	}
@@ -60,6 +60,235 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 	}
 	if strings.Contains(rendered.Content, "file contents") {
 		t.Fatalf("stage-3 tool result should not yet be displayed: %q", rendered.Content)
+	}
+}
+
+func TestRenderTranscriptRendersAssistantMarkdown(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("answer", "turn-1", "generation-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("answer", "plain **bold** *italic* `code`\n---\n```go\nx := 1\n```"); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderTranscript(model.Snapshot(), 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible := ansi.Strip(rendered.Content)
+	for _, expected := range []string{"plain bold italic code", strings.Repeat("─", 40), "┌─ go", "│ x := 1", "└"} {
+		if !strings.Contains(visible, expected) {
+			t.Errorf("rendered markdown missing %q in %q", expected, visible)
+		}
+	}
+	for _, expected := range []string{"\x1b[1;38;2;251;146;60m", "38;2;103;232;249", "38;2;251;191;36", "38;2;51;65;85"} {
+		if !strings.Contains(rendered.Content, expected) {
+			t.Errorf("rendered markdown missing ANSI style %q in %q", expected, rendered.Content)
+		}
+	}
+}
+
+func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndSelectionPrefix(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	reasoning := renderMarkdownTranscriptItem(t, transcript.KindReasoning, "plain **bold** tail", 80, true, false)
+	visible := ansi.Strip(reasoning.Content)
+	if !strings.Contains(visible, "▎ * Thinking: \n▎ plain bold tail") {
+		t.Fatalf("selected reasoning = %q", visible)
+	}
+	if !strings.Contains(reasoning.Content, "\x1b[38;5;245mplain ") || !strings.Contains(reasoning.Content, "\x1b[38;5;245m tail\x1b[0m") {
+		t.Fatalf("unstyled reasoning text lost dim grey around bold segment: %q", reasoning.Content)
+	}
+	if !strings.Contains(reasoning.Content, "\x1b[1;38;2;251;146;60m") {
+		t.Fatalf("reasoning bold segment missing bold orange style: %q", reasoning.Content)
+	}
+
+	selected := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "*italic*", 80, true, false)
+	if got := ansi.Strip(selected.Content); !strings.Contains(got, "* italic") {
+		t.Fatalf("selection prefix was parsed as markdown: %q", got)
+	}
+
+	collapsed := renderMarkdownTranscriptItem(t, transcript.KindReasoning, "**hidden**", 80, false, true)
+	if got := ansi.Strip(collapsed.Content); !strings.Contains(got, "Thinking: \n") || !strings.Contains(got, "[collapsed]") || strings.Contains(got, "hidden") {
+		t.Fatalf("collapsed reasoning was markdown-rendered: %q", got)
+	}
+}
+
+func TestRenderTranscriptReasoningLabelPrecedesBlockAndRulerRows(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	for _, test := range []struct {
+		name string
+		text string
+		body string
+	}{
+		{name: "fence-start", text: "```go\nx := 1\n```", body: "┌─ go"},
+		{name: "ruler-start", text: "---", body: strings.Repeat("─", 14)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rendered := renderMarkdownTranscriptItem(t, transcript.KindReasoning, test.text, 16, false, false)
+			lines := strings.Split(ansi.Strip(rendered.Content), "\n")
+			if len(lines) == 0 || lines[0] != "▎ Thinking: " {
+				t.Fatalf("reasoning label row = %q, want its own row", lines)
+			}
+			if len(lines) < 2 || !strings.HasPrefix(lines[1], "▎ "+test.body) {
+				t.Fatalf("markdown did not start intact below the label: %q", lines)
+			}
+			for row, line := range strings.Split(rendered.Content, "\n") {
+				if width := ansi.StringWidth(line); width > 16 {
+					t.Errorf("reasoning row %d width = %d, want <=16: %q", row, width, line)
+				}
+			}
+			if width := ansi.StringWidth(lines[1]); width != 16 {
+				t.Errorf("first markdown row width = %d, want 16: %q", width, lines[1])
+			}
+			if test.name == "fence-start" && !strings.HasSuffix(lines[1], "┐") {
+				t.Errorf("top border did not remain on one intact row: %q", lines[1])
+			}
+		})
+	}
+}
+
+func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	for _, kind := range []transcript.Kind{transcript.KindAssistantText, transcript.KindReasoning} {
+		t.Run(string(kind), func(t *testing.T) {
+			rendered := renderMarkdownTranscriptItem(t, kind, "okay\n```go\nx := 1\n```\n---", 24, false, false)
+			span := rendered.ItemRows["markdown"]
+			lines := strings.Split(rendered.Content, "\n")
+			wantRows := 5
+			if kind == transcript.KindReasoning {
+				wantRows++
+			}
+			if span.End-span.Start != wantRows {
+				t.Fatalf("markdown rows = %+v, want %d rows (prose + box + ruler + label)", span, wantRows)
+			}
+			edge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render("▎") + " "
+			if kind == transcript.KindAssistantText {
+				edge = ""
+			}
+			for row := span.Start; row < span.End; row++ {
+				if edge != "" && !strings.HasPrefix(lines[row], edge) {
+					t.Errorf("row %d lacks reasoning edge: %q", row-span.Start, lines[row])
+				}
+			}
+		})
+	}
+
+	setTranscriptTestColorProfile(t, termenv.Ascii)
+	ascii := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\nx := 1\n```\n---", 12, false, false)
+	if got := ansi.Strip(ascii.Content); !strings.Contains(got, "+- go") || !strings.Contains(got, "| x := 1") || !strings.Contains(got, strings.Repeat("-", 12)) {
+		t.Fatalf("ASCII markdown fallback = %q", got)
+	}
+	if strings.Contains(ascii.Content, "\x1b[") || strings.Contains(ascii.Content, "┌") || strings.Contains(ascii.Content, "─") {
+		t.Fatalf("ASCII markdown fallback retained styled/drawing output: %q", ascii.Content)
+	}
+
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	narrow := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```\nabcdef\n```", 3, false, false)
+	if got := ansi.Strip(narrow.Content); got != "abc\ndef" {
+		t.Fatalf("narrow code block = %q, want wrapped plain code", got)
+	}
+}
+
+func TestRenderTranscriptMarkdownUnclosedMarkersAndFences(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	inline := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "unclosed **bold *italic `code", 80, false, false)
+	if got := ansi.Strip(inline.Content); got != "unclosed **bold *italic `code" {
+		t.Fatalf("unclosed inline markers changed: %q", got)
+	}
+	if strings.Contains(inline.Content, "\x1b[") {
+		t.Fatalf("unclosed inline markers were styled: %q", inline.Content)
+	}
+
+	block := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\n**not markdown**", 20, false, false)
+	visible := ansi.Strip(block.Content)
+	for _, expected := range []string{"┌─ go", "│ **not markdown** │", "└"} {
+		if !strings.Contains(visible, expected) {
+			t.Errorf("unclosed code block missing %q in %q", expected, visible)
+		}
+	}
+	if strings.Contains(block.Content, "\x1b[1m") {
+		t.Fatalf("inline styles were applied inside code block: %q", block.Content)
+	}
+}
+
+func TestRenderTranscriptDoesNotMarkdownRenderUserMessages(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "**literal** --- ```go"); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := RenderTranscript(model.Snapshot(), 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stripTranscriptEdges(rendered.Content), "**literal** --- ```go"; got != want {
+		t.Fatalf("user markdown-ish text = %q, want unchanged %q", got, want)
+	}
+}
+
+func TestRenderTranscriptMarkdownCacheRefreshesStreamingRows(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	snapshot := markdownTranscriptSnapshot(transcript.KindAssistantText, "```go\nx")
+	cache := &transcriptRenderCache{}
+	render := func() RenderedTranscript {
+		t.Helper()
+		result, err := renderTranscriptWithCache(snapshot, 20, "", nil, nil, cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := render()
+	if got, want := first.ItemRows["markdown"].End-first.ItemRows["markdown"].Start, 3; got != want {
+		t.Fatalf("streaming block rows = %d, want %d", got, want)
+	}
+	snapshot.Items[0].Text = "```go\nx\ny"
+	partial := render()
+	if got, want := partial.ItemRows["markdown"].End-partial.ItemRows["markdown"].Start, 4; got != want {
+		t.Fatalf("streaming block rows = %d, want %d", got, want)
+	}
+	if !strings.Contains(ansi.Strip(partial.Content), "│ y ") || !strings.Contains(ansi.Strip(partial.Content), "└") {
+		t.Fatalf("streaming block was not kept boxed: %q", partial.Content)
+	}
+	snapshot.Items[0].Text += "\n```"
+	closed := render()
+	if closed.Content != partial.Content {
+		t.Fatalf("closing streaming fence changed rendered block:\npartial: %q\nclosed:  %q", partial.Content, closed.Content)
+	}
+}
+
+func renderMarkdownTranscriptItem(t *testing.T, kind transcript.Kind, text string, width int, selected, collapsed bool) RenderedTranscript {
+	t.Helper()
+	snapshot := markdownTranscriptSnapshot(kind, text)
+	selectedID := ""
+	if selected {
+		selectedID = "markdown"
+	}
+	collapsedItems := map[string]bool(nil)
+	if collapsed {
+		collapsedItems = map[string]bool{"markdown": true}
+	}
+	rendered, err := renderTranscriptWithState(snapshot, width, selectedID, nil, collapsedItems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rendered
+}
+
+func markdownTranscriptSnapshot(kind transcript.Kind, text string) transcript.Snapshot {
+	return transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-1", State: transcript.StateRunning}},
+		Generations: []transcript.Generation{{ID: "generation-1", TurnID: "turn-1", State: transcript.StateRunning}},
+		Items:       []transcript.Item{{ID: "markdown", TurnID: "turn-1", GenerationID: "generation-1", Kind: kind, State: transcript.StateStreaming, Text: text}},
 	}
 }
 
@@ -335,11 +564,16 @@ func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing
 	if !strings.HasPrefix(userLine, userEdge) {
 		t.Fatalf("user line lacks focused-input edge: %q", userLine)
 	}
-	if !strings.HasPrefix(reasoningLine, reasoningEdge) || !strings.Contains(ansi.Strip(reasoningLine), "Thinking: [collapsed]") {
+	if !strings.HasPrefix(reasoningLine, reasoningEdge) || !strings.Contains(ansi.Strip(reasoningLine), "Thinking:") {
 		t.Fatalf("collapsed reasoning line lacks dark edge or label: %q", reasoningLine)
 	}
-	if span := rendered.ItemRows["reasoning"]; span.End-span.Start != 1 {
-		t.Fatalf("collapsed reasoning span = %+v, want one row", span)
+	if span := rendered.ItemRows["reasoning"]; span.End-span.Start != 2 {
+		t.Fatalf("collapsed reasoning span = %+v, want label and collapsed rows", span)
+	} else {
+		collapsedLine := lines[span.Start+1]
+		if !strings.HasPrefix(collapsedLine, reasoningEdge) || !strings.Contains(ansi.Strip(collapsedLine), "[collapsed]") {
+			t.Fatalf("collapsed reasoning content row lacks dark edge or text: %q", collapsedLine)
+		}
 	}
 	for _, id := range []string{"answer", "notice"} {
 		span := rendered.ItemRows[id]
