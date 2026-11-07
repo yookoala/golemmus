@@ -41,6 +41,8 @@ type Item struct {
 	Kind         Kind            `json:"kind"`
 	State        State           `json:"state"`
 	Text         string          `json:"text,omitempty"`
+	Model        string          `json:"model,omitempty"`
+	Provider     string          `json:"provider,omitempty"`
 	Tool         *ToolInvocation `json:"tool,omitempty"`
 }
 
@@ -105,14 +107,14 @@ func (t *Transcript) publishMutation() {
 	}
 }
 
-func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text string) error {
+func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text, model, provider string) error {
 	if err := t.validateNewIDs(itemID, turnID); err != nil {
 		return err
 	}
 	if err := t.StartTurn(turnID); err != nil {
 		return err
 	}
-	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text})
+	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider})
 	t.publishMutation()
 	return nil
 }

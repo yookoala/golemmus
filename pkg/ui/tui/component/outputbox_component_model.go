@@ -100,13 +100,13 @@ func (m *OutputBoxCompModel) BeginTurn(turnID string) error {
 	return err
 }
 
-func (m *OutputBoxCompModel) AppendUserMessage(text string) {
-	m.Conversation.AppendUserMessage(text)
+func (m *OutputBoxCompModel) AppendUserMessage(text, model, provider string) {
+	m.Conversation.AppendUserMessage(text, model, provider)
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
-func (m *OutputBoxCompModel) AppendUserMessageForTurn(itemID, turnID, text string) error {
-	err := m.Conversation.AppendUserMessageForTurn(itemID, turnID, text)
+func (m *OutputBoxCompModel) AppendUserMessageForTurn(itemID, turnID, text, model, provider string) error {
+	err := m.Conversation.AppendUserMessageForTurn(itemID, turnID, text, model, provider)
 	if err == nil {
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}

@@ -19,7 +19,7 @@ func TestTranscriptPublishesIndependentMutationSnapshots(t *testing.T) {
 		}
 	})()
 	for _, mutate := range []func() error{
-		func() error { return model.AddUserMessage("user", "turn", "prompt") },
+		func() error { return model.AddUserMessage("user", "turn", "prompt", "", "") },
 		func() error { return model.StartGeneration("turn", "generation") },
 		func() error { return model.StartTextRun("text", "turn", "generation", KindAssistantText) },
 		func() error { return model.AppendText("text", "partial text") },
@@ -58,7 +58,7 @@ func TestTranscriptPublishesIndependentMutationSnapshots(t *testing.T) {
 
 func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt", "turn-1", "  prompt\n世界  "); err != nil {
+	if err := transcript.AddUserMessage("prompt", "turn-1", "  prompt\n世界  ", "qwen3-coder", "llama-remote"); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
@@ -89,6 +89,9 @@ func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
 	if items[0].Kind != KindUserMessage || items[0].Text != "  prompt\n世界  " {
 		t.Fatalf("prompt was changed: %+v", items[0])
 	}
+	if items[0].Model != "qwen3-coder" || items[0].Provider != "llama-remote" {
+		t.Fatalf("user message model/provider = %q/%q", items[0].Model, items[0].Provider)
+	}
 	if items[1].Kind != KindReasoning || items[1].Text != " thinking\n" || items[1].State != StateSucceeded {
 		t.Fatalf("reasoning item = %+v", items[1])
 	}
@@ -97,9 +100,39 @@ func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
 	}
 }
 
+func TestUserMessageModelProviderJSONIsOptional(t *testing.T) {
+	var oldItem Item
+	if err := json.Unmarshal([]byte(`{"id":"user","turn_id":"turn","kind":"user_message","state":"succeeded","text":"prompt"}`), &oldItem); err != nil {
+		t.Fatal(err)
+	}
+	if oldItem.Model != "" || oldItem.Provider != "" {
+		t.Fatalf("old item model/provider = %q/%q, want empty", oldItem.Model, oldItem.Provider)
+	}
+
+	encoded, err := json.Marshal(Item{ID: "user", TurnID: "turn", Kind: KindUserMessage, State: StateSucceeded, Text: "prompt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"id":"user","turn_id":"turn","kind":"user_message","state":"succeeded","text":"prompt"}` {
+		t.Fatalf("empty model/provider JSON = %s", encoded)
+	}
+
+	encoded, err = json.Marshal(Item{ID: "user", TurnID: "turn", Kind: KindUserMessage, State: StateSucceeded, Text: "prompt", Model: "qwen3-coder", Provider: "llama-remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored Item
+	if err := json.Unmarshal(encoded, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Model != "qwen3-coder" || stored.Provider != "llama-remote" {
+		t.Fatalf("stored model/provider = %q/%q", stored.Model, stored.Provider)
+	}
+}
+
 func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt-turn-1", "turn-1", "turn-1"); err != nil {
+	if err := transcript.AddUserMessage("prompt-turn-1", "turn-1", "turn-1", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, generationID := range []GenerationID{"generation-1", "generation-2"} {
@@ -117,7 +150,7 @@ func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := transcript.AddUserMessage("prompt-turn-2", "turn-2", "turn-2"); err != nil {
+	if err := transcript.AddUserMessage("prompt-turn-2", "turn-2", "turn-2", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-2", "generation-1"); err == nil {
@@ -141,7 +174,7 @@ func TestTranscriptScopesGenerationsAndToolCallsToTurn(t *testing.T) {
 
 func TestStartToolAllowsOmittedIntentForCompatibility(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
@@ -157,7 +190,7 @@ func TestStartToolAllowsOmittedIntentForCompatibility(t *testing.T) {
 
 func TestTranscriptRejectsOverlappingGenerationsWithoutMutation(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
@@ -182,7 +215,7 @@ func TestSnapshotAllowsIDsContainingSeparators(t *testing.T) {
 		{turnID: "a\x00b", generationID: "c", itemID: "tool-1"},
 		{turnID: "a", generationID: "b\x00c", itemID: "tool-2"},
 	} {
-		if err := transcript.AddUserMessage(ItemID("prompt-"+string(item.turnID)), item.turnID, "request"); err != nil {
+		if err := transcript.AddUserMessage(ItemID("prompt-"+string(item.turnID)), item.turnID, "request", "", ""); err != nil {
 			t.Fatal(err)
 		}
 		if err := transcript.StartGeneration(item.turnID, item.generationID); err != nil {
@@ -204,7 +237,7 @@ func TestFinishTurnSettlesOpenItemsWithoutInventingSuccess(t *testing.T) {
 	for _, outcome := range []State{StateFailed, StateCanceled, StateIncomplete} {
 		t.Run(string(outcome), func(t *testing.T) {
 			transcript := New()
-			if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+			if err := transcript.AddUserMessage("prompt", "turn-1", "request", "", ""); err != nil {
 				t.Fatal(err)
 			}
 			if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
@@ -236,7 +269,7 @@ func TestFinishTurnSettlesOpenItemsWithoutInventingSuccess(t *testing.T) {
 
 func TestSuccessfulTurnMarksOpenToolsIncomplete(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
@@ -266,7 +299,7 @@ func TestSuccessfulTurnMarksOpenToolsIncomplete(t *testing.T) {
 
 func TestReducerRejectsInvalidOperationsWithoutMutation(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {
@@ -298,7 +331,7 @@ func TestReducerRejectsInvalidOperationsWithoutMutation(t *testing.T) {
 
 func TestSnapshotIsDefensiveAndRoundTripsThroughJSON(t *testing.T) {
 	transcript := New()
-	if err := transcript.AddUserMessage("prompt", "turn-1", "request"); err != nil {
+	if err := transcript.AddUserMessage("prompt", "turn-1", "request", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := transcript.StartGeneration("turn-1", "generation-1"); err != nil {

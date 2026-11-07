@@ -26,7 +26,7 @@ func main() {
 		Seed: 42, Interval: 12 * time.Millisecond, MinParagraphs: 1, MaxParagraphs: 1,
 	})
 	model.InitialMessage = "fixture rendering stream"
-	model.OutputBox.AppendUserMessage("The production output panel remains unchanged beside the input and gutter.")
+	model.OutputBox.AppendUserMessage("The production output panel remains unchanged beside the input and gutter.", "", "")
 	model.InputBox.TextArea.Cursor.SetMode(cursor.CursorStatic)
 
 	switch mode {

@@ -4,7 +4,7 @@ import "testing"
 
 func TestNormalizeInterruptedMarksOpenWorkAndAddsOneNotice(t *testing.T) {
 	model := New()
-	if err := model.AddUserMessage("user-1", "turn-1", "hello"); err != nil {
+	if err := model.AddUserMessage("user-1", "turn-1", "hello", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := model.StartGeneration("turn-1", "generation-1"); err != nil {

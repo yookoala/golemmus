@@ -29,6 +29,8 @@ type transcriptRenderCacheKey struct {
 	kind      transcript.Kind
 	state     transcript.State
 	text      string
+	model     string
+	provider  string
 	tool      bool
 	callID    string
 	name      string
@@ -85,34 +87,39 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 		if !cached || entry.key != key {
 			text, visible := renderTranscriptItem(item, expanded, collapsed, runner)
 			if visible {
-				edgeColor, edgeGlyph := transcriptEdge(item, selected)
-				hasEdge := edgeGlyph != "" && width >= 3
-				wrapWidth := width
-				if hasEdge {
-					wrapWidth = width - 2
-				}
-				if item.Kind == transcript.KindAssistantText {
-					text = markdownToANSI(text, wrapWidth, lipgloss.NewStyle())
-				} else if item.Kind == transcript.KindReasoning {
-					baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-					if collapsed {
-						text = baseStyle.Render(text)
-					} else {
-						text = markdownToANSI(text, wrapWidth, baseStyle)
+				var wrapped string
+				if item.Kind == transcript.KindUserMessage {
+					wrapped = renderUserMessageBlock(item, width)
+				} else {
+					edgeColor, edgeGlyph := transcriptEdge(item, selected)
+					hasEdge := edgeGlyph != "" && width >= 3
+					wrapWidth := width
+					if hasEdge {
+						wrapWidth = width - 2
 					}
-					text = "\x1b[37mThinking: \x1b[0m\n" + text
-				}
-				wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
-				if hasEdge {
-					edgeCell := " "
-					if lipgloss.ColorProfile() != termenv.Ascii {
-						edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
+					if item.Kind == transcript.KindAssistantText {
+						text = markdownToANSI(text, wrapWidth, lipgloss.NewStyle())
+					} else if item.Kind == transcript.KindReasoning {
+						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+						if collapsed {
+							text = baseStyle.Render(text)
+						} else {
+							text = markdownToANSI(text, wrapWidth, baseStyle)
+						}
+						text = "\x1b[37mThinking: \x1b[0m\n" + text
 					}
-					lines := strings.Split(wrapped, "\n")
-					for index := range lines {
-						lines[index] = edgeCell + " " + lines[index]
+					wrapped = sealANSILines(ansi.Wrap(text, wrapWidth, " "))
+					if hasEdge {
+						edgeCell := " "
+						if lipgloss.ColorProfile() != termenv.Ascii {
+							edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
+						}
+						lines := strings.Split(wrapped, "\n")
+						for index := range lines {
+							lines[index] = edgeCell + " " + lines[index]
+						}
+						wrapped = strings.Join(lines, "\n")
 					}
-					wrapped = strings.Join(lines, "\n")
 				}
 				entry = transcriptRenderCacheEntry{
 					key:      key,
@@ -136,6 +143,9 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 		if visibleItemCount > 0 {
 			content.WriteString("\n\n")
 			row++
+		} else {
+			content.WriteString("\n")
+			row++
 		}
 		start := row
 		content.WriteString(entry.wrapped)
@@ -151,6 +161,10 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expa
 		kind: item.Kind, state: item.State, text: item.Text, width: width,
 		selected: selected, expanded: expanded, collapsed: collapsed,
 	}
+	if item.Kind == transcript.KindUserMessage {
+		key.model = item.Model
+		key.provider = item.Provider
+	}
 	if item.Tool != nil {
 		key.tool = true
 		key.callID = item.Tool.CallID
@@ -164,6 +178,44 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expa
 		}
 	}
 	return key
+}
+
+func renderUserMessageBlock(item transcript.Item, width int) string {
+	contentWidth, accentWidth, padding := inputHorizontalLayout(width)
+	text := sealANSILines(ansi.Wrap(safeTranscriptText(item.Text), contentWidth, " "))
+	textRows := strings.Split(text, "\n")
+	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(inputFooterText(item.Model, item.Provider, contentWidth))
+	rows := make([]string, 0, len(textRows)+3)
+	rows = append(rows, "")
+	rows = append(rows, textRows...)
+	rows = append(rows, "", footer)
+	for index := range rows {
+		rows[index] = userMessageSurfaceRow(accentWidth, padding, contentWidth, rows[index])
+	}
+	return strings.Join(rows, "\n")
+}
+
+func userMessageSurfaceRow(accentWidth, padding, contentWidth int, content string) string {
+	content = ansi.Truncate(content, contentWidth, "")
+	remaining := max(0, contentWidth-ansi.StringWidth(content))
+	var row strings.Builder
+	if accentWidth > 0 {
+		glyph := "▌"
+		if lipgloss.ColorProfile() == termenv.Ascii {
+			glyph = " "
+		}
+		edge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Background(lipgloss.Color(inputBackground)).Render(glyph)
+		row.WriteString(edge)
+	}
+	if padding > 0 {
+		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
+	}
+	styledContent := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(content)
+	row.WriteString(inputSurface(styledContent + strings.Repeat(" ", remaining)))
+	if padding > 0 {
+		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
+	}
+	return row.String()
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {
@@ -226,8 +278,6 @@ func transcriptEdge(item transcript.Item, selected bool) (string, string) {
 	}
 	color := ""
 	switch item.Kind {
-	case transcript.KindUserMessage:
-		color = inputAccentFocused
 	case transcript.KindReasoning:
 		color = inputBackground
 	case transcript.KindToolInvocation:
