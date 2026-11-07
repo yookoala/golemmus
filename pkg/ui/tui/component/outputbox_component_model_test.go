@@ -258,8 +258,11 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if model.SelectedItemID != reasoningID {
 		t.Fatalf("first selection = %q, want reasoning item %q", model.SelectedItemID, reasoningID)
 	}
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "* Thinking:", "private reasoning") {
-		t.Fatalf("selected reasoning is not visibly marked: %q", ansi.Strip(model.Content))
+	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "private reasoning") {
+		t.Fatalf("selected reasoning label/content rows are missing: %q", ansi.Strip(model.Content))
+	}
+	if strings.Contains(ansi.Strip(model.Content), "* ") {
+		t.Fatalf("selected reasoning retained the old prefix: %q", ansi.Strip(model.Content))
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {

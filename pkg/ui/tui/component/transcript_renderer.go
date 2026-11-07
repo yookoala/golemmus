@@ -85,8 +85,8 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 		if !cached || entry.key != key {
 			text, visible := renderTranscriptItem(item, expanded, collapsed, runner)
 			if visible {
-				edgeColor := transcriptEdgeColor(item)
-				hasEdge := edgeColor != "" && width >= 3
+				edgeColor, edgeGlyph := transcriptEdge(item, selected)
+				hasEdge := edgeGlyph != "" && width >= 3
 				wrapWidth := width
 				if hasEdge {
 					wrapWidth = width - 2
@@ -102,14 +102,11 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 					}
 					text = "\x1b[37mThinking: \x1b[0m\n" + text
 				}
-				if selected {
-					text = "* " + text
-				}
 				wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 				if hasEdge {
 					edgeCell := " "
 					if lipgloss.ColorProfile() != termenv.Ascii {
-						edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▎")
+						edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
 					}
 					lines := strings.Split(wrapped, "\n")
 					for index := range lines {
@@ -223,25 +220,30 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 	}
 }
 
-func transcriptEdgeColor(item transcript.Item) string {
+func transcriptEdge(item transcript.Item, selected bool) (string, string) {
+	if selected {
+		return inputAccentFocused, "▌"
+	}
+	color := ""
 	switch item.Kind {
 	case transcript.KindUserMessage:
-		return inputAccentFocused
+		color = inputAccentFocused
 	case transcript.KindReasoning:
-		return inputBackground
+		color = inputBackground
 	case transcript.KindToolInvocation:
 		switch item.State {
 		case transcript.StateRunning:
-			return "#854D0E"
+			color = "#854D0E"
 		case transcript.StateSucceeded:
-			return "#166534"
+			color = "#166534"
 		case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
-			return "#7F1D1D"
+			color = "#7F1D1D"
 		}
-	default:
-		return ""
 	}
-	return ""
+	if color == "" {
+		return "", ""
+	}
+	return color, "▎"
 }
 
 func toolSummary(item transcript.Item, runner string) string {

@@ -96,12 +96,21 @@ func TestRenderTranscriptRendersAssistantMarkdown(t *testing.T) {
 	}
 }
 
-func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndSelectionPrefix(t *testing.T) {
+func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndUsesSelectedEdge(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	reasoning := renderMarkdownTranscriptItem(t, transcript.KindReasoning, "plain **bold** tail", 80, true, false)
 	visible := ansi.Strip(reasoning.Content)
-	if !strings.Contains(visible, "▎ * Thinking: \n▎ plain bold tail") {
+	if !strings.Contains(visible, "▌ Thinking: \n▌ plain bold tail") {
 		t.Fatalf("selected reasoning = %q", visible)
+	}
+	selectedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▌") + " "
+	for row, line := range strings.Split(reasoning.Content, "\n") {
+		if !strings.HasPrefix(line, selectedEdge) {
+			t.Errorf("selected reasoning row %d lacks teal block edge: %q", row, line)
+		}
+	}
+	if strings.Contains(visible, "* ") {
+		t.Fatalf("selection prefix remains in reasoning output: %q", visible)
 	}
 	if !strings.Contains(reasoning.Content, "\x1b[38;5;245mplain ") || !strings.Contains(reasoning.Content, "\x1b[38;5;245m tail\x1b[0m") {
 		t.Fatalf("unstyled reasoning text lost dim grey around bold segment: %q", reasoning.Content)
@@ -111,13 +120,52 @@ func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndSelectionPrefix(t *te
 	}
 
 	selected := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "*italic*", 80, true, false)
-	if got := ansi.Strip(selected.Content); !strings.Contains(got, "* italic") {
-		t.Fatalf("selection prefix was parsed as markdown: %q", got)
+	if got := ansi.Strip(selected.Content); !strings.Contains(got, "▌ italic") || strings.Contains(got, "* ") {
+		t.Fatalf("selected assistant did not use only its edge: %q", got)
 	}
 
 	collapsed := renderMarkdownTranscriptItem(t, transcript.KindReasoning, "**hidden**", 80, false, true)
 	if got := ansi.Strip(collapsed.Content); !strings.Contains(got, "Thinking: \n") || !strings.Contains(got, "[collapsed]") || strings.Contains(got, "hidden") {
 		t.Fatalf("collapsed reasoning was markdown-rendered: %q", got)
+	}
+}
+
+func TestRenderTranscriptSelectedAssistantKeepsMarkdownBlocksIntact(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	rendered := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\nx := 1\n```\n---", 32, true, false)
+	selectedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▌") + " "
+	lines := strings.Split(rendered.Content, "\n")
+	if len(lines) != 4 {
+		t.Fatalf("selected assistant has %d rows, want box + ruler: %q", len(lines), rendered.Content)
+	}
+	for row, line := range lines {
+		if !strings.HasPrefix(line, selectedEdge) {
+			t.Errorf("selected assistant row %d lacks teal block edge: %q", row, line)
+		}
+		if width := ansi.StringWidth(line); width != 32 {
+			t.Errorf("selected assistant row %d width = %d, want 32: %q", row, width, line)
+		}
+		if strings.Contains(ansi.Strip(line), "* ") {
+			t.Errorf("selected assistant row %d retains prefix: %q", row, line)
+		}
+	}
+	if !strings.HasSuffix(ansi.Strip(lines[0]), "┐") || !strings.Contains(ansi.Strip(lines[3]), strings.Repeat("─", 30)) {
+		t.Fatalf("selected edge damaged box or ruler: %q", rendered.Content)
+	}
+}
+
+func TestRenderTranscriptSelectedToolUsesTealBlockEdge(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	rendered, err := renderTranscriptWithState(toolTranscriptSnapshot(transcript.StateSucceeded), 80, "tool", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▌") + " "
+	if !strings.HasPrefix(rendered.Content, wantEdge) {
+		t.Fatalf("selected tool edge = %q, want teal block prefix %q", rendered.Content, wantEdge)
+	}
+	if strings.Contains(ansi.Strip(rendered.Content), "* ") {
+		t.Fatalf("selected tool retained selection prefix: %q", ansi.Strip(rendered.Content))
 	}
 }
 
@@ -513,7 +561,7 @@ func TestRenderTranscriptDecoratesWrappedUserRowsAndKeepsSelection(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := ansi.Strip(selected.Content), "▎ * 12345678abcdefgh"; got != want {
+	if got, want := ansi.Strip(selected.Content), "▌ 12345678abcdefgh"; got != want {
 		t.Fatalf("selected user row = %q, want %q", got, want)
 	}
 }
