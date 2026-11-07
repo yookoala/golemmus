@@ -414,13 +414,13 @@ func TestSimAgentClientListParagraphs(t *testing.T) {
 	}
 }
 
-func TestSimAgentClientAnswerShapeIsProseOptionalCodeThenList(t *testing.T) {
+func TestSimAgentClientAnswerShapeIsProseOptionalRulerOptionalCodeThenList(t *testing.T) {
 	sawCodeBlock := false
 	sawProseOnlyList := false
 	for seed := int64(1); seed <= 12; seed++ {
 		answerParagraphs := collectSimAnswerParagraphs(runSimTurn(t, seed, 6))
-		if len(answerParagraphs) < 2 || len(answerParagraphs) > 3 {
-			t.Fatalf("seed %d answer has %d paragraphs, want 2..3", seed, len(answerParagraphs))
+		if len(answerParagraphs) < 2 || len(answerParagraphs) > 4 {
+			t.Fatalf("seed %d answer has %d paragraphs, want 2..4", seed, len(answerParagraphs))
 		}
 		prose, list := answerParagraphs[0], answerParagraphs[len(answerParagraphs)-1]
 		if !strings.Contains(prose, "*") {
@@ -429,10 +429,14 @@ func TestSimAgentClientAnswerShapeIsProseOptionalCodeThenList(t *testing.T) {
 		if !strings.Contains(list, "1. ") && !strings.Contains(list, "- ") {
 			t.Errorf("seed %d answer list is missing: %q", seed, list)
 		}
-		if len(answerParagraphs) == 3 {
-			middle := answerParagraphs[1]
-			if !strings.HasPrefix(middle, "```") || !strings.Contains(middle, "```\n\n") {
-				t.Errorf("seed %d middle answer paragraph is not a code block: %q", seed, middle)
+		middleIndex := 1
+		if len(answerParagraphs) > middleIndex && answerParagraphs[middleIndex] == "---\n\n" {
+			middleIndex++
+		}
+		if middleIndex < len(answerParagraphs)-1 {
+			code := answerParagraphs[middleIndex]
+			if !strings.HasPrefix(code, "```") || !strings.Contains(code, "```\n\n") || middleIndex != len(answerParagraphs)-2 {
+				t.Errorf("seed %d optional code paragraph is misplaced or malformed: %q", seed, answerParagraphs)
 			}
 			sawCodeBlock = true
 		} else {
@@ -441,6 +445,57 @@ func TestSimAgentClientAnswerShapeIsProseOptionalCodeThenList(t *testing.T) {
 	}
 	if !sawCodeBlock || !sawProseOnlyList {
 		t.Fatalf("answer shapes did not vary across seeds: codeBlock=%t proseList=%t", sawCodeBlock, sawProseOnlyList)
+	}
+}
+
+func TestSimAgentClientEmitsStandaloneHorizontalRuleAtMostOnce(t *testing.T) {
+	sawRule := false
+	sawTurnWithoutRule := false
+	for seed := int64(1); seed <= 32; seed++ {
+		events := runSimTurn(t, seed, 6)
+		paragraphs := collectSimAnswerParagraphs(events)
+		ruleCount := 0
+		ruleChunks := 0
+		for _, event := range events {
+			if event.Content == "---\n\n" {
+				ruleChunks++
+			} else if strings.Contains(event.Content, "---") {
+				t.Errorf("seed %d streamed a horizontal rule as part of another chunk: %q", seed, event.Content)
+			}
+		}
+		for _, paragraph := range paragraphs {
+			if paragraph == "---\n\n" {
+				ruleCount++
+			} else if strings.Contains(paragraph, "---") {
+				t.Errorf("seed %d embedded a horizontal rule in another paragraph: %q", seed, paragraph)
+			}
+		}
+		if ruleCount > 1 {
+			t.Errorf("seed %d emitted %d horizontal rules in one turn", seed, ruleCount)
+		}
+		if ruleCount == 1 {
+			if ruleChunks != 1 {
+				t.Errorf("seed %d horizontal rule used %d chunks, want one", seed, ruleChunks)
+			}
+			sawRule = true
+			if len(paragraphs) < 3 || paragraphs[1] != "---\n\n" {
+				t.Errorf("seed %d horizontal rule was not a standalone paragraph after opening prose: %q", seed, paragraphs)
+			}
+			continue
+		}
+		sawTurnWithoutRule = true
+		if len(paragraphs) < 2 || len(paragraphs) > 3 {
+			t.Errorf("seed %d without a ruler has %d answer paragraphs, want old 2..3 shape", seed, len(paragraphs))
+		}
+		if len(paragraphs) > 0 && !strings.Contains(paragraphs[0], "*") {
+			t.Errorf("seed %d opening answer paragraph changed without ruler: %q", seed, paragraphs[0])
+		}
+		if len(paragraphs) > 1 && !strings.Contains(paragraphs[len(paragraphs)-1], "1. ") && !strings.Contains(paragraphs[len(paragraphs)-1], "- ") {
+			t.Errorf("seed %d final answer paragraph is not the existing list: %q", seed, paragraphs)
+		}
+	}
+	if !sawRule || !sawTurnWithoutRule {
+		t.Fatalf("seeded turns did not cover both ruler outcomes: emitted=%t absent=%t", sawRule, sawTurnWithoutRule)
 	}
 }
 

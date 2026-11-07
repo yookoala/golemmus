@@ -81,6 +81,7 @@ const (
 	simStyleOrderedList
 	simStyleUnorderedList
 	simStyleCodeBlock
+	simStyleHorizontalRule
 )
 
 var simThinkingStyles = []simParagraphStyle{
@@ -116,6 +117,8 @@ func (s simParagraphStyle) String() string {
 		return "unordered-list"
 	case simStyleCodeBlock:
 		return "code-block"
+	case simStyleHorizontalRule:
+		return "horizontal-rule"
 	}
 	return "unknown"
 }
@@ -636,6 +639,12 @@ func (c *SimAgentClient) nextChunk(style simParagraphStyle) string {
 
 func (c *SimAgentClient) buildSimParagraph(style simParagraphStyle) {
 	chinese := c.traditionalChineseParagraph
+	if style == simStyleHorizontalRule {
+		c.simParagraph = simParagraphPlan{style: style}
+		c.simParagraphChunks = []string{"---\n\n"}
+		c.simParagraphIndex = 0
+		return
+	}
 	if style == simStyleCodeBlock {
 		c.buildSimCodeBlock(chinese)
 		return
@@ -858,10 +867,14 @@ func (c *SimAgentClient) planTurnStyles(paragraphCount int) ([]simParagraphStyle
 	return styles, thinkingParagraphs
 }
 
-// planAnswerStylesLocked plans a natural answer shape: opening prose, an
-// optional code block, then one list. Caller holds c.mu.
+// planAnswerStylesLocked plans opening prose, an optional ruler and code block,
+// then one list. Caller holds c.mu.
 func (c *SimAgentClient) planAnswerStylesLocked() []simParagraphStyle {
 	styles := []simParagraphStyle{simAnswerProseStyles[c.random.Intn(len(simAnswerProseStyles))]}
+	horizontalRule := c.random.Intn(4) == 0
+	if horizontalRule {
+		styles = append(styles, simStyleHorizontalRule)
+	}
 	if c.random.Intn(2) == 0 {
 		styles = append(styles, simStyleCodeBlock)
 	}
