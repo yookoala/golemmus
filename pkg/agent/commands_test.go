@@ -66,6 +66,56 @@ func TestParseUserInput(t *testing.T) {
 	}
 }
 
+func TestAgentCommandsListsRegisteredHandlersInOrder(t *testing.T) {
+	a := newCommandTestAgent()
+	want := []CommandInfo{
+		{Name: CommandModel, Description: "Show or switch the active model"},
+		{Name: CommandSessions, Description: "List, resume, or delete conversation sessions"},
+		{Name: CommandCompact, Description: "Compact the conversation to free context"},
+		{Name: CommandCompactFlush, Description: "Flush the cached model context size"},
+		{Name: CommandAgents, Description: "Switch the active agent"},
+	}
+	if got := a.Commands(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Commands() = %#v, want %#v", got, want)
+	}
+}
+
+func TestAgentRegisterCommand(t *testing.T) {
+	a := newCommandTestAgent()
+	handler := testCommandHandler{name: "external", description: "An external command"}
+	if err := a.RegisterCommand(handler); err != nil {
+		t.Fatalf("RegisterCommand() error = %v", err)
+	}
+	commands := a.Commands()
+	if got := commands[len(commands)-1]; got != (CommandInfo{Name: "external", Description: "An external command"}) {
+		t.Fatalf("registered command = %+v", got)
+	}
+
+	for _, test := range []struct {
+		name    string
+		handler CommandHandler
+	}{
+		{name: "empty name", handler: testCommandHandler{description: "Missing name"}},
+		{name: "built-in duplicate", handler: testCommandHandler{name: CommandModel, description: "Duplicate"}},
+		{name: "registered duplicate", handler: handler},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := a.RegisterCommand(test.handler); err == nil {
+				t.Fatal("RegisterCommand() accepted an invalid name")
+			}
+		})
+	}
+}
+
+type testCommandHandler struct {
+	name        CommandName
+	description string
+}
+
+func (h testCommandHandler) Name() CommandName   { return h.name }
+func (h testCommandHandler) Description() string { return h.description }
+func (testCommandHandler) Handle(*Request)       {}
+
 func TestAgentSubscriptionPublishesInitialAgentState(t *testing.T) {
 	a := newCommandTestAgent()
 	events, unsubscribe := a.Subscribe()

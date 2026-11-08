@@ -8,6 +8,11 @@ import (
 
 type CommandName string
 
+type CommandInfo struct {
+	Name        CommandName
+	Description string
+}
+
 const (
 	CommandModel        CommandName = "models"
 	CommandCompact      CommandName = "compact"

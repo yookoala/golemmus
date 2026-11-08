@@ -20,6 +20,10 @@ func newSessionsCommand(a *Agent) *sessionsCommand {
 
 func (c *sessionsCommand) Name() CommandName { return CommandSessions }
 
+func (c *sessionsCommand) Description() string {
+	return "List, resume, or delete conversation sessions"
+}
+
 func (c *sessionsCommand) Handle(request *Request) {
 	c.handleSessionsCommand(request)
 }
@@ -57,6 +61,8 @@ func newCompactCommand(a *Agent) *compactCommand {
 
 func (c *compactCommand) Name() CommandName { return CommandCompact }
 
+func (c *compactCommand) Description() string { return "Compact the conversation to free context" }
+
 func (c *compactCommand) Handle(request *Request) {
 	c.handleCompactCommand(request)
 }
@@ -66,6 +72,8 @@ func newCompactFlushCommand(a *Agent) *compactFlushCommand {
 }
 
 func (c *compactFlushCommand) Name() CommandName { return CommandCompactFlush }
+
+func (c *compactFlushCommand) Description() string { return "Flush the cached model context size" }
 
 func (c *compactFlushCommand) Handle(request *Request) {
 	a := c.a

@@ -19,6 +19,8 @@ func newAgentsCommand(a *Agent) *agentsCommand { return &agentsCommand{a: a} }
 
 func (c *agentsCommand) Name() CommandName { return CommandAgents }
 
+func (c *agentsCommand) Description() string { return "Switch the active agent" }
+
 func (c *agentsCommand) Handle(request *Request) {
 	if request == nil || request.Command == nil {
 		c.a.emitCommandEvent(request, CommandStatusRejected, "invalid_request", "agent command payload is missing")

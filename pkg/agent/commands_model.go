@@ -89,6 +89,8 @@ func (mc *modelCommand) rejectModelSelection(request *Request, status CommandSta
 
 func (mc *modelCommand) Name() CommandName { return CommandModel }
 
+func (mc *modelCommand) Description() string { return "Show or switch the active model" }
+
 func (mc *modelCommand) Handle(request *Request) {
 	a := mc.a
 	command := request.Command
