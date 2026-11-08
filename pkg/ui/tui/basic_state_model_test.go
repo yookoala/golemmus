@@ -792,6 +792,13 @@ func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
 	for lines := 2; lines <= 8; lines++ {
 		update(tea.KeyMsg{Type: tea.KeyEnter})
 		assertAllocation(lines, min(10, lines+4))
+		if lines <= 6 {
+			rows := strings.Split(ansi.Strip(model.InputBox.View()), "\n")
+			visibleTypeArea := strings.Join(rows[1:1+model.InputBox.TextArea.Height()], "\n")
+			if !strings.Contains(visibleTypeArea, "a") {
+				t.Fatalf("previously typed line is not visible after growing to %d lines: %q", lines, visibleTypeArea)
+			}
+		}
 		if lines <= 6 && model.OutputBox.Height != 12-(lines-1) {
 			t.Fatalf("output height = %d after growing to %d lines, want %d", model.OutputBox.Height, lines, 12-(lines-1))
 		}
@@ -814,6 +821,55 @@ func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
 	updated, _ = model.Update(component.InputSubmitMsg{Value: model.InputBox.Value()})
 	model = updated.(BasicStateModel)
 	assertAllocation(1, 5)
+}
+
+func TestBasicInputBoxNewlineAtCapKeepsCursorVisible(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	model = updated.(BasicStateModel)
+	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
+	model.SetInput("one\ntwo\nthree\nfour\nfive\nsix")
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+
+	if model.InputBox.Height != 10 {
+		t.Fatalf("input height = %d, want capped height 10", model.InputBox.Height)
+	}
+	if model.InputBox.TextArea.Line() != 6 {
+		t.Fatalf("cursor line = %d, want new line 6", model.InputBox.TextArea.Line())
+	}
+	rows := strings.Split(ansi.Strip(model.InputBox.View()), "\n")
+	for index, line := range []string{"two", "three", "four", "five", "six"} {
+		if !strings.Contains(rows[index+1], line) {
+			t.Fatalf("visible type row %d = %q, want line %q; view:\n%s", index, rows[index+1], line, strings.Join(rows, "\n"))
+		}
+	}
+	if strings.TrimSpace(rows[model.InputBox.Height-4]) != "" {
+		t.Fatalf("new line should occupy the last visible type row, got %q; view:\n%s", rows[model.InputBox.Height-4], strings.Join(rows, "\n"))
+	}
+}
+
+func TestBasicInputBoxKeepsPreviousLineVisibleWhenGrowing(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 12})
+	model = updated.(BasicStateModel)
+	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
+	model.SetInput("hello")
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+
+	if model.InputBox.Height != 6 {
+		t.Fatalf("input height = %d, want 6 after newline", model.InputBox.Height)
+	}
+	if model.InputBox.TextArea.Line() != 1 {
+		t.Fatalf("cursor line = %d, want 1 after newline", model.InputBox.TextArea.Line())
+	}
+	rows := strings.Split(ansi.Strip(model.InputBox.View()), "\n")
+	if len(rows) < 2 || !strings.Contains(rows[1], "hello") {
+		t.Fatalf("first visible type row should retain the previous line, got view:\n%s", strings.Join(rows, "\n"))
+	}
 }
 
 func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
