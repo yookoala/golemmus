@@ -24,11 +24,11 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(rendered.Content, "\n")
-	if len(lines) != 6 || lines[0] != "" {
-		t.Fatalf("user block rows = %q, want top margin then blank/text/wrapped/blank/footer", lines)
+	if len(lines) != 7 || lines[0] != "" {
+		t.Fatalf("user block rows = %q, want top margin then blank/text/wrapped/blank/footer/blank", lines)
 	}
 	block := lines[1:]
-	if len(block) != 5 || !isBlankUserBlockRow(block[0]) || !isBlankUserBlockRow(block[len(block)-2]) {
+	if len(block) != 6 || !isBlankUserBlockRow(block[0]) || !isBlankUserBlockRow(block[len(block)-3]) || !isBlankUserBlockRow(block[len(block)-1]) {
 		t.Fatalf("user block lacks full-width blank padding rows: %q", block)
 	}
 	if strings.Contains(ansi.Strip(strings.Join(block, "\n")), "▀") {
@@ -37,7 +37,7 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 	if !strings.Contains(strings.Join(block, "\n"), "a prompt") || !strings.Contains(strings.Join(block, "\n"), "wraps") || !strings.Contains(strings.Join(block, "\n"), "across rows") {
 		t.Fatalf("wrapped prompt content lost: %q", block)
 	}
-	if got := ansi.Strip(block[len(block)-1]); !strings.Contains(got, inputFooterText("qwen3-coder", "llama-remote", 19)) {
+	if got := ansi.Strip(block[len(block)-2]); !strings.Contains(got, inputFooterText("qwen3-coder", "llama-remote", 19)) {
 		t.Fatalf("footer = %q", got)
 	}
 	for index, line := range block {
@@ -495,10 +495,10 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 5}); got != want {
+	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 6}); got != want {
 		t.Fatalf("prompt row span = %+v, want %+v", got, want)
 	}
-	if got, want := rendered.ItemRows["answer"], (RowSpan{Start: 6, End: 8}); got != want {
+	if got, want := rendered.ItemRows["answer"], (RowSpan{Start: 7, End: 9}); got != want {
 		t.Fatalf("answer row span = %+v, want %+v", got, want)
 	}
 	lines := strings.Split(rendered.Content, "\n")
@@ -507,7 +507,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	want := "\n▌       \n▌  abc  \n▌       \n▌  " + inputFooterText("", "", 3) + "  \n\n12345678\n9"
+	want := "\n▌       \n▌  abc  \n▌       \n▌  " + inputFooterText("", "", 3) + "  \n▌       \n\n12345678\n9"
 	if got := ansi.Strip(rendered.Content); got != want {
 		t.Fatalf("wrapped output = %q", got)
 	}
@@ -531,7 +531,7 @@ func TestRenderTranscriptWrapsWideUnicodeAndMultilineText(t *testing.T) {
 	if got := strings.Join(strings.Fields(strings.ReplaceAll(ansi.Strip(rendered.Content), "▌", "")), ""); !strings.Contains(got, "界界界xy") {
 		t.Fatalf("wide/multiline content = %q", got)
 	}
-	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 8}); got != want {
+	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 9}); got != want {
 		t.Fatalf("multiline prompt span = %+v, want %+v", got, want)
 	}
 }
@@ -674,7 +674,7 @@ func TestRenderTranscriptDecoratesWrappedUserRowsAndKeepsSelection(t *testing.T)
 	}
 	lines := strings.Split(rendered.Content, "\n")
 	span := rendered.ItemRows["prompt"]
-	if got, want := span, (RowSpan{Start: 1, End: 8}); got != want {
+	if got, want := span, (RowSpan{Start: 1, End: 9}); got != want {
 		t.Fatalf("wrapped prompt span = %+v, want %+v", got, want)
 	}
 	block := lines[span.Start:span.End]
