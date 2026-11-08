@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -666,6 +667,18 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.Focus == FocusInputBox {
+		if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, m.InputBox.TextArea.KeyMap.InsertNewline) && m.ViewWidth > 0 && m.ViewHeight > 0 {
+			tabBarHeight := 0
+			if len(m.Subagents) > 0 {
+				tabBarHeight = 1
+			}
+			available := m.ViewHeight - tabBarHeight
+			if available >= 10 {
+				mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
+				draftLines := strings.Count(m.InputBox.Value(), "\n") + 2
+				m.InputBox.SetSize(mainWidth, dynamicInputBoxHeight(available, draftLines))
+			}
+		}
 		var cmd tea.Cmd
 		m.InputBox, cmd = m.InputBox.Update(msg)
 		m.PromptDraft = m.InputBox.Value()
@@ -1003,7 +1016,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	inputHeight := 0
 	if available >= 10 {
 		draftLines := strings.Count(m.InputBox.Value(), "\n") + 1
-		inputHeight = min(available/2, draftLines+4)
+		inputHeight = dynamicInputBoxHeight(available, draftLines)
 	} else {
 		inputHeight = min(height-1, max(5, height/4))
 		if height == 1 {
@@ -1020,6 +1033,10 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
+}
+
+func dynamicInputBoxHeight(available, draftLines int) int {
+	return min(available/2, draftLines+4)
 }
 
 func basicOutputMargin(outputHeight int) int {
