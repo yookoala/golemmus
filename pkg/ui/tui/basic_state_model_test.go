@@ -44,6 +44,15 @@ type testAgentClient struct {
 	backgroundResult bool
 }
 
+type commandListingTestClient struct {
+	*testAgentClient
+	commands []agent.CommandInfo
+}
+
+func (client *commandListingTestClient) Commands() []agent.CommandInfo {
+	return client.commands
+}
+
 func (a *testAgentClient) Send(request *agent.Request) error {
 	a.requests = append(a.requests, request)
 	return a.sendErr
@@ -139,6 +148,124 @@ func TestBasicStateModelUsesConfiguredEnterKeyMode(t *testing.T) {
 	model := NewBasicStateModel()
 	if model.EnterKeyMode != component.EnterKeyModeNewline || model.InputBox.EnterKeyMode != component.EnterKeyModeNewline {
 		t.Fatalf("configured default enter mode = %q input=%q", model.EnterKeyMode, model.InputBox.EnterKeyMode)
+	}
+}
+
+func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
+	client := &commandListingTestClient{
+		testAgentClient: &testAgentClient{},
+		commands:        paletteTestCommands(),
+	}
+	model := NewBasicStateModel()
+	model.Agent = client
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, client.commands) {
+		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
+	}
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	model = updated.(BasicStateModel)
+	if model.InputBox.PaletteRows() != 5 || !strings.Contains(model.View(), "/models") {
+		t.Fatalf("slash command palette did not open: rows=%d view=%q", model.InputBox.PaletteRows(), model.View())
+	}
+	baseHeight := dynamicInputBoxHeight(30, 1)
+	outputHeight := 30 - model.InputBox.Height
+	wantOutputHeight := max(1, outputHeight-2-basicOutputMargin(outputHeight))
+	if model.InputBox.Height != baseHeight+5 || model.OutputBox.Height != wantOutputHeight {
+		t.Fatalf("palette sizing input=%d output=%d, want input=%d output=%d", model.InputBox.Height, model.OutputBox.Height, baseHeight+5, wantOutputHeight)
+	}
+}
+
+func TestBasicStateModelPaletteSubmitsThroughCommandPath(t *testing.T) {
+	client := &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	model := NewBasicStateModel()
+	model.Agent = client
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	model = updated.(BasicStateModel)
+	updated, submit := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if submit == nil {
+		t.Fatal("palette Enter returned no submit command")
+	}
+	updatedModel, send := model.Update(submit())
+	model = updatedModel.(BasicStateModel)
+	if send == nil {
+		t.Fatal("submitted command did not produce an agent send")
+	}
+	_ = send()
+	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command == nil || client.requests[0].Command.Name != agent.CommandModel {
+		t.Fatalf("palette selection did not reach command path: %+v", client.requests)
+	}
+}
+
+func TestBasicStateModelPaletteNavigationDoesNotChangeHistory(t *testing.T) {
+	client := &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	model := NewBasicStateModel("/")
+	model.Agent = client
+	model.PromptHistory = []db.PromptHistory{{ID: 1, Content: "previous prompt"}}
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	model.InputBox.CursorToInputStart()
+	for _, keyType := range []tea.KeyType{tea.KeyUp, tea.KeyDown} {
+		updated, _ = model.Update(tea.KeyMsg{Type: keyType})
+		model = updated.(BasicStateModel)
+		if model.InputBox.Value() != "/" || model.PromptHistoryIndex != -1 {
+			t.Fatalf("palette navigation changed draft/history: draft=%q index=%d", model.InputBox.Value(), model.PromptHistoryIndex)
+		}
+	}
+}
+
+func TestBasicStateModelCommandPaletteKeepsSmallTerminalLayout(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 9})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	model = updated.(BasicStateModel)
+	wantHeight := min(9-1, max(5, 9/4))
+	if model.InputBox.PaletteRows() != 0 || model.InputBox.Height != wantHeight {
+		t.Fatalf("small terminal palette rows=%d input height=%d, want 0 and %d", model.InputBox.PaletteRows(), model.InputBox.Height, wantHeight)
+	}
+	baseline := component.NewInputBoxModel("/")
+	baseline.Model, baseline.Provider = model.InputBox.Model, model.InputBox.Provider
+	baseline.SetSize(model.InputBox.Width, wantHeight)
+	if model.InputBox.View() != baseline.View() {
+		t.Fatalf("small terminal input rendering changed while the palette was closed:\nactual=%q\nbaseline=%q", model.InputBox.View(), baseline.View())
+	}
+}
+
+func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
+	model, _, _, handoff := newSessionRestoreViewFixture(t)
+	model.Initialized = true
+	model.ViewWidth, model.ViewHeight = 100, 30
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	if !model.CommandsLoaded || len(model.InputBox.Commands) == 0 {
+		t.Fatal("initial command list was not loaded before restore")
+	}
+	leased := handoff.Session()
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	model = updated.(BasicStateModel)
+	if !reflect.DeepEqual(model.InputBox.Commands, model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()) {
+		t.Fatalf("restored input box lost command listing: %+v", model.InputBox.Commands)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	model = updated.(BasicStateModel)
+	if model.InputBox.PaletteRows() == 0 || !strings.Contains(model.InputBox.View(), "/models") {
+		t.Fatalf("palette did not reopen after restore: rows=%d view=%q", model.InputBox.PaletteRows(), model.InputBox.View())
+	}
+}
+
+func paletteTestCommands() []agent.CommandInfo {
+	return []agent.CommandInfo{
+		{Name: agent.CommandModel, Description: "Show or switch the active model"},
+		{Name: agent.CommandSessions, Description: "List, resume, or delete conversation sessions"},
+		{Name: agent.CommandCompact, Description: "Compact the conversation to free context"},
+		{Name: agent.CommandCompactFlush, Description: "Flush the cached model context size"},
+		{Name: agent.CommandAgents, Description: "Switch the active agent"},
 	}
 }
 

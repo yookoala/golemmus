@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+	"github.com/yookoala/golemmus/pkg/agent"
 )
 
 func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
@@ -559,5 +560,190 @@ func TestInputBoxRegistersNewlineShortcuts(t *testing.T) {
 		if !found {
 			t.Errorf("expected newline binding %q, got %v", expected, keys)
 		}
+	}
+}
+
+func TestInputBoxCommandPaletteFiltersDraft(t *testing.T) {
+	model := NewInputBoxModel()
+	model.SetCommands(testPaletteCommands())
+	for _, test := range []struct {
+		draft string
+		want  int
+	}{
+		{draft: "/", want: 5},
+		{draft: "/mod", want: 1},
+		{draft: "/MOD", want: 1},
+		{draft: "/compact", want: 2},
+		{draft: "/z", want: 0},
+		{draft: "//x", want: 0},
+		{draft: "/models x", want: 0},
+		{draft: "/models\nx", want: 0},
+		{draft: "", want: 0},
+	} {
+		t.Run(test.draft, func(t *testing.T) {
+			model.SetValue(test.draft)
+			if got := model.PaletteMatchCount(); got != test.want {
+				t.Fatalf("PaletteMatchCount() for %q = %d, want %d", test.draft, got, test.want)
+			}
+		})
+	}
+	model.SetValue("/models")
+	if got := model.PaletteMatchCount(); got != 1 {
+		t.Fatalf("programmatic draft match count = %d, want 1", got)
+	}
+}
+
+func TestInputBoxCommandPaletteNavigationSubmitAndDismiss(t *testing.T) {
+	model := NewInputBoxModel("/")
+	model.SetCommands(testPaletteCommands())
+	model.SetPaletteRows(5)
+	line, column := model.TextArea.Line(), model.TextArea.LineInfo().ColumnOffset
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if model.Value() != "/" || model.TextArea.Line() != line || model.TextArea.LineInfo().ColumnOffset != column {
+		t.Fatalf("palette navigation changed draft/cursor: value=%q line=%d column=%d", model.Value(), model.TextArea.Line(), model.TextArea.LineInfo().ColumnOffset)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("palette submit returned no command")
+	}
+	if got := cmd().(InputSubmitMsg).Value; got != "/models" {
+		t.Fatalf("submitted command = %q, want /models", got)
+	}
+
+	model.SetValue("/")
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if got := model.PaletteMatchCount(); got != 0 {
+		t.Fatalf("dismissed palette match count = %d, want 0", got)
+	}
+	model.SetValue("/m")
+	if got := model.PaletteMatchCount(); got != 1 {
+		t.Fatalf("palette did not reopen after draft change: matches=%d", got)
+	}
+}
+
+func TestInputBoxCommandPaletteNewlineModeUsesSubmitBinding(t *testing.T) {
+	model := NewInputBoxModel("/")
+	model.SetCommands(testPaletteCommands())
+	model.SetPaletteRows(5)
+	model.SetEnterKeyMode(EnterKeyModeNewline)
+	model, enterCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.Value() != "/\n" {
+		t.Fatalf("newline Enter result = %q; want inserted newline", model.Value())
+	}
+	if enterCmd != nil {
+		if _, submitted := enterCmd().(InputSubmitMsg); submitted {
+			t.Fatal("newline Enter submitted the palette command")
+		}
+	}
+	model.SetValue("/")
+	_, submitCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	if submitCmd == nil {
+		t.Fatal("Ctrl+S did not submit palette selection")
+	}
+	if got := submitCmd().(InputSubmitMsg).Value; got != "/models" {
+		t.Fatalf("submitted command = %q, want /models", got)
+	}
+}
+
+func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	previousBackground := lipgloss.HasDarkBackground()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	lipgloss.SetHasDarkBackground(true)
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(previousProfile)
+		lipgloss.SetHasDarkBackground(previousBackground)
+	})
+
+	longDescription := strings.Repeat("description", 10)
+	commands := append(testPaletteCommands(), agent.CommandInfo{Name: "external", Description: longDescription})
+	model := NewInputBoxModel("/")
+	model.SetCommands(commands)
+	model.SetSize(50, 8)
+	model.SetPaletteRows(5)
+	for range len(commands) - 1 {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	rows := strings.Split(model.View(), "\n")
+	if len(rows) != 10 {
+		t.Fatalf("palette view has %d rows, want 10", len(rows))
+	}
+	plainRows := strings.Split(ansi.Strip(model.View()), "\n")
+	for index, expected := range []string{"/sessions", "/compact", "/compact:flush", "/agents"} {
+		if !strings.Contains(plainRows[index], expected) {
+			t.Errorf("palette row %d = %q, want %q", index, plainRows[index], expected)
+		}
+	}
+	if !strings.Contains(plainRows[0], "/sessions") || strings.Contains(plainRows[0], "/models") {
+		t.Fatalf("palette window did not follow highlight: %v", plainRows[:5])
+	}
+	if ansi.StringWidth(rows[0]) != 50 {
+		t.Fatalf("palette row width = %d, want 50", ansi.StringWidth(rows[0]))
+	}
+	if ansi.StringWidth(rows[4]) != 50 || strings.Contains(plainRows[4], longDescription) {
+		t.Fatalf("long palette description was not truncated to the row: %q", plainRows[4])
+	}
+	if !strings.Contains(rows[4], "\x1b[7m") || !strings.Contains(rows[4], "\x1b[1;") {
+		t.Fatalf("highlighted row lacks reverse-video and bold styling: %q", rows[4])
+	}
+	for column, cell := range terminalCellColors(rows[4]) {
+		if column >= 3 && column < 3+ansi.StringWidth("/external")+2+ansi.StringWidth("External command") && !cell.reverse {
+			t.Errorf("highlighted content cell %d is not reverse-video: %+v", column, cell)
+		}
+	}
+	placeholderFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render("x"))[0].foreground
+	firstRowCells := terminalCellColors(rows[0])
+	if firstRowCells[19].foreground != placeholderFG {
+		t.Fatalf("unhighlighted description foreground = %q, want %q", firstRowCells[19].foreground, placeholderFG)
+	}
+
+	closed := NewInputBoxModel("/z")
+	closed.SetCommands(commands)
+	closed.SetSize(50, 5)
+	baseline := NewInputBoxModel("/z")
+	baseline.SetSize(50, 5)
+	if closed.View() != baseline.View() {
+		t.Fatal("closed command palette changed the input-box rendering")
+	}
+	if strings.Join(rows[len(rows)-3:], "\n") != strings.Join(strings.Split(baseline.View(), "\n")[2:], "\n") {
+		t.Fatal("palette changed the bottom frame rows")
+	}
+}
+
+func TestInputBoxCommandPaletteHighlightPersistsAndClamps(t *testing.T) {
+	model := NewInputBoxModel("/")
+	model.SetCommands(testPaletteCommands())
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	_, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil || cmd().(InputSubmitMsg).Value != "/compact:flush" {
+		t.Fatalf("persisted highlight submitted wrong command: %v", cmd)
+	}
+
+	model = NewInputBoxModel("/")
+	model.SetCommands(testPaletteCommands())
+	for range 3 {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	if model.Value() != "/m" {
+		t.Fatalf("typed draft = %q, want /m", model.Value())
+	}
+	_, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil || cmd().(InputSubmitMsg).Value != "/models" {
+		t.Fatalf("clamped highlight submitted wrong command: %v", cmd)
+	}
+}
+
+func testPaletteCommands() []agent.CommandInfo {
+	return []agent.CommandInfo{
+		{Name: agent.CommandModel, Description: "Show or switch the active model"},
+		{Name: agent.CommandSessions, Description: "List, resume, or delete conversation sessions"},
+		{Name: agent.CommandCompact, Description: "Compact the conversation to free context"},
+		{Name: agent.CommandCompactFlush, Description: "Flush the cached model context size"},
+		{Name: agent.CommandAgents, Description: "Switch the active agent"},
 	}
 }

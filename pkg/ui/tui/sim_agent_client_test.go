@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,20 @@ func TestSimAgentClientProducesDeterministicChunks(t *testing.T) {
 	}
 	if len(first) != 5 {
 		t.Fatalf("received %d chunks, want 5", len(first))
+	}
+}
+
+func TestSimAgentClientListsBuiltInCommands(t *testing.T) {
+	client := NewSimAgentClient(SimAgentConfig{})
+	want := []agent.CommandInfo{
+		{Name: agent.CommandModel, Description: "Show or switch the active model"},
+		{Name: agent.CommandSessions, Description: "List, resume, or delete conversation sessions"},
+		{Name: agent.CommandCompact, Description: "Compact the conversation to free context"},
+		{Name: agent.CommandCompactFlush, Description: "Flush the cached model context size"},
+		{Name: agent.CommandAgents, Description: "Switch the active agent"},
+	}
+	if got := client.Commands(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Commands() = %#v, want %#v", got, want)
 	}
 }
 
