@@ -185,10 +185,10 @@ func renderUserMessageBlock(item transcript.Item, width int) string {
 	text := sealANSILines(ansi.Wrap(safeTranscriptText(item.Text), contentWidth, " "))
 	textRows := strings.Split(text, "\n")
 	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(inputFooterText(item.Model, item.Provider, contentWidth))
-	rows := make([]string, 0, len(textRows)+3)
+	rows := make([]string, 0, len(textRows)+4)
 	rows = append(rows, "")
 	rows = append(rows, textRows...)
-	rows = append(rows, "", footer)
+	rows = append(rows, "", footer, "")
 	for index := range rows {
 		rows[index] = userMessageSurfaceRow(accentWidth, padding, contentWidth, rows[index])
 	}
