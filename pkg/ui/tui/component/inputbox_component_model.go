@@ -287,10 +287,26 @@ func (m InputBoxCompModel) View() string {
 			match := matches[start+row]
 			highlighted := start+row == m.paletteHighlight(matches)
 			name := "/" + string(match.Name)
+			gap := strings.Repeat(" ", max(1, nameColumnWidth-ansi.StringWidth(name)))
+			if highlighted {
+				blockStyle := lipgloss.NewStyle().Background(lipgloss.Color(inputForeground))
+				nameStyle := lipgloss.NewStyle().
+					Foreground(lipgloss.Color(inputBackground)).
+					Background(lipgloss.Color(inputForeground)).
+					Bold(true)
+				descriptionStyle := lipgloss.NewStyle().
+					Foreground(lipgloss.Color(inputPlaceholder)).
+					Background(lipgloss.Color(inputForeground))
+				descriptionWidth := max(0, contentWidth-ansi.StringWidth(name)-ansi.StringWidth(gap))
+				description := ansi.Truncate(match.Description, descriptionWidth, "")
+				trailingPad := max(0, contentWidth-ansi.StringWidth(name)-ansi.StringWidth(gap)-ansi.StringWidth(description))
+				content := nameStyle.Render(name) + blockStyle.Render(gap) + descriptionStyle.Render(description) + blockStyle.Render(strings.Repeat(" ", trailingPad))
+				rows = append(rows, inputSurfaceRowFilled(width, accentWidth, padding, contentWidth, content, accentColor))
+				continue
+			}
 			nameStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Bold(highlighted).Reverse(highlighted)
 			gapStyle := lipgloss.NewStyle().Reverse(highlighted)
 			descriptionStyle := placeholderStyle.Reverse(highlighted)
-			gap := strings.Repeat(" ", max(1, nameColumnWidth-ansi.StringWidth(name)))
 			content := nameStyle.Render(name) + gapStyle.Render(gap) + descriptionStyle.Render(match.Description)
 			rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, content, accentColor))
 		}
@@ -354,6 +370,17 @@ func inputSurfaceRow(width, accentWidth, padding, contentWidth int, content, acc
 	content = ansi.Truncate(content, contentWidth, "")
 	contentCells := ansi.StringWidth(content)
 	remaining := max(0, contentWidth-contentCells)
+	return inputSurfaceRowWithSurface(width, accentWidth, padding, inputSurface(content+strings.Repeat(" ", remaining)), accentColor)
+}
+
+func inputSurfaceRowFilled(width, accentWidth, padding, contentWidth int, content, accentColor string) string {
+	content = ansi.Truncate(content, contentWidth, "")
+	contentCells := ansi.StringWidth(content)
+	remaining := max(0, contentWidth-contentCells)
+	return inputSurfaceRowWithSurface(width, accentWidth, padding, content+strings.Repeat(" ", remaining), accentColor)
+}
+
+func inputSurfaceRowWithSurface(width, accentWidth, padding int, surface, accentColor string) string {
 	var row strings.Builder
 	if accentWidth > 0 {
 		row.WriteString(lipgloss.NewStyle().Background(lipgloss.Color(accentColor)).Render(" "))
@@ -361,7 +388,7 @@ func inputSurfaceRow(width, accentWidth, padding, contentWidth int, content, acc
 	if padding > 0 {
 		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
 	}
-	row.WriteString(inputSurface(content + strings.Repeat(" ", remaining)))
+	row.WriteString(surface)
 	if padding > 0 {
 		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
 	}
