@@ -130,6 +130,9 @@ func (m *InputBoxCompModel) SetValue(text string) {
 	m.TextArea.CursorEnd()
 }
 
+// ResetPaletteDismiss clears the esc-dismissal pin so the palette reopens on the current draft.
+func (m *InputBoxCompModel) ResetPaletteDismiss() { m.paletteDismissedAt = "" }
+
 func (m *InputBoxCompModel) SetCommands(commands []agent.CommandInfo) {
 	m.Commands = append([]agent.CommandInfo(nil), commands...)
 }

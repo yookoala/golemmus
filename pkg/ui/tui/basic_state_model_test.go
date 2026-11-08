@@ -160,7 +160,8 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	model.Agent = client
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, client.commands) {
+	wantCommands := append(append([]agent.CommandInfo(nil), client.commands...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"})
+	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
 	}
 
@@ -168,6 +169,9 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if model.InputBox.PaletteRows() != 5 || !strings.Contains(model.View(), "/models") {
 		t.Fatalf("slash command palette did not open: rows=%d view=%q", model.InputBox.PaletteRows(), model.View())
+	}
+	if model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "settings" {
+		t.Fatalf("settings command is not last in palette listing: %+v", model.InputBox.Commands)
 	}
 	baseHeight := dynamicInputBoxHeight(30, 1)
 	outputHeight := 30 - model.InputBox.Height
@@ -237,6 +241,162 @@ func TestBasicStateModelCommandPaletteKeepsSmallTerminalLayout(t *testing.T) {
 	}
 }
 
+func TestBasicStateModelCtrlPOpensCommandPalette(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "/" || model.InputBox.PaletteMatchCount() == 0 || model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatalf("Ctrl+P did not open command palette: value=%q matches=%d focus=%v focused=%t", model.InputBox.Value(), model.InputBox.PaletteMatchCount(), model.Focus, model.InputBox.Focused)
+	}
+}
+
+func TestBasicStateModelCtrlPSubmissionRestoresDraft(t *testing.T) {
+	client := &commandListingTestClient{testAgentClient: &testAgentClient{sendErr: errors.New("commands are unavailable in simulation mode")}, commands: paletteTestCommands()}
+	model := NewBasicStateModel("hello")
+	model.Agent = client
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	model = updated.(BasicStateModel)
+	updated, submit := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if submit == nil {
+		t.Fatal("palette Enter returned no submit command")
+	}
+	updated, send := model.Update(submit())
+	model = updated.(BasicStateModel)
+	if send == nil {
+		t.Fatal("submitted agent command did not produce a send command")
+	}
+	updated, _ = model.Update(send())
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "hello" || model.PromptDraft != model.InputBox.Value() {
+		t.Fatalf("Ctrl+P submission did not restore saved draft: input=%q prompt=%q", model.InputBox.Value(), model.PromptDraft)
+	}
+	if !strings.Contains(model.OutputBox.Content, "commands are unavailable in simulation mode") {
+		t.Fatalf("mock command error was not shown: %q", model.OutputBox.Content)
+	}
+}
+
+func TestBasicStateModelSettingsSubmitIsHandledByTUI(t *testing.T) {
+	client := &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	model := NewBasicStateModel()
+	model.Agent = client
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/settings"})
+	model = updated.(BasicStateModel)
+	if !model.SettingsPaletteVisible || model.Focus != FocusSettingsPalette || model.InputBox.Value() != "" || model.PromptDraft != "" || model.InputBox.Focused {
+		t.Fatalf("/settings did not open settings with a cleared input: visible=%t focus=%v input=%q prompt=%q focused=%t", model.SettingsPaletteVisible, model.Focus, model.InputBox.Value(), model.PromptDraft, model.InputBox.Focused)
+	}
+	if cmd != nil || len(client.requests) != 0 || len(model.Conversation.Transcript.Snapshot().Items) != 0 {
+		t.Fatalf("/settings reached the agent or changed conversation: cmd=%t requests=%+v items=%+v", cmd != nil, client.requests, model.Conversation.Transcript.Snapshot().Items)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.SettingsPaletteVisible || model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatalf("Ctrl+P did not close the settings popup: visible=%t focus=%v focused=%t", model.SettingsPaletteVisible, model.Focus, model.InputBox.Focused)
+	}
+
+	typed := NewBasicStateModel()
+	updated, _ = typed.Update(component.InputSubmitMsg{Value: "/settings "})
+	typed = updated.(BasicStateModel)
+	if !typed.SettingsPaletteVisible || typed.InputBox.Value() != "" {
+		t.Fatalf("typed /settings with trailing whitespace was not intercepted: visible=%t input=%q", typed.SettingsPaletteVisible, typed.InputBox.Value())
+	}
+}
+
+func TestBasicStateModelSettingsPaletteSelectionRestoresCtrlPDraft(t *testing.T) {
+	model := NewBasicStateModel("hello")
+	model.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	for i := 0; i < 5; i++ {
+		updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+		model = updated.(BasicStateModel)
+	}
+	updated, submit := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if submit == nil {
+		t.Fatal("settings palette selection returned no submit command")
+	}
+	updated, cmd := model.Update(submit())
+	model = updated.(BasicStateModel)
+	if !model.SettingsPaletteVisible || model.InputBox.Value() != "hello" || model.PromptDraft != "hello" || cmd != nil {
+		t.Fatalf("settings selection did not restore saved draft: visible=%t input=%q prompt=%q cmd=%t", model.SettingsPaletteVisible, model.InputBox.Value(), model.PromptDraft, cmd != nil)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if model.SettingsPaletteVisible || model.InputBox.Value() != "hello" {
+		t.Fatalf("closing settings changed restored draft: visible=%t input=%q", model.SettingsPaletteVisible, model.InputBox.Value())
+	}
+}
+
+func TestBasicStateModelCtrlPRearmsDismissedSlashPalette(t *testing.T) {
+	model := NewBasicStateModel("/")
+	model.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if model.InputBox.PaletteMatchCount() != 0 {
+		t.Fatal("Esc did not dismiss slash palette")
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "/" || model.InputBox.PaletteMatchCount() == 0 {
+		t.Fatalf("Ctrl+P did not re-arm dismissed slash palette: value=%q matches=%d", model.InputBox.Value(), model.InputBox.PaletteMatchCount())
+	}
+}
+
+func TestBasicStateModelCtrlPRestoresDraftBeforeFullScreenRoundTrip(t *testing.T) {
+	model := NewBasicStateModel("hello")
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	full, ok := updated.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Ctrl+F returned %T, want FullScreenOutputStateModel", updated)
+	}
+	returned := full.returnToBasic(nil)
+	if returned.InputBox.Value() != "hello" || returned.PromptDraft != returned.InputBox.Value() {
+		t.Fatalf("Ctrl+F round-trip lost saved draft: input=%q prompt=%q", returned.InputBox.Value(), returned.PromptDraft)
+	}
+}
+
+func TestBasicStateModelCtrlPRestoresDraftAfterSmallTerminalHistoryNavigation(t *testing.T) {
+	model := NewBasicStateModel("hello")
+	model.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
+	model.PromptHistory = []db.PromptHistory{{ID: 1, Content: "previous prompt"}}
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 9})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	if model.InputBox.PaletteRows() != 0 {
+		t.Fatalf("small terminal has %d palette rows, want 0", model.InputBox.PaletteRows())
+	}
+	model.InputBox.CursorToInputStart()
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "hello" || model.PromptDraft != "hello" || model.paletteSaveActive {
+		t.Fatalf("history navigation did not restore and end Ctrl+P session: input=%q prompt=%q active=%t", model.InputBox.Value(), model.PromptDraft, model.paletteSaveActive)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() == "hello" {
+		t.Fatal("stale Ctrl+P draft was resurrected after history navigation")
+	}
+}
+
 func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
 	model, _, _, handoff := newSessionRestoreViewFixture(t)
 	model.Initialized = true
@@ -249,7 +409,8 @@ func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
 	leased := handoff.Session()
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
 	model = updated.(BasicStateModel)
-	if !reflect.DeepEqual(model.InputBox.Commands, model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()) {
+	wantCommands := append(append([]agent.CommandInfo(nil), model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"})
+	if !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("restored input box lost command listing: %+v", model.InputBox.Commands)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
@@ -1771,18 +1932,15 @@ func TestBasicStateModelPgUpPgDnScrollOutputWhileKeepingInputFocus(t *testing.T)
 func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) {
 	model := NewBasicStateModel()
 	model.InputBox.SetValue("draft")
-	updated, settingsCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	model = updated.(BasicStateModel)
-	if !model.SettingsPaletteVisible || model.Focus != FocusSettingsPalette {
-		t.Fatalf("Ctrl+P did not open settings palette: visible=%t focus=%v", model.SettingsPaletteVisible, model.Focus)
-	}
-	if settingsCmd != nil {
-		t.Fatal("opening settings without a database should not schedule a load command")
+	if model.InputBox.Value() != "/" || model.InputBox.PaletteMatchCount() == 0 || model.Focus != FocusInputBox {
+		t.Fatalf("Ctrl+P did not open command palette: value=%q matches=%d focus=%v", model.InputBox.Value(), model.InputBox.PaletteMatchCount(), model.Focus)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
-	if model.SettingsPaletteVisible || model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatal("Esc did not close settings and restore input focus")
+	if model.InputBox.PaletteMatchCount() != 0 || model.InputBox.Value() != "draft" || model.Focus != FocusInputBox || !model.InputBox.Focused {
+		t.Fatalf("Esc did not dismiss palette and restore draft/focus: value=%q matches=%d focus=%v focused=%t", model.InputBox.Value(), model.InputBox.PaletteMatchCount(), model.Focus, model.InputBox.Focused)
 	}
 	updated, enableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
@@ -1820,12 +1978,24 @@ func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) 
 func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.T) {
 	database := newTestPromptDatabase(t)
 	instance1 := NewBasicStateModelWithDB(database)
+	instance1.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
 	updated, _ := instance1.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	instance1 = updated.(BasicStateModel)
-	updated, loadCommand := instance1.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, _ = instance1.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	instance1 = updated.(BasicStateModel)
+	for i := 0; i < 5; i++ {
+		updated, _ = instance1.Update(tea.KeyMsg{Type: tea.KeyDown})
+		instance1 = updated.(BasicStateModel)
+	}
+	updated, submitCommand := instance1.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	instance1 = updated.(BasicStateModel)
+	if submitCommand == nil {
+		t.Fatal("selecting settings did not return a submit command")
+	}
+	updated, loadCommand := instance1.Update(submitCommand())
 	instance1 = updated.(BasicStateModel)
 	if !instance1.SettingsPaletteVisible || instance1.Focus != FocusSettingsPalette || loadCommand == nil {
-		t.Fatalf("Ctrl+P did not open and load settings: visible=%t focus=%v cmd=%t", instance1.SettingsPaletteVisible, instance1.Focus, loadCommand != nil)
+		t.Fatalf("selecting settings did not open and load settings: visible=%t focus=%v cmd=%t", instance1.SettingsPaletteVisible, instance1.Focus, loadCommand != nil)
 	}
 	loadMsg, ok := loadCommand().(tuiSettingsLoadMsg)
 	if !ok {
@@ -1833,6 +2003,9 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	}
 	updated, _ = instance1.Update(loadMsg)
 	instance1 = updated.(BasicStateModel)
+	if instance1.InputBox.Value() != "" {
+		t.Fatalf("settings selection should preserve the initially empty draft, got %q", instance1.InputBox.Value())
+	}
 	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "STATUS / API") {
 		t.Fatalf("settings overlay did not preserve the underlying view: %q", view)
 	}
@@ -3111,6 +3284,22 @@ func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestor
 	}
 	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
 	return model, client, target, handoff
+}
+
+func TestSessionRestoreClearsPendingCtrlPPaletteDraft(t *testing.T) {
+	model, _, _, handoff := newSessionRestoreViewFixture(t)
+	model.SetInput("stale draft")
+	model.paletteSavedDraft = "saved palette draft"
+	model.paletteSaveActive = true
+	leased := handoff.Session()
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	model = updated.(BasicStateModel)
+	if model.paletteSaveActive || model.paletteSavedDraft != "" {
+		t.Fatalf("session restore retained pending palette draft: active=%t saved=%q", model.paletteSaveActive, model.paletteSavedDraft)
+	}
+	if model.InputBox.Value() != "" || model.PromptDraft != "" {
+		t.Fatalf("session restore did not keep restored draft intact: input=%q prompt=%q", model.InputBox.Value(), model.PromptDraft)
+	}
 }
 
 func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
