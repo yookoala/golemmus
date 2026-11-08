@@ -38,9 +38,12 @@ type BasicStateModel struct {
 	Selection              *agent.SelectionRequest
 	PromptHistoryIndex     int
 	PromptHistoryDraft     string
+	paletteSavedDraft      string
+	paletteSaveActive      bool
 }
 
 const stopConfirmationWindow = 2 * time.Second
+const tuiSettingsCommand = agent.CommandName("settings")
 
 type BasicStateFocus int
 
@@ -252,6 +255,31 @@ func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
 	return *m, m.InputBox.Focus()
 }
 
+func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
+	m.SettingsPaletteVisible = true
+	m.Focus = FocusSettingsPalette
+	m.InputBox.Blur()
+	m.refreshSettingsPalette()
+	if m.Database != nil {
+		return *m, loadTUISettings(m.Database)
+	}
+	return *m, nil
+}
+
+// restoreCtrlPPaletteDraft ends the Ctrl+P palette session and returns the saved draft.
+// force ignores a still-open palette (leaving the input entirely, e.g. ctrl+f);
+// otherwise it waits for the palette to close.
+func (m *BasicStateModel) restoreCtrlPPaletteDraft(force bool) {
+	if !m.paletteSaveActive || (!force && m.InputBox.PaletteMatchCount() > 0) {
+		return
+	}
+	m.InputBox.SetValue(m.paletteSavedDraft)
+	m.paletteSaveActive = false
+	m.paletteSavedDraft = ""
+	m.PromptDraft = m.InputBox.Value()
+	m.resize(m.ViewWidth, m.ViewHeight)
+}
+
 func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
 	value := ""
 	var command tea.Cmd
@@ -435,6 +463,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.CommandsLoaded = true
 		m.syncAgentCommands()
 	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok &&
+		strings.TrimSpace(submit.Value) == "/"+string(tuiSettingsCommand) {
+		m.InputBox.SetValue("")
+		m.PromptDraft = ""
+		m.resetPromptHistoryNavigation()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
+		updated, cmd := m.openSettingsPalette()
+		return updated, cmd
+	}
 	previousSubagentCount := len(m.Subagents)
 	previousGlobalState := m.GlobalState
 	sessionUpdate := (&m.GlobalState).Update(msg)
@@ -458,6 +496,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.InputBox.SetValue("")
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
+		m.restoreCtrlPPaletteDraft(false)
 		m.Sidebar.MouseMode = m.MouseMode
 		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 		if sessionUpdate.TUISettingsChanged {
@@ -602,14 +641,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.SettingsPaletteVisible {
 				return m.closeSettingsPalette()
 			}
-			m.SettingsPaletteVisible = true
-			m.Focus = FocusSettingsPalette
-			m.InputBox.Blur()
-			m.refreshSettingsPalette()
-			if m.Database != nil {
-				return m, loadTUISettings(m.Database)
-			}
-			return m, nil
+			m.paletteSavedDraft = m.InputBox.Value()
+			m.paletteSaveActive = true
+			m.InputBox.SetValue("/")
+			m.InputBox.ResetPaletteDismiss()
+			m.PromptDraft = m.InputBox.Value()
+			m.Focus = FocusInputBox
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, m.InputBox.Focus()
 		}
 		if m.SettingsPaletteVisible {
 			if msg.String() == "esc" {
@@ -620,6 +659,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if msg.String() == "ctrl+f" {
+			m.restoreCtrlPPaletteDraft(true)
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}
 		if msg.String() == "esc" && m.Receiving {
@@ -651,6 +691,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if msg.String() == "up" && m.InputBox.CursorAtInputStart() {
 				m.navigatePromptHistory(msg.String())
+				m.restoreCtrlPPaletteDraft(false)
 				m.InputBox.CursorToInputStart()
 				return m, nil
 			}
@@ -660,6 +701,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if msg.String() == "down" && m.InputBox.CursorAtInputEnd() {
 				m.navigatePromptHistory(msg.String())
+				m.restoreCtrlPPaletteDraft(false)
 				return m, nil
 			}
 			if msg.String() == "down" && m.InputBox.TextArea.Line() == m.InputBox.TextArea.LineCount()-1 {
@@ -694,6 +736,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.InputBox, cmd = m.InputBox.Update(msg)
 		m.PromptDraft = m.InputBox.Value()
 		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
 		return m, cmd
 	}
 	if m.Focus == FocusOutputBox {
@@ -723,6 +766,8 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 		m.Focus = FocusInputBox
 		m.PromptHistoryIndex = -1
 		m.PromptHistoryDraft = ""
+		m.paletteSaveActive = false
+		m.paletteSavedDraft = ""
 		m.resize(m.ViewWidth, m.ViewHeight)
 	})
 }
@@ -1054,9 +1099,12 @@ func (m *BasicStateModel) resize(width, height int) {
 }
 
 func (m *BasicStateModel) syncAgentCommands() {
+	commands := []agent.CommandInfo{}
 	if lister, ok := m.Agent.(interface{ Commands() []agent.CommandInfo }); ok {
-		m.InputBox.SetCommands(lister.Commands())
+		commands = append(commands, lister.Commands()...)
 	}
+	commands = append(commands, agent.CommandInfo{Name: tuiSettingsCommand, Description: "Open the settings popup"})
+	m.InputBox.SetCommands(commands)
 }
 
 func dynamicInputBoxHeight(available, draftLines int) int {
