@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+	"github.com/yookoala/golemmus/pkg/agent"
 )
 
 type InputSubmitMsg struct {
@@ -31,6 +32,11 @@ type InputBoxCompModel struct {
 	EnterKeyMode EnterKeyMode
 	Model        string
 	Provider     string
+	Commands     []agent.CommandInfo
+
+	paletteIndex       int
+	paletteDismissedAt string
+	paletteRows        int
 }
 
 const (
@@ -71,18 +77,43 @@ func (m InputBoxCompModel) Init() tea.Cmd {
 
 func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 	if keyMsg, ok := msg.(tea.KeyMsg); ok {
-		shouldSubmit := keyMsg.String() == "enter"
-		if m.EnterKeyMode == EnterKeyModeNewline {
-			shouldSubmit = keyMsg.Type == tea.KeyCtrlS || keyMsg.String() == "ctrl+s"
-		}
-		if shouldSubmit {
+		matches := m.paletteMatches()
+		if m.paletteOpen() {
+			switch keyMsg.String() {
+			case "up":
+				index := m.paletteHighlight(matches)
+				m.paletteIndex = (index + len(matches) - 1) % len(matches)
+				return m, nil
+			case "down":
+				index := m.paletteHighlight(matches)
+				m.paletteIndex = (index + 1) % len(matches)
+				return m, nil
+			case "esc":
+				m.paletteDismissedAt = m.Value()
+				return m, nil
+			}
+			if shouldSubmit(keyMsg, m.EnterKeyMode) {
+				command := "/" + string(matches[m.paletteHighlight(matches)].Name)
+				return m, func() tea.Msg { return InputSubmitMsg{Value: command} }
+			}
+		} else if shouldSubmit(keyMsg, m.EnterKeyMode) {
 			return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
 		}
 	}
 
 	var cmd tea.Cmd
 	m.TextArea, cmd = m.TextArea.Update(msg)
+	if m.paletteDismissedAt != m.Value() {
+		m.paletteDismissedAt = ""
+	}
 	return m, cmd
+}
+
+func shouldSubmit(keyMsg tea.KeyMsg, mode EnterKeyMode) bool {
+	if mode == EnterKeyModeNewline {
+		return keyMsg.Type == tea.KeyCtrlS || keyMsg.String() == "ctrl+s"
+	}
+	return keyMsg.String() == "enter"
 }
 
 func (m *InputBoxCompModel) SetEnterKeyMode(mode EnterKeyMode) {
@@ -97,6 +128,59 @@ func (m *InputBoxCompModel) SetEnterKeyMode(mode EnterKeyMode) {
 func (m *InputBoxCompModel) SetValue(text string) {
 	m.TextArea.SetValue(text)
 	m.TextArea.CursorEnd()
+}
+
+func (m *InputBoxCompModel) SetCommands(commands []agent.CommandInfo) {
+	m.Commands = append([]agent.CommandInfo(nil), commands...)
+}
+
+func (m InputBoxCompModel) paletteFilter() string {
+	draft := m.Value()
+	if !strings.HasPrefix(draft, "/") {
+		return ""
+	}
+	return strings.ToLower(strings.TrimPrefix(draft, "/"))
+}
+
+func (m InputBoxCompModel) paletteMatches() []agent.CommandInfo {
+	draft := m.Value()
+	if !strings.HasPrefix(draft, "/") || strings.ContainsAny(draft, " \t\r\n") {
+		return nil
+	}
+	filter := m.paletteFilter()
+	matches := make([]agent.CommandInfo, 0, len(m.Commands))
+	for _, command := range m.Commands {
+		if strings.HasPrefix(strings.ToLower(string(command.Name)), filter) {
+			matches = append(matches, command)
+		}
+	}
+	return matches
+}
+
+func (m InputBoxCompModel) paletteOpen() bool {
+	return m.paletteDismissedAt != m.Value() && len(m.paletteMatches()) > 0
+}
+
+func (m InputBoxCompModel) PaletteMatchCount() int {
+	if !m.paletteOpen() {
+		return 0
+	}
+	return len(m.paletteMatches())
+}
+
+func (m *InputBoxCompModel) SetPaletteRows(rows int) {
+	m.paletteRows = max(0, rows)
+}
+
+func (m InputBoxCompModel) PaletteRows() int {
+	if !m.paletteOpen() {
+		return 0
+	}
+	return min(m.paletteRows, len(m.paletteMatches()))
+}
+
+func (m InputBoxCompModel) paletteHighlight(matches []agent.CommandInfo) int {
+	return min(m.paletteIndex, len(matches)-1)
 }
 
 func (m *InputBoxCompModel) Focus() tea.Cmd {
@@ -154,8 +238,9 @@ func (m *InputBoxCompModel) SetSize(width, height int) {
 		m.Height = height
 	}
 	outerWidth, outerHeight := m.dimensions()
+	surfaceHeight := outerHeight - m.PaletteRows()
 	contentWidth, _, _ := inputHorizontalLayout(outerWidth)
-	viewportHeight := inputViewportHeight(outerHeight)
+	viewportHeight := inputViewportHeight(surfaceHeight)
 	m.TextArea.SetWidth(contentWidth)
 	m.TextArea.SetHeight(viewportHeight)
 	// Seed the viewport content before resizing it so cursor repositioning can
@@ -166,12 +251,14 @@ func (m *InputBoxCompModel) SetSize(width, height int) {
 
 func (m InputBoxCompModel) View() string {
 	width, height := m.dimensions()
+	visible := m.PaletteRows()
+	surfaceHeight := height - visible
 	contentWidth, accentWidth, padding := inputHorizontalLayout(width)
 	accentColor := inputAccentBlurred
 	if m.Focused {
 		accentColor = inputAccentFocused
 	}
-	viewportHeight := inputViewportHeight(height)
+	viewportHeight := inputViewportHeight(surfaceHeight)
 	textArea := m.TextArea
 	textArea.SetWidth(contentWidth)
 	textArea.SetHeight(viewportHeight)
@@ -188,21 +275,41 @@ func (m InputBoxCompModel) View() string {
 	}
 
 	rows := make([]string, 0, height)
-	if height >= 5 {
+	if visible > 0 {
+		matches := m.paletteMatches()
+		start := min(max(0, m.paletteHighlight(matches)-(visible-1)), len(matches)-visible)
+		maxNameWidth := 0
+		for _, match := range matches {
+			maxNameWidth = max(maxNameWidth, ansi.StringWidth(string(match.Name)))
+		}
+		nameColumnWidth := min(maxNameWidth+3, 24)
+		for row := 0; row < visible; row++ {
+			match := matches[start+row]
+			highlighted := start+row == m.paletteHighlight(matches)
+			name := "/" + string(match.Name)
+			nameStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Bold(highlighted).Reverse(highlighted)
+			gapStyle := lipgloss.NewStyle().Reverse(highlighted)
+			descriptionStyle := placeholderStyle.Reverse(highlighted)
+			gap := strings.Repeat(" ", max(1, nameColumnWidth-ansi.StringWidth(name)))
+			content := nameStyle.Render(name) + gapStyle.Render(gap) + descriptionStyle.Render(match.Description)
+			rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, content, accentColor))
+		}
+	}
+	if surfaceHeight >= 5 {
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, "", accentColor))
 	}
 	for _, line := range textRows {
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, line, accentColor))
 	}
-	if height >= 3 {
+	if surfaceHeight >= 3 {
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, "", accentColor))
 	}
-	if height >= 2 {
+	if surfaceHeight >= 2 {
 		footer := inputFooterText(m.Model, m.Provider, contentWidth)
 		footer = lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(footer)
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, footer, accentColor))
 	}
-	if height >= 4 {
+	if surfaceHeight >= 4 {
 		rows = append(rows, inputHalfRow(width, accentWidth, accentColor))
 	}
 	return strings.Join(rows, "\n")
@@ -216,6 +323,9 @@ func (m InputBoxCompModel) dimensions() (int, int) {
 	height := m.Height
 	if height <= 0 {
 		height = max(5, m.TextArea.Height()+4)
+	}
+	if visible := m.PaletteRows(); visible > 0 {
+		height = max(height, 5+visible)
 	}
 	return width, height
 }

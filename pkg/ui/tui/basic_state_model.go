@@ -34,6 +34,7 @@ type BasicStateModel struct {
 	StopConfirmationUntil  time.Time
 	ModelSelectorVisible   bool
 	SettingsPaletteVisible bool
+	CommandsLoaded         bool
 	Selection              *agent.SelectionRequest
 	PromptHistoryIndex     int
 	PromptHistoryDraft     string
@@ -430,6 +431,10 @@ func (m BasicStateModel) Init() tea.Cmd {
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if !m.CommandsLoaded {
+		m.CommandsLoaded = true
+		m.syncAgentCommands()
+	}
 	previousSubagentCount := len(m.Subagents)
 	previousGlobalState := m.GlobalState
 	sessionUpdate := (&m.GlobalState).Update(msg)
@@ -638,6 +643,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.Focus == FocusInputBox && (msg.String() == "up" || msg.String() == "down") {
+			if m.InputBox.PaletteRows() > 0 {
+				var cmd tea.Cmd
+				m.InputBox, cmd = m.InputBox.Update(msg)
+				m.PromptDraft = m.InputBox.Value()
+				return m, cmd
+			}
 			if msg.String() == "up" && m.InputBox.CursorAtInputStart() {
 				m.navigatePromptHistory(msg.String())
 				m.InputBox.CursorToInputStart()
@@ -698,6 +709,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 	m.GlobalState.completeSessionRestore(effect, func() {
 		m.InputBox = component.NewInputBoxModel()
+		m.syncAgentCommands()
 		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
 		m.syncPromptIdentity()
 		m.OutputBox = component.NewOutputBoxModelWithConversation(effect.RestoredConversation)
@@ -1014,25 +1026,37 @@ func (m *BasicStateModel) resize(width, height int) {
 	}
 	available := height - tabBarHeight
 	inputHeight := 0
+	paletteRows := 0
 	if available >= 10 {
 		draftLines := strings.Count(m.InputBox.Value(), "\n") + 1
 		inputHeight = dynamicInputBoxHeight(available, draftLines)
+		paletteRows = min(m.InputBox.PaletteMatchCount(), 5, available-1-inputHeight)
+		if paletteRows < 0 {
+			paletteRows = 0
+		}
 	} else {
 		inputHeight = min(height-1, max(5, height/4))
 		if height == 1 {
 			inputHeight = 1
 		}
 	}
-	outputHeight := max(0, height-inputHeight-tabBarHeight)
+	m.InputBox.SetPaletteRows(paletteRows)
+	outputHeight := max(0, height-inputHeight-paletteRows-tabBarHeight)
 
 	m.Sidebar.SetSize(sidebarWidth, height)
-	m.InputBox.SetSize(mainWidth, max(1, inputHeight))
+	m.InputBox.SetSize(mainWidth, max(1, inputHeight+paletteRows))
 	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
 	// Basic mode reclaims the two rows formerly used by the output border.
 	m.OutputBox.SyncViewportHeight()
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
+}
+
+func (m *BasicStateModel) syncAgentCommands() {
+	if lister, ok := m.Agent.(interface{ Commands() []agent.CommandInfo }); ok {
+		m.InputBox.SetCommands(lister.Commands())
+	}
 }
 
 func dynamicInputBoxHeight(available, draftLines int) int {
