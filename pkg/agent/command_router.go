@@ -8,6 +8,7 @@ import (
 
 type CommandHandler interface {
 	Name() CommandName
+	Description() string
 	Handle(request *Request)
 }
 
@@ -15,6 +16,7 @@ type commandRouter struct {
 	chCommands     chan *Request
 	commandWorkers chan struct{}
 	handlers       map[CommandName]CommandHandler
+	handlerOrder   []CommandHandler
 	modelCmd       *modelCommand
 	events         EventPublisher
 	gate           *operationGate
@@ -41,7 +43,16 @@ func (r *commandRouter) Events() EventPublisher {
 func (r *commandRouter) Register(handlers ...CommandHandler) {
 	for _, handler := range handlers {
 		r.handlers[handler.Name()] = handler
+		r.handlerOrder = append(r.handlerOrder, handler)
 	}
+}
+
+func (r *commandRouter) Commands() []CommandInfo {
+	commands := make([]CommandInfo, 0, len(r.handlerOrder))
+	for _, handler := range r.handlerOrder {
+		commands = append(commands, CommandInfo{Name: handler.Name(), Description: handler.Description()})
+	}
+	return commands
 }
 
 func (r *commandRouter) Send(request *Request) error {

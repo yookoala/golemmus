@@ -375,6 +375,25 @@ func (a *Agent) ActiveModelState() ModelState {
 	return a.modelRegistry.ActiveModelState()
 }
 
+// RegisterCommand adds an externally implemented command to the registry.
+// Must be called before the agent's run loop starts. The name must be
+// non-empty and unused.
+func (a *Agent) RegisterCommand(handler CommandHandler) error {
+	if handler.Name() == "" {
+		return fmt.Errorf("command name is required")
+	}
+	if _, exists := a.commands.handlers[handler.Name()]; exists {
+		return fmt.Errorf("command %q is already registered", handler.Name())
+	}
+	a.commands.Register(handler)
+	return nil
+}
+
+// Commands returns the registered commands in registration order.
+func (a *Agent) Commands() []CommandInfo {
+	return a.commands.Commands()
+}
+
 // GetHistory returns a cloned snapshot of the conversation history.
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
 	messages := a.sess.Messages()
