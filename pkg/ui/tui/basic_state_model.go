@@ -188,6 +188,7 @@ func (m *BasicStateModel) SetInput(text string) {
 	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue(text)
 	m.PromptDraft = text
+	m.resize(m.ViewWidth, m.ViewHeight)
 }
 
 func (m *BasicStateModel) syncSessionTitle() {
@@ -449,6 +450,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.ClearPromptDraft {
 			m.InputBox.SetValue("")
+			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		m.Sidebar.MouseMode = m.MouseMode
 		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
@@ -655,6 +657,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.InputBox, cmd = m.InputBox.Update(msg)
 			m.PromptDraft = m.InputBox.Value()
+			m.resize(m.ViewWidth, m.ViewHeight)
 			return m, cmd
 		}
 		if m.Focus == FocusInputBox {
@@ -666,6 +669,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.InputBox, cmd = m.InputBox.Update(msg)
 		m.PromptDraft = m.InputBox.Value()
+		m.resize(m.ViewWidth, m.ViewHeight)
 		return m, cmd
 	}
 	if m.Focus == FocusOutputBox {
@@ -950,6 +954,7 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 		}
 		m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
 		m.PromptDraft = m.InputBox.Value()
+		m.resize(m.ViewWidth, m.ViewHeight)
 		return
 	}
 
@@ -959,12 +964,14 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 	if m.PromptHistoryIndex == 0 {
 		m.InputBox.SetValue(m.PromptHistoryDraft)
 		m.PromptDraft = m.InputBox.Value()
+		m.resize(m.ViewWidth, m.ViewHeight)
 		m.resetPromptHistoryNavigation()
 		return
 	}
 	m.PromptHistoryIndex--
 	m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
 	m.PromptDraft = m.InputBox.Value()
+	m.resize(m.ViewWidth, m.ViewHeight)
 }
 
 func (m *BasicStateModel) resetPromptHistoryNavigation() {
@@ -988,13 +995,20 @@ func (m *BasicStateModel) resize(width, height int) {
 
 	mainWidth, sidebarWidth, _ := basicPaneWidths(width, m.SidebarVisible)
 
-	inputHeight := min(height-1, max(5, height/4))
-	if height == 1 {
-		inputHeight = 1
-	}
 	tabBarHeight := 0
 	if len(m.Subagents) > 0 {
 		tabBarHeight = 1
+	}
+	available := height - tabBarHeight
+	inputHeight := 0
+	if available >= 10 {
+		draftLines := strings.Count(m.InputBox.Value(), "\n") + 1
+		inputHeight = min(available/2, draftLines+4)
+	} else {
+		inputHeight = min(height-1, max(5, height/4))
+		if height == 1 {
+			inputHeight = 1
+		}
 	}
 	outputHeight := max(0, height-inputHeight-tabBarHeight)
 

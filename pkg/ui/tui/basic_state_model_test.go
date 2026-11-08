@@ -568,7 +568,7 @@ func TestBasicStateModel_Update(t *testing.T) {
 }
 
 func TestOutputBoxFillsAllocationWithConditionalMargin(t *testing.T) {
-	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 28}, {100, 40, 29}} {
+	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 32}, {100, 40, 34}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -592,7 +592,7 @@ func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
 	for _, size := range []struct {
 		width, height, outputHeight, outputRows int
 		margin                                  bool
-	}{{100, 24, 18, 17, true}, {100, 9, 4, 3, true}, {100, 8, 3, 3, false}} {
+	}{{100, 24, 19, 18, true}, {100, 9, 4, 3, true}, {100, 8, 3, 3, false}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -657,7 +657,7 @@ func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
 			model = updated.(BasicStateModel)
 			mainWidth := size.width - size.sidebarWidth - 1
-			inputHeight := min(size.height-1, max(5, size.height/4))
+			inputHeight := 5
 			outputHeight := size.height - inputHeight
 			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
 				t.Fatalf("sidebar outer size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
@@ -691,6 +691,129 @@ func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
+	tests := []struct {
+		name       string
+		height     int
+		tabs       bool
+		draftLines int
+		wantInput  int
+	}{
+		{name: "compact on tall terminal", height: 40, draftLines: 1, wantInput: 5},
+		{name: "dynamic threshold cap", height: 10, draftLines: 2, wantInput: 5},
+		{name: "half-cap still compact", height: 11, draftLines: 2, wantInput: 5},
+		{name: "first growable height", height: 12, draftLines: 2, wantInput: 6},
+		{name: "dynamic threshold cap with tabs", height: 11, tabs: true, draftLines: 2, wantInput: 5},
+		{name: "half-cap compact with tabs", height: 12, tabs: true, draftLines: 2, wantInput: 5},
+		{name: "first growable height with tabs", height: 13, tabs: true, draftLines: 2, wantInput: 6},
+		{name: "one row per draft line", height: 40, draftLines: 6, wantInput: 10},
+		{name: "cap boundary", height: 40, draftLines: 16, wantInput: 20},
+		{name: "one past cap boundary", height: 40, draftLines: 17, wantInput: 20},
+		{name: "tab bar available height", height: 41, tabs: true, draftLines: 16, wantInput: 20},
+		{name: "tab bar odd-height cap rounds down", height: 40, tabs: true, draftLines: 20, wantInput: 19},
+	}
+	for height := 1; height <= 9; height++ {
+		for _, tabs := range []bool{false, true} {
+			wantInput := min(height-1, max(5, height/4))
+			if height == 1 {
+				wantInput = 1
+			}
+			name := fmt.Sprintf("small height %d tabs %t", height, tabs)
+			tests = append(tests, struct {
+				name       string
+				height     int
+				tabs       bool
+				draftLines int
+				wantInput  int
+			}{name: name, height: height, tabs: tabs, draftLines: 4, wantInput: wantInput})
+		}
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			model := NewBasicStateModel()
+			if test.tabs {
+				model.Subagents = []*SubagentTabState{{ID: "subagent"}}
+			}
+			model.InputBox.SetValue(strings.TrimSuffix(strings.Repeat("x\n", test.draftLines), "\n"))
+			updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: test.height})
+			model = updated.(BasicStateModel)
+			if model.InputBox.Height != test.wantInput {
+				t.Fatalf("input height = %d, want %d", model.InputBox.Height, test.wantInput)
+			}
+
+			tabBarHeight := 0
+			if test.tabs {
+				tabBarHeight = 1
+			}
+			outputHeight := max(0, test.height-test.wantInput-tabBarHeight)
+			wantOutput := max(1, outputHeight-2-basicOutputMargin(outputHeight))
+			if model.OutputBox.Height != wantOutput {
+				t.Fatalf("output height = %d, want %d from output allocation %d", model.OutputBox.Height, wantOutput, outputHeight)
+			}
+		})
+	}
+}
+
+func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	model = updated.(BasicStateModel)
+	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
+
+	update := func(msg tea.Msg) {
+		t.Helper()
+		updated, _ := model.Update(msg)
+		model = updated.(BasicStateModel)
+	}
+	assertAllocation := func(wantLines, wantInput int) {
+		t.Helper()
+		if got := strings.Count(model.InputBox.Value(), "\n") + 1; got != wantLines {
+			t.Fatalf("draft lines = %d, want %d; draft = %q", got, wantLines, model.InputBox.Value())
+		}
+		if model.InputBox.Height != wantInput {
+			t.Fatalf("input height = %d, want %d for %d draft lines", model.InputBox.Height, wantInput, wantLines)
+		}
+		outputHeight := 20 - wantInput
+		wantOutput := max(1, outputHeight-2-basicOutputMargin(outputHeight))
+		if model.OutputBox.Height != wantOutput {
+			t.Fatalf("output height = %d, want %d at input height %d", model.OutputBox.Height, wantOutput, wantInput)
+		}
+		wantViewport := wantInput - 4
+		if model.InputBox.TextArea.Height() != wantViewport {
+			t.Fatalf("textarea height = %d, want %d at input height %d", model.InputBox.TextArea.Height(), wantViewport, wantInput)
+		}
+	}
+
+	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	assertAllocation(1, 5)
+	for lines := 2; lines <= 8; lines++ {
+		update(tea.KeyMsg{Type: tea.KeyEnter})
+		assertAllocation(lines, min(10, lines+4))
+		if lines <= 6 && model.OutputBox.Height != 12-(lines-1) {
+			t.Fatalf("output height = %d after growing to %d lines, want %d", model.OutputBox.Height, lines, 12-(lines-1))
+		}
+	}
+	assertAllocation(8, 10)
+	for lines := 7; lines >= 1; lines-- {
+		update(tea.KeyMsg{Type: tea.KeyBackspace})
+		assertAllocation(lines, min(10, lines+4))
+	}
+
+	for model.InputBox.Value() != "" {
+		update(tea.KeyMsg{Type: tea.KeyBackspace})
+	}
+	assertAllocation(1, 5)
+	model.SetInput("a\nb\nc\nd\ne\nf")
+	if model.InputBox.Height != 10 {
+		t.Fatalf("SetInput did not resize to capped height: got %d, want 10", model.InputBox.Height)
+	}
+	model.Agent = &testAgentClient{}
+	updated, _ = model.Update(component.InputSubmitMsg{Value: model.InputBox.Value()})
+	model = updated.(BasicStateModel)
+	assertAllocation(1, 5)
 }
 
 func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
