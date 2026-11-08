@@ -27,6 +27,7 @@ type InputBoxCompModel struct {
 	Width        int
 	Height       int
 	Focused      bool
+	Placeholder  string
 	EnterKeyMode EnterKeyMode
 	Model        string
 	Provider     string
@@ -37,6 +38,7 @@ const (
 	inputForeground    = "#E2E8F0"
 	inputAccentFocused = "#5EEAD4"
 	inputAccentBlurred = "#64748B"
+	inputPlaceholder   = "#6B7280"
 )
 
 func NewInputBoxModel(initialText ...string) InputBoxCompModel {
@@ -46,10 +48,8 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea.BlurredStyle.CursorLine = lineStyle
 	textArea.FocusedStyle.Text = lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground))
 	textArea.BlurredStyle.Text = lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground))
-	textArea.FocusedStyle.Placeholder = lineStyle
-	textArea.BlurredStyle.Placeholder = lineStyle
 	textArea.Cursor.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Background(lipgloss.Color(inputBackground))
-	textArea.Placeholder = "Type a prompt or command"
+	textArea.Placeholder = ""
 	textArea.Prompt = ""
 	textArea.ShowLineNumbers = false
 	textArea.KeyMap.LinePrevious = key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "previous line"))
@@ -60,7 +60,7 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 		textArea.CursorEnd()
 	}
 
-	model := InputBoxCompModel{TextArea: textArea, Focused: true}
+	model := InputBoxCompModel{TextArea: textArea, Focused: true, Placeholder: "Type a prompt or command"}
 	model.SetEnterKeyMode(EnterKeyModeSubmit)
 	return model
 }
@@ -176,15 +176,15 @@ func (m InputBoxCompModel) View() string {
 	textArea.SetWidth(contentWidth)
 	textArea.SetHeight(viewportHeight)
 	textView := textArea.View()
-	if !textArea.Cursor.Blink && m.CursorAtInputEnd() {
-		textView = replaceReverseCursorSpace(textView)
-	}
 	textRows := strings.Split(textView, "\n")
 	if len(textRows) > viewportHeight {
 		textRows = textRows[:viewportHeight]
 	}
 	for len(textRows) < viewportHeight {
 		textRows = append(textRows, "")
+	}
+	if m.Placeholder != "" && m.TextArea.Value() == "" {
+		textRows[0] = placeholderCaretCell(m.TextArea.Cursor.Blink) + placeholderStyle.Render(m.Placeholder)
 	}
 
 	rows := make([]string, 0, height)
@@ -284,7 +284,7 @@ func inputSurface(text string) string {
 			break
 		}
 		end += index + 2
-		sequence := visibleCursorSGR(text[index : end+1])
+		sequence := text[index : end+1]
 		if segmentStart < index {
 			writeInputSurfaceSegment(&output, text[segmentStart:index], prefix, suffix, reverseVideo)
 		}
@@ -301,24 +301,6 @@ func inputSurface(text string) string {
 	}
 	output.WriteString(suffix)
 	return output.String()
-}
-
-func visibleCursorSGR(sequence string) string {
-	// Bubbles uses reverse video for its active cursor. Convert that role to
-	// underline so the cursor stays visible without swapping the surface colors.
-	parameters := strings.TrimSuffix(strings.TrimPrefix(sequence, "\x1b["), "m")
-	parts := strings.Split(parameters, ";")
-	changed := false
-	for index := range parts {
-		if parts[index] == "7" {
-			parts[index] = "4"
-			changed = true
-		}
-	}
-	if !changed {
-		return sequence
-	}
-	return "\x1b[" + strings.Join(parts, ";") + "m"
 }
 
 func writeInputSurfaceSegment(output *strings.Builder, text, prefix, suffix string, reverseVideo bool) {
@@ -345,31 +327,6 @@ func reverseVideoAfterSGR(sequence string, reverseVideo bool) bool {
 		}
 	}
 	return reverseVideo
-}
-
-func replaceReverseCursorSpace(view string) string {
-	var output strings.Builder
-	reverseVideo := false
-	for index := 0; index < len(view); {
-		if view[index] == '\x1b' && index+1 < len(view) && view[index+1] == '[' {
-			end := strings.IndexByte(view[index+2:], 'm')
-			if end >= 0 {
-				end += index + 2
-				sequence := view[index : end+1]
-				output.WriteString(sequence)
-				reverseVideo = reverseVideoAfterSGR(sequence, reverseVideo)
-				index = end + 1
-				continue
-			}
-		}
-		if reverseVideo && view[index] == ' ' {
-			output.WriteString("▏")
-		} else {
-			output.WriteByte(view[index])
-		}
-		index++
-	}
-	return output.String()
 }
 
 func inputHalfRow(width, accentWidth int, accentColor string) string {
@@ -404,8 +361,20 @@ func inputFooterText(model, provider string, width int) string {
 }
 
 var (
+	placeholderStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder))
+
 	// panelTitle styles the optional output panel title.
 	panelTitle = lipgloss.NewStyle().
-		Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
-		Bold(true)
+			Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
+			Bold(true)
 )
+
+func placeholderCaretCell(blink bool) string {
+	if blink {
+		return lipgloss.NewStyle().Render(" ")
+	}
+	return lipgloss.NewStyle().
+		Foreground(lipgloss.Color(inputForeground)).
+		Background(lipgloss.Color(inputBackground)).
+		Reverse(true).Render(" ")
+}

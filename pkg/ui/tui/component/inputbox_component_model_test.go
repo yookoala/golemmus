@@ -45,8 +45,24 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 			if strings.TrimSpace(plainRows[0]) != "" {
 				t.Fatalf("top padding row is not blank: %q", plainRows[0])
 			}
-			if got := strings.Index(plainRows[1], "Type a prompt or command"); got != 3 {
-				t.Fatalf("placeholder starts at column %d, want accent + two padding cells: %q", got, plainRows[1])
+			if got := strings.Index(plainRows[1], "Type a prompt or command"); got != 4 {
+				t.Fatalf("placeholder starts at column %d, want accent + two padding cells + caret: %q", got, plainRows[1])
+			}
+			cells := terminalCellColors(rows[1])
+			inputBG := terminalCellColors(lipgloss.NewStyle().Background(lipgloss.Color(inputBackground)).Render(" "))[0].background
+			inputFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render("x"))[0].foreground
+			caret := cells[3]
+			if !caret.reverse || caret.background != inputFG || caret.foreground != inputBG {
+				t.Fatalf("placeholder caret cell = %+v, want reverse block with fg=%q/bg=%q", caret, inputBG, inputFG)
+			}
+			placeholderFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render("x"))[0].foreground
+			if placeholderFG == inputFG {
+				t.Fatalf("placeholder colour %q should differ from typed text %q", placeholderFG, inputFG)
+			}
+			for column := 4; column < 4+len("Type a prompt or command"); column++ {
+				if cells[column].foreground != placeholderFG {
+					t.Fatalf("placeholder cell %d foreground = %q, want rendered grey %q", column, cells[column].foreground, placeholderFG)
+				}
 			}
 			separator := size.height - 3
 			footer := size.height - 2
@@ -103,10 +119,14 @@ func TestInputBoxScrollableTypeAreaKeepsFixedFrameRows(t *testing.T) {
 	model.Model, model.Provider = "model-name", "provider-name"
 	model.SetSize(60, 12)
 	model.SetSize(60, 8)
-	model.CursorToLineEnd()
+	for i := 0; i < 8; i++ {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
 	bottomCursor := strings.Split(ansi.Strip(model.View()), "\n")
 
-	model.CursorToInputStart()
+	for i := 0; i < 8; i++ {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	}
 	topCursor := strings.Split(ansi.Strip(model.View()), "\n")
 	if len(bottomCursor) != 8 || len(topCursor) != 8 {
 		t.Fatalf("capped input render lengths = %d and %d, want 8", len(bottomCursor), len(topCursor))
@@ -257,6 +277,9 @@ func TestInputBoxViewHonorsColorProfiles(t *testing.T) {
 				t.Fatalf("profile %v row %d accent background = %q, want %q", profile, rowIndex, cells[0].background, accentBG)
 			}
 			for column := 1; column < len(cells); column++ {
+				if rowIndex == 1 && column == 3 {
+					continue
+				}
 				if cells[column].background != inputBG {
 					t.Fatalf("profile %v row %d cell %d background = %q, want input background %q", profile, rowIndex, column, cells[column].background, inputBG)
 				}
@@ -345,17 +368,21 @@ func TestInputBoxCursorContrastAcrossColorProfiles(t *testing.T) {
 					t.Fatalf("cursor cell %d outside %d styled cells", tc.cursorCell, len(cells))
 				}
 				cursor := cells[tc.cursorCell]
-				if cursor.background != inputBG || cursor.foreground != inputFG || cursor.foreground == cursor.background {
-					t.Fatalf("cursor contrast lost under %v: fg=%q bg=%q; want fg=%q/bg=%q", profile, cursor.foreground, cursor.background, inputFG, inputBG)
+				wantBG := inputFG
+				if tc.blink {
+					wantBG = inputBG
 				}
-				if cursor.underline != !tc.blink {
-					t.Fatalf("cursor phase under %v underline=%t, want %t", profile, cursor.underline, !tc.blink)
+				if cursor.background != wantBG {
+					t.Fatalf("cursor background under %v = %q, want %q", profile, cursor.background, wantBG)
+				}
+				if !tc.blink && cursor.foreground != inputBG {
+					t.Fatalf("visible cursor foreground under %v = %q, want block glyph %q", profile, cursor.foreground, inputBG)
+				}
+				if cursor.reverse != !tc.blink {
+					t.Fatalf("cursor phase under %v reverse=%t, want %t", profile, cursor.reverse, !tc.blink)
 				}
 				if tc.value != "" && !strings.Contains(ansi.Strip(rows[1]), tc.value) {
 					t.Fatalf("cursor phase hid the underlying text: %q", ansi.Strip(rows[1]))
-				}
-				if tc.atEnd && !tc.blink && !strings.Contains(ansi.Strip(rows[1]), "▏") {
-					t.Fatalf("active end-of-input cursor has no visible caret: %q", ansi.Strip(rows[1]))
 				}
 			})
 		}
@@ -365,6 +392,7 @@ func TestInputBoxCursorContrastAcrossColorProfiles(t *testing.T) {
 type terminalCellColor struct {
 	foreground string
 	background string
+	reverse    bool
 	underline  bool
 }
 
@@ -438,7 +466,7 @@ func terminalCellColors(row string) []terminalCellColor {
 			fg, bg = bg, fg
 		}
 		for cell := 0; cell < width; cell++ {
-			cells = append(cells, terminalCellColor{foreground: fg, background: bg, underline: underline})
+			cells = append(cells, terminalCellColor{foreground: fg, background: bg, reverse: reverse, underline: underline})
 		}
 		index += size
 	}
