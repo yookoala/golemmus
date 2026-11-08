@@ -686,15 +686,68 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 	if ansi.StringWidth(rows[4]) != 50 || strings.Contains(plainRows[4], longDescription) {
 		t.Fatalf("long palette description was not truncated to the row: %q", plainRows[4])
 	}
-	if !strings.Contains(rows[4], "\x1b[7m") || !strings.Contains(rows[4], "\x1b[1;") {
-		t.Fatalf("highlighted row lacks reverse-video and bold styling: %q", rows[4])
-	}
-	for column, cell := range terminalCellColors(rows[4]) {
-		if column >= 3 && column < 3+ansi.StringWidth("/external")+2+ansi.StringWidth("External command") && !cell.reverse {
-			t.Errorf("highlighted content cell %d is not reverse-video: %+v", column, cell)
+	blockSample := terminalCellColors(lipgloss.NewStyle().
+		Foreground(lipgloss.Color(inputBackground)).
+		Background(lipgloss.Color(inputForeground)).Render("x"))[0]
+	inputBG := terminalCellColors(lipgloss.NewStyle().Background(lipgloss.Color(inputBackground)).Render(" "))[0].background
+	accentBG := terminalCellColors(lipgloss.NewStyle().Background(lipgloss.Color(inputAccentFocused)).Render(" "))[0].background
+	placeholderFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render("x"))[0].foreground
+	nameStart := 3
+	nameColumnWidth := min(ansi.StringWidth("compact:flush")+3, 24)
+	assertHighlightedRow := func(row string, name, description string) {
+		t.Helper()
+		if strings.Contains(row, "\x1b[7m") {
+			t.Fatalf("highlighted row contains reverse-video SGR: %q", row)
+		}
+		if !strings.Contains(row, "\x1b[1;") {
+			t.Fatalf("highlighted row lacks bold name styling: %q", row)
+		}
+		cells := terminalCellColors(row)
+		for column, cell := range cells {
+			if cell.reverse {
+				t.Errorf("highlighted row cell %d remains reverse-video: %+v", column, cell)
+			}
+		}
+		contentEnd := len(cells) - 2
+		for column := nameStart; column < contentEnd; column++ {
+			if cells[column].background != blockSample.background {
+				t.Errorf("highlighted content cell %d background = %q, want block colour %q", column, cells[column].background, blockSample.background)
+			}
+		}
+		for column := nameStart; column < nameStart+ansi.StringWidth(name); column++ {
+			if cells[column].foreground != blockSample.foreground {
+				t.Errorf("highlighted name cell %d foreground = %q, want block glyph colour %q", column, cells[column].foreground, blockSample.foreground)
+			}
+		}
+		descriptionStart := nameStart + nameColumnWidth
+		descriptionWidth := min(ansi.StringWidth(description), len(cells)-2-descriptionStart)
+		for column := descriptionStart; column < descriptionStart+descriptionWidth; column++ {
+			if cells[column].foreground != placeholderFG {
+				t.Errorf("highlighted description cell %d foreground = %q, want grey %q: %q", column, cells[column].foreground, placeholderFG, row)
+			}
 		}
 	}
-	placeholderFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render("x"))[0].foreground
+	assertHighlightedRow(rows[4], "/external", longDescription)
+
+	agents := NewInputBoxModel("/")
+	agents.SetCommands(commands)
+	agents.SetSize(50, 8)
+	agents.SetPaletteRows(5)
+	for range 4 {
+		agents, _ = agents.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	agentsRow := strings.Split(agents.View(), "\n")[4]
+	assertHighlightedRow(agentsRow, "/agents", "Switch the active agent")
+	agentsCells := terminalCellColors(agentsRow)
+	if agentsCells[0].background != accentBG {
+		t.Fatalf("highlighted row accent background = %q, want %q", agentsCells[0].background, accentBG)
+	}
+	for _, column := range []int{1, 2, len(agentsCells) - 2, len(agentsCells) - 1} {
+		if agentsCells[column].background != inputBG {
+			t.Fatalf("highlighted row side padding cell %d background = %q, want input background %q", column, agentsCells[column].background, inputBG)
+		}
+	}
+
 	firstRowCells := terminalCellColors(rows[0])
 	if firstRowCells[19].foreground != placeholderFG {
 		t.Fatalf("unhighlighted description foreground = %q, want %q", firstRowCells[19].foreground, placeholderFG)
