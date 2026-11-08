@@ -739,8 +739,8 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 	agentsRow := strings.Split(agents.View(), "\n")[4]
 	assertHighlightedRow(agentsRow, "/agents", "Switch the active agent")
 	agentsCells := terminalCellColors(agentsRow)
-	if agentsCells[0].background != accentBG {
-		t.Fatalf("highlighted row accent background = %q, want %q", agentsCells[0].background, accentBG)
+	if agentsCells[0].background != inputBG {
+		t.Fatalf("highlighted row edge background = %q, want input background %q", agentsCells[0].background, inputBG)
 	}
 	for _, column := range []int{1, 2, len(agentsCells) - 2, len(agentsCells) - 1} {
 		if agentsCells[column].background != inputBG {
@@ -749,8 +749,15 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 	}
 
 	firstRowCells := terminalCellColors(rows[0])
+	if firstRowCells[0].background != inputBG {
+		t.Fatalf("unhighlighted row edge background = %q, want input background %q", firstRowCells[0].background, inputBG)
+	}
 	if firstRowCells[19].foreground != placeholderFG {
 		t.Fatalf("unhighlighted description foreground = %q, want %q", firstRowCells[19].foreground, placeholderFG)
+	}
+	inputBoxFirstRowCells := terminalCellColors(rows[5])
+	if inputBoxFirstRowCells[0].background != accentBG {
+		t.Fatalf("first input-box row edge background = %q, want focus accent %q", inputBoxFirstRowCells[0].background, accentBG)
 	}
 
 	closed := NewInputBoxModel("/z")

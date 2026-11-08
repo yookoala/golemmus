@@ -277,6 +277,7 @@ func (m InputBoxCompModel) View() string {
 	rows := make([]string, 0, height)
 	if visible > 0 {
 		matches := m.paletteMatches()
+		// Palette rows are a selection list, not part of the input box, so they carry no focus accent edge.
 		start := min(max(0, m.paletteHighlight(matches)-(visible-1)), len(matches)-visible)
 		maxNameWidth := 0
 		for _, match := range matches {
@@ -301,14 +302,14 @@ func (m InputBoxCompModel) View() string {
 				description := ansi.Truncate(match.Description, descriptionWidth, "")
 				trailingPad := max(0, contentWidth-ansi.StringWidth(name)-ansi.StringWidth(gap)-ansi.StringWidth(description))
 				content := nameStyle.Render(name) + blockStyle.Render(gap) + descriptionStyle.Render(description) + blockStyle.Render(strings.Repeat(" ", trailingPad))
-				rows = append(rows, inputSurfaceRowFilled(width, accentWidth, padding, contentWidth, content, accentColor))
+				rows = append(rows, inputSurfaceRowFilled(width, accentWidth, padding, contentWidth, content, inputBackground))
 				continue
 			}
 			nameStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Bold(highlighted).Reverse(highlighted)
 			gapStyle := lipgloss.NewStyle().Reverse(highlighted)
 			descriptionStyle := placeholderStyle.Reverse(highlighted)
 			content := nameStyle.Render(name) + gapStyle.Render(gap) + descriptionStyle.Render(match.Description)
-			rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, content, accentColor))
+			rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, content, inputBackground))
 		}
 	}
 	if surfaceHeight >= 5 {
