@@ -89,6 +89,62 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 	}
 }
 
+func TestInputBoxScrollableTypeAreaKeepsFixedFrameRows(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	previousBackground := lipgloss.HasDarkBackground()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	lipgloss.SetHasDarkBackground(true)
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(previousProfile)
+		lipgloss.SetHasDarkBackground(previousBackground)
+	})
+
+	model := NewInputBoxModel("first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\neighth")
+	model.Model, model.Provider = "model-name", "provider-name"
+	model.SetSize(60, 12)
+	model.SetSize(60, 8)
+	model.CursorToLineEnd()
+	bottomCursor := strings.Split(ansi.Strip(model.View()), "\n")
+
+	model.CursorToInputStart()
+	topCursor := strings.Split(ansi.Strip(model.View()), "\n")
+	if len(bottomCursor) != 8 || len(topCursor) != 8 {
+		t.Fatalf("capped input render lengths = %d and %d, want 8", len(bottomCursor), len(topCursor))
+	}
+	for state, rows := range map[string][]string{"bottom cursor": bottomCursor, "top cursor": topCursor} {
+		if strings.TrimSpace(rows[0]) != "" {
+			t.Errorf("%s: first row is not top padding: %q", state, rows[0])
+		}
+		if strings.TrimSpace(rows[5]) != "" {
+			t.Errorf("%s: row 5 is not bottom padding: %q", state, rows[5])
+		}
+		if !strings.Contains(rows[6], "model-name · provider-name") {
+			t.Errorf("%s: footer is not fixed at row 6: %q", state, rows[6])
+		}
+	}
+	if !strings.Contains(model.View(), "▀") {
+		t.Fatal("half-row is missing from final row")
+	}
+	if !strings.Contains(strings.Join(bottomCursor[1:5], "\n"), "eighth") {
+		t.Fatalf("shrinking the viewport scrolled the cursor line out of view: %q", bottomCursor[1:5])
+	}
+	if bottomCursor[7] != topCursor[7] {
+		t.Fatalf("bottom half-row moved or changed while scrolling: bottom=%q top=%q", bottomCursor[7], topCursor[7])
+	}
+	areaChanged := false
+	for row := 1; row <= 4; row++ {
+		areaChanged = areaChanged || bottomCursor[row] != topCursor[row]
+	}
+	if !areaChanged {
+		t.Fatalf("scrolling cursor did not change any type-area row: %q", bottomCursor[1:5])
+	}
+	for _, row := range []int{0, 5, 6, 7} {
+		if bottomCursor[row] != topCursor[row] {
+			t.Fatalf("frame row %d changed while scrolling: bottom=%q top=%q", row, bottomCursor[row], topCursor[row])
+		}
+	}
+}
+
 func TestInputBoxViewFitsSmallSizesAndMetadata(t *testing.T) {
 	for height := 1; height <= 5; height++ {
 		for width := 1; width <= 6; width++ {
