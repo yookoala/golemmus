@@ -218,7 +218,7 @@ func EnsureRemoteExecutor(ctx context.Context, runner Runner, target Target, exp
 	if progress != nil {
 		progress("Inspecting remote host...")
 	}
-	stdout, stderr, err := runner.RunSSH(ctx, target, remoteProbeCommand, nil)
+	stdout, stderr, err := runner.RunSSH(ctx, target, posixShellCommand(remoteProbeCommand), nil)
 	if err != nil {
 		return PlatformInfo{}, fmt.Errorf("probe remote executor on %s: %w: %s", target.Host, err, strings.TrimSpace(stderr))
 	}
@@ -279,7 +279,7 @@ func EnsureRemoteExecutor(ctx context.Context, runner Runner, target Target, exp
 		} else {
 			version := goInstallVersion(expectedVersion)
 			packageVersion := DefaultPackagePath + "/cmd/golemmus-executor@" + version
-			command := fmt.Sprintf(`export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin" && GOBIN="$HOME/.local/share/golemmus/bin" go install %s`, shellQuote(packageVersion))
+			command := posixShellCommand(fmt.Sprintf(`export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin" && GOBIN="$HOME/.local/share/golemmus/bin" go install %s`, shellDoubleQuote(packageVersion)))
 			_, remoteErr, err := runner.RunSSH(ctx, target, command, nil)
 			if err != nil {
 				return PlatformInfo{}, fmt.Errorf("install remote executor with go install: %w: %s", err, strings.TrimSpace(remoteErr))
@@ -300,7 +300,7 @@ func EnsureRemoteExecutor(ctx context.Context, runner Runner, target Target, exp
 		if progress != nil {
 			progress("Uploading executor to remote host...")
 		}
-		command := fmt.Sprintf(`set -eu; mkdir -p "$HOME/.local/share/golemmus/bin"; tmp="$HOME/%s.tmp.$$"; cat > "$tmp"; chmod 0755 "$tmp"; mv -f "$tmp" "$HOME/%s"`, RemoteExecutorBinPath, RemoteExecutorBinPath)
+		command := posixShellCommand(fmt.Sprintf(`set -eu; mkdir -p "$HOME/.local/share/golemmus/bin"; tmp="$HOME/%s.tmp.$$"; cat > "$tmp"; chmod 0755 "$tmp"; mv -f "$tmp" "$HOME/%s"`, RemoteExecutorBinPath, RemoteExecutorBinPath))
 		_, remoteErr, err := runner.RunSSH(ctx, target, command, bytes.NewReader(binary))
 		if err != nil {
 			return PlatformInfo{}, fmt.Errorf("upload cross-compiled remote executor: %w: %s", err, strings.TrimSpace(remoteErr))
@@ -381,13 +381,23 @@ func goVersionCompatible(output string) bool {
 func remoteSourceBuildCommand(version string) string {
 	ldflags := ""
 	if version != "" {
-		ldflags = " -ldflags " + shellQuote("-X main.commitHash="+version)
+		ldflags = " -ldflags=" + shellDoubleQuote("-X main.commitHash="+version)
 	}
-	return `set -eu; export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin"; build_dir="$(mktemp -d "$HOME/.local/share/golemmus/build.XXXXXX")"; trap 'rm -rf "$build_dir"' EXIT; tar -xzf - -C "$build_dir"; cd "$build_dir"; CGO_ENABLED=0 go build` + ldflags + ` -o "$HOME/.local/share/golemmus/bin/golemmus-executor" ./cmd/golemmus-executor; chmod 0755 "$HOME/.local/share/golemmus/bin/golemmus-executor"`
+	script := `set -eu; export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin"; build_dir="$(mktemp -d "$HOME/.local/share/golemmus/build.XXXXXX")"; trap "rm -rf \"\$build_dir\"" EXIT; tar -xzf - -C "$build_dir"; cd "$build_dir"; CGO_ENABLED=0 go build` + ldflags + ` -o "$HOME/.local/share/golemmus/bin/golemmus-executor" ./cmd/golemmus-executor; chmod 0755 "$HOME/.local/share/golemmus/bin/golemmus-executor"`
+	return posixShellCommand(script)
 }
 
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+func shellDoubleQuote(value string) string {
+	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\"+"`").Replace(value)
+	return `"` + escaped + `"`
+}
+
+func posixShellCommand(script string) string {
+	return "sh -c " + shellQuote(script)
 }
 
 func streamSourceTree(ctx context.Context, sourceDir string, destination io.Writer) error {

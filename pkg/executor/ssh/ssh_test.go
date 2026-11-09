@@ -123,6 +123,43 @@ func TestEnsureRemoteExecutorAlreadyInstalledCompatibleVersion(t *testing.T) {
 	}
 }
 
+func TestEnsureRemoteExecutorCommandsWrapInPOSIXShForFishCompatibility(t *testing.T) {
+	compatibleProbe := "Linux\nx86_64\n\ngo version go1.26.3 linux/amd64\n"
+	cases := []struct {
+		name   string
+		runner *fakeRunner
+	}{
+		{
+			name:   "remote source build",
+			runner: &fakeRunner{probe: compatibleProbe, sourceDir: t.TempDir()},
+		},
+		{
+			name:   "remote go install",
+			runner: &fakeRunner{probe: compatibleProbe},
+		},
+		{
+			name:   "binary upload",
+			runner: &fakeRunner{probe: "Linux\nx86_64\n\n\n", localGo: "go version go1.26.3 linux/amd64", sourceDir: "/source", binary: []byte("executor")},
+		},
+	}
+
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := EnsureRemoteExecutor(context.Background(), test.runner, Target{Host: "remote"}, "v1.2.3", nil); err != nil {
+				t.Fatalf("ensure remote executor: %v", err)
+			}
+			for i, command := range test.runner.commands {
+				if !strings.HasPrefix(command, "sh -c '") {
+					t.Errorf("SSH command %d = %q, want POSIX sh -c wrapper", i, command)
+				}
+				if strings.Contains(command, "'\"'\"'") {
+					t.Errorf("SSH command %d contains nested single quotes: %q", i, command)
+				}
+			}
+		})
+	}
+}
+
 func TestGoVersionCompatibleHandlesVendorSuffixesAndTwoPartVersions(t *testing.T) {
 	tests := []struct {
 		output string
