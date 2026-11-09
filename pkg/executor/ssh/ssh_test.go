@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseConfigExtractsConcreteHostsAndInheritsWildcardDefaults(t *testing.T) {
@@ -378,6 +380,87 @@ func TestNewBridgeDialerUsesExecutorBridgeCommand(t *testing.T) {
 	if len(runner.streamCommands) != 1 || !strings.Contains(runner.streamCommands[0], "golemmus-executor\" bridge") {
 		t.Fatalf("bridge command = %v", runner.streamCommands)
 	}
+}
+
+func TestStartSSHStreamLifetimeIsOwnedByClose(t *testing.T) {
+	installFakeSSH(t, "exec cat")
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := (ExecRunner{}).StartSSHStream(ctx, Target{Host: "remote"}, "bridge")
+	if err != nil {
+		t.Fatalf("start SSH stream: %v", err)
+	}
+	cancel()
+
+	type readResult struct {
+		data string
+		err  error
+	}
+	read := make(chan readResult, 1)
+	go func() {
+		message := []byte("alive\n")
+		if _, err := stream.Write(message); err != nil {
+			read <- readResult{err: err}
+			return
+		}
+		response := make([]byte, len(message))
+		_, err := io.ReadFull(stream, response)
+		read <- readResult{data: string(response), err: err}
+	}()
+	select {
+	case result := <-read:
+		if result.err != nil || result.data != "alive\n" {
+			t.Fatalf("stream after setup context cancellation = %q, %v", result.data, result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SSH stream stopped responding after setup context cancellation")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("close SSH stream: %v", err)
+	}
+}
+
+func TestStartSSHStreamCloseKillsRunningProcess(t *testing.T) {
+	installFakeSSH(t, "exec sleep 30")
+	stream, err := (ExecRunner{}).StartSSHStream(context.Background(), Target{Host: "remote"}, "bridge")
+	if err != nil {
+		t.Fatalf("start SSH stream: %v", err)
+	}
+	sshStream := stream.(*sshStream)
+	done := make(chan error, 1)
+	go func() { done <- stream.Close() }()
+	select {
+	case <-done:
+		if sshStream.command.ProcessState == nil {
+			t.Fatal("SSH process was not waited after close")
+		}
+	case <-time.After(time.Second):
+		_ = sshStream.command.Process.Kill()
+		<-done
+		t.Fatal("closing SSH stream left the subprocess running")
+	}
+}
+
+func TestStartSSHStreamRejectsCanceledContext(t *testing.T) {
+	installFakeSSH(t, "exit 0")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stream, err := (ExecRunner{}).StartSSHStream(ctx, Target{Host: "remote"}, "bridge")
+	if stream != nil || !errors.Is(err, context.Canceled) {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		t.Fatalf("StartSSHStream with canceled context = %v, %v; want context.Canceled", stream, err)
+	}
+}
+
+func installFakeSSH(t *testing.T, script string) {
+	t.Helper()
+	directory := t.TempDir()
+	path := filepath.Join(directory, "ssh")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 type fakeRunner struct {

@@ -141,7 +141,9 @@ func (c *mockRemoteConnector) Connect(ctx context.Context, _ db.RemoteExecutorPr
 		}
 		client, server := net.Pipe()
 		go daemon.ServeConn(server)
-		return client, nil
+		stream := &contextBoundStream{ReadWriteCloser: client}
+		stream.stop = context.AfterFunc(ctx, func() { _ = client.Close() })
+		return stream, nil
 	})
 	client, ping, err := executor.ConnectRemote(ctx, dialer)
 	if err != nil {
@@ -177,6 +179,23 @@ type mockRemoteExecutorConnection struct {
 }
 
 func (c *mockRemoteExecutorConnection) DefaultWorkDir() string { return c.defaultWorkDir }
+
+type contextBoundStream struct {
+	io.ReadWriteCloser
+	stop     func() bool
+	close    sync.Once
+	closeErr error
+}
+
+func (s *contextBoundStream) Close() error {
+	s.close.Do(func() {
+		if s.stop != nil {
+			s.stop()
+		}
+		s.closeErr = s.ReadWriteCloser.Close()
+	})
+	return s.closeErr
+}
 
 type executorFlowState struct {
 	token      string
@@ -404,7 +423,6 @@ func (m *BasicStateModel) chooseExecutorWorkDir(choice component.ExecutorsPopupW
 		return *m, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	flow.cancel()
 	flow.cancel = cancel
 	token, profile, connection := flow.token, flow.profile, flow.connection
 	localKey := m.localExecutorSessionKey()
@@ -505,7 +523,6 @@ func (m *BasicStateModel) handleExecutorSwitchResult(msg executorSwitchResultMsg
 	m.Sidebar.Executor = m.ExecutorLabel
 	m.ExecutorsPopupVisible = false
 	m.Focus = FocusInputBox
-	m.executorFlow.cancel()
 	m.executorFlow = nil
 	m.updateTurnStatus(time.Now())
 	return *m, m.InputBox.Focus()

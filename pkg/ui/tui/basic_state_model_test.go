@@ -506,6 +506,13 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	if model.ExecutorID == "local" || model.ExecutorLabel != "test executor (deploy@mock-host)" || model.ExecutorsPopupVisible {
 		t.Fatalf("remote executor switch = id:%q label:%q popup:%t", model.ExecutorID, model.ExecutorLabel, model.ExecutorsPopupVisible)
 	}
+	result, err := client.current.ExecuteTool(context.Background(), executor.ToolRequest{
+		ToolName: "bash",
+		Input:    `{"command":"printf bridge-alive"}`,
+	})
+	if err != nil || result.Status != "success" || !strings.Contains(result.Stdout, "bridge-alive") {
+		t.Fatalf("remote tool after executor switch = %#v, %v", result, err)
+	}
 	if !strings.Contains(model.Sidebar.View(), "EXECUTOR") || !strings.Contains(model.Sidebar.View(), "test executor (deploy@mock-host)") {
 		t.Fatalf("sidebar did not display remote executor: %q", model.Sidebar.View())
 	}

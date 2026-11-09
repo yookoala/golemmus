@@ -274,7 +274,11 @@ func (d *Daemon) createSession(params createSessionParams) (SessionSummary, erro
 	if params.WorkDir == "" {
 		return SessionSummary{}, errors.New("work_dir is required")
 	}
-	workDir, err := filepath.Abs(params.WorkDir)
+	workDir, err := expandHome(params.WorkDir)
+	if err != nil {
+		return SessionSummary{}, err
+	}
+	workDir, err = filepath.Abs(workDir)
 	if err != nil {
 		return SessionSummary{}, err
 	}

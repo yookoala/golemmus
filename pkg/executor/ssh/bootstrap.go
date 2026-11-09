@@ -98,10 +98,13 @@ func (ExecRunner) RunSSH(ctx context.Context, target Target, remoteCommand strin
 }
 
 func (ExecRunner) StartSSHStream(ctx context.Context, target Target, remoteCommand string) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := target.Validate(); err != nil {
 		return nil, err
 	}
-	command := exec.CommandContext(ctx, "ssh", target.SSHArgs(remoteCommand)...)
+	command := exec.Command("ssh", target.SSHArgs(remoteCommand)...)
 	stdin, err := command.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open SSH stdin: %w", err)
@@ -203,7 +206,14 @@ func (s *sshStream) Close() error {
 	s.once.Do(func() {
 		_ = s.stdin.Close()
 		_ = s.stdout.Close()
+		if s.command.Process != nil {
+			_ = s.command.Process.Kill()
+		}
 		s.err = s.command.Wait()
+		var exitErr *exec.ExitError
+		if errors.As(s.err, &exitErr) && exitErr.ExitCode() == -1 {
+			s.err = nil
+		}
 	})
 	return s.err
 }
