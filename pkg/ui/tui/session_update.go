@@ -131,6 +131,7 @@ func (g *GlobalState) ensureConversation() {
 }
 
 func (g *GlobalState) InitCommands() []tea.Cmd {
+	g.normalizeExecutorState()
 	runtime := g.ensureRuntime()
 	var commands []tea.Cmd
 	if g.Database != nil && !runtime.historyLoadStarted {
@@ -206,6 +207,7 @@ func (g *GlobalState) refreshPersistenceError() {
 }
 
 func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
+	g.normalizeExecutorState()
 	defer g.refreshPersistenceError()
 	effect := SessionUpdate{}
 	switch msg := msg.(type) {
@@ -390,6 +392,10 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if subagent := msg.event.Subagent; subagent.SubagentID != "" {
 				tab, _ := g.ensureSubagentTab(subagent.SubagentID)
 				tab.ParentID = subagent.ParentID
+				tab.ExecutorID = subagent.ExecutorID
+				if tab.ExecutorID == "" {
+					tab.ExecutorID = g.effectiveExecutorID()
+				}
 				tab.Name = subagent.Name
 				if tab.Name == "" {
 					tab.Name = "subagent"
@@ -484,6 +490,17 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.event.Kind == agent.EventKindAgentState && msg.event.AgentState != nil {
 			g.AgentName = msg.event.AgentState.Name
 			g.AgentDescription = msg.event.AgentState.Description
+			effect.Command = g.waitForNextEvent(msg.events)
+			return effect
+		}
+		if msg.event.Kind == agent.EventKindExecutorState && msg.event.ExecutorState != nil {
+			g.ExecutorID = msg.event.ExecutorState.ID
+			g.ExecutorLabel = msg.event.ExecutorState.Label
+			g.normalizeExecutorState()
+			if g.ActiveTabID != "" && g.ActiveSubagentTab() == nil {
+				g.ActiveTabID = ""
+				effect.RefreshConversation = true
+			}
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}

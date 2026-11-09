@@ -25,6 +25,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -47,6 +48,27 @@ type testAgentClient struct {
 type commandListingTestClient struct {
 	*testAgentClient
 	commands []agent.CommandInfo
+}
+
+type activeSubagentsTestClient struct {
+	*testAgentClient
+	active bool
+}
+
+func (client *activeSubagentsTestClient) HasActiveSubagents() bool { return client.active }
+
+type executorSwitchTestClient struct {
+	*testAgentClient
+	localKey string
+	current  executor.Executor
+	switches int
+}
+
+func (client *executorSwitchTestClient) LocalSessionKey() string { return client.localKey }
+func (client *executorSwitchTestClient) SwitchExecutor(next executor.Executor) error {
+	client.current = next
+	client.switches++
+	return nil
 }
 
 func (client *commandListingTestClient) Commands() []agent.CommandInfo {
@@ -160,7 +182,7 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	model.Agent = client
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	wantCommands := append(append([]agent.CommandInfo(nil), client.commands...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"})
+	wantCommands := append(append([]agent.CommandInfo(nil), client.commands...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"}, agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"})
 	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
 	}
@@ -170,8 +192,8 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	if model.InputBox.PaletteRows() != 5 || !strings.Contains(model.View(), "/models") {
 		t.Fatalf("slash command palette did not open: rows=%d view=%q", model.InputBox.PaletteRows(), model.View())
 	}
-	if model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "settings" {
-		t.Fatalf("settings command is not last in palette listing: %+v", model.InputBox.Commands)
+	if model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "settings" || model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "executors" {
+		t.Fatalf("TUI commands are not last in palette listing in the expected order: %+v", model.InputBox.Commands)
 	}
 	baseHeight := dynamicInputBoxHeight(30, 1)
 	outputHeight := 30 - model.InputBox.Height
@@ -339,6 +361,217 @@ func TestBasicStateModelSettingsPaletteSelectionRestoresCtrlPDraft(t *testing.T)
 	}
 }
 
+func TestBasicStateModelExecutorsCommandOpensPopupAndRestoresCtrlPDraft(t *testing.T) {
+	model := NewBasicStateModel("saved draft")
+	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(component.InputSubmitMsg{Value: "/executors"})
+	model = updated.(BasicStateModel)
+	if !model.ExecutorsPopupVisible || model.Focus != FocusExecutorsPopup || model.InputBox.Value() != "saved draft" || model.PromptDraft != "saved draft" {
+		t.Fatalf("executors command state = visible:%t focus:%v input:%q draft:%q", model.ExecutorsPopupVisible, model.Focus, model.InputBox.Value(), model.PromptDraft)
+	}
+	updated, _ = model.Update(component.ExecutorsPopupCloseMsg{})
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopupVisible || model.Focus != FocusInputBox || model.InputBox.Value() != "saved draft" {
+		t.Fatalf("closing executors popup lost focus or draft: visible=%t focus=%v input=%q", model.ExecutorsPopupVisible, model.Focus, model.InputBox.Value())
+	}
+}
+
+func TestBasicStateModelExecutorsPaletteSelectionOpensPopup(t *testing.T) {
+	model := NewBasicStateModel("saved draft")
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	updated, submit := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if submit == nil {
+		t.Fatal("executors palette selection returned no command")
+	}
+	updated, _ = model.Update(submit())
+	model = updated.(BasicStateModel)
+	if !model.ExecutorsPopupVisible || model.Focus != FocusExecutorsPopup || model.InputBox.Value() != "saved draft" {
+		t.Fatalf("palette selection did not open executors popup and restore draft: visible=%t focus=%v draft=%q", model.ExecutorsPopupVisible, model.Focus, model.InputBox.Value())
+	}
+}
+
+func TestBasicStateModelExecutorsCommandBlockedWhenSubagentRunning(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		setup func(*BasicStateModel)
+	}{
+		{name: "TUI subagent", setup: func(model *BasicStateModel) {
+			model.Subagents = []*SubagentTabState{{ID: "running-child", Status: agent.SubagentStatusRunning}}
+		}},
+		{name: "agent reports active subagents", setup: func(model *BasicStateModel) {
+			model.Agent = &activeSubagentsTestClient{testAgentClient: &testAgentClient{}, active: true}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			model := NewBasicStateModel()
+			test.setup(&model)
+			updated, _ := model.Update(component.InputSubmitMsg{Value: "/executors"})
+			model = updated.(BasicStateModel)
+			if model.ExecutorsPopupVisible || model.SessionError != "Cannot switch executor while subagents are running" {
+				t.Fatalf("blocked executor popup state = visible:%t error:%q", model.ExecutorsPopupVisible, model.SessionError)
+			}
+			if !strings.Contains(model.OutputBox.Content, "cannot switch executor while subagents are running") {
+				t.Fatalf("warning not appended to conversation output: %q", model.OutputBox.Content)
+			}
+		})
+	}
+}
+
+func TestBasicStateModelIgnoresStaleExecutorDirectorySuggestions(t *testing.T) {
+	model := NewBasicStateModel()
+	model.ExecutorsPopupVisible = true
+	model.executorFlow = &executorFlowState{token: "current"}
+	model.ExecutorsPopup.Mode = component.ExecutorsModeWorkDir
+	model.ExecutorsPopup.WorkDir = "/new-prefix"
+	model.ExecutorsPopup.Directories = []string{"/new-prefix/current"}
+	updated, _ := model.Update(executorDirectoriesResultMsg{
+		token: "current", prefix: "/old-prefix", directories: []string{"/old-prefix/stale"}, exact: false,
+	})
+	model = updated.(BasicStateModel)
+	if got := model.ExecutorsPopup.Directories; len(got) != 1 || got[0] != "/new-prefix/current" {
+		t.Fatalf("stale directory suggestions replaced current results: %v", got)
+	}
+}
+
+func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testing.T) {
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "executors.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	underlying, err := database.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = underlying.Close() })
+
+	connector := newMockRemoteConnector()
+	t.Cleanup(func() { _ = connector.Close() })
+	client := &executorSwitchTestClient{testAgentClient: &testAgentClient{}, localKey: "local-session-key"}
+	model := NewBasicStateModelWithDB(database)
+	model.Agent = client
+	model.RemoteConnector = connector
+	updated, _ := model.Update(component.InputSubmitMsg{Value: "/executors"})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeSetup {
+		t.Fatalf("setup action mode = %v", model.ExecutorsPopup.Mode)
+	}
+	updated, connectCmd := model.Update(component.ExecutorsPopupStartSetupConnectMsg{Host: "mock-host", User: "deploy", Nickname: "test executor"})
+	model = updated.(BasicStateModel)
+	if connectCmd == nil {
+		t.Fatal("setup did not start connector")
+	}
+	updated, queryCmd := model.Update(connectCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeWorkDir || queryCmd == nil {
+		t.Fatalf("initial workdir state = mode:%v query:%t", model.ExecutorsPopup.Mode, queryCmd != nil)
+	}
+	updated, _ = model.Update(queryCmd())
+	model = updated.(BasicStateModel)
+	newDirectory := filepath.Join(model.executorFlow.connection.DefaultWorkDir(), "newdir")
+	model.ExecutorsPopup.WorkDir = newDirectory
+	model.ExecutorsPopup.SetDirectories(nil, false)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeConfirmCreateDir {
+		t.Fatalf("nonexistent workdir did not require confirmation: mode=%v", model.ExecutorsPopup.Mode)
+	}
+	updated, confirmCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	if confirmCmd == nil {
+		t.Fatal("confirming directory creation emitted no selection")
+	}
+	updated, createCmd := model.Update(confirmCmd())
+	model = updated.(BasicStateModel)
+	if createCmd == nil {
+		t.Fatal("choosing create directory started no remote operation")
+	}
+	updated, switchCmd := model.Update(createCmd())
+	model = updated.(BasicStateModel)
+	if switchCmd == nil {
+		t.Fatal("created remote session was not switched into")
+	}
+	updated, _ = model.Update(switchCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorID == "local" || model.ExecutorLabel != "test executor (deploy@mock-host)" || model.ExecutorsPopupVisible {
+		t.Fatalf("remote executor switch = id:%q label:%q popup:%t", model.ExecutorID, model.ExecutorLabel, model.ExecutorsPopupVisible)
+	}
+	if !strings.Contains(model.Sidebar.View(), "EXECUTOR") || !strings.Contains(model.Sidebar.View(), "test executor (deploy@mock-host)") {
+		t.Fatalf("sidebar did not display remote executor: %q", model.Sidebar.View())
+	}
+	if info, err := os.Stat(newDirectory); err != nil || !info.IsDir() {
+		t.Fatalf("remote directory was not created: info=%v err=%v", info, err)
+	}
+	profiles, err := database.ListRemoteExecutorProfiles()
+	if err != nil || len(profiles) != 1 || profiles[0].Label() != model.ExecutorLabel {
+		t.Fatalf("saved profiles = %+v, err=%v", profiles, err)
+	}
+	credential, err := database.GetExecutorSessionCredential(client.localKey, profiles[0].ID)
+	if err != nil || credential == nil || len(credential.Password) != 32 || credential.WorkDir != newDirectory {
+		t.Fatalf("saved session credential = %+v, err=%v", credential, err)
+	}
+	firstSessionID := credential.RemoteSessionID
+
+	updated, _ = model.Update(component.InputSubmitMsg{Value: "/executors"})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+	model = updated.(BasicStateModel)
+	updated, localCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	updated, switchCmd = model.Update(localCmd())
+	model = updated.(BasicStateModel)
+	if switchCmd == nil {
+		t.Fatal("local selection emitted no switch command")
+	}
+	updated, _ = model.Update(switchCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorID != "local" || client.current != nil {
+		t.Fatalf("switching local failed: executor=%q client current=%v", model.ExecutorID, client.current)
+	}
+
+	updated, _ = model.Update(component.InputSubmitMsg{Value: "/executors"})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	updated, profileCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = updated.(BasicStateModel)
+	updated, connectCmd = model.Update(profileCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeConnecting || connectCmd == nil {
+		t.Fatalf("saved remote profile did not begin connecting: mode=%v cmd=%t", model.ExecutorsPopup.Mode, connectCmd != nil)
+	}
+	updated, attachCmd := model.Update(connectCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeConnecting || attachCmd == nil {
+		t.Fatalf("saved remote profile did not attempt auto-attach: mode=%v cmd=%t", model.ExecutorsPopup.Mode, attachCmd != nil)
+	}
+	updated, switchCmd = model.Update(attachCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeConnecting || switchCmd == nil {
+		t.Fatalf("attaching saved session did not proceed to switch: mode=%v cmd=%t", model.ExecutorsPopup.Mode, switchCmd != nil)
+	}
+	switchResult, ok := switchCmd().(executorSwitchResultMsg)
+	if !ok || switchResult.err != nil {
+		t.Fatalf("reattach switch result = %#v", switchResult)
+	}
+	updated, _ = model.Update(switchResult)
+	model = updated.(BasicStateModel)
+	reattached, err := database.GetExecutorSessionCredential(client.localKey, profiles[0].ID)
+	if err != nil || reattached == nil || reattached.RemoteSessionID != firstSessionID || model.ExecutorID != profiles[0].ID {
+		t.Fatalf("remote executor did not auto-reattach: credential=%+v executor=%q err=%v", reattached, model.ExecutorID, err)
+	}
+}
+
 func TestBasicStateModelCtrlPRearmsDismissedSlashPalette(t *testing.T) {
 	model := NewBasicStateModel("/")
 	model.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
@@ -409,7 +642,7 @@ func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
 	leased := handoff.Session()
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
 	model = updated.(BasicStateModel)
-	wantCommands := append(append([]agent.CommandInfo(nil), model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"})
+	wantCommands := append(append([]agent.CommandInfo(nil), model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"}, agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"})
 	if !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("restored input box lost command listing: %+v", model.InputBox.Commands)
 	}
@@ -1424,6 +1657,104 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	}
 	if model.Sidebar.SubagentSummary != "1 done · 1 failed" {
 		t.Fatalf("terminal subagent summary = %q", model.Sidebar.SubagentSummary)
+	}
+}
+
+func TestGlobalStateExecutorSwitchFiltersSubagentTabsAndSummary(t *testing.T) {
+	state := GlobalState{
+		Conversation:  component.NewConversationModel(),
+		ExecutorID:    "executor-b",
+		ExecutorLabel: "beta",
+		ActiveTabID:   "child-b",
+		Subagents: []*SubagentTabState{
+			{ID: "child-a", ExecutorID: "executor-a", Status: agent.SubagentStatusSucceeded},
+			{ID: "child-b", ExecutorID: "executor-b", Status: agent.SubagentStatusFailed},
+		},
+	}
+	if got := state.SubagentSummary(); got != "1 failed" {
+		t.Fatalf("executor-b summary = %q, want 1 failed", got)
+	}
+
+	effect := state.Update(agentEventMsg{event: &agent.Event{
+		Kind:          agent.EventKindExecutorState,
+		ExecutorState: &agent.ExecutorState{ID: "executor-a", Label: "alpha"},
+	}})
+	if state.ExecutorID != "executor-a" || state.ExecutorLabel != "alpha" {
+		t.Fatalf("executor state = %q (%q), want executor-a (alpha)", state.ExecutorID, state.ExecutorLabel)
+	}
+	if state.ActiveTabID != "" || !effect.RefreshConversation {
+		t.Fatalf("detached active tab state = %q, refresh=%t; want primary tab and refresh", state.ActiveTabID, effect.RefreshConversation)
+	}
+	visible := state.VisibleSubagents()
+	if len(visible) != 1 || visible[0].ID != "child-a" {
+		t.Fatalf("visible executor-a tabs = %+v, want child-a", visible)
+	}
+	if got := state.SubagentSummary(); got != "1 done" {
+		t.Fatalf("executor-a summary = %q, want 1 done", got)
+	}
+	if !state.SelectTab("child-a") {
+		t.Fatal("could not select visible executor-a tab")
+	}
+	if state.SelectTab("child-b") {
+		t.Fatal("selected a detached executor-b tab")
+	}
+	if !state.CycleTab(1) || state.ActiveTabID != "" {
+		t.Fatalf("first cycle with one visible subagent = %q, want primary tab", state.ActiveTabID)
+	}
+	if !state.CycleTab(1) || state.ActiveTabID != "child-a" {
+		t.Fatalf("second cycle with one visible subagent = %q, want child-a", state.ActiveTabID)
+	}
+
+	state.Update(agentEventMsg{event: &agent.Event{
+		Kind:          agent.EventKindExecutorState,
+		ExecutorState: &agent.ExecutorState{ID: "executor-b", Label: "beta"},
+	}})
+	if got := state.SubagentSummary(); got != "1 failed" {
+		t.Fatalf("executor-b summary = %q, want 1 failed", got)
+	}
+	if visible := state.VisibleSubagents(); len(visible) != 1 || visible[0].ID != "child-b" {
+		t.Fatalf("visible executor-b tabs = %+v, want child-b", visible)
+	}
+}
+
+func TestGlobalStateSubagentEventCapturesExecutorID(t *testing.T) {
+	state := GlobalState{ExecutorID: "executor-active"}
+	state.Update(agentEventMsg{event: &agent.Event{
+		Kind:     agent.EventKindSubagent,
+		Subagent: &agent.SubagentEvent{SubagentID: "child", ExecutorID: "executor-origin", Status: agent.SubagentStatusSucceeded},
+	}})
+	if got := state.Subagents[0].ExecutorID; got != "executor-origin" {
+		t.Fatalf("subagent executor ID = %q, want executor-origin", got)
+	}
+	state.Update(agentEventMsg{event: &agent.Event{
+		Kind:     agent.EventKindSubagent,
+		Subagent: &agent.SubagentEvent{SubagentID: "child-local", Status: agent.SubagentStatusSucceeded},
+	}})
+	if got := state.Subagents[1].ExecutorID; got != "executor-active" {
+		t.Fatalf("subagent fallback executor ID = %q, want executor-active", got)
+	}
+}
+
+func TestBasicStateModelExecutorSwitchDetachesAndReattachesIdleSubagentTabs(t *testing.T) {
+	model := NewBasicStateModel()
+	model.ExecutorID, model.ExecutorLabel = "executor-a", "alpha"
+	model.Subagents = []*SubagentTabState{{ID: "child-a", Name: "researcher", ExecutorID: "executor-a", Status: agent.SubagentStatusSucceeded}}
+	model.ActiveTabID = "child-a"
+	model.ExecutorsPopupVisible = true
+	updated, switchCmd := model.Update(component.ExecutorsPopupSelectLocalMsg{})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(switchCmd())
+	model = updated.(BasicStateModel)
+	if model.ExecutorID != "local" || model.ActiveTabID != "" || len(model.tabBarEntries()) != 1 || model.SubagentSummary() != "-" {
+		t.Fatalf("subagent tab remained visible after switching away: executor=%q active=%q tabs=%+v summary=%q", model.ExecutorID, model.ActiveTabID, model.tabBarEntries(), model.SubagentSummary())
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind:          agent.EventKindExecutorState,
+		ExecutorState: &agent.ExecutorState{ID: "executor-a", Label: "alpha"},
+	}})
+	model = updated.(BasicStateModel)
+	if len(model.tabBarEntries()) != 2 || model.SubagentSummary() != "1 done" || model.SelectTab("child-a") != true {
+		t.Fatalf("subagent tab did not reattach after switching back: tabs=%+v summary=%q", model.tabBarEntries(), model.SubagentSummary())
 	}
 }
 

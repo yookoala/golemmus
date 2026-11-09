@@ -28,6 +28,10 @@ type GlobalState struct {
 	AgentName        string
 	AgentDescription string
 
+	// ExecutorID and ExecutorLabel identify the active workspace execution environment.
+	ExecutorID    string
+	ExecutorLabel string
+
 	// Database provides persistent session data such as prompt history.
 	Database *db.DB
 
@@ -94,6 +98,7 @@ type GlobalState struct {
 type SubagentTabState struct {
 	ID           string
 	ParentID     string
+	ExecutorID   string
 	Name         string
 	ProviderName string
 	ModelID      string
@@ -111,7 +116,7 @@ func (g *GlobalState) SelectTab(tabID string) bool {
 		g.ActiveTabID = ""
 		return changed
 	}
-	for _, tab := range g.Subagents {
+	for _, tab := range g.VisibleSubagents() {
 		if tab != nil && tab.ID == tabID {
 			changed := g.ActiveTabID != tabID
 			g.ActiveTabID = tabID
@@ -123,12 +128,13 @@ func (g *GlobalState) SelectTab(tabID string) bool {
 
 // CycleTab selects the next or previous tab, wrapping around the primary tab.
 func (g *GlobalState) CycleTab(delta int) bool {
-	count := len(g.Subagents) + 1
+	visible := g.VisibleSubagents()
+	count := len(visible) + 1
 	if count <= 1 || delta == 0 {
 		return false
 	}
 	current := 0
-	for index, tab := range g.Subagents {
+	for index, tab := range visible {
 		if tab != nil && tab.ID == g.ActiveTabID {
 			current = index + 1
 			break
@@ -138,7 +144,7 @@ func (g *GlobalState) CycleTab(delta int) bool {
 	if next == 0 {
 		return g.SelectTab("")
 	}
-	for index, tab := range g.Subagents {
+	for index, tab := range visible {
 		if index+1 == next && tab != nil {
 			return g.SelectTab(tab.ID)
 		}
@@ -151,7 +157,7 @@ func (g *GlobalState) ActiveSubagentTab() *SubagentTabState {
 	if g.ActiveTabID == "" {
 		return nil
 	}
-	for _, tab := range g.Subagents {
+	for _, tab := range g.VisibleSubagents() {
 		if tab != nil && tab.ID == g.ActiveTabID {
 			return tab
 		}
@@ -169,11 +175,12 @@ func (g *GlobalState) ActiveConversation() *component.ConversationModel {
 
 // SubagentSummary returns a compact count of the observed child-agent states.
 func (g *GlobalState) SubagentSummary() string {
-	if len(g.Subagents) == 0 {
+	visible := g.VisibleSubagents()
+	if len(visible) == 0 {
 		return "-"
 	}
 	counts := map[string]int{}
-	for _, tab := range g.Subagents {
+	for _, tab := range visible {
 		if tab == nil {
 			continue
 		}
@@ -200,6 +207,46 @@ func (g *GlobalState) SubagentSummary() string {
 		return "-"
 	}
 	return strings.Join(parts, " · ")
+}
+
+// VisibleSubagents returns child tabs belonging to the active executor. Tabs
+// with no executor ID remain visible for compatibility with older event data.
+func (g *GlobalState) VisibleSubagents() []*SubagentTabState {
+	executorID := g.effectiveExecutorID()
+	visible := make([]*SubagentTabState, 0, len(g.Subagents))
+	for _, tab := range g.Subagents {
+		if tab != nil && (tab.ExecutorID == "" || tab.ExecutorID == executorID) {
+			visible = append(visible, tab)
+		}
+	}
+	return visible
+}
+
+// HasRunningSubagents reports whether any child tab is running or waiting for
+// one of its own subagents, regardless of which executor owns the tab.
+func (g *GlobalState) HasRunningSubagents() bool {
+	for _, tab := range g.Subagents {
+		if tab != nil && (tab.Status == agent.SubagentStatusRunning || tab.Status == agent.SubagentStatusWaitingForSubagent) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *GlobalState) effectiveExecutorID() string {
+	if g.ExecutorID == "" {
+		return "local"
+	}
+	return g.ExecutorID
+}
+
+func (g *GlobalState) normalizeExecutorState() {
+	if g.ExecutorID == "" {
+		g.ExecutorID = "local"
+	}
+	if g.ExecutorLabel == "" {
+		g.ExecutorLabel = "local"
+	}
 }
 
 func (g *GlobalState) ensureSubagentTab(id string) (*SubagentTabState, bool) {
