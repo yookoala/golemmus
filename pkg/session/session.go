@@ -107,6 +107,13 @@ func (s *Session) Messages() []llms.MessageContent {
 	return CloneMessages(s.messages)
 }
 
+// HasUserTurns reports whether the conversation contains a user prompt.
+func (s *Session) HasUserTurns() bool {
+	s.historyMu.RLock()
+	defer s.historyMu.RUnlock()
+	return s.lastUserIndex >= 0
+}
+
 // Snapshot returns cloned copies of the messages together with the last user
 // index and the history version, for optimistic-concurrency checks.
 func (s *Session) Snapshot() ([]llms.MessageContent, int, uint64) {

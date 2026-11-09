@@ -41,6 +41,7 @@ type SubagentResult struct {
 type SubagentHealth struct {
 	SubagentID              string          `json:"subagent_id"`
 	ParentID                string          `json:"parent_id,omitempty"`
+	ExecutorID              string          `json:"executor_id,omitempty"`
 	Name                    string          `json:"name"`
 	Model                   string          `json:"model"`
 	Status                  SubagentStatus  `json:"status"`
@@ -59,6 +60,7 @@ type SubagentHealth struct {
 type SubagentEvent struct {
 	SubagentID   string          `json:"subagent_id"`
 	ParentID     string          `json:"parent_id,omitempty"`
+	ExecutorID   string          `json:"executor_id,omitempty"`
 	Name         string          `json:"name"`
 	ProviderName string          `json:"provider_name,omitempty"`
 	ModelID      string          `json:"model_id,omitempty"`
@@ -86,6 +88,7 @@ type SpawnSubagentResponse struct {
 
 type subagentRecord struct {
 	id           string
+	executorID   string
 	name         string
 	model        ModelState
 	status       SubagentStatus
@@ -238,8 +241,11 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	if profile == nil {
 		name = "subagent"
 	}
+	parentExec := m.parent.ActiveExecutor()
+	parentExecState := m.parent.ActiveExecutorState()
 	forwarder := &subagentEventPublisher{parent: m.parent.events, subagentID: id, parentActorID: m.parent.spec.ID()}
 	childTools := cloneSubagentTools(m.parent.tools)
+	childTools.SetExecutor(m.parent.tools.Executor())
 	options := []AgentOption{
 		WithContext(childContext),
 		WithActorType(ActorTypeSubAgent),
@@ -255,6 +261,11 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		options = append(options, WithAppConfig(appConfig))
 	}
 	child := NewAgent(options...)
+	child.spec.profile.mu.Lock()
+	child.spec.profile.localWorkDir = m.parent.spec.LocalWorkDir()
+	child.spec.profile.mu.Unlock()
+	child.spec.SetAgentDirs(m.parent.spec.AgentDirs())
+	child.spec.setExecutor(parentExec)
 	child.spec.SetAgentProfile(profileName, profileDescription, security)
 	child.subagentParent = m
 	if err := child.modelRegistry.switchActiveModelWithoutRecording(providerKey, modelID); err != nil {
@@ -262,12 +273,14 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		return SpawnSubagentResponse{}, fmt.Errorf("configure subagent model %q: %w", model, err)
 	}
 	state := child.ActiveModelState()
+	registerGolemmusTools(child.tools, child)
 	registerSubagentTool(child.tools, child.subagents)
 	child.runner.SetTools(child.tools)
 
 	record := &subagentRecord{
 		id: id, name: name, model: state, status: SubagentStatusRunning,
-		agent: child, cancel: cancel, done: make(chan struct{}),
+		executorID: parentExecState.ID,
+		agent:      child, cancel: cancel, done: make(chan struct{}),
 		backgrounded: make(chan struct{}), background: params.Background,
 		manager: m, lastActivityAt: time.Now(),
 	}
@@ -346,6 +359,10 @@ func (m *SubagentManager) Inspect(subagentID string, recentTurns int) (SubagentH
 	if record == nil {
 		return SubagentHealth{}, fmt.Errorf("subagent %q not found", subagentID)
 	}
+	currentExecID := m.rootExecutorID()
+	if record.executorID != "" && currentExecID != "" && record.executorID != currentExecID {
+		return SubagentHealth{}, fmt.Errorf("subagent %q is detached (bound to executor %q, active executor is %q)", subagentID, record.executorID, currentExecID)
+	}
 	owner := record.manager
 	owner.mu.RLock()
 	status := record.status
@@ -390,7 +407,7 @@ func (m *SubagentManager) Inspect(subagentID string, recentTurns int) (SubagentH
 		messages = formatRecentSubagentMessages(record.agent.sess.Messages(), recentTurns)
 	}
 	return SubagentHealth{
-		SubagentID: record.id, ParentID: parentID, Name: record.name, Model: model,
+		SubagentID: record.id, ParentID: parentID, ExecutorID: record.executorID, Name: record.name, Model: model,
 		Status: status, Phase: phase, LastTokenAt: lastTokenAt,
 		EffectiveLastActivityAt: effective, IdleDuration: idle.String(),
 		RecentMessages: messages, RecentThinking: thinking,
@@ -444,6 +461,17 @@ func (m *SubagentManager) findSubagent(id string) *subagentRecord {
 		}
 	}
 	return nil
+}
+
+func (m *SubagentManager) rootExecutorID() string {
+	if m == nil || m.parent == nil {
+		return ""
+	}
+	root := m.parent
+	for root.subagentParent != nil && root.subagentParent.parent != nil {
+		root = root.subagentParent.parent
+	}
+	return root.ActiveExecutorState().ID
 }
 
 func (m *SubagentManager) terminateRecord(record *subagentRecord, outcome TurnOutcome) {
@@ -699,6 +727,32 @@ func (m *SubagentManager) HasActiveChildren() bool {
 	return false
 }
 
+// HasActiveSubagents reports whether this manager or any nested manager owns
+// a running or waiting subagent.
+func (m *SubagentManager) HasActiveSubagents() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	children := make([]*Agent, 0, len(m.records))
+	for _, record := range m.records {
+		if record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent {
+			m.mu.RUnlock()
+			return true
+		}
+		if record.agent != nil {
+			children = append(children, record.agent)
+		}
+	}
+	m.mu.RUnlock()
+	for _, child := range children {
+		if child.subagents != nil && child.subagents.HasActiveSubagents() {
+			return true
+		}
+	}
+	return false
+}
+
 // BackgroundActive detaches every active foreground child, including active
 // descendants, so their waiting spawn_subagent calls can return immediately.
 func (m *SubagentManager) BackgroundActive() bool {
@@ -828,7 +882,7 @@ func (m *SubagentManager) emit(record *subagentRecord, status SubagentStatus, re
 		return
 	}
 	event := &SubagentEvent{
-		SubagentID: record.id, ParentID: m.parent.spec.ID().String(), Name: record.name,
+		SubagentID: record.id, ParentID: m.parent.spec.ID().String(), ExecutorID: record.executorID, Name: record.name,
 		ProviderName: record.model.ProviderName, ModelID: record.model.ModelID, Status: status, Result: result,
 	}
 	m.parent.events.EmitStandalone(&Event{Kind: EventKindSubagent, SubagentID: record.id, ParentActorID: m.parent.spec.ID(), Subagent: event})
@@ -838,12 +892,15 @@ func cloneSubagentTools(parent *tool.Registry) *tool.Registry {
 	tools := make([]tool.Tool, 0)
 	for _, registered := range parent.Tools() {
 		switch registered.(type) {
-		case *spawnSubagentTool, *inspectSubagentTool, *terminateSubagentTool:
+		case *spawnSubagentTool, *inspectSubagentTool, *terminateSubagentTool,
+			*golemmusModelsTool, *golemmusAgentsTool, *golemmusAgentsMDTool:
 			continue
 		}
 		tools = append(tools, registered)
 	}
-	return tool.NewRegistry(tools...)
+	registry := tool.NewRegistry(tools...)
+	registry.SetExecutor(parent.Executor())
+	return registry
 }
 
 func registerSubagentTool(registry *tool.Registry, manager *SubagentManager) {

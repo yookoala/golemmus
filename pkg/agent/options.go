@@ -12,6 +12,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
@@ -50,12 +51,14 @@ type agentSpec struct {
 }
 
 type agentProfileState struct {
-	mu          sync.RWMutex
-	name        string
-	description string
-	dirs        []string
-	workDir     string
-	security    *tool.SecurityContext
+	mu           sync.RWMutex
+	name         string
+	description  string
+	dirs         []string
+	workDir      string
+	localWorkDir string
+	security     *tool.SecurityContext
+	executor     executor.Executor
 }
 
 func newAgentSpec() agentSpec {
@@ -72,7 +75,8 @@ func newAgentSpec() agentSpec {
 		profile: &agentProfileState{
 			name:    "default",
 			dirs:    DefaultAgentDirs(workDir),
-			workDir: workDir,
+			workDir: workDir, localWorkDir: workDir,
+			executor: executor.NewLocalExecutor(workDir),
 		},
 	}
 }
@@ -137,7 +141,48 @@ func (s *agentSpec) SetAgentDirs(dirs []string) {
 func (s *agentSpec) WorkDir() string {
 	s.profile.mu.RLock()
 	defer s.profile.mu.RUnlock()
+	if s.profile.executor != nil && s.profile.executor.Identity().IsRemote {
+		if workDir := s.profile.executor.Identity().WorkDir; workDir != "" {
+			return workDir
+		}
+	}
+	if s.profile.localWorkDir != "" {
+		return s.profile.localWorkDir
+	}
 	return s.profile.workDir
+}
+
+func (s *agentSpec) LocalWorkDir() string {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	if s.profile.localWorkDir != "" {
+		return s.profile.localWorkDir
+	}
+	return s.profile.workDir
+}
+
+func (s *agentSpec) ActiveExecutor() executor.Executor {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	return s.profile.executor
+}
+
+func (s *agentSpec) setExecutor(active executor.Executor) {
+	s.profile.mu.Lock()
+	defer s.profile.mu.Unlock()
+	s.profile.executor = active
+	if active == nil {
+		return
+	}
+	identity := active.Identity()
+	if identity.IsRemote && identity.WorkDir != "" {
+		s.profile.workDir = identity.WorkDir
+	} else {
+		s.profile.workDir = s.profile.localWorkDir
+	}
+	if s.profile.security != nil {
+		s.profile.security.WorkDir = s.profile.workDir
+	}
 }
 
 func (s *agentSpec) SecurityContext() *tool.SecurityContext {
@@ -191,7 +236,19 @@ func (s *agentSpec) SetDB(database *db.DB) {
 }
 
 func (s *agentSpec) ComposedSystemPrompt() string {
-	return fmt.Sprintf("%s\n\n%s", s.sysPrompt, s.skills)
+	prompt := fmt.Sprintf("%s\n\n%s", s.sysPrompt, s.skills)
+	active := s.ActiveExecutor()
+	if active == nil || !active.Identity().IsRemote {
+		return prompt
+	}
+	identity := active.Identity()
+	return prompt + fmt.Sprintf(`
+
+<remote_executor>
+Active executor: %s (%s %s, workdir: %s)
+Workspace tools (read, write_file, edit_file, append_file, delete_file, glob_search, find, grep, git, bash) execute on the remote host.
+Harness configuration stays local: use golemmus_models, golemmus_agents, golemmus_agents_md, list_skills, and skill (do not use read or bash) to inspect models, agent profiles, local AGENTS.md, or skills.
+</remote_executor>`, identity.Label, identity.OS, identity.Arch, identity.WorkDir)
 }
 
 // AgentConfig declaratively describes the startup configuration of an Agent.

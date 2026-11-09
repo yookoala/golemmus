@@ -36,3 +36,26 @@ func TestSetSystemPromptInitializesEmptyHistory(t *testing.T) {
 		t.Fatalf("messages = %#v", messages)
 	}
 }
+
+func TestSessionHasUserTurns(t *testing.T) {
+	s := NewSession(slog.Default(), "")
+	s.Initialize("system prompt")
+	if s.HasUserTurns() {
+		t.Fatal("new session with only a system prompt has user turns")
+	}
+	s.AppendUserPrompt("hello")
+	if !s.HasUserTurns() {
+		t.Fatal("session with a user prompt has no user turns")
+	}
+	encoded, err := s.Encode()
+	if err != nil {
+		t.Fatalf("Encode(): %v", err)
+	}
+	restored := NewSession(slog.Default(), "")
+	if err := restored.Restore(encoded); err != nil {
+		t.Fatalf("Restore(): %v", err)
+	}
+	if !restored.HasUserTurns() {
+		t.Fatal("restored session lost user-turn state")
+	}
+}

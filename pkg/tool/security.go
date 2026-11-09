@@ -68,7 +68,7 @@ func SecurityContextFrom(ctx context.Context) *SecurityContext {
 }
 
 var actionGroups = map[string][]string{
-	"read":     {"read", "glob_search", "grep", "find"},
+	"read":     {"read", "glob_search", "grep", "find", "golemmus_models", "golemmus_agents", "golemmus_agents_md"},
 	"edit":     {"write_file", "edit_file", "append_file", "delete_file"},
 	"write":    {"write_file", "edit_file", "append_file", "delete_file"},
 	"shell":    {"bash"},

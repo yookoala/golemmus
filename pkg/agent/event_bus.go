@@ -31,6 +31,10 @@ type agentStateSubscriber interface {
 	subscribeWithAgentState(ModelState, AgentState) (<-chan *Event, func())
 }
 
+type executorStateSubscriber interface {
+	subscribeWithExecutorState(ModelState, AgentState, ExecutorState) (<-chan *Event, func())
+}
+
 type eventBus struct {
 	actorID           uuid.UUID
 	actorType         func() ActorType
@@ -176,14 +180,18 @@ func (b *eventBus) removeEventSubscriber(target *eventSubscriber) {
 }
 
 func (b *eventBus) Subscribe(initialState ModelState) (<-chan *Event, func()) {
-	return b.subscribe(initialState, AgentState{}, false)
+	return b.subscribe(initialState, AgentState{}, false, nil)
 }
 
 func (b *eventBus) subscribeWithAgentState(initialState ModelState, initialAgent AgentState) (<-chan *Event, func()) {
-	return b.subscribe(initialState, initialAgent, true)
+	return b.subscribe(initialState, initialAgent, true, nil)
 }
 
-func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, includeAgentState bool) (<-chan *Event, func()) {
+func (b *eventBus) subscribeWithExecutorState(initialState ModelState, initialAgent AgentState, initialExecutor ExecutorState) (<-chan *Event, func()) {
+	return b.subscribe(initialState, initialAgent, true, &initialExecutor)
+}
+
+func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, includeAgentState bool, initialExecutor *ExecutorState) (<-chan *Event, func()) {
 	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
 	b.eventMu.Lock()
 	select {
@@ -213,6 +221,15 @@ func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, i
 			ActorID:    b.actorID,
 			ActorType:  b.actorType(),
 			OccurredAt: time.Now(),
+		})
+	}
+	if initialExecutor != nil {
+		subscriber.publish(&Event{
+			Kind:          EventKindExecutorState,
+			ExecutorState: initialExecutor,
+			ActorID:       b.actorID,
+			ActorType:     b.actorType(),
+			OccurredAt:    time.Now(),
 		})
 	}
 	var once sync.Once

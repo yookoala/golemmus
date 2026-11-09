@@ -1705,6 +1705,7 @@ func TestAgentExitClosesEventSubscriptions(t *testing.T) {
 	a := NewAgent()
 	events, unsubscribe := a.Subscribe()
 	<-events // initial agent state
+	<-events // initial executor state
 	if err := a.Exit(); err != nil {
 		t.Fatal(err)
 	}
