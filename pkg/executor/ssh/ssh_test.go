@@ -1,7 +1,9 @@
 package ssh
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net"
@@ -118,6 +120,138 @@ func TestEnsureRemoteExecutorAlreadyInstalledCompatibleVersion(t *testing.T) {
 	}
 	if len(runner.commands) != 1 || runner.crossBuildCalls != 0 {
 		t.Fatalf("unexpected build/upload calls: commands=%v cross-build=%d", runner.commands, runner.crossBuildCalls)
+	}
+}
+
+func TestGoVersionCompatibleHandlesVendorSuffixesAndTwoPartVersions(t *testing.T) {
+	tests := []struct {
+		output string
+		want   bool
+	}{
+		{"go version go1.26.10-X:nodwarf5 linux/amd64", true},
+		{"go version go1.26.3 linux/amd64", true},
+		{"go version go1.27 linux/amd64", true},
+		{"go version go1.26.2-X:nodwarf5 linux/amd64", false},
+		{"go version go1.25.9 linux/amd64", false},
+	}
+	for _, test := range tests {
+		t.Run(test.output, func(t *testing.T) {
+			if got := goVersionCompatible(test.output); got != test.want {
+				t.Errorf("goVersionCompatible(%q) = %t, want %t", test.output, got, test.want)
+			}
+		})
+	}
+}
+
+func TestEnsureRemoteExecutorHandlesUninstalledBinaryProbeOutputAndVendorGoVersion(t *testing.T) {
+	const goVersion = "go version go1.26.10-X:nodwarf5 linux/amd64"
+	for _, probe := range []string{
+		"Linux\nx86_64\n\n" + goVersion + "\n",
+		"Linux\nx86_64\n" + goVersion + "\n",
+	} {
+		t.Run(strings.ReplaceAll(probe, "\n", "/"), func(t *testing.T) {
+			runner := &fakeRunner{probe: probe}
+			platform, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", nil)
+			if err != nil {
+				t.Fatalf("ensure remote executor: %v", err)
+			}
+			if platform.GoVersion != goVersion || platform.InstalledVersion != "" {
+				t.Fatalf("probe parsed platform = %+v, want GoVersion %q and no installed version", platform, goVersion)
+			}
+			if len(runner.commands) != 2 || !strings.Contains(runner.commands[1], "go install") {
+				t.Fatalf("missing-executor install not selected: %v", runner.commands)
+			}
+		})
+	}
+
+	runner := &fakeRunner{
+		probe:     "Linux\nx86_64\n\n\n",
+		localGo:   goVersion,
+		sourceDir: "/local/source",
+		binary:    []byte("compiled-executor"),
+	}
+	if _, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", nil); err != nil {
+		t.Fatalf("ensure with vendor-suffixed local Go version: %v", err)
+	}
+	if runner.crossBuildCalls != 1 {
+		t.Fatalf("local cross-build calls = %d, want 1", runner.crossBuildCalls)
+	}
+}
+
+func TestRemoteProbeCommandIncludesMissingExecutorPlaceholder(t *testing.T) {
+	if !strings.Contains(remoteProbeCommand, `version 2>/dev/null || echo ""`) {
+		t.Errorf("remote probe does not preserve an empty executor-version line: %q", remoteProbeCommand)
+	}
+	if !strings.Contains(remoteProbeCommand, `go version 2>/dev/null || echo ""`) {
+		t.Errorf("remote probe does not preserve a Go-version line: %q", remoteProbeCommand)
+	}
+}
+
+func TestRemoteBuildCommandsIncludeCommonGoBinaryPaths(t *testing.T) {
+	commands := map[string]string{
+		"probe":        remoteProbeCommand,
+		"source build": remoteSourceBuildCommand("v1.2.3"),
+	}
+	runner := &fakeRunner{probe: "Linux\nx86_64\n\ngo version go1.27 linux/amd64\n"}
+	if _, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", nil); err != nil {
+		t.Fatalf("ensure remote go install: %v", err)
+	}
+	if len(runner.commands) != 2 {
+		t.Fatalf("commands = %v, want probe and go install", runner.commands)
+	}
+	commands["go install"] = runner.commands[1]
+	for name, command := range commands {
+		t.Run(name, func(t *testing.T) {
+			for _, path := range []string{"/usr/local/go/bin", "$HOME/go/bin", "$HOME/.local/bin"} {
+				if !strings.Contains(command, path) {
+					t.Errorf("%s command %q missing PATH entry %q", name, command, path)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamSourceTreeSkipsNonSourceDirectoriesAndRootBinary(t *testing.T) {
+	source := t.TempDir()
+	for _, path := range []string{
+		"main.go",
+		"golemmus",
+		"bin/tool",
+		".opencode/config",
+		".superpowers/skill",
+		".vscode/settings",
+		".git/config",
+	} {
+		fullPath := filepath.Join(source, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fullPath, []byte(path), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var archive bytes.Buffer
+	if err := streamSourceTree(context.Background(), source, &archive); err != nil {
+		t.Fatalf("stream source tree: %v", err)
+	}
+	compressed, err := gzip.NewReader(&archive)
+	if err != nil {
+		t.Fatalf("open source archive: %v", err)
+	}
+	reader := tar.NewReader(compressed)
+	var names []string
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read source archive: %v", err)
+		}
+		names = append(names, header.Name)
+	}
+	if len(names) != 1 || names[0] != "main.go" {
+		t.Fatalf("archive entries = %v, want only main.go", names)
 	}
 }
 
