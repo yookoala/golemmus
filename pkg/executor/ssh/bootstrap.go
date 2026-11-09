@@ -26,7 +26,7 @@ const (
 	RemoteExecutorBinPath = ".local/share/golemmus/bin/golemmus-executor"
 )
 
-const remoteProbeCommand = `uname -s; uname -m; "$HOME/.local/share/golemmus/bin/golemmus-executor" version 2>/dev/null || true; go version 2>/dev/null || true`
+const remoteProbeCommand = `export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; uname -s; uname -m; "$HOME/.local/share/golemmus/bin/golemmus-executor" version 2>/dev/null || echo ""; go version 2>/dev/null || echo ""`
 
 type Target struct {
 	Host     string
@@ -163,6 +163,10 @@ func (ExecRunner) FindLocalSourceDir() string {
 	if _, file, _, ok := runtime.Caller(0); ok {
 		candidates = append(candidates, filepath.Dir(file))
 	}
+	if executable, err := os.Executable(); err == nil {
+		directory := filepath.Dir(executable)
+		candidates = append(candidates, directory, filepath.Join(directory, "golemmus"))
+	}
 	seen := make(map[string]struct{})
 	for _, candidate := range candidates {
 		for directory := candidate; directory != filepath.Dir(directory); directory = filepath.Dir(directory) {
@@ -224,9 +228,14 @@ func EnsureRemoteExecutor(ctx context.Context, runner Runner, target Target, exp
 	}
 	platform := PlatformInfo{OS: strings.TrimSpace(lines[0]), Arch: strings.TrimSpace(lines[1])}
 	if len(lines) > 2 {
-		platform.InstalledVersion = strings.TrimSpace(lines[2])
+		versionLine := strings.TrimSpace(lines[2])
+		if strings.HasPrefix(versionLine, "go version ") {
+			platform.GoVersion = versionLine
+		} else {
+			platform.InstalledVersion = versionLine
+		}
 	}
-	if len(lines) > 3 {
+	if len(lines) > 3 && strings.TrimSpace(lines[3]) != "" {
 		platform.GoVersion = strings.TrimSpace(lines[3])
 	}
 	if platform.OS != "Linux" {
@@ -270,7 +279,7 @@ func EnsureRemoteExecutor(ctx context.Context, runner Runner, target Target, exp
 		} else {
 			version := goInstallVersion(expectedVersion)
 			packageVersion := DefaultPackagePath + "/cmd/golemmus-executor@" + version
-			command := fmt.Sprintf(`mkdir -p "$HOME/.local/share/golemmus/bin" && GOBIN="$HOME/.local/share/golemmus/bin" go install %s`, shellQuote(packageVersion))
+			command := fmt.Sprintf(`export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin" && GOBIN="$HOME/.local/share/golemmus/bin" go install %s`, shellQuote(packageVersion))
 			_, remoteErr, err := runner.RunSSH(ctx, target, command, nil)
 			if err != nil {
 				return PlatformInfo{}, fmt.Errorf("install remote executor with go install: %w: %s", err, strings.TrimSpace(remoteErr))
@@ -326,7 +335,7 @@ func goArchFor(arch string) (string, bool) {
 	}
 }
 
-var goVersionPattern = regexp.MustCompile(`\bgo([0-9]+)\.([0-9]+)\.([0-9]+)(?:\s|$)`)
+var goVersionPattern = regexp.MustCompile(`\bgo([0-9]+)\.([0-9]+)(?:\.([0-9]+))?`)
 var goModuleVersionPattern = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
 
 func goInstallVersion(expectedVersion string) string {
@@ -346,12 +355,19 @@ func goVersionCompatible(output string) bool {
 		return false
 	}
 	actual := [3]int{}
-	for i := 0; i < len(actual); i++ {
+	for i := 0; i < 2; i++ {
 		value, err := strconv.Atoi(version[i+1])
 		if err != nil {
 			return false
 		}
 		actual[i] = value
+	}
+	if version[3] != "" {
+		value, err := strconv.Atoi(version[3])
+		if err != nil {
+			return false
+		}
+		actual[2] = value
 	}
 	required := [3]int{1, 26, 3}
 	for i := range actual {
@@ -367,7 +383,7 @@ func remoteSourceBuildCommand(version string) string {
 	if version != "" {
 		ldflags = " -ldflags " + shellQuote("-X main.commitHash="+version)
 	}
-	return `set -eu; mkdir -p "$HOME/.local/share/golemmus/bin"; build_dir="$(mktemp -d "$HOME/.local/share/golemmus/build.XXXXXX")"; trap 'rm -rf "$build_dir"' EXIT; tar -xzf - -C "$build_dir"; cd "$build_dir"; CGO_ENABLED=0 go build` + ldflags + ` -o "$HOME/.local/share/golemmus/bin/golemmus-executor" ./cmd/golemmus-executor; chmod 0755 "$HOME/.local/share/golemmus/bin/golemmus-executor"`
+	return `set -eu; export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin"; build_dir="$(mktemp -d "$HOME/.local/share/golemmus/build.XXXXXX")"; trap 'rm -rf "$build_dir"' EXIT; tar -xzf - -C "$build_dir"; cd "$build_dir"; CGO_ENABLED=0 go build` + ldflags + ` -o "$HOME/.local/share/golemmus/bin/golemmus-executor" ./cmd/golemmus-executor; chmod 0755 "$HOME/.local/share/golemmus/bin/golemmus-executor"`
 }
 
 func shellQuote(value string) string {
@@ -384,14 +400,20 @@ func streamSourceTree(ctx context.Context, sourceDir string, destination io.Writ
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entry.IsDir() && entry.Name() == ".git" {
-			return filepath.SkipDir
+		if entry.IsDir() {
+			switch entry.Name() {
+			case ".git", "bin", ".opencode", ".superpowers", ".vscode":
+				return filepath.SkipDir
+			}
 		}
 		relative, err := filepath.Rel(sourceDir, path)
 		if err != nil {
 			return err
 		}
 		if relative == "." {
+			return nil
+		}
+		if relative == "golemmus" && !entry.IsDir() {
 			return nil
 		}
 		info, err := entry.Info()
