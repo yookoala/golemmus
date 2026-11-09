@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -145,16 +146,19 @@ func (db *DB) DeleteConversationSession(id, directory string) error {
 		return err
 	}
 	now := time.Now()
-	result := db.Where("id = ? AND directory = ?", id, canonical).
-		Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now).
-		Delete(&ConversationSession{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrSessionNotFound
-	}
-	return nil
+	return db.Transaction(func(tx *gorm.DB) error {
+		var sessions []ConversationSession
+		query := tx.Where("id = ? AND directory = ?", id, canonical).
+			Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now)
+		result := query.Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).Delete(&sessions)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrSessionNotFound
+		}
+		return tx.Where("local_session_key = ?", sessions[0].ID).Delete(&ExecutorSessionCredential{}).Error
+	})
 }
 
 func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
@@ -220,16 +224,39 @@ func (db *DB) PruneConversationSessions(olderThan time.Duration, directory strin
 	if olderThan <= 0 {
 		return 0, errors.New("retention duration must be positive")
 	}
-	query := db.Where("updated_at < ?", time.Now().Add(-olderThan)).Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", time.Now())
+	cutoff := time.Now().Add(-olderThan)
+	now := time.Now()
+	canonicalDirectory := ""
 	if directory != "" {
 		canonical, err := CanonicalDirectory(directory)
 		if err != nil {
 			return 0, err
 		}
-		query = query.Where("directory = ?", canonical)
+		canonicalDirectory = canonical
 	}
-	result := query.Delete(&ConversationSession{})
-	return result.RowsAffected, result.Error
+	var deleted int64
+	err := db.Transaction(func(tx *gorm.DB) error {
+		query := tx.Where("updated_at < ?", cutoff).
+			Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now)
+		if canonicalDirectory != "" {
+			query = query.Where("directory = ?", canonicalDirectory)
+		}
+		var sessions []ConversationSession
+		result := query.Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).Delete(&sessions)
+		if result.Error != nil {
+			return result.Error
+		}
+		deleted = result.RowsAffected
+		if len(sessions) == 0 {
+			return nil
+		}
+		ids := make([]string, len(sessions))
+		for i, session := range sessions {
+			ids[i] = session.ID
+		}
+		return tx.Where("local_session_key IN ?", ids).Delete(&ExecutorSessionCredential{}).Error
+	})
+	return deleted, err
 }
 
 func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (int64, error) {

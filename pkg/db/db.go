@@ -52,7 +52,7 @@ func InitDB(dbPath string) (*DB, error) {
 	}
 
 	// Migrate the schema
-	if err := database.AutoMigrate(&UserChoice{}, &PromptHistory{}, &ConversationSession{}, &TUISetting{}); err != nil {
+	if err := database.AutoMigrate(&UserChoice{}, &PromptHistory{}, &ConversationSession{}, &TUISetting{}, &RemoteExecutorProfile{}, &ExecutorSessionCredential{}); err != nil {
 		return nil, fmt.Errorf("failed to migrate tables: %w", err)
 	}
 

@@ -1,0 +1,257 @@
+package ssh
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseConfigExtractsConcreteHostsAndInheritsWildcardDefaults(t *testing.T) {
+	config := `# global defaults may appear before concrete hosts
+Host *
+  User defaultuser
+  IdentityFile="~/.ssh/id_ed25519"
+
+Host prod-web prod-worker
+  HostName = "prod.internal" # inline comment
+  IdentityFile "~/.ssh/prod key"
+Host prod-worker
+  User=worker
+Host *.internal
+  User wildcard-user
+Host ?unknown !excluded
+  User should-not-appear
+Host dev
+  HostName "dev.example.com"
+  User=koala
+`
+	entries, err := ParseConfig(strings.NewReader(config))
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	want := []HostEntry{
+		{Alias: "prod-web", HostName: "prod.internal", User: "defaultuser", IdentityFile: "~/.ssh/prod key"},
+		{Alias: "prod-worker", HostName: "prod.internal", User: "worker", IdentityFile: "~/.ssh/prod key"},
+		{Alias: "dev", HostName: "dev.example.com", User: "koala", IdentityFile: "~/.ssh/id_ed25519"},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("parsed %d entries, want %d: %+v", len(entries), len(want), entries)
+	}
+	for i := range want {
+		if entries[i] != want[i] {
+			t.Errorf("entry %d = %+v, want %+v", i, entries[i], want[i])
+		}
+	}
+	if got := (HostEntry{HostName: "target.example"}).EffectiveHost(); got != "target.example" {
+		t.Errorf("EffectiveHost without alias = %q, want HostName", got)
+	}
+	if got := entries[0].EffectiveHost(); got != "prod-web" {
+		t.Errorf("EffectiveHost = %q, want alias", got)
+	}
+	if got := entries[0].Label(""); got != "defaultuser@prod-web" {
+		t.Errorf("label = %q, want defaultuser@prod-web", got)
+	}
+	if got := entries[0].Label("staging"); got != "staging (defaultuser@prod-web)" {
+		t.Errorf("nickname label = %q, want nickname format", got)
+	}
+}
+
+func TestFilterHintsMatchesAliasHostNameAndUser(t *testing.T) {
+	entries := []HostEntry{
+		{Alias: "prod-web", HostName: "web.prod.internal", User: "koala"},
+		{Alias: "web-prod", HostName: "other.internal", User: "ops"},
+		{Alias: "dev", HostName: "dev.internal", User: "developer"},
+	}
+	got := FilterHints(entries, "PROD")
+	if len(got) != 2 || got[0].Alias != "prod-web" || got[1].Alias != "web-prod" {
+		t.Fatalf("prefix hints should rank before substring hints, got %+v", got)
+	}
+	got = FilterHints(entries, "KOALA")
+	if len(got) != 1 || got[0].Alias != "prod-web" {
+		t.Fatalf("user match = %+v, want prod-web", got)
+	}
+	got = FilterHints(entries, "WEB.PROD")
+	if len(got) != 1 || got[0].Alias != "prod-web" {
+		t.Fatalf("hostname match = %+v, want prod-web", got)
+	}
+	got = FilterHints(entries, "")
+	if len(got) != len(entries) {
+		t.Fatalf("empty query returned %d hints, want %d", len(got), len(entries))
+	}
+}
+
+func TestTargetValidateAndSSHArgs(t *testing.T) {
+	for _, target := range []Target{{Host: ""}, {Host: "-oProxyCommand=bad"}, {Host: "host", User: "-oProxyCommand=bad"}} {
+		if err := target.Validate(); err == nil {
+			t.Errorf("Validate(%+v) succeeded, want rejection", target)
+		}
+	}
+	target := Target{Host: "remote", User: "koala", KeyFile: "/tmp/key"}
+	if err := target.Validate(); err != nil {
+		t.Fatalf("validate valid target: %v", err)
+	}
+	args := target.SSHArgs("true")
+	joined := strings.Join(args, " ")
+	for _, part := range []string{"ControlMaster=auto", "-l koala", "-i /tmp/key", "-- remote true"} {
+		if !strings.Contains(joined, part) {
+			t.Errorf("SSHArgs %q missing %q", joined, part)
+		}
+	}
+	if len(args) < 2 || args[len(args)-2] != "remote" || args[len(args)-3] != "--" {
+		t.Fatalf("SSHArgs does not put -- directly before host: %#v", args)
+	}
+}
+
+func TestEnsureRemoteExecutorAlreadyInstalledCompatibleVersion(t *testing.T) {
+	runner := &fakeRunner{probe: "Linux\nx86_64\nv1.2.3\ngo version go1.26.3 linux/amd64\n", sourceDir: "/source"}
+	platform, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", nil)
+	if err != nil {
+		t.Fatalf("ensure installed executor: %v", err)
+	}
+	if platform.OS != "Linux" || platform.Arch != "x86_64" || platform.GoArch != "amd64" || platform.InstalledVersion != "v1.2.3" {
+		t.Fatalf("platform = %+v, want Linux x86_64/amd64 with installed version", platform)
+	}
+	if len(runner.commands) != 1 || runner.crossBuildCalls != 0 {
+		t.Fatalf("unexpected build/upload calls: commands=%v cross-build=%d", runner.commands, runner.crossBuildCalls)
+	}
+}
+
+func TestEnsureRemoteExecutorBuildsRemotelyFromSource(t *testing.T) {
+	source := t.TempDir()
+	if err := os.WriteFile(filepath.Join(source, "go.mod"), []byte("module example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(source, "cmd", "golemmus-executor"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "cmd", "golemmus-executor", "main.go"), []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{probe: "Linux\nx86_64\n\ngo version go1.26.3 linux/amd64\n", sourceDir: source}
+	var stages []string
+	platform, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", func(stage string) { stages = append(stages, stage) })
+	if err != nil {
+		t.Fatalf("ensure remote build: %v", err)
+	}
+	if platform.GoArch != "amd64" || len(runner.commands) != 2 || !strings.Contains(runner.commands[1], "go build") || !strings.Contains(runner.commands[1], RemoteExecutorBinPath) {
+		t.Fatalf("remote build not selected: platform=%+v commands=%v", platform, runner.commands)
+	}
+	if !bytes.HasPrefix(runner.stdinData, []byte{0x1f, 0x8b}) {
+		t.Fatalf("source was not uploaded as gzip tar archive: %x", runner.stdinData[:min(2, len(runner.stdinData))])
+	}
+	if runner.crossBuildCalls != 0 || len(stages) != 2 {
+		t.Fatalf("unexpected fallback/progress: cross-build=%d stages=%v", runner.crossBuildCalls, stages)
+	}
+}
+
+func TestEnsureRemoteExecutorUsesGoInstallWithoutLocalSource(t *testing.T) {
+	runner := &fakeRunner{probe: "Linux\narm64\n\ngo version go1.27.0 linux/arm64\n"}
+	_, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", nil)
+	if err != nil {
+		t.Fatalf("ensure remote go install: %v", err)
+	}
+	if len(runner.commands) != 2 || !strings.Contains(runner.commands[1], "go install") || !strings.Contains(runner.commands[1], "github.com/yookoala/golemmus/cmd/golemmus-executor@v1.2.3") {
+		t.Fatalf("go install not selected: %v", runner.commands)
+	}
+	runner.commands = nil
+	if _, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "dev", nil); err != nil {
+		t.Fatalf("ensure latest remote go install: %v", err)
+	}
+	if !strings.Contains(runner.commands[1], "golemmus-executor@latest") {
+		t.Fatalf("non-module version should install latest: %v", runner.commands)
+	}
+}
+
+func TestEnsureRemoteExecutorFallsBackToLocalCrossBuildAndUpload(t *testing.T) {
+	const sourceDir = "/local/source"
+	runner := &fakeRunner{
+		probe: "Linux\naarch64\n\n\n", localGo: "go version go1.26.3 linux/amd64", sourceDir: sourceDir,
+		binary: []byte("compiled-executor"),
+	}
+	platform, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1.2.3", nil)
+	if err != nil {
+		t.Fatalf("ensure local cross-build: %v", err)
+	}
+	if platform.GoArch != "arm64" || runner.crossBuildCalls != 1 || runner.goOS != "linux" || runner.goArch != "arm64" || runner.buildVersion != "v1.2.3" || runner.buildSource != sourceDir {
+		t.Fatalf("unexpected cross-build args: platform=%+v calls=%d args=(%s,%s,%s,%s)", platform, runner.crossBuildCalls, runner.goOS, runner.goArch, runner.buildVersion, runner.buildSource)
+	}
+	if len(runner.commands) != 2 || !strings.Contains(runner.commands[1], RemoteExecutorBinPath+".tmp.$$") || !strings.Contains(runner.commands[1], "chmod 0755") || !strings.Contains(runner.commands[1], "mv -f") || !bytes.Equal(runner.stdinData, runner.binary) {
+		t.Fatalf("upload not atomic or payload incorrect: commands=%v payload=%q", runner.commands, runner.stdinData)
+	}
+}
+
+func TestEnsureRemoteExecutorRejectsNonLinuxAndMissingToolchains(t *testing.T) {
+	runner := &fakeRunner{probe: "Darwin\nx86_64\n\n\n"}
+	if _, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1", nil); err == nil || !strings.Contains(err.Error(), "Linux") {
+		t.Fatalf("non-Linux error = %v, want clear Linux-only error", err)
+	}
+	runner = &fakeRunner{probe: "Linux\nx86_64\n\ngo version go1.20.0 linux/amd64\n", localGo: "go version go1.26.3 linux/amd64"}
+	if _, err := EnsureRemoteExecutor(context.Background(), runner, Target{Host: "remote"}, "v1", nil); err == nil || !strings.Contains(err.Error(), "neither remote nor local") {
+		t.Fatalf("missing toolchain error = %v, want explicit fallback error", err)
+	}
+}
+
+func TestNewBridgeDialerUsesExecutorBridgeCommand(t *testing.T) {
+	runner := &fakeRunner{}
+	dialer := NewBridgeDialer(runner, Target{Host: "remote"})
+	stream, err := dialer(context.Background())
+	if err != nil {
+		t.Fatalf("dial bridge: %v", err)
+	}
+	_ = stream.Close()
+	if len(runner.streamCommands) != 1 || !strings.Contains(runner.streamCommands[0], "golemmus-executor\" bridge") {
+		t.Fatalf("bridge command = %v", runner.streamCommands)
+	}
+}
+
+type fakeRunner struct {
+	probe           string
+	localGo         string
+	sourceDir       string
+	binary          []byte
+	commands        []string
+	stdinData       []byte
+	streamCommands  []string
+	crossBuildCalls int
+	goOS            string
+	goArch          string
+	buildVersion    string
+	buildSource     string
+}
+
+func (r *fakeRunner) RunSSH(_ context.Context, _ Target, command string, stdin io.Reader) (string, string, error) {
+	r.commands = append(r.commands, command)
+	if strings.Contains(command, "uname -s") {
+		return r.probe, "", nil
+	}
+	if stdin != nil {
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return "", "", err
+		}
+		r.stdinData = data
+	}
+	return "", "", nil
+}
+
+func (r *fakeRunner) StartSSHStream(_ context.Context, _ Target, command string) (io.ReadWriteCloser, error) {
+	r.streamCommands = append(r.streamCommands, command)
+	left, right := net.Pipe()
+	_ = right.Close()
+	return left, nil
+}
+
+func (r *fakeRunner) LocalGoVersion(context.Context) (string, error) { return r.localGo, nil }
+
+func (r *fakeRunner) LocalCrossBuild(_ context.Context, goOS, goArch, version, sourceDir string) ([]byte, error) {
+	r.crossBuildCalls++
+	r.goOS, r.goArch, r.buildVersion, r.buildSource = goOS, goArch, version, sourceDir
+	return r.binary, nil
+}
+
+func (r *fakeRunner) FindLocalSourceDir() string { return r.sourceDir }
