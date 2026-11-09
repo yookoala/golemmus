@@ -120,6 +120,37 @@ func TestDaemonSessionAuthAndIsolation(t *testing.T) {
 	}
 }
 
+func TestDaemonCreateSessionExpandsHomeWorkDir(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "subdir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+
+	daemon := executor.NewDaemon("test-version", time.Minute)
+	defer daemon.Close()
+	client, _ := connectDaemon(t, daemon)
+	defer client.Close()
+
+	for _, test := range []struct {
+		workDir string
+		want    string
+	}{
+		{workDir: "~", want: home},
+		{workDir: "~/subdir", want: filepath.Join(home, "subdir")},
+	} {
+		t.Run(test.workDir, func(t *testing.T) {
+			summary, err := client.CreateSession(context.Background(), "agent", "password", test.workDir)
+			if err != nil {
+				t.Fatalf("CreateSession(%q): %v", test.workDir, err)
+			}
+			if summary.WorkDir != test.want {
+				t.Errorf("CreateSession(%q).WorkDir = %q, want %q", test.workDir, summary.WorkDir, test.want)
+			}
+		})
+	}
+}
+
 func TestRemoteExecutorToolExecutionAndSecurityRules(t *testing.T) {
 	remote, session, client, _ := newRemoteSession(t)
 	registry := tool.NewRegistry(tool.AllTools()...)
