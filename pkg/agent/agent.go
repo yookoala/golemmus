@@ -181,6 +181,7 @@ type Event struct {
 	Command           *CommandEvent
 	Selection         *SelectionRequest
 	ModelState        *ModelState
+	ExecutorState     *ExecutorState
 	AgentState        *AgentState
 	Session           *db.ConversationSession
 	SessionLeaseToken string
@@ -308,6 +309,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth, a.subagentWatchdogOptions)
 	a.commands.SetEvents(a.events)
 	a.runner.SetEvents(&subagentWaitPublisher{parent: a.events, manager: a.subagents})
+	registerGolemmusTools(a.tools, a)
 	registerSubagentTool(a.tools, a.subagents)
 	a.runner.SetTools(a.tools)
 	return
@@ -516,12 +518,18 @@ func (a *Agent) Receive() (*Event, error) {
 }
 
 func (a *Agent) Subscribe() (<-chan *Event, func()) {
-	modelState, agentState := a.ActiveModelState(), a.spec.AgentState()
+	modelState, agentState, executorState := a.ActiveModelState(), a.spec.AgentState(), a.ActiveExecutorState()
+	if publisher, ok := a.events.(executorStateSubscriber); ok {
+		return publisher.subscribeWithExecutorState(modelState, agentState, executorState)
+	}
 	if publisher, ok := a.events.(agentStateSubscriber); ok {
-		return publisher.subscribeWithAgentState(modelState, agentState)
+		events, unsubscribe := publisher.subscribeWithAgentState(modelState, agentState)
+		a.events.EmitStandalone(&Event{Kind: EventKindExecutorState, ExecutorState: &executorState})
+		return events, unsubscribe
 	}
 	events, unsubscribe := a.events.Subscribe(modelState)
 	a.events.EmitStandalone(&Event{Kind: EventKindAgentState, AgentState: &agentState})
+	a.events.EmitStandalone(&Event{Kind: EventKindExecutorState, ExecutorState: &executorState})
 	return events, unsubscribe
 }
 

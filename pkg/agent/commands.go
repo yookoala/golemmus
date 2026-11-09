@@ -96,13 +96,14 @@ type AgentState struct {
 type EventKind string
 
 const (
-	EventKindTurn       EventKind = "turn"
-	EventKindCommand    EventKind = "command"
-	EventKindSelection  EventKind = "selection"
-	EventKindModelState EventKind = "model_state"
-	EventKindSession    EventKind = "session"
-	EventKindAgentState EventKind = "agent_state"
-	EventKindSubagent   EventKind = "subagent"
+	EventKindTurn          EventKind = "turn"
+	EventKindCommand       EventKind = "command"
+	EventKindSelection     EventKind = "selection"
+	EventKindModelState    EventKind = "model_state"
+	EventKindExecutorState EventKind = "executor_state"
+	EventKindSession       EventKind = "session"
+	EventKindAgentState    EventKind = "agent_state"
+	EventKindSubagent      EventKind = "subagent"
 )
 
 type ParsedUserInput struct {

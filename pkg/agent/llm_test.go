@@ -686,9 +686,9 @@ func TestTurnRunnerFiltersToolSchemasForActiveAgent(t *testing.T) {
 complete:
 	namesMu.Lock()
 	defer namesMu.Unlock()
-	want := map[string]bool{"read": true, "glob_search": true, "grep": true, "find": true}
+	want := map[string]bool{"read": true, "glob_search": true, "grep": true, "find": true, "golemmus_models": true, "golemmus_agents": true, "golemmus_agents_md": true}
 	if len(names) != len(want) {
-		t.Fatalf("tool schemas = %v, want only read tools", names)
+		t.Fatalf("tool schemas = %v, want read and local harness inspection tools", names)
 	}
 	for _, name := range names {
 		if !want[name] {
