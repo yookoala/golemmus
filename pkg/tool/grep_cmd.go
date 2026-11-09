@@ -76,6 +76,7 @@ func (t *GrepCmd) Use(ctx context.Context, input string) (any, error) {
 		}
 	}
 	cmd := exec.CommandContext(ctx, "grep", strArgs...)
+	cmd.Dir = effectiveWorkDir(ctx)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

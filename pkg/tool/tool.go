@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -121,7 +122,48 @@ func ToLLMSTools(tools []Tool) []llms.Tool {
 
 // Registry manages a set of tools keyed by their function name.
 type Registry struct {
-	tools map[string]Tool
+	tools      map[string]Tool
+	executorMu sync.RWMutex
+	executor   ToolExecutor
+}
+
+// ToolExecutionResult is the executor-neutral result of a workspace tool.
+type ToolExecutionResult struct {
+	Status  string
+	Message string
+	Stdout  string
+	Stderr  string
+	Raw     string
+}
+
+// ToolExecutor executes workspace tools outside the local tool registry.
+type ToolExecutor interface {
+	ExecuteWorkspaceTool(ctx context.Context, name string, input string) (ToolExecutionResult, error)
+}
+
+// IsWorkspaceTool reports whether name is one of the tools that operates on
+// the active workspace and may be delegated to an executor.
+func IsWorkspaceTool(name string) bool {
+	switch name {
+	case "read", "write_file", "edit_file", "append_file", "delete_file", "glob_search", "find", "grep", "git", "bash":
+		return true
+	default:
+		return false
+	}
+}
+
+// SetExecutor selects the optional workspace tool executor for this registry.
+func (r *Registry) SetExecutor(executor ToolExecutor) {
+	r.executorMu.Lock()
+	r.executor = executor
+	r.executorMu.Unlock()
+}
+
+// Executor returns the current workspace tool executor.
+func (r *Registry) Executor() ToolExecutor {
+	r.executorMu.RLock()
+	defer r.executorMu.RUnlock()
+	return r.executor
 }
 
 // NewRegistry creates a new tool registry.
@@ -194,6 +236,26 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 	if !CanUseTool(ctx, name) {
 		err := fmt.Errorf("agent is not permitted to use tool %q", name)
 		return formatErrorResponse(err), err
+	}
+	if executor := r.Executor(); executor != nil && IsWorkspaceTool(name) {
+		result, err := executor.ExecuteWorkspaceTool(ctx, name, input)
+		if err != nil {
+			return formatErrorResponse(err), err
+		}
+		if result.Status == "error" {
+			response := ErrorResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr}
+			encoded, _ := json.Marshal(response)
+			return string(encoded), response
+		}
+		if name == "read" || name == "glob_search" || name == "delete_file" {
+			return result.Raw, nil
+		}
+		encoded, err := json.Marshal(SuccessResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr})
+		if err != nil {
+			err = fmt.Errorf("encode output of tool %q as JSON: %w", name, err)
+			return formatErrorResponse(err), err
+		}
+		return string(encoded), nil
 	}
 	output, err := t.Use(ctx, input)
 	if err != nil {

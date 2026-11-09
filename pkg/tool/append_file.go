@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -72,8 +72,9 @@ func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "append_file", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	filename = resolveToolPath(ctx, filename)
 
-	if err = os.MkdirAll(path.Dir(filename), 0755); err != nil {
+	if err = os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error creating directory: %s", err)}
 	}
 	file, openErr := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)

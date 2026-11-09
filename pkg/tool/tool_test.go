@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tmc/langchaingo/llms"
@@ -15,6 +16,17 @@ import (
 type resultTool struct {
 	output any
 	err    error
+}
+
+type recordingToolExecutor struct {
+	called []string
+	result tool.ToolExecutionResult
+	err    error
+}
+
+func (executor *recordingToolExecutor) ExecuteWorkspaceTool(_ context.Context, name, _ string) (tool.ToolExecutionResult, error) {
+	executor.called = append(executor.called, name)
+	return executor.result, executor.err
 }
 
 func (stub resultTool) Info() llms.Tool {
@@ -57,6 +69,96 @@ func TestRegistryOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistryRoutesOnlyWorkspaceToolsToExecutor(t *testing.T) {
+	workspaceNames := []string{"read", "write_file", "edit_file", "append_file", "delete_file", "glob_search", "find", "grep", "git", "bash"}
+	registered := tool.AllTools()
+	registered = append(registered,
+		tool.NewListSkills(),
+		resultTool{output: "local model", err: nil},
+	)
+	// Give the custom harness tool its intended registry name.
+	registered[len(registered)-1] = namedResultTool{name: "golemmus_models", output: "local model"}
+	registry := tool.NewRegistry(registered...)
+	executor := &recordingToolExecutor{result: tool.ToolExecutionResult{Status: "success", Raw: "remote result"}}
+	registry.SetExecutor(executor)
+
+	for _, name := range workspaceNames {
+		output, err := registry.Use(context.Background(), name, `{}`)
+		if err != nil {
+			t.Fatalf("Use(%q) = %q, %v", name, output, err)
+		}
+		if name == "read" || name == "glob_search" || name == "delete_file" {
+			if output != "remote result" {
+				t.Fatalf("Use(%q) = %q; want raw remote result", name, output)
+			}
+		} else if !strings.Contains(output, `"status":"success"`) {
+			t.Fatalf("Use(%q) = %q; want success response", name, output)
+		}
+	}
+	if len(executor.called) != len(workspaceNames) {
+		t.Fatalf("executor calls = %v; want %d workspace calls", executor.called, len(workspaceNames))
+	}
+	for _, name := range []string{"list_skills", "golemmus_models"} {
+		output, err := registry.Use(context.Background(), name, `{}`)
+		if err != nil {
+			t.Fatalf("local tool %q: %v", name, err)
+		}
+		if name == "golemmus_models" && output != "local model" {
+			t.Fatalf("local tool output = %q", output)
+		}
+	}
+	if len(executor.called) != len(workspaceNames) {
+		t.Fatalf("non-workspace tool was routed: %v", executor.called)
+	}
+	if !tool.IsWorkspaceTool("bash") || tool.IsWorkspaceTool("list_skills") || tool.IsWorkspaceTool("golemmus_models") {
+		t.Fatal("IsWorkspaceTool returned incorrect classifications")
+	}
+}
+
+func TestRegistryExecutorErrorSemanticsAndPermissionCheck(t *testing.T) {
+	registry := tool.NewRegistry(tool.NewReadFile())
+	executor := &recordingToolExecutor{result: tool.ToolExecutionResult{Status: "error", Message: "missing", Stdout: "partial", Stderr: "diagnostic"}}
+	registry.SetExecutor(executor)
+	output, err := registry.Use(context.Background(), "read", `{}`)
+	if err != nil {
+		t.Fatalf("tool-level error propagated: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(output), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["status"] != "error" || payload["error"] != "missing" || payload["stdout"] != "partial" || payload["stderr"] != "diagnostic" {
+		t.Fatalf("unexpected tool error payload: %s", output)
+	}
+
+	transportErr := errors.New("connection lost")
+	executor.err = transportErr
+	output, err = registry.UseWithDiagnostics(context.Background(), "read", `{}`)
+	if !errors.Is(err, transportErr) || !strings.Contains(output, "connection lost") {
+		t.Fatalf("transport error = %q, %v", output, err)
+	}
+
+	before := len(executor.called)
+	denied := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{Rules: []tool.PermissionRule{
+		{Action: "read", Resource: "*", Effect: tool.EffectDeny},
+	}})
+	_, err = registry.UseWithDiagnostics(denied, "read", `{}`)
+	if err == nil || len(executor.called) != before {
+		t.Fatalf("permission denied request reached executor: calls %d -> %d, err %v", before, len(executor.called), err)
+	}
+}
+
+type namedResultTool struct {
+	name   string
+	output any
+}
+
+func (stub namedResultTool) Info() llms.Tool {
+	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{Name: stub.name}}
+}
+func (stub namedResultTool) Describe(context.Context, string) string  { return "local" }
+func (stub namedResultTool) Use(context.Context, string) (any, error) { return stub.output, nil }
 
 func TestResponseJSON(t *testing.T) {
 	tests := []struct {

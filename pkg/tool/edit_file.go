@@ -68,6 +68,7 @@ func (t *EditFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "edit_file", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	filename = resolveToolPath(ctx, filename)
 	if err := editFile(ctx, filename, oldText, newText); err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error editing file: %s", err)}
 	}

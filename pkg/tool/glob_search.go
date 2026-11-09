@@ -64,6 +64,11 @@ func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "glob_search", filepath.Dir(pattern)); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	baseDir := ""
+	if !filepath.IsAbs(pattern) && hasConfiguredWorkDir(ctx) {
+		baseDir = effectiveWorkDir(ctx)
+		pattern = filepath.Join(baseDir, pattern)
+	}
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error searching files: %s", err)}
@@ -71,6 +76,12 @@ func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 	var permitted []string
 	for _, match := range matches {
 		if CheckPathPermission(ctx, "glob_search", match) == nil {
+			if baseDir != "" {
+				match, err = filepath.Rel(baseDir, match)
+				if err != nil {
+					return "", ErrorResponse{Message: fmt.Sprintf("error resolving matched path: %s", err)}
+				}
+			}
 			permitted = append(permitted, match)
 		}
 	}
@@ -83,4 +94,12 @@ func (t *GlobSearch) Use(ctx context.Context, input string) (any, error) {
 		res += match + "\n"
 	}
 	return res, nil
+}
+
+func hasConfiguredWorkDir(ctx context.Context) bool {
+	if WorkDirFrom(ctx) != "" {
+		return true
+	}
+	security := SecurityContextFrom(ctx)
+	return security != nil && security.WorkDir != ""
 }
