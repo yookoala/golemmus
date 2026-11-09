@@ -45,7 +45,7 @@ func TestSidebarViewHasBackgroundPaddingAndNoBorder(t *testing.T) {
 	}
 
 	plain := strings.Join(rows, "\n")
-	ordered := []string{"STATUS / API", "AGENT", "planner", "STATUS", "Streaming", "MOUSE", "On · Ctrl+E", "LATEST TOKEN", "latest-token", "PROVIDER", "example-provider", "MODEL", "example-model", "API", "connected", "SUBAGENTS", "1 running · 2 done"}
+	ordered := []string{"STATUS / API", "AGENT", "planner", "EXECUTOR", "local", "STATUS", "Streaming", "MOUSE", "On · Ctrl+E", "LATEST TOKEN", "latest-token", "PROVIDER", "example-provider", "MODEL", "example-model", "API", "connected", "SUBAGENTS", "1 running · 2 done"}
 	searchFrom := 0
 	for _, value := range ordered {
 		index := strings.Index(plain[searchFrom:], value)

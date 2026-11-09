@@ -10,7 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/executor"
 )
 
 const (
@@ -219,8 +221,11 @@ type SimAgentConfig struct {
 type SimAgentClient struct {
 	mu sync.Mutex
 
-	config SimAgentConfig
-	random *rand.Rand
+	config         SimAgentConfig
+	random         *rand.Rand
+	localKey       string
+	activeExecutor executor.Executor
+	mockConnector  *mockRemoteConnector
 
 	events              chan *agent.Event
 	subscriptionContext context.Context
@@ -281,6 +286,7 @@ func NewSimAgentClient(config SimAgentConfig) *SimAgentClient {
 	return &SimAgentClient{
 		config:                      config,
 		random:                      random,
+		localKey:                    uuid.NewString(),
 		traditionalChineseParagraph: random.Intn(2) == 1,
 	}
 }
@@ -354,6 +360,42 @@ func (c *SimAgentClient) Terminate() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (c *SimAgentClient) LocalSessionKey() string { return c.localKey }
+
+func (c *SimAgentClient) HasActiveSubagents() bool { return false }
+
+func (c *SimAgentClient) remoteConnector() RemoteConnector {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mockConnector == nil {
+		c.mockConnector = newMockRemoteConnector()
+	}
+	return c.mockConnector
+}
+
+// SwitchExecutor lets the mock TUI exercise the executor flow without an LLM
+// agent. It records the active executor and publishes the same state event.
+func (c *SimAgentClient) SwitchExecutor(next executor.Executor) error {
+	c.mu.Lock()
+	c.activeExecutor = next
+	state := agent.ExecutorState{ID: "local", Label: "local"}
+	if next != nil {
+		identity := next.Identity()
+		state = agent.ExecutorState{
+			ID: identity.ID, Label: identity.Label, IsRemote: identity.IsRemote,
+			Host: identity.Host, User: identity.User, OS: identity.OS, Arch: identity.Arch, WorkDir: identity.WorkDir,
+		}
+	}
+	c.mu.Unlock()
+	c.mu.Lock()
+	ctx := c.subscriptionContext
+	c.mu.Unlock()
+	if ctx != nil {
+		c.publish(ctx, &agent.Event{Kind: agent.EventKindExecutorState, ExecutorState: &state})
+	}
+	return nil
 }
 
 func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {
@@ -922,5 +964,9 @@ func (c *SimAgentClient) cancelSubscriptionAndWait() {
 		close(c.events)
 	}
 	close(c.subscriptionDone)
+	connector := c.mockConnector
 	c.mu.Unlock()
+	if connector != nil {
+		_ = connector.Close()
+	}
 }

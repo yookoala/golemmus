@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -31,9 +32,14 @@ type BasicStateModel struct {
 	Sidebar                component.SidebarCompModel
 	ModelSelector          component.ModelSelectorModel
 	SettingsPalette        component.SettingsPaletteModel
+	ExecutorsPopup         component.ExecutorsPopupModel
+	RemoteConnector        RemoteConnector
 	StopConfirmationUntil  time.Time
 	ModelSelectorVisible   bool
 	SettingsPaletteVisible bool
+	ExecutorsPopupVisible  bool
+	executorFlow           *executorFlowState
+	fallbackSessionKey     string
 	CommandsLoaded         bool
 	Selection              *agent.SelectionRequest
 	PromptHistoryIndex     int
@@ -44,6 +50,7 @@ type BasicStateModel struct {
 
 const stopConfirmationWindow = 2 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
+const tuiExecutorsCommand = agent.CommandName("executors")
 
 type BasicStateFocus int
 
@@ -54,6 +61,7 @@ const (
 	FocusSidebar
 	FocusModelSelector
 	FocusSettingsPalette
+	FocusExecutorsPopup
 )
 
 var (
@@ -142,6 +150,8 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 	global := GlobalState{
 		Database:         database,
 		AgentName:        "default",
+		ExecutorID:       "local",
+		ExecutorLabel:    "local",
 		Conversation:     conversation,
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
@@ -158,6 +168,8 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 		OutputBox:          outputBox,
 		Sidebar:            component.NewSidebarModel(),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
+		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, "local", nil),
+		fallbackSessionKey: uuid.NewString(),
 		PromptHistoryIndex: -1,
 	}
 	model.syncPromptIdentity()
@@ -165,6 +177,7 @@ func newBasicStateModelWithConversation(database *db.DB, conversation *component
 }
 
 func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
+	global.normalizeExecutorState()
 	global.ensureRuntime()
 	global.ensureConversation()
 	model := BasicStateModel{
@@ -174,6 +187,8 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		OutputBox:          component.NewOutputBoxModelWithConversation(global.Conversation),
 		Sidebar:            component.NewSidebarModel(),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
+		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, global.ExecutorID, nil),
+		fallbackSessionKey: uuid.NewString(),
 		PromptHistoryIndex: -1,
 	}
 	model.OutputBox.Title = global.SessionTitle
@@ -473,7 +488,53 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		updated, cmd := m.openSettingsPalette()
 		return updated, cmd
 	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok &&
+		strings.TrimSpace(submit.Value) == "/"+string(tuiExecutorsCommand) {
+		m.InputBox.SetValue("")
+		m.PromptDraft = ""
+		m.resetPromptHistoryNavigation()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
+		updated, cmd := m.openExecutorsPopup()
+		return updated, cmd
+	}
+	switch msg := msg.(type) {
+	case component.ExecutorsPopupCloseMsg:
+		return m.closeExecutorsPopup()
+	case component.ExecutorsPopupSelectLocalMsg:
+		return m.switchToLocalExecutor()
+	case component.ExecutorsPopupConnectProfileMsg:
+		return m.startExecutorConnection(msg.Profile)
+	case component.ExecutorsPopupStartSetupConnectMsg:
+		return m.startExecutorConnection(db.RemoteExecutorProfile{
+			ID: uuid.NewString(), Host: msg.Host, User: msg.User, KeyFile: msg.KeyFile, Nickname: msg.Nickname,
+		})
+	case component.ExecutorsPopupDeleteProfileMsg:
+		return m.deleteExecutorProfile(msg.ProfileID)
+	case component.ExecutorsPopupWorkDirQueryMsg:
+		return m.queryExecutorDirectories(msg.Prefix)
+	case component.ExecutorsPopupWorkDirChosenMsg:
+		return m.chooseExecutorWorkDir(msg)
+	case executorConnectResultMsg:
+		return m.handleExecutorConnectResult(msg)
+	case executorAttachResultMsg:
+		return m.handleExecutorAttachResult(msg)
+	case executorDirectoriesResultMsg:
+		return m.handleExecutorDirectoriesResult(msg)
+	case executorSwitchResultMsg:
+		return m.handleExecutorSwitchResult(msg)
+	case executorWorkDirResultMsg:
+		return m.handleExecutorWorkDirResult(msg)
+	}
+	if m.ExecutorsPopupVisible {
+		if _, ok := msg.(tea.KeyMsg); ok {
+			var cmd tea.Cmd
+			m.ExecutorsPopup, cmd = m.ExecutorsPopup.Update(msg)
+			return m, cmd
+		}
+	}
 	previousSubagentCount := len(m.Subagents)
+	previousVisibleSubagentCount := len(m.VisibleSubagents())
 	previousGlobalState := m.GlobalState
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.syncSessionTitle()
@@ -482,7 +543,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.RestoreHandoff != nil {
 			m.applySessionRestore(&sessionUpdate)
 		}
-		subagentTabsChanged := len(m.Subagents) != previousSubagentCount
+		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
 			m.bindActiveConversation(true)
 		}
@@ -569,10 +630,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
 	case tea.MouseMsg:
-		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || msg.Action != tea.MouseActionPress {
+		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
-		tabBarVisible := len(m.Subagents) > 0
+		tabBarVisible := len(m.VisibleSubagents()) > 0
 		mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
 		if tabBarVisible && msg.Y == 0 && msg.Button == tea.MouseButtonLeft {
 			if tabID, ok := m.tabAtX(msg.X); ok && m.SelectTab(tabID) {
@@ -658,6 +719,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.SettingsPalette, cmd = m.SettingsPalette.Update(msg)
 			return m, cmd
 		}
+		if m.ExecutorsPopupVisible {
+			return m, nil
+		}
 		if msg.String() == "ctrl+f" {
 			m.restoreCtrlPPaletteDraft(true)
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
@@ -722,7 +786,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.Focus == FocusInputBox {
 		if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, m.InputBox.TextArea.KeyMap.InsertNewline) && m.ViewWidth > 0 && m.ViewHeight > 0 {
 			tabBarHeight := 0
-			if len(m.Subagents) > 0 {
+			if len(m.VisibleSubagents()) > 0 {
 				tabBarHeight = 1
 			}
 			available := m.ViewHeight - tabBarHeight
@@ -750,6 +814,13 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
+	if m.executorFlow != nil {
+		m.executorFlow.cancel()
+		if m.executorFlow.connection != nil {
+			_ = m.executorFlow.connection.Close()
+		}
+		m.executorFlow = nil
+	}
 	m.GlobalState.completeSessionRestore(effect, func() {
 		m.InputBox = component.NewInputBoxModel()
 		m.syncAgentCommands()
@@ -760,7 +831,9 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 		m.Sidebar = component.NewSidebarModel()
 		m.ModelSelector = component.NewModelSelectorModel(nil)
+		m.ExecutorsPopup = component.NewExecutorsPopupModel(nil, m.ExecutorID, nil)
 		m.ModelSelectorVisible = false
+		m.ExecutorsPopupVisible = false
 		m.Selection = nil
 		m.StopConfirmationUntil = time.Time{}
 		m.Focus = FocusInputBox
@@ -774,6 +847,10 @@ func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	state := m.viewedGlobalState()
+	if m.ExecutorLabel == "" {
+		m.ExecutorLabel = "local"
+	}
+	m.Sidebar.Executor = m.ExecutorLabel
 	if state.AgentName == "" {
 		state.AgentName = "default"
 	}
@@ -922,10 +999,7 @@ type tabBarEntry struct {
 
 func (m BasicStateModel) tabBarEntries() []tabBarEntry {
 	entries := []tabBarEntry{{id: "", label: "[Primary]", active: m.ActiveTabID == ""}}
-	for index, tab := range m.Subagents {
-		if tab == nil {
-			continue
-		}
+	for index, tab := range m.VisibleSubagents() {
 		name := tab.Name
 		if name == "" {
 			name = "subagent"
@@ -1066,7 +1140,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	mainWidth, sidebarWidth, _ := basicPaneWidths(width, m.SidebarVisible)
 
 	tabBarHeight := 0
-	if len(m.Subagents) > 0 {
+	if len(m.VisibleSubagents()) > 0 {
 		tabBarHeight = 1
 	}
 	available := height - tabBarHeight
@@ -1096,6 +1170,8 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
+	m.ExecutorsPopup.Width = min(64, width)
+	m.ExecutorsPopup.Height = min(18, height)
 }
 
 func (m *BasicStateModel) syncAgentCommands() {
@@ -1103,7 +1179,10 @@ func (m *BasicStateModel) syncAgentCommands() {
 	if lister, ok := m.Agent.(interface{ Commands() []agent.CommandInfo }); ok {
 		commands = append(commands, lister.Commands()...)
 	}
-	commands = append(commands, agent.CommandInfo{Name: tuiSettingsCommand, Description: "Open the settings popup"})
+	commands = append(commands,
+		agent.CommandInfo{Name: tuiSettingsCommand, Description: "Open the settings popup"},
+		agent.CommandInfo{Name: tuiExecutorsCommand, Description: "Switch or setup the tool execution environment"},
+	)
 	m.InputBox.SetCommands(commands)
 }
 
@@ -1154,7 +1233,7 @@ func (m BasicStateModel) View() string {
 
 	output := m.OutputBox.View()
 	tabBarHeight := 0
-	if len(m.Subagents) > 0 {
+	if len(m.VisibleSubagents()) > 0 {
 		tabBarHeight = 1
 		output = lipgloss.JoinVertical(lipgloss.Left, m.tabBarView(), output)
 	}
@@ -1175,6 +1254,9 @@ func (m BasicStateModel) View() string {
 	view = strings.TrimRight(view, "\n")
 	if m.SettingsPaletteVisible {
 		view = overlayModal(view, m.SettingsPalette.View(), m.ViewWidth, m.ViewHeight)
+	}
+	if m.ExecutorsPopupVisible {
+		view = overlayModal(view, m.ExecutorsPopup.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
 }

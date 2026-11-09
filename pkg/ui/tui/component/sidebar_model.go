@@ -30,6 +30,7 @@ var peekColors = []lipgloss.Color{
 type SidebarCompModel struct {
 	Status           string
 	AgentName        string
+	Executor         string
 	Provider         string
 	Model            string
 	APIStatus        string
@@ -68,6 +69,7 @@ func NewSidebarModel() SidebarCompModel {
 	return SidebarCompModel{
 		Status:           "Ready",
 		AgentName:        "default",
+		Executor:         "local",
 		Provider:         "-",
 		Model:            "-",
 		APIStatus:        "-",
@@ -130,6 +132,9 @@ func (m SidebarCompModel) contentLines(innerWidth int) []sidebarContentLine {
 		sidebarLine("AGENT", "#94A3B8", true),
 		sidebarLine(m.AgentName, "#E2E8F0", false),
 		{},
+		sidebarLine("EXECUTOR", "#94A3B8", true),
+		sidebarLine(m.executorValue(), "#E2E8F0", false),
+		{},
 		sidebarLine("STATUS", "#94A3B8", true),
 		m.statusLine(),
 		{},
@@ -152,6 +157,13 @@ func (m SidebarCompModel) contentLines(innerWidth int) []sidebarContentLine {
 		sidebarLine(m.SubagentSummary, "#E2E8F0", false),
 	}
 	return lines
+}
+
+func (m SidebarCompModel) executorValue() string {
+	if m.Executor == "" {
+		return "local"
+	}
+	return m.Executor
 }
 
 func sidebarLine(text, foreground string, bold bool) sidebarContentLine {
