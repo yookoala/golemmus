@@ -79,6 +79,7 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "read", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	filename = resolveToolPath(ctx, filename)
 	startLine, endLine := 1, 0
 	for _, bound := range []struct {
 		name  string

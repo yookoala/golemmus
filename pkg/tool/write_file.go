@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 
 	"github.com/tmc/langchaingo/llms"
 )
@@ -104,9 +104,10 @@ func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "write_file", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	filename = resolveToolPath(ctx, filename)
 
 	var info os.FileInfo
-	dir := path.Dir(filename)
+	dir := filepath.Dir(filename)
 	if _, err = os.Stat(dir); os.IsNotExist(err) {
 		if err = os.MkdirAll(dir, 0755); err != nil {
 			return "", ErrorResponse{Message: fmt.Sprintf("error creating directory: %s", err)}

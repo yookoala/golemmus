@@ -121,14 +121,17 @@ func canUseTool(sc *SecurityContext, toolName string) bool {
 
 // CheckPathPermission checks a filesystem target against the active rules.
 func CheckPathPermission(ctx context.Context, toolName, targetPath string) error {
-	return checkPathPermission(SecurityContextFrom(ctx), toolName, targetPath)
+	return checkPathPermission(ctx, SecurityContextFrom(ctx), toolName, targetPath)
 }
 
-func checkPathPermission(sc *SecurityContext, toolName, targetPath string) error {
+func checkPathPermission(ctx context.Context, sc *SecurityContext, toolName, targetPath string) error {
 	if sc == nil {
 		return nil
 	}
 	workDir := sc.WorkDir
+	if workDir == "" {
+		workDir = WorkDirFrom(ctx)
+	}
 	if workDir == "" {
 		var err error
 		workDir, err = os.Getwd()
@@ -148,7 +151,7 @@ func checkPathPermission(sc *SecurityContext, toolName, targetPath string) error
 		return fmt.Errorf("resolve target path: %w", err)
 	}
 	if sc.Parent != nil {
-		if err := checkPathPermission(sc.Parent, toolName, targetPath); err != nil {
+		if err := checkPathPermission(ctx, sc.Parent, toolName, targetPath); err != nil {
 			return err
 		}
 	}

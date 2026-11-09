@@ -65,7 +65,7 @@ func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: err.Error()}
 	}
 
-	err = os.RemoveAll(target)
+	err = os.RemoveAll(resolveToolPath(ctx, target))
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error deleting file/directory: %s", err)}
 	}

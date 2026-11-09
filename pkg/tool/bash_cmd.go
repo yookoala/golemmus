@@ -66,6 +66,7 @@ func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: err.Error()}
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
+	cmd.Dir = effectiveWorkDir(ctx)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
