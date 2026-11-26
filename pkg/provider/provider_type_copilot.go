@@ -262,11 +262,12 @@ func (t *copilotProviderType) ExchangeDeviceToken(deviceCode string) (*CopilotDe
 // FetchGitHubUser returns the GitHub login associated with an OAuth token,
 // proving the token works and providing the display name for auth.yaml.
 func (t *copilotProviderType) FetchGitHubUser(accessToken string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, copilotGitHubBaseURL+"/user", nil)
+	req, err := http.NewRequest(http.MethodGet, copilotAPIBaseURL+"/user", nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create GitHub user request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", copilotUserAgent)
 	resp, err := t.c.Do(req)
 	if err != nil {
