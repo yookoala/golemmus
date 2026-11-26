@@ -881,3 +881,63 @@ func TestConnectRedactToken(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectConfigUpsertCreatesMissingConfigDirectory(t *testing.T) {
+	flow := &fakeFlow{code: testDeviceCode, tokens: []*provider.CopilotDeviceToken{{Error: provider.CopilotDevicePending}, {AccessToken: "gho_fulltoken9999", RefreshToken: "ghr_r", ExpiresIn: 28800}}, user: "octocat"}
+	providerType := &fakeProviderType{baseURL: "https://api.githubcopilot.com", models: []string{"gpt-4.1"}}
+	model := advanceToConfig(t, flow, providerType)
+
+	// Fresh install shape: the config directory does not exist yet.
+	model.configPath = filepath.Join(t.TempDir(), "golemmus", "config.yaml")
+	pressRune(t, &model, 'y')
+	if model.step != stepDone {
+		t.Fatalf("accept ended at step %d (errText %q)", model.step, model.errText)
+	}
+	cfg, err := config.Load(model.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Providers["copilot"].Type != "copilot" {
+		t.Errorf("providers.copilot = %+v, want type copilot", cfg.Providers["copilot"])
+	}
+}
+
+func TestConnectDeviceViewPrefersCompleteVerificationURI(t *testing.T) {
+	complete := *testDeviceCode
+	complete.VerificationURIComplete = "https://github.com/login/device?code=ABCD-1234"
+	flow := &fakeFlow{code: &complete}
+	model := testModel(t, flow, &fakeProviderType{})
+	pressKey(t, &model, tea.KeyEnter) // providers -> copilot
+	cmd := pressKey(t, &model, tea.KeyEnter)
+	runDeviceRequest(t, &model, cmd)
+	view := model.View()
+	if !strings.Contains(view, complete.VerificationURIComplete) {
+		t.Errorf("device view missing complete verification URI:\n%s", view)
+	}
+
+	inFlight := testModel(t, flow, &fakeProviderType{})
+	pressKey(t, &inFlight, tea.KeyEnter)
+	pressKey(t, &inFlight, tea.KeyEnter)
+	if view = inFlight.View(); strings.Contains(view, "every 0s") {
+		t.Errorf("in-flight device view shows a 0s poll interval:\n%s", view)
+	}
+}
+
+func TestConnectCorruptAuthFileFailsBeforeSignIn(t *testing.T) {
+	flow := &fakeFlow{code: testDeviceCode}
+	model := testModel(t, flow, &fakeProviderType{})
+	if err := os.WriteFile(model.authPath, []byte("copilot: [unterminated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pressKey(t, &model, tea.KeyEnter) // providers -> copilot
+	pressKey(t, &model, tea.KeyEnter) // start sign-in
+	if model.step != stepFailed {
+		t.Fatalf("step = %d, want stepFailed for a corrupt auth file", model.step)
+	}
+	if !strings.Contains(model.errText, "credential store is unusable") {
+		t.Errorf("errText = %q, want a credential store failure", model.errText)
+	}
+	if flow.exchangeCalls != 0 {
+		t.Errorf("exchange calls = %d, want no sign-in started", flow.exchangeCalls)
+	}
+}

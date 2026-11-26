@@ -326,7 +326,8 @@ func sessionRetention(value string) (time.Duration, error) {
 // newConnectCommand wires the standalone provider connect TUI. It requires a
 // terminal: there is no headless mode in v1.
 func newConnectCommand() *cobra.Command {
-	return &cobra.Command{
+	var configPath string
+	command := &cobra.Command{
 		Use:   "connect",
 		Short: "Connect a provider with the connect TUI",
 		Long: `Interactively connect a provider: GitHub Copilot device-flow sign-in, credential
@@ -337,9 +338,11 @@ providers.copilot entry in config.yaml. Requires a terminal.`,
 			if !stdinIsTerminal() {
 				return errors.New("connect requires a terminal; run it interactively")
 			}
-			return connect.Run()
+			return connect.Run(connect.Options{ConfigPath: configPath})
 		},
 	}
+	command.Flags().StringVarP(&configPath, "config", "c", "", "Path to the config file offered for the providers.copilot entry")
+	return command
 }
 
 // stdinIsTerminal reports whether stdin is an interactive character device.
