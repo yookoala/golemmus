@@ -65,6 +65,22 @@ func TestNewHandlerValidatesProviderURLs(t *testing.T) {
 	}
 }
 
+func TestNewHandlerRejectsCopilotProviders(t *testing.T) {
+	_, err := NewHandler(&config.Config{
+		DefaultProvider: "copilot",
+		Providers: map[string]provider.ProviderConfig{
+			"copilot": {Type: "copilot", BaseURL: "https://api.githubcopilot.com"},
+			"local":   {Type: "ollama", BaseURL: "http://localhost:11434"},
+		},
+	})
+	if err == nil {
+		t.Fatal("NewHandler accepted a copilot provider")
+	}
+	if !strings.Contains(err.Error(), "copilot") || !strings.Contains(err.Error(), "proxyable") {
+		t.Errorf("error = %q, want an explicit copilot proxy rejection", err)
+	}
+}
+
 func TestProxyAuthFetchConfigAndUpstreamAuthorization(t *testing.T) {
 	var receivedAuth string
 	var receivedRequest string

@@ -24,6 +24,9 @@ func NewHandler(cfg *config.Config) (http.Handler, error) {
 		if strings.TrimSpace(key) == "" || key == "." || key == ".." {
 			return nil, fmt.Errorf("invalid provider key %q", key)
 		}
+		if p.Type == "copilot" {
+			return nil, fmt.Errorf("provider %q has type \"copilot\": copilot providers are not proxyable in v1 because their auth tokens are dynamic", key)
+		}
 		u, err := url.Parse(p.BaseURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return nil, fmt.Errorf("provider %q has invalid base_url %q", key, p.BaseURL)
