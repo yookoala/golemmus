@@ -521,23 +521,45 @@ func TestCopilotExchangeDeviceTokenDecodeFailure(t *testing.T) {
 }
 
 func TestCopilotFetchGitHubUser(t *testing.T) {
-	fixture := newDeviceFlowFixture(t)
-	copilotTestOverrides(t, fixture.server.URL, fixture.server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+	// /user is a REST API endpoint; github.com itself serves an HTML profile
+	// page there, which must not be used as the user endpoint.
+	var apiAuth string
+	apiStatus := http.StatusOK
+	apiBody := `{"login":"octocat"}`
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			t.Errorf("unexpected api request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		apiAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(apiStatus)
+		fmt.Fprint(w, apiBody)
+	}))
+	t.Cleanup(apiServer.Close)
+	githubServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, "<!DOCTYPE html><html><body>profile</body></html>")
+	}))
+	t.Cleanup(githubServer.Close)
+	copilotTestOverrides(t, apiServer.URL, githubServer.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+	copilot := &copilotProviderType{c: apiServer.Client()}
 
-	login, err := newDeviceFlowCopilotType(fixture).FetchGitHubUser("gho_token")
+	login, err := copilot.FetchGitHubUser("gho_token")
 	if err != nil {
 		t.Fatalf("FetchGitHubUser: %v", err)
 	}
 	if login != "octocat" {
 		t.Errorf("login = %q, want octocat", login)
 	}
-	if fixture.userAuth != "Bearer gho_token" {
-		t.Errorf("Authorization = %q, want Bearer gho_token", fixture.userAuth)
+	if apiAuth != "Bearer gho_token" {
+		t.Errorf("Authorization = %q, want Bearer gho_token", apiAuth)
 	}
 
-	fixture.userStatus = http.StatusUnauthorized
-	fixture.userBody = `{"message":"Bad credentials"}`
-	if _, err := newDeviceFlowCopilotType(fixture).FetchGitHubUser("bad"); err == nil {
+	apiStatus = http.StatusUnauthorized
+	apiBody = `{"message":"Bad credentials"}`
+	if _, err := copilot.FetchGitHubUser("bad"); err == nil {
 		t.Error("expected error for a rejected user request")
 	}
 }
