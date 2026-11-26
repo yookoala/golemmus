@@ -162,9 +162,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		}
 
 		providerConfig := *providerCfg
+		unlockRoute()
 		providerType, _ := provider.Index.Get(providerConfig.Type)
 		apiKey, baseURL, resolveErr := provider.ResolveInferenceRoute(providerType, &providerConfig)
-		unlockRoute()
 		if resolveErr != nil {
 			logger.Error("Provider inference resolution failed", "model", activeModel, "error", resolveErr)
 			finishRequest()
