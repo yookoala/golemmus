@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -142,6 +143,26 @@ func (t *commonProviderType) UnloadModel(p *ProviderConfig, model string) error 
 		return t.modelUnloader(t.c, p, model)
 	}
 	return nil
+}
+
+// InferenceResolver is an optional interface for provider types whose inference
+// credentials are exchanged at runtime (e.g. short-lived session tokens) instead
+// of living statically in ProviderConfig.
+type InferenceResolver interface {
+	ResolveInference(p *ProviderConfig) (apiKey string, baseURL string, err error)
+}
+
+// ResolveInferenceRoute returns the API key and base URL to use when building the
+// inference LLM for a provider. Types that implement InferenceResolver supply
+// their own values; unregistered and static types fall back to the static config.
+func ResolveInferenceRoute(pt ProviderType, cfg *ProviderConfig) (apiKey, baseURL string, err error) {
+	if resolver, ok := pt.(InferenceResolver); ok {
+		return resolver.ResolveInference(cfg)
+	}
+	if cfg == nil {
+		return "", "", fmt.Errorf("provider config is nil")
+	}
+	return cfg.APIKey, cfg.BaseURL, nil
 }
 
 // ProviderModelInfo holds information about a specific model provided by a provider.
