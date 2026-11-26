@@ -45,6 +45,8 @@ func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
 		"model_self_management", "database", "backup_interval", "backup_keep",
 		"session", "retention", "compaction", "threshold", "refresh_turns", "session.rules",
 		"rules", "provider_type",
+		"copilot", "golemmus connect", "auth.yaml", "COPILOT_GITHUB_TOKEN", "GH_TOKEN",
+		"GITHUB_TOKEN", "not proxyable",
 	} {
 		if !strings.Contains(output.String(), section) {
 			t.Errorf("config help output does not document %q", section)
@@ -76,6 +78,13 @@ func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
 	}
 	if strings.Contains(content, "compaction.rules") {
 		t.Fatal("config help documents the obsolete session.compaction.rules path")
+	}
+	copilotProvider, ok := cfg.Providers["copilot"]
+	if !ok || copilotProvider.Type != "copilot" {
+		t.Fatalf("config help example does not document a copilot provider: %+v", cfg.Providers)
+	}
+	if copilotProvider.APIKey != "" || copilotProvider.BaseURL != "" {
+		t.Fatalf("copilot example should not need api_key or base_url: %+v", copilotProvider)
 	}
 }
 
@@ -406,6 +415,7 @@ func TestProxyConfigHelpCommandDocumentsAndValidatesExample(t *testing.T) {
 
 	for _, option := range []string{
 		"proxy.yaml", "listen", "api_key", "default_provider", "providers", "base_url", "model_self_management",
+		"copilot", "not proxyable",
 	} {
 		if !strings.Contains(output.String(), option) {
 			t.Errorf("proxy config help output does not document %q", option)
@@ -574,6 +584,7 @@ func TestConfigHelpCommandColorModes(t *testing.T) {
 					"\x1b[1;36mConfiguration files", "\x1b[1;33mdefault_provider", "\x1b[38;5;245m(string)",
 					"\x1b[1;32mScheme A", "\x1b[38;5;245m```yaml", "\x1b[36mdefault_provider",
 					"\x1b[1;33m-\x1b[0m", "\x1b[32mopenai\x1b[0m", "\x1b[35m24h\x1b[0m",
+					"\x1b[1;36mGitHub Copilot provider: type copilot", "\x1b[32mcopilot\x1b[0m",
 				} {
 					if !strings.Contains(got, style) {
 						t.Errorf("colorized output is missing expected style %q", style)
