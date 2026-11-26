@@ -80,8 +80,8 @@ func DefaultConfigPath() string {
 }
 
 // Run opens the connect TUI on a terminal.
-func Run() error {
-	program := tea.NewProgram(NewModel(Options{}), tea.WithAltScreen())
+func Run(options Options) error {
+	program := tea.NewProgram(NewModel(options), tea.WithAltScreen())
 	_, err := program.Run()
 	return err
 }
@@ -126,8 +126,9 @@ type existingCredential struct {
 }
 
 type deviceCodeResultMsg struct {
-	code *provider.CopilotDeviceCode
-	err  error
+	generation int
+	code       *provider.CopilotDeviceCode
+	err        error
 }
 
 type devicePollMsg struct {
@@ -273,7 +274,7 @@ func (m ConnectModel) updateProviders(msg tea.Msg) (tea.Model, tea.Cmd) {
 // provider: an auth.yaml entry first, then the provider package's env fallback.
 func (m ConnectModel) loadExistingCredential() *existingCredential {
 	if store, err := auth.Load(m.authPath); err == nil {
-		if entry, ok := store["copilot"]; ok && entry.AccessToken != "" {
+		if entry, ok := store["copilot"]; ok && entry.AccessToken != "" && entry.Kind == auth.KindGitHubOAuth {
 			return &existingCredential{
 				Account:   entry.Account,
 				Token:     entry.AccessToken,
@@ -305,14 +306,19 @@ func (m ConnectModel) updateCopilot(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.flow == nil {
 			return m.fail("the copilot provider type does not support the connect device flow")
 		}
+		// Fail before starting a GitHub sign-in we could not persist.
+		if _, err := auth.Load(m.authPath); err != nil {
+			return m.fail(fmt.Sprintf("credential store is unusable: %v", err))
+		}
 		m.pollGeneration++
 		m.device = nil
 		m.pollStatus = "requesting device code…"
 		m.step = stepDevice
 		flow := m.flow
+		generation := m.pollGeneration
 		return m, func() tea.Msg {
 			code, err := flow.RequestDeviceCode()
-			return deviceCodeResultMsg{code: code, err: err}
+			return deviceCodeResultMsg{generation: generation, code: code, err: err}
 		}
 	}
 	return m, nil
@@ -321,6 +327,9 @@ func (m ConnectModel) updateCopilot(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m ConnectModel) updateDevice(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case deviceCodeResultMsg:
+		if msg.generation != m.pollGeneration {
+			return m, nil
+		}
 		if msg.err != nil {
 			return m.fail(fmt.Sprintf("device code request failed: %v", msg.err))
 		}
@@ -345,7 +354,7 @@ func (m ConnectModel) updateDevice(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.fail(fmt.Sprintf("GitHub sign-in polling failed: %v", msg.err))
 		}
 		if msg.token == nil {
-			return m, nil
+			return m.fail("GitHub returned no device token response")
 		}
 		switch msg.token.Error {
 		case "":
@@ -561,6 +570,9 @@ func (m ConnectModel) upsertConfig() (string, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("read %s: %w", m.configPath, err)
 	}
+	if err := os.MkdirAll(filepath.Dir(m.configPath), 0o755); err != nil {
+		return "", fmt.Errorf("create config directory: %w", err)
+	}
 	updated, err := config.UpsertProviderBytes(data, "copilot", provider.ProviderConfig{
 		Type: "copilot",
 		Name: providerLabel("copilot"),
@@ -674,11 +686,17 @@ func (m ConnectModel) copilotView() string {
 func (m ConnectModel) deviceView() string {
 	lines := []string{connectTitleStyle.Render(providerLabel("copilot") + " sign-in"), ""}
 	if m.device != nil {
+		verificationURI := m.device.VerificationURI
+		if m.device.VerificationURIComplete != "" {
+			verificationURI = m.device.VerificationURIComplete
+		}
 		lines = append(lines,
-			"Open "+m.device.VerificationURI+" and enter code: "+m.device.UserCode,
+			"Open "+verificationURI+" and enter code: "+m.device.UserCode,
 			"")
+		lines = append(lines, fmt.Sprintf("Polling GitHub every %ds — %s…", m.pollSeconds, m.pollStatus))
+	} else {
+		lines = append(lines, m.pollStatus)
 	}
-	lines = append(lines, fmt.Sprintf("Polling GitHub every %ds — %s…", m.pollSeconds, m.pollStatus))
 	lines = append(lines, "", "esc cancel · ctrl+c quit")
 	return strings.Join(lines, "\n")
 }
