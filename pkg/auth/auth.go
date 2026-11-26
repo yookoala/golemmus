@@ -61,6 +61,11 @@ func Save(path string, store Store) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create auth directory: %w", err)
 	}
+	// MkdirAll only applies the mode when creating the directory; a
+	// pre-existing loose directory must also become private.
+	if err := os.Chmod(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("chmod auth directory: %w", err)
+	}
 	data, err := yaml.Marshal(store)
 	if err != nil {
 		return fmt.Errorf("encode auth file: %w", err)
