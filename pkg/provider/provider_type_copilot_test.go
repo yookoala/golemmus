@@ -92,6 +92,10 @@ func newTestCopilotType(fixture *copilotFixture) *copilotProviderType {
 	return &copilotProviderType{c: fixture.server.Client()}
 }
 
+func newDeviceFlowCopilotType(fixture *deviceFlowFixture) *copilotProviderType {
+	return &copilotProviderType{c: fixture.server.Client()}
+}
+
 func TestCopilotGitHubTokenPriority(t *testing.T) {
 	copilotTestEnv(t)
 	fixture := newCopilotFixture(t)
@@ -357,5 +361,183 @@ func TestCopilotLoadUnloadAreNoOps(t *testing.T) {
 	}
 	if err := providerType.UnloadModel(&ProviderConfig{Type: "copilot"}, "gpt-4.1"); err != nil {
 		t.Errorf("UnloadModel: %v", err)
+	}
+}
+
+// deviceFlowFixture fakes the GitHub device flow endpoints: device code
+// request, token polling, and the user endpoint.
+type deviceFlowFixture struct {
+	server         *httptest.Server
+	lastDeviceForm url.Values
+	tokenForms     []url.Values
+	tokenBodies    []string
+	tokenStatuses  []int
+	tokenIndex     int
+	userAuth       string
+	userBody       string
+	userStatus     int
+}
+
+func newDeviceFlowFixture(t *testing.T) *deviceFlowFixture {
+	fixture := &deviceFlowFixture{
+		userBody:   `{"login":"octocat"}`,
+		userStatus: http.StatusOK,
+	}
+	fixture.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/device/code":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse device code form: %v", err)
+			}
+			fixture.lastDeviceForm = r.PostForm
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"device_code":"device-abc","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":5}`)
+		case "/login/oauth/access_token":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse device token form: %v", err)
+			}
+			fixture.tokenForms = append(fixture.tokenForms, r.PostForm)
+			index := fixture.tokenIndex
+			if index >= len(fixture.tokenBodies) {
+				index = len(fixture.tokenBodies) - 1
+			}
+			fixture.tokenIndex++
+			w.Header().Set("Content-Type", "application/json")
+			status := http.StatusOK
+			if index < len(fixture.tokenStatuses) {
+				status = fixture.tokenStatuses[index]
+			}
+			w.WriteHeader(status)
+			fmt.Fprint(w, fixture.tokenBodies[index])
+		case "/user":
+			fixture.userAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(fixture.userStatus)
+			fmt.Fprint(w, fixture.userBody)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(fixture.server.Close)
+	return fixture
+}
+
+func TestCopilotRequestDeviceCode(t *testing.T) {
+	fixture := newDeviceFlowFixture(t)
+	copilotTestOverrides(t, fixture.server.URL, fixture.server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	code, err := newDeviceFlowCopilotType(fixture).RequestDeviceCode()
+	if err != nil {
+		t.Fatalf("RequestDeviceCode: %v", err)
+	}
+	if code.DeviceCode != "device-abc" || code.UserCode != "ABCD-1234" || code.VerificationURI != "https://github.com/login/device" {
+		t.Errorf("device code response = %+v", code)
+	}
+	if code.ExpiresIn != 900 || code.Interval != 5 {
+		t.Errorf("expires_in/interval = %d/%d, want 900/5", code.ExpiresIn, code.Interval)
+	}
+	if got := fixture.lastDeviceForm.Get("client_id"); got != CopilotDeviceFlowClientID {
+		t.Errorf("client_id = %q, want %q", got, CopilotDeviceFlowClientID)
+	}
+	if got := fixture.lastDeviceForm.Get("scope"); got != "read:user" {
+		t.Errorf("scope = %q, want read:user", got)
+	}
+}
+
+func TestCopilotRequestDeviceCodeFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"message":"Not Found"}`)
+	}))
+	t.Cleanup(server.Close)
+	copilotTestOverrides(t, server.URL, server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	if _, err := newTestCopilotType(&copilotFixture{server: server}).RequestDeviceCode(); err == nil || !strings.Contains(err.Error(), "Not Found") {
+		t.Fatalf("RequestDeviceCode error = %v, want the GitHub message", err)
+	}
+}
+
+func TestCopilotExchangeDeviceTokenPollStates(t *testing.T) {
+	fixture := newDeviceFlowFixture(t)
+	fixture.tokenBodies = []string{
+		`{"error":"authorization_pending"}`,
+		`{"error":"slow_down"}`,
+		`{"error":"expired_token"}`,
+		`{"error":"access_denied"}`,
+		`{"access_token":"gho_newtoken","refresh_token":"ghr_refresh","expires_in":28800,"token_type":"bearer"}`,
+	}
+	fixture.tokenStatuses = []int{http.StatusBadRequest, http.StatusBadRequest, http.StatusBadRequest, http.StatusUnauthorized, http.StatusOK}
+	copilotTestOverrides(t, fixture.server.URL, fixture.server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	providerType := newDeviceFlowCopilotType(fixture)
+	for _, want := range []string{CopilotDevicePending, CopilotDeviceSlowDown, CopilotDeviceExpired, CopilotDeviceAccessDenied} {
+		token, err := providerType.ExchangeDeviceToken("device-abc")
+		if err != nil {
+			t.Fatalf("ExchangeDeviceToken(%s): %v", want, err)
+		}
+		if token.Error != want {
+			t.Errorf("poll error = %q, want %q", token.Error, want)
+		}
+		if token.AccessToken != "" {
+			t.Errorf("poll %q returned access token %q, want none", want, token.AccessToken)
+		}
+	}
+	token, err := providerType.ExchangeDeviceToken("device-abc")
+	if err != nil {
+		t.Fatalf("ExchangeDeviceToken success: %v", err)
+	}
+	if token.Error != "" || token.AccessToken != "gho_newtoken" || token.RefreshToken != "ghr_refresh" || token.ExpiresIn != 28800 {
+		t.Errorf("success result = %+v", token)
+	}
+
+	for _, form := range fixture.tokenForms {
+		if got := form.Get("grant_type"); got != CopilotDeviceFlowGrantType {
+			t.Errorf("grant_type = %q, want %q", got, CopilotDeviceFlowGrantType)
+		}
+		if got := form.Get("device_code"); got != "device-abc" {
+			t.Errorf("device_code = %q, want device-abc", got)
+		}
+		if got := form.Get("client_id"); got != CopilotDeviceFlowClientID {
+			t.Errorf("client_id = %q, want %q", got, CopilotDeviceFlowClientID)
+		}
+	}
+	if len(fixture.tokenForms) != 5 {
+		t.Errorf("token poll forms = %d, want 5", len(fixture.tokenForms))
+	}
+}
+
+func TestCopilotExchangeDeviceTokenDecodeFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"message":"Server Error"}`)
+	}))
+	t.Cleanup(server.Close)
+	copilotTestOverrides(t, server.URL, server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	if _, err := newTestCopilotType(&copilotFixture{server: server}).ExchangeDeviceToken("device-abc"); err == nil || !strings.Contains(err.Error(), "Server Error") {
+		t.Fatalf("ExchangeDeviceToken error = %v, want the GitHub message", err)
+	}
+}
+
+func TestCopilotFetchGitHubUser(t *testing.T) {
+	fixture := newDeviceFlowFixture(t)
+	copilotTestOverrides(t, fixture.server.URL, fixture.server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	login, err := newDeviceFlowCopilotType(fixture).FetchGitHubUser("gho_token")
+	if err != nil {
+		t.Fatalf("FetchGitHubUser: %v", err)
+	}
+	if login != "octocat" {
+		t.Errorf("login = %q, want octocat", login)
+	}
+	if fixture.userAuth != "Bearer gho_token" {
+		t.Errorf("Authorization = %q, want Bearer gho_token", fixture.userAuth)
+	}
+
+	fixture.userStatus = http.StatusUnauthorized
+	fixture.userBody = `{"message":"Bad credentials"}`
+	if _, err := newDeviceFlowCopilotType(fixture).FetchGitHubUser("bad"); err == nil {
+		t.Error("expected error for a rejected user request")
 	}
 }

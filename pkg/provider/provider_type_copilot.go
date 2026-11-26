@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,41 @@ import (
 // the device flow. GitHub App client ids mint ghu_ tokens that the Copilot
 // session token exchange rejects, so this id is fixed.
 const CopilotDeviceFlowClientID = "Iv1.b507a08c87ecfe98"
+
+// CopilotDeviceFlowGrantType is the OAuth grant used to poll for the device
+// flow token.
+const CopilotDeviceFlowGrantType = "urn:ietf:params:oauth:grant-type:device_code"
+
+// GitHub device flow poll error codes. GitHub returns "expired_token" while
+// RFC 8628 names the same state "expired"; both are accepted.
+const (
+	CopilotDevicePending      = "authorization_pending"
+	CopilotDeviceSlowDown     = "slow_down"
+	CopilotDeviceExpired      = "expired_token"
+	CopilotDeviceAccessDenied = "access_denied"
+)
+
+// CopilotDeviceCode is GitHub's response from the device flow authorization
+// endpoint.
+type CopilotDeviceCode struct {
+	DeviceCode      string `json:"device_code"`
+	UserCode        string `json:"user_code"`
+	VerificationURI string `json:"verification_uri"`
+	ExpiresIn       int    `json:"expires_in"`
+	Interval        int    `json:"interval"`
+}
+
+// CopilotDeviceToken is the result of one device flow poll against GitHub's
+// token endpoint. Poll-state errors (CopilotDevicePending, CopilotDeviceSlowDown,
+// CopilotDeviceExpired, CopilotDeviceAccessDenied) are returned as results
+// with a nil error so callers can react without Go error plumbing; only
+// transport or decode failures return an error.
+type CopilotDeviceToken struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	Error        string `json:"error"`
+}
 
 // Copilot endpoint bases and the auth.yaml path are package variables so tests
 // can point them at httptest fakes.
@@ -130,6 +166,124 @@ func (t *copilotProviderType) refreshGitHubToken(path string, store auth.Store, 
 		return "", fmt.Errorf("failed to persist refreshed copilot credentials: %w", err)
 	}
 	return entry.AccessToken, nil
+}
+
+// postGitHubForm posts a form-encoded request to a GitHub endpoint and returns
+// the raw response body regardless of status code; GitHub device flow error
+// responses are JSON bodies on 4xx statuses.
+func (t *copilotProviderType) postGitHubForm(endpoint string, form url.Values) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create GitHub request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", copilotUserAgent)
+	resp, err := t.c.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GitHub request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read GitHub response: %w", err)
+	}
+	return body, nil
+}
+
+// githubErrorMessage extracts GitHub's error message field from a JSON body.
+func githubErrorMessage(body []byte) string {
+	var payload struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	if payload.Message != "" {
+		return payload.Message
+	}
+	return payload.Error
+}
+
+// RequestDeviceCode starts a GitHub OAuth device flow with the fixed legacy
+// client id and read:user scope, returning the user code and verification URL
+// to display.
+func (t *copilotProviderType) RequestDeviceCode() (*CopilotDeviceCode, error) {
+	form := url.Values{
+		"client_id": {CopilotDeviceFlowClientID},
+		"scope":     {"read:user"},
+	}
+	body, err := t.postGitHubForm(copilotGitHubBaseURL+"/login/device/code", form)
+	if err != nil {
+		return nil, err
+	}
+	code := &CopilotDeviceCode{}
+	if err := json.Unmarshal(body, code); err != nil {
+		return nil, fmt.Errorf("failed to decode GitHub device code response: %w", err)
+	}
+	if code.DeviceCode == "" {
+		message := githubErrorMessage(body)
+		if message != "" {
+			return nil, fmt.Errorf("GitHub device flow request failed: %s", message)
+		}
+		return nil, fmt.Errorf("GitHub device flow request returned no device code")
+	}
+	return code, nil
+}
+
+// ExchangeDeviceToken polls GitHub's device flow token endpoint once. Poll
+// states are returned via CopilotDeviceToken.Error; a non-empty AccessToken
+// with an empty Error means the user authorized the sign-in.
+func (t *copilotProviderType) ExchangeDeviceToken(deviceCode string) (*CopilotDeviceToken, error) {
+	form := url.Values{
+		"client_id":   {CopilotDeviceFlowClientID},
+		"grant_type":  {CopilotDeviceFlowGrantType},
+		"device_code": {deviceCode},
+	}
+	body, err := t.postGitHubForm(copilotGitHubBaseURL+"/login/oauth/access_token", form)
+	if err != nil {
+		return nil, err
+	}
+	token := &CopilotDeviceToken{}
+	if err := json.Unmarshal(body, token); err != nil {
+		return nil, fmt.Errorf("failed to decode GitHub device token response: %w", err)
+	}
+	if token.AccessToken == "" && token.Error == "" {
+		message := githubErrorMessage(body)
+		if message != "" {
+			return nil, fmt.Errorf("GitHub device token exchange failed: %s", message)
+		}
+		return nil, fmt.Errorf("GitHub device token exchange returned an incomplete response")
+	}
+	return token, nil
+}
+
+// FetchGitHubUser returns the GitHub login associated with an OAuth token,
+// proving the token works and providing the display name for auth.yaml.
+func (t *copilotProviderType) FetchGitHubUser(accessToken string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, copilotGitHubBaseURL+"/user", nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create GitHub user request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("User-Agent", copilotUserAgent)
+	resp, err := t.c.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch GitHub account: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("GitHub user request returned status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Login string `json:"login"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", fmt.Errorf("failed to decode GitHub user response: %w", err)
+	}
+	if payload.Login == "" {
+		return "", fmt.Errorf("GitHub user response contained no login")
+	}
+	return payload.Login, nil
 }
 
 // ResolveInference exchanges (or reuses) a Copilot session token and returns it
