@@ -35,11 +35,12 @@ const (
 // CopilotDeviceCode is GitHub's response from the device flow authorization
 // endpoint.
 type CopilotDeviceCode struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURI string `json:"verification_uri"`
-	ExpiresIn       int    `json:"expires_in"`
-	Interval        int    `json:"interval"`
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int    `json:"expires_in"`
+	Interval                int    `json:"interval"`
 }
 
 // CopilotDeviceToken is the result of one device flow poll against GitHub's
@@ -184,7 +185,8 @@ func (t *copilotProviderType) postGitHubForm(endpoint string, form url.Values) (
 		return nil, fmt.Errorf("GitHub request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	// Cap the body: GitHub error pages can return large HTML bodies.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read GitHub response: %w", err)
 	}
