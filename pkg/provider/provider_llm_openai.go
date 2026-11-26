@@ -130,15 +130,39 @@ func OpenAIGetModelInfo(c *http.Client, p *ProviderConfig, model string) (*Provi
 }
 
 // NewCustomOpenAILLM creates a new instance of CustomOpenAILLM with the provided API key, base URL, and model name.
-func NewCustomOpenAILLM(apiKey, baseURL, model string) *CustomOpenAILLM {
+// Optional header maps are attached to every inference request via a wrapping transport.
+func NewCustomOpenAILLM(apiKey, baseURL, model string, headers ...map[string]string) *CustomOpenAILLM {
 	config := sasha.DefaultConfig(apiKey)
 	if baseURL != "" {
 		config.BaseURL = baseURL
+	}
+	merged := map[string]string{}
+	for _, set := range headers {
+		for k, v := range set {
+			merged[k] = v
+		}
+	}
+	if len(merged) > 0 {
+		config.HTTPClient = &http.Client{Transport: headerRoundTripper{base: http.DefaultTransport, headers: merged}}
 	}
 	return &CustomOpenAILLM{
 		client: sasha.NewClientWithConfig(config),
 		model:  model,
 	}
+}
+
+// headerRoundTripper injects fixed headers into every request it carries.
+type headerRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for k, v := range h.headers {
+		clone.Header.Set(k, v)
+	}
+	return h.base.RoundTrip(clone)
 }
 
 // Call implements the llms.Model interface. It generates a response based on the provided prompt and options.

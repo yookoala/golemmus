@@ -67,6 +67,22 @@ var (
 // GitHub OAuth token refresh and Copilot session token re-exchange.
 const copilotTokenExpiryMargin = 10 * time.Minute
 
+// The Copilot API answers 400 unless requests identify an editor client.
+// These mirror the values VS Code sends.
+const (
+	copilotEditorVersion = "vscode/1.87.2"
+	copilotIntegrationID = "vscode-chat"
+)
+
+// copilotEditorHeaders returns the editor identification headers every Copilot
+// API request must carry.
+func copilotEditorHeaders() map[string]string {
+	return map[string]string{
+		"Editor-Version":         copilotEditorVersion,
+		"Copilot-Integration-Id": copilotIntegrationID,
+	}
+}
+
 // copilotUserAgent is required by GitHub API endpoints.
 const copilotUserAgent = "golemmus"
 
@@ -292,16 +308,16 @@ func (t *copilotProviderType) FetchGitHubUser(accessToken string) (string, error
 // ResolveInference exchanges (or reuses) a Copilot session token and returns it
 // with the inference base URL. The exchange response's api_url handles
 // individual vs business/enterprise routing; a configured base_url overrides it.
-func (t *copilotProviderType) ResolveInference(p *ProviderConfig) (string, string, error) {
+func (t *copilotProviderType) ResolveInference(p *ProviderConfig) (string, string, map[string]string, error) {
 	session, err := t.session(p)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	baseURL := session.apiURL
 	if p != nil && p.BaseURL != "" {
 		baseURL = p.BaseURL
 	}
-	return session.token, baseURL, nil
+	return session.token, baseURL, copilotEditorHeaders(), nil
 }
 
 // session returns a cached Copilot session token for the current GitHub token,
@@ -390,6 +406,9 @@ func (t *copilotProviderType) fetchModels(p *ProviderConfig) ([]map[string]inter
 	}
 	req.Header.Set("Authorization", "Bearer "+session.token)
 	req.Header.Set("User-Agent", copilotUserAgent)
+	for k, v := range copilotEditorHeaders() {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := t.c.Do(req)
 	if err != nil {
@@ -397,6 +416,10 @@ func (t *copilotProviderType) fetchModels(p *ProviderConfig) ([]map[string]inter
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if message := githubErrorMessage(body); message != "" {
+			return nil, fmt.Errorf("copilot models request returned status %d: %s", resp.StatusCode, message)
+		}
 		return nil, fmt.Errorf("copilot models request returned status %d", resp.StatusCode)
 	}
 

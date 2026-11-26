@@ -149,20 +149,21 @@ func (t *commonProviderType) UnloadModel(p *ProviderConfig, model string) error 
 // credentials are exchanged at runtime (e.g. short-lived session tokens) instead
 // of living statically in ProviderConfig.
 type InferenceResolver interface {
-	ResolveInference(p *ProviderConfig) (apiKey string, baseURL string, err error)
+	ResolveInference(p *ProviderConfig) (apiKey string, baseURL string, headers map[string]string, err error)
 }
 
-// ResolveInferenceRoute returns the API key and base URL to use when building the
-// inference LLM for a provider. Types that implement InferenceResolver supply
-// their own values; unregistered and static types fall back to the static config.
-func ResolveInferenceRoute(pt ProviderType, cfg *ProviderConfig) (apiKey, baseURL string, err error) {
+// ResolveInferenceRoute returns the API key, base URL, and request headers to
+// use when building the inference LLM for a provider. Types that implement
+// InferenceResolver supply their own values; unregistered and static types fall
+// back to the static config with no extra headers.
+func ResolveInferenceRoute(pt ProviderType, cfg *ProviderConfig) (apiKey, baseURL string, headers map[string]string, err error) {
 	if resolver, ok := pt.(InferenceResolver); ok {
 		return resolver.ResolveInference(cfg)
 	}
 	if cfg == nil {
-		return "", "", fmt.Errorf("provider config is nil")
+		return "", "", nil, fmt.Errorf("provider config is nil")
 	}
-	return cfg.APIKey, cfg.BaseURL, nil
+	return cfg.APIKey, cfg.BaseURL, nil, nil
 }
 
 // ProviderModelInfo holds information about a specific model provided by a provider.

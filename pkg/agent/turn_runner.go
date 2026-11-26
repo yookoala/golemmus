@@ -164,7 +164,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		providerConfig := *providerCfg
 		unlockRoute()
 		providerType, _ := provider.Index.Get(providerConfig.Type)
-		apiKey, baseURL, resolveErr := provider.ResolveInferenceRoute(providerType, &providerConfig)
+		apiKey, baseURL, headers, resolveErr := provider.ResolveInferenceRoute(providerType, &providerConfig)
 		if resolveErr != nil {
 			logger.Error("Provider inference resolution failed", "model", activeModel, "error", resolveErr)
 			finishRequest()
@@ -172,7 +172,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateFailed, End: true})
 			return failedTurn(detail, "generation_failed", TurnPhaseFailed)
 		}
-		llm := provider.NewCustomOpenAILLM(apiKey, baseURL, activeModel)
+		llm := provider.NewCustomOpenAILLM(apiKey, baseURL, activeModel, headers)
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 		activity := newInferenceActivity()
 		providerUnavailable := &atomic.Bool{}

@@ -466,7 +466,7 @@ func (m ConnectModel) runValidationStep(index int) tea.Cmd {
 		cfg := &provider.ProviderConfig{Type: "copilot", Name: providerLabel("copilot")}
 		switch index {
 		case 0:
-			_, baseURL, err := provider.ResolveInferenceRoute(providerType, cfg)
+			_, baseURL, _, err := provider.ResolveInferenceRoute(providerType, cfg)
 			if err != nil {
 				return validationStepResultMsg{index: 0, err: err}
 			}

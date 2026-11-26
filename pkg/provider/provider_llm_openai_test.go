@@ -67,3 +67,39 @@ func TestStreamRejectsMissingFinishReason(t *testing.T) {
 		t.Fatalf("expected incomplete stream error, got %v", err)
 	}
 }
+
+func TestNewCustomOpenAILLMAttachesHeaders(t *testing.T) {
+	var got http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		got = request.Header.Clone()
+		writer.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(writer, `{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	llm := NewCustomOpenAILLM("dummy", server.URL, "test",
+		map[string]string{"Editor-Version": "vscode/1.87.2"},
+		map[string]string{"Editor-Version": "vscode/1.90.0", "Copilot-Integration-Id": "vscode-chat"},
+	)
+	if _, err := llm.GenerateContent(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got.Get("Editor-Version") != "vscode/1.90.0" {
+		t.Errorf("Editor-Version = %q, want the later header map to win", got.Get("Editor-Version"))
+	}
+	if got.Get("Copilot-Integration-Id") != "vscode-chat" {
+		t.Errorf("Copilot-Integration-Id = %q, want vscode-chat", got.Get("Copilot-Integration-Id"))
+	}
+	if got.Get("Authorization") != "Bearer dummy" {
+		t.Errorf("Authorization = %q, want the usual bearer auth", got.Get("Authorization"))
+	}
+
+	// Without headers the transport stays untouched.
+	plain := NewCustomOpenAILLM("dummy", server.URL, "test")
+	if _, err := plain.GenerateContent(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got.Get("Editor-Version") != "" {
+		t.Errorf("Editor-Version = %q, want absent for a headerless client", got.Get("Editor-Version"))
+	}
+}
