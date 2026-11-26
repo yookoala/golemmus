@@ -165,7 +165,8 @@ func colorizeConfigHelpProse(prose string) string {
 	const reset = "\x1b[0m"
 	headings := map[string]struct{}{}
 	for _, heading := range []string{
-		"Configuration files", "Top-level options", "Providers: providers.<key>", "Database: database",
+		"Configuration files", "Top-level options", "Providers: providers.<key>",
+		"GitHub Copilot provider: type copilot", "Database: database",
 		"Sessions and automatic context compaction: session", "Example config.yaml", "Example proxy.yaml",
 	} {
 		headings[heading] = struct{}{}
@@ -308,20 +309,51 @@ Providers: providers.<key>
   name (string, optional)
       Human-readable label; defaults to the provider key.
   type (string)
-      Provider adapter: ollama, lmstudio, llama-server, strata, or openai.
+      Provider adapter: ollama, lmstudio, llama-server, strata, openai, or
+      copilot.
   base_url (string)
-      Provider API base URL.
+      Provider API base URL. Required for every provider type except copilot,
+      where it is an optional override of the API URL returned by the Copilot
+      session-token exchange.
   api_key (string, optional)
       Upstream provider API key. Environment variables in values are expanded.
+      Not used by copilot; see the GitHub Copilot provider section below.
   model (string, optional)
       Default model ID for this provider.
   models ([]string, optional)
-      Static model IDs. If omitted, models are discovered dynamically.
+      Static model IDs. If omitted, models are discovered dynamically. For
+      copilot this restricts the models discovered from the Copilot model
+      catalog.
   model_self_management (bool, optional)
       Automatically load and unload models when switching models. Supported by
       ollama, lmstudio, and strata.
   extra (map, optional)
       Additional provider-specific attributes.
+
+GitHub Copilot provider: type copilot
+  Copilot signs in with a GitHub account token and exchanges it for
+  short-lived Copilot session tokens, so providers.<key>.api_key is not
+  used. Run golemmus connect to sign in through the GitHub device flow:
+  credentials are stored at ${XDG_DATA_HOME:-$HOME/.local/share}/golemmus/auth.yaml
+  (mode 0600), the GitHub account and Copilot subscription are validated
+  without spending inference tokens, and a providers.copilot entry can
+  optionally be added to config.yaml.
+  When no auth.yaml entry exists, the GitHub token is taken from the
+  environment in priority order: COPILOT_GITHUB_TOKEN, GH_TOKEN,
+  GITHUB_TOKEN.
+  The session-token exchange response selects the inference API URL so
+  individual and business/enterprise accounts route correctly; base_url
+  overrides it. A base_url override is used verbatim for chat inference,
+  while model catalog requests trim a trailing /v1 before querying
+  /models. Session tokens are cached in memory and never persisted.
+  Models are discovered from the Copilot model catalog, limited to models
+  enabled in the Copilot model picker. The static models list and session
+  compaction overrides (for example a session.rules match with
+  provider_type: copilot) remain available when the catalog's context
+  sizes need adjusting.
+  Copilot providers are not proxyable: golemmus proxy rejects providers
+  of type copilot because their credentials are dynamic session tokens,
+  not a static api_key the proxy can inject.
 
 Database: database
   backup_interval (duration, optional)
@@ -372,6 +404,9 @@ providers:
     type: ollama
     base_url: http://localhost:11434
     model_self_management: true
+  copilot:
+    name: GitHub Copilot
+    type: copilot # signed in with golemmus connect
 database:
   backup_interval: 24h
   backup_keep: 7
@@ -424,6 +459,9 @@ Providers: providers.<key>
       Human-readable label; defaults to the provider key.
   type (string)
       Provider adapter: ollama, lmstudio, llama-server, strata, or openai.
+      Providers of type copilot are not proxyable and are rejected at
+      startup: Copilot credentials are dynamic session tokens, not a static
+      api_key the proxy can inject.
   base_url (string)
       Upstream provider API base URL using http:// or https://. The proxy rewrites
       this to /providers/<key>/v1 in GET /providers responses.
@@ -827,7 +865,7 @@ func wizardUpsertProvider(reader *bufio.Reader, out io.Writer, data []byte, colo
 	if err != nil || !ok {
 		return nil, err
 	}
-	pType, ok, err := askWizard(reader, out, "Type (ollama, lmstudio, llama-server, strata, openai)", current.Type, false, colorize)
+	pType, ok, err := askWizard(reader, out, "Type (ollama, lmstudio, llama-server, strata, openai, copilot)", current.Type, false, colorize)
 	if err != nil || !ok {
 		return nil, err
 	}
