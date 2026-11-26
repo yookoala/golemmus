@@ -46,6 +46,10 @@ func TestGlobalInitRegistration(t *testing.T) {
 	if _, exists := Index.Get("strata"); !exists {
 		t.Error("init() failed to register 'strata' provider")
 	}
+
+	if _, exists := Index.Get("copilot"); !exists {
+		t.Error("init() failed to register 'copilot' provider")
+	}
 }
 
 func TestBuiltInProviderPingsAreCallable(t *testing.T) {

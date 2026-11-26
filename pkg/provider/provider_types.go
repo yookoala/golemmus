@@ -53,6 +53,10 @@ func init() {
 		modelIdsGetter:  OpenAIGetModelIds,
 		modelInfoGetter: OpenAIGetModelInfo,
 	})
+	Index.Register(&copilotProviderType{
+		c:        c,
+		sessions: make(map[string]*copilotSession),
+	})
 }
 
 // ProviderTypeIndex is an interface for managing a registry of provider types.
