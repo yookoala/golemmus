@@ -118,3 +118,21 @@ func TestLoadCorruptFile(t *testing.T) {
 		t.Fatal("expected error for corrupt auth file")
 	}
 }
+
+func TestSaveTightensPreexistingDirectoryMode(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Mkdir(filepath.Join(directory, "golemmus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(directory, "golemmus", "auth.yaml")
+	if err := Save(path, Store{"copilot": {Kind: KindGitHubOAuth, AccessToken: "gho_x"}}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Errorf("auth directory mode = %o, want 700", perm)
+	}
+}
