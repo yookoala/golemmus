@@ -344,17 +344,26 @@ func (t *copilotProviderType) session(p *ProviderConfig) (*copilotSession, error
 		Token     string `json:"token"`
 		ExpiresAt int64  `json:"expires_at"`
 		APIURL    string `json:"api_url"`
+		Endpoints struct {
+			API string `json:"api"`
+		} `json:"endpoints"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("failed to decode copilot session token response: %w", err)
 	}
-	if payload.Token == "" || payload.APIURL == "" {
+	// GitHub serves two exchange shapes: a flat api_url and a newer endpoints
+	// map whose api entry selects the inference host (e.g. individual plans).
+	apiURL := payload.APIURL
+	if apiURL == "" {
+		apiURL = payload.Endpoints.API
+	}
+	if payload.Token == "" || apiURL == "" {
 		return nil, fmt.Errorf("copilot session token exchange returned an incomplete response")
 	}
 
 	session := &copilotSession{
 		token:     payload.Token,
-		apiURL:    strings.TrimRight(payload.APIURL, "/"),
+		apiURL:    strings.TrimRight(apiURL, "/"),
 		expiresAt: time.Unix(payload.ExpiresAt, 0),
 	}
 	if t.sessions == nil {
