@@ -1557,3 +1557,48 @@ func TestVersionCommandRejectsExtraArguments(t *testing.T) {
 		t.Fatal("version command accepted an unexpected argument")
 	}
 }
+
+func TestConnectCommandRegistersAndWiresWithoutArguments(t *testing.T) {
+	root := &cobra.Command{Use: "golemmus"}
+	root.AddCommand(newConnectCommand())
+	command, _, err := root.Find([]string{"connect"})
+	if err != nil {
+		t.Fatalf("find connect command: %v", err)
+	}
+	if command.Use != "connect" {
+		t.Fatalf("connect command use = %q, want connect", command.Use)
+	}
+	if command.RunE == nil {
+		t.Fatal("connect command has no RunE wiring")
+	}
+	if command.Args == nil || command.Args(command, []string{"unexpected"}) == nil {
+		t.Fatal("connect command must reject positional arguments")
+	}
+	root.SetArgs([]string{"connect", "extra"})
+	if err := root.Execute(); err == nil {
+		t.Fatal("connect accepted extra arguments")
+	}
+}
+
+func TestConnectCommandRequiresTerminal(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Stdin
+	os.Stdin = reader
+	t.Cleanup(func() {
+		os.Stdin = previous
+		reader.Close()
+		writer.Close()
+	})
+
+	command := newConnectCommand()
+	var stderr bytes.Buffer
+	command.SetErr(&stderr)
+	// A pipe stdin is not a character device: the command must fail with the
+	// terminal requirement instead of opening the connect TUI.
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "connect requires a terminal") {
+		t.Fatalf("connect without a terminal error = %v, want a terminal requirement (stderr=%s)", err, stderr.String())
+	}
+}

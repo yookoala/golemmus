@@ -30,6 +30,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/ui/tui/connect"
 )
 
 var (
@@ -58,6 +59,7 @@ func main() {
 	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(newConfigCommand())
 	rootCmd.AddCommand(newSessionCommand())
+	rootCmd.AddCommand(newConnectCommand())
 	rootCmd.AddCommand(newVersionCommand())
 
 	if err := rootCmd.Execute(); err != nil {
@@ -319,6 +321,34 @@ func sessionRetention(value string) (time.Duration, error) {
 		return 0, fmt.Errorf("--older-than must be a positive duration")
 	}
 	return duration, nil
+}
+
+// newConnectCommand wires the standalone provider connect TUI. It requires a
+// terminal: there is no headless mode in v1.
+func newConnectCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "connect",
+		Short: "Connect a provider with the connect TUI",
+		Long: `Interactively connect a provider: GitHub Copilot device-flow sign-in, credential
+storage in auth.yaml, token-free provider validation, and an optional
+providers.copilot entry in config.yaml. Requires a terminal.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !stdinIsTerminal() {
+				return errors.New("connect requires a terminal; run it interactively")
+			}
+			return connect.Run()
+		},
+	}
+}
+
+// stdinIsTerminal reports whether stdin is an interactive character device.
+func stdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func configureFileLogger() (*os.File, error) {
