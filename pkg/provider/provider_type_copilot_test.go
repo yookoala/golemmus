@@ -563,3 +563,45 @@ func TestCopilotFetchGitHubUser(t *testing.T) {
 		t.Error("expected error for a rejected user request")
 	}
 }
+
+func TestCopilotSessionExchangeEndpointsAPIURLShape(t *testing.T) {
+	copilotTestEnv(t)
+	t.Setenv("GH_TOKEN", "ghu_testtoken")
+	exchangeBody := `{"token":"session-endpoints-token","expires_at":%d,"individual":true,"endpoints":{"api":"https://api.individual.githubcopilot.com","proxy":"https://proxy.individual.githubcopilot.com"}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/copilot_internal/v2/token" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, exchangeBody, time.Now().Add(time.Hour).Unix())
+	}))
+	t.Cleanup(server.Close)
+	copilotTestOverrides(t, server.URL, server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	fixture := &copilotFixture{server: server}
+	apiKey, baseURL, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
+	if err != nil {
+		t.Fatalf("ResolveInference with endpoints shape: %v", err)
+	}
+	if apiKey != "session-endpoints-token" || baseURL != "https://api.individual.githubcopilot.com" {
+		t.Errorf("resolve = (%q, %q), want the session token and the endpoints api URL", apiKey, baseURL)
+	}
+}
+
+func TestCopilotSessionExchangeMissingAPIURL(t *testing.T) {
+	copilotTestEnv(t)
+	t.Setenv("GH_TOKEN", "ghu_testtoken")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"token":"session-token","expires_at":%d}`, time.Now().Add(time.Hour).Unix())
+	}))
+	t.Cleanup(server.Close)
+	copilotTestOverrides(t, server.URL, server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
+
+	fixture := &copilotFixture{server: server}
+	if _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Errorf("err = %v, want an incomplete-response error", err)
+	}
+}
