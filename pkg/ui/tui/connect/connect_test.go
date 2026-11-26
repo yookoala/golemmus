@@ -79,9 +79,9 @@ type fakeProviderType struct {
 
 func (f *fakeProviderType) GetId() string { return "copilot" }
 
-func (f *fakeProviderType) ResolveInference(p *provider.ProviderConfig) (string, string, error) {
+func (f *fakeProviderType) ResolveInference(p *provider.ProviderConfig) (string, string, map[string]string, error) {
 	f.resolveCalls++
-	return f.apiKey, f.baseURL, f.resolveErr
+	return f.apiKey, f.baseURL, nil, f.resolveErr
 }
 
 func (f *fakeProviderType) Ping(p *provider.ProviderConfig) error {
@@ -758,8 +758,8 @@ func (f httpDeviceFlow) FetchGitHubUser(accessToken string) (string, error) {
 type httpProviderType struct{ server *httptest.Server }
 
 func (f httpProviderType) GetId() string { return "copilot" }
-func (f httpProviderType) ResolveInference(p *provider.ProviderConfig) (string, string, error) {
-	return "session-http-token", f.server.URL, nil
+func (f httpProviderType) ResolveInference(p *provider.ProviderConfig) (string, string, map[string]string, error) {
+	return "session-http-token", f.server.URL, nil, nil
 }
 func (f httpProviderType) Ping(p *provider.ProviderConfig) error {
 	req, _ := http.NewRequest(http.MethodGet, f.server.URL+"/models", nil)

@@ -36,12 +36,12 @@ type postPromptSource struct {
 
 func newLLMConversationCompactor(config provider.ProviderConfig, model string) session.ConversationCompactor {
 	providerType, _ := provider.Index.Get(config.Type)
-	apiKey, baseURL, err := provider.ResolveInferenceRoute(providerType, &config)
+	apiKey, baseURL, headers, err := provider.ResolveInferenceRoute(providerType, &config)
 	if err != nil {
 		return &llmConversationCompactor{generator: failedCompactionGenerator{err: err}}
 	}
 	return &llmConversationCompactor{generator: openAICompactionGenerator{
-		model: provider.NewCustomOpenAILLM(apiKey, baseURL, model),
+		model: provider.NewCustomOpenAILLM(apiKey, baseURL, model, headers),
 	}}
 }
 

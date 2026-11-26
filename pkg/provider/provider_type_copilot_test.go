@@ -40,11 +40,12 @@ type copilotFixture struct {
 	modelsBody  string
 	modelsState int
 
-	exchangeHits     int
-	refreshHits      int
-	lastExchangeAuth string // last exchange Authorization header
-	lastModelsAuth   string // last models Authorization header
-	lastRefresh      url.Values
+	exchangeHits      int
+	refreshHits       int
+	lastExchangeAuth  string      // last exchange Authorization header
+	lastModelsAuth    string      // last models Authorization header
+	lastModelsHeaders http.Header // last models request headers
+	lastRefresh       url.Values
 }
 
 func newCopilotFixture(t *testing.T) *copilotFixture {
@@ -66,6 +67,14 @@ func newCopilotFixture(t *testing.T) *copilotFixture {
 				fixture.exchangeHits, fixture.expiresAt, fixture.server.URL)
 		case "/models":
 			fixture.lastModelsAuth = r.Header.Get("Authorization")
+			fixture.lastModelsHeaders = r.Header.Clone()
+			// Real Copilot answers 400 when the editor headers are missing.
+			if fixture.modelsState == http.StatusOK && (r.Header.Get("Editor-Version") == "" || r.Header.Get("Copilot-Integration-Id") == "") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"message":"Editor-Version is required"}`)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(fixture.modelsState)
 			if fixture.modelsState == http.StatusOK {
@@ -103,7 +112,7 @@ func TestCopilotGitHubTokenPriority(t *testing.T) {
 	copilotTestOverrides(t, fixture.server.URL, fixture.server.URL, authPath)
 
 	resolveToken := func() string {
-		apiKey, baseURL, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
+		apiKey, baseURL, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
 		if err != nil {
 			t.Fatalf("ResolveInference: %v", err)
 		}
@@ -145,7 +154,7 @@ func TestCopilotGitHubTokenPriority(t *testing.T) {
 	}
 
 	// No stored and no env token: a clear error pointing at login setup.
-	if _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err == nil {
+	if _, _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err == nil {
 		t.Fatal("expected error when no GitHub token is available")
 	} else if !strings.Contains(err.Error(), "golemmus connect") {
 		t.Errorf("error = %q, want a mention of `golemmus connect`", err)
@@ -162,7 +171,7 @@ func TestCopilotSessionTokenCacheAndReexchange(t *testing.T) {
 	fixture.expiresAt = time.Now().Add(5 * time.Minute).Unix()
 	near := newTestCopilotType(fixture)
 	for i := 1; i <= 2; i++ {
-		if _, _, err := near.ResolveInference(&ProviderConfig{Type: "copilot"}); err != nil {
+		if _, _, _, err := near.ResolveInference(&ProviderConfig{Type: "copilot"}); err != nil {
 			t.Fatalf("ResolveInference %d: %v", i, err)
 		}
 	}
@@ -174,7 +183,7 @@ func TestCopilotSessionTokenCacheAndReexchange(t *testing.T) {
 	fixture.expiresAt = time.Now().Add(2 * time.Hour).Unix()
 	fresh := newTestCopilotType(fixture)
 	for i := 1; i <= 2; i++ {
-		if _, _, err := fresh.ResolveInference(&ProviderConfig{Type: "copilot"}); err != nil {
+		if _, _, _, err := fresh.ResolveInference(&ProviderConfig{Type: "copilot"}); err != nil {
 			t.Fatalf("ResolveInference %d: %v", i, err)
 		}
 	}
@@ -200,7 +209,7 @@ func TestCopilotExpiredGitHubTokenRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err != nil {
+	if _, _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err != nil {
 		t.Fatalf("ResolveInference: %v", err)
 	}
 	if fixture.refreshHits != 1 {
@@ -251,7 +260,7 @@ func TestCopilotExpiredGitHubTokenWithoutRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
+	_, _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
 	if err == nil {
 		t.Fatal("expected error for an expired token without a refresh token")
 	}
@@ -281,6 +290,12 @@ func TestCopilotGetModelIdsFiltersPickerDisabled(t *testing.T) {
 	}
 	if fixture.lastModelsAuth != "Bearer session-token-1" {
 		t.Errorf("models auth = %q, want Bearer with the exchanged session token", fixture.lastModelsAuth)
+	}
+	if got := fixture.lastModelsHeaders.Get("Editor-Version"); got != copilotEditorVersion {
+		t.Errorf("models Editor-Version = %q, want %q", got, copilotEditorVersion)
+	}
+	if got := fixture.lastModelsHeaders.Get("Copilot-Integration-Id"); got != copilotIntegrationID {
+		t.Errorf("models Copilot-Integration-Id = %q, want %q", got, copilotIntegrationID)
 	}
 }
 
@@ -336,7 +351,7 @@ func TestCopilotBaseURLOverride(t *testing.T) {
 
 	// A configured base_url overrides the api_url from the exchange.
 	cfg := &ProviderConfig{Type: "copilot", BaseURL: fixture.server.URL + "/v1"}
-	apiKey, baseURL, err := newTestCopilotType(fixture).ResolveInference(cfg)
+	apiKey, baseURL, _, err := newTestCopilotType(fixture).ResolveInference(cfg)
 	if err != nil {
 		t.Fatalf("ResolveInference: %v", err)
 	}
@@ -581,7 +596,7 @@ func TestCopilotSessionExchangeEndpointsAPIURLShape(t *testing.T) {
 	copilotTestOverrides(t, server.URL, server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
 
 	fixture := &copilotFixture{server: server}
-	apiKey, baseURL, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
+	apiKey, baseURL, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"})
 	if err != nil {
 		t.Fatalf("ResolveInference with endpoints shape: %v", err)
 	}
@@ -601,7 +616,7 @@ func TestCopilotSessionExchangeMissingAPIURL(t *testing.T) {
 	copilotTestOverrides(t, server.URL, server.URL, filepath.Join(t.TempDir(), "auth.yaml"))
 
 	fixture := &copilotFixture{server: server}
-	if _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err == nil || !strings.Contains(err.Error(), "incomplete") {
+	if _, _, _, err := newTestCopilotType(fixture).ResolveInference(&ProviderConfig{Type: "copilot"}); err == nil || !strings.Contains(err.Error(), "incomplete") {
 		t.Errorf("err = %v, want an incomplete-response error", err)
 	}
 }

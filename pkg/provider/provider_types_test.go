@@ -132,11 +132,12 @@ type resolverProviderType struct {
 	commonProviderType
 	apiKey  string
 	baseURL string
+	headers map[string]string
 	err     error
 }
 
-func (t *resolverProviderType) ResolveInference(p *ProviderConfig) (string, string, error) {
-	return t.apiKey, t.baseURL, t.err
+func (t *resolverProviderType) ResolveInference(p *ProviderConfig) (string, string, map[string]string, error) {
+	return t.apiKey, t.baseURL, t.headers, t.err
 }
 
 func TestResolveInferenceRoute(t *testing.T) {
@@ -147,31 +148,31 @@ func TestResolveInferenceRoute(t *testing.T) {
 	if !ok {
 		t.Fatal("ollama provider is not registered")
 	}
-	apiKey, baseURL, err := ResolveInferenceRoute(ollamaType, cfg)
-	if err != nil || apiKey != "static-key" || baseURL != cfg.BaseURL {
-		t.Errorf("static fallback = (%q, %q, %v), want (static-key, %q, nil)", apiKey, baseURL, err, cfg.BaseURL)
+	apiKey, baseURL, headers, err := ResolveInferenceRoute(ollamaType, cfg)
+	if err != nil || apiKey != "static-key" || baseURL != cfg.BaseURL || headers != nil {
+		t.Errorf("static fallback = (%q, %q, %v, %v), want (static-key, %q, nil, nil)", apiKey, baseURL, headers, err, cfg.BaseURL)
 	}
 
 	// Unregistered provider types fall back the same way.
-	apiKey, baseURL, err = ResolveInferenceRoute(nil, cfg)
-	if err != nil || apiKey != "static-key" || baseURL != cfg.BaseURL {
-		t.Errorf("nil provider fallback = (%q, %q, %v), want (static-key, %q, nil)", apiKey, baseURL, err, cfg.BaseURL)
+	apiKey, baseURL, headers, err = ResolveInferenceRoute(nil, cfg)
+	if err != nil || apiKey != "static-key" || baseURL != cfg.BaseURL || headers != nil {
+		t.Errorf("nil provider fallback = (%q, %q, %v, %v), want (static-key, %q, nil, nil)", apiKey, baseURL, headers, err, cfg.BaseURL)
 	}
 
-	// Resolver types take over the route.
-	resolver := &resolverProviderType{commonProviderType: commonProviderType{id: "resolver"}, apiKey: "session-key", baseURL: "https://api.example"}
-	apiKey, baseURL, err = ResolveInferenceRoute(resolver, cfg)
-	if err != nil || apiKey != "session-key" || baseURL != "https://api.example" {
-		t.Errorf("resolver route = (%q, %q, %v), want (session-key, https://api.example, nil)", apiKey, baseURL, err)
+	// Resolver types take over the route, headers included.
+	resolver := &resolverProviderType{commonProviderType: commonProviderType{id: "resolver"}, apiKey: "session-key", baseURL: "https://api.example", headers: map[string]string{"Editor-Version": "vscode/1.87.2"}}
+	apiKey, baseURL, headers, err = ResolveInferenceRoute(resolver, cfg)
+	if err != nil || apiKey != "session-key" || baseURL != "https://api.example" || headers["Editor-Version"] != "vscode/1.87.2" {
+		t.Errorf("resolver route = (%q, %q, %v, %v), want (session-key, https://api.example, editor headers, nil)", apiKey, baseURL, headers, err)
 	}
 
 	// Resolver errors propagate to the caller.
 	resolver.err = fmt.Errorf("exchange failed")
-	if _, _, err := ResolveInferenceRoute(resolver, cfg); err == nil {
+	if _, _, _, err := ResolveInferenceRoute(resolver, cfg); err == nil {
 		t.Error("expected resolver error to propagate")
 	}
 
-	if _, _, err := ResolveInferenceRoute(nil, nil); err == nil {
+	if _, _, _, err := ResolveInferenceRoute(nil, nil); err == nil {
 		t.Error("expected error for nil provider config without resolver")
 	}
 }
