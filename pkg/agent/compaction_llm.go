@@ -35,9 +35,24 @@ type postPromptSource struct {
 }
 
 func newLLMConversationCompactor(config provider.ProviderConfig, model string) session.ConversationCompactor {
+	providerType, _ := provider.Index.Get(config.Type)
+	apiKey, baseURL, err := provider.ResolveInferenceRoute(providerType, &config)
+	if err != nil {
+		return &llmConversationCompactor{generator: failedCompactionGenerator{err: err}}
+	}
 	return &llmConversationCompactor{generator: openAICompactionGenerator{
-		model: provider.NewCustomOpenAILLM(config.APIKey, config.BaseURL, model),
+		model: provider.NewCustomOpenAILLM(apiKey, baseURL, model),
 	}}
+}
+
+// failedCompactionGenerator surfaces an inference resolution failure when the
+// compaction actually runs instead of failing compactor construction.
+type failedCompactionGenerator struct {
+	err error
+}
+
+func (g failedCompactionGenerator) Generate(context.Context, string, string) (string, error) {
+	return "", g.err
 }
 
 func (c *llmConversationCompactor) Compact(ctx context.Context, input session.CompactionInput) (session.CompactionResult, error) {
