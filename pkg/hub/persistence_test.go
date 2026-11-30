@@ -292,3 +292,90 @@ func TestHubCoordinatorSnapshotRaceDuringFirstSend(t *testing.T) {
 		t.Fatalf("agent exit: %v", err)
 	}
 }
+
+// TestHubSubagentCommandEventsNotPersisted pins transcript parity with the
+// legacy TUI: forwarded child-agent command events carry SubagentID on the
+// parent bus (subagentEventPublisher) and the legacy TUI routed them to the
+// subagent tab, never the main conversation transcript. The hub's canonical
+// persisted transcript must exclude them while parent-scoped command notices
+// stay persisted.
+func TestHubSubagentCommandEventsNotPersisted(t *testing.T) {
+	server := streamingMockServer(t, "parent answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	h, err := New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	client := connectHub(t, h)
+	defer client.Close()
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{Content: "parent prompt", TurnID: "turn-parity"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("hub did not create a conversation session")
+	}
+
+	// Replay a child-forwarded command event (stamped with SubagentID on the
+	// parent bus) followed by a parent-scoped command notice.
+	h.record(chanSpy(t, []*agent.Event{
+		{Kind: agent.EventKindCommand, SubagentID: "child-1", Command: &agent.CommandEvent{
+			RequestID: "cmd-child", Name: agent.CommandCompact, Status: agent.CommandStatusAccepted, Message: "child compact notice",
+		}},
+		{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+			RequestID: "cmd-parent", Name: agent.CommandCompact, Status: agent.CommandStatusAccepted, Message: "parent compact notice",
+		}},
+	}))
+	waitFor(t, "autosave of the parent command notice", func() bool {
+		row, err := database.GetConversationSession(sessionID, directory)
+		return err == nil && strings.Contains(string(row.Transcript), "parent compact notice")
+	})
+	row, err := database.GetConversationSession(sessionID, directory)
+	if err != nil {
+		t.Fatalf("row read: %v", err)
+	}
+	if strings.Contains(string(row.Transcript), "child compact notice") {
+		t.Fatalf("subagent command notice leaked into the canonical persisted transcript: %s", row.Transcript)
+	}
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &snapshot); err != nil {
+		t.Fatalf("decode row: %v", err)
+	}
+	if !containsItemText(snapshot.Items, "child compact notice") {
+		return
+	}
+	t.Fatalf("canonical projector holds the subagent command notice: %#v", snapshot.Items)
+}
+
+func chanSpy(t *testing.T, batch []*agent.Event) <-chan *agent.Event {
+	t.Helper()
+	stream := make(chan *agent.Event, len(batch))
+	for _, event := range batch {
+		stream <- event
+	}
+	close(stream)
+	return stream
+}
+
+func containsItemText(items []transcript.Item, needle string) bool {
+	for _, item := range items {
+		if strings.Contains(item.Text, needle) {
+			return true
+		}
+	}
+	return false
+}

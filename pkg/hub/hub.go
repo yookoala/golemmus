@@ -189,7 +189,11 @@ func (h *Hub) record(events <-chan *agent.Event) {
 
 func (h *Hub) projectEventLocked(event *agent.Event) {
 	switch {
-	case event.Kind == agent.EventKindCommand && event.Command != nil:
+	case event.Kind == agent.EventKindCommand && event.Command != nil && event.SubagentID == "":
+		// Forwarded child-agent command events carry SubagentID on the parent
+		// bus (subagentEventPublisher); the legacy TUI routed them to the
+		// subagent tab, never the main conversation transcript, so the
+		// canonical transcript must exclude them too.
 		// restore_pending/restore_failed are client-interpreted codes the
 		// TUI never fed to the main Conversation transcript.
 		if event.Command.Name == agent.CommandSessions &&
