@@ -33,7 +33,6 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub A: %v", err)
 	}
-	seedID := hubA.coordinator.ID()
 	clientA := connectHub(t, hubA)
 	eventsA, cancelA := clientA.Subscribe()
 	defer cancelA()
@@ -42,6 +41,10 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	}
 	if err := waitForTurnEnd(t, eventsA); err != nil {
 		t.Fatalf("seed turn: %v", err)
+	}
+	seedID := hubA.SessionID()
+	if seedID == "" {
+		t.Fatal("hub A did not create a conversation session")
 	}
 	clientA.Close()
 	hubA.Close()
@@ -118,8 +121,18 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	}
 
 	// Commit installs the restored conversation as hub B's canonical state.
-	if err := clientB.RestoreCommit(prepared.AttachID); err != nil {
+	committedBaseline, err := clientB.RestoreCommit(prepared.AttachID)
+	if err != nil {
 		t.Fatalf("restore_commit: %v", err)
+	}
+	var baselineSeed bool
+	for _, item := range committedBaseline.Transcript.Items {
+		if item.Kind == transcript.KindUserMessage && item.Text == "seed prompt" {
+			baselineSeed = true
+		}
+	}
+	if !baselineSeed {
+		t.Fatalf("commit baseline transcript = %#v, want the seeded conversation", committedBaseline.Transcript.Items)
 	}
 	hubB.projMu.Lock()
 	committed := hubB.rt.Projector.Snapshot()
@@ -182,7 +195,7 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	}
 
 	// Unknown attach ids are reported as hub errors.
-	if err := clientB.RestoreCommit("no-such-attach"); err == nil || !strings.Contains(err.Error(), "no-such-attach") {
+	if _, err := clientB.RestoreCommit("no-such-attach"); err == nil || !strings.Contains(err.Error(), "no-such-attach") {
 		t.Fatalf("commit unknown attach = %v, want unknown-attach error", err)
 	}
 
@@ -191,5 +204,115 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	}
 	if err := seedAgentB.Exit(); err != nil {
 		t.Fatalf("hub B agent exit: %v", err)
+	}
+}
+
+// TestHubSessionHandoffAttachCommit exercises the interactive /sessions
+// restore chain: a published EventKindSession handoff is held hub-side
+// under a frame attach id, the client commits it through restore_commit,
+// and the returned baseline matches the restored conversation.
+func TestHubSessionHandoffAttachCommit(t *testing.T) {
+	server := streamingMockServer(t, "attach answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	seedAgent := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go seedAgent.Run()
+	runtimeA, err := NewRuntimeWithPersistence(seedAgent, database, directory)
+	if err != nil {
+		t.Fatalf("runtime A: %v", err)
+	}
+	hubA, err := New(runtimeA)
+	if err != nil {
+		t.Fatalf("hub A: %v", err)
+	}
+	clientA := connectHub(t, hubA)
+	eventsA, cancelA := clientA.Subscribe()
+	defer cancelA()
+	if err := clientA.Send(&agent.Request{Content: "attach seed", TurnID: "turn-attach-seed"}); err != nil {
+		t.Fatalf("seed send: %v", err)
+	}
+	if err := waitForTurnEnd(t, eventsA); err != nil {
+		t.Fatalf("seed turn: %v", err)
+	}
+	seedID := hubA.SessionID()
+	if seedID == "" {
+		t.Fatal("hub A did not create a conversation session")
+	}
+	clientA.Close()
+	hubA.Close()
+	if err := seedAgent.Exit(); err != nil {
+		t.Fatalf("seed agent exit: %v", err)
+	}
+
+	liveAgent := agent.NewAgent(
+		agent.WithAppConfig(mockAgentConfig(server.URL)),
+		agent.WithDB(database),
+		agent.WithSessionDirectory(directory),
+	)
+	go liveAgent.Run()
+	runtimeB, err := NewRuntimeWithPersistence(liveAgent, database, directory)
+	if err != nil {
+		t.Fatalf("runtime B: %v", err)
+	}
+	hubB, err := New(runtimeB)
+	if err != nil {
+		t.Fatalf("hub B: %v", err)
+	}
+	defer hubB.Close()
+	clientB := connectHub(t, hubB)
+	defer clientB.Close()
+	eventsB, cancelB := clientB.Subscribe()
+	defer cancelB()
+
+	handoff, err := liveAgent.PrepareSessionRestore(seedID)
+	if err != nil {
+		t.Fatalf("prepare session restore: %v", err)
+	}
+	// Feed the published handoff event through the recorder exactly as the
+	// agent event stream would deliver it during a /sessions selection.
+	recorded := make(chan *agent.Event, 1)
+	recorded <- &agent.Event{Kind: agent.EventKindSession, SessionHandoff: handoff}
+	close(recorded)
+	hubB.record(recorded)
+
+	var attachID string
+	waitFor(t, "session frame with attach id", func() bool {
+		select {
+		case event := <-eventsB:
+			if event != nil && event.Kind == agent.EventKindSession && event.AttachID != "" {
+				attachID = event.AttachID
+				return true
+			}
+		default:
+		}
+		return false
+	})
+
+	baseline, err := clientB.RestoreCommit(attachID)
+	if err != nil {
+		t.Fatalf("restore_commit published handoff: %v", err)
+	}
+	if baseline.Session.ID != seedID {
+		t.Fatalf("commit baseline session = %s, want %s", baseline.Session.ID, seedID)
+	}
+	var sawSeed bool
+	for _, item := range baseline.Transcript.Items {
+		if item.Kind == transcript.KindUserMessage && item.Text == "attach seed" {
+			sawSeed = true
+		}
+	}
+	if !sawSeed {
+		t.Fatalf("baseline transcript = %#v, want the seeded conversation", baseline.Transcript.Items)
+	}
+	hubB.coordinatorMu.Lock()
+	adoptedID := hubB.coordinator.ID()
+	hubB.coordinatorMu.Unlock()
+	if adoptedID != seedID {
+		t.Fatalf("coordinator session = %s, want the restored %s", adoptedID, seedID)
+	}
+	if _, err := database.LeaseConversationSession(seedID, directory, "outsider", 30*time.Second); err == nil {
+		t.Fatal("outsider lease succeeded after hub adopted the restored session")
 	}
 }

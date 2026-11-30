@@ -12,6 +12,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
@@ -87,15 +88,37 @@ func New(rt *Runtime) (*Hub, error) {
 	go h.record(events)
 	if rt.Database != nil && rt.Directory != "" {
 		rt.Agent.InitializeHistory()
-		coordinator, err := startCoordinator(h)
-		if err != nil {
-			h.recorderCancel()
-			return nil, fmt.Errorf("hub persistence: %w", err)
-		}
-		h.coordinator = coordinator
 		go h.heartbeat()
 	}
 	return h, nil
+}
+
+// ensureCoordinator creates the hub-owned conversation session row on
+// demand: on the first send for a fresh start, or lazily after a failed
+// resume. Restore commit installs its own adopted coordinator.
+func (h *Hub) ensureCoordinator() error {
+	h.coordinatorMu.Lock()
+	defer h.coordinatorMu.Unlock()
+	if h.coordinator != nil || h.rt.Database == nil || h.rt.Directory == "" {
+		return nil
+	}
+	coordinator, err := startCoordinator(h)
+	if err != nil {
+		return err
+	}
+	h.coordinator = coordinator
+	return nil
+}
+
+// SessionID reports the hub-owned conversation session id, or "" when the
+// hub has no persistence coordinator yet.
+func (h *Hub) SessionID() string {
+	h.coordinatorMu.Lock()
+	defer h.coordinatorMu.Unlock()
+	if h.coordinator == nil {
+		return ""
+	}
+	return h.coordinator.ID()
 }
 
 // Close rejects pending restore handoffs, performs the final persistence
@@ -150,7 +173,17 @@ func (h *Hub) record(events <-chan *agent.Event) {
 		h.projMu.Lock()
 		h.projectEventLocked(event)
 		h.projMu.Unlock()
-		h.rt.Journal.append(wire.EventFrameOf(event, ""))
+		attachID := event.AttachID
+		if event.Kind == agent.EventKindSession && event.SessionHandoff != nil {
+			// The handoff is a runtime pointer that cannot cross the wire:
+			// hold it under an attach id the client can commit or reject
+			// through the restore RPCs, exactly like a prepare_restore result.
+			attachID = uuid.NewString()
+			h.restoreMu.Lock()
+			h.restores[attachID] = event.SessionHandoff
+			h.restoreMu.Unlock()
+		}
+		h.rt.Journal.append(wire.EventFrameOf(event, attachID))
 	}
 }
 
@@ -281,6 +314,9 @@ func (h *Hub) handleSend(request wire.Request) (any, string) {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
 	if params.Request.Kind != agent.RequestKindCommand && params.Request.Content != "" {
+		if err := h.ensureCoordinator(); err != nil {
+			return nil, fmt.Sprintf("hub persistence: %v", err)
+		}
 		model := h.rt.Agent.ActiveModelState()
 		h.projMu.Lock()
 		if params.Request.TurnID != "" {

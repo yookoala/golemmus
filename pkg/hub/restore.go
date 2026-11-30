@@ -60,7 +60,14 @@ func (h *Hub) handleRestoreCommit(request wire.Request) (any, string) {
 	if err := handoff.Commit(func() error { return h.installRestore(handoff) }); err != nil {
 		return nil, err.Error()
 	}
-	return map[string]string{"session_id": handoff.Session().ID}, ""
+	// The commit reply carries the restored baseline (handoff transcripts
+	// are already normalized) so an interactive /sessions restore can
+	// rebuild the client conversation view from the same snapshot.
+	return wire.PrepareRestoreResult{
+		AttachID:   params.AttachID,
+		Session:    sessionSummaryOf(handoff.Session()),
+		Transcript: handoff.Transcript(),
+	}, ""
 }
 
 // handleRestoreReject refuses a pending handoff and releases its lease.

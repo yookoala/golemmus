@@ -1667,3 +1667,84 @@ func TestConnectCommandRequiresTerminal(t *testing.T) {
 		t.Fatalf("connect without a terminal error = %v, want a terminal requirement (stderr=%s)", err, stderr.String())
 	}
 }
+
+// TestStartEmbeddedHubServesRemoteClient exercises the production hub
+// bootstrap: db → agent → hub runtime → hub → net.Pipe → remote client.
+// The first send must create the hub-side session row, run the turn
+// through the pipe, and persist the exchange.
+func TestStartEmbeddedHubServesRemoteClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(writer, "data: %s\n\ndata: [DONE]\n\n", `{"choices":[{"delta":{"content":"hub answer"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	a := agent.NewAgent(agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
+		"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test-model"},
+	}}))
+	go a.Run()
+	h, client, err := startEmbeddedHub(slog.Default(), a, database, directory)
+	if err != nil {
+		t.Fatalf("start embedded hub: %v", err)
+	}
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{Content: "hello hub bootstrap", TurnID: "turn-bootstrap"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	deadline := time.After(15 * time.Second)
+	var completed bool
+	for !completed {
+		select {
+		case event := <-events:
+			if event == nil {
+				t.Fatal("subscription closed before turn completion")
+			}
+			if event.Kind == agent.EventKindTurn && event.End {
+				completed = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for hub turn completion")
+		}
+	}
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("hub did not create the session row on first send")
+	}
+	var row db.ConversationSession
+	persistDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(persistDeadline) {
+		row, err = database.GetConversationSession(sessionID, directory)
+		if err == nil && strings.Contains(string(row.Transcript), "hello hub bootstrap") && strings.Contains(string(row.History), "hello hub bootstrap") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil || !strings.Contains(string(row.Transcript), "hello hub bootstrap") {
+		t.Fatalf("persisted row = %+v, err %v, want the bootstrap prompt", row, err)
+	}
+	if commands := client.Commands(); len(commands) == 0 {
+		t.Fatalf("commands_list returned no commands")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client close: %v", err)
+	}
+	h.Close()
+	if persistenceErr := h.PersistenceError(); persistenceErr != nil {
+		t.Fatalf("hub persistence error: %v", persistenceErr)
+	}
+	if _, err := database.LeaseConversationSession(sessionID, directory, "outsider", 30*time.Second); err != nil {
+		t.Fatalf("outsider lease after hub close: %v", err)
+	}
+	_ = database.ReleaseConversationSessionLease(sessionID, "outsider")
+	if err := a.Exit(); err != nil {
+		t.Fatalf("agent exit: %v", err)
+	}
+}

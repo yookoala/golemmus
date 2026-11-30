@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,7 +16,9 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 type AgentClient interface {
@@ -406,6 +409,45 @@ func runBasicStateModel(m BasicStateModel) error {
 	return err
 }
 
+// RunWithHub runs the TUI against an embedded hub client. The hub owns
+// session persistence, so no client-side coordinator is created: m.Session
+// stays nil and the heartbeat/persistence ticks no-op. When the client
+// carries a restored baseline (prepare_restore/restore_commit ran before
+// startup), the conversation view starts from that snapshot.
+func RunWithHub(initialMessage string, client AgentClient) error {
+	var conversation *component.ConversationModel
+	initialTitle := ""
+	if restorer, ok := client.(interface {
+		RestoredBaseline() (transcript.Snapshot, string, bool)
+	}); ok {
+		if baseline, title, restored := restorer.RestoredBaseline(); restored {
+			restoredConversation, err := component.RestoreConversationModel(baseline)
+			if err != nil {
+				return fmt.Errorf("restore hub conversation baseline: %w", err)
+			}
+			conversation, initialTitle = restoredConversation, title
+		}
+	}
+	m := newBasicStateModelWithConversation(nil, conversation, "")
+	m.setInitialSessionTitle(initialTitle)
+	m.OutputBox.Title = m.SessionTitle
+	m.Agent = client
+	m.InitialMessage = initialMessage
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	if statusSetter, ok := client.(interface {
+		SetSessionStatusHandler(func(wire.SessionStatus))
+	}); ok {
+		statusSetter.SetSessionStatusHandler(func(status wire.SessionStatus) {
+			p.Send(hubSessionStatusMsg(status))
+		})
+	}
+	var finalModel tea.Model
+	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
+	var err error
+	finalModel, err = p.Run()
+	return err
+}
+
 func RunWithSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string) error {
 	m := NewBasicStateModelWithDB(database)
 	m.Agent = agentClient
@@ -548,7 +590,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.syncSessionTitle()
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
-		if sessionUpdate.RestoreHandoff != nil {
+		if sessionUpdate.RestoreHandoff != nil || sessionUpdate.RestoreAttachID != "" {
 			m.applySessionRestore(&sessionUpdate)
 		}
 		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount
