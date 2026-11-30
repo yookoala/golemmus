@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
 )
 
@@ -133,13 +134,30 @@ func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusFailed, "directory_error", "startup directory is unavailable")
 		return
 	}
-	listed, err := a.manager.List()
+	scope := a.SessionsScope()
+	var listed []db.ConversationSession
+	var err error
+	switch {
+	case scope == SessionsScopeAll:
+		listed, err = a.manager.ListAll()
+	case scope == a.manager.Directory():
+		listed, err = a.manager.List()
+	default:
+		listed, err = a.spec.DB().ListConversationSessions(scope)
+	}
 	if err != nil {
 		a.emitCommandEvent(request, CommandStatusFailed, "sessions_error", err.Error())
 		return
 	}
+	// Directory-scoped views keep the manager directory in the selection
+	// state; every other view scope stores "" and addresses rows by ID.
+	stateDirectory := a.manager.Directory()
+	if scope != a.manager.Directory() {
+		stateDirectory = ""
+	}
+	allDirectoriesView := stateDirectory == ""
 	now := time.Now()
-	state := session.SelectionState{Directory: a.manager.Directory(), SessionIDs: make(map[string]struct{}, len(listed)), PermittedAction: "list", Token: uuid.NewString()}
+	state := session.SelectionState{Directory: stateDirectory, SessionIDs: make(map[string]struct{}, len(listed)), PermittedAction: "list", Token: uuid.NewString()}
 	options := make([]SelectionOption, 0, len(listed))
 	for _, sess := range listed {
 		state.SessionIDs[sess.ID] = struct{}{}
@@ -148,7 +166,14 @@ func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 		if eligibilityErr != nil {
 			description += " (" + eligibilityErr.Error() + ")"
 		}
-		options = append(options, SelectionOption{ID: sess.ID, Label: sess.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil})
+		// Foreign-directory sessions are browsable in an unscoped view but
+		// not yet actionable; cross-directory actions activate with the hub
+		// supervisor in a later phase.
+		foreign := allDirectoriesView && sess.Directory != a.manager.Directory()
+		if foreign {
+			description += " (directory " + sess.Directory + ")"
+		}
+		options = append(options, SelectionOption{ID: sess.ID, Label: sess.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil || foreign})
 	}
 	a.manager.ReplaceSelections(request.ID, state)
 	tokenState, _ := json.Marshal(state.Token)
@@ -157,8 +182,14 @@ func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusFailed, "selection_error", err.Error())
 		return
 	}
+	selectionDescription := ""
+	if scope == SessionsScopeAll {
+		selectionDescription = "Viewing conversation sessions from all directories"
+	} else if allDirectoriesView {
+		selectionDescription = "Viewing conversation sessions from directory " + scope
+	}
 	a.emitCommandEvent(request, CommandStatusAccepted, "selection_required", "choose a conversation session")
-	a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "session_manager", CommandID: request.ID, Title: "Conversation sessions", Options: options, Continuation: continuation, Cancellable: true}})
+	a.emitStandaloneEvent(&Event{Kind: EventKindSelection, Selection: &SelectionRequest{Name: CommandSessions, Interaction: "session_manager", CommandID: request.ID, Title: "Conversation sessions", Description: selectionDescription, Options: options, Continuation: continuation, Cancellable: true}})
 }
 
 func (c *sessionsCommand) finishSessionsSelection(request *Request) {
@@ -179,7 +210,7 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		return
 	}
 	state, ok := a.manager.TakeSelection(request.ID, token)
-	if !ok || a.spec.DB() == nil || state.Directory != a.manager.Directory() {
+	if !ok || a.spec.DB() == nil || (state.Directory != a.manager.Directory() && state.Directory != "") {
 		a.emitCommandEvent(request, CommandStatusRejected, "invalid_continuation", "session selection is no longer pending")
 		return
 	}
@@ -192,8 +223,15 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		return
 	}
 	sess, err := a.manager.Get(command.Result.OptionID)
-	if err != nil || sess.Directory != state.Directory || session.Validate(sess, time.Now()) != nil {
+	if err != nil || (state.Directory != "" && sess.Directory != state.Directory) || session.Validate(sess, time.Now()) != nil {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session is unavailable")
+		return
+	}
+	// ID-first maintenance makes foreign rows selectable in unscoped views;
+	// their resume and delete actions stay gated until the hub supervisor can
+	// bind a cold-attached agent to the session's directory.
+	if sess.Directory != a.manager.Directory() && (command.Result.Action == "resume" || command.Result.Action == "request_delete") {
+		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session belongs to another directory")
 		return
 	}
 	switch command.Result.Action {

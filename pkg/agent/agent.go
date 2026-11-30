@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +44,90 @@ type Agent struct {
 	subagentWatchdogOptions *SubagentWatchdogOptions
 	subagentParent          *SubagentManager
 	subagentRecord          *subagentRecord
+	sessionsScopeMu         sync.Mutex
+	sessionsScopeDir        string
+}
+
+// SessionsScopeAll is the sessions-view scope sentinel meaning "every
+// directory". An empty scope means the manager directory: the default
+// directory-scoped view.
+const SessionsScopeAll = "*"
+
+// SessionsScope returns the effective sessions listing scope: the manager's
+// directory when unset, a specific directory, or SessionsScopeAll.
+func (a *Agent) SessionsScope() string {
+	a.sessionsScopeMu.Lock()
+	defer a.sessionsScopeMu.Unlock()
+	return a.effectiveSessionsScopeLocked()
+}
+
+func (a *Agent) effectiveSessionsScopeLocked() string {
+	if a.sessionsScopeDir != "" {
+		return a.sessionsScopeDir
+	}
+	if a.manager == nil {
+		return ""
+	}
+	return a.manager.Directory()
+}
+
+// SetSessionsScope sets the sessions listing view scope. "" resets to the
+// manager directory and SessionsScopeAll lists every directory; any other
+// value scopes listings to that directory.
+func (a *Agent) SetSessionsScope(scope string) {
+	if scope != "" && scope != SessionsScopeAll {
+		if canonical, err := db.CanonicalDirectory(scope); err == nil {
+			scope = canonical
+		}
+	}
+	a.sessionsScopeMu.Lock()
+	defer a.sessionsScopeMu.Unlock()
+	a.sessionsScopeDir = scope
+}
+
+// CycleSessionsScope walks the sessions view scope by delta steps through the
+// current directory, the directories that hold conversation sessions, the
+// all-directories sentinel, and back to the current directory; it returns the
+// new scope.
+func (a *Agent) CycleSessionsScope(delta int) string {
+	a.sessionsScopeMu.Lock()
+	defer a.sessionsScopeMu.Unlock()
+	directories := a.sessionsScopeCycleLocked()
+	current := a.effectiveSessionsScopeLocked()
+	position := -1
+	for index, directory := range directories {
+		if directory == current {
+			position = index
+			break
+		}
+	}
+	if position < 0 {
+		position = 0
+	}
+	count := len(directories)
+	next := directories[((position+delta)%count+count)%count]
+	a.sessionsScopeDir = next
+	return next
+}
+
+func (a *Agent) sessionsScopeCycleLocked() []string {
+	directories := make([]string, 0, 8)
+	managerDirectory := ""
+	if a.manager != nil {
+		managerDirectory = a.manager.Directory()
+		directories = append(directories, managerDirectory)
+	}
+	if database := a.spec.DB(); database != nil {
+		known, err := database.ListConversationSessionDirectories()
+		if err == nil {
+			for _, directory := range known {
+				if directory != managerDirectory {
+					directories = append(directories, directory)
+				}
+			}
+		}
+	}
+	return append(directories, SessionsScopeAll)
 }
 
 type TurnPhase string

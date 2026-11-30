@@ -1393,6 +1393,60 @@ func TestSessionMaintenanceUsesRetentionAndPreservesLiveLeases(t *testing.T) {
 	}
 }
 
+func TestSessionListCommandScopes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	directory, other := t.TempDir(), t.TempDir()
+	t.Chdir(directory)
+	database, err := setupDb(slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	homeSession, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "home session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, err := database.CreateConversationSession(other, db.SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "outside session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name      string
+		arguments []string
+		wantIDs   []string
+		unwantIDs []string
+	}{
+		{name: "all_directories", arguments: []string{"list", "--all"}, wantIDs: []string{homeSession.ID, outside.ID}},
+		{name: "explicit_directory", arguments: []string{"list", "--directory", other}, wantIDs: []string{outside.ID}, unwantIDs: []string{homeSession.ID}},
+		{name: "default_run_directory", arguments: []string{"list"}, wantIDs: []string{homeSession.ID}, unwantIDs: []string{outside.ID}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var output bytes.Buffer
+			command := newSessionCommand()
+			command.SetOut(&output)
+			command.SetArgs(test.arguments)
+			if err := command.Execute(); err != nil {
+				t.Fatalf("session list: %v", err)
+			}
+			for _, id := range test.wantIDs {
+				if !strings.Contains(output.String(), id) {
+					t.Fatalf("session list output %q lacks session %s", output.String(), id)
+				}
+			}
+			for _, id := range test.unwantIDs {
+				if strings.Contains(output.String(), id) {
+					t.Fatalf("scoped session list output %q contains excluded session %s", output.String(), id)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateSimParagraphLimits(t *testing.T) {
 	for _, test := range []struct {
 		name      string
