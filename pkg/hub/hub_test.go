@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,5 +171,58 @@ func TestHubServeConnRoundTrip(t *testing.T) {
 		if replayed[index].Seq != seq {
 			t.Fatalf("journal frame %d has seq %d, client observed %d", index, replayed[index].Seq, seq)
 		}
+	}
+}
+
+// trackedCloser records whether its Close was called, so tests can pin that
+// ServeConn closes the hub end of the stream on exit (net.Pipe close on the
+// client end would otherwise mask a leaked hub-side handle).
+type trackedCloser struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *trackedCloser) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// TestHubServeConnClosesHubSideOnExit pins the daemon-mirror close: when the
+// client end goes away, ServeConn returns and closes its own end.
+func TestHubServeConnClosesHubSideOnExit(t *testing.T) {
+	server := streamingMockServer(t, "noop")
+	defer server.Close()
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	rt := NewRuntime(a)
+	h, err := New(rt)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := a.Exit(); err != nil {
+			t.Errorf("agent exit: %v", err)
+		}
+	}()
+
+	hubSide, clientSide := net.Pipe()
+	tracked := &trackedCloser{Conn: hubSide}
+	done := make(chan struct{})
+	go func() {
+		h.ServeConn(tracked)
+		close(done)
+	}()
+	if err := clientSide.Close(); err != nil {
+		t.Fatalf("close client end: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServeConn did not return after the client end closed")
+	}
+	if !tracked.closed.Load() {
+		t.Fatal("ServeConn exited without closing the hub end of the stream")
 	}
 }

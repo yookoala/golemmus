@@ -228,6 +228,7 @@ func (h *Hub) ServeConn(rw io.ReadWriteCloser) {
 	h.conns[c] = struct{}{}
 	h.connMu.Unlock()
 	defer func() {
+		_ = rw.Close()
 		c.closeSubscriptions()
 		h.connMu.Lock()
 		delete(h.conns, c)
