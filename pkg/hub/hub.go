@@ -7,21 +7,27 @@ package hub
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // Runtime bundles the hub-owned state: the pinned agent, the canonical
-// transcript projector, and the sequenced event journal.
+// transcript projector, the sequenced event journal, and optionally the
+// persistence binding (database plus canonical session directory).
 type Runtime struct {
 	Agent     *agent.Agent
 	Projector *projector.Projector
 	Journal   *journal
+	Database  *db.DB
+	Directory string
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -33,31 +39,67 @@ func NewRuntime(a *agent.Agent) *Runtime {
 	}
 }
 
+// NewRuntimeWithPersistence builds a runtime that owns conversation session
+// persistence in the given database and directory.
+func NewRuntimeWithPersistence(a *agent.Agent, database *db.DB, directory string) (*Runtime, error) {
+	canonical, err := db.CanonicalDirectory(directory)
+	if err != nil {
+		return nil, fmt.Errorf("resolve hub session directory: %w", err)
+	}
+	runtime := NewRuntime(a)
+	runtime.Database = database
+	runtime.Directory = canonical
+	return runtime, nil
+}
+
 // Hub serves hub RPC over connections it is handed. A single recorder
 // subscription fans the agent event stream into the journal and the
 // canonical projector; the projector is fed exactly the inputs the TUI fed
 // its main Conversation (main-conversation events, command notices) so the
 // persisted transcript matches the pre-hub layout.
 type Hub struct {
-	rt             *Runtime
-	projMu         sync.Mutex
-	recorderCancel func()
-	closeOnce      sync.Once
-	connMu         sync.Mutex
-	conns          map[*conn]struct{}
+	rt              *Runtime
+	projMu          sync.Mutex
+	recorderCancel  func()
+	closeOnce       sync.Once
+	connMu          sync.Mutex
+	conns           map[*conn]struct{}
+	coordinator     *coordinator
+	coordinatorMu   sync.Mutex
+	persistenceDone chan struct{}
+	restoreMu       sync.Mutex
+	restores        map[string]*session.SessionRestoreHandoff
+	persistenceErr  error
 }
 
-// New attaches the hub runtime to its agent and starts recording.
-func New(rt *Runtime) *Hub {
-	h := &Hub{rt: rt, conns: make(map[*conn]struct{})}
+// New attaches the hub runtime to its agent and starts recording. When the
+// runtime carries a persistence binding the hub creates its conversation
+// session row, takes the lease, and starts the lease heartbeat.
+func New(rt *Runtime) (*Hub, error) {
+	h := &Hub{
+		rt:              rt,
+		conns:           make(map[*conn]struct{}),
+		persistenceDone: make(chan struct{}),
+		restores:        make(map[string]*session.SessionRestoreHandoff),
+	}
 	events, unsubscribe := rt.Agent.Subscribe()
 	h.recorderCancel = unsubscribe
 	go h.record(events)
-	return h
+	if rt.Database != nil && rt.Directory != "" {
+		rt.Agent.InitializeHistory()
+		coordinator, err := startCoordinator(h)
+		if err != nil {
+			h.recorderCancel()
+			return nil, fmt.Errorf("hub persistence: %w", err)
+		}
+		h.coordinator = coordinator
+		go h.heartbeat()
+	}
+	return h, nil
 }
 
-// Close detaches the recorder subscription. Task 5 extends this with the
-// final persistence save and lease release.
+// Close rejects pending restore handoffs, performs the final persistence
+// save and lease release, and detaches the recorder subscription.
 func (h *Hub) Close() {
 	h.closeOnce.Do(func() {
 		h.connMu.Lock()
@@ -69,8 +111,32 @@ func (h *Hub) Close() {
 		for _, c := range conns {
 			c.closeSubscriptions()
 		}
+		h.restoreMu.Lock()
+		attachIDs := make([]string, 0, len(h.restores))
+		for attachID := range h.restores {
+			attachIDs = append(attachIDs, attachID)
+		}
+		h.restoreMu.Unlock()
+		for _, attachID := range attachIDs {
+			h.rejectRestore(attachID, errors.New("hub closed"))
+		}
+		close(h.persistenceDone)
+		h.coordinatorMu.Lock()
+		coordinator := h.coordinator
+		h.coordinator = nil
+		h.coordinatorMu.Unlock()
+		if coordinator != nil {
+			if err := coordinator.Close(); err != nil {
+				h.persistenceErr = err
+			}
+		}
 		h.recorderCancel()
 	})
+}
+
+// PersistenceError reports the final persistence outcome recorded by Close.
+func (h *Hub) PersistenceError() error {
+	return h.persistenceErr
 }
 
 // record fans the agent event stream into the canonical projector and the
@@ -181,6 +247,12 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result = wire.ScopeResult{Scope: h.rt.Agent.SessionsScope()}
 	case wire.MethodBackgroundSubagents:
 		result = wire.BackgroundSubagentsResult{Active: h.rt.Agent.BackgroundSubagents()}
+	case wire.MethodPrepareRestore:
+		result, response.Error = h.handlePrepareRestore(request)
+	case wire.MethodRestoreCommit:
+		result, response.Error = h.handleRestoreCommit(request)
+	case wire.MethodRestoreReject:
+		result, response.Error = h.handleRestoreReject(request)
 	default:
 		response.Error = fmt.Sprintf("unknown method %q", request.Method)
 		c.respond(response)

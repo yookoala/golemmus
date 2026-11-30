@@ -1,0 +1,221 @@
+package hub
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/ui/tui"
+)
+
+func openTestDatabase(t *testing.T) *db.DB {
+	t.Helper()
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "hub.db"))
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	return database
+}
+
+func testSessionDirectory(t *testing.T) string {
+	t.Helper()
+	directory := t.TempDir()
+	canonical, err := db.CanonicalDirectory(directory)
+	if err != nil {
+		t.Fatalf("canonicalize directory: %v", err)
+	}
+	return canonical
+}
+
+// waitFor polls until check passes or the deadline expires.
+func waitFor(t *testing.T, description string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if check() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
+}
+
+// connectHub wires a remote client to the hub over an in-memory pipe.
+func connectHub(t *testing.T, h *Hub) *tui.RemoteAgentClient {
+	t.Helper()
+	hubSide, clientSide := net.Pipe()
+	go h.ServeConn(hubSide)
+	return tui.NewRemoteAgentClient(clientSide)
+}
+
+// TestHubPersistenceReproducesLegacySnapshot drives a full hub turn, reads
+// the hub-written conversation row back, and restores it through the legacy
+// TUI restore path. The restored transcript must match the hub projector
+// snapshot exactly.
+func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
+	server := streamingMockServer(t, "persisted answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	h, err := New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	sessionID := h.coordinator.ID()
+	if sessionID == "" {
+		t.Fatal("hub coordinator did not create a conversation session")
+	}
+
+	client := connectHub(t, h)
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{Content: "persist this", TurnID: "turn-persist"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+
+	var row db.ConversationSession
+	waitFor(t, "autosaved conversation row", func() bool {
+		var err error
+		row, err = database.GetConversationSession(sessionID, directory)
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(row.Transcript), "persist this") &&
+			strings.Contains(string(row.Transcript), "persisted answer") &&
+			strings.Contains(string(row.History), "persist this")
+	})
+	if row.Preview != "persist this" {
+		t.Fatalf("preview = %q, want the first user message", row.Preview)
+	}
+	if row.LeaseToken == "" {
+		t.Fatal("hub did not hold the conversation lease")
+	}
+
+	// Legacy restore path: decode → normalize → RestoreConversationModel,
+	// the exact sequence the pre-hub TUI used for resume.
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &snapshot); err != nil {
+		t.Fatalf("decode row transcript: %v", err)
+	}
+	normalized, err := transcript.NormalizeInterrupted(snapshot)
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	h.projMu.Lock()
+	hubSnapshot := runtime.Projector.Snapshot()
+	h.projMu.Unlock()
+	if !jsonEqual(normalized, hubSnapshot) {
+		t.Fatalf("normalized row transcript differs from hub projector snapshot:\nrow:  %#v\nhub: %#v", normalized, hubSnapshot)
+	}
+
+	h.Close()
+	if persistenceErr := h.PersistenceError(); persistenceErr != nil {
+		t.Fatalf("hub persistence error: %v", persistenceErr)
+	}
+
+	// Closing released the lease.
+	if _, err := database.LeaseConversationSession(sessionID, directory, "outsider", 30*time.Second); err != nil {
+		t.Fatalf("outsider lease after hub close: %v", err)
+	}
+	if err := database.ReleaseConversationSessionLease(sessionID, "outsider"); err != nil {
+		t.Fatalf("release outsider lease: %v", err)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatalf("agent exit: %v", err)
+	}
+}
+
+// TestHubCoordinatorSingleOwner pins that the hub coordinator holds the
+// conversation lease exclusively while running (heartbeat keeps it fresh)
+// and releases it on Close.
+func TestHubCoordinatorSingleOwner(t *testing.T) {
+	server := streamingMockServer(t, "owner")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	h, err := New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	sessionID := h.coordinator.ID()
+
+	// The hub holds the lease; an outsider cannot take it.
+	if _, err := database.LeaseConversationSession(sessionID, directory, "outsider", 30*time.Second); !errors.Is(err, db.ErrSessionLeased) {
+		t.Fatalf("outsider lease while hub running = %v, want %v", err, db.ErrSessionLeased)
+	}
+
+	// The heartbeat renews the lease past its original window: after one
+	// heartbeat tick (TTL/3) the stored expiry has moved forward.
+	var firstExpiry time.Time
+	row, err := database.GetConversationSession(sessionID, directory)
+	if err != nil {
+		t.Fatalf("get row: %v", err)
+	}
+	if row.LeaseExpiresAt == nil {
+		t.Fatal("hub lease has no expiry")
+	}
+	firstExpiry = *row.LeaseExpiresAt
+	time.Sleep(sessionLeaseTTL/3 + 2*time.Second)
+	row, err = database.GetConversationSession(sessionID, directory)
+	if err != nil {
+		t.Fatalf("get row after heartbeat: %v", err)
+	}
+	if row.LeaseExpiresAt == nil || !row.LeaseExpiresAt.After(firstExpiry) {
+		t.Fatalf("lease expiry %v did not advance past %v through heartbeat", row.LeaseExpiresAt, firstExpiry)
+	}
+
+	h.Close()
+	if _, err := database.LeaseConversationSession(sessionID, directory, "outsider", 30*time.Second); err != nil {
+		t.Fatalf("outsider lease after hub close: %v", err)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatalf("agent exit: %v", err)
+	}
+}
+
+func waitForTurnEnd(t *testing.T, events <-chan *agent.Event) error {
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event == nil {
+				return errors.New("subscription closed")
+			}
+			if event.Kind == agent.EventKindTurn && event.End {
+				return nil
+			}
+		case <-deadline:
+			return errors.New("timed out waiting for turn end")
+		}
+	}
+}
+
+func jsonEqual(left, right transcript.Snapshot) bool {
+	leftData, leftErr := json.Marshal(left)
+	rightData, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && string(leftData) == string(rightData)
+}
