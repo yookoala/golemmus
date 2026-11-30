@@ -117,39 +117,62 @@ func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSna
 	return nil
 }
 
+// ListConversationSessions lists sessions ordered by most recently updated. A
+// directory of "" means no directory scope: listings cover every directory and
+// single-row operations address the row by ID.
 func (db *DB) ListConversationSessions(directory string) ([]ConversationSession, error) {
-	canonical, err := CanonicalDirectory(directory)
-	if err != nil {
-		return nil, err
+	query := db.Model(&ConversationSession{})
+	if directory != "" {
+		canonical, err := CanonicalDirectory(directory)
+		if err != nil {
+			return nil, err
+		}
+		query = query.Where("directory = ?", canonical)
 	}
 	var sessions []ConversationSession
-	err = db.Where("directory = ?", canonical).Order("updated_at desc, id desc").Find(&sessions).Error
+	err := query.Order("updated_at desc, id desc").Find(&sessions).Error
 	return sessions, err
 }
 
+// GetConversationSession addresses the row by ID. A directory of "" means no
+// directory scope: listings cover every directory and single-row operations
+// address the row by ID.
 func (db *DB) GetConversationSession(id, directory string) (ConversationSession, error) {
-	canonical, err := CanonicalDirectory(directory)
-	if err != nil {
-		return ConversationSession{}, err
+	query := db.Where("id = ?", id)
+	if directory != "" {
+		canonical, err := CanonicalDirectory(directory)
+		if err != nil {
+			return ConversationSession{}, err
+		}
+		query = query.Where("directory = ?", canonical)
 	}
 	var session ConversationSession
-	err = db.Where("id = ? AND directory = ?", id, canonical).First(&session).Error
+	err := query.First(&session).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ConversationSession{}, ErrSessionNotFound
 	}
 	return session, err
 }
 
+// DeleteConversationSession addresses the row by ID. A directory of "" means no
+// directory scope: listings cover every directory and single-row operations
+// address the row by ID.
 func (db *DB) DeleteConversationSession(id, directory string) error {
-	canonical, err := CanonicalDirectory(directory)
-	if err != nil {
-		return err
+	if directory != "" {
+		canonical, err := CanonicalDirectory(directory)
+		if err != nil {
+			return err
+		}
+		directory = canonical
 	}
 	now := time.Now()
 	return db.Transaction(func(tx *gorm.DB) error {
 		var sessions []ConversationSession
-		query := tx.Where("id = ? AND directory = ?", id, canonical).
-			Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now)
+		query := tx.Where("id = ?", id)
+		if directory != "" {
+			query = query.Where("directory = ?", directory)
+		}
+		query = query.Where("lease_token = '' OR lease_expires_at IS NULL OR lease_expires_at <= ?", now)
 		result := query.Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).Delete(&sessions)
 		if result.Error != nil {
 			return result.Error
@@ -161,20 +184,27 @@ func (db *DB) DeleteConversationSession(id, directory string) error {
 	})
 }
 
+// LeaseConversationSession addresses the row by ID; a directory argument that
+// does not match the stored row does not bypass the lease. A directory of ""
+// means no directory scope: listings cover every directory and single-row
+// operations address the row by ID.
 func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl time.Duration) (ConversationSession, error) {
 	if leaseToken == "" || ttl <= 0 {
 		return ConversationSession{}, errors.New("lease token and positive TTL are required")
 	}
-	canonical, err := CanonicalDirectory(directory)
-	if err != nil {
-		return ConversationSession{}, err
+	if directory != "" {
+		canonical, err := CanonicalDirectory(directory)
+		if err != nil {
+			return ConversationSession{}, err
+		}
+		directory = canonical
 	}
 	var session ConversationSession
-	err = db.sessionWriteTransaction(func(tx *gorm.DB) error {
+	err := db.sessionWriteTransaction(func(tx *gorm.DB) error {
 		now := time.Now()
 		expiresAt := now.Add(ttl)
 		session = ConversationSession{}
-		if err := tx.Where("id = ? AND directory = ?", id, canonical).First(&session).Error; err != nil {
+		if err := tx.Where("id = ?", id).First(&session).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSessionNotFound
 			}
@@ -182,6 +212,9 @@ func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl tim
 		}
 		if session.LeaseToken != "" && session.LeaseExpiresAt != nil && session.LeaseExpiresAt.After(now) {
 			return ErrSessionLeased
+		}
+		if directory != "" && session.Directory != directory {
+			return ErrSessionNotFound
 		}
 		return tx.Model(&session).Updates(map[string]any{"lease_token": leaseToken, "lease_expires_at": expiresAt}).Error
 	})
@@ -353,6 +386,9 @@ func isSessionLockContention(err error) bool {
 	return code == sqliteBusy || code == sqliteLocked
 }
 
+// FindNewestAvailableConversationSession returns the most recently updated
+// unleased session. A directory of "" means no directory scope: listings cover
+// every directory and single-row operations address the row by ID.
 func (db *DB) FindNewestAvailableConversationSession(directory string) (ConversationSession, error) {
 	sessions, err := db.ListConversationSessions(directory)
 	if err != nil {
@@ -365,6 +401,29 @@ func (db *DB) FindNewestAvailableConversationSession(directory string) (Conversa
 		}
 	}
 	return ConversationSession{}, ErrSessionNotFound
+}
+
+// ListConversationSessionDirectories returns the distinct directories that
+// hold conversation sessions, ordered by the most recently updated session in
+// each directory. It backs CLI and TUI view pickers.
+func (db *DB) ListConversationSessionDirectories() ([]string, error) {
+	var rows []struct {
+		Directory  string
+		LastUpdate string
+	}
+	err := db.Model(&ConversationSession{}).
+		Select("directory, MAX(updated_at) AS last_update").
+		Group("directory").
+		Order("MAX(updated_at) DESC").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	directories := make([]string, 0, len(rows))
+	for _, row := range rows {
+		directories = append(directories, row.Directory)
+	}
+	return directories, nil
 }
 
 func validateSessionSnapshot(snapshot SessionSnapshot) error {
