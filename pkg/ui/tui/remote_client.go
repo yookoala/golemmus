@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,8 @@ func (c *RemoteAgentClient) readFrames() {
 				c.pendingMu.Unlock()
 				if waiter != nil {
 					waiter <- remoteOutcome{response: wire.Response{ID: frame.ID, Result: frame.Result, Error: frame.Error}}
+				} else {
+					slog.Warn("hub response frame has no matching request", "request_id", frame.ID)
 				}
 			}
 		}
