@@ -896,3 +896,131 @@ func TestConversationSessionLeasesPruningAndMigration(t *testing.T) {
 		t.Fatalf("prune sessions = %d, %v; want 1, nil", pruned, err)
 	}
 }
+
+func TestConversationSessionsIDOnlyMaintenance(t *testing.T) {
+	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	sA, err := database.CreateConversationSession(dirA, SessionSnapshot{History: []byte("a history"), Transcript: []byte("a transcript"), Preview: "a"})
+	if err != nil {
+		t.Fatalf("create session in directory A: %v", err)
+	}
+	sB, err := database.CreateConversationSession(dirB, SessionSnapshot{History: []byte("b history"), Transcript: []byte("b transcript"), Preview: "b"})
+	if err != nil {
+		t.Fatalf("create session in directory B: %v", err)
+	}
+	if err := database.Model(&ConversationSession{}).Where("id = ?", sA.ID).Update("updated_at", "2026-10-04 12:00:00").Error; err != nil {
+		t.Fatalf("age session A: %v", err)
+	}
+	if err := database.Model(&ConversationSession{}).Where("id = ?", sB.ID).Update("updated_at", "2026-10-04 13:00:00").Error; err != nil {
+		t.Fatalf("fresh session B: %v", err)
+	}
+
+	sessions, err := database.ListConversationSessions("")
+	if err != nil {
+		t.Fatalf("list all-directory sessions: %v", err)
+	}
+	if len(sessions) != 2 || sessions[0].ID != sB.ID || sessions[1].ID != sA.ID {
+		t.Fatalf("all-directory listing = %#v, want [%s, %s] newest-first", sessions, sB.ID, sA.ID)
+	}
+
+	got, err := database.GetConversationSession(sB.ID, "")
+	if err != nil || got.ID != sB.ID {
+		t.Fatalf("get session by ID = %#v, err = %v, want session B", got, err)
+	}
+
+	if _, err := database.LeaseConversationSession(sB.ID, "", "owner", time.Hour); err != nil {
+		t.Fatalf("lease session by ID: %v", err)
+	}
+	if _, err := database.LeaseConversationSession(sB.ID, "", "other", time.Hour); !errors.Is(err, ErrSessionLeased) {
+		t.Fatalf("second lease error = %v, want ErrSessionLeased", err)
+	}
+	if _, err := database.LeaseConversationSession(sB.ID, dirA, "third", time.Hour); !errors.Is(err, ErrSessionLeased) {
+		t.Fatalf("wrong-directory lease error = %v, want ErrSessionLeased", err)
+	}
+
+	newest, err := database.FindNewestAvailableConversationSession("")
+	if err != nil || newest.ID != sA.ID {
+		t.Fatalf("newest available session = %#v, err = %v, want session A while B is leased", newest, err)
+	}
+
+	if err := database.DeleteConversationSession(sA.ID, ""); err != nil {
+		t.Fatalf("delete session A by ID: %v", err)
+	}
+	if _, err := database.GetConversationSession(sA.ID, ""); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("get deleted session error = %v, want ErrSessionNotFound", err)
+	}
+
+	scopedDatabase, err := InitDB(filepath.Join(t.TempDir(), "scoped.db"))
+	if err != nil {
+		t.Fatalf("initialize scoped database: %v", err)
+	}
+	scopedA, err := scopedDatabase.CreateConversationSession(dirA, SessionSnapshot{History: []byte("scoped a"), Transcript: []byte("scoped a"), Preview: "scoped a"})
+	if err != nil {
+		t.Fatalf("create scoped session A: %v", err)
+	}
+	if _, err := scopedDatabase.CreateConversationSession(dirB, SessionSnapshot{History: []byte("scoped b"), Transcript: []byte("scoped b"), Preview: "scoped b"}); err != nil {
+		t.Fatalf("create scoped session B: %v", err)
+	}
+	scoped, err := scopedDatabase.ListConversationSessions(dirA)
+	if err != nil {
+		t.Fatalf("list scoped sessions: %v", err)
+	}
+	if len(scoped) != 1 || scoped[0].ID != scopedA.ID {
+		t.Fatalf("scoped listing = %#v, want only session A", scoped)
+	}
+}
+
+func TestListConversationSessionDirectories(t *testing.T) {
+	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	sA, err := database.CreateConversationSession(dirA, SessionSnapshot{History: []byte("a history"), Transcript: []byte("a transcript"), Preview: "a"})
+	if err != nil {
+		t.Fatalf("create session in directory A: %v", err)
+	}
+	sB, err := database.CreateConversationSession(dirB, SessionSnapshot{History: []byte("b history"), Transcript: []byte("b transcript"), Preview: "b"})
+	if err != nil {
+		t.Fatalf("create session in directory B: %v", err)
+	}
+	if err := database.Model(&ConversationSession{}).Where("id = ?", sA.ID).Update("updated_at", "2026-10-04 12:00:00").Error; err != nil {
+		t.Fatalf("age session A: %v", err)
+	}
+	if err := database.Model(&ConversationSession{}).Where("id = ?", sB.ID).Update("updated_at", "2026-10-04 13:00:00").Error; err != nil {
+		t.Fatalf("fresh session B: %v", err)
+	}
+
+	canonicalA, err := CanonicalDirectory(dirA)
+	if err != nil {
+		t.Fatalf("canonicalize directory A: %v", err)
+	}
+	canonicalB, err := CanonicalDirectory(dirB)
+	if err != nil {
+		t.Fatalf("canonicalize directory B: %v", err)
+	}
+	directories, err := database.ListConversationSessionDirectories()
+	if err != nil {
+		t.Fatalf("list session directories: %v", err)
+	}
+	if !reflect.DeepEqual(directories, []string{canonicalB, canonicalA}) {
+		t.Fatalf("session directories = %#v, want [%s, %s] newest-first", directories, canonicalB, canonicalA)
+	}
+
+	emptyDatabase, err := InitDB(filepath.Join(t.TempDir(), "empty.db"))
+	if err != nil {
+		t.Fatalf("initialize empty database: %v", err)
+	}
+	empty, err := emptyDatabase.ListConversationSessionDirectories()
+	if err != nil {
+		t.Fatalf("list directories of empty database: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("empty database directories = %#v, want empty", empty)
+	}
+}
