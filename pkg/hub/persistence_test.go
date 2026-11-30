@@ -13,6 +13,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 func openTestDatabase(t *testing.T) *db.DB {
@@ -378,4 +379,99 @@ func containsItemText(items []transcript.Item, needle string) bool {
 		}
 	}
 	return false
+}
+
+// TestHubLeaseRevocationSurfacesOwnershipLost pins the hub-side lease
+// revocation path: a foreign acquirer replaces the coordinator's lease token
+// in the DB, the next heartbeat tick notices, the connected client receives
+// a NotifySessionStatus{OwnershipLost:true}, and every later save through
+// the coordinator fails with db.ErrSessionOwnershipLost.
+func TestHubLeaseRevocationSurfacesOwnershipLost(t *testing.T) {
+	server := streamingMockServer(t, "leased answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	h, err := New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	client := connectHub(t, h)
+	defer client.Close()
+	status := make(chan wire.SessionStatus, 16)
+	client.SetSessionStatusHandler(func(s wire.SessionStatus) { status <- s })
+	events, cancel := client.Subscribe()
+	defer cancel()
+
+	if err := client.Send(&agent.Request{Content: "lease prompt", TurnID: "turn-lease"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("hub did not create a conversation session")
+	}
+
+	// A foreign acquirer revokes the coordinator's lease in the DB.
+	if err := database.Exec(
+		"UPDATE conversation_sessions SET lease_token = ? WHERE id = ?",
+		"foreign-acquirer", sessionID,
+	).Error; err != nil {
+		t.Fatalf("revoke lease token: %v", err)
+	}
+
+	// The next heartbeat tick must observe the loss and fail the renewal.
+	h.coordinatorMu.Lock()
+	coordinator := h.coordinator
+	h.coordinatorMu.Unlock()
+	if coordinator == nil {
+		t.Fatal("hub has no coordinator after a turn")
+	}
+	if err := coordinator.Heartbeat(); !errors.Is(err, db.ErrSessionOwnershipLost) {
+		t.Fatalf("heartbeat after revocation returned %v, want ErrSessionOwnershipLost", err)
+	}
+
+	select {
+	case got := <-status:
+		if !got.OwnershipLost {
+			t.Fatalf("client received session status %+v, want OwnershipLost", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("client never received NotifySessionStatus with OwnershipLost")
+	}
+
+	// Every later coordinator save fails with the ownership error.
+	if err := coordinator.Save(); !errors.Is(err, db.ErrSessionOwnershipLost) {
+		t.Fatalf("save after revocation returned %v, want ErrSessionOwnershipLost", err)
+	}
+	if err := client.Send(&agent.Request{Content: "post-loss prompt", TurnID: "turn-post-loss"}); err != nil {
+		t.Fatalf("post-loss send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("post-loss turn: %v", err)
+	}
+	h.coordinatorMu.Lock()
+	coordinator = h.coordinator
+	h.coordinatorMu.Unlock()
+	if coordinator == nil || coordinator.ID() != sessionID {
+		t.Fatal("hub coordinator was replaced after lease loss")
+	}
+	if err := coordinator.Save(); !errors.Is(err, db.ErrSessionOwnershipLost) {
+		t.Fatalf("save after post-loss turn returned %v, want ErrSessionOwnershipLost", err)
+	}
+	h.Close()
+	if persistenceErr := h.PersistenceError(); !errors.Is(persistenceErr, db.ErrSessionOwnershipLost) {
+		t.Fatalf("hub persistence error = %v, want ErrSessionOwnershipLost", persistenceErr)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatalf("agent exit: %v", err)
+	}
 }
