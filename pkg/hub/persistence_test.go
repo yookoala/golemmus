@@ -232,3 +232,63 @@ func jsonEqual(left, right transcript.Snapshot) bool {
 	rightData, rightErr := json.Marshal(right)
 	return leftErr == nil && rightErr == nil && string(leftData) == string(rightData)
 }
+
+// TestHubCoordinatorSnapshotRaceDuringFirstSend reproduces the first-send
+// coordinator snapshot racing with the recorder applying still-streaming
+// command events: ensureCoordinator must see a stable projector view.
+func TestHubCoordinatorSnapshotRaceDuringFirstSend(t *testing.T) {
+	server := streamingMockServer(t, "race answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	h, err := New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+
+	// Simulate the window where command events from preceding slash-command
+	// requests are still being journaled and projected while the first
+	// prompt triggers coordinator creation.
+	events := make(chan *agent.Event, 200)
+	for i := 0; i < 200; i++ {
+		events <- &agent.Event{Seq: uint64(i + 1), Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+			Name: agent.CommandCompact, Status: agent.CommandStatusAccepted,
+			Message: "streaming command notice",
+		}}
+	}
+	close(events)
+	go h.record(events)
+
+	if err := h.ensureCoordinator(); err != nil {
+		t.Fatalf("first-send coordinator: %v", err)
+	}
+	waitFor(t, "recorder to drain the command burst", func() bool {
+		return h.rt.Journal.lastSeq() >= 200
+	})
+	sessionID := h.SessionID()
+	h.Close()
+	if persistenceErr := h.PersistenceError(); persistenceErr != nil {
+		t.Fatalf("hub persistence error: %v", persistenceErr)
+	}
+	row, err := database.GetConversationSession(sessionID, directory)
+	if err != nil {
+		t.Fatalf("first-send row after concurrent burst: %v", err)
+	}
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &snapshot); err != nil {
+		t.Fatalf("first-send row transcript is not a valid snapshot: %v", err)
+	}
+	if err := snapshot.Validate(); err != nil {
+		t.Fatalf("first-send row transcript invalid: %v", err)
+	}
+	if err := a.Exit(); err != nil {
+		t.Fatalf("agent exit: %v", err)
+	}
+}

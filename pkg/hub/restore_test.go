@@ -316,3 +316,134 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 		t.Fatal("outsider lease succeeded after hub adopted the restored session")
 	}
 }
+
+// TestHubRestoreCommitRowMatchesBaseline pins the restore swap window: the
+// restored row's transcript right after restore_commit (before any further
+// mutation) must equal the normalized baseline, not the outgoing hub
+// conversation that the previous projector held.
+func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
+	server := streamingMockServer(t, "baseline answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	seedAgent := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go seedAgent.Run()
+	runtimeA, err := NewRuntimeWithPersistence(seedAgent, database, directory)
+	if err != nil {
+		t.Fatalf("runtime A: %v", err)
+	}
+	hubA, err := New(runtimeA)
+	if err != nil {
+		t.Fatalf("hub A: %v", err)
+	}
+	clientA := connectHub(t, hubA)
+	eventsA, cancelA := clientA.Subscribe()
+	defer cancelA()
+	if err := clientA.Send(&agent.Request{Content: "baseline seed", TurnID: "turn-baseline"}); err != nil {
+		t.Fatalf("seed send: %v", err)
+	}
+	if err := waitForTurnEnd(t, eventsA); err != nil {
+		t.Fatalf("seed turn: %v", err)
+	}
+	seedID := hubA.SessionID()
+	if seedID == "" {
+		t.Fatal("hub A did not create a conversation session")
+	}
+	clientA.Close()
+	hubA.Close()
+	if err := seedAgent.Exit(); err != nil {
+		t.Fatalf("seed agent exit: %v", err)
+	}
+
+	liveAgent := agent.NewAgent(
+		agent.WithAppConfig(mockAgentConfig(server.URL)),
+		agent.WithDB(database),
+		agent.WithSessionDirectory(directory),
+	)
+	go liveAgent.Run()
+	runtimeB, err := NewRuntimeWithPersistence(liveAgent, database, directory)
+	if err != nil {
+		t.Fatalf("runtime B: %v", err)
+	}
+	hubB, err := New(runtimeB)
+	if err != nil {
+		t.Fatalf("hub B: %v", err)
+	}
+	defer hubB.Close()
+	clientB := connectHub(t, hubB)
+	defer clientB.Close()
+	eventsB, cancelB := clientB.Subscribe()
+	defer cancelB()
+
+	// Hub B carries its own outgoing conversation before the restore.
+	if err := clientB.Send(&agent.Request{Content: "outgoing conversation", TurnID: "turn-outgoing"}); err != nil {
+		t.Fatalf("outgoing send: %v", err)
+	}
+	if err := waitForTurnEnd(t, eventsB); err != nil {
+		t.Fatalf("outgoing turn: %v", err)
+	}
+
+	prepared, err := clientB.PrepareRestore(seedID)
+	if err != nil {
+		t.Fatalf("prepare_restore: %v", err)
+	}
+	// A concurrent poller makes the swap window observable: if the hub ever
+	// persists the outgoing conversation into the restored row — even
+	// transiently, where a crash between saves would make it durable — the
+	// poller catches it.
+	stopPoll := make(chan struct{})
+	staleSeen := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(500 * time.Microsecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			case <-ticker.C:
+				current, err := database.GetConversationSession(seedID, directory)
+				if err == nil && strings.Contains(string(current.Transcript), "outgoing conversation") {
+					close(staleSeen)
+					return
+				}
+			}
+		}
+	}()
+	committed, err := clientB.RestoreCommit(prepared.AttachID)
+	close(stopPoll)
+	select {
+	case <-staleSeen:
+		t.Fatal("restored row held the outgoing conversation transcript during the restore swap window")
+	default:
+	}
+	if err != nil {
+		t.Fatalf("restore_commit: %v", err)
+	}
+	row, err := database.GetConversationSession(seedID, directory)
+	if err != nil {
+		t.Fatalf("restored row read after commit: %v", err)
+	}
+	var rowSnapshot transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &rowSnapshot); err != nil {
+		t.Fatalf("decode restored row transcript: %v", err)
+	}
+	if !jsonEqual(rowSnapshot, committed.Transcript) {
+		t.Fatalf("restored row transcript after commit does not match the normalized baseline:\nrow:  %#v\nbase: %#v", rowSnapshot.Items, committed.Transcript.Items)
+	}
+	var sawBaselineSeed, sawOutgoing bool
+	for _, item := range rowSnapshot.Items {
+		if item.Text == "baseline seed" {
+			sawBaselineSeed = true
+		}
+		if item.Text == "outgoing conversation" {
+			sawOutgoing = true
+		}
+	}
+	if !sawBaselineSeed || sawOutgoing {
+		t.Fatalf("restored row items = %#v, want the baseline conversation without the outgoing one", rowSnapshot.Items)
+	}
+	if err := liveAgent.Exit(); err != nil {
+		t.Fatalf("hub B agent exit: %v", err)
+	}
+}

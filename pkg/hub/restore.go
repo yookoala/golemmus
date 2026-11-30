@@ -116,10 +116,11 @@ func (h *Hub) rejectRestore(attachID string, reason error) bool {
 }
 
 // installRestore runs inside the handoff commit while its lease is
-// re-validated: the canonical projector is replaced with the restored
-// transcript, and the persistence coordinator switches to the adopted
-// session lease. The outgoing coordinator is saved and its lease released
-// before the adopted one takes over.
+// re-validated. Ordering matters: the canonical projector is swapped to the
+// restored transcript before the adopted coordinator starts observing, so
+// the restored row is only ever written from restored state — never from
+// the outgoing projector. The outgoing coordinator is saved and its lease
+// released after the swap freezes its transcript subscription.
 func (h *Hub) installRestore(handoff *session.SessionRestoreHandoff) error {
 	restored, err := projector.Restore(handoff.Transcript())
 	if err != nil {
@@ -132,21 +133,21 @@ func (h *Hub) installRestore(handoff *session.SessionRestoreHandoff) error {
 		if err != nil {
 			return err
 		}
-		h.coordinatorMu.Lock()
-		outgoingCoordinator = h.coordinator
-		h.coordinator = adopted
-		h.coordinatorMu.Unlock()
 	}
 	h.projMu.Lock()
 	h.rt.Projector = restored
 	h.projMu.Unlock()
+	h.coordinatorMu.Lock()
+	outgoingCoordinator = h.coordinator
+	h.coordinator = adopted
+	h.coordinatorMu.Unlock()
 	if outgoingCoordinator != nil {
 		if err := outgoingCoordinator.Close(); err != nil {
 			h.persistenceErr = err
 		}
 	}
 	if adopted != nil {
-		adopted.reattachProjector()
+		adopted.Observe()
 	}
 	return nil
 }
