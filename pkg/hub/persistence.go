@@ -54,10 +54,14 @@ type projectorRef struct {
 	hub *Hub
 }
 
-func (r projectorRef) Transcript() *transcript.Transcript {
+// SubscribeTranscript registers the autosave listener while holding projMu:
+// the initial snapshot delivery inside Subscribe must be atomic against
+// recorder mutations, otherwise a snapshot read races with transcript writes
+// (and can panic mid-map-iteration when events are still streaming).
+func (r projectorRef) SubscribeTranscript(listener func(transcript.Snapshot)) func() {
 	r.hub.projMu.Lock()
 	defer r.hub.projMu.Unlock()
-	return r.hub.rt.Projector.Transcript()
+	return r.hub.rt.Projector.Transcript().Subscribe(listener)
 }
 
 func (r projectorRef) Snapshot() transcript.Snapshot {
@@ -98,7 +102,10 @@ func startCoordinator(h *Hub) (*coordinator, error) {
 }
 
 // adoptCoordinator attaches the hub to a conversation session whose lease
-// was already acquired by a restore handoff.
+// was already acquired by a restore handoff. It validates the lease and
+// seeds the coordinator but does not start observing yet: installRestore
+// observes only after the canonical projector has been swapped, so the
+// adopted row can never be written from the outgoing projector.
 func adoptCoordinator(h *Hub, conversation db.ConversationSession, leaseToken string) (*coordinator, error) {
 	if h.rt.Database == nil {
 		return nil, fmt.Errorf("hub persistence requires a database")
@@ -114,7 +121,6 @@ func adoptCoordinator(h *Hub, conversation db.ConversationSession, leaseToken st
 		return nil, db.ErrSessionOwnershipLost
 	}
 	coordinator := newCoordinator(h.rt.Database, current, leaseToken, h, h.notifySessionStatus)
-	coordinator.Observe()
 	return coordinator, nil
 }
 
@@ -123,7 +129,11 @@ func coordinatorSnapshot(h *Hub) (db.SessionSnapshot, error) {
 	if err != nil {
 		return db.SessionSnapshot{}, fmt.Errorf("encode agent history: %w", err)
 	}
+	// The recorder mutates the canonical projector under projMu while a
+	// first-send coordinator snapshot is taken, so the read must be locked.
+	h.projMu.Lock()
 	snapshot := h.rt.Projector.Snapshot()
+	h.projMu.Unlock()
 	transcriptData, err := json.Marshal(snapshot)
 	if err != nil {
 		return db.SessionSnapshot{}, fmt.Errorf("encode transcript: %w", err)
@@ -152,7 +162,7 @@ func (s *coordinator) Observe() {
 	if s.agent != nil {
 		cancelHistory = s.agent.SubscribeHistory(s.receiveHistory)
 	}
-	cancelTranscript := s.projector.Transcript().Subscribe(s.receiveTranscript)
+	cancelTranscript := s.projector.SubscribeTranscript(s.receiveTranscript)
 	s.mu.Lock()
 	if s.closed || s.paused {
 		s.mu.Unlock()
@@ -164,29 +174,6 @@ func (s *coordinator) Observe() {
 	}
 	s.cancelHistory, s.cancelTranscript = cancelHistory, cancelTranscript
 	s.mu.Unlock()
-}
-
-// reattachProjector saves the outgoing projector state, drops its transcript
-// subscription, and observes the swapped-in canonical projector.
-func (s *coordinator) reattachProjector() {
-	s.mu.Lock()
-	if s.closed || s.paused {
-		s.mu.Unlock()
-		return
-	}
-	_ = s.saveLocked()
-	oldTranscript, oldHistory := s.cancelTranscript, s.cancelHistory
-	s.cancelTranscript, s.cancelHistory = nil, nil
-	s.observing, s.historyObserved = false, false
-	s.historyVersion = 0
-	s.mu.Unlock()
-	if oldTranscript != nil {
-		oldTranscript()
-	}
-	if oldHistory != nil {
-		oldHistory()
-	}
-	s.Observe()
 }
 
 func (s *coordinator) receiveHistory(mutation session.HistoryMutation) {
