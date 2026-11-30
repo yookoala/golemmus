@@ -55,6 +55,17 @@ func (j *journal) append(frame wire.EventFrame) {
 	}
 }
 
+// lastSeq reports the sequence number of the most recently appended frame,
+// or 0 when the journal is empty.
+func (j *journal) lastSeq() uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.count == 0 {
+		return 0
+	}
+	return j.frames[(j.start+j.count-1)%j.window].Seq
+}
+
 // subscribe registers a live subscriber and returns the buffered frames with
 // Seq greater than fromSeq. When fromSeq predates the buffered ring,
 // oldestSeq reports the oldest buffered sequence (the durable transcript

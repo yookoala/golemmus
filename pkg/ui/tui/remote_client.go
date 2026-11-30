@@ -1,0 +1,280 @@
+package tui
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"sync"
+	"sync/atomic"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// RemoteAgentClient is the TUI-side hub client: it multiplexes hub RPC over
+// one stream connection in the executor remote style (pending-ID response
+// demultiplexing) and additionally dispatches hub event notifications to
+// Subscribe channels, so the existing agent event pipeline consumes hub
+// events unchanged.
+type RemoteAgentClient struct {
+	conn      io.ReadWriteCloser
+	writeMu   sync.Mutex
+	pendingMu sync.Mutex
+	pending   map[string]chan remoteOutcome
+	nextID    atomic.Uint64
+	closed    chan struct{}
+	closeOnce sync.Once
+	terminal  error
+
+	eventMu       sync.Mutex
+	eventSubs     map[chan *agent.Event]struct{}
+	attachOnce    sync.Once
+	attachErr     error
+	statusMu      sync.Mutex
+	statusHandler func(wire.SessionStatus)
+}
+
+type remoteOutcome struct {
+	response wire.Response
+	err      error
+}
+
+// NewRemoteAgentClient starts reading hub frames from conn; the client owns
+// the connection and closes pending calls when the stream ends.
+func NewRemoteAgentClient(conn io.ReadWriteCloser) *RemoteAgentClient {
+	client := &RemoteAgentClient{
+		conn:      conn,
+		pending:   make(map[string]chan remoteOutcome),
+		closed:    make(chan struct{}),
+		eventSubs: make(map[chan *agent.Event]struct{}),
+	}
+	go client.readFrames()
+	return client
+}
+
+// SetSessionStatusHandler registers the callback for hub session_status
+// notifications (persistence and lease errors). Only one handler is kept.
+func (c *RemoteAgentClient) SetSessionStatusHandler(handler func(wire.SessionStatus)) {
+	c.statusMu.Lock()
+	c.statusHandler = handler
+	c.statusMu.Unlock()
+}
+
+func (c *RemoteAgentClient) readFrames() {
+	reader := bufio.NewReader(c.conn)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			var frame struct {
+				ID     string          `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+				Result json.RawMessage `json:"result"`
+				Error  string          `json:"error"`
+			}
+			if decodeErr := json.Unmarshal(line, &frame); decodeErr != nil {
+				c.terminate(fmt.Errorf("decode hub frame: %w", decodeErr))
+				return
+			}
+			if frame.Method != "" {
+				c.dispatchNotification(frame.Method, frame.Params)
+			} else {
+				c.pendingMu.Lock()
+				waiter := c.pending[frame.ID]
+				delete(c.pending, frame.ID)
+				c.pendingMu.Unlock()
+				if waiter != nil {
+					waiter <- remoteOutcome{response: wire.Response{ID: frame.ID, Result: frame.Result, Error: frame.Error}}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				c.terminate(io.EOF)
+			} else {
+				c.terminate(err)
+			}
+			return
+		}
+	}
+}
+
+func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawMessage) {
+	switch method {
+	case wire.NotifyEvent:
+		var frame wire.EventFrame
+		if err := json.Unmarshal(params, &frame); err != nil {
+			return
+		}
+		event := wire.EventOf(frame)
+		c.eventMu.Lock()
+		for subscriber := range c.eventSubs {
+			select {
+			case subscriber <- event:
+			default:
+			}
+		}
+		c.eventMu.Unlock()
+	case wire.NotifySessionStatus:
+		var status wire.SessionStatus
+		if err := json.Unmarshal(params, &status); err != nil {
+			return
+		}
+		c.statusMu.Lock()
+		handler := c.statusHandler
+		c.statusMu.Unlock()
+		if handler != nil {
+			handler(status)
+		}
+	}
+}
+
+func (c *RemoteAgentClient) terminate(err error) {
+	c.closeOnce.Do(func() {
+		if err == nil {
+			err = io.ErrClosedPipe
+		}
+		c.pendingMu.Lock()
+		c.terminal = err
+		close(c.closed)
+		for id, waiter := range c.pending {
+			delete(c.pending, id)
+			waiter <- remoteOutcome{err: err}
+		}
+		c.pendingMu.Unlock()
+	})
+}
+
+// Close ends the client session: the hub drops this connection's
+// subscriptions when the stream closes.
+func (c *RemoteAgentClient) Close() error {
+	err := c.conn.Close()
+	c.terminate(io.ErrClosedPipe)
+	return err
+}
+
+func (c *RemoteAgentClient) call(method string, params any, result any) error {
+	encodedParams, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("encode %s params: %w", method, err)
+	}
+	id := strconv.FormatUint(c.nextID.Add(1), 10)
+	encoded, err := json.Marshal(wire.Request{ID: id, Method: method, Params: encodedParams})
+	if err != nil {
+		return fmt.Errorf("encode %s request: %w", method, err)
+	}
+	waiter := make(chan remoteOutcome, 1)
+	c.pendingMu.Lock()
+	select {
+	case <-c.closed:
+		err := c.terminal
+		c.pendingMu.Unlock()
+		if err == nil {
+			err = io.ErrClosedPipe
+		}
+		return err
+	default:
+	}
+	c.pending[id] = waiter
+	c.pendingMu.Unlock()
+	c.writeMu.Lock()
+	_, writeErr := c.conn.Write(append(encoded, '\n'))
+	c.writeMu.Unlock()
+	if writeErr != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		c.terminate(writeErr)
+		return writeErr
+	}
+	outcome := <-waiter
+	if outcome.err != nil {
+		return outcome.err
+	}
+	if outcome.response.Error != "" {
+		return errors.New(outcome.response.Error)
+	}
+	if result != nil && len(outcome.response.Result) > 0 {
+		if err := json.Unmarshal(outcome.response.Result, result); err != nil {
+			return fmt.Errorf("decode %s result: %w", method, err)
+		}
+	}
+	return nil
+}
+
+// Send submits an agent request to the hub.
+func (c *RemoteAgentClient) Send(request *agent.Request) error {
+	if request == nil {
+		return errors.New("request cannot be nil")
+	}
+	return c.call(wire.MethodSend, wire.SendParams{Request: *request}, nil)
+}
+
+// Subscribe returns a channel fed with hub event frames (journal replay plus
+// live events, from sequence 0 on first attach) and a cancel that detaches
+// the local consumer.
+func (c *RemoteAgentClient) Subscribe() (<-chan *agent.Event, func()) {
+	subscriber := make(chan *agent.Event, 4096)
+	c.eventMu.Lock()
+	c.eventSubs[subscriber] = struct{}{}
+	c.eventMu.Unlock()
+	c.attachOnce.Do(func() {
+		var attach wire.EventsSubscribeResult
+		c.attachErr = c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0}, &attach)
+	})
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			c.eventMu.Lock()
+			delete(c.eventSubs, subscriber)
+			c.eventMu.Unlock()
+			close(subscriber)
+		})
+	}
+	return subscriber, cancel
+}
+
+// Terminate interrupts the hub agent's current turn.
+func (c *RemoteAgentClient) Terminate() {
+	_ = c.call(wire.MethodTerminate, struct{}{}, nil)
+}
+
+// Commands lists the hub agent's slash commands for the input palette.
+func (c *RemoteAgentClient) Commands() []agent.CommandInfo {
+	var commands []agent.CommandInfo
+	if err := c.call(wire.MethodCommandsList, struct{}{}, &commands); err != nil {
+		return nil
+	}
+	return commands
+}
+
+// SessionsScope reports the hub-side sessions listing scope through a
+// zero-step cycle.
+func (c *RemoteAgentClient) SessionsScope() string {
+	var result wire.ScopeResult
+	if err := c.call(wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 0}, &result); err != nil {
+		return ""
+	}
+	return result.Scope
+}
+
+// CycleSessionsScope steps the hub-side sessions listing scope.
+func (c *RemoteAgentClient) CycleSessionsScope(delta int) string {
+	var result wire.ScopeResult
+	if err := c.call(wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: delta}, &result); err != nil {
+		return ""
+	}
+	return result.Scope
+}
+
+// BackgroundSubagents detaches hub-side foreground subagents.
+func (c *RemoteAgentClient) BackgroundSubagents() bool {
+	var result wire.BackgroundSubagentsResult
+	if err := c.call(wire.MethodBackgroundSubagents, struct{}{}, &result); err != nil {
+		return false
+	}
+	return result.Active
+}
