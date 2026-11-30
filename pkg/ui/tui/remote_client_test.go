@@ -1,0 +1,238 @@
+package tui
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// fakeHub speaks the wire protocol on one net.Pipe end so the client's
+// response demultiplexing and notification dispatch can be observed
+// independently of a real agent.
+type fakeHub struct {
+	conn     net.Conn
+	writeMu  sync.Mutex
+	requests chan wire.Request
+}
+
+func newFakeHub(t *testing.T) (*fakeHub, *RemoteAgentClient) {
+	t.Helper()
+	hubSide, clientSide := net.Pipe()
+	fake := &fakeHub{
+		conn:     hubSide,
+		requests: make(chan wire.Request, 32),
+	}
+	go func() {
+		defer hubSide.Close()
+		reader := bufio.NewReader(hubSide)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				var request wire.Request
+				if err := json.Unmarshal(line, &request); err != nil {
+					return
+				}
+				fake.requests <- request
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return fake, NewRemoteAgentClient(clientSide)
+}
+
+func (f *fakeHub) respond(response wire.Response) {
+	encoded, _ := json.Marshal(response)
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	_, _ = f.conn.Write(append(encoded, '\n'))
+}
+
+func (f *fakeHub) notify(method string, params any) {
+	encodedParams, _ := json.Marshal(params)
+	encoded, _ := json.Marshal(wire.Notification{Method: method, Params: encodedParams})
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	_, _ = f.conn.Write(append(encoded, '\n'))
+}
+
+func (f *fakeHub) close() { f.conn.Close() }
+
+func (f *fakeHub) awaitRequest(t *testing.T) wire.Request {
+	t.Helper()
+	select {
+	case request := <-f.requests:
+		return request
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for a hub request")
+	}
+	return wire.Request{}
+}
+
+func TestRemoteClientDemultiplex(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	// Two concurrent calls; the hub answers them out of order. The pending
+	// ID map must route each response to its own waiter.
+	// Subscribe attaches synchronously, so drive it while the fake hub
+	// answers the attach request.
+	type subscription struct {
+		events <-chan *agent.Event
+		cancel func()
+	}
+	subscribed := make(chan subscription, 1)
+	go func() {
+		events, cancel := client.Subscribe()
+		subscribed <- subscription{events: events, cancel: cancel}
+	}()
+	attach := fake.awaitRequest(t)
+	if attach.Method != wire.MethodEventsSubscribe {
+		t.Fatalf("attach method = %q, want %q", attach.Method, wire.MethodEventsSubscribe)
+	}
+	fake.respond(wire.Response{ID: attach.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 0, OldestSeq: 0})})
+	var events <-chan *agent.Event
+	var cancel func()
+	select {
+	case sub := <-subscribed:
+		events, cancel = sub.events, sub.cancel
+	case <-time.After(3 * time.Second):
+		t.Fatal("Subscribe did not complete after the attach response")
+	}
+	defer cancel()
+
+	type callOutcome struct {
+		scope string
+		err   error
+	}
+	scopeDone := make(chan callOutcome, 1)
+	commandsDone := make(chan []agent.CommandInfo, 1)
+	go func() {
+		var result wire.ScopeResult
+		err := client.call(wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 1}, &result)
+		scopeDone <- callOutcome{scope: result.Scope, err: err}
+	}()
+	go func() { commandsDone <- client.Commands() }()
+
+	scopeRequest := fake.awaitRequest(t)
+	otherRequest := fake.awaitRequest(t)
+	if scopeRequest.Method == wire.MethodCommandsList {
+		scopeRequest, otherRequest = otherRequest, scopeRequest
+	}
+	commandsRequest := otherRequest
+	if scopeRequest.Method != wire.MethodSessionsScopeCycle || commandsRequest.Method != wire.MethodCommandsList {
+		t.Fatalf("request methods = %q/%q, want scope cycle and commands list", scopeRequest.Method, commandsRequest.Method)
+	}
+	// Answer the commands call first even though the scope call arrived
+	// first.
+	fake.respond(wire.Response{ID: commandsRequest.ID, Result: mustJSON(t, []agent.CommandInfo{{Name: agent.CommandSessions, Description: "list"}})})
+	fake.respond(wire.Response{ID: scopeRequest.ID, Result: mustJSON(t, wire.ScopeResult{Scope: agent.SessionsScopeAll})})
+
+	select {
+	case outcome := <-scopeDone:
+		if outcome.err != nil || outcome.scope != agent.SessionsScopeAll {
+			t.Fatalf("scope call = %+v, want scope %q", outcome, agent.SessionsScopeAll)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scope call did not complete")
+	}
+	select {
+	case commands := <-commandsDone:
+		if len(commands) != 1 || commands[0].Name != agent.CommandSessions {
+			t.Fatalf("commands = %v, want the sessions command", commands)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("commands call did not complete")
+	}
+
+	// Event notifications fan out to every active subscriber channel and
+	// reconstruct agent.Event payloads.
+	second, cancelSecond := client.Subscribe()
+	defer cancelSecond()
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 11, Kind: agent.EventKindTurn, TurnID: "turn-9", Type: agent.EventTypeText, Content: "streamed"})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 12, Kind: agent.EventKindTurn, TurnID: "turn-9", End: true})
+	for _, subscriber := range []<-chan *agent.Event{events, second} {
+		first := readEvent(t, subscriber)
+		secondEvent := readEvent(t, subscriber)
+		if first.Seq != 11 || first.Content != "streamed" || first.TurnID != "turn-9" {
+			t.Fatalf("first event = %+v, want seq 11 streamed turn-9", first)
+		}
+		if secondEvent.Seq != 12 || !secondEvent.End {
+			t.Fatalf("second event = %+v, want seq 12 end", secondEvent)
+		}
+	}
+
+	// session_status notifications reach the registered handler.
+	statusSeen := make(chan wire.SessionStatus, 1)
+	client.SetSessionStatusHandler(func(status wire.SessionStatus) { statusSeen <- status })
+	fake.notify(wire.NotifySessionStatus, wire.SessionStatus{Error: "lease lost", OwnershipLost: true})
+	select {
+	case status := <-statusSeen:
+		if status.Error != "lease lost" || !status.OwnershipLost {
+			t.Fatalf("session status = %+v, want lease lost/ownership lost", status)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("session_status notification did not arrive")
+	}
+
+	// Hub-side errors surface as call errors.
+	unknownErr := make(chan error, 1)
+	go func() { unknownErr <- client.call("nonsense", struct{}{}, nil) }()
+	unknownRequest := fake.awaitRequest(t)
+	if unknownRequest.Method != "nonsense" {
+		t.Fatalf("request method = %q, want nonsense", unknownRequest.Method)
+	}
+	fake.respond(wire.Response{ID: unknownRequest.ID, Error: "unknown method \"nonsense\""})
+	select {
+	case err := <-unknownErr:
+		if err == nil || err.Error() != "unknown method \"nonsense\"" {
+			t.Fatalf("unknown method call error = %v, want the hub error text", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("unknown method call did not complete")
+	}
+
+	// Closing the stream terminates pending calls instead of hanging them.
+	terminated := make(chan error, 1)
+	go func() { terminated <- client.call(wire.MethodPing, struct{}{}, nil) }()
+	fake.close()
+	select {
+	case err := <-terminated:
+		if err == nil {
+			t.Fatal("pending call completed without error after the stream closed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pending call did not terminate after the stream closed")
+	}
+}
+
+func readEvent(t *testing.T, subscriber <-chan *agent.Event) *agent.Event {
+	t.Helper()
+	select {
+	case event := <-subscriber:
+		if event == nil {
+			t.Fatal("subscriber closed")
+		}
+		return event
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for an event")
+	}
+	return nil
+}
+
+func mustJSON(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return encoded
+}

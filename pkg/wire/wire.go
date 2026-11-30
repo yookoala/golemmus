@@ -214,6 +214,13 @@ func EventOf(frame EventFrame) *agent.Event {
 	return event
 }
 
+// SendParams carries an agent.Request submitted through the hub. The hub
+// mirrors the TUI's submit-time transcript append using the agent's active
+// model state, so the client does not send model/provider fields.
+type SendParams struct {
+	Request agent.Request `json:"request"`
+}
+
 // EventsSubscribeParams requests journal replay plus live delivery.
 type EventsSubscribeParams struct {
 	FromSeq uint64 `json:"from_seq"`
@@ -242,6 +249,18 @@ type ScopeCycleParams struct {
 // ScopeSetParams sets an explicit sessions listing view scope.
 type ScopeSetParams struct {
 	Scope string `json:"scope"`
+}
+
+// ScopeResult reports the effective sessions listing scope after a scope
+// RPC.
+type ScopeResult struct {
+	Scope string `json:"scope"`
+}
+
+// BackgroundSubagentsResult reports whether foreground subagents were
+// detached into the background.
+type BackgroundSubagentsResult struct {
+	Active bool `json:"active"`
 }
 
 // PrepareRestoreParams names the conversation session to restore.
