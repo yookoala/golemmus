@@ -763,6 +763,75 @@ func TestSessionSelectorDisablesIneligibleEntriesAndRejectsActions(t *testing.T)
 	}
 }
 
+func TestSessionsCommandAllDirectoriesView(t *testing.T) {
+	fixture := newSessionCommandFixture(t)
+	local := fixture.create(t, fixture.directory, "local session")
+	foreignDirectory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve foreign directory: %v", err)
+	}
+	foreign := fixture.create(t, foreignDirectory, "foreign session")
+	incompatible := fixture.create(t, foreignDirectory, "incompatible foreign")
+	if err := fixture.database.Model(&db.ConversationSession{}).Where("id = ?", incompatible.ID).Update("version", db.ConversationSessionVersion+1).Error; err != nil {
+		t.Fatalf("bump incompatible session version: %v", err)
+	}
+
+	scoped := fixture.list(t, "scoped-default")
+	if len(scoped.Options) != 1 || scoped.Options[0].ID != local.ID {
+		t.Fatalf("default scoped listing = %+v, want only local session %s", scoped.Options, local.ID)
+	}
+	if scoped.Description != "" {
+		t.Fatalf("default scoped listing gained a description: %q", scoped.Description)
+	}
+	if scopedState, ok := fixture.client.manager.PeekSelection("scoped-default"); !ok || scopedState.Directory != fixture.directory {
+		t.Fatalf("scoped selection state = %+v, %v; want directory %q", scopedState, ok, fixture.directory)
+	}
+
+	fixture.client.SetSessionsScope(SessionsScopeAll)
+	all := fixture.list(t, "all-directories")
+	options := make(map[string]SelectionOption, len(all.Options))
+	for _, option := range all.Options {
+		options[option.ID] = option
+	}
+	foreignOption, present := options[foreign.ID]
+	if !present || !foreignOption.Disabled {
+		t.Fatalf("foreign session option = %+v (present=%t); want a disabled option", foreignOption, present)
+	}
+	if !strings.Contains(foreignOption.Description, foreignDirectory) {
+		t.Fatalf("foreign option lacks the foreign directory in its description: %+v", foreignOption)
+	}
+	if option, present := options[incompatible.ID]; !present || !option.Disabled {
+		t.Fatalf("incompatible foreign option = %+v (present=%t); want disabled", option, present)
+	}
+	if option, present := options[local.ID]; !present || option.Disabled {
+		t.Fatalf("local option in all-directories view = %+v (present=%t); want enabled", option, present)
+	}
+	if all.Description == "" {
+		t.Fatal("all-directories listing lacks a scope description")
+	}
+	if allState, ok := fixture.client.manager.PeekSelection("all-directories"); !ok || allState.Directory != "" {
+		t.Fatalf("all-directories selection state = %+v, %v; want an empty directory", allState, ok)
+	}
+
+	rejected := fixture.reply(t, all, CommandUIResult{OptionID: foreign.ID, Action: "resume"})
+	if rejected.Status != CommandStatusRejected || rejected.Code != "session_unavailable" {
+		t.Fatalf("forced foreign resume = %+v; want rejected session_unavailable", rejected)
+	}
+
+	if scope := fixture.client.CycleSessionsScope(1); scope != fixture.directory {
+		t.Fatalf("cycle from all scope = %q; want manager directory %q", scope, fixture.directory)
+	}
+	rescoped := fixture.list(t, "after-cycle")
+	if len(rescoped.Options) != 1 || rescoped.Options[0].ID != local.ID {
+		t.Fatalf("listing after cycling scope = %+v, want only local session %s", rescoped.Options, local.ID)
+	}
+
+	stale := fixture.reply(t, all, CommandUIResult{OptionID: foreign.ID, Action: "resume"})
+	if stale.Status != CommandStatusRejected || stale.Code != "invalid_continuation" {
+		t.Fatalf("replayed all-directories token = %+v; want rejected invalid_continuation", stale)
+	}
+}
+
 func TestSessionRestorePreservesHistoryUntilHandoffAcknowledgment(t *testing.T) {
 	fixture := newSessionCommandFixture(t)
 	archived := newCommandTestAgent()

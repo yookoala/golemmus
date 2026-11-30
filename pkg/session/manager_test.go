@@ -195,6 +195,47 @@ func TestManagerSessionCRUDUsesStartupDirectory(t *testing.T) {
 	}
 }
 
+func TestManagerListAllStaysSeparate(t *testing.T) {
+	manager := newTestManager(t)
+	dirA := manager.Directory()
+	dirB := t.TempDir()
+	sA, err := manager.db.CreateConversationSession(dirA, db.SessionSnapshot{History: validHistory(t), Transcript: validTranscript(t), Preview: "scoped"})
+	if err != nil {
+		t.Fatalf("create startup-directory session: %v", err)
+	}
+	sB, err := manager.db.CreateConversationSession(dirB, db.SessionSnapshot{History: validHistory(t), Transcript: validTranscript(t), Preview: "foreign"})
+	if err != nil {
+		t.Fatalf("create foreign session: %v", err)
+	}
+
+	listed, err := manager.List()
+	if err != nil || len(listed) != 1 || listed[0].ID != sA.ID {
+		t.Fatalf("scoped list = %+v, %v; want only startup-directory session %s", listed, err, sA.ID)
+	}
+	all, err := manager.ListAll()
+	if err != nil || len(all) != 2 {
+		t.Fatalf("all-directories list = %+v, %v; want both sessions", all, err)
+	}
+	ids := map[string]bool{all[0].ID: true, all[1].ID: true}
+	if !ids[sA.ID] || !ids[sB.ID] {
+		t.Fatalf("all-directories list = %+v, want sessions %s and %s", all, sA.ID, sB.ID)
+	}
+	got, err := manager.Get(sB.ID)
+	if err != nil || got.ID != sB.ID {
+		t.Fatalf("get foreign session by ID = %+v, %v, want session %s", got, err, sB.ID)
+	}
+	if handoff, err := manager.PrepareRestore(sB.ID, PrepareOptions{}); err == nil || handoff != nil {
+		t.Fatalf("cross-directory PrepareRestore = %+v, %v; want rejection", handoff, err)
+	}
+	if err := manager.Delete(sB.ID); err != nil {
+		t.Fatalf("delete foreign session by ID: %v", err)
+	}
+	afterDelete, err := manager.ListAll()
+	if err != nil || len(afterDelete) != 1 || afterDelete[0].ID != sA.ID {
+		t.Fatalf("list after delete = %+v, %v; want only session %s", afterDelete, err, sA.ID)
+	}
+}
+
 func TestSelectionStateIsSingleUseAndTokenBound(t *testing.T) {
 	manager := newTestManager(t)
 	state := SelectionState{Directory: manager.Directory(), SessionIDs: map[string]struct{}{"session-a": {}}, PermittedAction: "list", Token: uuid.NewString()}

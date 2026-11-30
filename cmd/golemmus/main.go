@@ -292,8 +292,50 @@ func newSessionCommand() *cobra.Command {
 	}
 	migrate.Flags().StringVar(&from, "from", "", "Source directory")
 	migrate.Flags().StringVar(&to, "to", "", "Destination directory")
+
+	var listDirectory string
+	var listAll bool
+	list := &cobra.Command{
+		Use:   "list",
+		Short: "List conversation sessions",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if listAll && listDirectory != "" {
+				return fmt.Errorf("--directory and --all are mutually exclusive")
+			}
+			scope := listDirectory
+			if listAll {
+				scope = ""
+			} else if scope == "" {
+				working, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				scope = working
+			}
+			database, err := setupDb(slog.Default())
+			if err != nil {
+				return err
+			}
+			defer func() {
+				sqlDB, _ := database.DB.DB()
+				if sqlDB != nil {
+					_ = sqlDB.Close()
+				}
+			}()
+			listed, err := database.ListConversationSessions(scope)
+			if err != nil {
+				return err
+			}
+			for _, session := range listed {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", session.UpdatedAt.Local().Format(time.DateTime), session.ID, session.Directory, session.Preview)
+			}
+			return nil
+		},
+	}
+	list.Flags().StringVar(&listDirectory, "directory", "", "Restrict listing to this directory")
+	list.Flags().BoolVar(&listAll, "all", false, "List sessions from every directory")
 	session := &cobra.Command{Use: "session", Short: "Manage conversation sessions", Args: cobra.NoArgs}
-	session.AddCommand(prune, migrate)
+	session.AddCommand(prune, migrate, list)
 	return session
 }
 

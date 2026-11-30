@@ -18,8 +18,11 @@ import (
 )
 
 // Manager owns the persisted conversation session state for one canonical
-// startup directory: the database handle, the directory, a logger, and the
-// pending /sessions selection state.
+// startup directory: the database handle, the execution-context binding, a
+// logger, and the pending /sessions selection state. The Manager binds
+// execution context to Directory() — restore, resume, and snapshot writes stay
+// directory-matched — while listings are view scopes: List() covers the
+// manager directory and ListAll() covers every directory.
 type Manager struct {
 	db                *db.DB
 	directory         string
@@ -57,19 +60,26 @@ func (m *Manager) Directory() string {
 	return m.directory
 }
 
-// List returns the persisted conversation sessions owned by the startup directory.
+// List returns the persisted conversation sessions scoped to the manager's
+// startup directory. This is the default directory-scoped view.
 func (m *Manager) List() ([]db.ConversationSession, error) {
 	return m.db.ListConversationSessions(m.directory)
 }
 
-// Get returns one persisted conversation session from the startup directory.
-func (m *Manager) Get(id string) (db.ConversationSession, error) {
-	return m.db.GetConversationSession(id, m.directory)
+// ListAll returns the persisted conversation sessions across every directory
+// as the all-directories view scope. Rows remain addressed by ID.
+func (m *Manager) ListAll() ([]db.ConversationSession, error) {
+	return m.db.ListConversationSessions("")
 }
 
-// Delete removes one persisted conversation session from the startup directory.
+// Get returns one persisted conversation session addressed by ID.
+func (m *Manager) Get(id string) (db.ConversationSession, error) {
+	return m.db.GetConversationSession(id, "")
+}
+
+// Delete removes one persisted conversation session addressed by ID.
 func (m *Manager) Delete(id string) error {
-	return m.db.DeleteConversationSession(id, m.directory)
+	return m.db.DeleteConversationSession(id, "")
 }
 
 // Validate reports whether a persisted conversation session is eligible for
@@ -94,9 +104,11 @@ func Validate(dbSession db.ConversationSession, now time.Time) error {
 	return nil
 }
 
-// SelectionState is the pending /sessions selection state bound to the
-// startup directory: the sessions offered, the action the next reply may
-// take, and the single-use token that authorizes it.
+// SelectionState is the pending /sessions selection state: the sessions
+// offered, the action the next reply may take, and the single-use token that
+// authorizes it. Directory carries the view scope the selection was emitted
+// for: the manager directory in a directory-scoped view and "" in an
+// all-directories view.
 type SelectionState struct {
 	Directory       string
 	SessionIDs      map[string]struct{}
@@ -109,6 +121,15 @@ func (m *Manager) StoreSelection(correlation string, state SelectionState) {
 	m.selectionMu.Lock()
 	m.pendingSelections[correlation] = state
 	m.selectionMu.Unlock()
+}
+
+// PeekSelection returns the pending selection recorded under correlation
+// without consuming it.
+func (m *Manager) PeekSelection(correlation string) (SelectionState, bool) {
+	m.selectionMu.Lock()
+	defer m.selectionMu.Unlock()
+	state, ok := m.pendingSelections[correlation]
+	return state, ok
 }
 
 // ReplaceSelections clears every pending selection and records one new
