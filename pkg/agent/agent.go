@@ -275,9 +275,12 @@ type Event struct {
 	Session           *db.ConversationSession
 	SessionLeaseToken string
 	SessionHandoff    *session.SessionRestoreHandoff
-	SubagentID        string
-	ParentActorID     uuid.UUID
-	Subagent          *SubagentEvent
+	// AttachID identifies a hub-held restore handoff when the runtime
+	// pointer cannot travel to the client (wire frames carry it verbatim).
+	AttachID      string
+	SubagentID    string
+	ParentActorID uuid.UUID
+	Subagent      *SubagentEvent
 
 	Content    string
 	Type       EventType

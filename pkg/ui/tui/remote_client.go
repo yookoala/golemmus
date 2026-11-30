@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -35,6 +36,8 @@ type RemoteAgentClient struct {
 	attachErr     error
 	statusMu      sync.Mutex
 	statusHandler func(wire.SessionStatus)
+	baselineMu    sync.Mutex
+	baseline      *wire.PrepareRestoreResult
 }
 
 type remoteOutcome struct {
@@ -291,12 +294,51 @@ func (c *RemoteAgentClient) PrepareRestore(id string) (wire.PrepareRestoreResult
 }
 
 // RestoreCommit acknowledges a prepared restore handoff; the hub installs
-// the restored session as its active conversation.
-func (c *RemoteAgentClient) RestoreCommit(attachID string) error {
-	return c.call(wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachID}, nil)
+// the restored session as its active conversation and returns the restored
+// baseline the client rebuilds its conversation view from.
+func (c *RemoteAgentClient) RestoreCommit(attachID string) (wire.PrepareRestoreResult, error) {
+	var result wire.PrepareRestoreResult
+	if err := c.call(wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachID}, &result); err != nil {
+		return wire.PrepareRestoreResult{}, err
+	}
+	return result, nil
+}
+
+// CommitHubRestore acknowledges a hub-held handoff published as an
+// EventKindSession frame's attach id (an interactive /sessions restore).
+func (c *RemoteAgentClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
+	return c.RestoreCommit(attachID)
 }
 
 // RestoreReject refuses a prepared restore handoff and releases its lease.
 func (c *RemoteAgentClient) RestoreReject(attachID string, reason string) error {
 	return c.call(wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: attachID, Reason: reason}, nil)
+}
+
+// PrepareRestoreAndCommit performs the full restore handshake and remembers
+// the durable baseline so RunWithHub can start the conversation view from
+// the restored snapshot.
+func (c *RemoteAgentClient) PrepareRestoreAndCommit(id string) (wire.SessionSummary, error) {
+	prepared, err := c.PrepareRestore(id)
+	if err != nil {
+		return wire.SessionSummary{}, err
+	}
+	if _, err := c.RestoreCommit(prepared.AttachID); err != nil {
+		return prepared.Session, err
+	}
+	c.baselineMu.Lock()
+	c.baseline = &prepared
+	c.baselineMu.Unlock()
+	return prepared.Session, nil
+}
+
+// RestoredBaseline reports the baseline transcript and session title left
+// by a successful PrepareRestoreAndCommit.
+func (c *RemoteAgentClient) RestoredBaseline() (transcript.Snapshot, string, bool) {
+	c.baselineMu.Lock()
+	defer c.baselineMu.Unlock()
+	if c.baseline == nil {
+		return transcript.Snapshot{}, "", false
+	}
+	return c.baseline.Transcript, c.baseline.Session.Title, true
 }

@@ -16,7 +16,19 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
+
+// hubSessionStatusMsg mirrors a hub session_status notification (persistence
+// or lease errors) as a bubbletea message routed to GlobalState.Update.
+type hubSessionStatusMsg wire.SessionStatus
+
+// hubRestoreCommitter is the optional capability for acknowledging a
+// hub-held restore handoff (an EventKindSession frame's AttachID) through
+// the hub restore RPC.
+type hubRestoreCommitter interface {
+	CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error)
+}
 
 type sessionRuntime struct {
 	events                   <-chan *agent.Event
@@ -104,6 +116,7 @@ type SessionUpdate struct {
 	RestoredSession      *SessionCoordinator
 	RestoredTitle        string
 	RestoreHandoff       *session.SessionRestoreHandoff
+	RestoreAttachID      string
 }
 
 type promptSubmission struct {
@@ -230,6 +243,13 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if g.hasReceivingActivity() {
 			effect.ActivityTick = true
 			effect.Command = g.ensureActivityTick()
+		}
+	case hubSessionStatusMsg:
+		effect.Handled = true
+		if msg.OwnershipLost {
+			g.SessionError = "Conversation session lease ownership lost"
+		} else if msg.Error != "" {
+			g.SessionError = "Conversation autosave failed"
 		}
 	case sessionHeartbeatMsg:
 		effect.Handled = true
@@ -510,6 +530,34 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if handoff != nil && handoff == g.ensureRuntime().lastSessionHandoff {
 				return effect
 			}
+			if handoff == nil && msg.event.AttachID != "" {
+				// Hub-held handoff: commit it through the restore RPC and
+				// rebuild the conversation from the returned baseline.
+				var prepared wire.PrepareRestoreResult
+				var err error
+				if committer, ok := g.Agent.(hubRestoreCommitter); ok {
+					prepared, err = committer.CommitHubRestore(msg.event.AttachID)
+				} else {
+					err = errors.New("agent client does not support hub restore commits")
+				}
+				var conversation *component.ConversationModel
+				if err == nil {
+					conversation, err = component.RestoreConversationModel(prepared.Transcript)
+				}
+				if err != nil {
+					g.ensureRuntime().restorePending = false
+					g.SessionError = "Conversation session restore failed"
+					return effect
+				}
+				title := ""
+				if prepared.Session.ID != "" {
+					title = prepared.Session.Title
+				}
+				effect.RestoreAttachID = msg.event.AttachID
+				effect.RestoredConversation = conversation
+				effect.RestoredTitle = title
+				return effect
+			}
 			var directory string
 			if g.Session != nil {
 				directory = g.Session.directory
@@ -582,6 +630,28 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 }
 
 func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView func()) {
+	if effect.RestoreHandoff == nil {
+		// Hub-side restore: the hub already committed the handoff and
+		// adopted persistence; the client only swaps in the restored view.
+		g.Session = effect.RestoredSession
+		g.SessionTitle = effect.RestoredTitle
+		g.ensureRuntime().titleResolved = true
+		g.ensureRuntime().titleEligible = false
+		g.Conversation = effect.RestoredConversation
+		g.TurnState = TurnState{}
+		g.Subagents = nil
+		g.ActiveTabID = ""
+		g.LatestToken = ""
+		g.PromptDraft = ""
+		g.SessionError = ""
+		installView()
+		runtime := g.ensureRuntime()
+		runtime.restorePending = false
+		runtime.activityTickScheduled = false
+		effect.RefreshConversation = true
+		g.appendSubmission(effect, g.submitPendingInitialMessage())
+		return
+	}
 	previous := g.Session
 	if err := effect.RestoreHandoff.Commit(func() error {
 		if previous != nil {

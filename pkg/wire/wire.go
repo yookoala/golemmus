@@ -211,6 +211,7 @@ func EventOf(frame EventFrame) *agent.Event {
 	if parentID, err := uuid.Parse(frame.ParentActorID); err == nil {
 		event.ParentActorID = parentID
 	}
+	event.AttachID = frame.AttachID
 	return event
 }
 

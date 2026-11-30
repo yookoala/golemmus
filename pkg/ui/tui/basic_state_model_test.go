@@ -26,11 +26,13 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/projector"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 	"gorm.io/gorm"
 )
 
@@ -4669,4 +4671,107 @@ func newTestPromptDatabase(t *testing.T) *db.DB {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return database
+}
+
+// TestHubSessionStatusWarningPlumbing pins the remote persistence-warning
+// path: hub session_status notifications map onto the canonical
+// SessionError texts so the existing warning badges render unchanged.
+func TestHubSessionStatusWarningPlumbing(t *testing.T) {
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	updated, _ := model.Update(hubSessionStatusMsg{Error: "save write failed"})
+	current, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("updated model = %T, want BasicStateModel", updated)
+	}
+	if current.SessionError != "Conversation autosave failed" {
+		t.Fatalf("SessionError = %q, want the autosave warning text", current.SessionError)
+	}
+	if warning := persistenceWarningText(current.SessionError); warning != "Autosave failed" {
+		t.Fatalf("warning badge = %q, want Autosave failed", warning)
+	}
+
+	updated, _ = current.Update(hubSessionStatusMsg{Error: "lease renewal rejected", OwnershipLost: true})
+	current, ok = updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("updated model = %T, want BasicStateModel", updated)
+	}
+	if current.SessionError != "Conversation session lease ownership lost" {
+		t.Fatalf("SessionError = %q, want the lease-lost warning text", current.SessionError)
+	}
+	if warning := persistenceWarningText(current.SessionError); warning != "Lease lost" {
+		t.Fatalf("warning badge = %q, want Lease lost", warning)
+	}
+}
+
+// hubRestoreTestClient is a fake AgentClient that also commits hub-held
+// restore handoffs (CommitHubRestore) like the remote client does.
+type hubRestoreTestClient struct {
+	*testAgentClient
+	result wire.PrepareRestoreResult
+	commit string
+}
+
+func (client *hubRestoreTestClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
+	client.commit = attachID
+	return client.result, nil
+}
+
+// TestGlobalStateHubRestoreBranch pins the hub-mode EventKindSession path:
+// a frame without a runtime handoff but with an attach id is committed
+// through the client and the returned baseline replaces the conversation.
+func TestGlobalStateHubRestoreBranch(t *testing.T) {
+	baseline := projector.New()
+	if err := baseline.AppendUserMessageForTurn("user:turn-hub", "turn-hub", "restored via hub", "test-model", "test"); err != nil {
+		t.Fatalf("seed baseline: %v", err)
+	}
+	client := &hubRestoreTestClient{
+		testAgentClient: &testAgentClient{},
+		result: wire.PrepareRestoreResult{
+			AttachID:   "attach-hub",
+			Session:    wire.SessionSummary{ID: "session-hub", Title: "Restored thread"},
+			Transcript: baseline.Snapshot(),
+		},
+	}
+	model := newBasicStateModelWithConversation(nil, nil, "")
+	model.Agent = client
+	events := make(chan *agent.Event, 8)
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: "attach-hub"}, events: events})
+	current, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("updated model = %T, want BasicStateModel", updated)
+	}
+	if client.commit != "attach-hub" {
+		t.Fatalf("commit attach = %q, want attach-hub", client.commit)
+	}
+	if current.Conversation == nil {
+		t.Fatal("hub restore did not swap in the restored conversation")
+	}
+	var sawRestored bool
+	for _, item := range current.Conversation.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindUserMessage && item.Text == "restored via hub" {
+			sawRestored = true
+		}
+	}
+	if !sawRestored {
+		t.Fatalf("restored conversation = %#v, want the baseline user message", current.Conversation.Transcript.Snapshot().Items)
+	}
+	if current.SessionTitle != "Restored thread" {
+		t.Fatalf("session title = %q, want Restored thread", current.SessionTitle)
+	}
+
+	// A frame with no attach id and no handoff keeps the legacy failure path.
+	plain := &hubRestoreTestClient{testAgentClient: &testAgentClient{}}
+	fallback := newBasicStateModelWithConversation(nil, nil, "")
+	fallback.Agent = plain
+	updated, _ = fallback.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession}, events: events})
+	fallbackCurrent, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("fallback model = %T, want BasicStateModel", updated)
+	}
+	if fallbackCurrent.SessionError != "Conversation session restore failed" {
+		t.Fatalf("fallback SessionError = %q, want the restore failure", fallbackCurrent.SessionError)
+	}
+	if plain.commit != "" {
+		t.Fatalf("fallback unexpectedly committed attach %q", plain.commit)
+	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/hub"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -632,16 +633,47 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		a.Terminate()
 		_ = a.Exit()
 	}()
-	if restored != nil {
-		err = tui.RunWithRestoredSession(firstMessage, a, database, directory, *restored)
-	} else {
-		err = tui.RunWithSession(firstMessage, a, database, directory)
+	h, remoteClient, hubErr := startEmbeddedHub(l, a, database, directory)
+	if hubErr != nil {
+		l.Error("Failed to start embedded hub", "error", hubErr)
+		fmt.Fprintf(os.Stderr, "Error starting embedded hub: %v\n", hubErr)
+		return
 	}
-	if err != nil {
+	defer func() {
+		_ = remoteClient.Close()
+		h.Close()
+		if persistenceErr := h.PersistenceError(); persistenceErr != nil {
+			l.Warn("Hub persistence shutdown failed", "error", persistenceErr)
+		}
+	}()
+	if restored != nil {
+		if _, restoreErr := remoteClient.PrepareRestoreAndCommit(restored.ID); restoreErr != nil {
+			l.Warn("Conversation session restore failed", "error", restoreErr)
+			fmt.Fprintf(os.Stderr, "Conversation session restore failed: %v\n", restoreErr)
+		}
+	}
+	if err := tui.RunWithHub(firstMessage, remoteClient); err != nil {
 		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
+}
+
+// startEmbeddedHub serves the hub runtime over one end of an in-memory pipe
+// and returns a remote agent client on the other end for the TUI.
+func startEmbeddedHub(l *slog.Logger, a *agent.Agent, database *db.DB, directory string) (*hub.Hub, *tui.RemoteAgentClient, error) {
+	runtime, err := hub.NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		return nil, nil, err
+	}
+	h, err := hub.New(runtime)
+	if err != nil {
+		return nil, nil, err
+	}
+	hubSide, clientSide := net.Pipe()
+	go h.ServeConn(hubSide)
+	l.Debug("embedded hub started", "directory", directory)
+	return h, tui.NewRemoteAgentClient(clientSide), nil
 }
 
 func applyStartupAgent(a *agent.Agent, workDir, name string) error {

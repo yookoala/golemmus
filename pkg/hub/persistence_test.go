@@ -75,10 +75,6 @@ func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub new: %v", err)
 	}
-	sessionID := h.coordinator.ID()
-	if sessionID == "" {
-		t.Fatal("hub coordinator did not create a conversation session")
-	}
 
 	client := connectHub(t, h)
 	events, cancel := client.Subscribe()
@@ -88,6 +84,10 @@ func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
 	}
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("turn: %v", err)
+	}
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("hub coordinator did not create a conversation session")
 	}
 
 	var row db.ConversationSession
@@ -161,7 +161,20 @@ func TestHubCoordinatorSingleOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub new: %v", err)
 	}
-	sessionID := h.coordinator.ID()
+	client := connectHub(t, h)
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{Content: "own this", TurnID: "turn-owner"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	client.Close()
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("hub coordinator did not create a conversation session")
+	}
 
 	// The hub holds the lease; an outsider cannot take it.
 	if _, err := database.LeaseConversationSession(sessionID, directory, "outsider", 30*time.Second); !errors.Is(err, db.ErrSessionLeased) {
