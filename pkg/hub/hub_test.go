@@ -41,7 +41,10 @@ func TestHubServeConnRoundTrip(t *testing.T) {
 	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
 	go a.Run()
 	rt := NewRuntime(a)
-	h := New(rt)
+	h, err := New(rt)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
 	defer func() {
 		h.Close()
 		if err := a.Exit(); err != nil {

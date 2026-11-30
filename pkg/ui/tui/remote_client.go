@@ -278,3 +278,25 @@ func (c *RemoteAgentClient) BackgroundSubagents() bool {
 	}
 	return result.Active
 }
+
+// PrepareRestore asks the hub to lease and prepare a conversation session
+// for restoration; the result carries the pending attach ID and the durable
+// baseline the client views before deciding.
+func (c *RemoteAgentClient) PrepareRestore(id string) (wire.PrepareRestoreResult, error) {
+	var result wire.PrepareRestoreResult
+	if err := c.call(wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: id}, &result); err != nil {
+		return wire.PrepareRestoreResult{}, err
+	}
+	return result, nil
+}
+
+// RestoreCommit acknowledges a prepared restore handoff; the hub installs
+// the restored session as its active conversation.
+func (c *RemoteAgentClient) RestoreCommit(attachID string) error {
+	return c.call(wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachID}, nil)
+}
+
+// RestoreReject refuses a prepared restore handoff and releases its lease.
+func (c *RemoteAgentClient) RestoreReject(attachID string, reason string) error {
+	return c.call(wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: attachID, Reason: reason}, nil)
+}
