@@ -3123,6 +3123,119 @@ func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
 	}
 }
 
+type sessionsScopeTestClient struct {
+	*testAgentClient
+	scope  string
+	cycles []int
+}
+
+func (client *sessionsScopeTestClient) SessionsScope() string { return client.scope }
+
+func (client *sessionsScopeTestClient) CycleSessionsScope(delta int) string {
+	client.cycles = append(client.cycles, delta)
+	return "cycled-scope"
+}
+
+func runSelectionCycleCommand(t *testing.T, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("scope cycle returned no command")
+	}
+	result := cmd()
+	batch, ok := result.(tea.BatchMsg)
+	if !ok {
+		t.Fatalf("scope cycle command = %T, expected batched commands", result)
+	}
+	for _, command := range batch {
+		if command != nil {
+			command()
+		}
+	}
+}
+
+func TestSessionsSelectionScopeSelector(t *testing.T) {
+	sessionsSelection := &agent.SelectionRequest{
+		Name: agent.CommandSessions, Interaction: "session_manager", CommandID: "sessions-1",
+		Title:        "Conversation sessions",
+		Options:      []agent.SelectionOption{{ID: "session-a", Label: "2026-11-30 12:00:00", Description: "local session"}},
+		Continuation: json.RawMessage(`{"version":1,"command":"sessions","correlation":"sessions-1","state":"token"}`),
+		Cancellable:  true,
+	}
+
+	client := &sessionsScopeTestClient{testAgentClient: &testAgentClient{}}
+	model := NewBasicStateModel()
+	model.Agent = client
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: sessionsSelection}})
+	model = updated.(BasicStateModel)
+	if !model.ModelSelectorVisible || model.Selection == nil || model.Selection.Interaction != "session_manager" {
+		t.Fatalf("sessions selection did not open the selection view: visible=%t selection=%+v", model.ModelSelectorVisible, model.Selection)
+	}
+
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	model = updated.(BasicStateModel)
+	if model.ModelSelectorVisible || model.Selection != nil {
+		t.Fatal("scope cycle should cancel the current selection locally")
+	}
+	if len(client.cycles) != 1 || client.cycles[0] != 1 {
+		t.Fatalf("recorded scope cycles = %v; want [+1]", client.cycles)
+	}
+	runSelectionCycleCommand(t, cmd)
+	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command == nil || client.requests[0].Command.Name != agent.CommandSessions || client.requests[0].Command.Result != nil {
+		t.Fatalf("scope cycle did not re-send the sessions command: %#v", client.requests)
+	}
+
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: sessionsSelection}})
+	model = updated.(BasicStateModel)
+	if !model.ModelSelectorVisible {
+		t.Fatal("re-emitted selection did not reopen the selection view")
+	}
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	model = updated.(BasicStateModel)
+	if len(client.cycles) != 2 || client.cycles[1] != -1 {
+		t.Fatalf("recorded scope cycles = %v; want [+1, -1]", client.cycles)
+	}
+	runSelectionCycleCommand(t, cmd)
+	if len(client.requests) != 2 || client.requests[1].Command.Name != agent.CommandSessions {
+		t.Fatalf("reverse scope cycle did not re-send the sessions command: %#v", client.requests)
+	}
+
+	plain := &testAgentClient{}
+	model.Agent = plain
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: sessionsSelection}})
+	model = updated.(BasicStateModel)
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	model = updated.(BasicStateModel)
+	if !model.ModelSelectorVisible || model.Selection == nil || model.Selection.Interaction != "session_manager" {
+		t.Fatal("scope keys without the seam must leave the selection untouched")
+	}
+	if cmd != nil {
+		cmd()
+	}
+	if len(plain.requests) != 0 {
+		t.Fatalf("scope keys without the seam submitted %v; want nothing", plain.requests)
+	}
+
+	plain2 := &testAgentClient{}
+	model.Agent = plain2
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: &agent.SelectionRequest{
+		Name: agent.CommandModel, Interaction: "model_selector", CommandID: "models-1",
+		Title: "Select model", Options: []agent.SelectionOption{{ID: "model-a", Label: "model-a"}},
+		Continuation: json.RawMessage(`{"version":1,"command":"models","correlation":"models-1"}`), Cancellable: true,
+	}}})
+	model = updated.(BasicStateModel)
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	model = updated.(BasicStateModel)
+	if !model.ModelSelectorVisible || model.Selection == nil || model.Selection.Interaction != "model_selector" {
+		t.Fatal("scope keys must not affect non-session_manager selections")
+	}
+	if cmd != nil {
+		cmd()
+	}
+	if len(plain2.requests) != 0 {
+		t.Fatalf("scope keys on another selection submitted %v; want nothing", plain2.requests)
+	}
+}
+
 func TestBasicStateModelSelectionCancelReturnsTypedResult(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()

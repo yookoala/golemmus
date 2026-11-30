@@ -24,6 +24,14 @@ type AgentClient interface {
 	Terminate()
 }
 
+// sessionsScopeClient is the optional capability for switching the hub-side
+// sessions listing between directory views, asserted against m.Agent like
+// historySnapshotClient.
+type sessionsScopeClient interface {
+	SessionsScope() string
+	CycleSessionsScope(delta int) string
+}
+
 type BasicStateModel struct {
 	GlobalState
 	Focus                  BasicStateFocus
@@ -693,6 +701,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		}
+		if m.ModelSelectorVisible && m.Selection != nil && m.Selection.Interaction == "session_manager" {
+			switch msg.String() {
+			case "[":
+				return m.cycleSessionsScope(-1)
+			case "]":
+				return m.cycleSessionsScope(1)
+			}
+		}
 		if m.ModelSelectorVisible {
 			var cmd tea.Cmd
 			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
@@ -1081,6 +1097,28 @@ func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Mod
 			Continuation: selection.Continuation,
 			Result:       result,
 		},
+	}
+	return model, tea.Batch(focusCmd, sendAgentRequest(model.Agent, request))
+}
+
+// cycleSessionsScope cancels the current sessions selection locally, cycles
+// the hub-side directory view scope, and re-sends the sessions command
+// through the regular command path so a fresh selection with the new scope
+// arrives. Agents without the sessionsScopeClient capability ignore the keys.
+func (m BasicStateModel) cycleSessionsScope(delta int) (tea.Model, tea.Cmd) {
+	scopeClient, ok := m.Agent.(sessionsScopeClient)
+	if !ok {
+		return m, nil
+	}
+	scopeClient.CycleSessionsScope(delta)
+	m.Selection = nil
+	m.ModelSelectorVisible = false
+	updated, focusCmd := m.restoreInputFocus()
+	model := updated.(BasicStateModel)
+	request := &agent.Request{
+		Kind:    agent.RequestKindCommand,
+		ID:      uuid.NewString(),
+		Command: &agent.UserCommand{Name: agent.CommandSessions},
 	}
 	return model, tea.Batch(focusCmd, sendAgentRequest(model.Agent, request))
 }
