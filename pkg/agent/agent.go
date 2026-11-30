@@ -256,6 +256,10 @@ func (s ActorType) GoString() string {
 
 // Event represents an event from an agent to its caller (user or other agent).
 type Event struct {
+	// Seq is the event-bus sequence number assigned by stamp when the
+	// event is published; it is monotonic per agent instance and shared
+	// verbatim by every subscriber of the same event.
+	Seq               uint64 `json:"seq"`
 	Kind              EventKind
 	ActorID           uuid.UUID
 	ActorType         ActorType

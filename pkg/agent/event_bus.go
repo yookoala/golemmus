@@ -43,6 +43,8 @@ type eventBus struct {
 	eventMu           sync.RWMutex
 	eventSubscribers  map[uint64]*eventSubscriber
 	nextSubscriberID  uint64
+	seqMu             sync.Mutex
+	seq               uint64
 	legacyReceiveUsed atomic.Bool
 	eventContextMu    sync.RWMutex
 	eventTurnID       string
@@ -137,7 +139,15 @@ func (b *eventBus) EmitCommand(request *Request, status CommandStatus, code, mes
 	})
 }
 
+func (b *eventBus) nextSeq() uint64 {
+	b.seqMu.Lock()
+	defer b.seqMu.Unlock()
+	b.seq++
+	return b.seq
+}
+
 func (b *eventBus) stamp(event *Event) {
+	event.Seq = b.nextSeq()
 	event.ActorID = b.actorID
 	event.ActorType = b.actorType()
 	event.OccurredAt = time.Now()
@@ -206,31 +216,28 @@ func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, i
 	b.eventSubscribers[id] = subscriber
 	b.eventMu.Unlock()
 	if initialState.ModelID != "" {
-		subscriber.publish(&Event{
+		stateEvent := &Event{
 			Kind:       EventKindModelState,
 			ModelState: &initialState,
-			ActorID:    b.actorID,
-			ActorType:  b.actorType(),
-			OccurredAt: time.Now(),
-		})
+		}
+		b.stamp(stateEvent)
+		subscriber.publish(stateEvent)
 	}
 	if includeAgentState {
-		subscriber.publish(&Event{
+		agentEvent := &Event{
 			Kind:       EventKindAgentState,
 			AgentState: &initialAgent,
-			ActorID:    b.actorID,
-			ActorType:  b.actorType(),
-			OccurredAt: time.Now(),
-		})
+		}
+		b.stamp(agentEvent)
+		subscriber.publish(agentEvent)
 	}
 	if initialExecutor != nil {
-		subscriber.publish(&Event{
+		executorEvent := &Event{
 			Kind:          EventKindExecutorState,
 			ExecutorState: initialExecutor,
-			ActorID:       b.actorID,
-			ActorType:     b.actorType(),
-			OccurredAt:    time.Now(),
-		})
+		}
+		b.stamp(executorEvent)
+		subscriber.publish(executorEvent)
 	}
 	var once sync.Once
 	unsubscribe := func() {
