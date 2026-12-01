@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -329,4 +330,115 @@ func mustJSON(t *testing.T, value any) json.RawMessage {
 		t.Fatalf("marshal: %v", err)
 	}
 	return encoded
+}
+
+// TestRemoteClientDataRPCMethods pins the client side of the data plane:
+// each DataClient method speaks its hub RPC method with the plan's params,
+// and decodes the wire DTO back into the database-shaped values the TUI
+// call sites already consume.
+func TestRemoteClientDataRPCMethods(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	recordedAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	recorded := make(chan db.PromptHistory, 1)
+	go func() {
+		entry, err := client.RecordPromptEntry("wire prompt")
+		if err != nil {
+			t.Errorf("RecordPromptEntry: %v", err)
+		}
+		recorded <- entry
+	}()
+	request := fake.awaitRequest(t)
+	if request.Method != wire.MethodPromptHistoryRecord {
+		t.Fatalf("record method = %q, want %q", request.Method, wire.MethodPromptHistoryRecord)
+	}
+	var recordParams wire.PromptHistoryRecordParams
+	if err := json.Unmarshal(request.Params, &recordParams); err != nil || recordParams.Content != "wire prompt" {
+		t.Fatalf("record params = %s err %v, want content \"wire prompt\"", request.Params, err)
+	}
+	fake.respond(wire.Response{ID: request.ID, Result: mustJSON(t, wire.PromptRecord{ID: 42, Content: "wire prompt", CreatedAt: recordedAt})})
+	entry := <-recorded
+	if entry.ID != 42 || entry.Content != "wire prompt" || !entry.CreatedAt.Equal(recordedAt) {
+		t.Fatalf("recorded entry = %+v, want the wire record decoded into a db.PromptHistory", entry)
+	}
+
+	listed := make(chan []db.PromptHistory, 1)
+	go func() {
+		prompts, err := client.ListPrompts()
+		if err != nil {
+			t.Errorf("ListPrompts: %v", err)
+		}
+		listed <- prompts
+	}()
+	request = fake.awaitRequest(t)
+	if request.Method != wire.MethodPromptHistoryList {
+		t.Fatalf("list method = %q, want %q", request.Method, wire.MethodPromptHistoryList)
+	}
+	fake.respond(wire.Response{ID: request.ID, Result: mustJSON(t, []wire.PromptRecord{{ID: 1, Content: "one", CreatedAt: recordedAt}})})
+	prompts := <-listed
+	if len(prompts) != 1 || prompts[0].ID != 1 || prompts[0].Content != "one" {
+		t.Fatalf("listed prompts = %+v, want the wire list decoded", prompts)
+	}
+
+	settings := make(chan map[string]string, 1)
+	go func() {
+		values, err := client.GetTUISettings()
+		if err != nil {
+			t.Errorf("GetTUISettings: %v", err)
+		}
+		settings <- values
+	}()
+	request = fake.awaitRequest(t)
+	if request.Method != wire.MethodSettingsGet {
+		t.Fatalf("settings get method = %q, want %q", request.Method, wire.MethodSettingsGet)
+	}
+	fake.respond(wire.Response{ID: request.ID, Result: mustJSON(t, wire.SettingsResult{Settings: map[string]string{"mouse_mode": "off"}})})
+	values := <-settings
+	if values["mouse_mode"] != "off" {
+		t.Fatalf("settings = %+v, want mouse_mode=off", values)
+	}
+
+	setDone := make(chan error, 1)
+	go func() { setDone <- client.SetTUISetting("enter_key_mode", "newline") }()
+	request = fake.awaitRequest(t)
+	if request.Method != wire.MethodSettingsSet {
+		t.Fatalf("settings set method = %q, want %q", request.Method, wire.MethodSettingsSet)
+	}
+	var setParams wire.SettingsSetParams
+	if err := json.Unmarshal(request.Params, &setParams); err != nil || setParams.Key != "enter_key_mode" || setParams.Value != "newline" {
+		t.Fatalf("settings set params = %s err %v, want enter_key_mode=newline", request.Params, err)
+	}
+	fake.respond(wire.Response{ID: request.ID})
+	if err := <-setDone; err != nil {
+		t.Fatalf("SetTUISetting: %v", err)
+	}
+
+	resume := make(chan wire.SessionSummary, 1)
+	avail := make(chan bool, 1)
+	go func() {
+		summary, available, err := client.NewestAvailableSession("/work/dir")
+		if err != nil {
+			t.Errorf("NewestAvailableSession: %v", err)
+		}
+		resume <- summary
+		avail <- available
+	}()
+	request = fake.awaitRequest(t)
+	if request.Method != wire.MethodSessionsNewestAvailable {
+		t.Fatalf("newest available method = %q, want %q", request.Method, wire.MethodSessionsNewestAvailable)
+	}
+	var newestParams wire.NewestAvailableParams
+	if err := json.Unmarshal(request.Params, &newestParams); err != nil || newestParams.Directory != "/work/dir" {
+		t.Fatalf("newest available params = %s err %v, want directory /work/dir", request.Params, err)
+	}
+	fake.respond(wire.Response{ID: request.ID, Result: mustJSON(t, wire.NewestAvailableResult{
+		Session: wire.SessionSummary{ID: "session-7", Directory: "/work/dir", Title: "Resume me"}, Available: true,
+	})})
+	summary := <-resume
+	available := <-avail
+	if !available || summary.ID != "session-7" || summary.Title != "Resume me" {
+		t.Fatalf("newest available = %+v available=%v, want session-7", summary, available)
+	}
 }

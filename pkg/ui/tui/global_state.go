@@ -34,6 +34,10 @@ type GlobalState struct {
 
 	// Database provides persistent session data such as prompt history.
 	Database *db.DB
+	// Data is the hub-mode data seam (a RemoteAgentClient or equivalent).
+	// When set it takes precedence over Database for prompt history and
+	// settings traffic; when unset the legacy direct-database path applies.
+	Data DataClient
 
 	// InitialMessage is the startup prompt, dispatched at most once by the session.
 	InitialMessage string

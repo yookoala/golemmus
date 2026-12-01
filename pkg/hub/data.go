@@ -1,0 +1,121 @@
+package hub
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// handlePromptHistoryList serves the prompt history table the TUI used to
+// read straight from the database.
+func (h *Hub) handlePromptHistoryList(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	prompts, err := database.ListPrompts()
+	if err != nil {
+		return nil, fmt.Sprintf("prompt_history_list: %v", err)
+	}
+	records := make([]wire.PromptRecord, 0, len(prompts))
+	for _, prompt := range prompts {
+		records = append(records, promptRecordOf(prompt))
+	}
+	return records, ""
+}
+
+// handlePromptHistoryRecord inserts one submitted prompt.
+func (h *Hub) handlePromptHistoryRecord(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	var params wire.PromptHistoryRecordParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	prompt, err := database.RecordPromptEntry(params.Content)
+	if err != nil {
+		return nil, fmt.Sprintf("prompt_history_record: %v", err)
+	}
+	return promptRecordOf(prompt), ""
+}
+
+// handleSettingsGet serves the TUI settings map.
+func (h *Hub) handleSettingsGet(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	settings, err := database.GetTUISettings()
+	if err != nil {
+		return nil, fmt.Sprintf("settings_get: %v", err)
+	}
+	return wire.SettingsResult{Settings: settings}, ""
+}
+
+// handleSettingsSet writes one TUI setting.
+func (h *Hub) handleSettingsSet(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	var params wire.SettingsSetParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.Key == "" {
+		return nil, "settings_set requires a key"
+	}
+	if err := database.SetTUISetting(params.Key, params.Value); err != nil {
+		return nil, fmt.Sprintf("settings_set: %v", err)
+	}
+	return map[string]bool{"ok": true}, ""
+}
+
+// handleSessionsNewestAvailable picks the newest conversation session the
+// hub can take for a resume, mirroring the pre-hub CLI resume pick: rows a
+// live lease holds and rows that fail session validation are skipped; an
+// empty or fully ineligible directory reports none rather than an error.
+func (h *Hub) handleSessionsNewestAvailable(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	var params wire.NewestAvailableParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	listed, err := database.ListConversationSessions(params.Directory)
+	if err != nil {
+		return nil, fmt.Sprintf("sessions_newest_available: %v", err)
+	}
+	now := time.Now()
+	for _, conversation := range listed {
+		if session.Validate(conversation, now) != nil {
+			continue
+		}
+		return wire.NewestAvailableResult{
+			Session:   sessionSummaryOf(conversation),
+			Available: true,
+		}, ""
+	}
+	return wire.NewestAvailableResult{}, ""
+}
+
+// dataDatabase resolves the hub's data-plane database for a request,
+// rejecting data RPCs on a hub without a persistence binding.
+func (h *Hub) dataDatabase(request wire.Request) (*db.DB, string) {
+	if h.rt.Database == nil {
+		return nil, fmt.Sprintf("%s requires a hub with session persistence", request.Method)
+	}
+	return h.rt.Database, ""
+}
+
+func promptRecordOf(prompt db.PromptHistory) wire.PromptRecord {
+	return wire.PromptRecord{ID: prompt.ID, Content: prompt.Content, CreatedAt: prompt.CreatedAt}
+}

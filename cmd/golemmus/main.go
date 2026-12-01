@@ -23,7 +23,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/hub"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -38,6 +37,10 @@ var (
 	versionTag string
 	commitHash string
 )
+
+// tuiHubAddress is the `golemmus tui --hub <path|host:port>` target: when set
+// the TUI dials that hub daemon instead of autostarting its private one.
+var tuiHubAddress string
 
 func main() {
 	logFile, err := configureFileLogger()
@@ -439,6 +442,7 @@ func newTUICommand() *cobra.Command {
 	command.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
 	command.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
 	command.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
+	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to an existing hub daemon at a unix socket path or host:port address instead of autostarting a private hub")
 	command.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	command.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 	command.AddCommand(newTUICommandMock())
@@ -530,10 +534,6 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 }
 
 func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, modelName, modelProviderName string, agentName ...string) {
-	selectedAgent := ""
-	if len(agentName) > 0 {
-		selectedAgent = agentName[0]
-	}
 	if simStream {
 		client := tui.NewSimAgentClient(tui.SimAgentConfig{
 			Seed:          simSeed,
@@ -566,115 +566,44 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		}
 	}
 	tui.SetDefaultEnterKeyMode(enterKeyMode)
-	backupPolicy := config.DefaultBackupPolicy()
-	if cfg != nil {
-		backupPolicy, err = cfg.BackupPolicy()
-		if err != nil {
-			l.Error("Invalid backup configuration", "error", err)
-			fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
-			return
-		}
-	}
-	database, err := setupDb(l)
-	if err != nil {
-		l.Error("Failed to setup database", "error", err)
-		fmt.Fprintf(os.Stderr, "Error setting up database: %v\n", err)
-		os.Exit(1)
-	}
-	sqlDB, err := database.DB.DB()
-	if err != nil {
-		l.Error("Failed to access database connection", "error", err)
-		fmt.Fprintf(os.Stderr, "Error setting up database: %v\n", err)
-		return
-	}
-	defer sqlDB.Close()
-	backupScheduler := db.StartBackupScheduler(database, db.BackupOptions{
-		Directory: filepath.Join(golemmusDataDir(), "backups"),
-		Keep:      backupPolicy.Keep,
-	}, backupPolicy.Interval, func(backupErr error) {
-		l.Warn("Database backup failed", "error", backupErr)
-	})
-	defer backupScheduler.Stop()
-
-	directory, err := db.CanonicalDirectory(".")
+	directory, err := canonicalWorkingDirectory()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
 		return
 	}
-	a, firstMessage, err := setupAgent(firstMessage, directory, database, cfg, l)
-	if err != nil {
-		l.Error("Agent initialization failed", "error", err)
-		fmt.Fprintf(os.Stderr, "Error initializing agent: %v\n", err)
-		os.Exit(1)
+	var transport *hubTransport
+	if tuiHubAddress != "" {
+		transport, err = connectHubTransport(context.Background(), l, tuiHubAddress, directory)
+	} else {
+		transport, err = startPrivateHub(context.Background(), l, directory)
 	}
-	a.SetSystemPrompt(systemPrompt)
-	if err := applyStartupAgent(a, directory, selectedAgent); err != nil {
-		l.Error("Agent profile initialization failed", "error", err)
-		fmt.Fprintf(os.Stderr, "Error selecting agent: %v\n", err)
+	if err != nil {
+		l.Error("Hub connection failed", "error", err)
+		fmt.Fprintf(os.Stderr, "Error connecting to the golemmus hub: %v\n", err)
 		return
 	}
+	defer func() {
+		if closeErr := transport.Close(); closeErr != nil {
+			l.Warn("Hub transport shutdown failed", "error", closeErr)
+		}
+	}()
 	tui.SetTitleSummarizer(nil)
 	if cfg != nil {
-		activeModel := a.ActiveModelState()
-		if providerConfig, ok := cfg.Providers[activeModel.ProviderKey]; ok {
-			tui.SetTitleSummarizer(agent.NewSessionTitleSummarizer(providerConfig, activeModel.ModelID))
+		if providerConfig, ok := cfg.Providers[cfg.DefaultProvider]; ok {
+			tui.SetTitleSummarizer(agent.NewSessionTitleSummarizer(providerConfig, providerConfig.Model))
 		}
 	}
 	defer tui.SetTitleSummarizer(nil)
-	var restored *db.ConversationSession
 	if resume {
-		restored, _ = newestResumableSession(database, directory)
-		if restored == nil {
+		if !resumeSessionOverHub(l, transport.client, directory) {
 			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
 		}
 	}
-	a.InitializeHistory()
-	go a.Run()
-	defer func() {
-		a.Terminate()
-		_ = a.Exit()
-	}()
-	h, remoteClient, hubErr := startEmbeddedHub(l, a, database, directory)
-	if hubErr != nil {
-		l.Error("Failed to start embedded hub", "error", hubErr)
-		fmt.Fprintf(os.Stderr, "Error starting embedded hub: %v\n", hubErr)
-		return
-	}
-	defer func() {
-		_ = remoteClient.Close()
-		h.Close()
-		if persistenceErr := h.PersistenceError(); persistenceErr != nil {
-			l.Warn("Hub persistence shutdown failed", "error", persistenceErr)
-		}
-	}()
-	if restored != nil {
-		if _, restoreErr := remoteClient.PrepareRestoreAndCommit(restored.ID); restoreErr != nil {
-			l.Warn("Conversation session restore failed", "error", restoreErr)
-			fmt.Fprintf(os.Stderr, "Conversation session restore failed: %v\n", restoreErr)
-		}
-	}
-	if err := tui.RunWithHub(firstMessage, remoteClient); err != nil {
+	if err := tui.RunWithHub(firstMessage, transport.client); err != nil {
 		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
-}
-
-// startEmbeddedHub serves the hub runtime over one end of an in-memory pipe
-// and returns a remote agent client on the other end for the TUI.
-func startEmbeddedHub(l *slog.Logger, a *agent.Agent, database *db.DB, directory string) (*hub.Hub, *tui.RemoteAgentClient, error) {
-	runtime, err := hub.NewRuntimeWithPersistence(a, database, directory)
-	if err != nil {
-		return nil, nil, err
-	}
-	h, err := hub.New(runtime)
-	if err != nil {
-		return nil, nil, err
-	}
-	hubSide, clientSide := net.Pipe()
-	go h.ServeConn(hubSide)
-	l.Debug("embedded hub started", "directory", directory)
-	return h, tui.NewRemoteAgentClient(clientSide), nil
 }
 
 func applyStartupAgent(a *agent.Agent, workDir, name string) error {
@@ -696,17 +625,26 @@ func applyStartupAgent(a *agent.Agent, workDir, name string) error {
 	return fmt.Errorf("agent profile %q not found", name)
 }
 
-func newestResumableSession(database *db.DB, directory string) (*db.ConversationSession, error) {
-	listed, err := database.ListConversationSessions(directory)
+// canonicalWorkingDirectory resolves the TUI's session directory scope
+// exactly like db.CanonicalDirectory without opening the database: the hub
+// owns the DB on this path, the client only needs the scoped directory name.
+func canonicalWorkingDirectory() (string, error) {
+	absolute, err := filepath.Abs(".")
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("resolve absolute directory: %w", err)
 	}
-	for _, sess := range listed {
-		if session.Validate(sess, time.Now()) == nil {
-			return &sess, nil
-		}
+	canonical, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", fmt.Errorf("resolve directory symlinks: %w", err)
 	}
-	return nil, nil
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return "", fmt.Errorf("stat directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("directory %s is not a directory", canonical)
+	}
+	return canonical, nil
 }
 
 func setupDb(l *slog.Logger) (database *db.DB, err error) {
