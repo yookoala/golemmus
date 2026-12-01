@@ -4724,12 +4724,18 @@ func TestGlobalStateHubRestoreBranch(t *testing.T) {
 	if err := baseline.AppendUserMessageForTurn("user:turn-hub", "turn-hub", "restored via hub", "test-model", "test"); err != nil {
 		t.Fatalf("seed baseline: %v", err)
 	}
+	baselineSnapshot := baseline.Snapshot()
 	client := &hubRestoreTestClient{
 		testAgentClient: &testAgentClient{},
 		result: wire.PrepareRestoreResult{
-			AttachID:   "attach-hub",
-			Session:    wire.SessionSummary{ID: "session-hub", Title: "Restored thread"},
-			Transcript: baseline.Snapshot(),
+			AttachID: "attach-hub",
+			Session:  wire.SessionSummary{ID: "session-hub", Title: "Restored thread"},
+			Window: wire.Window{
+				Items:       baselineSnapshot.Items,
+				Turns:       baselineSnapshot.Turns,
+				Generations: baselineSnapshot.Generations,
+			},
+			TotalItems: len(baselineSnapshot.Items),
 		},
 	}
 	model := newBasicStateModelWithConversation(nil, nil, "")

@@ -542,7 +542,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				}
 				var conversation *component.ConversationModel
 				if err == nil {
-					conversation, err = component.RestoreConversationModel(prepared.Transcript)
+					conversation, err = component.RestoreConversationModel(wire.SnapshotFromWindow(prepared.Window))
 				}
 				if err != nil {
 					g.ensureRuntime().restorePending = false

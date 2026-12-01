@@ -10,6 +10,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
 	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // TestHubRestoreHandoffCommitAndReject seeds a persisted session, then has a
@@ -101,13 +102,13 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("prepare result = %+v, want attach id and session %s", prepared, seedID)
 	}
 	var haveSeedUser bool
-	for _, item := range prepared.Transcript.Items {
+	for _, item := range prepared.Window.Items {
 		if item.Kind == transcript.KindUserMessage && item.Text == "seed prompt" {
 			haveSeedUser = true
 		}
 	}
 	if !haveSeedUser {
-		t.Fatalf("prepared transcript items = %#v, want the seeded user message", prepared.Transcript.Items)
+		t.Fatalf("prepared transcript items = %#v, want the seeded user message", prepared.Window.Items)
 	}
 
 	// The handoff holds the lease: an outsider cannot take the row.
@@ -126,13 +127,13 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("restore_commit: %v", err)
 	}
 	var baselineSeed bool
-	for _, item := range committedBaseline.Transcript.Items {
+	for _, item := range committedBaseline.Window.Items {
 		if item.Kind == transcript.KindUserMessage && item.Text == "seed prompt" {
 			baselineSeed = true
 		}
 	}
 	if !baselineSeed {
-		t.Fatalf("commit baseline transcript = %#v, want the seeded conversation", committedBaseline.Transcript.Items)
+		t.Fatalf("commit baseline transcript = %#v, want the seeded conversation", committedBaseline.Window.Items)
 	}
 	hubB.projMu.Lock()
 	committed := hubB.rt.Projector.Snapshot()
@@ -298,13 +299,13 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 		t.Fatalf("commit baseline session = %s, want %s", baseline.Session.ID, seedID)
 	}
 	var sawSeed bool
-	for _, item := range baseline.Transcript.Items {
+	for _, item := range baseline.Window.Items {
 		if item.Kind == transcript.KindUserMessage && item.Text == "attach seed" {
 			sawSeed = true
 		}
 	}
 	if !sawSeed {
-		t.Fatalf("baseline transcript = %#v, want the seeded conversation", baseline.Transcript.Items)
+		t.Fatalf("baseline transcript = %#v, want the seeded conversation", baseline.Window.Items)
 	}
 	hubB.coordinatorMu.Lock()
 	adoptedID := hubB.coordinator.ID()
@@ -428,8 +429,8 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 	if err := json.Unmarshal(row.Transcript, &rowSnapshot); err != nil {
 		t.Fatalf("decode restored row transcript: %v", err)
 	}
-	if !jsonEqual(rowSnapshot, committed.Transcript) {
-		t.Fatalf("restored row transcript after commit does not match the normalized baseline:\nrow:  %#v\nbase: %#v", rowSnapshot.Items, committed.Transcript.Items)
+	if !jsonEqual(rowSnapshot, wire.SnapshotFromWindow(committed.Window)) {
+		t.Fatalf("restored row transcript after commit does not match the normalized baseline:\nrow:  %#v\nbase: %#v", rowSnapshot.Items, committed.Window.Items)
 	}
 	var sawBaselineSeed, sawOutgoing bool
 	for _, item := range rowSnapshot.Items {

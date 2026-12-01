@@ -37,10 +37,16 @@ func (h *Hub) handlePrepareRestore(request wire.Request) (any, string) {
 	h.restores[attachID] = handoff
 	h.restoreMu.Unlock()
 	conversation := handoff.Session()
+	window, totalItems, err := h.baselineWindow(handoff.Transcript())
+	if err != nil {
+		return nil, err.Error()
+	}
 	return wire.PrepareRestoreResult{
 		AttachID:   attachID,
 		Session:    sessionSummaryOf(conversation),
-		Transcript: handoff.Transcript(),
+		Window:     window,
+		TotalItems: totalItems,
+		AttachSeq:  h.rt.Journal.lastSeq(),
 	}, ""
 }
 
@@ -60,13 +66,21 @@ func (h *Hub) handleRestoreCommit(request wire.Request) (any, string) {
 	if err := handoff.Commit(func() error { return h.installRestore(handoff) }); err != nil {
 		return nil, err.Error()
 	}
-	// The commit reply carries the restored baseline (handoff transcripts
-	// are already normalized) so an interactive /sessions restore can
-	// rebuild the client conversation view from the same snapshot.
+	// The commit reply carries the restored baseline window (handoff
+	// transcripts are already normalized) so an interactive /sessions
+	// restore can rebuild the client conversation view from the same tail
+	// the hub installed, while attach_seq marks the journal position the
+	// client's event stream continues from.
+	window, totalItems, err := h.baselineWindow(handoff.Transcript())
+	if err != nil {
+		return nil, err.Error()
+	}
 	return wire.PrepareRestoreResult{
 		AttachID:   params.AttachID,
 		Session:    sessionSummaryOf(handoff.Session()),
-		Transcript: handoff.Transcript(),
+		Window:     window,
+		TotalItems: totalItems,
+		AttachSeq:  h.rt.Journal.lastSeq(),
 	}, ""
 }
 

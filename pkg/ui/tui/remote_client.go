@@ -370,29 +370,42 @@ func (c *RemoteAgentClient) RestoreReject(attachID string, reason string) error 
 }
 
 // PrepareRestoreAndCommit performs the full restore handshake and remembers
-// the durable baseline so RunWithHub can start the conversation view from
-// the restored snapshot.
+// the committed baseline window so RunWithHub can start the conversation
+// view from the restored tail.
 func (c *RemoteAgentClient) PrepareRestoreAndCommit(id string) (wire.SessionSummary, error) {
 	prepared, err := c.PrepareRestore(id)
 	if err != nil {
 		return wire.SessionSummary{}, err
 	}
-	if _, err := c.RestoreCommit(prepared.AttachID); err != nil {
+	committed, err := c.RestoreCommit(prepared.AttachID)
+	if err != nil {
 		return prepared.Session, err
 	}
 	c.baselineMu.Lock()
-	c.baseline = &prepared
+	c.baseline = &committed
 	c.baselineMu.Unlock()
-	return prepared.Session, nil
+	return committed.Session, nil
 }
 
-// RestoredBaseline reports the baseline transcript and session title left
-// by a successful PrepareRestoreAndCommit.
+// RestoredBaseline reports the baseline transcript window (rebuilt into a
+// standalone snapshot) and session title left by a successful
+// PrepareRestoreAndCommit.
 func (c *RemoteAgentClient) RestoredBaseline() (transcript.Snapshot, string, bool) {
 	c.baselineMu.Lock()
 	defer c.baselineMu.Unlock()
 	if c.baseline == nil {
 		return transcript.Snapshot{}, "", false
 	}
-	return c.baseline.Transcript, c.baseline.Session.Title, true
+	return wire.SnapshotFromWindow(c.baseline.Window), c.baseline.Session.Title, true
+}
+
+// TranscriptTail fetches one page of the hub conversation transcript. limit
+// 0 asks for the hub default page; beforeItemID walks older, ending exactly
+// at that item.
+func (c *RemoteAgentClient) TranscriptTail(limit int, beforeItemID string) (wire.TranscriptTailResult, error) {
+	var result wire.TranscriptTailResult
+	if err := c.call(wire.MethodTranscriptTail, wire.TranscriptTailParams{Limit: limit, BeforeItemID: beforeItemID}, &result); err != nil {
+		return wire.TranscriptTailResult{}, err
+	}
+	return result, nil
 }
