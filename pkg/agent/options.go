@@ -491,9 +491,24 @@ func WithDB(database *db.DB) AgentOption {
 	})
 }
 
+// WithSessionDirectory sets the conversation session directory the agent's
+// sessions manager is bound to.
 func WithSessionDirectory(canonicalDirectory string) AgentOption {
 	return newAgentOption(fmt.Sprintf("set session directory to %q", canonicalDirectory), func(a *Agent) error {
 		a.spec.SetStartupDirectory(canonicalDirectory)
+		return nil
+	})
+}
+
+// WithExecutor binds the agent's workspace executor at construction. The hub
+// session factory uses it to bind one session runtime's local executor to that
+// session's directory.
+func WithExecutor(active executor.Executor) AgentOption {
+	return newAgentOption("set workspace executor", func(a *Agent) error {
+		if active == nil {
+			return fmt.Errorf("executor cannot be nil")
+		}
+		a.spec.setExecutor(active)
 		return nil
 	})
 }

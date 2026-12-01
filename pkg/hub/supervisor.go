@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/tool"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // Lifecycle limits named by the master plan (§5.5) and the Phase 4 plan's
@@ -66,6 +69,20 @@ const (
 	roleController sessionRole = RoleWireController
 	roleViewer     sessionRole = RoleWireViewer
 )
+
+// currentState reports one runtime's lifecycle state.
+func (rt *Runtime) currentState() runtimeState {
+	rt.stateMu.Lock()
+	defer rt.stateMu.Unlock()
+	return rt.state
+}
+
+// setState records one runtime's lifecycle state.
+func (rt *Runtime) setState(state runtimeState) {
+	rt.stateMu.Lock()
+	rt.state = state
+	rt.stateMu.Unlock()
+}
 
 // supervisorConfig is what the supervisor needs to build session runtimes:
 // the application config, the hub database, the default work directory, and
@@ -146,7 +163,7 @@ func (s *supervisor) newHub() (*Hub, error) {
 // openDefaultRuntime builds and adopts the default runtime for the hub's
 // configured work directory.
 func (s *supervisor) openDefaultRuntime() (*Runtime, error) {
-	a, err := s.newAgent(s.cfg.WorkDir)
+	a, err := s.newAgent(s.cfg.WorkDir, wire.AttachParams{})
 	if err != nil {
 		return nil, err
 	}
@@ -162,21 +179,82 @@ func (s *supervisor) openDefaultRuntime() (*Runtime, error) {
 	return runtime, nil
 }
 
-// newRuntimeForAgent wraps a built agent in a runtime, binding persistence to
-// the database and canonical directory when both are present.
-func newRuntimeForAgent(a *agent.Agent, database *db.DB, directory string) (*Runtime, error) {
-	if database == nil || directory == "" {
-		return NewRuntime(a), nil
+// ErrMaxSessionsReached reports a runtime open refused because the hub already
+// holds MaxLiveRuntimes live runtimes. It is reported, never enforced by
+// evicting a session someone else is driving.
+var ErrMaxSessionsReached = errors.New(maxSessionsReason)
+
+// openRuntime returns the live runtime driving one conversation session, or
+// opens a new one bound to that row's directory. Opening a row that is already
+// live returns the existing runtime, so the MaxLiveRuntimes cap counts distinct
+// sessions rather than calls.
+func (s *supervisor) openRuntime(sessionID string, params wire.AttachParams) (*Runtime, error) {
+	if s.cfg.DB == nil {
+		return nil, errors.New("hub session runtime requires a hub database")
 	}
-	return NewRuntimeWithPersistence(a, database, directory)
+	if runtime := s.runtimeFor(sessionID); runtime != nil {
+		return runtime, nil
+	}
+	row, err := s.cfg.DB.GetConversationSession(sessionID, "")
+	if err != nil {
+		return nil, fmt.Errorf("resolve session %s: %w", sessionID, err)
+	}
+	if err := s.checkCapacity(); err != nil {
+		return nil, err
+	}
+	runtime, err := s.newRuntime(row, params)
+	if err != nil {
+		return nil, err
+	}
+	return runtime, nil
+}
+
+// newRuntime builds one directory-bound runtime for a conversation row: its
+// agent gets the row's session manager, local executor, and skill roots, and
+// the attach parameters apply to that agent only. The runtime is adopted and
+// registered under the row it was opened for.
+func (s *supervisor) newRuntime(row db.ConversationSession, params wire.AttachParams) (*Runtime, error) {
+	a, err := s.newAgent(row.Directory, params)
+	if err != nil {
+		return nil, err
+	}
+	runtime, err := NewRuntimeWithPersistence(a, s.cfg.DB, row.Directory)
+	if err != nil {
+		_ = a.Exit()
+		return nil, err
+	}
+	if err := s.adopt(runtime); err != nil {
+		_ = a.Exit()
+		return nil, err
+	}
+	// The runtime belongs to the row it was opened for from the start, even
+	// before its own coordinator exists.
+	s.indexRuntime(runtime, row.ID)
+	return runtime, nil
+}
+
+// checkCapacity reports ErrMaxSessionsReached when the hub already holds the
+// cap. Every registered runtime — live or detached — counts, because each one
+// holds a running agent.
+func (s *supervisor) checkCapacity() error {
+	s.mu.Lock()
+	count := len(s.ordered)
+	maximum := s.cfg.MaxLiveRuntimes
+	s.mu.Unlock()
+	if count >= maximum {
+		return fmt.Errorf("%w (%d sessions)", ErrMaxSessionsReached, maximum)
+	}
+	return nil
 }
 
 // newAgent constructs one session agent through the same options list the
 // Phase 3 daemon used for its pinned agent, bound to the session directory:
-// WithSessionDirectory gives the agent a directory-matched session manager, so
-// every pkg/session directory guard stays true by construction.
-func (s *supervisor) newAgent(directory string) (*agent.Agent, error) {
-	skills, err := s.discoverSkills()
+// WithSessionDirectory gives the agent a directory-matched session manager (so
+// every pkg/session directory guard holds by construction), the local executor
+// is bound to the same directory, and the attach parameters configure only this
+// agent.
+func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agent.Agent, error) {
+	skills, err := s.discoverSkills(directory)
 	if err != nil {
 		return nil, err
 	}
@@ -187,29 +265,122 @@ func (s *supervisor) newAgent(directory string) (*agent.Agent, error) {
 		Logger:    s.cfg.Logger,
 		Skills:    skills,
 	}
+	if params.SystemPrompt != "" {
+		cfg.SystemPrompt = params.SystemPrompt
+	}
 	if s.cfg.DB != nil {
 		cfg.DB = s.cfg.DB
 	}
 	if directory != "" {
 		cfg.SessionDirectory = directory
 	}
-	a := agent.NewAgent(agent.OptionsFromConfig(cfg)...)
+	options := agent.OptionsFromConfig(cfg)
+	if directory != "" {
+		options = append(options, agent.WithExecutor(executor.NewLocalExecutor(directory)))
+	}
+	a := agent.NewAgent(options...)
+	if params.AgentProfile != "" {
+		profile, err := s.agentProfile(directory, params.AgentProfile)
+		if err != nil {
+			_ = a.Exit()
+			return nil, err
+		}
+		if err := a.ApplyAgentProfile(profile); err != nil {
+			_ = a.Exit()
+			return nil, err
+		}
+	}
 	go a.Run()
 	return a, nil
 }
 
-// discoverSkills lists the hub-wide skill roots, matching the Phase 3 daemon's
-// discovery exactly.
-func (s *supervisor) discoverSkills() (tool.SkillInfos, error) {
-	skills, err := tool.DiscoverSkills(
+// agentProfile resolves one attach agent profile the way the CLI startup does:
+// the built-in "default", or a named profile discovered from the hub home and
+// the session directory's own .golemmus/agents.
+func (s *supervisor) agentProfile(directory, name string) (*agent.AgentProfile, error) {
+	if name == "default" {
+		return &agent.AgentProfile{Name: "default"}, nil
+	}
+	if directory == "" {
+		directory = s.cfg.WorkDir
+	}
+	for _, entry := range agent.DiscoverAgentProfiles(agent.DefaultAgentDirs(directory)...) {
+		if entry.Name != name {
+			continue
+		}
+		if entry.Err != nil {
+			return nil, entry.Err
+		}
+		return entry.Profile, nil
+	}
+	return nil, fmt.Errorf("agent profile %q not found", name)
+}
+
+// newRuntimeForAgent wraps a built agent in a runtime, binding persistence to
+// the database and canonical directory when both are present.
+func newRuntimeForAgent(a *agent.Agent, database *db.DB, directory string) (*Runtime, error) {
+	if database == nil || directory == "" {
+		return NewRuntime(a), nil
+	}
+	return NewRuntimeWithPersistence(a, database, directory)
+}
+
+// discoverSkills lists the skill roots for one session directory: the hub-wide
+// absolute roots plus that directory's own skills dir. A session's own skills
+// are directory-scoped by construction, and candidate paths are existence-
+// filtered first so a session without a skills dir is not a listing failure.
+func (s *supervisor) discoverSkills(directory string) (tool.SkillInfos, error) {
+	candidates := []string{
 		os.ExpandEnv("$HOME/.agents/skills"),
 		os.ExpandEnv("$HOME/.config/golemmus/skills"),
-		"skills",
-	)
+	}
+	if directory != "" {
+		candidates = append(candidates, filepath.Join(directory, "skills"))
+	}
+	existing := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			existing = append(existing, candidate)
+		}
+	}
+	skills, err := tool.DiscoverSkills(existing...)
 	if err != nil {
 		return nil, fmt.Errorf("error listing skills: %w", err)
 	}
 	return skills, nil
+}
+
+// database reports the hub's data-plane database: the supervisor's configured
+// one, or the default runtime's binding for a hub adopted from a single
+// persistence-bound runtime.
+func (s *supervisor) database() *db.DB {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.DB != nil {
+		return s.cfg.DB
+	}
+	if s.primary != nil {
+		return s.primary.Database
+	}
+	return nil
+}
+
+// listSessions tags stored conversation rows with the state of the runtime the
+// supervisor holds for them: a row nobody is driving reports closed.
+func (s *supervisor) listSessions(rows []db.ConversationSession) []wire.SessionRuntimeInfo {
+	infos := make([]wire.SessionRuntimeInfo, 0, len(rows))
+	for _, row := range rows {
+		info := wire.SessionRuntimeInfo{
+			SessionSummary: sessionSummaryOf(row),
+			State:          string(RuntimeStateClosed),
+		}
+		if runtime := s.runtimeFor(row.ID); runtime != nil {
+			info.Live = true
+			info.State = string(runtime.currentState())
+		}
+		infos = append(infos, info)
+	}
+	return infos
 }
 
 // adopt registers an existing runtime with the supervisor and starts its
@@ -231,6 +402,7 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 	}
 	s.ordered = append(s.ordered, runtime)
 	runtime.hub = s.hub
+	runtime.setState(RuntimeStateLive)
 	s.mu.Unlock()
 
 	events, unsubscribe := runtime.Agent.Subscribe()
