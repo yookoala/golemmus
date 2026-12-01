@@ -488,6 +488,17 @@ func (a *Agent) Commands() []CommandInfo {
 	return a.commands.Commands()
 }
 
+// HasTool reports whether one tool is present in the agent's tool registry.
+// It is a read-only probe for callers that assemble agents (the hub session
+// factory) and need to verify what a built agent can use.
+func (a *Agent) HasTool(name string) bool {
+	if a.tools == nil {
+		return false
+	}
+	_, ok := a.tools.Get(name)
+	return ok
+}
+
 // GetHistory returns a cloned snapshot of the conversation history.
 func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
 	messages := a.sess.Messages()

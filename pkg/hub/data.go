@@ -108,12 +108,47 @@ func (h *Hub) handleSessionsNewestAvailable(request wire.Request) (any, string) 
 }
 
 // dataDatabase resolves the hub's data-plane database for a request,
-// rejecting data RPCs on a hub without a persistence binding.
+// rejecting data RPCs on a hub without a persistence binding. The supervisor's
+// configured database is the hub's; a hub adopted from one persistence-bound
+// runtime reports that runtime's binding.
 func (h *Hub) dataDatabase(request wire.Request) (*db.DB, string) {
-	if h.rt.Database == nil {
+	database := h.sup.database()
+	if database == nil {
 		return nil, fmt.Sprintf("%s requires a hub with session persistence", request.Method)
 	}
-	return h.rt.Database, ""
+	return database, ""
+}
+
+// handleSessionsList reports the hub's conversation rows, each tagged with the
+// hub-side state of the runtime driving it: the session browser's listing.
+func (h *Hub) handleSessionsList(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	var params wire.SessionsListParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	listed, err := database.ListConversationSessions(params.Directory)
+	if err != nil {
+		return nil, fmt.Sprintf("sessions_list: %v", err)
+	}
+	return h.sup.listSessions(listed), ""
+}
+
+// handleSessionsDirectories reports every directory that holds conversation
+// sessions, newest first: the hub's directory-selector surface.
+func (h *Hub) handleSessionsDirectories(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	directories, err := database.ListConversationSessionDirectories()
+	if err != nil {
+		return nil, fmt.Sprintf("sessions_directories: %v", err)
+	}
+	return directories, ""
 }
 
 func promptRecordOf(prompt db.PromptHistory) wire.PromptRecord {

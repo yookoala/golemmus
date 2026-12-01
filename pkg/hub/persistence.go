@@ -435,6 +435,7 @@ func (rt *Runtime) notifySessionStatus(status wire.SessionStatus) {
 func (rt *Runtime) close() error {
 	var failure error
 	rt.closeOnce.Do(func() {
+		rt.setState(RuntimeStateClosed)
 		if rt.hub != nil {
 			rt.hub.sup.unindexRuntime(rt)
 		}

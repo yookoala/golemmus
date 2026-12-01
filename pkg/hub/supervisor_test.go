@@ -2,12 +2,16 @@ package hub
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
@@ -535,4 +539,314 @@ func collectFrames(t *testing.T, client *rawWireClient, quiet time.Duration) ([]
 			return events, gaps, responses
 		}
 	}
+}
+
+// createConversationRow seeds one blob-bearing conversation row in one
+// directory and returns it.
+func createConversationRow(t *testing.T, database *db.DB, directory, preview string) db.ConversationSession {
+	t.Helper()
+	transcriptData, err := json.Marshal(projector.New().Snapshot())
+	if err != nil {
+		t.Fatalf("encode empty transcript: %v", err)
+	}
+	row, err := database.CreateConversationSession(directory, db.SessionSnapshot{
+		History:    []byte(`[]`),
+		Transcript: transcriptData,
+		Preview:    preview,
+		Title:      preview,
+	})
+	if err != nil {
+		t.Fatalf("create conversation row in %s: %v", directory, err)
+	}
+	return row
+}
+
+// promptOfAgent returns the agent's composed system prompt from its installed
+// history: the skills block and any configured prompt live there.
+func promptOfAgent(t *testing.T, a *agent.Agent) string {
+	t.Helper()
+	history, err := a.GetHistory()
+	if err != nil || len(history) == 0 {
+		t.Fatalf("agent history unavailable: %v", err)
+	}
+	if len(history[0].Parts) == 0 {
+		t.Fatalf("agent system message has no content part")
+	}
+	text, ok := history[0].Parts[0].(llms.TextContent)
+	if !ok {
+		t.Fatalf("agent system message is not text content: %#v", history[0].Parts[0])
+	}
+	return text.Text
+}
+
+// TestDirectoryBoundRuntimeConstruction pins the factory contract: every
+// runtime it opens is bound to its conversation row's directory — session
+// manager, local executor, and skill discovery — and attach parameters apply
+// only to the runtime they built.
+func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
+	server := streamingMockServer(t, "factory answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	dirA := testSessionDirectory(t)
+	dirB := testSessionDirectory(t)
+
+	skillDir := filepath.Join(dirB, "skills", "bravo-skill")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir skill dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"),
+		[]byte("---\nname: bravo-skill\ndescription: A session-scoped skill\n---\nBravo instruction body\n"), 0o644); err != nil {
+		t.Fatalf("write skill: %v", err)
+	}
+
+	rowB := createConversationRow(t, database, dirB, "session in b")
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, dirA))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	// The default runtime is directory-bound to the hub's work directory.
+	if h.rt.Directory != dirA {
+		t.Fatalf("default runtime directory = %q, want %q", h.rt.Directory, dirA)
+	}
+	if scope := h.rt.Agent.SessionsScope(); scope != dirA {
+		t.Fatalf("default runtime sessions scope = %q, want the manager directory %q", scope, dirA)
+	}
+	if workDir := h.rt.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirA {
+		t.Fatalf("default runtime executor workdir = %q, want %q", workDir, dirA)
+	}
+
+	runtimeB, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{SystemPrompt: "b-only prompt"})
+	if err != nil {
+		t.Fatalf("open runtime for %s: %v", rowB.ID, err)
+	}
+	if runtimeB == h.rt {
+		t.Fatal("opening a second session reused the default runtime")
+	}
+	if runtimeB.Directory != dirB {
+		t.Fatalf("runtime B directory = %q, want %q", runtimeB.Directory, dirB)
+	}
+	if scope := runtimeB.Agent.SessionsScope(); scope != dirB {
+		t.Fatalf("runtime B sessions scope = %q, want the row directory %q", scope, dirB)
+	}
+	if workDir := runtimeB.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirB {
+		t.Fatalf("runtime B executor workdir = %q, want the row directory %q", workDir, dirB)
+	}
+	if registered := h.sup.runtimeFor(rowB.ID); registered != runtimeB {
+		t.Fatal("runtime B is not registered under its conversation row")
+	}
+	if count := h.sup.runtimeCount(); count != 2 {
+		t.Fatalf("supervisor runtime count = %d, want the default runtime plus runtime B", count)
+	}
+
+	// Skill discovery is directory-bound: dirB's skill reaches only B's agent.
+	if prompt := promptOfAgent(t, runtimeB.Agent); !strings.Contains(prompt, "bravo-skill") {
+		t.Fatalf("runtime B system prompt does not carry the skill of %s:\n%s", dirB, prompt)
+	}
+	if prompt := promptOfAgent(t, h.rt.Agent); strings.Contains(prompt, "bravo-skill") {
+		t.Fatalf("default runtime system prompt carries a skill of another directory:\n%s", prompt)
+	}
+	// Attach params apply only at factory construction.
+	if prompt := promptOfAgent(t, runtimeB.Agent); !strings.Contains(prompt, "b-only prompt") {
+		t.Fatalf("runtime B system prompt does not carry the attach system prompt:\n%s", prompt)
+	}
+	if prompt := promptOfAgent(t, h.rt.Agent); strings.Contains(prompt, "b-only prompt") {
+		t.Fatalf("the attach system prompt leaked into the default runtime:\n%s", prompt)
+	}
+	// The skill tools are registered on the built agent (registry probe).
+	if !runtimeB.Agent.HasTool("skill") || !runtimeB.Agent.HasTool("list_skills") {
+		t.Fatal("runtime B's tool registry does not carry the skill tools")
+	}
+
+	// An unknown agent profile is a factory failure, not a silent default.
+	rowD := createConversationRow(t, database, dirB, "session d")
+	if _, err := h.sup.openRuntime(rowD.ID, wire.AttachParams{AgentProfile: "no-such-profile"}); err == nil ||
+		!strings.Contains(err.Error(), "no-such-profile") {
+		t.Fatalf("open with an unknown agent profile = %v, want a profile-not-found failure", err)
+	}
+	if count := h.sup.runtimeCount(); count != 2 {
+		t.Fatalf("supervisor runtime count after a failed open = %d, want the failed runtime not to be kept", count)
+	}
+}
+
+// TestMaxLiveRuntimesRejection pins the cap: the default runtime counts, a
+// second open is allowed, and the third is a typed max_sessions_reached
+// rejection rather than an eviction.
+func TestMaxLiveRuntimesRejection(t *testing.T) {
+	server := streamingMockServer(t, "capacity answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	rowB := createConversationRow(t, database, directory, "session b")
+	rowC := createConversationRow(t, database, directory, "session c")
+
+	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.MaxLiveRuntimes = 2
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	if _, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{}); err != nil {
+		t.Fatalf("open runtime B: %v", err)
+	}
+	if _, err := h.sup.openRuntime(rowC.ID, wire.AttachParams{}); !errors.Is(err, ErrMaxSessionsReached) {
+		t.Fatalf("open runtime C = %v, want %s", err, maxSessionsReason)
+	}
+	if count := h.sup.runtimeCount(); count != 2 {
+		t.Fatalf("supervisor runtime count = %d after a rejected open, want the cap (2) to stay intact", count)
+	}
+	// Re-opening a session that is already live returns that runtime: the cap
+	// is about distinct sessions, not about calls.
+	again, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{})
+	if err != nil {
+		t.Fatalf("re-open runtime B: %v", err)
+	}
+	if again != h.sup.runtimeFor(rowB.ID) {
+		t.Fatal("re-opening a live session built a second runtime for the same row")
+	}
+}
+
+// TestSessionsListCarriesLiveState pins the hub-level listing: blob-free
+// summaries for every row, each one tagged with the live state the supervisor
+// holds for it, and scoped by directory.
+func TestSessionsListCarriesLiveState(t *testing.T) {
+	server := streamingMockServer(t, "listing answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	dirA := testSessionDirectory(t)
+	dirB := testSessionDirectory(t)
+	rowB := createConversationRow(t, database, dirB, "listing session b")
+	rowC := createConversationRow(t, database, dirA, "listing session c")
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, dirA))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	// A turn gives the default runtime its own row, and runtime B is opened
+	// without one being driven.
+	client := connectHub(t, h)
+	defer client.Close()
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{Content: "listing prompt", TurnID: "listing-turn"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	defaultID := h.SessionID()
+	if _, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{}); err != nil {
+		t.Fatalf("open runtime B: %v", err)
+	}
+
+	connSide, serverSide := net.Pipe()
+	go h.ServeConn(serverSide)
+	wireClient := newRawWireClient(connSide)
+	wireClient.startReader()
+	defer connSide.Close()
+
+	if err := wireClient.send(hubRequest("list-all", wire.MethodSessionsList, wire.SessionsListParams{})); err != nil {
+		t.Fatalf("sessions_list: %v", err)
+	}
+	listed := decodeResult(t, nextFrame(t, wireClient, 5*time.Second), wire.MethodSessionsList)
+	if len(listed) != 3 {
+		t.Fatalf("sessions_list returned %d rows, want the hub row plus rows %s and %s", len(listed), rowB.ID, rowC.ID)
+	}
+	byID := make(map[string]wire.SessionRuntimeInfo, len(listed))
+	for _, info := range listed {
+		byID[info.ID] = info
+	}
+	hubRow, ok := byID[defaultID]
+	if !ok {
+		t.Fatalf("sessions_list omits the hub conversation %s: %+v", defaultID, listed)
+	}
+	if hubRow.Directory != dirA || hubRow.Preview != "listing prompt" {
+		t.Fatalf("hub row summary = %+v, want its directory and prompt preview", hubRow)
+	}
+	if !hubRow.Live || hubRow.State != string(RuntimeStateLive) {
+		t.Fatalf("hub row state = %+v, want live", hubRow)
+	}
+	openedRow, ok := byID[rowB.ID]
+	if !ok {
+		t.Fatalf("sessions_list omits the opened row %s: %+v", rowB.ID, listed)
+	}
+	if openedRow.Directory != dirB || openedRow.Preview != "listing session b" {
+		t.Fatalf("opened row summary = %+v, want the stored directory and preview", openedRow)
+	}
+	if !openedRow.Live || openedRow.State != string(RuntimeStateLive) {
+		t.Fatalf("opened row state = %+v, want live", openedRow)
+	}
+	quietRow, ok := byID[rowC.ID]
+	if !ok {
+		t.Fatalf("sessions_list omits row %s: %+v", rowC.ID, listed)
+	}
+	if quietRow.Live || quietRow.State != string(RuntimeStateClosed) {
+		t.Fatalf("unopened row state = %+v, want closed", quietRow)
+	}
+
+	if err := wireClient.send(hubRequest("list-dir-b", wire.MethodSessionsList, wire.SessionsListParams{Directory: dirB})); err != nil {
+		t.Fatalf("scoped sessions_list: %v", err)
+	}
+	scoped := decodeResult(t, nextFrame(t, wireClient, 5*time.Second), wire.MethodSessionsList)
+	if len(scoped) != 1 || scoped[0].ID != rowB.ID {
+		t.Fatalf("scoped sessions_list = %+v, want only the row of %s", scoped, dirB)
+	}
+
+	if err := wireClient.send(hubRequest("list-dirs", wire.MethodSessionsDirectories, struct{}{})); err != nil {
+		t.Fatalf("sessions_directories: %v", err)
+	}
+	directories := decodeDirectories(t, nextFrame(t, wireClient, 5*time.Second))
+	if len(directories) != 2 || directories[0] != dirA || directories[1] != dirB {
+		t.Fatalf("sessions_directories = %v, want both session directories newest-first", directories)
+	}
+}
+
+// decodeResult decodes one successful RPC result into session runtime info.
+func decodeResult(t *testing.T, frame rawWireFrame, method string) []wire.SessionRuntimeInfo {
+	t.Helper()
+	if frame.ID == "" {
+		t.Fatalf("frame = %+v, want the %s response", frame, method)
+	}
+	if frame.Error != "" {
+		t.Fatalf("%s failed: %s", method, frame.Error)
+	}
+	var result []wire.SessionRuntimeInfo
+	if err := json.Unmarshal(frame.Result, &result); err != nil {
+		t.Fatalf("decode %s result: %v", method, err)
+	}
+	return result
+}
+
+// decodeDirectories decodes the sessions_directories result.
+func decodeDirectories(t *testing.T, frame rawWireFrame) []string {
+	t.Helper()
+	if frame.Error != "" {
+		t.Fatalf("sessions_directories failed: %s", frame.Error)
+	}
+	var result []string
+	if err := json.Unmarshal(frame.Result, &result); err != nil {
+		t.Fatalf("decode sessions_directories result: %v", err)
+	}
+	return result
 }

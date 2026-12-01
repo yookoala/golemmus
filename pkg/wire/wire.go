@@ -33,6 +33,8 @@ const (
 	MethodSettingsGet             = "settings_get"
 	MethodSettingsSet             = "settings_set"
 	MethodSessionsNewestAvailable = "sessions_newest_available"
+	MethodSessionsList            = "sessions_list"
+	MethodSessionsDirectories     = "sessions_directories"
 )
 
 // Notification method names (hub → client, no request id).
@@ -401,4 +403,29 @@ type NewestAvailableParams struct {
 type NewestAvailableResult struct {
 	Session   SessionSummary `json:"session"`
 	Available bool           `json:"available"`
+}
+
+// AttachParams are the session-scoped agent configuration a client asks the
+// hub to build one runtime with. They apply only when the hub constructs that
+// runtime's agent; an already live runtime keeps its own.
+type AttachParams struct {
+	SystemPrompt string `json:"system_prompt,omitempty"`
+	AgentProfile string `json:"agent_profile,omitempty"`
+}
+
+// SessionsListParams scopes sessions_list: a Directory limits the listing to
+// that conversation session directory, and the empty scope lists every
+// directory the hub holds rows in.
+type SessionsListParams struct {
+	Directory string `json:"directory,omitempty"`
+}
+
+// SessionRuntimeInfo is one conversation row plus the hub-side state of the
+// runtime driving it: State is "closed" (a row with no agent), "restoring",
+// "live", or "detached", and Live is true for every state that holds a running
+// agent. Row blobs (history, transcript) stay hub-side.
+type SessionRuntimeInfo struct {
+	SessionSummary
+	Live  bool   `json:"live"`
+	State string `json:"state"`
 }

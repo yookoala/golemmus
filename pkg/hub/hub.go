@@ -60,6 +60,11 @@ type Runtime struct {
 	closeOnce      sync.Once
 	restoreMu      sync.Mutex
 	restores       map[string]*session.SessionRestoreHandoff
+
+	// stateMu guards the lifecycle state (runtimeState) the supervisor drives:
+	// closed → restoring → live → detached → closed.
+	stateMu sync.Mutex
+	state   runtimeState
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -304,6 +309,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSettingsSet(request)
 	case wire.MethodSessionsNewestAvailable:
 		result, response.Error = h.handleSessionsNewestAvailable(request)
+	case wire.MethodSessionsList:
+		result, response.Error = h.handleSessionsList(request)
+	case wire.MethodSessionsDirectories:
+		result, response.Error = h.handleSessionsDirectories(request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
