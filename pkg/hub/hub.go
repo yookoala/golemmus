@@ -16,6 +16,16 @@
 // connection has already seen — a client re-subscribes from its own last
 // delivered sequence, and anything older than the reported oldest_seq is
 // covered by the durable transcript baseline.
+//
+// Attachment is per connection: every connection is attached to one runtime
+// (the hub's default until it attaches a session explicitly) and carries a
+// role on it — controller (implicit, which is the Phase 3 single-client
+// behavior, or an explicit sessions_attach claim) or viewer (sessions_view).
+// Only a controller may drive that runtime's agent; the role gate is applied
+// at dispatch. Role changes and lifecycle transitions (live, detached under
+// the detach grace, restoring, closed) are reported to the connections
+// attached to that runtime as session_state notifications, and the grace/cursor
+// bookkeeping a client needs to follow them stays client-side.
 package hub
 
 import (
@@ -65,6 +75,20 @@ type Runtime struct {
 	// closed → restoring → live → detached → closed.
 	stateMu sync.Mutex
 	state   runtimeState
+
+	// controller is the connection holding this runtime's explicit attach
+	// claim, and graceTimer is the pending detach-grace close; both are
+	// supervisor-owned and guarded by supervisor.mu. factoryBuilt marks a
+	// runtime the supervisor's own factory constructed — only those are
+	// grace-closed, so an adopted (hub.New) or primary runtime keeps the
+	// Phase 3 lifecycle. turnMu guards the in-flight main-turn id the grace
+	// drain waits on.
+	controller    *conn
+	graceTimer    *time.Timer
+	factoryBuilt  bool
+	turnMu        sync.Mutex
+	activeTurnID  string
+	agentExitOnce sync.Once
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -240,6 +264,7 @@ func (h *Hub) serveReader(rw io.ReadWriteCloser, reader *bufio.Reader) {
 		h.connMu.Lock()
 		delete(h.conns, c)
 		h.connMu.Unlock()
+		h.releaseConn(c)
 	}()
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -259,6 +284,11 @@ func (h *Hub) serveReader(rw io.ReadWriteCloser, reader *bufio.Reader) {
 
 func (h *Hub) handle(c *conn, request wire.Request) {
 	response := wire.Response{ID: request.ID}
+	if requiresSessionController(request.Method) && !c.currentRole().isController() {
+		response.Error = fmt.Sprintf("%s requires the session controller role", request.Method)
+		c.respond(response)
+		return
+	}
 	var result any
 	switch request.Method {
 	case wire.MethodPing:
@@ -313,6 +343,12 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsList(request)
 	case wire.MethodSessionsDirectories:
 		result, response.Error = h.handleSessionsDirectories(request)
+	case wire.MethodSessionsAttach:
+		result, response.Error = h.handleSessionsAttach(c, request)
+	case wire.MethodSessionsView:
+		result, response.Error = h.handleSessionsView(c, request)
+	case wire.MethodSessionsDetach:
+		result, response.Error = h.handleSessionsDetach(c, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
@@ -388,6 +424,28 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		c.respond(*response)
 		return
 	}
+	if params.SessionID != "" {
+		c.runtimeMu.Lock()
+		claim := c.claim
+		c.runtimeMu.Unlock()
+		target, ok := h.sup.runtimeForSubscribe(params.SessionID)
+		if !ok {
+			response.Error = fmt.Sprintf("events_subscribe: no live runtime for session %s", params.SessionID)
+			c.respond(*response)
+			return
+		}
+		if claim != nil && claim != target {
+			if detached := h.sup.releaseClaim(claim, c); detached {
+				h.sup.notifyRuntimeState(claim, "", "", string(RuntimeStateDetached))
+			}
+			c.runtimeMu.Lock()
+			c.claim = nil
+			c.runtimeMu.Unlock()
+		}
+		c.runtimeMu.Lock()
+		c.runtime = target
+		c.runtimeMu.Unlock()
+	}
 	c.attachMu.Lock()
 	defer c.attachMu.Unlock()
 	if !c.resumeAfterGap() {
@@ -421,13 +479,221 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 	}
 }
 
+// requiresSessionController classifies the dispatch table per the Phase 4
+// role gate: send, terminate, background_subagents, the sessions-scope
+// mutations, and the restore handshake all mutate (or claim) the attached
+// runtime's agent, so only that runtime's controller may call them. Everything
+// else — ping, events_subscribe, transcript_tail, commands_list,
+// sessions_view/detach/list/directories/newest_available, the hub-global data
+// RPCs, and shutdown — a viewer may use; sessions_attach resolves its own
+// busy/claim semantics in the handler.
+func requiresSessionController(method string) bool {
+	switch method {
+	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
+		wire.MethodSessionsScopeCycle, wire.MethodSessionsScopeSet,
+		wire.MethodPrepareRestore, wire.MethodRestoreCommit, wire.MethodRestoreReject:
+		return true
+	default:
+		return false
+	}
+}
+
+// handleSessionsAttach claims the controller role on one conversation session.
+// A live (or detached, or restoring) runtime answers with a live-join result
+// carrying the journal cursor; a closed row first gets a factory-built,
+// directory-bound runtime in restoring and a PrepareRestore-shaped handoff the
+// client completes through restore_commit/restore_reject. A session another
+// connection already controls reports the typed session_busy rejection.
+func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) {
+	var params wire.SessionsAttachParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SessionID == "" {
+		return nil, "sessions_attach requires a session id"
+	}
+
+	runtime, cold, busy, err := h.sup.attachSession(params.SessionID, params.AttachParams, c)
+	if err != nil {
+		return nil, err.Error()
+	}
+	if busy {
+		return nil, fmt.Sprintf("%s: session %s is already controlled by another connection", sessionBusyReason, params.SessionID)
+	}
+
+	c.runtimeMu.Lock()
+	oldRuntime, oldClaim, oldRole := c.runtime, c.claim, c.role
+	c.runtime, c.claim, c.role = runtime, runtime, roleController
+	c.runtimeMu.Unlock()
+	if oldClaim != nil && oldClaim != runtime {
+		if detached := h.sup.releaseClaim(oldClaim, c); detached {
+			h.sup.notifyRuntimeState(oldClaim, "", "", string(RuntimeStateDetached))
+		}
+	} else if oldRuntime != nil && oldRuntime != runtime && oldRole.isController() {
+		// The connection was this runtime's implicit (Phase 3) controller and
+		// moved on: the runtime detaches only when nobody else is left on it.
+		if detached := h.sup.releaseIdleRuntime(oldRuntime); detached {
+			h.sup.notifyRuntimeState(oldRuntime, "", "", string(RuntimeStateDetached))
+		}
+	}
+	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireController, string(runtime.currentState()))
+
+	if !cold {
+		return wire.SessionsAttachResult{
+			SessionID: params.SessionID,
+			Role:      RoleWireController,
+			AttachSeq: runtime.Journal.lastSeq(),
+			OldestSeq: runtime.Journal.oldest(),
+		}, ""
+	}
+
+	// Cold attach: the just-built runtime's own directory-matched sessions
+	// manager runs the restore lease, reusing the unchanged prepare/commit
+	// handoff protocol.
+	handoff, prepareErr := runtime.Agent.PrepareSessionRestore(params.SessionID)
+	if prepareErr != nil {
+		h.sup.clearClaim(runtime, c)
+		c.runtimeMu.Lock()
+		c.runtime, c.claim, c.role = nil, nil, roleNone
+		c.runtimeMu.Unlock()
+		h.sup.closeRuntimeNow(runtime)
+		return nil, fmt.Sprintf("sessions_attach: %v", prepareErr)
+	}
+	attachID := uuid.NewString()
+	runtime.registerRestore(attachID, handoff)
+	h.sup.indexAttach(attachID, runtime)
+	window, totalItems, windowErr := baselineWindow(handoff.Transcript())
+	if windowErr != nil {
+		runtime.rejectRestore(attachID, windowErr)
+		h.sup.unindexAttach(attachID)
+		h.sup.clearClaim(runtime, c)
+		c.runtimeMu.Lock()
+		c.runtime, c.claim, c.role = nil, nil, roleNone
+		c.runtimeMu.Unlock()
+		h.sup.closeRuntimeNow(runtime)
+		return nil, fmt.Sprintf("sessions_attach: baseline window: %v", windowErr)
+	}
+	summary := sessionSummaryOf(handoff.Session())
+	return wire.SessionsAttachResult{
+		SessionID:  params.SessionID,
+		Role:       RoleWireController,
+		AttachID:   attachID,
+		Session:    &summary,
+		Window:     &window,
+		TotalItems: totalItems,
+		AttachSeq:  runtime.Journal.lastSeq(),
+	}, ""
+}
+
+// handleSessionsView takes the read-only viewer role on one live runtime,
+// allowed while it is restoring too: a viewer streams the baseline events that
+// follow the commit. It never detaches anything: a controller claim the
+// connection held on another runtime is released (that runtime goes detached
+// under grace), matching the no-controller-leaks rule.
+func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
+	var params wire.SessionsSessionParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SessionID == "" {
+		return nil, "sessions_view requires a session id"
+	}
+	c.runtimeMu.Lock()
+	oldClaim := c.claim
+	c.runtimeMu.Unlock()
+	if oldClaim != nil && oldClaim != h.sup.runtimeFor(params.SessionID) {
+		if detached := h.sup.releaseClaim(oldClaim, c); detached {
+			h.sup.notifyRuntimeState(oldClaim, "", "", string(RuntimeStateDetached))
+		}
+		c.runtimeMu.Lock()
+		c.claim = nil
+		c.runtimeMu.Unlock()
+	}
+	runtime, ok := h.sup.viewSession(params.SessionID)
+	if !ok {
+		return nil, fmt.Sprintf("sessions_view: no live runtime for session %s; attach it first", params.SessionID)
+	}
+	c.runtimeMu.Lock()
+	c.runtime, c.role = runtime, roleViewer
+	c.runtimeMu.Unlock()
+	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, string(runtime.currentState()))
+	return wire.SessionsAttachResult{
+		SessionID: params.SessionID,
+		Role:      RoleWireViewer,
+		AttachSeq: runtime.Journal.lastSeq(),
+		OldestSeq: runtime.Journal.oldest(),
+	}, ""
+}
+
+// handleSessionsDetach ends a connection's controller claim on one runtime —
+// the runtime then runs under the detach grace with its lease renewed — or,
+// for a viewer, removes only that connection's own viewer role. The default
+// (implicit) controller of the runtime it is attached to detaches that runtime
+// like an explicit claim would.
+func (h *Hub) handleSessionsDetach(c *conn, request wire.Request) (any, string) {
+	var params wire.SessionsSessionParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SessionID == "" {
+		return nil, "sessions_detach requires a session id"
+	}
+	target := h.sup.runtimeFor(params.SessionID)
+	if target == nil {
+		return nil, fmt.Sprintf("sessions_detach: unknown session %s", params.SessionID)
+	}
+	c.runtimeMu.Lock()
+	attached, role := c.runtime, c.role
+	c.role = roleNone
+	c.runtimeMu.Unlock()
+	if attached != target {
+		c.runtimeMu.Lock()
+		c.role = role
+		c.runtimeMu.Unlock()
+		return nil, fmt.Sprintf("sessions_detach: connection is not attached to session %s", params.SessionID)
+	}
+	detached := h.sup.detachConnection(c, target, role)
+	if detached {
+		h.sup.notifyRuntimeState(target, params.SessionID, "", string(RuntimeStateDetached))
+	}
+	return map[string]bool{"accepted": true}, ""
+}
+
+// releaseConn reports a closed connection to the supervisor: an explicit claim
+// it held is released into the detach grace, and a runtime nobody else is
+// attached to detaches. It notifies the affected runtime's other connections.
+func (h *Hub) releaseConn(c *conn) {
+	c.runtimeMu.Lock()
+	runtime, role := c.runtime, c.role
+	c.runtime, c.claim, c.role = nil, nil, roleNone
+	c.runtimeMu.Unlock()
+	if runtime == nil {
+		return
+	}
+	if h.sup.connClosed(c, runtime, role) {
+		h.sup.notifyRuntimeState(runtime, "", "", string(RuntimeStateDetached))
+	}
+}
+
 // record fans this runtime's agent event stream into its canonical projector
 // and its journal, mirroring the TUI's event routing (session_update.go
-// agentEventMsg) for the main conversation.
+// agentEventMsg) for the main conversation. It also tracks the in-flight main
+// turn so the detach-grace drain knows what to wait for.
 func (rt *Runtime) record(events <-chan *agent.Event) {
 	for event := range events {
 		if event == nil {
 			return
+		}
+		if event.Kind == agent.EventKindTurn {
+			rt.turnMu.Lock()
+			if event.End {
+				if rt.activeTurnID == event.TurnID {
+					rt.activeTurnID = ""
+				}
+			} else if rt.activeTurnID == "" {
+				rt.activeTurnID = event.TurnID
+			}
+			rt.turnMu.Unlock()
 		}
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)

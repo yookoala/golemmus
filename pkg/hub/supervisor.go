@@ -66,9 +66,32 @@ const (
 type sessionRole string
 
 const (
+	// roleImplicit is an attached connection that never claimed a session
+	// explicitly: it is the controller of the runtime it attached, which is
+	// the Phase 3 single-client behavior. roleNone is what a detach leaves
+	// behind: no role on that runtime.
+	roleImplicit   sessionRole = ""
+	roleNone       sessionRole = "none"
 	roleController sessionRole = RoleWireController
 	roleViewer     sessionRole = RoleWireViewer
 )
+
+// isController reports whether a role may drive the runtime it is attached to.
+func (r sessionRole) isController() bool {
+	return r == roleController || r == roleImplicit
+}
+
+// exitAgent stops one runtime's agent (and therefore its whole subagent tree)
+// exactly once, whether the runtime was grace-closed, closed with the hub, or
+// exited by the daemon's shutdown path.
+func (rt *Runtime) exitAgent() error {
+	if rt == nil || rt.Agent == nil {
+		return nil
+	}
+	var failure error
+	rt.agentExitOnce.Do(func() { failure = rt.Agent.Exit() })
+	return failure
+}
 
 // currentState reports one runtime's lifecycle state.
 func (rt *Runtime) currentState() runtimeState {
@@ -110,6 +133,7 @@ type supervisor struct {
 	mu             sync.Mutex
 	runtimes       map[string]*Runtime
 	ordered        []*Runtime
+	adopted        []*Runtime
 	primary        *Runtime
 	attachRuntimes map[string]*Runtime
 	closed         bool
@@ -223,6 +247,9 @@ func (s *supervisor) newRuntime(row db.ConversationSession, params wire.AttachPa
 		_ = a.Exit()
 		return nil, err
 	}
+	// A factory-built runtime is a session runtime the supervisor may close on
+	// its own through detach grace; the hub's default runtime is not.
+	runtime.factoryBuilt = true
 	if err := s.adopt(runtime); err != nil {
 		_ = a.Exit()
 		return nil, err
@@ -401,6 +428,7 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 		s.primary = runtime
 	}
 	s.ordered = append(s.ordered, runtime)
+	s.adopted = append(s.adopted, runtime)
 	runtime.hub = s.hub
 	runtime.setState(RuntimeStateLive)
 	s.mu.Unlock()
@@ -521,15 +549,382 @@ func (s *supervisor) closeRuntimes() error {
 	return failure
 }
 
-// exitRuntimes cascades Agent.Exit() into every runtime's agent, which
-// terminates that agent's whole subagent tree.
+// exitRuntimes cascades Agent.Exit() into every runtime the supervisor ever
+// adopted, which terminates that agent's whole subagent tree. Runtimes the hub
+// closed on its own already exited their agents, and exitAgent is
+// once-guarded, so this is the daemon's final cascade, not a second shutdown.
 func (s *supervisor) exitRuntimes() error {
+	s.mu.Lock()
+	adopted := append([]*Runtime(nil), s.adopted...)
+	s.mu.Unlock()
 	var failure error
-	for _, runtime := range s.runtimesList() {
-		if runtime.Agent == nil {
-			continue
-		}
-		failure = errors.Join(failure, runtime.Agent.Exit())
+	for _, runtime := range adopted {
+		failure = errors.Join(failure, runtime.exitAgent())
 	}
 	return failure
+}
+
+// attachSession resolves one sessions_attach call. A session the supervisor
+// already runs is claimed for the connection: its pending detach grace is
+// cancelled and it returns to live (a restoring runtime keeps its state and
+// answers with a fresh cold-attach handshake). A stored closed row gets a new
+// directory-bound runtime in restoring. A session another connection already
+// controls reports busy: the hub never takes a session away from the client
+// driving it. The booleans are (cold attach, busy).
+func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c *conn) (*Runtime, bool, bool, error) {
+	if s.isClosed() {
+		return nil, false, false, errors.New("hub supervisor is closed")
+	}
+	s.mu.Lock()
+	runtime := s.runtimes[sessionID]
+	if runtime != nil {
+		claimed := runtime.controller != nil && runtime.controller != c
+		s.mu.Unlock()
+		if claimed || s.attachedControllers(runtime, c) > 0 {
+			// Some other connection is driving this session — as an explicit
+			// attach claim or as its implicit (Phase 3) controller.
+			return runtime, false, true, nil
+		}
+		s.mu.Lock()
+		if runtime.controller != nil && runtime.controller != c {
+			s.mu.Unlock()
+			return runtime, false, true, nil
+		}
+		runtime.controller = c
+		if runtime.graceTimer != nil {
+			runtime.graceTimer.Stop()
+			runtime.graceTimer = nil
+		}
+		cold := runtime.currentState() == RuntimeStateRestoring
+		if !cold {
+			runtime.setState(RuntimeStateLive)
+		}
+		s.mu.Unlock()
+		return runtime, cold, false, nil
+	}
+	s.mu.Unlock()
+
+	database := s.database()
+	if database == nil {
+		return nil, false, false, errors.New("hub session runtime requires a hub database")
+	}
+	row, rowErr := database.GetConversationSession(sessionID, "")
+	if rowErr != nil {
+		return nil, false, false, fmt.Errorf("resolve session %s: %w", sessionID, rowErr)
+	}
+	if err := s.checkCapacity(); err != nil {
+		return nil, false, false, err
+	}
+	runtime, err := s.newRuntime(row, params)
+	if err != nil {
+		return nil, false, false, err
+	}
+	s.mu.Lock()
+	if registered := s.runtimes[sessionID]; registered != nil && registered != runtime {
+		// A concurrent attach to the same row won the registry: this runtime
+		// never leased anything, so it closes clean and the caller reports
+		// the winner's session as busy.
+		s.mu.Unlock()
+		s.closeRuntimeNow(runtime)
+		return registered, false, true, nil
+	}
+	if runtime.controller != nil && runtime.controller != c {
+		s.mu.Unlock()
+		return runtime, false, true, nil
+	}
+	runtime.controller = c
+	runtime.setState(RuntimeStateRestoring)
+	s.mu.Unlock()
+	return runtime, true, false, nil
+}
+
+// viewSession resolves one sessions_view call: any registered runtime can be
+// watched, including a restoring one — a viewer streams the baseline events
+// that follow its commit.
+func (s *supervisor) viewSession(sessionID string) (*Runtime, bool) {
+	runtime := s.runtimeFor(sessionID)
+	if runtime == nil || runtime.currentState() == RuntimeStateClosed {
+		return nil, false
+	}
+	return runtime, true
+}
+
+// runtimeForSubscribe resolves the runtime an events_subscribe {session_id}
+// re-points its connection at.
+func (s *supervisor) runtimeForSubscribe(sessionID string) (*Runtime, bool) {
+	return s.viewSession(sessionID)
+}
+
+// releaseClaim ends c's explicit controller claim on one runtime and puts that
+// runtime under the detach grace. It returns true when the runtime detached.
+func (s *supervisor) releaseClaim(runtime *Runtime, c *conn) bool {
+	s.mu.Lock()
+	if runtime == nil || runtime.controller != c {
+		s.mu.Unlock()
+		return false
+	}
+	runtime.controller = nil
+	s.mu.Unlock()
+	return s.armGrace(runtime)
+}
+
+// detachConnection ends one connection's control of a runtime through
+// sessions_detach: the recorded controller — explicit claim or implicit
+// Phase 3 controller — releases it into the detach grace; a viewer's detach
+// changes nothing about the runtime, only that connection's role.
+func (s *supervisor) detachConnection(c *conn, runtime *Runtime, role sessionRole) bool {
+	if runtime == nil || s.isClosed() {
+		return false
+	}
+	s.mu.Lock()
+	if runtime.controller == c {
+		runtime.controller = nil
+		s.mu.Unlock()
+		return s.armGrace(runtime)
+	}
+	if role == roleViewer || (role == roleController && runtime.controller != nil) {
+		s.mu.Unlock()
+		return false
+	}
+	s.mu.Unlock()
+	return s.armGrace(runtime)
+}
+
+// connClosed reports a connection leaving the runtime it was attached to. An
+// explicit claim is released into the detach grace; an unclaimed runtime only
+// detaches once no connection remains attached to it, which is the shared-hub
+// case where the last client closed its transport. It returns true when the
+// runtime detached.
+func (s *supervisor) connClosed(c *conn, runtime *Runtime, role sessionRole) bool {
+	if runtime == nil || s.isClosed() {
+		return false
+	}
+	s.mu.Lock()
+	if runtime.controller == c {
+		runtime.controller = nil
+		s.mu.Unlock()
+		return s.armGrace(runtime)
+	}
+	claimed := runtime.controller != nil
+	s.mu.Unlock()
+	if role == roleViewer || claimed {
+		return false
+	}
+	if s.attachedConnCount(runtime) > 0 {
+		return false
+	}
+	return s.armGrace(runtime)
+}
+
+// armGrace moves one runtime to detached and schedules its grace-expiry close.
+// Only factory-built runtimes are grace-closed: the hub's default runtime (and
+// any runtime adopted through hub.New) keeps the Phase 3 lifecycle of living
+// until the hub itself closes.
+func (s *supervisor) armGrace(runtime *Runtime) bool {
+	if runtime == nil || s.isClosed() {
+		return false
+	}
+	runtime.setState(RuntimeStateDetached)
+	if !runtime.factoryBuilt {
+		return true
+	}
+	s.mu.Lock()
+	if runtime.graceTimer != nil {
+		runtime.graceTimer.Stop()
+	}
+	runtime.graceTimer = time.AfterFunc(s.cfg.DetachGrace, func() { s.expireGrace(runtime) })
+	s.mu.Unlock()
+	return true
+}
+
+// expireGrace closes one runtime whose detach grace ran out: its in-flight
+// turn gets GraceTurnDrain to finish, then the agent is terminated and the
+// runtime final-saves and releases its lease. A runtime someone is still
+// connected to, or that was re-claimed in the meantime, is left alone.
+func (s *supervisor) expireGrace(runtime *Runtime) {
+	if s.isClosed() {
+		return
+	}
+	if s.attachedConnCount(runtime) > 0 {
+		return
+	}
+	s.mu.Lock()
+	if runtime.controller != nil {
+		s.mu.Unlock()
+		return
+	}
+	runtime.graceTimer = nil
+	s.mu.Unlock()
+
+	sessionID := runtime.SessionID()
+	s.drainInFlightTurn(runtime)
+	if runtime.Agent != nil {
+		runtime.Agent.Terminate()
+	}
+	s.closeRuntimeNow(runtime)
+	s.notifySessionState(runtime, sessionID, "", string(RuntimeStateClosed))
+}
+
+// drainInFlightTurn waits out the runtime's in-flight main turn, bounded by
+// GraceTurnDrain: grace expiry terminates-with-save rather than truncating a
+// reply the client may re-attach to read.
+func (s *supervisor) drainInFlightTurn(runtime *Runtime) {
+	deadline := time.Now().Add(GraceTurnDrain)
+	for {
+		runtime.turnMu.Lock()
+		active := runtime.activeTurnID
+		runtime.turnMu.Unlock()
+		if active == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// closeRuntimeNow drops one runtime from the registry and shuts it down:
+// final save and lease release, then Agent.Exit() for its whole subagent tree.
+func (s *supervisor) closeRuntimeNow(runtime *Runtime) {
+	if runtime == nil {
+		return
+	}
+	s.mu.Lock()
+	kept := s.ordered[:0]
+	for _, registered := range s.ordered {
+		if registered != runtime {
+			kept = append(kept, registered)
+		}
+	}
+	s.ordered = kept
+	for attachID, owner := range s.attachRuntimes {
+		if owner == runtime {
+			delete(s.attachRuntimes, attachID)
+		}
+	}
+	s.mu.Unlock()
+	failure := runtime.close()
+	failure = errors.Join(failure, runtime.exitAgent())
+	if failure != nil && s.hub != nil {
+		s.hub.recordPersistenceError(failure)
+	}
+}
+
+// attachedConnCount counts the live connections currently attached to one
+// runtime.
+func (s *supervisor) attachedConnCount(runtime *Runtime) int {
+	if s.hub == nil || runtime == nil {
+		return 0
+	}
+	s.hub.connMu.Lock()
+	defer s.hub.connMu.Unlock()
+	count := 0
+	for c := range s.hub.conns {
+		if c.attachedRuntime() == runtime {
+			count++
+		}
+	}
+	return count
+}
+
+// notifyRuntimeState reports a runtime's lifecycle state (and, when a role
+// change caused it, the role) to every connection attached to that runtime.
+func (s *supervisor) notifyRuntimeState(runtime *Runtime, sessionID, role, state string) {
+	if runtime == nil {
+		return
+	}
+	if sessionID == "" {
+		sessionID = runtime.SessionID()
+	}
+	s.notifySessionState(runtime, sessionID, role, state)
+}
+
+// notifySessionState emits one session_state notification to the connections
+// attached to one runtime. The session id is supplied by the caller: a closed
+// runtime no longer has a coordinator to read it from.
+func (s *supervisor) notifySessionState(runtime *Runtime, sessionID, role, state string) {
+	if s.hub == nil || sessionID == "" {
+		return
+	}
+	params := wire.SessionStateParams{SessionID: sessionID, Role: role, State: state}
+	s.hub.connMu.Lock()
+	defer s.hub.connMu.Unlock()
+	for c := range s.hub.conns {
+		if c.attachedRuntime() == runtime {
+			c.notify(wire.NotifySessionState, params)
+		}
+	}
+}
+
+// isClosed reports whether the supervisor has been closed (hub shutdown).
+func (s *supervisor) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// releaseIdleRuntime detaches one runtime when nobody holds its claim and no
+// connection is left attached to it: the shape a controller leaves behind when
+// it moves on to another session.
+func (s *supervisor) releaseIdleRuntime(runtime *Runtime) bool {
+	if runtime == nil || s.isClosed() {
+		return false
+	}
+	s.mu.Lock()
+	claimed := runtime.controller != nil
+	s.mu.Unlock()
+	if claimed {
+		return false
+	}
+	if s.attachedConnCount(runtime) > 0 {
+		return false
+	}
+	return s.armGrace(runtime)
+}
+
+// clearClaim drops a connection's claim on one runtime without arming grace:
+// the runtime itself is being closed.
+func (s *supervisor) clearClaim(runtime *Runtime, c *conn) {
+	s.mu.Lock()
+	if runtime != nil && runtime.controller == c {
+		runtime.controller = nil
+	}
+	s.mu.Unlock()
+}
+
+// finishRestore returns a cold-attach runtime to live once its restore handoff
+// commits: the restoring state exists only to hold the pending handoff.
+func (s *supervisor) finishRestore(runtime *Runtime, c *conn) {
+	if runtime == nil {
+		return
+	}
+	s.mu.Lock()
+	if runtime.controller == c && runtime.currentState() == RuntimeStateRestoring {
+		runtime.setState(RuntimeStateLive)
+	}
+	s.mu.Unlock()
+	s.notifyRuntimeState(runtime, "", RoleWireController, string(runtime.currentState()))
+}
+
+// attachedControllers counts the connections other than except that are
+// attached to one runtime with a controller role — an explicit attach claim or
+// the implicit Phase 3 controller. A session somebody is driving is never
+// taken over by a new attach.
+func (s *supervisor) attachedControllers(runtime *Runtime, except *conn) int {
+	if s.hub == nil || runtime == nil {
+		return 0
+	}
+	s.hub.connMu.Lock()
+	defer s.hub.connMu.Unlock()
+	count := 0
+	for other := range s.hub.conns {
+		if other == except {
+			continue
+		}
+		if other.attachedRuntime() == runtime && other.currentRole().isController() {
+			count++
+		}
+	}
+	return count
 }

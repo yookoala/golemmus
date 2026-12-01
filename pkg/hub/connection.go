@@ -51,9 +51,16 @@ type conn struct {
 	// runtime is the session runtime this connection is attached to: its
 	// journal is the event stream, its agent the target of send/terminate. A
 	// connection that never attached a session follows the hub's default
-	// runtime, which is the Phase 3 single-session behavior.
+	// runtime, which is the Phase 3 single-session behavior. claim is the
+	// runtime this connection holds an explicit controller claim on through
+	// sessions_attach, and role is its role on the attached runtime: an
+	// attached connection with no explicit claim is the implicit controller
+	// (the Phase 3 behavior), sessions_view makes it a viewer, and a detached
+	// connection holds roleNone.
 	runtimeMu sync.Mutex
 	runtime   *Runtime
+	claim     *Runtime
+	role      sessionRole
 
 	// attachMu serializes an attach replay against live fan-out: handleSubscribe
 	// holds it while it queues the replay, so live frames cannot land ahead of
@@ -99,6 +106,16 @@ func (c *conn) attachedRuntime() *Runtime {
 		return c.runtime
 	}
 	return c.hub.defaultRuntime()
+}
+
+// currentRole reports this connection's role on its attached runtime: unset is
+// the implicit controller (Phase 3 parity), sessions_attach records the
+// explicit controller claim, sessions_view the read-only viewer, and a detach
+// leaves the connection with no role on that runtime.
+func (c *conn) currentRole() sessionRole {
+	c.runtimeMu.Lock()
+	defer c.runtimeMu.Unlock()
+	return c.role
 }
 
 // outboundFrame is one line the writer sends: a notification or a response.
@@ -290,7 +307,7 @@ func (c *conn) queueEvent(frame wire.EventFrame) bool {
 // the connection did hold; queueing it must not block the recorder, so it
 // happens off the fan-out goroutine.
 func (c *conn) reportGap(missingSeq uint64) {
-	oldest := c.hub.rt.Journal.oldest()
+	oldest := c.attachedRuntime().Journal.oldest()
 	if oldest == 0 || oldest > missingSeq {
 		oldest = missingSeq
 	}

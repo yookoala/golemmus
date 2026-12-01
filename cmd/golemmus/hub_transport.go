@@ -211,6 +211,11 @@ func dialHubWithBackoffOnce(address, token string) (*tui.RemoteAgentClient, erro
 // shut down gracefully (final save + lease release), waits out the child,
 // and SIGKILLs the whole hub process group if it overstays. For a --hub
 // connection only the client socket is closed; the hub is somebody else's.
+// Phase 4 makes that asymmetry explicit on the server side: closing a shared
+// hub connection detaches that connection's runtime (its agent and lease keep
+// running through the detach grace), so the daemon outlives its clients and the
+// next client picks the same session up. shutdown is still the only save-all
+// path, and only the autostarted child sends it.
 func (t *hubTransport) Close() error {
 	if t.child == nil {
 		if t.client != nil {

@@ -1,0 +1,547 @@
+package hub
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// slowStreamingMockServer streams its reply in delayed chunks so a test can act
+// on the hub while a turn is still running.
+func slowStreamingMockServer(t *testing.T, text string, chunks int, delay time.Duration) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		flusher, canFlush := writer.(http.Flusher)
+		if canFlush {
+			flusher.Flush()
+		}
+		per := (len(text) + chunks - 1) / chunks
+		for start := 0; start < len(text); start += per {
+			end := start + per
+			if end > len(text) {
+				end = len(text)
+			}
+			encoded, err := json.Marshal(map[string]any{
+				"choices": []any{map[string]any{"delta": map[string]any{"content": text[start:end]}}},
+			})
+			if err != nil {
+				t.Errorf("encode stream chunk: %v", err)
+				return
+			}
+			fmt.Fprintf(writer, "data: %s\n\n", encoded)
+			if canFlush {
+				flusher.Flush()
+			}
+			time.Sleep(delay)
+		}
+		fmt.Fprint(writer, "data: [DONE]\n\n")
+		if canFlush {
+			flusher.Flush()
+		}
+	}))
+}
+
+// dialRawHub opens a raw wire client on a hub-level hub connection. The client
+// is closed when the test ends, exercising the hub's transport-close path.
+func dialRawHub(t *testing.T, h *Hub) *rawWireClient {
+	t.Helper()
+	hubSide, clientSide := net.Pipe()
+	go h.ServeConn(hubSide)
+	client := newRawWireClient(clientSide)
+	client.startReader()
+	t.Cleanup(func() { clientSide.Close() })
+	return client
+}
+
+// rpcRoundTrip sends one request and returns its response frame, buffering any
+// event or status notifications that interleave with it.
+func rpcRoundTrip(t *testing.T, client *rawWireClient, id, method string, params any) rawWireFrame {
+	t.Helper()
+	if err := client.send(hubRequest(id, method, params)); err != nil {
+		t.Fatalf("%s send: %v", method, err)
+	}
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case frame, ok := <-client.frames:
+			if !ok {
+				t.Fatalf("%s response: the hub closed the stream", method)
+			}
+			if frame.ID == id {
+				return frame
+			}
+		case <-deadline:
+			t.Fatalf("%s: no response within the deadline", method)
+		}
+	}
+}
+
+// mustRPC fails when a call the connection is allowed to make reports an error.
+func mustRPC(t *testing.T, client *rawWireClient, id, method string, params any) rawWireFrame {
+	t.Helper()
+	frame := rpcRoundTrip(t, client, id, method, params)
+	if frame.Error != "" {
+		t.Fatalf("%s: unexpected error %q", method, frame.Error)
+	}
+	return frame
+}
+
+// waitForEventFrame waits on one client's event stream for a frame matching the
+// predicate, failing after the timeout.
+func waitForEventFrame(t *testing.T, client *rawWireClient, timeout time.Duration, description string, match func(wire.EventFrame) bool) wire.EventFrame {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case frame, ok := <-client.frames:
+			if !ok {
+				t.Fatalf("the hub closed the stream while waiting for %s", description)
+			}
+			if frame.ID != "" || frame.Method != wire.NotifyEvent {
+				continue
+			}
+			var event wire.EventFrame
+			if err := json.Unmarshal(frame.Params, &event); err != nil {
+				continue
+			}
+			if match(event) {
+				return event
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", description)
+		}
+	}
+}
+
+// sessionRuntimeInfo asks for one session's sessions_list entry through an
+// already-connected raw client.
+func sessionRuntimeInfo(t *testing.T, client *rawWireClient, callID, sessionID string) wire.SessionRuntimeInfo {
+	t.Helper()
+	frame := mustRPC(t, client, callID, wire.MethodSessionsList, wire.SessionsListParams{})
+	var infos []wire.SessionRuntimeInfo
+	if err := json.Unmarshal(frame.Result, &infos); err != nil {
+		t.Fatalf("decode sessions_list: %v", err)
+	}
+	for _, info := range infos {
+		if info.ID == sessionID {
+			return info
+		}
+	}
+	t.Fatalf("sessions_list omits session %s: %+v", sessionID, infos)
+	return wire.SessionRuntimeInfo{}
+}
+
+// decodeAttachResult decodes one sessions_attach result.
+func decodeAttachResult(t *testing.T, frame rawWireFrame) wire.SessionsAttachResult {
+	t.Helper()
+	var result wire.SessionsAttachResult
+	if err := json.Unmarshal(frame.Result, &result); err != nil {
+		t.Fatalf("decode sessions_attach result: %v", err)
+	}
+	return result
+}
+
+// TestControllerClaimAndViewerRejections walks the complete role gate over the
+// dispatch table: a second attach on a live session reports session_busy, a
+// viewer may use every viewer-allowed method and is refused every
+// controller-only method, and detach semantics hold for controllers and viewers
+// separately. It also pins the cold (closed-row) attach handshake shape.
+func TestControllerClaimAndViewerRejections(t *testing.T) {
+	server := streamingMockServer(t, "claim answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	// The Phase 3 implicit-controller path drives the default runtime's turn.
+	controller := dialRawHub(t, h)
+	mustRPC(t, controller, "c-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{})
+	mustRPC(t, controller, "c-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "claim prompt", TurnID: "claim-turn"},
+	})
+	waitForEventFrame(t, controller, 15*time.Second, "the claim turn's end event", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "claim-turn"
+	})
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("the claim turn did not persist a conversation row")
+	}
+
+	// A second connection cannot claim the live session out from under its
+	// controller: attach reports the typed busy reason.
+	second := dialRawHub(t, h)
+	if frame := rpcRoundTrip(t, second, "b-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}); frame.Error == "" ||
+		!strings.Contains(frame.Error, sessionBusyReason) {
+		t.Fatalf("attach on a live session = %q, want a %s rejection", frame.Error, sessionBusyReason)
+	}
+
+	// It may take the viewer role instead.
+	viewFrame := mustRPC(t, second, "b-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})
+	viewResult := decodeAttachResult(t, viewFrame)
+	if viewResult.Role != RoleWireViewer || viewResult.SessionID != sessionID {
+		t.Fatalf("sessions_view result = %+v, want the viewer role on session %s", viewResult, sessionID)
+	}
+
+	// Every controller-only method is refused with a role error (attach keeps
+	// its busy semantics rather than a role error).
+	controllerOnly := []struct {
+		method string
+		params any
+	}{
+		{wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "viewer send", TurnID: "viewer-turn"}}},
+		{wire.MethodTerminate, nil},
+		{wire.MethodBackgroundSubagents, nil},
+		{wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 1}},
+		{wire.MethodSessionsScopeSet, wire.ScopeSetParams{Scope: directory}},
+		{wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: sessionID}},
+		{wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: "gate-probe"}},
+		{wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: "gate-probe"}},
+	}
+	for i, probe := range controllerOnly {
+		frame := rpcRoundTrip(t, second, fmt.Sprintf("b-gate-%d", i), probe.method, probe.params)
+		if frame.Error == "" || !strings.Contains(frame.Error, "controller") {
+			t.Fatalf("%s from a viewer = %q, want a controller-role rejection", probe.method, frame.Error)
+		}
+	}
+	if frame := rpcRoundTrip(t, second, "b-attach-2", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}); frame.Error == "" ||
+		!strings.Contains(frame.Error, sessionBusyReason) {
+		t.Fatalf("attach from a viewer of the same session = %q, want %s", frame.Error, sessionBusyReason)
+	}
+
+	// Every viewer-allowed method succeeds, including the hub-global data RPCs.
+	viewerAllowed := []struct {
+		method string
+		params any
+	}{
+		{wire.MethodPing, nil},
+		{wire.MethodTranscriptTail, wire.TranscriptTailParams{Limit: 10}},
+		{wire.MethodCommandsList, nil},
+		{wire.MethodSessionsList, wire.SessionsListParams{Directory: directory}},
+		{wire.MethodSessionsDirectories, struct{}{}},
+		{wire.MethodSessionsNewestAvailable, wire.NewestAvailableParams{Directory: directory}},
+		{wire.MethodPromptHistoryRecord, wire.PromptHistoryRecordParams{Content: "viewer recorded prompt"}},
+		{wire.MethodPromptHistoryList, nil},
+		{wire.MethodSettingsGet, nil},
+		{wire.MethodSettingsSet, wire.SettingsSetParams{Key: "theme", Value: "dark"}},
+		{wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 1}},
+		{wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID}},
+	}
+	for i, probe := range viewerAllowed {
+		mustRPC(t, second, fmt.Sprintf("b-allowed-%d", i), probe.method, probe.params)
+	}
+	// A viewer's sessions_detach removes only its own viewer role: the runtime
+	// stays live for its controller.
+	mustRPC(t, second, "b-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
+	if frame := rpcRoundTrip(t, second, "b-after-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "still not controller", TurnID: "viewer-turn-2"},
+	}); frame.Error == "" || !strings.Contains(frame.Error, "controller") {
+		t.Fatalf("send after viewer detach = %q, want a controller-role rejection", frame.Error)
+	}
+	if info := sessionRuntimeInfo(t, second, "b-list-live", sessionID); !info.Live || info.State != string(RuntimeStateLive) {
+		t.Fatalf("session state after a viewer detach = %+v, want the runtime to stay live", info)
+	}
+
+	// The controller detaches: the runtime goes detached, then a re-attach
+	// within grace returns a live-join controller result.
+	mustRPC(t, controller, "c-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
+	waitFor(t, "the default runtime to report detached", func() bool {
+		runtime := h.sup.runtimeFor(sessionID)
+		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+	})
+	reattach := decodeAttachResult(t, mustRPC(t, controller, "c-reattach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}))
+	if reattach.Role != RoleWireController || reattach.SessionID != sessionID || reattach.AttachSeq == 0 {
+		t.Fatalf("live-join result = %+v, want the controller role with a journal cursor", reattach)
+	}
+	if runtime := h.sup.runtimeFor(sessionID); runtime == nil || runtime.currentState() != RuntimeStateLive {
+		t.Fatalf("re-attach did not return the runtime to live: %+v", runtime)
+	}
+
+	// A cold attach on a closed row opens a restoring runtime, holds the
+	// controller claim for its conn (busy for others, viewer allowed), and
+	// completes through the unchanged restore_commit protocol.
+	row := createConversationRow(t, database, directory, "cold attach row")
+	cold := dialRawHub(t, h)
+	coldResult := decodeAttachResult(t, mustRPC(t, cold, "cold-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
+	if coldResult.AttachID == "" || coldResult.Role != RoleWireController ||
+		coldResult.Session == nil || coldResult.Session.ID != row.ID {
+		t.Fatalf("cold attach result = %+v, want a PrepareRestore-shaped claim", coldResult)
+	}
+	if runtime := h.sup.runtimeFor(row.ID); runtime == nil || runtime.currentState() != RuntimeStateRestoring {
+		t.Fatalf("cold attach runtime state = %v, want restoring", runtime)
+	}
+	if frame := rpcRoundTrip(t, second, "cold-busy", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}); frame.Error == "" ||
+		!strings.Contains(frame.Error, sessionBusyReason) {
+		t.Fatalf("attach during restoring = %q, want %s", frame.Error, sessionBusyReason)
+	}
+	mustRPC(t, second, "cold-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: row.ID})
+	commit := mustRPC(t, cold, "cold-commit", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: coldResult.AttachID})
+	var commitResult wire.PrepareRestoreResult
+	if err := json.Unmarshal(commit.Result, &commitResult); err != nil {
+		t.Fatalf("decode restore_commit result: %v", err)
+	}
+	if commitResult.AttachID != coldResult.AttachID || commitResult.Session.ID != row.ID {
+		t.Fatalf("restore_commit result = %+v, want the cold attach's handoff %s", commitResult, coldResult.AttachID)
+	}
+	if info := sessionRuntimeInfo(t, second, "b-list-cold", row.ID); info.State != string(RuntimeStateLive) || !info.Live {
+		t.Fatalf("cold-attached session after commit = %+v, want live", info)
+	}
+}
+
+// TestDetachGraceKeepAliveAndReattach pins the grace lifecycle while a turn is
+// in flight: the controller detaches mid-turn, the turn completes and persists,
+// the lease keeps renewing, a viewer keeps streaming, and a re-attach within
+// grace returns the runtime to live with its agent still running.
+func TestDetachGraceKeepAliveAndReattach(t *testing.T) {
+	server := slowStreamingMockServer(t, "grace keepalive answer", 10, 120*time.Millisecond)
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.DetachGrace = 15 * time.Second
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	controller := dialRawHub(t, h)
+	viewer := dialRawHub(t, h)
+	mustRPC(t, viewer, "v-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
+	mustRPC(t, controller, "g-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "grace keepalive prompt", TurnID: "grace-turn"},
+	})
+	var sessionID string
+	waitFor(t, "the in-flight turn's conversation row", func() bool {
+		sessionID = h.SessionID()
+		return sessionID != ""
+	})
+	// The turn is still streaming (10 chunks at 120ms); take the viewer role
+	// and detach while it runs.
+	mustRPC(t, viewer, "v-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})
+	mustRPC(t, controller, "g-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
+	waitFor(t, "the detached state while the turn is in flight", func() bool {
+		runtime := h.sup.runtimeFor(sessionID)
+		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+	})
+
+	// The in-flight turn completes despite the detach, and the viewer keeps
+	// streaming it.
+	waitForEventFrame(t, viewer, 15*time.Second, "the detached runtime's turn-end frame", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "grace-turn"
+	})
+
+	// The completed turn was persisted, and the lease is still the hub's.
+	var row db.ConversationSession
+	waitFor(t, "the detached runtime's persisted turn", func() bool {
+		var loadErr error
+		row, loadErr = database.GetConversationSession(sessionID, "")
+		return loadErr == nil && strings.Contains(string(row.Transcript), "grace keepalive answer")
+	})
+	if row.LeaseToken == "" || row.LeaseExpiresAt == nil || !row.LeaseExpiresAt.After(time.Now()) {
+		t.Fatalf("detached session lease = %+v, want the hub lease renewed throughout grace", row)
+	}
+	if info := sessionRuntimeInfo(t, viewer, "v-list", sessionID); !info.Live || info.State != string(RuntimeStateDetached) {
+		t.Fatalf("sessions_list during grace = %+v, want detached-but-live", info)
+	}
+
+	// Re-attach within grace: same runtime, controller role, agent still
+	// running (a new turn streams through it).
+	rejoin := decodeAttachResult(t, mustRPC(t, controller, "g-rejoin", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}))
+	if rejoin.Role != RoleWireController || rejoin.AttachSeq == 0 {
+		t.Fatalf("re-attach result = %+v, want a live-join controller claim", rejoin)
+	}
+	if runtime := h.sup.runtimeFor(sessionID); runtime == nil || runtime.currentState() != RuntimeStateLive {
+		t.Fatal("re-attach did not restore the live state")
+	}
+	mustRPC(t, controller, "g-send-2", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "post rejoin prompt", TurnID: "grace-turn-2"},
+	})
+	waitForEventFrame(t, viewer, 15*time.Second, "the post-rejoin turn's end frame", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "grace-turn-2"
+	})
+}
+
+// TestGraceExpiryClosesRuntimeAndReleasesLease pins the expiry side with a
+// short injectable grace: nobody re-attaches, the runtime final-saves, releases
+// its lease, drops out of the registry, and the row becomes cleanly
+// resumable — no lease-skip window.
+func TestGraceExpiryClosesRuntimeAndReleasesLease(t *testing.T) {
+	server := streamingMockServer(t, "expiry answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.DetachGrace = 2 * time.Second
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	row := createConversationRow(t, database, directory, "expiry session row")
+	client := dialRawHub(t, h)
+	attached := decodeAttachResult(t, mustRPC(t, client, "x-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
+	mustRPC(t, client, "x-commit", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attached.AttachID})
+	mustRPC(t, client, "x-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
+	mustRPC(t, client, "x-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "expiry prompt", TurnID: "expiry-turn"},
+	})
+	waitForEventFrame(t, client, 15*time.Second, "the attached runtime's turn-end frame", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "expiry-turn"
+	})
+	waitFor(t, "the attached runtime's persisted turn and lease", func() bool {
+		current, loadErr := database.GetConversationSession(row.ID, "")
+		return loadErr == nil && strings.Contains(current.Preview, "expiry prompt") && current.LeaseToken != ""
+	})
+
+	mustRPC(t, client, "x-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: row.ID})
+	waitFor(t, "the attached runtime to report detached", func() bool {
+		runtime := h.sup.runtimeFor(row.ID)
+		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+	})
+	// Nobody re-attaches and the connection goes away: the grace timer expires.
+	client.conn.Close()
+
+	waitFor(t, "the grace-expired runtime to leave the registry", func() bool {
+		return h.sup.runtimeFor(row.ID) == nil
+	})
+	var closed db.ConversationSession
+	waitFor(t, "the grace-expired lease release", func() bool {
+		var loadErr error
+		closed, loadErr = database.GetConversationSession(row.ID, "")
+		return loadErr == nil && closed.LeaseToken == "" && closed.LeaseExpiresAt == nil
+	})
+	if !strings.Contains(closed.Preview, "expiry prompt") {
+		t.Fatalf("grace-expired row = %q, want the final save of the attached session", closed.Preview)
+	}
+
+	// The row is cleanly resumable: it is newest-available (no lease-skip), and
+	// a fresh cold attach opens a new restoring runtime over the same row.
+	probe := dialRawHub(t, h)
+	newest := mustRPC(t, probe, "p-newest", wire.MethodSessionsNewestAvailable, wire.NewestAvailableParams{Directory: directory})
+	var available wire.NewestAvailableResult
+	if err := json.Unmarshal(newest.Result, &available); err != nil {
+		t.Fatalf("decode sessions_newest_available: %v", err)
+	}
+	if !available.Available || available.Session.ID != row.ID {
+		t.Fatalf("post-grace resume pick = %+v, want row %s available without a lease-skip", available, row.ID)
+	}
+	reopened := decodeAttachResult(t, mustRPC(t, probe, "p-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
+	if reopened.AttachID == "" || reopened.Session == nil || reopened.Session.ID != row.ID {
+		t.Fatalf("post-grace attach = %+v, want a cold attach handoff over the same row", reopened)
+	}
+}
+
+// TestShutdownSavesAllRuntimes pins shutdown-all: the shutdown RPC final-saves
+// every runtime — including a detached, attached one — and releases every
+// lease.
+func TestShutdownSavesAllRuntimes(t *testing.T) {
+	server := streamingMockServer(t, "shutdown all answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	hookDone := make(chan struct{})
+	h.SetShutdownHook(func() {
+		h.Close()
+		select {
+		case <-hookDone:
+		default:
+			close(hookDone)
+		}
+	})
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	first := dialRawHub(t, h)
+	mustRPC(t, first, "s1-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{})
+	mustRPC(t, first, "s1-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "shutdown prompt one", TurnID: "shutdown-turn-1"},
+	})
+	waitForEventFrame(t, first, 15*time.Second, "the first runtime's turn-end frame", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "shutdown-turn-1"
+	})
+	firstID := h.SessionID()
+	if firstID == "" {
+		t.Fatal("the first runtime did not persist a conversation row")
+	}
+
+	secondRow := createConversationRow(t, database, directory, "shutdown second session")
+	second := dialRawHub(t, h)
+	attached := decodeAttachResult(t, mustRPC(t, second, "s2-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: secondRow.ID}))
+	mustRPC(t, second, "s2-commit", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attached.AttachID})
+	mustRPC(t, second, "s2-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
+	mustRPC(t, second, "s2-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "shutdown prompt two", TurnID: "shutdown-turn-2"},
+	})
+	waitForEventFrame(t, second, 15*time.Second, "the attached runtime's turn-end frame", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "shutdown-turn-2"
+	})
+	mustRPC(t, second, "s2-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: secondRow.ID})
+	waitFor(t, "the attached runtime to report detached before shutdown", func() bool {
+		runtime := h.sup.runtimeFor(secondRow.ID)
+		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+	})
+
+	mustRPC(t, first, "s-shutdown", wire.MethodShutdown, nil)
+	select {
+	case <-hookDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the shutdown hook did not run after the shutdown RPC")
+	}
+
+	for _, sessionID := range []string{firstID, secondRow.ID} {
+		var row db.ConversationSession
+		waitFor(t, "the shutdown final save of "+sessionID, func() bool {
+			var loadErr error
+			row, loadErr = database.GetConversationSession(sessionID, "")
+			return loadErr == nil && row.LeaseToken == "" && row.LeaseExpiresAt == nil
+		})
+		if !strings.Contains(row.Preview, "shutdown prompt") {
+			t.Fatalf("shutdown-saved row %s = %q, want the persisted prompt", sessionID, row.Preview)
+		}
+	}
+	if count := h.sup.runtimeCount(); count != 0 {
+		t.Fatalf("supervisor runtime count after shutdown = %d, want every runtime closed", count)
+	}
+}
