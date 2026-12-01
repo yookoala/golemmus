@@ -300,6 +300,9 @@ type DaemonOptions struct {
 	ConfigToken string
 	WorkDir     string
 	IdleTimeout time.Duration
+	// DetachGrace overrides how long an unattached session runtime stays
+	// alive holding its lease (zero: hub.DefaultDetachGrace).
+	DetachGrace time.Duration
 	Logger      *slog.Logger
 }
 
@@ -365,11 +368,12 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 	}
 
 	sup := newSupervisor(supervisorConfig{
-		Context:   ctx,
-		AppConfig: cfg,
-		DB:        database,
-		Logger:    logger,
-		WorkDir:   workDir,
+		Context:     ctx,
+		AppConfig:   cfg,
+		DB:          database,
+		Logger:      logger,
+		WorkDir:     workDir,
+		DetachGrace: opts.DetachGrace,
 	})
 	h, err := sup.newHub()
 	if err != nil {
