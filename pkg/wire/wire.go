@@ -38,6 +38,13 @@ const (
 	MethodSessionsAttach          = "sessions_attach"
 	MethodSessionsView            = "sessions_view"
 	MethodSessionsDetach          = "sessions_detach"
+	MethodExecutorsList           = "executors_list"
+	MethodExecutorsConnect        = "executors_connect"
+	MethodExecutorsCreate         = "executors_create"
+	MethodExecutorsDelete         = "executors_delete"
+	MethodExecutorsDirs           = "executors_dirs"
+	MethodExecutorsHints          = "executors_hints"
+	MethodExecutorSwitch          = "executor_switch"
 )
 
 // Notification method names (hub → client, no request id).
@@ -478,4 +485,135 @@ type SessionStateParams struct {
 	SessionID string `json:"session_id"`
 	Role      string `json:"role,omitempty"`
 	State     string `json:"state"`
+}
+
+// Executor RPC DTOs (Phase 5). The hub owns remote executor profiles, the
+// daemon-side SSH bootstrap, the registry of live executor connections, and
+// the per-session remote credentials; the executor connection RPCs
+// (executors_list/connect/create/delete/dirs/hints) work on hub-global
+// resources, while executor_switch is controller-only on the target runtime.
+
+// ExecutorSummary is one executor the hub currently holds connected. Ready is
+// true once the executor has an attached remote session and can be switched
+// onto a runtime.
+type ExecutorSummary struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	IsRemote bool   `json:"is_remote"`
+	Host     string `json:"host,omitempty"`
+	User     string `json:"user,omitempty"`
+	Nickname string `json:"nickname,omitempty"`
+	OS       string `json:"os,omitempty"`
+	Arch     string `json:"arch,omitempty"`
+	WorkDir  string `json:"work_dir,omitempty"`
+	Ready    bool   `json:"ready"`
+}
+
+// ExecutorProfileInfo is one saved remote executor profile.
+type ExecutorProfileInfo struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Host        string `json:"host"`
+	User        string `json:"user,omitempty"`
+	KeyFile     string `json:"key_file,omitempty"`
+	Nickname    string `json:"nickname,omitempty"`
+	LastWorkDir string `json:"last_work_dir,omitempty"`
+}
+
+// ExecutorHostHint is one host entry discovered from the daemon-side SSH
+// config, offered as autocomplete during executor setup.
+type ExecutorHostHint struct {
+	Alias        string `json:"alias,omitempty"`
+	HostName     string `json:"host_name,omitempty"`
+	User         string `json:"user,omitempty"`
+	IdentityFile string `json:"identity_file,omitempty"`
+}
+
+// ExecutorsListResult is the hub's executor overview: connected executors,
+// saved profiles, and host hints.
+type ExecutorsListResult struct {
+	Executors []ExecutorSummary     `json:"executors"`
+	Profiles  []ExecutorProfileInfo `json:"profiles"`
+	Hints     []ExecutorHostHint    `json:"host_hints,omitempty"`
+}
+
+// ExecutorsConnectParams names the saved profile to dial. SessionID names the
+// runtime the remote credential is keyed for; empty follows the connection's
+// attached runtime.
+type ExecutorsConnectParams struct {
+	ProfileID string `json:"profile_id"`
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// ExecutorsCreateParams carries the setup form: an existing profile or a new
+// host specification, the chosen remote work directory, and whether a missing
+// directory is created first. SessionID keys the generated credential like
+// executors_connect does.
+type ExecutorsCreateParams struct {
+	ProfileID       string `json:"profile_id,omitempty"`
+	Host            string `json:"host,omitempty"`
+	User            string `json:"user,omitempty"`
+	KeyFile         string `json:"key_file,omitempty"`
+	Nickname        string `json:"nickname,omitempty"`
+	WorkDir         string `json:"work_dir"`
+	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+}
+
+// ExecutorsOpResult is the outcome of executors_connect and executors_create.
+// NeedsWorkDir reports that no remote session credential exists yet for this
+// (profile, session) pair: the client continues through the work-directory
+// step and executors_create.
+type ExecutorsOpResult struct {
+	Executor     ExecutorSummary `json:"executor"`
+	NeedsWorkDir bool            `json:"needs_work_dir,omitempty"`
+}
+
+// ExecutorsDeleteParams names the profile to delete; deleting a profile also
+// closes its registry connection.
+type ExecutorsDeleteParams struct {
+	ProfileID string `json:"profile_id"`
+}
+
+// ExecutorsDirsParams browses one remote filesystem: an already-connected
+// executor id, or an ad-hoc host specification dialed just for the query,
+// plus the directory prefix.
+type ExecutorsDirsParams struct {
+	ExecutorID string `json:"executor_id,omitempty"`
+	Host       string `json:"host,omitempty"`
+	User       string `json:"user,omitempty"`
+	KeyFile    string `json:"key_file,omitempty"`
+	Nickname   string `json:"nickname,omitempty"`
+	Prefix     string `json:"prefix,omitempty"`
+}
+
+// ExecutorsDirsResult is one remote directory listing: the child directories
+// of Prefix and whether Prefix itself exists.
+type ExecutorsDirsResult struct {
+	Directories []string `json:"directories"`
+	ExactExists bool     `json:"exact_exists"`
+}
+
+// ExecutorsHintsParams filters the daemon-side SSH config autocomplete.
+type ExecutorsHintsParams struct {
+	Query string `json:"query,omitempty"`
+}
+
+// ExecutorsHintsResult carries the filtered host entries.
+type ExecutorsHintsResult struct {
+	Hints []ExecutorHostHint `json:"hints"`
+}
+
+// ExecutorSwitchParams names the executor to bind onto the target runtime: a
+// connected executor id, or "local" (or empty) for the local fallback.
+// SessionID names the target runtime; empty follows the connection.
+type ExecutorSwitchParams struct {
+	ExecutorID string `json:"executor_id,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+}
+
+// ExecutorSwitchResult is the target runtime's executor state after the
+// switch.
+type ExecutorSwitchResult struct {
+	State agent.ExecutorState `json:"state"`
 }
