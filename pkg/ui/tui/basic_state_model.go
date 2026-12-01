@@ -44,11 +44,13 @@ type BasicStateModel struct {
 	ModelSelector          component.ModelSelectorModel
 	SettingsPalette        component.SettingsPaletteModel
 	ExecutorsPopup         component.ExecutorsPopupModel
+	SessionBrowser         component.SessionBrowserModel
 	RemoteConnector        RemoteConnector
 	StopConfirmationUntil  time.Time
 	ModelSelectorVisible   bool
 	SettingsPaletteVisible bool
 	ExecutorsPopupVisible  bool
+	SessionBrowserVisible  bool
 	executorFlow           *executorFlowState
 	fallbackSessionKey     string
 	CommandsLoaded         bool
@@ -62,6 +64,7 @@ type BasicStateModel struct {
 const stopConfirmationWindow = 2 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
+const tuiSwitchCommand = agent.CommandName("switch")
 
 type BasicStateFocus int
 
@@ -73,6 +76,7 @@ const (
 	FocusModelSelector
 	FocusSettingsPalette
 	FocusExecutorsPopup
+	FocusSessionBrowser
 )
 
 var (
@@ -463,6 +467,13 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			p.Send(hubSessionStatusMsg(status))
 		})
 	}
+	if stateSetter, ok := client.(interface {
+		SetSessionStateHandler(func(wire.SessionStateParams))
+	}); ok {
+		stateSetter.SetSessionStateHandler(func(state wire.SessionStateParams) {
+			p.Send(hubSessionStateMsg(state))
+		})
+	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	var err error
@@ -570,6 +581,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		updated, cmd := m.openExecutorsPopup()
 		return updated, cmd
 	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok &&
+		strings.TrimSpace(submit.Value) == "/"+string(tuiSwitchCommand) {
+		m.InputBox.SetValue("")
+		m.PromptDraft = ""
+		m.resetPromptHistoryNavigation()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
+		updated, cmd := m.openSessionBrowser()
+		return updated, cmd
+	}
 	switch msg := msg.(type) {
 	case component.ExecutorsPopupCloseMsg:
 		return m.closeExecutorsPopup()
@@ -597,6 +618,18 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleExecutorSwitchResult(msg)
 	case executorWorkDirResultMsg:
 		return m.handleExecutorWorkDirResult(msg)
+	case component.SessionBrowserCloseMsg:
+		return m.closeSessionBrowser()
+	case component.SessionBrowserAttachMsg:
+		return m.attachBrowserRow(msg.Row, false)
+	case component.SessionBrowserViewMsg:
+		return m.attachBrowserRow(msg.Row, true)
+	case component.SessionBrowserRowsMsg, component.SessionBrowserStatusMsg, component.SessionBrowserBusyMsg:
+		return m.routeSessionBrowserMsg(msg)
+	case sessionBrowserAttachResultMsg:
+		return m.completeBrowserAttach(msg)
+	case transcriptPageMsg:
+		return m.applyTranscriptPage(msg)
 	}
 	if m.ExecutorsPopupVisible {
 		if _, ok := msg.(tea.KeyMsg); ok {
@@ -702,7 +735,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
 	case tea.MouseMsg:
-		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || msg.Action != tea.MouseActionPress {
+		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
 		tabBarVisible := len(m.VisibleSubagents()) > 0
@@ -742,6 +775,20 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.OutputBox, cmd = m.OutputBox.Update(msg)
 		return m, cmd
 	case tea.KeyMsg:
+		if msg.String() == "ctrl+g" {
+			if m.SessionBrowserVisible {
+				return m.closeSessionBrowser()
+			}
+			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible {
+				return m, nil
+			}
+			return m.openSessionBrowser()
+		}
+		if m.SessionBrowserVisible {
+			var cmd tea.Cmd
+			m.SessionBrowser, cmd = m.SessionBrowser.Update(msg)
+			return m, cmd
+		}
 		if msg.String() == "ctrl+b" && m.Receiving {
 			if bg, ok := m.Agent.(interface{ BackgroundSubagents() bool }); ok {
 				if bg.BackgroundSubagents() {
@@ -771,6 +818,17 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.cycleSessionsScope(-1)
 			case "]":
 				return m.cycleSessionsScope(1)
+			}
+		}
+		if !m.ModelSelectorVisible && m.tailPaging != nil {
+			// In-conversation transcript_tail paging; the model selector's
+			// session_manager scope cycle above keeps precedence, and a
+			// session without paging keeps plain typing.
+			switch msg.String() {
+			case "[":
+				return m.pageTranscript(-1)
+			case "]":
+				return m.pageTranscript(1)
 			}
 		}
 		if m.ModelSelectorVisible {
@@ -1359,6 +1417,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.ExecutorsPopupVisible {
 		view = overlayModal(view, m.ExecutorsPopup.View(), m.ViewWidth, m.ViewHeight)
+	}
+	if m.SessionBrowserVisible {
+		view = overlayModal(view, m.SessionBrowser.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
 }

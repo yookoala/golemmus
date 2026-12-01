@@ -2234,9 +2234,10 @@ func captureStderr(t *testing.T, run func()) string {
 
 const hubIgnoredFlagReason = "ignored: the hub daemon owns agent configuration"
 
-// TestHubTUIPathWarnsIgnoredAgentFlags pins the Phase-3 compromise warning:
-// on the socket-hub TUI path the agent-configuration flags are not
-// propagated, so each set flag must produce a stderr warning naming the flag.
+// TestHubTUIPathWarnsIgnoredAgentFlags pins the Phase-4 warning policy: on
+// the socket-hub TUI path --system-prompt and --agent travel to the hub as
+// AttachParams and stay silent, while the provider-proxy flags remain
+// daemon-owned and each set flag must produce a stderr warning naming the flag.
 func TestHubTUIPathWarnsIgnoredAgentFlags(t *testing.T) {
 	socketPath := hubPathWarningFixture(t)
 	previous := tuiHubAddress
@@ -2253,13 +2254,19 @@ func TestHubTUIPathWarnsIgnoredAgentFlags(t *testing.T) {
 		t.Error("hub-path run invoked the in-process runner, want the socket hub path")
 	}
 	for _, want := range []string{
-		"--system-prompt " + hubIgnoredFlagReason,
-		"--agent " + hubIgnoredFlagReason,
 		"--proxy " + hubIgnoredFlagReason,
 		"--proxy-api-key " + hubIgnoredFlagReason,
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("hub-path stderr missing warning %q (stderr=%s)", want, stderr)
+		}
+	}
+	for _, unwanted := range []string{
+		"--system-prompt " + hubIgnoredFlagReason,
+		"--agent " + hubIgnoredFlagReason,
+	} {
+		if strings.Contains(stderr, unwanted) {
+			t.Errorf("hub-path stderr warns %q although the flag is forwarded as an attach param (stderr=%s)", unwanted, stderr)
 		}
 	}
 }

@@ -72,6 +72,17 @@ type GlobalState struct {
 	// SessionError describes the latest session-level failure shown by views.
 	SessionError string
 
+	// SessionRole reports the hub role ("controller" or "viewer") this
+	// connection holds on the session it currently views; SessionState is
+	// the lifecycle state ("live", "detached", …) the hub's session_state
+	// notification most recently reported for it.
+	SessionRole  string
+	SessionState string
+
+	// tailPaging carries the `[`/`]` transcript_tail paging state of the
+	// session currently viewed (nil until an attach or restore seeds it).
+	tailPaging *tailPagingState
+
 	// LatestToken is the most recent nonempty streaming chunk for view status displays.
 	LatestToken string
 
