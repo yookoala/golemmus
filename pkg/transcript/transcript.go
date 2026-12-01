@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"sync"
 )
 
 type ItemID string
@@ -73,11 +74,18 @@ type Snapshot struct {
 	Items       []Item       `json:"items"`
 }
 
+// Transcript owns the canonical conversation record. stateMu serializes the
+// record itself (mutators take it for their whole read-modify-write,
+// Snapshot takes it for its copy); subscribersMu guards only the listener
+// registry so Subscribe/cancel churn is safe independently of who mutates.
+// Listeners are always invoked with neither lock held.
 type Transcript struct {
+	stateMu        sync.Mutex
 	turns          map[TurnID]Turn
 	generations    map[GenerationID]Generation
 	items          []Item
 	itemIndex      map[ItemID]int
+	subscribersMu  sync.Mutex
 	subscribers    map[uint64]func(Snapshot)
 	nextSubscriber uint64
 }
@@ -87,39 +95,106 @@ func New() *Transcript {
 		turns:       make(map[TurnID]Turn),
 		generations: make(map[GenerationID]Generation),
 		itemIndex:   make(map[ItemID]int),
+		subscribers: make(map[uint64]func(Snapshot)),
 	}
 }
 
 func (t *Transcript) Subscribe(listener func(Snapshot)) func() {
+	t.subscribersMu.Lock()
 	if t.subscribers == nil {
 		t.subscribers = make(map[uint64]func(Snapshot))
 	}
 	t.nextSubscriber++
 	id := t.nextSubscriber
 	t.subscribers[id] = listener
+	t.subscribersMu.Unlock()
 	listener(t.Snapshot())
-	return func() { delete(t.subscribers, id) }
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.subscribersMu.Lock()
+			delete(t.subscribers, id)
+			t.subscribersMu.Unlock()
+		})
+	}
 }
 
+// publishMutation fans the current record out to the listeners registered at
+// publish time. Both locks are released before any listener runs, so a
+// listener may read the transcript without deadlocking. The snapshot is built
+// only when there is someone to receive it: a hub recorder with no attached
+// listeners must stay cheap enough to drain the agent bus buffer (128 events)
+// under load, or the bus drops it.
 func (t *Transcript) publishMutation() {
+	t.subscribersMu.Lock()
+	listeners := make([]func(Snapshot), 0, len(t.subscribers))
 	for _, listener := range t.subscribers {
-		listener(t.Snapshot())
+		listeners = append(listeners, listener)
 	}
+	t.subscribersMu.Unlock()
+	if len(listeners) == 0 {
+		return
+	}
+	t.stateMu.Lock()
+	snapshot := t.snapshotLocked()
+	t.stateMu.Unlock()
+	for _, listener := range listeners {
+		listener(cloneSnapshot(snapshot))
+	}
+}
+
+// cloneSnapshot copies a snapshot deeply enough that a listener mutating its
+// copy (text, tool results) cannot change what any other observer sees.
+func cloneSnapshot(snapshot Snapshot) Snapshot {
+	clone := Snapshot{
+		Version:     snapshot.Version,
+		Turns:       make([]Turn, len(snapshot.Turns)),
+		Generations: make([]Generation, len(snapshot.Generations)),
+		Items:       make([]Item, len(snapshot.Items)),
+	}
+	copy(clone.Turns, snapshot.Turns)
+	copy(clone.Generations, snapshot.Generations)
+	for index, item := range snapshot.Items {
+		clone.Items[index] = cloneItem(item)
+	}
+	return clone
 }
 
 func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text, model, provider string) error {
-	if err := t.validateNewIDs(itemID, turnID); err != nil {
+	// The turn start and the user item publish separately (as they did before
+	// the record was locked): observers see the opened turn and then the
+	// message carried on it.
+	if err := t.mutate(func() error {
+		if err := t.validateNewIDs(itemID, turnID); err != nil {
+			return err
+		}
+		return t.startTurnLocked(turnID)
+	}); err != nil {
 		return err
 	}
-	if err := t.StartTurn(turnID); err != nil {
-		return err
+	return t.mutate(func() error {
+		t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider})
+		return nil
+	})
+}
+
+// mutate runs body under the record lock and, when it succeeded, publishes
+// the resulting state. Listeners run with no lock held.
+func (t *Transcript) mutate(body func() error) error {
+	t.stateMu.Lock()
+	err := body()
+	t.stateMu.Unlock()
+	if err == nil {
+		t.publishMutation()
 	}
-	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider})
-	t.publishMutation()
-	return nil
+	return err
 }
 
 func (t *Transcript) StartTurn(turnID TurnID) error {
+	return t.mutate(func() error { return t.startTurnLocked(turnID) })
+}
+
+func (t *Transcript) startTurnLocked(turnID TurnID) error {
 	if turnID == "" {
 		return errors.New("turn ID cannot be empty")
 	}
@@ -127,11 +202,14 @@ func (t *Transcript) StartTurn(turnID TurnID) error {
 		return fmt.Errorf("turn ID %q already exists", turnID)
 	}
 	t.turns[turnID] = Turn{ID: turnID, State: StateRunning}
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) StartGeneration(turnID TurnID, generationID GenerationID) error {
+	return t.mutate(func() error { return t.startGenerationLocked(turnID, generationID) })
+}
+
+func (t *Transcript) startGenerationLocked(turnID TurnID, generationID GenerationID) error {
 	turn, ok := t.turns[turnID]
 	if !ok || turn.State != StateRunning {
 		return fmt.Errorf("turn %q is not active", turnID)
@@ -148,11 +226,14 @@ func (t *Transcript) StartGeneration(turnID TurnID, generationID GenerationID) e
 		return fmt.Errorf("generation ID %q already exists", generationID)
 	}
 	t.generations[generationID] = Generation{ID: generationID, TurnID: turnID, State: StateRunning}
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) StartTextRun(itemID ItemID, turnID TurnID, generationID GenerationID, kind Kind) error {
+	return t.mutate(func() error { return t.startTextRunLocked(itemID, turnID, generationID, kind) })
+}
+
+func (t *Transcript) startTextRunLocked(itemID ItemID, turnID TurnID, generationID GenerationID, kind Kind) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
@@ -163,11 +244,14 @@ func (t *Transcript) StartTextRun(itemID ItemID, turnID TurnID, generationID Gen
 		return err
 	}
 	t.appendItem(Item{ID: itemID, TurnID: turnID, GenerationID: generationID, Kind: kind, State: StateStreaming})
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) AppendText(itemID ItemID, chunk string) error {
+	return t.mutate(func() error { return t.appendTextLocked(itemID, chunk) })
+}
+
+func (t *Transcript) appendTextLocked(itemID ItemID, chunk string) error {
 	index, ok := t.itemIndex[itemID]
 	if !ok {
 		return fmt.Errorf("item %q does not exist", itemID)
@@ -180,11 +264,16 @@ func (t *Transcript) AppendText(itemID ItemID, chunk string) error {
 		return fmt.Errorf("text item %q is not streaming", itemID)
 	}
 	item.Text += chunk
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) StartTool(itemID ItemID, turnID TurnID, generationID GenerationID, callID, name, arguments string, intents ...string) error {
+	return t.mutate(func() error {
+		return t.startToolLocked(itemID, turnID, generationID, callID, name, arguments, intents...)
+	})
+}
+
+func (t *Transcript) startToolLocked(itemID ItemID, turnID TurnID, generationID GenerationID, callID, name, arguments string, intents ...string) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
@@ -211,11 +300,14 @@ func (t *Transcript) StartTool(itemID ItemID, turnID TurnID, generationID Genera
 		State:        StateRunning,
 		Tool:         &ToolInvocation{CallID: callID, Name: name, Arguments: arguments, Intent: intent},
 	})
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) FinishTool(itemID ItemID, result, toolError string, outcome State) error {
+	return t.mutate(func() error { return t.finishToolLocked(itemID, result, toolError, outcome) })
+}
+
+func (t *Transcript) finishToolLocked(itemID ItemID, result, toolError string, outcome State) error {
 	index, ok := t.itemIndex[itemID]
 	if !ok {
 		return fmt.Errorf("item %q does not exist", itemID)
@@ -233,7 +325,6 @@ func (t *Transcript) FinishTool(itemID ItemID, result, toolError string, outcome
 	item.Tool.Result = result
 	item.Tool.Error = toolError
 	item.State = outcome
-	t.publishMutation()
 	return nil
 }
 
@@ -242,6 +333,10 @@ func (t *Transcript) AddNotice(itemID ItemID, turnID TurnID, text string) error 
 }
 
 func (t *Transcript) AddNoticeWithState(itemID ItemID, turnID TurnID, text string, state State) error {
+	return t.mutate(func() error { return t.addNoticeLocked(itemID, turnID, text, state) })
+}
+
+func (t *Transcript) addNoticeLocked(itemID ItemID, turnID TurnID, text string, state State) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
@@ -249,11 +344,14 @@ func (t *Transcript) AddNoticeWithState(itemID ItemID, turnID TurnID, text strin
 		return fmt.Errorf("state %q is not a terminal outcome", state)
 	}
 	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: state, Text: text})
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) FinishGeneration(turnID TurnID, generationID GenerationID, outcome State) error {
+	return t.mutate(func() error { return t.finishGenerationLocked(turnID, generationID, outcome) })
+}
+
+func (t *Transcript) finishGenerationLocked(turnID TurnID, generationID GenerationID, outcome State) error {
 	generation, ok := t.generations[generationID]
 	if !ok || generation.TurnID != turnID {
 		return fmt.Errorf("generation %q does not belong to turn %q", generationID, turnID)
@@ -272,11 +370,14 @@ func (t *Transcript) FinishGeneration(turnID TurnID, generationID GenerationID, 
 			item.State = outcome
 		}
 	}
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) FinishTurn(turnID TurnID, outcome State) error {
+	return t.mutate(func() error { return t.finishTurnLocked(turnID, outcome) })
+}
+
+func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 	turn, ok := t.turns[turnID]
 	if !ok || turn.State != StateRunning {
 		return fmt.Errorf("turn %q is not active", turnID)
@@ -306,11 +407,16 @@ func (t *Transcript) FinishTurn(turnID TurnID, outcome State) error {
 			}
 		}
 	}
-	t.publishMutation()
 	return nil
 }
 
 func (t *Transcript) Snapshot() Snapshot {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	return t.snapshotLocked()
+}
+
+func (t *Transcript) snapshotLocked() Snapshot {
 	snapshot := Snapshot{
 		Version:     SnapshotVersion,
 		Turns:       make([]Turn, 0, len(t.turns)),
@@ -490,6 +596,9 @@ func containsItemID(items []Item, itemID ItemID) bool {
 	return false
 }
 
+// validateNewIDs, validateNewItem, validateGeneration, and appendItem all
+// read or write the record directly: callers must hold stateMu (or, for
+// Restore, own the transcript exclusively before it is shared).
 func (t *Transcript) validateNewIDs(itemID ItemID, turnID TurnID) error {
 	if turnID == "" {
 		return errors.New("turn ID cannot be empty")

@@ -214,6 +214,100 @@ func TestRemoteClientDemultiplex(t *testing.T) {
 	}
 }
 
+// TestRemoteClientEventGapResubscribesOnce pins the client half of the
+// slow-consumer contract: an event_gap notification makes the client re-issue
+// events_subscribe from exactly the last delivered sequence, once; duplicate
+// frames the re-subscribe replays are dropped, and a second gap closes the
+// client with an error instead of resubscribing again.
+func TestRemoteClientEventGapResubscribesOnce(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	events, cancel := attachClient(t, fake, client)
+	defer cancel()
+
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 1, Kind: agent.EventKindTurn, Content: "one"})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 2, Kind: agent.EventKindTurn, Content: "two"})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 3, Kind: agent.EventKindTurn, Content: "three"})
+	for _, want := range []uint64{1, 2, 3} {
+		event := readEvent(t, events)
+		if event.Seq != want {
+			t.Fatalf("delivered event seq = %d, want %d", event.Seq, want)
+		}
+	}
+
+	fake.notify(wire.NotifyEventGap, wire.EventGapParams{FromSeq: 4, OldestSeq: 1})
+	request := fake.awaitRequest(t)
+	if request.Method != wire.MethodEventsSubscribe {
+		t.Fatalf("gap follow-up request = %q, want %q", request.Method, wire.MethodEventsSubscribe)
+	}
+	var params wire.EventsSubscribeParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		t.Fatalf("decode resubscribe params: %v", err)
+	}
+	if params.FromSeq != 3 {
+		t.Fatalf("resubscribe from_seq = %d, want the last delivered seq 3", params.FromSeq)
+	}
+	fake.respond(wire.Response{ID: request.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 3, OldestSeq: 1})})
+
+	// The replay the hub sends back starts at the gap: frame 3 was already
+	// delivered and must not reach the consumer twice.
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 3, Kind: agent.EventKindTurn, Content: "three"})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 4, Kind: agent.EventKindTurn, Content: "four"})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 5, Kind: agent.EventKindTurn, Content: "five"})
+	for _, want := range []uint64{4, 5} {
+		event := readEvent(t, events)
+		if event.Seq != want {
+			t.Fatalf("delivered event seq = %d, want %d (duplicates must be dropped)", event.Seq, want)
+		}
+	}
+	assertNoRequestWithin(t, fake, 500*time.Millisecond, "a second resubscribe")
+
+	// A second gap exhausts the single-retry budget: the client terminates.
+	fake.notify(wire.NotifyEventGap, wire.EventGapParams{FromSeq: 6, OldestSeq: 4})
+	assertNoRequestWithin(t, fake, 500*time.Millisecond, "a resubscribe after the retry budget")
+	if err := client.call(wire.MethodPing, struct{}{}, nil); err == nil {
+		t.Fatal("client still serves calls after the event_gap retry budget was exhausted")
+	}
+}
+
+// attachClient runs Subscribe, answers the hub-side attach request, and
+// returns the subscribed event channel.
+func attachClient(t *testing.T, fake *fakeHub, client *RemoteAgentClient) (<-chan *agent.Event, func()) {
+	t.Helper()
+	type subscription struct {
+		events <-chan *agent.Event
+		cancel func()
+	}
+	subscribed := make(chan subscription, 1)
+	go func() {
+		events, cancel := client.Subscribe()
+		subscribed <- subscription{events: events, cancel: cancel}
+	}()
+	request := fake.awaitRequest(t)
+	if request.Method != wire.MethodEventsSubscribe {
+		t.Fatalf("attach request = %q, want %q", request.Method, wire.MethodEventsSubscribe)
+	}
+	fake.respond(wire.Response{ID: request.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 0, OldestSeq: 0})})
+	select {
+	case sub := <-subscribed:
+		return sub.events, sub.cancel
+	case <-time.After(3 * time.Second):
+		t.Fatal("Subscribe did not complete after the attach response")
+	}
+	return nil, nil
+}
+
+func assertNoRequestWithin(t *testing.T, fake *fakeHub, window time.Duration, what string) {
+	t.Helper()
+	select {
+	case request := <-fake.requests:
+		t.Fatalf("%s was issued: %q", what, request.Method)
+	case <-time.After(window):
+	}
+}
+
 func readEvent(t *testing.T, subscriber <-chan *agent.Event) *agent.Event {
 	t.Helper()
 	select {

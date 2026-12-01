@@ -132,7 +132,7 @@ func (h *Hub) Close() {
 		}
 		h.connMu.Unlock()
 		for _, c := range conns {
-			c.closeSubscriptions()
+			c.beginClose()
 		}
 		h.restoreMu.Lock()
 		attachIDs := make([]string, 0, len(h.restores))
@@ -208,28 +208,16 @@ func (h *Hub) projectEventLocked(event *agent.Event) {
 	}
 }
 
-// conn is one client connection: a read loop dispatching requests to
-// per-request goroutines, with serialized frame writes shared with journal
-// notification delivery.
-type conn struct {
-	hub        *Hub
-	rw         io.ReadWriteCloser
-	writeMu    sync.Mutex
-	cancelMu   sync.Mutex
-	cancels    []func()
-	closedOnce sync.Once
-}
-
 // ServeConn reads newline-delimited wire requests until the stream ends and
 // closes the connection's subscriptions afterwards.
 func (h *Hub) ServeConn(rw io.ReadWriteCloser) {
-	c := &conn{hub: h, rw: rw}
+	c := newConn(h, rw)
 	h.connMu.Lock()
 	h.conns[c] = struct{}{}
 	h.connMu.Unlock()
 	defer func() {
 		_ = rw.Close()
-		c.closeSubscriptions()
+		c.beginClose()
 		h.connMu.Lock()
 		delete(h.conns, c)
 		h.connMu.Unlock()
@@ -339,10 +327,12 @@ func (h *Hub) handleSend(request wire.Request) (any, string) {
 	return map[string]bool{"accepted": true}, ""
 }
 
-// handleSubscribe attaches the connection to the journal. Replay frames are
-// written before any live frame: live subscribers are registered first, and
-// their emit serializes on the connection's write lock which the replay
-// loop holds, so ordering is preserved.
+// handleSubscribe attaches, or re-attaches, the connection to the journal.
+// The attach response and the replay frames are queued ahead of any live
+// frame: handleSubscribe holds the connection's attach lock while it queues
+// and the fan-out closure takes the same lock, so a live frame cannot overtake
+// the replay it belongs behind. A re-subscribe after an event_gap reopens the
+// connection's queue and cancels the pending gap close.
 func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Response) {
 	var params wire.EventsSubscribeParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -350,10 +340,15 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		c.respond(*response)
 		return
 	}
-	cancel, replayed, oldestSeq := h.rt.Journal.subscribe(params.FromSeq, func(frame wire.EventFrame) {
-		c.notify(wire.NotifyEvent, frame)
-	})
-	c.addCancel(cancel)
+	c.attachMu.Lock()
+	defer c.attachMu.Unlock()
+	if !c.resumeAfterGap() {
+		response.Error = "connection closed"
+		c.respond(*response)
+		return
+	}
+	cancel, replayed, oldestSeq := h.rt.Journal.subscribe(params.FromSeq, c.deliverEvent)
+	c.replaceSubscribeCancel(cancel)
 	attachSeq := params.FromSeq
 	if len(replayed) > 0 {
 		attachSeq = replayed[len(replayed)-1].Seq
@@ -367,19 +362,13 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		return
 	}
 	response.Result = result
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	encoded, err := json.Marshal(*response)
-	if err != nil {
-		return
-	}
-	_, _ = c.rw.Write(append(encoded, '\n'))
+	attachResponse := *response
+	queued := c.enqueue(outboundFrame{response: &attachResponse})
 	for _, frame := range replayed {
-		notification, err := json.Marshal(wire.Notification{Method: wire.NotifyEvent, Params: mustJSON(frame)})
-		if err != nil {
-			continue
+		if !queued {
+			break
 		}
-		_, _ = c.rw.Write(append(notification, '\n'))
+		queued = c.queueEvent(frame)
 	}
 }
 
@@ -389,42 +378,4 @@ func mustJSON(value any) json.RawMessage {
 		return json.RawMessage{}
 	}
 	return encoded
-}
-
-func (c *conn) respond(response wire.Response) {
-	encoded, err := json.Marshal(response)
-	if err != nil {
-		return
-	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_, _ = c.rw.Write(append(encoded, '\n'))
-}
-
-func (c *conn) notify(method string, params any) {
-	notification, err := json.Marshal(wire.Notification{Method: method, Params: mustJSON(params)})
-	if err != nil {
-		return
-	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_, _ = c.rw.Write(append(notification, '\n'))
-}
-
-func (c *conn) addCancel(cancel func()) {
-	c.cancelMu.Lock()
-	c.cancels = append(c.cancels, cancel)
-	c.cancelMu.Unlock()
-}
-
-func (c *conn) closeSubscriptions() {
-	c.closedOnce.Do(func() {
-		c.cancelMu.Lock()
-		cancels := c.cancels
-		c.cancels = nil
-		c.cancelMu.Unlock()
-		for _, cancel := range cancels {
-			cancel()
-		}
-	})
 }

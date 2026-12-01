@@ -33,6 +33,9 @@ type RemoteAgentClient struct {
 
 	eventMu       sync.Mutex
 	eventSubs     map[chan *agent.Event]struct{}
+	lastSeq       atomic.Uint64
+	gapMu         sync.Mutex
+	gapRetries    int
 	attachOnce    sync.Once
 	attachErr     error
 	statusMu      sync.Mutex
@@ -45,6 +48,12 @@ type remoteOutcome struct {
 	response wire.Response
 	err      error
 }
+
+// remoteGapRetryBudget is how many event_gap notifications this client will
+// answer with a re-subscribe before it gives up on the hub connection. It
+// mirrors hub.MaxConnectionGapReports: the hub closes the connection after the
+// same number of gaps.
+const remoteGapRetryBudget = 1
 
 // NewRemoteAgentClient starts reading hub frames from conn; the client owns
 // the connection and closes pending calls when the stream ends.
@@ -115,6 +124,15 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		if err := json.Unmarshal(params, &frame); err != nil {
 			return
 		}
+		if frame.Seq != 0 {
+			// An event_gap re-subscribe replays from the client's own last
+			// delivered sequence; anything at or below it has already reached
+			// the consumers.
+			if frame.Seq <= c.lastSeq.Load() {
+				return
+			}
+			c.lastSeq.Store(frame.Seq)
+		}
 		event := wire.EventOf(frame)
 		c.eventMu.Lock()
 		for subscriber := range c.eventSubs {
@@ -124,6 +142,12 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 			}
 		}
 		c.eventMu.Unlock()
+	case wire.NotifyEventGap:
+		var gap wire.EventGapParams
+		if err := json.Unmarshal(params, &gap); err != nil {
+			return
+		}
+		c.handleEventGap(gap)
 	case wire.NotifySessionStatus:
 		var status wire.SessionStatus
 		if err := json.Unmarshal(params, &status); err != nil {
@@ -136,6 +160,33 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 			handler(status)
 		}
 	}
+}
+
+// handleEventGap applies the client half of the slow-consumer contract: the
+// first gap re-issues events_subscribe from the last sequence this client
+// actually delivered (the durable baseline covers anything older than the
+// hub's oldest_seq), and the re-subscribe replays the dropped frames. A second
+// gap means the hub cannot keep up with this client: rather than render a hole
+// in the transcript, the client ends the session with an explicit error and
+// drops the stream so the hub releases its subscription.
+func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
+	c.gapMu.Lock()
+	if c.gapRetries >= remoteGapRetryBudget {
+		c.gapMu.Unlock()
+		c.terminate(fmt.Errorf("hub dropped event frames from sequence %d: event_gap retry budget exhausted", gap.FromSeq))
+		_ = c.conn.Close()
+		return
+	}
+	c.gapRetries++
+	c.gapMu.Unlock()
+	fromSeq := c.lastSeq.Load()
+	go func() {
+		var result wire.EventsSubscribeResult
+		if err := c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: fromSeq}, &result); err != nil {
+			c.terminate(fmt.Errorf("hub event resubscribe after event_gap failed: %w", err))
+			_ = c.conn.Close()
+		}
+	}()
 }
 
 func (c *RemoteAgentClient) terminate(err error) {
