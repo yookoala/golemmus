@@ -525,6 +525,27 @@ func validateSimParagraphLimits(minimum, maximum int) error {
 	return nil
 }
 
+// warnHubPathIgnoredAgentFlags prints one stderr warning per agent-
+// configuration flag set on the socket-hub TUI path: the hub daemon owns the
+// agent configuration, so --system-prompt, --agent, and the provider-proxy
+// flags have no effect on the hub-side agent until Phase 4 override RPCs
+// exist. Flags that are unset stay silent.
+func warnHubPathIgnoredAgentFlags(systemPrompt, proxyURL, proxyAPIKey string, agentName []string) {
+	const reason = "ignored: the hub daemon owns agent configuration"
+	if strings.TrimSpace(systemPrompt) != "" {
+		fmt.Fprintf(os.Stderr, "--system-prompt %s\n", reason)
+	}
+	if len(agentName) > 0 && strings.TrimSpace(agentName[0]) != "" {
+		fmt.Fprintf(os.Stderr, "--agent %s\n", reason)
+	}
+	if strings.TrimSpace(proxyURL) != "" {
+		fmt.Fprintf(os.Stderr, "--proxy %s\n", reason)
+	}
+	if strings.TrimSpace(proxyAPIKey) != "" {
+		fmt.Fprintf(os.Stderr, "--proxy-api-key %s\n", reason)
+	}
+}
+
 func runTUICommandWithRunner(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, modelName, modelProviderName string, runTUI func(string, tui.AgentClient, ...*db.DB) error) {
 	runTUICommandWithRunnerAndResume(firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, modelName, modelProviderName, runTUI, false)
 }
@@ -549,6 +570,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		}
 		return
 	}
+	warnHubPathIgnoredAgentFlags(systemPrompt, proxyURL, proxyAPIKey, agentName)
 	l := slog.Default()
 	cfg, err := loadAppConfigWithProxy(l, proxyURL, proxyAPIKey)
 	if err != nil {

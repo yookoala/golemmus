@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -2151,4 +2152,155 @@ func TestTwoSocketClientsShareHubEvents(t *testing.T) {
 	}
 	awaitTurnEnd(eventsA, "fan-b")
 	awaitTurnEnd(eventsB, "fan-b")
+}
+
+// hubPathWarningFixture starts a daemon-backed hub socket and configures HOME
+// so the TUI hub path can be exercised without a terminal: connect succeeds
+// and the headless TUI run exits with an error. It returns the socket path.
+func hubPathWarningFixture(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	server := mockStreamServer(t, "warning probe answer")
+	t.Cleanup(server.Close)
+	writeTestHubConfig(t, home, server.URL, "warning-token")
+	hubDataDir := filepath.Join(home, ".local", "share", "golemmus")
+	if err := os.MkdirAll(hubDataDir, 0755); err != nil {
+		t.Fatalf("create hub data directory: %v", err)
+	}
+	database, err := db.InitDB(filepath.Join(hubDataDir, "golemmus.db"))
+	if err != nil {
+		t.Fatalf("open hub database: %v", err)
+	}
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	a := agent.NewAgent(agent.OptionsFromConfig(agent.AgentConfig{
+		Context:          context.Background(),
+		ActorType:        agent.ActorTypeAgent,
+		AppConfig:        &config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test-model"}}},
+		DB:               database,
+		SessionDirectory: directory,
+	})...)
+	go a.Run()
+	runtime, err := hub.NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("hub runtime: %v", err)
+	}
+	h, err := hub.New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	daemon := hub.NewDaemon(h, "warning-token", 0)
+	socketPath := filepath.Join(t.TempDir(), "warning-hub.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go daemon.ServeListener(ctx, listener)
+	t.Cleanup(func() {
+		daemon.Close()
+		cancel()
+		if err := a.Exit(); err != nil {
+			t.Errorf("agent exit: %v", err)
+		}
+	})
+	return socketPath
+}
+
+// captureStderr reroutes os.Stderr through a pipe while run() executes and
+// returns everything written to it.
+func captureStderr(t *testing.T, run func()) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	previous := os.Stderr
+	os.Stderr = writer
+	collected := make(chan string, 1)
+	go func() {
+		var buffer bytes.Buffer
+		_, _ = io.Copy(&buffer, reader)
+		collected <- buffer.String()
+	}()
+	run()
+	_ = writer.Close()
+	os.Stderr = previous
+	return <-collected
+}
+
+const hubIgnoredFlagReason = "ignored: the hub daemon owns agent configuration"
+
+// TestHubTUIPathWarnsIgnoredAgentFlags pins the Phase-3 compromise warning:
+// on the socket-hub TUI path the agent-configuration flags are not
+// propagated, so each set flag must produce a stderr warning naming the flag.
+func TestHubTUIPathWarnsIgnoredAgentFlags(t *testing.T) {
+	socketPath := hubPathWarningFixture(t)
+	previous := tuiHubAddress
+	tuiHubAddress = socketPath
+	t.Cleanup(func() { tuiHubAddress = previous })
+
+	runnerCalled := false
+	stderr := captureStderr(t, func() {
+		runTUICommand("warn probe", "custom system prompt", false, 13, 5*time.Millisecond, 10, 20,
+			func(string, tui.AgentClient, ...*db.DB) error { runnerCalled = true; return nil },
+			false, "http://proxy.invalid", "proxy-key-value", "", "", "review-agent")
+	})
+	if runnerCalled {
+		t.Error("hub-path run invoked the in-process runner, want the socket hub path")
+	}
+	for _, want := range []string{
+		"--system-prompt " + hubIgnoredFlagReason,
+		"--agent " + hubIgnoredFlagReason,
+		"--proxy " + hubIgnoredFlagReason,
+		"--proxy-api-key " + hubIgnoredFlagReason,
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("hub-path stderr missing warning %q (stderr=%s)", want, stderr)
+		}
+	}
+}
+
+// TestHubTUIPathWithoutAgentFlagsStaysWarningFree pins the no-flag case: a
+// plain hub-path run must not emit agent-flag warnings.
+func TestHubTUIPathWithoutAgentFlagsStaysWarningFree(t *testing.T) {
+	socketPath := hubPathWarningFixture(t)
+	previous := tuiHubAddress
+	tuiHubAddress = socketPath
+	t.Cleanup(func() { tuiHubAddress = previous })
+
+	stderr := captureStderr(t, func() {
+		runTUICommand("plain probe", "", false, 13, 5*time.Millisecond, 10, 20,
+			func(string, tui.AgentClient, ...*db.DB) error { return nil },
+			false, "", "", "", "")
+	})
+	if strings.Contains(stderr, hubIgnoredFlagReason) {
+		t.Errorf("hub-path stderr carries an agent-flag warning without flags set (stderr=%s)", stderr)
+	}
+}
+
+// TestSimTUIPathIgnoresAgentFlagWarningsOnNonHubPath pins the other side:
+// the sim (non-hub) path keeps its old silent behavior even with the agent
+// flags set.
+func TestSimTUIPathNoAgentFlagWarnings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	runnerCalled := false
+	stderr := captureStderr(t, func() {
+		runTUICommand("simulation stream", "custom system prompt", true, 13, 5*time.Millisecond, 10, 20,
+			func(prompt string, client tui.AgentClient, databases ...*db.DB) error {
+				runnerCalled = true
+				return nil
+			},
+			false, "http://proxy.invalid", "proxy-key-value", "", "", "review-agent")
+	})
+	if !runnerCalled {
+		t.Fatal("sim path did not invoke the runner")
+	}
+	if strings.Contains(stderr, hubIgnoredFlagReason) {
+		t.Errorf("sim path stderr carries an agent-flag warning (stderr=%s)", stderr)
+	}
 }
