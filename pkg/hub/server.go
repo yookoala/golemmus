@@ -341,6 +341,25 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 	if err != nil {
 		return fmt.Errorf("open hub database: %w", err)
 	}
+	if sqlDB, sqlErr := database.DB.DB(); sqlErr == nil {
+		defer sqlDB.Close()
+	}
+	// The hub is the database owner on the TUI path, so periodic backups run
+	// here rather than in the client process.
+	backupPolicy := config.DefaultBackupPolicy()
+	if cfg != nil {
+		backupPolicy, err = cfg.BackupPolicy()
+		if err != nil {
+			return fmt.Errorf("invalid backup configuration: %w", err)
+		}
+	}
+	backupScheduler := db.StartBackupScheduler(database, db.BackupOptions{
+		Directory: filepath.Join(dataDir, "backups"),
+		Keep:      backupPolicy.Keep,
+	}, backupPolicy.Interval, func(backupErr error) {
+		logger.Warn("database backup failed", "error", backupErr)
+	})
+	defer backupScheduler.Stop()
 
 	workDir := opts.WorkDir
 	if workDir == "" {

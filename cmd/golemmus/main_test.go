@@ -7,26 +7,33 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/hub"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -773,6 +780,7 @@ func TestTUICommandFlags(t *testing.T) {
 		"system-prompt": {"", "string"},
 		"resume":        {"false", "bool"},
 		"agent":         {"", "string"},
+		"hub":           {"", "string"},
 		"proxy":         {"", "string"},
 		"proxy-api-key": {"", "string"},
 	}
@@ -1213,94 +1221,6 @@ func TestApplyStartupAgentLoadsProfileFromWorkingDirectory(t *testing.T) {
 	}
 }
 
-func TestResumeFallsBackFromNewestIneligibleSession(t *testing.T) {
-	for _, corruption := range []string{"history", "transcript", "aggregate_version", "history_version", "transcript_version", "live_lease"} {
-		t.Run(corruption, func(t *testing.T) {
-			directory := t.TempDir()
-			database, err := db.InitDB(filepath.Join(t.TempDir(), "sessions.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			sqlDB, err := database.DB.DB()
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = sqlDB.Close() })
-			client := agent.NewAgent()
-			client.InitializeHistory()
-			history, err := client.EncodeHistory()
-			if err != nil {
-				t.Fatal(err)
-			}
-			transcriptData, err := json.Marshal(tui.NewBasicStateModel().Conversation.Transcript.Snapshot())
-			if err != nil {
-				t.Fatal(err)
-			}
-			snapshot := db.SessionSnapshot{History: history, Transcript: transcriptData, Preview: "eligible"}
-			eligible, err := database.CreateConversationSession(directory, snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			newest, err := database.CreateConversationSession(directory, snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			changes := map[string]any{"updated_at": time.Now().Add(time.Minute)}
-			switch corruption {
-			case "history":
-				changes["history"] = []byte(`{"invalid":true}`)
-			case "transcript":
-				changes["transcript"] = []byte(`{"invalid":true}`)
-			case "aggregate_version":
-				changes["version"] = db.ConversationSessionVersion + 1
-			case "history_version":
-				var document map[string]any
-				if err := json.Unmarshal(history, &document); err != nil {
-					t.Fatal(err)
-				}
-				document["version"] = session.HistorySnapshotVersion + 1
-				changes["history"], err = json.Marshal(document)
-				if err != nil {
-					t.Fatal(err)
-				}
-			case "transcript_version":
-				var document map[string]any
-				if err := json.Unmarshal(transcriptData, &document); err != nil {
-					t.Fatal(err)
-				}
-				document["version"] = 2
-				changes["transcript"], err = json.Marshal(document)
-				if err != nil {
-					t.Fatal(err)
-				}
-			case "live_lease":
-				changes["lease_token"], changes["lease_expires_at"] = "live-owner", time.Now().Add(time.Hour)
-			}
-			if err := database.Model(&db.ConversationSession{}).Where("id = ?", newest.ID).UpdateColumns(changes).Error; err != nil {
-				t.Fatal(err)
-			}
-			other, err := database.CreateConversationSession(t.TempDir(), snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := database.Model(&db.ConversationSession{}).Where("id = ?", other.ID).UpdateColumn("updated_at", time.Now().Add(2*time.Minute)).Error; err != nil {
-				t.Fatal(err)
-			}
-			selected, err := newestResumableSession(database, directory)
-			if err != nil || selected == nil || selected.ID != eligible.ID {
-				t.Fatalf("resume selected %+v, %v; want eligible session %s", selected, err, eligible.ID)
-			}
-			if err := database.Model(&db.ConversationSession{}).Where("id = ?", eligible.ID).UpdateColumn("version", db.ConversationSessionVersion+1).Error; err != nil {
-				t.Fatal(err)
-			}
-			selected, err = newestResumableSession(database, directory)
-			if err != nil || selected != nil {
-				t.Fatalf("resume did not fall back to a fresh session: %+v, %v", selected, err)
-			}
-		})
-	}
-}
-
 func TestSessionMaintenanceUsesRetentionAndPreservesLiveLeases(t *testing.T) {
 	for _, test := range []struct {
 		name          string
@@ -1668,11 +1588,11 @@ func TestConnectCommandRequiresTerminal(t *testing.T) {
 	}
 }
 
-// TestStartEmbeddedHubServesRemoteClient exercises the production hub
-// bootstrap: db → agent → hub runtime → hub → net.Pipe → remote client.
-// The first send must create the hub-side session row, run the turn
-// through the pipe, and persist the exchange.
-func TestStartEmbeddedHubServesRemoteClient(t *testing.T) {
+// TestSocketHubServesRemoteClient exercises the production hub bootstrap of
+// Phase 3: db → agent → hub runtime → hub daemon → unix socket → remote
+// client with token auth. The first send must create the hub-side session
+// row, run the turn over the socket, and persist the exchange.
+func TestSocketHubServesRemoteClient(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(writer, "data: %s\n\ndata: [DONE]\n\n", `{"choices":[{"delta":{"content":"hub answer"},"finish_reason":"stop"}]}`)
@@ -1686,16 +1606,42 @@ func TestStartEmbeddedHubServesRemoteClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonical directory: %v", err)
 	}
-	a := agent.NewAgent(agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
-		"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test-model"},
-	}}))
+	a := agent.NewAgent(agent.OptionsFromConfig(agent.AgentConfig{
+		Context:          context.Background(),
+		ActorType:        agent.ActorTypeAgent,
+		AppConfig:        &config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test-model"}}},
+		DB:               database,
+		SessionDirectory: directory,
+	})...)
 	go a.Run()
-	h, client, err := startEmbeddedHub(slog.Default(), a, database, directory)
+	runtime, err := hub.NewRuntimeWithPersistence(a, database, directory)
 	if err != nil {
-		t.Fatalf("start embedded hub: %v", err)
+		t.Fatalf("hub runtime: %v", err)
 	}
-	events, cancel := client.Subscribe()
-	defer cancel()
+	h, err := hub.New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	daemon := hub.NewDaemon(h, "bootstrap-token", 0)
+	socketPath := filepath.Join(t.TempDir(), "hub.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- daemon.ServeListener(ctx, listener) }()
+
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("dial hub socket: %v", err)
+	}
+	client := tui.NewRemoteAgentClient(conn)
+	if err := client.Authenticate("bootstrap-token"); err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	events, cancelEvents := client.Subscribe()
+	defer cancelEvents()
 	if err := client.Send(&agent.Request{Content: "hello hub bootstrap", TurnID: "turn-bootstrap"}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -1736,7 +1682,16 @@ func TestStartEmbeddedHubServesRemoteClient(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Fatalf("client close: %v", err)
 	}
-	h.Close()
+	daemon.Close()
+	cancel()
+	select {
+	case serveErr := <-serveDone:
+		if serveErr != nil {
+			t.Fatalf("hub serve loop: %v", serveErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("hub serve loop did not return after daemon close")
+	}
 	if persistenceErr := h.PersistenceError(); persistenceErr != nil {
 		t.Fatalf("hub persistence error: %v", persistenceErr)
 	}
@@ -1747,4 +1702,339 @@ func TestStartEmbeddedHubServesRemoteClient(t *testing.T) {
 	if err := a.Exit(); err != nil {
 		t.Fatalf("agent exit: %v", err)
 	}
+}
+
+// --- Phase 3 hub transport tests -------------------------------------------------
+
+var (
+	golemmusBinaryOnce sync.Once
+	golemmusBinaryPath string
+	golemmusBinaryErr  error
+)
+
+// buildGolemmusBinary compiles the production main package once per test run
+// so autostart can spawn the real `golemmus hub` child process.
+func buildGolemmusBinary(t *testing.T) string {
+	t.Helper()
+	golemmusBinaryOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "golemmus-binary")
+		if err != nil {
+			golemmusBinaryErr = err
+			return
+		}
+		path := filepath.Join(dir, "golemmus")
+		golemmusBinaryErr = exec.Command("go", "build", "-o", path, ".").Run()
+		golemmusBinaryPath = path
+	})
+	if golemmusBinaryErr != nil {
+		t.Fatalf("build golemmus binary: %v", golemmusBinaryErr)
+	}
+	return golemmusBinaryPath
+}
+
+func writeTestHubConfig(t *testing.T, home, providerURL, hubToken string) {
+	t.Helper()
+	configDir := filepath.Join(home, ".config", "golemmus")
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		t.Fatalf("config dir: %v", err)
+	}
+	body := fmt.Sprintf("default_provider: test\nproviders:\n  test:\n    base_url: %s\n    api_key: dummy\n    model: test-model\n", providerURL)
+	if hubToken != "" {
+		body += fmt.Sprintf("hub:\n  token: %s\n", hubToken)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.yaml"), []byte(body), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+func mockStreamServer(t *testing.T, text string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(writer, "data: %s\n\ndata: [DONE]\n\n", `{"choices":[{"delta":{"content":"`+text+`"},"finish_reason":"stop"}]}`)
+	}))
+}
+
+func useGolemmusBinary(t *testing.T, path string) {
+	t.Helper()
+	previous := hubExecutablePath
+	hubExecutablePath = func() (string, error) { return path, nil }
+	t.Cleanup(func() { hubExecutablePath = previous })
+}
+
+// TestPrivateHubAutostartLifecycle pins the private-hub child: `golemmus
+// tui` autostart spawns exactly one hub child on an ephemeral socket with an
+// ephemeral token, the client health-checks it via ping, a scripted turn
+// persists through the child's database, and the graceful shutdown brings
+// the child down with the socket unlinked, the row saved, and the lease
+// released.
+func TestPrivateHubAutostartLifecycle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	server := mockStreamServer(t, "autostart answer")
+	defer server.Close()
+	writeTestHubConfig(t, home, server.URL, "")
+
+	binary := buildGolemmusBinary(t)
+	useGolemmusBinary(t, binary)
+
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	transport, err := startPrivateHub(context.Background(), slog.Default(), directory)
+	if err != nil {
+		t.Fatalf("start private hub: %v", err)
+	}
+	if transport.child == nil {
+		t.Fatal("autostart did not spawn a hub child")
+	}
+	if _, err := os.Stat(transport.socketPath); err != nil {
+		t.Fatalf("hub socket: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".local", "share", "golemmus", "hub", "token")); !os.IsNotExist(err) {
+		t.Fatalf("token file state = %v, want none: the autostart token is ephemeral", err)
+	}
+
+	events, cancelEvents := transport.client.Subscribe()
+	defer cancelEvents()
+	if err := transport.client.Send(&agent.Request{Content: "autostart prompt", TurnID: "turn-autostart"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	deadline := time.After(15 * time.Second)
+	var completed bool
+	for !completed {
+		select {
+		case event := <-events:
+			if event == nil {
+				t.Fatal("subscription closed before turn completion")
+			}
+			if event.Kind == agent.EventKindTurn && event.End {
+				completed = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the autostart hub turn")
+		}
+	}
+
+	if err := transport.Close(); err != nil {
+		t.Fatalf("transport close: %v", err)
+	}
+	if _, err := os.Stat(transport.socketPath); !os.IsNotExist(err) {
+		t.Fatal("hub socket left behind after the child exited")
+	}
+	hubDataDir := filepath.Join(home, ".local", "share", "golemmus")
+	if err := os.MkdirAll(hubDataDir, 0755); err != nil {
+		t.Fatalf("create hub data directory: %v", err)
+	}
+	database, err := db.InitDB(filepath.Join(hubDataDir, "golemmus.db"))
+	if err != nil {
+		t.Fatalf("open hub database: %v", err)
+	}
+	rows, err := database.ListConversationSessions(directory)
+	if err != nil {
+		t.Fatalf("list rows: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows in %s = %d, want exactly one hub-owned row", directory, len(rows))
+	}
+	row := rows[0]
+	if !strings.Contains(string(row.Transcript), "autostart prompt") || !strings.Contains(string(row.History), "autostart prompt") {
+		t.Fatalf("persisted row = %+v, want the autostart prompt in transcript and history", row)
+	}
+	if row.LeaseToken != "" {
+		t.Fatalf("row lease after shutdown = %q, want the lease released", row.LeaseToken)
+	}
+	if _, err := database.LeaseConversationSession(row.ID, directory, "outsider", 10*time.Second); err != nil {
+		t.Fatalf("outsider lease after hub shutdown: %v", err)
+	}
+	_ = database.ReleaseConversationSessionLease(row.ID, "outsider")
+}
+
+// TestPrivateHubCrashSurfacesCleanError kills the hub child mid-session: the
+// client must report the broken transport within its timeout and the TUI
+// shutdown path must return promptly instead of hanging on a dead child.
+func TestPrivateHubCrashSurfacesCleanError(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	server := mockStreamServer(t, "crash answer")
+	defer server.Close()
+	writeTestHubConfig(t, home, server.URL, "")
+
+	binary := buildGolemmusBinary(t)
+	useGolemmusBinary(t, binary)
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	transport, err := startPrivateHub(context.Background(), slog.Default(), directory)
+	if err != nil {
+		t.Fatalf("start private hub: %v", err)
+	}
+	if err := transport.socketFileState(); err != nil {
+		t.Fatalf("hub socket before kill: %v", err)
+	}
+	pid := transport.pid
+	if pid <= 0 {
+		t.Fatalf("hub child pid = %d, want a live child", pid)
+	}
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill hub process group: %v", err)
+	}
+
+	var pingErr error
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if pingErr = transport.client.Ping(); pingErr != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if pingErr == nil {
+		t.Fatal("hub client kept answering after the hub was killed")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- transport.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("transport close after hub crash: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("transport Close hung on the crashed hub child")
+	}
+}
+
+// TestResumeOverSocketPicksNewestAvailable pins the hub-side resume pick
+// over a real socket: an explicitly addressed hub (--hub) spawns no child,
+// sessions_newest_available skips the row a foreign token leases, the
+// restore handshake continues the older row, and an empty directory falls
+// back to a fresh start without an error.
+func TestResumeOverSocketPicksNewestAvailable(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	server := mockStreamServer(t, "resume answer")
+	defer server.Close()
+	writeTestHubConfig(t, home, server.URL, "resume-token")
+
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	hubDataDir := filepath.Join(home, ".local", "share", "golemmus")
+	if err := os.MkdirAll(hubDataDir, 0755); err != nil {
+		t.Fatalf("create hub data directory: %v", err)
+	}
+	database, err := db.InitDB(filepath.Join(hubDataDir, "golemmus.db"))
+	if err != nil {
+		t.Fatalf("open hub database: %v", err)
+	}
+	older := seedResumeRow(t, database, directory, "older resume row")
+	newest := seedResumeRow(t, database, directory, "newest resume row")
+	if _, err := database.LeaseConversationSession(newest.ID, directory, "outsider-token", time.Hour); err != nil {
+		t.Fatalf("lease newest row to outsider: %v", err)
+	}
+
+	a := agent.NewAgent(agent.OptionsFromConfig(agent.AgentConfig{
+		Context:          context.Background(),
+		ActorType:        agent.ActorTypeAgent,
+		AppConfig:        &config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test-model"}}},
+		DB:               database,
+		SessionDirectory: directory,
+	})...)
+	go a.Run()
+	runtime, err := hub.NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("hub runtime: %v", err)
+	}
+	h, err := hub.New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	daemon := hub.NewDaemon(h, "resume-token", 0)
+	socketPath := filepath.Join(t.TempDir(), "resume-hub.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go daemon.ServeListener(ctx, listener)
+	defer func() {
+		daemon.Close()
+		cancel()
+		if err := a.Exit(); err != nil {
+			t.Errorf("agent exit: %v", err)
+		}
+	}()
+
+	transport, err := connectHubTransport(ctx, slog.Default(), socketPath, directory)
+	if err != nil {
+		t.Fatalf("connect hub transport: %v", err)
+	}
+	defer transport.Close()
+	if transport.child != nil {
+		t.Fatal("--hub mode spawned a hub child, want none")
+	}
+	client := transport.client
+
+	summary, available, err := client.NewestAvailableSession(directory)
+	if err != nil {
+		t.Fatalf("sessions_newest_available: %v", err)
+	}
+	if !available || summary.ID != older.ID {
+		t.Fatalf("newest available = %+v available=%v, want the older row %q (newest %q is outsider-leased)", summary, available, older.ID, newest.ID)
+	}
+	if _, err := client.PrepareRestoreAndCommit(summary.ID); err != nil {
+		t.Fatalf("restore handshake: %v", err)
+	}
+	tail, err := client.TranscriptTail(50, "")
+	if err != nil {
+		t.Fatalf("transcript_tail after resume: %v", err)
+	}
+	var sawRestored bool
+	for _, item := range tail.Window.Items {
+		if strings.Contains(item.Text, "older resume row") {
+			sawRestored = true
+		}
+	}
+	if !sawRestored {
+		t.Fatalf("resumed transcript = %+v, want the older row's item", tail.Window.Items)
+	}
+
+	freshDir, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("fresh directory: %v", err)
+	}
+	if resumed := resumeSessionOverHub(slog.Default(), client, freshDir); resumed {
+		t.Fatal("resume over an empty directory reported a restored session, want the fresh fallback")
+	}
+}
+
+func seedResumeRow(t *testing.T, database *db.DB, directory, text string) db.ConversationSession {
+	t.Helper()
+	history, err := session.EncodeHistory([]llms.MessageContent{
+		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: text}}},
+	}, 0)
+	if err != nil {
+		t.Fatalf("encode seed history: %v", err)
+	}
+	snapshot := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns:   []transcript.Turn{{ID: transcript.TurnID("seed-turn-" + text), State: transcript.StateSucceeded}},
+		Items: []transcript.Item{{
+			ID: transcript.ItemID("seed-item-" + text), TurnID: transcript.TurnID("seed-turn-" + text),
+			Kind: transcript.KindNotice, Text: text, State: transcript.StateSucceeded,
+		}},
+	}
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("encode seed transcript: %v", err)
+	}
+	row, err := database.CreateConversationSession(directory, db.SessionSnapshot{
+		History: history, Transcript: data, Preview: text,
+	})
+	if err != nil {
+		t.Fatalf("seed row %q: %v", text, err)
+	}
+	return row
 }

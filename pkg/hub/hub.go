@@ -299,6 +299,16 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleRestoreReject(request)
 	case wire.MethodTranscriptTail:
 		result, response.Error = h.handleTranscriptTail(request)
+	case wire.MethodPromptHistoryList:
+		result, response.Error = h.handlePromptHistoryList(request)
+	case wire.MethodPromptHistoryRecord:
+		result, response.Error = h.handlePromptHistoryRecord(request)
+	case wire.MethodSettingsGet:
+		result, response.Error = h.handleSettingsGet(request)
+	case wire.MethodSettingsSet:
+		result, response.Error = h.handleSettingsSet(request)
+	case wire.MethodSessionsNewestAvailable:
+		result, response.Error = h.handleSessionsNewestAvailable(request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook

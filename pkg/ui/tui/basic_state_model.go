@@ -153,6 +153,15 @@ func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicSt
 	return newBasicStateModelWithConversation(database, component.NewConversationModel(), initMsg)
 }
 
+// NewBasicStateModelWithData builds a hub-mode model: no direct database,
+// with prompt history and settings traffic going through the DataClient
+// seam.
+func NewBasicStateModelWithData(data DataClient, initialMessage ...string) BasicStateModel {
+	m := NewBasicStateModelWithDB(nil, initialMessage...)
+	m.GlobalState.Data = data
+	return m
+}
+
 func newBasicStateModelWithConversation(database *db.DB, conversation *component.ConversationModel, initMsg string) BasicStateModel {
 	if conversation == nil {
 		conversation = component.NewConversationModel()
@@ -286,8 +295,8 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
 	m.refreshSettingsPalette()
-	if m.Database != nil {
-		return *m, loadTUISettings(m.Database)
+	if data := m.dataClient(); data != nil {
+		return *m, loadTUISettings(data)
 	}
 	return *m, nil
 }
@@ -346,8 +355,8 @@ func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
 		return *m, nil
 	}
 	m.refreshSettingsPalette()
-	if m.Database != nil {
-		command = tea.Batch(command, saveTUISetting(m.Database, key, value))
+	if data := m.dataClient(); data != nil {
+		command = tea.Batch(command, saveTUISetting(data, key, value))
 	}
 	return *m, command
 }
@@ -409,12 +418,24 @@ func runBasicStateModel(m BasicStateModel) error {
 	return err
 }
 
-// RunWithHub runs the TUI against an embedded hub client. The hub owns
-// session persistence, so no client-side coordinator is created: m.Session
-// stays nil and the heartbeat/persistence ticks no-op. When the client
-// carries a restored baseline (prepare_restore/restore_commit ran before
-// startup), the conversation view starts from that snapshot.
-func RunWithHub(initialMessage string, client AgentClient) error {
+// RunWithHub runs the TUI against a hub client. The hub owns session
+// persistence, so no client-side coordinator is created: m.Session stays
+// nil and the heartbeat/persistence ticks no-op. DataClient call sites are
+// wired automatically: when the client itself implements DataClient (the
+// RemoteAgentClient case) prompt history and settings traffic goes through
+// it; an explicit data client takes precedence. When the client carries a
+// restored baseline (prepare_restore/restore_commit ran before startup), the
+// conversation view starts from that snapshot.
+func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) error {
+	seam := DataClient(nil)
+	if len(data) > 0 {
+		seam = data[0]
+	}
+	if seam == nil {
+		if candidate, ok := client.(DataClient); ok {
+			seam = candidate
+		}
+	}
 	var conversation *component.ConversationModel
 	initialTitle := ""
 	if restorer, ok := client.(interface {
@@ -429,6 +450,7 @@ func RunWithHub(initialMessage string, client AgentClient) error {
 		}
 	}
 	m := newBasicStateModelWithConversation(nil, conversation, "")
+	m.GlobalState.Data = seam
 	m.setInitialSessionTitle(initialTitle)
 	m.OutputBox.Title = m.SessionTitle
 	m.Agent = client
@@ -1373,16 +1395,22 @@ func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	}
 }
 
-func loadPromptHistory(database *db.DB, version uint64) tea.Cmd {
+func loadPromptHistory(data DataClient, version uint64) tea.Cmd {
+	if data == nil {
+		return nil
+	}
 	return func() tea.Msg {
-		prompts, err := database.ListPrompts()
+		prompts, err := data.ListPrompts()
 		return promptHistoryLoadMsg{prompts: prompts, version: version, err: err}
 	}
 }
 
-func recordPrompt(database *db.DB, content string) tea.Cmd {
+func recordPrompt(data DataClient, content string) tea.Cmd {
+	if data == nil {
+		return nil
+	}
 	return func() tea.Msg {
-		prompt, err := database.RecordPromptEntry(content)
+		prompt, err := data.RecordPromptEntry(content)
 		return promptHistoryRecordMsg{prompt: prompt, err: err}
 	}
 }

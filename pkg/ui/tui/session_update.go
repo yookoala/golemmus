@@ -147,13 +147,14 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 	g.normalizeExecutorState()
 	runtime := g.ensureRuntime()
 	var commands []tea.Cmd
-	if g.Database != nil && !runtime.historyLoadStarted {
+	data := g.dataClient()
+	if data != nil && !runtime.historyLoadStarted {
 		runtime.historyLoadStarted = true
-		commands = append(commands, loadPromptHistory(g.Database, g.PromptHistoryVersion))
+		commands = append(commands, loadPromptHistory(data, g.PromptHistoryVersion))
 	}
-	if g.Database != nil && !runtime.settingsLoadStarted {
+	if data != nil && !runtime.settingsLoadStarted {
 		runtime.settingsLoadStarted = true
-		commands = append(commands, loadTUISettings(g.Database))
+		commands = append(commands, loadTUISettings(data))
 	}
 	if g.Agent != nil && !runtime.subscriptionStarted {
 		runtime.events, runtime.cancelSubscription = g.Agent.Subscribe()
@@ -339,8 +340,8 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		g.clearSessionErrorIfRecoverable()
 		g.LatestToken = ""
 		effect.Command = sendAgentRequest(g.Agent, &agent.Request{Content: prompt, TurnID: turnID})
-		if g.Database != nil {
-			effect.Command = tea.Batch(effect.Command, recordPrompt(g.Database, content))
+		if data := g.dataClient(); data != nil {
+			effect.Command = tea.Batch(effect.Command, recordPrompt(data, content))
 		}
 	case tuiSettingsLoadMsg:
 		effect.Handled = true
@@ -620,9 +621,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			} else {
 				effect.Command = tea.DisableMouse
 			}
-			if g.Database != nil {
+			if data := g.dataClient(); data != nil {
 				value := strconv.FormatBool(g.MouseMode)
-				effect.Command = tea.Batch(effect.Command, saveTUISetting(g.Database, component.SettingKeyMouseMode, value))
+				effect.Command = tea.Batch(effect.Command, saveTUISetting(data, component.SettingKeyMouseMode, value))
 			}
 		}
 	}
@@ -780,8 +781,8 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		g.PromptDraft = ""
 	}
 	command := sendAgentRequest(g.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
-	if g.Database != nil {
-		command = tea.Batch(command, recordPrompt(g.Database, content))
+	if data := g.dataClient(); data != nil {
+		command = tea.Batch(command, recordPrompt(data, content))
 	}
 	return promptSubmission{Command: command, Refresh: true, ClearPromptDraft: clearPromptDraft, Attempted: true}
 }
@@ -934,16 +935,22 @@ type tuiSettingSaveMsg struct {
 	err   error
 }
 
-func loadTUISettings(database *db.DB) tea.Cmd {
+func loadTUISettings(data DataClient) tea.Cmd {
+	if data == nil {
+		return nil
+	}
 	return func() tea.Msg {
-		settings, err := database.GetTUISettings()
+		settings, err := data.GetTUISettings()
 		return tuiSettingsLoadMsg{settings: settings, err: err}
 	}
 }
 
-func saveTUISetting(database *db.DB, key, value string) tea.Cmd {
+func saveTUISetting(data DataClient, key, value string) tea.Cmd {
+	if data == nil {
+		return nil
+	}
 	return func() tea.Msg {
-		return tuiSettingSaveMsg{key: key, value: value, err: database.SetTUISetting(key, value)}
+		return tuiSettingSaveMsg{key: key, value: value, err: data.SetTUISetting(key, value)}
 	}
 }
 

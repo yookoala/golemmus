@@ -14,20 +14,25 @@ import (
 
 // RPC method names (client → hub requests).
 const (
-	MethodPing                = "ping"
-	MethodSend                = "send"
-	MethodTerminate           = "terminate"
-	MethodEventsSubscribe     = "events_subscribe"
-	MethodCommandsList        = "commands_list"
-	MethodSessionsScopeCycle  = "sessions_scope_cycle"
-	MethodSessionsScopeSet    = "sessions_scope_set"
-	MethodBackgroundSubagents = "background_subagents"
-	MethodPrepareRestore      = "prepare_restore"
-	MethodRestoreCommit       = "restore_commit"
-	MethodRestoreReject       = "restore_reject"
-	MethodTranscriptTail      = "transcript_tail"
-	MethodAuth                = "auth"
-	MethodShutdown            = "shutdown"
+	MethodPing                    = "ping"
+	MethodSend                    = "send"
+	MethodTerminate               = "terminate"
+	MethodEventsSubscribe         = "events_subscribe"
+	MethodCommandsList            = "commands_list"
+	MethodSessionsScopeCycle      = "sessions_scope_cycle"
+	MethodSessionsScopeSet        = "sessions_scope_set"
+	MethodBackgroundSubagents     = "background_subagents"
+	MethodPrepareRestore          = "prepare_restore"
+	MethodRestoreCommit           = "restore_commit"
+	MethodRestoreReject           = "restore_reject"
+	MethodTranscriptTail          = "transcript_tail"
+	MethodAuth                    = "auth"
+	MethodShutdown                = "shutdown"
+	MethodPromptHistoryList       = "prompt_history_list"
+	MethodPromptHistoryRecord     = "prompt_history_record"
+	MethodSettingsGet             = "settings_get"
+	MethodSettingsSet             = "settings_set"
+	MethodSessionsNewestAvailable = "sessions_newest_available"
 )
 
 // Notification method names (hub → client, no request id).
@@ -358,4 +363,42 @@ type AuthParams struct {
 // AuthResult reports a successful authentication.
 type AuthResult struct {
 	OK bool `json:"ok"`
+}
+
+// PromptRecord mirrors one db.PromptHistory row across the wire.
+type PromptRecord struct {
+	ID        uint      `json:"id"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// PromptHistoryRecordParams carries the submitted prompt text for
+// prompt_history_record.
+type PromptHistoryRecordParams struct {
+	Content string `json:"content"`
+}
+
+// SettingsSetParams carries one TUI setting write for settings_set.
+type SettingsSetParams struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// SettingsResult carries the full TUI settings map for settings_get.
+type SettingsResult struct {
+	Settings map[string]string `json:"settings"`
+}
+
+// NewestAvailableParams scopes the sessions_newest_available lookup to one
+// conversation session directory.
+type NewestAvailableParams struct {
+	Directory string `json:"directory,omitempty"`
+}
+
+// NewestAvailableResult reports the newest conversation session the hub can
+// take for a resume. Available=false means no row qualifies (every candidate
+// is leased live or none exist); the lookup itself is not an error.
+type NewestAvailableResult struct {
+	Session   SessionSummary `json:"session"`
+	Available bool           `json:"available"`
 }
