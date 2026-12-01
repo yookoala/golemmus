@@ -2038,3 +2038,117 @@ func seedResumeRow(t *testing.T, database *db.DB, directory, text string) db.Con
 	}
 	return row
 }
+
+// TestTwoSocketClientsShareHubEvents pins the Review Focus 1 fan-out contract
+// over real sockets: both subscribed clients see both turns' completion
+// events — a second connection must not starve the first hub client's event
+// feed.
+func TestTwoSocketClientsShareHubEvents(t *testing.T) {
+	server := mockStreamServer(t, "shared hub answer")
+	defer server.Close()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	hubDataDir := filepath.Join(home, ".local", "share", "golemmus")
+	if err := os.MkdirAll(hubDataDir, 0755); err != nil {
+		t.Fatalf("create hub data directory: %v", err)
+	}
+	database, err := db.InitDB(filepath.Join(hubDataDir, "golemmus.db"))
+	if err != nil {
+		t.Fatalf("open hub database: %v", err)
+	}
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	a := agent.NewAgent(agent.OptionsFromConfig(agent.AgentConfig{
+		Context:          context.Background(),
+		ActorType:        agent.ActorTypeAgent,
+		AppConfig:        &config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test-model"}}},
+		DB:               database,
+		SessionDirectory: directory,
+	})...)
+	go a.Run()
+	defer func() {
+		a.Terminate()
+		if err := a.Exit(); err != nil {
+			t.Errorf("agent exit: %v", err)
+		}
+	}()
+	runtime, err := hub.NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("hub runtime: %v", err)
+	}
+	h, err := hub.New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	daemon := hub.NewDaemon(h, "fan-token", 0)
+	socketPath := filepath.Join(t.TempDir(), "fan-hub.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		daemon.Close()
+		cancel()
+	}()
+	go daemon.ServeListener(ctx, listener)
+
+	clientA, err := tui.DialHub(socketPath, "fan-token")
+	if err != nil {
+		t.Fatalf("dial client A: %v", err)
+	}
+	defer clientA.Close()
+	clientB, err := tui.DialHub(socketPath, "fan-token")
+	if err != nil {
+		t.Fatalf("dial client B: %v", err)
+	}
+	defer clientB.Close()
+
+	eventsA, cancelA := clientA.Subscribe()
+	defer cancelA()
+	eventsB, cancelB := clientB.Subscribe()
+	defer cancelB()
+
+	awaitTurnEnd := func(events <-chan *agent.Event, turnID string) {
+		t.Helper()
+		deadline := time.After(15 * time.Second)
+		for {
+			select {
+			case event := <-events:
+				if event == nil {
+					t.Fatal("subscription closed before turn completion")
+				}
+				if event.Kind == agent.EventKindTurn && event.End && event.TurnID == turnID {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn %s completion event", turnID)
+			}
+		}
+	}
+	drainQuiet := func(events <-chan *agent.Event) {
+		for {
+			select {
+			case <-events:
+			case <-time.After(300 * time.Millisecond):
+				return
+			}
+		}
+	}
+
+	if err := clientA.Send(&agent.Request{Content: "fanout from A", TurnID: "fan-a"}); err != nil {
+		t.Fatalf("send A: %v", err)
+	}
+	awaitTurnEnd(eventsB, "fan-a")
+	awaitTurnEnd(eventsA, "fan-a")
+	drainQuiet(eventsA)
+	drainQuiet(eventsB)
+
+	if err := clientB.Send(&agent.Request{Content: "fanout from B", TurnID: "fan-b"}); err != nil {
+		t.Fatalf("send B: %v", err)
+	}
+	awaitTurnEnd(eventsA, "fan-b")
+	awaitTurnEnd(eventsB, "fan-b")
+}
