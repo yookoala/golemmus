@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -256,7 +257,70 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	// The browser stole key routing and blurred the prompt bar; a completed
 	// attach must hand both back or typed turns land nowhere.
 	m.Focus = FocusInputBox
-	return *m, m.InputBox.Focus()
+	// A session whose children started before this connection joined has no
+	// lifecycle events in the journal the connection replayed; ask the hub for
+	// its subagent snapshot so the tabs are there from the first frame.
+	return *m, tea.Batch(m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID))
+}
+
+// subagentSnapshotClient is the optional hub seam that reports a session's
+// subagent snapshot. *RemoteAgentClient carries it; sim and local clients do
+// not, and their subagent tabs keep arriving through streamed events.
+type subagentSnapshotClient interface {
+	SubagentsState(sessionID string) (wire.SubagentsStateResult, error)
+}
+
+// subagentSeedMsg carries one hub subagents_state response back to the model.
+type subagentSeedMsg struct {
+	SessionID string
+	Subagents []wire.SubagentSummary
+}
+
+// seedSubagentTabs fetches the hub-side subagent snapshot of a freshly attached
+// session. It is nil for a client without the seam (the sim/local paths stream
+// lifecycle events instead) and for an attach that resolved no session id.
+func (m *BasicStateModel) seedSubagentTabs(sessionID string) tea.Cmd {
+	client, ok := m.Agent.(subagentSnapshotClient)
+	if !ok || sessionID == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		state, err := client.SubagentsState(sessionID)
+		if err != nil || len(state.Subagents) == 0 {
+			return nil
+		}
+		return subagentSeedMsg{SessionID: sessionID, Subagents: state.Subagents}
+	}
+}
+
+// applySubagentSeed seeds subagent tabs from a hub snapshot. Tabs are keyed by
+// subagent id, so a lifecycle event that arrives later for the same child
+// updates the seeded tab instead of adding a second one — the same
+// ensureSubagentTab dedupe the streamed path uses.
+func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateModel, tea.Cmd) {
+	if paging := m.tailPaging; paging != nil && msg.SessionID != "" && paging.sessionID != msg.SessionID {
+		return *m, nil // the attach this seed answered was superseded
+	}
+	for _, summary := range msg.Subagents {
+		if summary.ID == "" {
+			continue
+		}
+		tab, _ := m.ensureSubagentTab(summary.ID)
+		tab.ParentID = summary.ParentID
+		tab.Name = summary.Description
+		if tab.Name == "" {
+			tab.Name = "subagent"
+		}
+		tab.ProviderName = summary.ProviderName
+		tab.ModelID = summary.ModelLabel
+		tab.ExecutorID = summary.ExecutorID
+		if tab.ExecutorID == "" {
+			tab.ExecutorID = m.effectiveExecutorID()
+		}
+		tab.Status = agent.SubagentStatus(summary.State)
+		tab.Receiving = tab.Status == agent.SubagentStatusRunning || tab.Status == agent.SubagentStatusWaitingForSubagent
+	}
+	return *m, nil
 }
 
 // pageTranscript drives the in-conversation `[`/`]` tail paging: `[` fetches

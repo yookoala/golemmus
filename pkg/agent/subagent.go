@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -100,6 +101,8 @@ type subagentRecord struct {
 	background   bool // protected by SubagentManager.mu
 	manager      *SubagentManager
 
+	spawnedAt time.Time
+
 	activityMu     sync.RWMutex
 	phase          TurnPhase
 	lastActivityAt time.Time
@@ -140,6 +143,91 @@ func newSubagentManager(parent *Agent, depth, maxDepth int, watchdog *SubagentWa
 	return &SubagentManager{
 		parent: parent, depth: depth, maxDepth: maxDepth, watchdog: watchdogOptions,
 		records: make(map[string]*subagentRecord), changed: make(chan struct{}),
+	}
+}
+
+// SubagentSnapshotLimit bounds one SubagentSnapshot read. A deeper tree
+// reports its newest SubagentSnapshotLimit entries (truncation drops the
+// oldest subtrees first).
+const SubagentSnapshotLimit = 64
+
+// SubagentSnapshotEntry is one observable child agent, flattened out of the
+// manager tree. It mirrors the fields SubagentEvent reports on the parent bus
+// so a hub viewer seeds the same view a live subscriber saw.
+type SubagentSnapshotEntry struct {
+	ID             string         `json:"subagent_id"`
+	ParentID       string         `json:"parent_id,omitempty"`
+	Name           string         `json:"name"`
+	ProviderName   string         `json:"provider_name,omitempty"`
+	ModelID        string         `json:"model_id,omitempty"`
+	ExecutorID     string         `json:"executor_id,omitempty"`
+	Status         SubagentStatus `json:"status"`
+	Background     bool           `json:"background,omitempty"`
+	ElapsedSeconds float64        `json:"elapsed_seconds"`
+}
+
+// SubagentSnapshot reports the agent's subagent tree, including nested
+// descendants, in depth-first order: each entry is immediately followed by its
+// own children. The hub serves it to viewers that attach after the children
+// started, and bounds it at SubagentSnapshotLimit entries.
+func (a *Agent) SubagentSnapshot() []SubagentSnapshotEntry {
+	if a == nil || a.subagents == nil {
+		return nil
+	}
+	entries := make([]SubagentSnapshotEntry, 0, SubagentSnapshotLimit)
+	a.subagents.collectSnapshot(&entries)
+	if len(entries) > SubagentSnapshotLimit {
+		entries = entries[len(entries)-SubagentSnapshotLimit:]
+	}
+	return entries
+}
+
+// collectSnapshot appends one manager level (each record followed by that
+// child's own subtree) to entries. Sibling order is spawn order, so repeated
+// snapshots report the same sequence.
+func (m *SubagentManager) collectSnapshot(entries *[]SubagentSnapshotEntry) {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	parentID := ""
+	if m.parent != nil {
+		parentID = m.parent.spec.ID().String()
+	}
+	records := make([]*subagentRecord, 0, len(m.records))
+	for _, record := range m.records {
+		records = append(records, record)
+	}
+	m.mu.RUnlock()
+	sort.Slice(records, func(i, j int) bool {
+		if !records[i].spawnedAt.Equal(records[j].spawnedAt) {
+			return records[i].spawnedAt.Before(records[j].spawnedAt)
+		}
+		return records[i].id < records[j].id
+	})
+	for _, record := range records {
+		owner := record.manager
+		if owner == nil {
+			owner = m
+		}
+		owner.mu.RLock()
+		status, background, spawnedAt := record.status, record.background, record.spawnedAt
+		name, model := record.name, record.model
+		owner.mu.RUnlock()
+		*entries = append(*entries, SubagentSnapshotEntry{
+			ID:             record.id,
+			ParentID:       parentID,
+			Name:           name,
+			ProviderName:   model.ProviderName,
+			ModelID:        model.ModelID,
+			ExecutorID:     record.executorID,
+			Status:         status,
+			Background:     background,
+			ElapsedSeconds: time.Since(spawnedAt).Seconds(),
+		})
+		if record.agent != nil {
+			record.agent.subagents.collectSnapshot(entries)
+		}
 	}
 }
 
@@ -282,7 +370,7 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		executorID: parentExecState.ID,
 		agent:      child, cancel: cancel, done: make(chan struct{}),
 		backgrounded: make(chan struct{}), background: params.Background,
-		manager: m, lastActivityAt: time.Now(),
+		manager: m, spawnedAt: time.Now(), lastActivityAt: time.Now(),
 	}
 	if params.Background {
 		close(record.backgrounded)

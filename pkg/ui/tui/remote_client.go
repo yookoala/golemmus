@@ -548,6 +548,29 @@ func (c *RemoteAgentClient) ExecutorSwitch(executorID string) (wire.ExecutorSwit
 	return result, nil
 }
 
+// SubagentsState reports the hub-side snapshot of one session's subagent tree:
+// the list a viewer seeds its subagent tabs from when the children started
+// before it attached. An empty sessionID follows this connection's session.
+func (c *RemoteAgentClient) SubagentsState(sessionID string) (wire.SubagentsStateResult, error) {
+	var result wire.SubagentsStateResult
+	if err := c.call(wire.MethodSubagentsState, wire.SubagentsStateParams{SessionID: sessionID}, &result); err != nil {
+		return wire.SubagentsStateResult{}, err
+	}
+	return result, nil
+}
+
+// SubagentInspect reads one windowed page of one subagent's hub-side
+// transcript, paging through the same before_item_id cursor transcript_tail
+// uses.
+func (c *RemoteAgentClient) SubagentInspect(subagentID string, limit int, beforeItemID string) (wire.SubagentInspectResult, error) {
+	var result wire.SubagentInspectResult
+	params := wire.SubagentInspectParams{SubagentID: subagentID, Limit: limit, BeforeItemID: beforeItemID}
+	if err := c.call(wire.MethodSubagentInspect, params, &result); err != nil {
+		return wire.SubagentInspectResult{}, err
+	}
+	return result, nil
+}
+
 // Authenticate sends the mandatory auth first frame on a hub daemon
 // connection; every other RPC requires it.
 func (c *RemoteAgentClient) Authenticate(token string) error {

@@ -1,0 +1,210 @@
+package hub
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+func decodeSubagentsState(t *testing.T, frame rawWireFrame) wire.SubagentsStateResult {
+	t.Helper()
+	var result wire.SubagentsStateResult
+	if err := json.Unmarshal(frame.Result, &result); err != nil {
+		t.Fatalf("decode subagents_state result: %v", err)
+	}
+	return result
+}
+
+func decodeSubagentInspect(t *testing.T, frame rawWireFrame) wire.SubagentInspectResult {
+	t.Helper()
+	var result wire.SubagentInspectResult
+	if err := json.Unmarshal(frame.Result, &result); err != nil {
+		t.Fatalf("decode subagent_inspect result: %v", err)
+	}
+	return result
+}
+
+// TestSubagentSnapshotForViewerSeed drives a supervised hub whose agent spawns
+// a background subagent and asserts the subagents_state RPC answers with the
+// hub-side snapshot a viewer attach would seed its tabs from: the live child's
+// id, description, state, background flag, and elapsed time.
+func TestSubagentSnapshotForViewerSeed(t *testing.T) {
+	releaseChild := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseChild) }) }
+	defer release()
+
+	var parentSpawns sync.Map
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, message := range payload.Messages {
+			if message.Role == "user" {
+				latestUser = message.Content
+			}
+		}
+		switch {
+		case latestUser == "seed a background subagent":
+			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
+				writeExecutorCompletion(writer, map[string]any{
+					"tool_calls": []any{executorTestCall("seed-spawn", "spawn_subagent", `{"prompt":"SEED_CHILD","background":true}`)},
+				}, "tool_calls")
+				return
+			}
+			writeExecutorCompletion(writer, map[string]any{"content": "seed parent continues"}, "stop")
+		case latestUser == "SEED_CHILD":
+			<-releaseChild
+			writeExecutorCompletion(writer, map[string]any{"content": "seed child done"}, "stop")
+		default:
+			writeExecutorCompletion(writer, map[string]any{"content": "seed default done"}, "stop")
+		}
+	}))
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	client := dialRawHub(t, h)
+	runtime := h.defaultRuntime()
+	mustRPC(t, client, "seed-send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "seed a background subagent", TurnID: "seed-turn"}})
+	if !waitForActiveSubagents(t, runtime, 15*time.Second) {
+		t.Fatal("the background subagent never became active")
+	}
+
+	agentSnapshot := runtime.Agent.SubagentSnapshot()
+	if len(agentSnapshot) == 0 {
+		t.Fatal("agent.SubagentSnapshot reports no children while one is running")
+	}
+	childID := agentSnapshot[0].ID
+
+	result := decodeSubagentsState(t, mustRPC(t, client, "seed-state", wire.MethodSubagentsState, wire.SubagentsStateParams{}))
+	if len(result.Subagents) != 1 {
+		t.Fatalf("subagents_state reports %+v, want exactly the running child", result.Subagents)
+	}
+	summary := result.Subagents[0]
+	if summary.ID != childID {
+		t.Fatalf("subagents_state id = %q, want the spawned child %q", summary.ID, childID)
+	}
+	if summary.Description == "" {
+		t.Fatalf("subagents_state description is empty: %+v", summary)
+	}
+	if summary.State != string(agent.SubagentStatusRunning) {
+		t.Fatalf("subagents_state state = %q, want %q", summary.State, agent.SubagentStatusRunning)
+	}
+	if !summary.Background {
+		t.Fatalf("subagents_state background = false, want true: %+v", summary)
+	}
+	if summary.ElapsedSeconds < 0 {
+		t.Fatalf("subagents_state elapsed = %v, want a non-negative age", summary.ElapsedSeconds)
+	}
+
+	// A named session resolves the same runtime for a cross-directory viewer.
+	if sessionID := runtime.SessionID(); sessionID != "" {
+		named := decodeSubagentsState(t, mustRPC(t, client, "seed-state-named", wire.MethodSubagentsState, wire.SubagentsStateParams{SessionID: sessionID}))
+		if len(named.Subagents) != 1 || named.Subagents[0].ID != childID {
+			t.Fatalf("named subagents_state = %+v, want the same child view", named.Subagents)
+		}
+	}
+
+	// Let the held-back child finish before the deferred server.Close: the
+	// child's HTTP handler is parked on releaseChild, and closing the server
+	// first would wait for it forever.
+	release()
+}
+
+// TestSubagentInspectWindowed pins the subagent_inspect surface: stamped child
+// events accumulate into a runtime-owned per-subagent projector (never the
+// main transcript), and inspect cuts windowed pages through the same
+// windowFor rules as transcript_tail, with the typed subagent_unavailable
+// refusal for ids the runtime never saw.
+func TestSubagentInspectWindowed(t *testing.T) {
+	server := streamingMockServer(t, "inspect child answer")
+	defer server.Close()
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	rt := NewRuntime(a)
+	h, err := New(rt)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := a.Exit(); err != nil {
+			t.Errorf("agent exit: %v", err)
+		}
+	}()
+
+	stamp := func(turnID, text string) *agent.Event {
+		return &agent.Event{
+			Kind: agent.EventKindTurn, TurnID: turnID, SubagentID: "child-1",
+			Phase: agent.TurnPhaseStreamingText, Content: text,
+		}
+	}
+	rt.projMu.Lock()
+	rt.projectEventLocked(stamp("child-turn-a", "child alpha"))
+	rt.projectEventLocked(stamp("child-turn-b", "child beta"))
+	rt.projMu.Unlock()
+
+	// Stamped child events must not touch the canonical transcript.
+	if items := rt.Projector.Snapshot().Items; len(items) != 0 {
+		t.Fatalf("main transcript absorbed stamped child events: %+v", items)
+	}
+
+	client := dialRawHub(t, h)
+	full := decodeSubagentInspect(t, mustRPC(t, client, "insp-full", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: "child-1"}))
+	if full.TotalItems != 2 || len(full.Window.Items) != 2 {
+		t.Fatalf("full subagent window = %d items (%+v), want the 2 fed child items", full.TotalItems, full.Window.Items)
+	}
+	// windowFor always reports the page's oldest id as the ready cursor; a
+	// full default page simply has nothing older to walk to.
+	if full.HasMore {
+		t.Fatalf("default window reports paging on a 2-item transcript: %+v", full)
+	}
+
+	page := decodeSubagentInspect(t, mustRPC(t, client, "insp-page", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: "child-1", Limit: 1}))
+	if len(page.Window.Items) != 1 || !page.HasMore || page.OldestItemID == "" {
+		t.Fatalf("limited subagent page = %+v, want one item + a cursor into the older item", page)
+	}
+	older := decodeSubagentInspect(t, mustRPC(t, client, "insp-older", wire.MethodSubagentInspect, wire.SubagentInspectParams{
+		SubagentID: "child-1", Limit: 1, BeforeItemID: page.OldestItemID,
+	}))
+	if len(older.Window.Items) != 1 || older.HasMore {
+		t.Fatalf("older subagent page = %+v, want the last older item with no further history", older)
+	}
+	if older.Window.Items[0].ID == page.Window.Items[0].ID {
+		t.Fatalf("cursor walk returned the same item %s twice", older.Window.Items[0].ID)
+	}
+
+	failure := rpcRoundTrip(t, client, "insp-missing", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: "never-seen"})
+	if !strings.Contains(failure.Error, subagentUnavailableReason) {
+		t.Fatalf("unknown subagent inspect = %q, want the typed %s refusal", failure.Error, subagentUnavailableReason)
+	}
+
+	// subagents_state on a runtime without children answers with an empty
+	// list, and inspect on the same empty projector set refuses typed.
+	state := decodeSubagentsState(t, mustRPC(t, client, "insp-state", wire.MethodSubagentsState, wire.SubagentsStateParams{}))
+	if len(state.Subagents) != 0 {
+		t.Fatalf("subagents_state without children = %+v, want empty", state.Subagents)
+	}
+}
