@@ -693,8 +693,12 @@ func (s *supervisor) detachConnection(c *conn, runtime *Runtime, role sessionRol
 // connClosed reports a connection leaving the runtime it was attached to. An
 // explicit claim is released into the detach grace; an unclaimed runtime only
 // detaches once no connection remains attached to it, which is the shared-hub
-// case where the last client closed its transport. It returns true when the
-// runtime detached.
+// case where the last client closed its transport. A departing viewer is the
+// same detach: if it was the last connection on an uncontrolled runtime whose
+// grace already expired (expireGrace skipped closing while it was attached),
+// the grace is re-armed so the runtime closes and frees its slot; a grace
+// still pending is left to fire once. It returns true when the runtime
+// detached.
 func (s *supervisor) connClosed(c *conn, runtime *Runtime, role sessionRole) bool {
 	if runtime == nil || s.isClosed() {
 		return false
@@ -706,11 +710,17 @@ func (s *supervisor) connClosed(c *conn, runtime *Runtime, role sessionRole) boo
 		return s.armGrace(runtime)
 	}
 	claimed := runtime.controller != nil
+	pending := runtime.graceTimer != nil
 	s.mu.Unlock()
-	if role == roleViewer || claimed {
+	if claimed {
 		return false
 	}
 	if s.attachedConnCount(runtime) > 0 {
+		return false
+	}
+	if role == roleViewer && pending {
+		// The grace armed at the controller's departure is still running; it
+		// will find no attached connections when it fires. No second timer.
 		return false
 	}
 	return s.armGrace(runtime)
@@ -740,21 +750,23 @@ func (s *supervisor) armGrace(runtime *Runtime) bool {
 // expireGrace closes one runtime whose detach grace ran out: its in-flight
 // turn gets GraceTurnDrain to finish, then the agent is terminated and the
 // runtime final-saves and releases its lease. A runtime someone is still
-// connected to, or that was re-claimed in the meantime, is left alone.
+// connected to, or that was re-claimed in the meantime, is left alone; its
+// timer is cleared, so a later departure of the last attached connection
+// re-arms the grace instead of leaking the runtime.
 func (s *supervisor) expireGrace(runtime *Runtime) {
 	if s.isClosed() {
+		return
+	}
+	s.mu.Lock()
+	runtime.graceTimer = nil
+	claimed := runtime.controller != nil
+	s.mu.Unlock()
+	if claimed {
 		return
 	}
 	if s.attachedConnCount(runtime) > 0 {
 		return
 	}
-	s.mu.Lock()
-	if runtime.controller != nil {
-		s.mu.Unlock()
-		return
-	}
-	runtime.graceTimer = nil
-	s.mu.Unlock()
 
 	sessionID := runtime.SessionID()
 	s.drainInFlightTurn(runtime)
