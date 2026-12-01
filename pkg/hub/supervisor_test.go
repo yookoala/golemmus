@@ -550,7 +550,7 @@ func createConversationRow(t *testing.T, database *db.DB, directory, preview str
 		t.Fatalf("encode empty transcript: %v", err)
 	}
 	row, err := database.CreateConversationSession(directory, db.SessionSnapshot{
-		History:    []byte(`[]`),
+		History:    []byte(`{"version":1,"messages":[{"role":"system","parts":[{"type":"text","text":"hub stub history"}]}],"last_user_index":-1}`),
 		Transcript: transcriptData,
 		Preview:    preview,
 		Title:      preview,

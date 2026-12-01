@@ -71,6 +71,11 @@ func (h *Hub) handleRestoreCommit(c *conn, request wire.Request) (any, string) {
 		return nil, err.Error()
 	}
 	h.sup.unindexAttach(params.AttachID)
+	if runtime.currentState() == RuntimeStateRestoring {
+		// A cold attach's runtime is live from its commit on: the restoring
+		// state existed only to hold the pending handoff.
+		h.sup.finishRestore(runtime, c)
+	}
 	// The commit reply carries the restored baseline window (handoff
 	// transcripts are already normalized) so an interactive /sessions
 	// restore can rebuild the client conversation view from the same tail

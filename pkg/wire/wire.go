@@ -35,6 +35,9 @@ const (
 	MethodSessionsNewestAvailable = "sessions_newest_available"
 	MethodSessionsList            = "sessions_list"
 	MethodSessionsDirectories     = "sessions_directories"
+	MethodSessionsAttach          = "sessions_attach"
+	MethodSessionsView            = "sessions_view"
+	MethodSessionsDetach          = "sessions_detach"
 )
 
 // Notification method names (hub → client, no request id).
@@ -42,6 +45,7 @@ const (
 	NotifyEvent         = "event"
 	NotifyEventGap      = "event_gap"
 	NotifySessionStatus = "session_status"
+	NotifySessionState  = "session_state"
 )
 
 type Request struct {
@@ -233,9 +237,12 @@ type SendParams struct {
 	Request agent.Request `json:"request"`
 }
 
-// EventsSubscribeParams requests journal replay plus live delivery.
+// EventsSubscribeParams requests journal replay plus live delivery. An absent
+// SessionID subscribes the connection's attached runtime; an explicit one
+// re-points the connection at that session's runtime before subscribing.
 type EventsSubscribeParams struct {
-	FromSeq uint64 `json:"from_seq"`
+	FromSeq   uint64 `json:"from_seq"`
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // EventsSubscribeResult reports the journal position the subscription starts
@@ -428,4 +435,42 @@ type SessionRuntimeInfo struct {
 	SessionSummary
 	Live  bool   `json:"live"`
 	State string `json:"state"`
+}
+
+// SessionsAttachParams names the conversation session to attach as controller
+// and, for a closed row, the agent configuration its runtime is built with.
+// AttachParams apply only when the hub constructs that runtime.
+type SessionsAttachParams struct {
+	SessionID string `json:"session_id"`
+	AttachParams
+}
+
+// SessionsSessionParams names the session a view or detach call targets.
+type SessionsSessionParams struct {
+	SessionID string `json:"session_id"`
+}
+
+// SessionsAttachResult is one attach outcome. A live join carries the role,
+// the journal cursor to subscribe from, and the journal's oldest replayable
+// sequence; a cold (closed-row) attach additionally carries the pending
+// restore handoff in the PrepareRestoreResult shape — the client completes it
+// through restore_commit/restore_reject before the runtime turns live.
+type SessionsAttachResult struct {
+	SessionID  string          `json:"session_id"`
+	Role       string          `json:"role"`
+	AttachSeq  uint64          `json:"attach_seq"`
+	OldestSeq  uint64          `json:"oldest_seq,omitempty"`
+	AttachID   string          `json:"attach_id,omitempty"`
+	Session    *SessionSummary `json:"session,omitempty"`
+	Window     *Window         `json:"window,omitempty"`
+	TotalItems int             `json:"total_items,omitempty"`
+}
+
+// SessionStateParams is the payload of the session_state notification the hub
+// emits when a session's runtime changes lifecycle state or a connection's
+// role on it changes.
+type SessionStateParams struct {
+	SessionID string `json:"session_id"`
+	Role      string `json:"role,omitempty"`
+	State     string `json:"state"`
 }

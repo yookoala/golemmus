@@ -2304,3 +2304,148 @@ func TestSimTUIPathNoAgentFlagWarnings(t *testing.T) {
 		t.Errorf("sim path stderr carries an agent-flag warning (stderr=%s)", stderr)
 	}
 }
+
+// TestSharedHubClientCloseKeepsDaemonAlive pins the Phase 4 shared-hub close
+// semantics on a live daemon: closing a shared --hub client does not shut the
+// daemon down — its runtime detaches with its lease still renewed through the
+// grace period — the next client picks the same session back up, and an
+// explicit shutdown final-saves and releases the row.
+func TestSharedHubClientCloseKeepsDaemonAlive(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	server := mockStreamServer(t, "shared close answer")
+	defer server.Close()
+	writeTestHubConfig(t, home, server.URL, "shared-close-token")
+
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	socketPath := filepath.Join(t.TempDir(), "shared-close.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- hub.ServeDaemon(ctx, hub.DaemonOptions{
+			SocketPath:  socketPath,
+			Token:       "shared-close-token",
+			WorkDir:     directory,
+			IdleTimeout: 0,
+		})
+	}()
+
+	awaitTurnEvent := func(events <-chan *agent.Event, turnID string) {
+		t.Helper()
+		deadline := time.After(20 * time.Second)
+		for {
+			select {
+			case event := <-events:
+				if event != nil && event.Kind == agent.EventKindTurn && event.End && event.TurnID == turnID {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn %s", turnID)
+			}
+		}
+	}
+
+	transport, err := connectHubTransport(ctx, slog.Default(), socketPath, directory)
+	if err != nil {
+		t.Fatalf("connect shared hub: %v", err)
+	}
+	if transport.child != nil {
+		t.Fatal("--hub transport spawned a hub child")
+	}
+	events, cancelEvents := transport.client.Subscribe()
+	defer cancelEvents()
+	if err := transport.client.Send(&agent.Request{Content: "shared close prompt", TurnID: "shared-close-turn"}); err != nil {
+		t.Fatalf("shared-hub send: %v", err)
+	}
+	awaitTurnEvent(events, "shared-close-turn")
+
+	database, err := db.InitDB(filepath.Join(home, ".local", "share", "golemmus", "golemmus.db"))
+	if err != nil {
+		t.Fatalf("open hub database: %v", err)
+	}
+	defer func() {
+		if sqlDB, sqlErr := database.DB.DB(); sqlErr == nil {
+			_ = sqlDB.Close()
+		}
+	}()
+
+	var row db.ConversationSession
+	waitForSharedRow := func(description string, check func(row db.ConversationSession) bool) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			rows, listErr := database.ListConversationSessions(directory)
+			if listErr == nil && len(rows) == 1 && check(rows[0]) {
+				row = rows[0]
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", description)
+	}
+	waitForSharedRow("the shared session row under hub lease", func(candidate db.ConversationSession) bool {
+		return candidate.LeaseToken != ""
+	})
+	sessionID, firstToken := row.ID, row.LeaseToken
+
+	// Closing the shared client must not shut the daemon down.
+	if err := transport.Close(); err != nil {
+		t.Fatalf("close shared hub client: %v", err)
+	}
+
+	second, err := connectHubTransport(ctx, slog.Default(), socketPath, directory)
+	if err != nil {
+		t.Fatalf("reconnect to the shared hub after a client close: %v (the daemon must outlive its clients)", err)
+	}
+	defer second.Close()
+
+	// The detached runtime's lease is still renewed with the same token.
+	reloaded, err := database.GetConversationSession(row.ID, "")
+	if err != nil {
+		t.Fatalf("reload shared session: %v", err)
+	}
+	if reloaded.LeaseToken != firstToken || reloaded.LeaseExpiresAt == nil || !reloaded.LeaseExpiresAt.After(time.Now()) {
+		t.Fatalf("session lease after the client close = %+v, want the hub lease renewed through the detach grace", reloaded)
+	}
+
+	// The next client continues the very same session.
+	secondEvents, cancelSecond := second.client.Subscribe()
+	defer cancelSecond()
+	if err := second.client.Send(&agent.Request{Content: "shared close continuation", TurnID: "shared-close-turn-2"}); err != nil {
+		t.Fatalf("continuation send: %v", err)
+	}
+	awaitTurnEvent(secondEvents, "shared-close-turn-2")
+	waitForSharedRow("both prompts persisted in the one session row", func(candidate db.ConversationSession) bool {
+		return candidate.ID == sessionID &&
+			strings.Contains(string(candidate.Transcript), "shared close prompt") &&
+			strings.Contains(string(candidate.Transcript), "shared close continuation")
+	})
+
+	// An explicit shutdown final-saves, releases the lease, and ends the daemon.
+	if err := second.client.Shutdown(); err != nil {
+		t.Fatalf("shutdown RPC: %v", err)
+	}
+	select {
+	case serveErr := <-serveDone:
+		if serveErr != nil {
+			t.Fatalf("daemon serve: %v", serveErr)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the daemon did not exit after the shutdown RPC")
+	}
+	final, err := database.GetConversationSession(row.ID, "")
+	if err != nil {
+		t.Fatalf("reload the final session row: %v", err)
+	}
+	if final.LeaseToken != "" || final.LeaseExpiresAt != nil {
+		t.Fatalf("final session lease = %+v, want the shutdown lease release", final)
+	}
+	if !strings.Contains(string(final.Transcript), "shared close continuation") {
+		t.Fatalf("final saved row = %q, want the continuation prompt persisted", final.Preview)
+	}
+}
