@@ -3,7 +3,11 @@ package transcript
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestTranscriptPublishesIndependentMutationSnapshots(t *testing.T) {
@@ -53,6 +57,71 @@ func TestTranscriptPublishesIndependentMutationSnapshots(t *testing.T) {
 	count := len(snapshots)
 	if err := model.StartTurn("next"); err != nil || len(snapshots) != count {
 		t.Fatalf("canceled observer was called: %v", err)
+	}
+}
+
+// TestTranscriptSubscribeCancelRace pins the subscriber registry against
+// concurrent publish/Subscribe/cancel churn: without the registry lock the
+// fan-out iteration races the cancel-time delete (concurrent map read and
+// write), and Snapshot races the mutating goroutine's record writes.
+func TestTranscriptSubscribeCancelRace(t *testing.T) {
+	tr := New()
+	var wg sync.WaitGroup
+	var delivered atomic.Uint64
+	stop := make(chan struct{})
+
+	// 250 publishes through the mutation path that fans out to subscribers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for index := 0; index < 250; index++ {
+			if err := tr.AddUserMessage(ItemID("user-"+strconv.Itoa(index)), TurnID("turn-"+strconv.Itoa(index)), "prompt", "model", "provider"); err != nil {
+				t.Errorf("publish %d: %v", index, err)
+				return
+			}
+			// Keep the publish stream open long enough for the subscribe
+			// churn to overlap it many times.
+			time.Sleep(200 * time.Microsecond)
+		}
+		close(stop)
+	}()
+
+	// 20 goroutines churning Subscribe/cancel against the publish stream.
+	// Listeners are invoked by whichever goroutine published, so the counter
+	// must be shared atomically.
+	for index := 0; index < 20; index++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				cancel := tr.Subscribe(func(Snapshot) { delivered.Add(1) })
+				cancel()
+				time.Sleep(500 * time.Microsecond)
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("subscribe/cancel churn did not finish")
+	}
+	if delivered.Load() == 0 {
+		t.Fatal("concurrent subscribers received no snapshots")
+	}
+	final := tr.Snapshot()
+	if err := final.Validate(); err != nil {
+		t.Fatalf("record corrupted by the churn: %v", err)
+	}
+	if len(final.Items) != 250 || len(final.Turns) != 250 {
+		t.Fatalf("record after the churn = %d items/%d turns, want 250/250", len(final.Items), len(final.Turns))
 	}
 }
 

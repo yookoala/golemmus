@@ -66,6 +66,19 @@ func (j *journal) lastSeq() uint64 {
 	return j.frames[(j.start+j.count-1)%j.window].Seq
 }
 
+// oldest reports the oldest sequence still buffered in the ring, or 0 when the
+// journal is empty. event_gap carries it so a client can tell whether replay
+// can still cover the dropped range or whether it has to fall back on the
+// durable transcript baseline.
+func (j *journal) oldest() uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.count == 0 {
+		return 0
+	}
+	return j.frames[j.start].Seq
+}
+
 // subscribe registers a live subscriber and returns the buffered frames with
 // Seq greater than fromSeq. When fromSeq predates the buffered ring,
 // oldestSeq reports the oldest buffered sequence (the durable transcript

@@ -30,6 +30,7 @@ const (
 // Notification method names (hub → client, no request id).
 const (
 	NotifyEvent         = "event"
+	NotifyEventGap      = "event_gap"
 	NotifySessionStatus = "session_status"
 )
 
@@ -232,6 +233,15 @@ type EventsSubscribeParams struct {
 // durable transcript snapshot covers the gap).
 type EventsSubscribeResult struct {
 	AttachSeq uint64 `json:"attach_seq"`
+	OldestSeq uint64 `json:"oldest_seq"`
+}
+
+// EventGapParams is the payload of the event_gap notification: the hub dropped
+// this connection's frames from FromSeq onward (its outbound queue overflowed)
+// and OldestSeq is the oldest frame the journal can still replay. Anything
+// older than OldestSeq is covered by the durable transcript baseline.
+type EventGapParams struct {
+	FromSeq   uint64 `json:"from_seq"`
 	OldestSeq uint64 `json:"oldest_seq"`
 }
 
