@@ -22,6 +22,14 @@ type Config struct {
 	Database        DatabaseConfig                     `yaml:"database"`
 	Session         SessionConfig                      `yaml:"session"`
 	TUI             TUIConfig                          `yaml:"tui,omitempty"`
+	Hub             HubConfig                          `yaml:"hub,omitempty"`
+}
+
+// HubConfig carries the hub daemon's persistent settings. Token overrides the
+// generated token file; WorkDir sets the hub's default session directory.
+type HubConfig struct {
+	Token   string `yaml:"token,omitempty"`
+	WorkDir string `yaml:"work_dir,omitempty"`
 }
 
 type TUIConfig struct {

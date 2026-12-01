@@ -26,6 +26,8 @@ const (
 	MethodRestoreCommit       = "restore_commit"
 	MethodRestoreReject       = "restore_reject"
 	MethodTranscriptTail      = "transcript_tail"
+	MethodAuth                = "auth"
+	MethodShutdown            = "shutdown"
 )
 
 // Notification method names (hub → client, no request id).
@@ -345,4 +347,15 @@ type RestoreCommitParams struct {
 type RestoreRejectParams struct {
 	AttachID string `json:"attach_id"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+// AuthParams is the token carried by the mandatory first frame of every
+// hub daemon connection.
+type AuthParams struct {
+	Token string `json:"token"`
+}
+
+// AuthResult reports a successful authentication.
+type AuthResult struct {
+	OK bool `json:"ok"`
 }
