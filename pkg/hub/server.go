@@ -1,0 +1,445 @@
+package hub
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/tool"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// AuthHandshakeTimeout bounds the first frame of every daemon connection: a
+// client that does not deliver a valid auth frame within this window gets its
+// socket closed. DefaultIdleTimeout is how long a daemon with zero
+// connections stays up, mirroring the executor daemon's idle exit.
+const (
+	AuthHandshakeTimeout = 5 * time.Second
+	DefaultIdleTimeout   = 5 * time.Minute
+)
+
+// ErrHubAlreadyRunning reports a live hub already listening on the socket.
+var ErrHubAlreadyRunning = errors.New("hub already running")
+
+// authFailure is the opaque reason every rejected handshake reports: the hub
+// never distinguishes a wrong token from a wrong frame type or a missing one.
+const authFailure = "authentication failed"
+
+// Daemon fronts a Hub with the token-authenticated socket transport: an
+// accept loop, a deadline-bounded auth first frame per connection, connection
+// accounting, an idle close mirroring the executor daemon, and the shutdown
+// RPC's graceful exit path.
+type Daemon struct {
+	hub         *Hub
+	token       string
+	idleTimeout time.Duration
+
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	closeOnce  sync.Once
+	listenerMu sync.Mutex
+	listener   net.Listener
+
+	mu         sync.Mutex
+	clients    int
+	lastActive time.Time
+}
+
+// NewDaemon wraps a hub with the authenticated transport and registers the
+// daemon's graceful close as the hub's shutdown hook.
+func NewDaemon(h *Hub, token string, idleTimeout time.Duration) *Daemon {
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &Daemon{
+		hub:         h,
+		token:       token,
+		idleTimeout: idleTimeout,
+		ctx:         ctx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		lastActive:  time.Now(),
+	}
+	h.SetShutdownHook(d.Close)
+	if idleTimeout > 0 {
+		go d.watchIdle()
+	}
+	return d
+}
+
+// ServeListener accepts connections until the context is cancelled or the
+// daemon closes. Closing the listener unblocks Accept and returns nil for an
+// intentional shutdown.
+func (d *Daemon) ServeListener(ctx context.Context, ln net.Listener) error {
+	d.listenerMu.Lock()
+	d.listener = ln
+	d.listenerMu.Unlock()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-d.done:
+		}
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-d.done:
+				return nil
+			case <-ctx.Done():
+				return nil
+			default:
+				return err
+			}
+		}
+		go d.serveConn(conn)
+	}
+}
+
+// Close stops the idle watcher, closes the listener, and gracefully closes
+// the hub (final save and lease release). The brief grace period lets the
+// shutdown RPC's queued response reach its client before streams come down.
+func (d *Daemon) Close() {
+	d.closeOnce.Do(func() {
+		close(d.done)
+		d.cancel()
+		d.listenerMu.Lock()
+		listener := d.listener
+		d.listener = nil
+		d.listenerMu.Unlock()
+		if listener != nil {
+			_ = listener.Close()
+		}
+		d.hub.Close()
+		time.Sleep(100 * time.Millisecond)
+	})
+}
+
+// serveConn runs the auth handshake and then hands the (already partially
+// read) stream to the hub's request loop.
+func (d *Daemon) serveConn(conn net.Conn) {
+	activity := &activityConn{Conn: conn, daemon: d}
+	activity.reader = bufio.NewReader(activity)
+	if !d.authenticate(activity) {
+		_ = activity.Close()
+		return
+	}
+	d.mu.Lock()
+	d.clients++
+	d.mu.Unlock()
+	d.hub.serveReader(activity, activity.reader)
+	d.mu.Lock()
+	d.clients--
+	d.lastActive = time.Now()
+	d.mu.Unlock()
+}
+
+// authenticate consumes the first frame under the handshake deadline: it must
+// decode to an auth request whose token constant-time-matches the daemon's.
+// Every failure writes exactly one opaque error frame (when a frame was
+// readable at all) and leaves the caller to close the socket.
+func (d *Daemon) authenticate(conn *activityConn) bool {
+	_ = conn.SetReadDeadline(time.Now().Add(AuthHandshakeTimeout))
+	line, err := conn.reader.ReadBytes('\n')
+	if err != nil {
+		return false
+	}
+	var request wire.Request
+	if decodeErr := json.Unmarshal(line, &request); decodeErr != nil {
+		d.writeFrame(conn, wire.Response{Error: authFailure})
+		return false
+	}
+	var params wire.AuthParams
+	tokenOK := request.Method == wire.MethodAuth &&
+		json.Unmarshal(request.Params, &params) == nil &&
+		subtle.ConstantTimeCompare([]byte(params.Token), []byte(d.token)) == 1
+	if !tokenOK {
+		d.writeFrame(conn, wire.Response{ID: request.ID, Error: authFailure})
+		return false
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	d.mu.Lock()
+	d.lastActive = time.Now()
+	d.mu.Unlock()
+	result, _ := json.Marshal(wire.AuthResult{OK: true})
+	return d.writeFrame(conn, wire.Response{ID: request.ID, Result: result})
+}
+
+func (d *Daemon) writeFrame(conn net.Conn, response wire.Response) bool {
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		return false
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err = conn.Write(append(encoded, '\n'))
+	return err == nil
+}
+
+// watchIdle mirrors pkg/executor/daemon.go: a slow ticker over the idle
+// window that closes the daemon only while zero clients are connected.
+func (d *Daemon) watchIdle() {
+	interval := d.idleTimeout / 4
+	if interval <= 0 || interval > 250*time.Millisecond {
+		interval = 250 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-d.done:
+			return
+		case <-ticker.C:
+			d.mu.Lock()
+			idle := d.clients == 0 && time.Since(d.lastActive) >= d.idleTimeout
+			d.mu.Unlock()
+			if idle {
+				d.Close()
+				return
+			}
+		}
+	}
+}
+
+// activityConn keeps the daemon's idle bookkeeping honest: the hub's read
+// loop consumes through this wrapper, so any frame arriving counts as
+// activity and extends the idle window. The buffered reader travels with the
+// wrapper so the auth handshake's over-read stays in the stream.
+type activityConn struct {
+	net.Conn
+	daemon *Daemon
+	reader *bufio.Reader
+}
+
+func (c *activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.daemon.mu.Lock()
+		c.daemon.lastActive = time.Now()
+		c.daemon.mu.Unlock()
+	}
+	return n, err
+}
+
+// HubDir is the hub's runtime directory under the golemmus data dir; the
+// socket and token file live there with 0700/0600 permissions.
+func HubDir() string {
+	return filepath.Join(os.ExpandEnv("$HOME"), ".local", "share", "golemmus", "hub")
+}
+
+// DefaultSocketPath is the unix socket a hub daemon listens on when no
+// --socket or --listen is given.
+func DefaultSocketPath() string {
+	return filepath.Join(HubDir(), "hub.sock")
+}
+
+// DefaultTokenPath is the create-if-missing hub token file, stable across
+// daemon restarts.
+func DefaultTokenPath() string {
+	return filepath.Join(HubDir(), "token")
+}
+
+// ResolveToken applies the token precedence chain: an explicit flag token
+// wins, then the config file's hub.token, then the shared token file —
+// created with 0600 on first use and reused verbatim afterwards.
+func ResolveToken(flagToken, configToken string) (string, error) {
+	if flagToken != "" {
+		return flagToken, nil
+	}
+	if configToken != "" {
+		return configToken, nil
+	}
+	return EnsureTokenFile(DefaultTokenPath())
+}
+
+// EnsureTokenFile reads the token file, generating a 256-bit token into it
+// (0600 file, 0700 directory) when it does not exist yet.
+func EnsureTokenFile(path string) (string, error) {
+	if data, err := os.ReadFile(path); err == nil {
+		token := strings.TrimSpace(string(data))
+		if token == "" {
+			return "", fmt.Errorf("hub token file %s is empty", path)
+		}
+		return token, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("read hub token file: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return "", fmt.Errorf("create hub directory: %w", err)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate hub token: %w", err)
+	}
+	token := hex.EncodeToString(raw)
+	if err := os.WriteFile(path, append([]byte(token), '\n'), 0600); err != nil {
+		return "", fmt.Errorf("write hub token file: %w", err)
+	}
+	_ = os.Chmod(path, 0600)
+	return token, nil
+}
+
+// DaemonOptions carries the hub daemon command surface; the golemmus-hub
+// binary and the `golemmus hub` subcommand build the same daemon from it.
+type DaemonOptions struct {
+	SocketPath  string
+	ListenAddr  string
+	Token       string
+	ConfigToken string
+	WorkDir     string
+	IdleTimeout time.Duration
+	Logger      *slog.Logger
+}
+
+// ServeDaemon wires the full daemon: persistence-bound runtime, agent from
+// the application config, transport listener (stale socket removed, live one
+// reported), and the serve loop until the context ends or the hub shuts down.
+func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	token := opts.Token
+	if token == "" {
+		token = opts.ConfigToken
+	}
+	if token == "" {
+		resolved, err := EnsureTokenFile(DefaultTokenPath())
+		if err != nil {
+			return err
+		}
+		token = resolved
+	}
+
+	cfg, err := config.Load(filepath.Join(os.ExpandEnv("$HOME"), ".config", "golemmus", "config.yaml"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("load config: %w", err)
+		}
+		cfg = nil
+	}
+
+	dataDir := filepath.Join(os.ExpandEnv("$HOME"), ".local", "share", "golemmus")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return fmt.Errorf("create golemmus data directory: %w", err)
+	}
+	database, err := db.InitDB(filepath.Join(dataDir, "golemmus.db"))
+	if err != nil {
+		return fmt.Errorf("open hub database: %w", err)
+	}
+
+	workDir := opts.WorkDir
+	if workDir == "" {
+		workDir = dataDir
+	}
+
+	skills, err := tool.DiscoverSkills(
+		os.ExpandEnv("$HOME/.agents/skills"),
+		os.ExpandEnv("$HOME/.config/golemmus/skills"),
+		"skills",
+	)
+	if err != nil {
+		return fmt.Errorf("error listing skills: %w", err)
+	}
+	a := agent.NewAgent(agent.OptionsFromConfig(agent.AgentConfig{
+		Context:          ctx,
+		ActorType:        agent.ActorTypeAgent,
+		AppConfig:        cfg,
+		Logger:           logger,
+		Skills:           skills,
+		DB:               database,
+		SessionDirectory: workDir,
+	})...)
+	go a.Run()
+
+	runtime, err := NewRuntimeWithPersistence(a, database, workDir)
+	if err != nil {
+		return err
+	}
+	h, err := New(runtime)
+	if err != nil {
+		return err
+	}
+	d := NewDaemon(h, token, opts.IdleTimeout)
+
+	ln, err := listenDaemonTransport(opts)
+	if err != nil {
+		d.Close()
+		return err
+	}
+	logger.Info("hub daemon listening",
+		"socket", transportLabel(opts, ln), "work_dir", workDir,
+		"idle_timeout", opts.IdleTimeout.String())
+	serveErr := d.ServeListener(ctx, ln)
+	d.Close()
+	if exitErr := a.Exit(); exitErr != nil {
+		logger.Error("hub agent exit", "error", exitErr)
+	}
+	return serveErr
+}
+
+// listenDaemonTransport opens the unix socket (creating the 0700 directory,
+// removing a stale socket, refusing to pre-empt a live hub) or the TCP listen
+// address; the socket file is chmod-ed to 0600.
+func listenDaemonTransport(opts DaemonOptions) (net.Listener, error) {
+	if opts.ListenAddr != "" {
+		return net.Listen("tcp", opts.ListenAddr)
+	}
+	socketPath := opts.SocketPath
+	if socketPath == "" {
+		socketPath = DefaultSocketPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0700); err != nil {
+		return nil, fmt.Errorf("create hub socket directory: %w", err)
+	}
+	if _, err := os.Stat(socketPath); err == nil {
+		if socketIsLive(socketPath) {
+			return nil, fmt.Errorf("%w: a hub is already listening on %s", ErrHubAlreadyRunning, socketPath)
+		}
+		if err := os.Remove(socketPath); err != nil {
+			return nil, fmt.Errorf("remove stale hub socket: %w", err)
+		}
+	}
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return nil, fmt.Errorf("listen on %s: %w", socketPath, err)
+	}
+	if err := os.Chmod(socketPath, 0600); err != nil {
+		_ = ln.Close()
+		return nil, fmt.Errorf("chmod hub socket: %w", err)
+	}
+	return ln, nil
+}
+
+func socketIsLive(socketPath string) bool {
+	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func transportLabel(opts DaemonOptions, ln net.Listener) string {
+	if opts.ListenAddr != "" {
+		return ln.Addr().String()
+	}
+	if opts.SocketPath != "" {
+		return opts.SocketPath
+	}
+	return DefaultSocketPath()
+}

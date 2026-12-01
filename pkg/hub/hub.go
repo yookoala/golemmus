@@ -71,6 +71,18 @@ type Hub struct {
 	restoreMu       sync.Mutex
 	restores        map[string]*session.SessionRestoreHandoff
 	persistenceErr  error
+	shutdownMu      sync.Mutex
+	shutdownHook    func()
+}
+
+// SetShutdownHook registers the function the shutdown RPC runs after its
+// response has been queued to the requesting client. The daemon registers
+// its own graceful close here; a hub without a hook (embedded mode) rejects
+// the RPC.
+func (h *Hub) SetShutdownHook(hook func()) {
+	h.shutdownMu.Lock()
+	h.shutdownHook = hook
+	h.shutdownMu.Unlock()
 }
 
 // New attaches the hub runtime to its agent and starts recording. When the
@@ -211,6 +223,13 @@ func (h *Hub) projectEventLocked(event *agent.Event) {
 // ServeConn reads newline-delimited wire requests until the stream ends and
 // closes the connection's subscriptions afterwards.
 func (h *Hub) ServeConn(rw io.ReadWriteCloser) {
+	h.serveReader(rw, bufio.NewReader(rw))
+}
+
+// serveReader runs the request loop over an already-buffered stream so a
+// caller that consumed the first frames (the daemon's auth handshake) can
+// hand the connection over without losing buffered bytes.
+func (h *Hub) serveReader(rw io.ReadWriteCloser, reader *bufio.Reader) {
 	c := newConn(h, rw)
 	h.connMu.Lock()
 	h.conns[c] = struct{}{}
@@ -222,7 +241,6 @@ func (h *Hub) ServeConn(rw io.ReadWriteCloser) {
 		delete(h.conns, c)
 		h.connMu.Unlock()
 	}()
-	reader := bufio.NewReader(rw)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
@@ -281,6 +299,19 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleRestoreReject(request)
 	case wire.MethodTranscriptTail:
 		result, response.Error = h.handleTranscriptTail(request)
+	case wire.MethodShutdown:
+		h.shutdownMu.Lock()
+		hook := h.shutdownHook
+		h.shutdownMu.Unlock()
+		if hook == nil {
+			response.Error = "hub shutdown is only available on a hub daemon"
+			c.respond(response)
+			return
+		}
+		// The hook runs only after the accepted response is queued, so the
+		// closing daemon flushes it to the client before tearing streams down.
+		defer hook()
+		result = map[string]bool{"accepted": true}
 	default:
 		response.Error = fmt.Sprintf("unknown method %q", request.Method)
 		c.respond(response)

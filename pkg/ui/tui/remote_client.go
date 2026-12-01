@@ -336,6 +336,19 @@ func (c *RemoteAgentClient) BackgroundSubagents() bool {
 	return result.Active
 }
 
+// Authenticate sends the mandatory auth first frame on a hub daemon
+// connection; every other RPC requires it.
+func (c *RemoteAgentClient) Authenticate(token string) error {
+	return c.call(wire.MethodAuth, wire.AuthParams{Token: token}, nil)
+}
+
+// Shutdown asks the hub daemon to exit gracefully (final save, lease
+// release, listener down). On an embedded hub without a daemon it reports
+// the unavailable shutdown.
+func (c *RemoteAgentClient) Shutdown() error {
+	return c.call(wire.MethodShutdown, nil, nil)
+}
+
 // PrepareRestore asks the hub to lease and prepare a conversation session
 // for restoration; the result carries the pending attach ID and the durable
 // baseline the client views before deciding.
