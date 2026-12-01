@@ -184,56 +184,111 @@ func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, view
 	}
 	m.SessionBrowserVisible = false
 	m.Focus = FocusInputBox
-	return *m, func() tea.Msg {
-		var attach wire.SessionsAttachResult
-		var err error
-		if viewer {
-			attach, err = client.ViewSession(row.ID)
-		} else {
-			attach, err = client.AttachSession(row.ID)
-		}
-		msg := sessionBrowserAttachResultMsg{Row: row, Viewer: viewer, Attach: attach}
-		if err != nil {
-			msg.Err = err
-			msg.ErrIsBusy = strings.Contains(err.Error(), "session_busy")
+	return *m, func() tea.Msg { return runHubAttach(client, row, viewer) }
+}
+
+// runHubAttach performs the RPC sequence of one hub attach (controller claim
+// or viewer join): sessions_attach / sessions_view, then the windowed restore
+// handshake for a cold row or the transcript tail for a live join, and the
+// subscription re-point. The returned message carries the baseline window the
+// view swap rebuilds from.
+func runHubAttach(client hubSessionClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
+	var attach wire.SessionsAttachResult
+	var err error
+	if viewer {
+		attach, err = client.ViewSession(row.ID)
+	} else {
+		attach, err = client.AttachSession(row.ID)
+	}
+	msg := sessionBrowserAttachResultMsg{Row: row, Viewer: viewer, Attach: attach}
+	if err != nil {
+		msg.Err = err
+		msg.ErrIsBusy = strings.Contains(err.Error(), "session_busy")
+		return msg
+	}
+	if attach.SessionID == "" {
+		attach.SessionID = row.ID
+		msg.Attach = attach
+	}
+	if attach.AttachID != "" {
+		// Closed row: complete the windowed restore handshake the attach
+		// opened and rebuild from its committed baseline.
+		committed, commitErr := client.CommitHubRestore(attach.AttachID)
+		if commitErr != nil {
+			msg.Err = commitErr
 			return msg
 		}
-		if attach.SessionID == "" {
-			attach.SessionID = row.ID
+		msg.Window = committed.Window
+		msg.HasMore = committed.TotalItems > len(committed.Window.Items)
+		if attach.Session == nil {
+			summary := committed.Session
+			attach.Session = &summary
 			msg.Attach = attach
 		}
-		if attach.AttachID != "" {
-			// Closed row: complete the windowed restore handshake the attach
-			// opened and rebuild from its committed baseline.
-			committed, commitErr := client.CommitHubRestore(attach.AttachID)
-			if commitErr != nil {
-				msg.Err = commitErr
-				return msg
-			}
-			msg.Window = committed.Window
-			msg.HasMore = committed.TotalItems > len(committed.Window.Items)
-			if attach.Session == nil {
-				summary := committed.Session
-				attach.Session = &summary
-				msg.Attach = attach
-			}
-		} else {
-			// Live join: the baseline is the transcript tail of the running
-			// session, and the event stream is re-pointed at it.
-			tail, tailErr := client.TranscriptWindow(attach.SessionID, tuiTailLimit, "")
-			if tailErr != nil {
-				msg.Err = tailErr
-				return msg
-			}
-			msg.Window = tail.Window
-			msg.HasMore = tail.HasMore
-		}
-		if watchErr := client.WatchSession(attach); watchErr != nil {
-			msg.Err = watchErr
+	} else {
+		// Live join: the baseline is the transcript tail of the running
+		// session, and the event stream is re-pointed at it.
+		tail, tailErr := client.TranscriptWindow(attach.SessionID, tuiTailLimit, "")
+		if tailErr != nil {
+			msg.Err = tailErr
 			return msg
+		}
+		msg.Window = tail.Window
+		msg.HasMore = tail.HasMore
+	}
+	if watchErr := client.WatchSession(attach); watchErr != nil {
+		msg.Err = watchErr
+		return msg
+	}
+	return msg
+}
+
+// foreignResumeAttachCmd drives the existing hub attach flow for one
+// attach_foreign hand-off from the agent's /sessions command (pkg/agent
+// WithForeignResumeAttach): the controller claim runs the same RPC sequence a
+// browser attach uses; a busy or failed attach lands as a rejected sessions
+// command notice so the open selection stays retryable; a completed attach
+// lands as the browser-attach result the view swap consumes.
+func (g *GlobalState) foreignResumeAttachCmd(sessionID string) tea.Cmd {
+	if sessionID == "" {
+		return nil
+	}
+	client, ok := g.Agent.(hubSessionClient)
+	if !ok {
+		return func() tea.Msg {
+			return foreignResumeNotice(sessionID, errors.New("foreign session resume needs a hub connection"))
+		}
+	}
+	if g.Receiving {
+		return func() tea.Msg {
+			return foreignResumeNotice(sessionID, errors.New("finish or terminate the current turn first"))
+		}
+	}
+	return func() tea.Msg {
+		msg := runHubAttach(client, component.SessionBrowserRow{ID: sessionID}, false)
+		if msg.Err != nil {
+			return foreignResumeNotice(sessionID, msg.Err)
 		}
 		return msg
 	}
+}
+
+// foreignResumeNotice renders one failed foreign resume as a rejected
+// sessions command event through the regular command-notice path; the busy
+// refusal keeps the hub's session_busy reason in its message.
+func foreignResumeNotice(sessionID string, err error) agentEventMsg {
+	code := "attach_failed"
+	if strings.Contains(err.Error(), "session_busy") {
+		code = "session_busy"
+	}
+	return agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: "foreign-resume", Name: agent.CommandSessions,
+			Status: agent.CommandStatusRejected, Code: code,
+			Message: fmt.Sprintf("resume session %s: %v", sessionID, err),
+		},
+	}}
 }
 
 // completeBrowserAttach applies a successful attach as a view swap: the
