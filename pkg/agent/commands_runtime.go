@@ -166,14 +166,15 @@ func (c *sessionsCommand) handleSessionsCommand(request *Request) {
 		if eligibilityErr != nil {
 			description += " (" + eligibilityErr.Error() + ")"
 		}
-		// Foreign-directory sessions are browsable in an unscoped view but
-		// not yet actionable; cross-directory actions activate with the hub
-		// supervisor in a later phase.
+		// Foreign-directory sessions are browsable in an unscoped view;
+		// without the hub-routed resume capability they are not actionable,
+		// and cross-directory actions activate with the hub supervisor
+		// (WithForeignResumeAttach).
 		foreign := allDirectoriesView && sess.Directory != a.manager.Directory()
 		if foreign {
 			description += " (directory " + sess.Directory + ")"
 		}
-		options = append(options, SelectionOption{ID: sess.ID, Label: sess.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil || foreign})
+		options = append(options, SelectionOption{ID: sess.ID, Label: sess.UpdatedAt.Local().Format(time.DateTime), Description: description, Disabled: eligibilityErr != nil || (foreign && !a.foreignResumeAttach)})
 	}
 	a.manager.ReplaceSelections(request.ID, state)
 	tokenState, _ := json.Marshal(state.Token)
@@ -228,11 +229,16 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		return
 	}
 	// ID-first maintenance makes foreign rows selectable in unscoped views;
-	// the in-agent /sessions command keeps their resume and delete actions
-	// gated to its own directory exactly as in Phase 1-3. Cross-directory
-	// resume is the hub's attach path instead: sessions_attach builds the
-	// cold-attached runtime bound to the row's own directory (pkg/hub
-	// supervisor.go), where this gate does not apply.
+	// on a resume-capable agent (the hub supervisor's factory,
+	// WithForeignResumeAttach) a foreign resume is routed to the hub's attach
+	// path: the accepted attach_foreign command event carries the row id to
+	// the client, which runs sessions_attach on the row's own directory
+	// (pkg/hub supervisor.go). Incapable agents (sim/local) and all delete
+	// actions keep the Phase 1-3 rejection.
+	if sess.Directory != a.manager.Directory() && command.Result.Action == "resume" && a.foreignResumeAttach {
+		a.emitCommandEvent(request, CommandStatusAccepted, "attach_foreign", sess.ID)
+		return
+	}
 	if sess.Directory != a.manager.Directory() && (command.Result.Action == "resume" || command.Result.Action == "request_delete") {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session belongs to another directory")
 		return

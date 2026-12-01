@@ -46,6 +46,7 @@ type Agent struct {
 	subagentRecord          *subagentRecord
 	sessionsScopeMu         sync.Mutex
 	sessionsScopeDir        string
+	foreignResumeAttach     bool
 }
 
 // SessionsScopeAll is the sessions-view scope sentinel meaning "every

@@ -513,6 +513,14 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 					effect.Command = g.waitForNextEvent(msg.events)
 					return effect
 				}
+				if command.Code == "attach_foreign" && command.Status == agent.CommandStatusAccepted {
+					// The hub-routed foreign resume hand-off (pkg/agent
+					// WithForeignResumeAttach): drive the existing attach
+					// flow instead of a plain notice, keeping the event
+					// stream live while the attach RPC runs.
+					effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.foreignResumeAttachCmd(command.Message))
+					return effect
+				}
 			}
 			g.handleCommandEvent(msg.event.Command)
 			effect.RefreshConversation = true

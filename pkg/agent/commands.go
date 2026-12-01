@@ -203,7 +203,7 @@ func (r CommandUIResult) Validate() error {
 	if r.Cancelled && (r.OptionID != "" || r.Action != "") {
 		return fmt.Errorf("selection result cannot contain both an option and cancellation")
 	}
-	if r.Action != "" && r.Action != "resume" && r.Action != "request_delete" && r.Action != "confirm_delete" {
+	if r.Action != "" && r.Action != "resume" && r.Action != "request_delete" && r.Action != "confirm_delete" && r.Action != "attach_foreign" {
 		return fmt.Errorf("unknown selection action %q", r.Action)
 	}
 	if !r.Cancelled && r.OptionID == "" {

@@ -5046,3 +5046,142 @@ func conversationItemIDs(conversation *component.ConversationModel) []string {
 	}
 	return ids
 }
+
+// foreignResumeCommandEvent is the attach_foreign hand-off a hub-built agent
+// emits when a /sessions selection resumes a foreign-directory row.
+func foreignResumeCommandEvent(sessionID string) *agent.Event {
+	return &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+		RequestID: "foreign-resume-request", Name: agent.CommandSessions,
+		Status: agent.CommandStatusAccepted, Code: "attach_foreign", Message: sessionID,
+	}}
+}
+
+// TestForeignResumeCommandEventDrivesHubAttach pins the TUI half of the
+// foreign-resume routing: the attach_foreign command event drives the existing
+// hub attach flow (sessions_attach through the same seam the browser uses),
+// and the completed attach binds the viewed conversation to the foreign
+// session exactly like a browser attach.
+func TestForeignResumeCommandEventDrivesHubAttach(t *testing.T) {
+	client := &viewerSeedTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.CommandsLoaded = true
+	model.ViewWidth, model.ViewHeight = 120, 40
+
+	updated, cmd := model.Update(agentEventMsg{event: foreignResumeCommandEvent("foreign-row")})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("the attach_foreign hand-off emitted no attach command")
+	}
+	produced := cmd()
+	resMsg, isAttach := produced.(sessionBrowserAttachResultMsg)
+	if !isAttach {
+		t.Fatalf("the attach command produced %T, want the browser-attach result message", produced)
+	}
+	if resMsg.Attach.SessionID != "foreign-row" || len(client.attachCalls) != 1 || client.attachCalls[0] != "foreign-row" {
+		t.Fatalf("attach produced %+v after calls %v, want exactly one sessions_attach for foreign-row", resMsg.Attach, client.attachCalls)
+	}
+	applied, followUp := model.Update(resMsg)
+	model, isModel := applied.(BasicStateModel)
+	if !isModel {
+		t.Fatalf("the attach result produced %T, want BasicStateModel", applied)
+	}
+	_ = followUp
+	if model.tailPaging == nil || model.tailPaging.sessionID != "foreign-row" {
+		t.Fatalf("tail paging = %+v, want the view bound to the foreign session", model.tailPaging)
+	}
+	if model.SessionRole == "" || model.SessionState != "live" {
+		t.Fatalf("session role/state = %q/%q, want the completed controller attach", model.SessionRole, model.SessionState)
+	}
+}
+
+// busyAttachTestClient answers sessions_attach with the hub's typed
+// session_busy refusal.
+type busyAttachTestClient struct {
+	*browserFlowTestClient
+}
+
+func (c *busyAttachTestClient) AttachSession(sessionID string) (wire.SessionsAttachResult, error) {
+	c.attachCalls = append(c.attachCalls, sessionID)
+	return wire.SessionsAttachResult{}, errors.New("sessions_attach: session_busy: another connection controls this session")
+}
+
+// TestForeignResumeBusySurfacesCommandNoticeKeepsSelection pins the busy half
+// on the client: a second controller on the target turns the attach into a
+// session_busy command notice in the conversation, the view stays on the
+// original session, and the /sessions selection state survives.
+func TestForeignResumeBusySurfacesCommandNoticeKeepsSelection(t *testing.T) {
+	client := &busyAttachTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.CommandsLoaded = true
+	model.ViewWidth, model.ViewHeight = 120, 40
+	model.Selection = &agent.SelectionRequest{Name: agent.CommandSessions, CommandID: "pending-selection"}
+
+	updated, cmd := model.Update(agentEventMsg{event: foreignResumeCommandEvent("foreign-row")})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("the attach_foreign hand-off emitted no attach command")
+	}
+	noticeMsg, isEvent := cmd().(agentEventMsg)
+	if !isEvent {
+		t.Fatalf("the busy attach produced %T, want a command-notice event message", cmd())
+	}
+	applied, _ := model.Update(noticeMsg)
+	model, isModel := applied.(BasicStateModel)
+	if !isModel {
+		t.Fatalf("the notice produced %T, want BasicStateModel", applied)
+	}
+	var sawBusy bool
+	if model.Conversation != nil {
+		for _, item := range model.Conversation.Snapshot().Items {
+			if strings.Contains(item.Text, "session_busy") {
+				sawBusy = true
+			}
+		}
+	}
+	if !sawBusy {
+		t.Fatalf("conversation items = %v, want a session_busy command notice", conversationItemIDs(model.Conversation))
+	}
+	if model.tailPaging != nil {
+		t.Fatalf("tail paging = %+v, want the viewed session untouched after a busy attach", model.tailPaging)
+	}
+	if model.Selection == nil || model.Selection.CommandID != "pending-selection" {
+		t.Fatalf("selection = %+v, want the /sessions selection state intact", model.Selection)
+	}
+}
+
+// TestForeignResumeRejectedCommandStaysPlainNotice pins that the interception
+// only reacts to attach_foreign: the old rejection (what sim and local agents
+// still produce) flows through as a plain command notice and never drives an
+// attach.
+func TestForeignResumeRejectedCommandStaysPlainNotice(t *testing.T) {
+	client := &viewerSeedTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.CommandsLoaded = true
+
+	rejected := &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+		RequestID: "rejected-resume", Name: agent.CommandSessions,
+		Status: agent.CommandStatusRejected, Code: "session_unavailable", Message: "selected session belongs to another directory",
+	}}
+	updated, _ := model.Update(agentEventMsg{event: rejected})
+	model = updated.(BasicStateModel)
+	if len(client.attachCalls) != 0 {
+		t.Fatalf("attach calls = %v, want no hub attach driven by the old rejection", client.attachCalls)
+	}
+	if model.tailPaging != nil {
+		t.Fatalf("tail paging = %+v, want the view untouched", model.tailPaging)
+	}
+	var sawRejection bool
+	if model.Conversation != nil {
+		for _, item := range model.Conversation.Snapshot().Items {
+			if strings.Contains(item.Text, "belongs to another directory") {
+				sawRejection = true
+			}
+		}
+	}
+	if !sawRejection {
+		t.Fatalf("conversation items = %v, want the rejection notice", conversationItemIDs(model.Conversation))
+	}
+}
