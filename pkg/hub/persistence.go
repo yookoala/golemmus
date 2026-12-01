@@ -45,7 +45,15 @@ type coordinator struct {
 	cancelHistory    func()
 	cancelTranscript func()
 	onStatus         func(wire.SessionStatus)
-	mu               sync.Mutex
+
+	// Hub-side title generation (summarizer.go): the summarizer and its bound
+	// come from the runtime's supervisor config and never change after the
+	// coordinator is built; titleRequested records the single attempt.
+	summarizer     func(string) (string, error)
+	titleTimeout   time.Duration
+	titleRequested bool
+
+	mu sync.Mutex
 }
 
 // projectorRef re-resolves the runtime's canonical projector so restore swaps
@@ -74,6 +82,7 @@ func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseT
 	return &coordinator{
 		database: database, directory: conversation.Directory, sessionID: conversation.ID, leaseToken: leaseToken,
 		agent: rt.Agent, projector: projectorRef{runtime: rt}, onStatus: onStatus,
+		summarizer: rt.titleSummarizer, titleTimeout: rt.titleSummarizeTimeout,
 		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Preview: conversation.Preview, Title: conversation.Title},
 	}
 }
@@ -242,6 +251,7 @@ func (s *coordinator) receiveTranscript(snapshot transcript.Snapshot) {
 	}
 	s.snapshot.Transcript, s.snapshot.Preview = data, sessionPreview(snapshot)
 	_ = s.saveLocked()
+	s.maybeSummarizeTitleLocked(snapshot)
 }
 
 func (s *coordinator) SetTitle(title string) {
@@ -306,6 +316,7 @@ func (s *coordinator) notifyLocked() {
 		status.Error = s.leaseErr.Error()
 	}
 	status.OwnershipLost = s.lostLease
+	status.Title = s.snapshot.Title
 	if s.onStatus != nil {
 		s.onStatus(status)
 	}

@@ -122,6 +122,10 @@ type supervisorConfig struct {
 	DetachGrace     time.Duration
 	MaxLiveRuntimes int
 	ExecutorRunner  ssh.Runner
+
+	// TitleSummarizeTimeout bounds one hub-side session title summarization
+	// (summarizer.go); zero selects DefaultTitleSummarizeTimeout.
+	TitleSummarizeTimeout time.Duration
 }
 
 // supervisor owns the hub's session runtimes: a registry keyed by
@@ -133,6 +137,11 @@ type supervisorConfig struct {
 type supervisor struct {
 	cfg supervisorConfig
 	hub *Hub
+
+	// titleSummarizer is the hub-side session title generator built from
+	// cfg.AppConfig's default provider (nil when there is none); adopt hands
+	// it to every runtime it takes in. See summarizer.go.
+	titleSummarizer func(string) (string, error)
 
 	mu             sync.Mutex
 	buildMu        sync.Mutex
@@ -159,11 +168,15 @@ func newSupervisor(cfg supervisorConfig) *supervisor {
 	if cfg.MaxLiveRuntimes <= 0 {
 		cfg.MaxLiveRuntimes = MaxLiveRuntimes
 	}
+	if cfg.TitleSummarizeTimeout <= 0 {
+		cfg.TitleSummarizeTimeout = DefaultTitleSummarizeTimeout
+	}
 	return &supervisor{
-		cfg:            cfg,
-		runtimes:       make(map[string]*Runtime),
-		attachRuntimes: make(map[string]*Runtime),
-		executors:      make(map[string]*executorEntry),
+		cfg:             cfg,
+		titleSummarizer: titleSummarizerFor(cfg.AppConfig),
+		runtimes:        make(map[string]*Runtime),
+		attachRuntimes:  make(map[string]*Runtime),
+		executors:       make(map[string]*executorEntry),
 	}
 }
 
@@ -457,6 +470,8 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 	s.ordered = append(s.ordered, runtime)
 	s.adopted = append(s.adopted, runtime)
 	runtime.hub = s.hub
+	runtime.titleSummarizer = s.titleSummarizer
+	runtime.titleSummarizeTimeout = s.cfg.TitleSummarizeTimeout
 	runtime.setState(RuntimeStateLive)
 	s.mu.Unlock()
 

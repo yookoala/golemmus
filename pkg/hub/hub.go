@@ -104,6 +104,20 @@ type Runtime struct {
 	// exists. See executors.go.
 	credsMu              sync.Mutex
 	pendingExecutorCreds map[string]db.ExecutorSessionCredential
+
+	// titleSummarizer/titleSummarizeTimeout come from the supervisor config at
+	// adopt time and feed the coordinator's one-shot hub-side title generation
+	// (summarizer.go).
+	titleSummarizer       func(string) (string, error)
+	titleSummarizeTimeout time.Duration
+
+	// subagentProjectors accumulate the transcript of each stamped child event
+	// (event.SubagentID set by subagentEventPublisher) under its subagent id;
+	// subagent_inspect serves windowed pages from them, and the main canonical
+	// transcript never sees those events. projMu guards the map and each
+	// projector. See subagent_rpc.go.
+	subagentProjectors     map[string]*projector.Projector
+	subagentProjectorOrder []string
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -402,6 +416,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleExecutorsHints(request)
 	case wire.MethodExecutorSwitch:
 		result, response.Error = h.handleExecutorSwitch(c, request)
+	case wire.MethodSubagentsState:
+		result, response.Error = h.handleSubagentsState(c, request)
+	case wire.MethodSubagentInspect:
+		result, response.Error = h.handleSubagentInspect(c, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
@@ -784,6 +802,11 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 
 func (rt *Runtime) projectEventLocked(event *agent.Event) {
 	switch {
+	case event.SubagentID != "":
+		// Stamped child events belong to their own transcript: the runtime
+		// accumulates a per-subagent projector (subagent_rpc.go) and the
+		// canonical conversation never sees them.
+		rt.projectSubagentEventLocked(event)
 	case event.Kind == agent.EventKindCommand && event.Command != nil && event.SubagentID == "":
 		// Forwarded child-agent command events carry SubagentID on the parent
 		// bus (subagentEventPublisher); the legacy TUI routed them to the

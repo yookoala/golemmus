@@ -27,6 +27,15 @@ type AgentClient interface {
 	Terminate()
 }
 
+// hubManagedAgent reports whether a session client is the hub RPC client. A
+// hub-backed session generates its title in the daemon (hub/summarizer.go) and
+// persists there, so the client-side title summarizer runs only for sim and
+// local agents.
+func hubManagedAgent(client AgentClient) bool {
+	_, ok := client.(*RemoteAgentClient)
+	return ok
+}
+
 // sessionsScopeClient is the optional capability for switching the hub-side
 // sessions listing between directory views, asserted against m.Agent like
 // historySnapshotClient.
@@ -632,6 +641,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.routeSessionBrowserMsg(msg)
 	case sessionBrowserAttachResultMsg:
 		return m.completeBrowserAttach(msg)
+	case subagentSeedMsg:
+		return m.applySubagentSeed(msg)
 	case transcriptPageMsg:
 		return m.applyTranscriptPage(msg)
 	}

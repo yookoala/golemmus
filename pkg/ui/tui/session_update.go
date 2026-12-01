@@ -252,6 +252,12 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		} else if msg.Error != "" {
 			g.SessionError = "Conversation autosave failed"
 		}
+		// The hub generates session titles (pkg/hub summarizer.go); a status
+		// notification carrying one keeps the live display's title in sync
+		// with the row the daemon just titled.
+		if msg.Title != "" && msg.Title != g.SessionTitle {
+			g.SessionTitle = msg.Title
+		}
 	case sessionHeartbeatMsg:
 		effect.Handled = true
 		if err := g.Session.Heartbeat(); err != nil {
@@ -766,7 +772,11 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		return promptSubmission{Attempted: true, Refresh: true}
 	}
 	if runtime.titleEligible && !runtime.titleResolved && !runtime.titleInFlight {
-		if summarizer := configuredTitleSummarizer(); summarizer != nil {
+		// Phase 5: a hub-backed session gets its title from the daemon
+		// (hub/summarizer.go, delivered through session summaries), so the
+		// client-side summarizer belongs to sim and local agents only. Naming
+		// a title here would otherwise spend a model call the hub also spends.
+		if summarizer := configuredTitleSummarizer(); summarizer != nil && !hubManagedAgent(g.Agent) {
 			runtime.pendingTitleContent = content
 			runtime.pendingTitlePrompt = parsed.Text
 			runtime.pendingTitleTurnID = turnID

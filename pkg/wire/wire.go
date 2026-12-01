@@ -45,6 +45,8 @@ const (
 	MethodExecutorsDirs           = "executors_dirs"
 	MethodExecutorsHints          = "executors_hints"
 	MethodExecutorSwitch          = "executor_switch"
+	MethodSubagentsState          = "subagents_state"
+	MethodSubagentInspect         = "subagent_inspect"
 )
 
 // Notification method names (hub → client, no request id).
@@ -274,6 +276,10 @@ type EventGapParams struct {
 type SessionStatus struct {
 	Error         string `json:"error,omitempty"`
 	OwnershipLost bool   `json:"ownership_lost,omitempty"`
+	// Title carries the hub-generated session title when the row's title
+	// changes after the connection attached (pkg/hub summarizer.go), so live
+	// clients keep their display in sync without re-listing sessions.
+	Title string `json:"title,omitempty"`
 }
 
 // ScopeCycleParams steps the hub-side sessions listing view scope.
@@ -616,4 +622,52 @@ type ExecutorSwitchParams struct {
 // switch.
 type ExecutorSwitchResult struct {
 	State agent.ExecutorState `json:"state"`
+}
+
+// SubagentsStateParams names the conversation session whose subagent tree to
+// report; empty follows the connection's attached runtime.
+type SubagentsStateParams struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// SubagentSummary is one child agent (or deeper descendant) of a runtime's
+// agent, shaped like the lifecycle events the same child emits on the parent
+// bus: a viewer that attaches mid-turn seeds its subagent tabs from it.
+type SubagentSummary struct {
+	ID             string  `json:"id"`
+	ParentID       string  `json:"parent_id,omitempty"`
+	Description    string  `json:"description,omitempty"`
+	ProviderName   string  `json:"provider_name,omitempty"`
+	ModelLabel     string  `json:"model_label,omitempty"`
+	State          string  `json:"state"`
+	ExecutorID     string  `json:"executor_id,omitempty"`
+	ElapsedSeconds float64 `json:"elapsed_seconds"`
+	Background     bool    `json:"background,omitempty"`
+}
+
+// SubagentsStateResult is the bounded depth-first snapshot of one runtime's
+// subagent tree.
+type SubagentsStateResult struct {
+	Subagents []SubagentSummary `json:"subagents"`
+}
+
+// SubagentInspectParams requests one page of one subagent's transcript: the
+// hub accumulates a transcript per stamped SubagentID, and the page rules
+// (default/bounded limit, before_item_id cursor walking older) are exactly
+// transcript_tail's.
+type SubagentInspectParams struct {
+	SubagentID   string `json:"subagent_id"`
+	Limit        int    `json:"limit"`
+	BeforeItemID string `json:"before_item_id,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+}
+
+// SubagentInspectResult is one windowed page of a subagent transcript, with
+// the same cursor semantics TranscriptTailResult reports.
+type SubagentInspectResult struct {
+	SubagentID   string `json:"subagent_id"`
+	Window       Window `json:"window"`
+	OldestItemID string `json:"oldest_item_id,omitempty"`
+	HasMore      bool   `json:"has_more"`
+	TotalItems   int    `json:"total_items"`
 }
