@@ -526,19 +526,23 @@ func validateSimParagraphLimits(minimum, maximum int) error {
 	return nil
 }
 
-// warnHubPathIgnoredAgentFlags prints one stderr warning per agent-
-// configuration flag set on the socket-hub TUI path. As of Phase 4 the
-// hub TUI path forwards --system-prompt and --agent to the hub as
-// AttachParams (pkg/wire) on session attaches, so those two flags no
-// longer warn; the provider-proxy flags stay daemon-owned and still warn.
-// Flags that are unset stay silent.
-func warnHubPathIgnoredAgentFlags(systemPrompt, proxyURL, proxyAPIKey string, agentName []string) {
+// warnHubPathIgnoredAgentFlags prints one warning per agent-configuration
+// flag that cannot travel to the hub. --system-prompt and --agent travel on
+// every hub path as AttachParams (pkg/wire), and since Phase 5 the provider-
+// proxy flags travel too on the autostarted private daemon — forwarded as
+// --proxy-url/--proxy-api-key when the child starts. What cannot travel is a
+// proxy flag set against a shared --hub daemon, which is already configured;
+// only those warn. Unset flags stay silent.
+func warnHubPathIgnoredAgentFlags(out io.Writer, hubShared bool, proxyURL, proxyAPIKey string) {
+	if !hubShared {
+		return
+	}
 	const reason = "ignored: the hub daemon owns agent configuration"
 	if strings.TrimSpace(proxyURL) != "" {
-		fmt.Fprintf(os.Stderr, "--proxy %s\n", reason)
+		fmt.Fprintf(out, "--proxy %s\n", reason)
 	}
 	if strings.TrimSpace(proxyAPIKey) != "" {
-		fmt.Fprintf(os.Stderr, "--proxy-api-key %s\n", reason)
+		fmt.Fprintf(out, "--proxy-api-key %s\n", reason)
 	}
 }
 
@@ -566,9 +570,9 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		}
 		return
 	}
-	warnHubPathIgnoredAgentFlags(systemPrompt, proxyURL, proxyAPIKey, agentName)
+	warnHubPathIgnoredAgentFlags(os.Stderr, tuiHubAddress != "", proxyURL, proxyAPIKey)
 	l := slog.Default()
-	cfg, err := loadAppConfigWithProxy(l, proxyURL, proxyAPIKey)
+	cfg, err := loadHubPathAppConfig(l)
 	if err != nil {
 		l.Error("Failed to load configuration", "error", err)
 		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
@@ -593,7 +597,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 	if tuiHubAddress != "" {
 		transport, err = connectHubTransport(context.Background(), l, tuiHubAddress, directory)
 	} else {
-		transport, err = startPrivateHub(context.Background(), l, directory)
+		transport, err = startPrivateHub(context.Background(), l, directory, proxyURL, proxyAPIKey)
 	}
 	if err != nil {
 		l.Error("Hub connection failed", "error", err)
@@ -691,6 +695,24 @@ func golemmusDataDir() string {
 
 func loadAppConfig(l *slog.Logger) (*config.Config, error) {
 	return loadAppConfigWithProxy(l, "", "")
+}
+
+// loadHubPathAppConfig reads the user config for the hub TUI path without the
+// proxy FetchConfig pass: the daemon owns provider-proxy wiring (forwarded
+// flags on autostart, --proxy-url on a shared daemon), so the client only
+// needs the file's local settings — and fetching the proxy client-side would
+// spend the very round trip the daemon now makes.
+func loadHubPathAppConfig(l *slog.Logger) (*config.Config, error) {
+	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
+	cfg, err := config.Load(configPath)
+	if os.IsNotExist(err) {
+		l.Warn("Config file not found, hub path runs on daemon-side configuration", "path", configPath)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	return cfg, nil
 }
 
 func loadAppConfigWithProxy(l *slog.Logger, proxyURL, proxyAPIKey string) (*config.Config, error) {

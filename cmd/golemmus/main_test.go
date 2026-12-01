@@ -1784,7 +1784,7 @@ func TestPrivateHubAutostartLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonical directory: %v", err)
 	}
-	transport, err := startPrivateHub(context.Background(), slog.Default(), directory)
+	transport, err := startPrivateHub(context.Background(), slog.Default(), directory, "", "")
 	if err != nil {
 		t.Fatalf("start private hub: %v", err)
 	}
@@ -1904,7 +1904,7 @@ func TestPrivateHubCrashSurfacesCleanError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonical directory: %v", err)
 	}
-	transport, err := startPrivateHub(context.Background(), slog.Default(), directory)
+	transport, err := startPrivateHub(context.Background(), slog.Default(), directory, "", "")
 	if err != nil {
 		t.Fatalf("start private hub: %v", err)
 	}
