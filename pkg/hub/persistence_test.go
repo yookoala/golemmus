@@ -119,9 +119,9 @@ func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
-	h.projMu.Lock()
+	runtime.projMu.Lock()
 	hubSnapshot := runtime.Projector.Snapshot()
-	h.projMu.Unlock()
+	runtime.projMu.Unlock()
 	if !jsonEqual(normalized, hubSnapshot) {
 		t.Fatalf("normalized row transcript differs from hub projector snapshot:\nrow:  %#v\nhub: %#v", normalized, hubSnapshot)
 	}
@@ -265,13 +265,13 @@ func TestHubCoordinatorSnapshotRaceDuringFirstSend(t *testing.T) {
 		}}
 	}
 	close(events)
-	go h.record(events)
+	go runtime.record(events)
 
-	if err := h.ensureCoordinator(); err != nil {
+	if err := runtime.ensureCoordinator(); err != nil {
 		t.Fatalf("first-send coordinator: %v", err)
 	}
 	waitFor(t, "recorder to drain the command burst", func() bool {
-		return h.rt.Journal.lastSeq() >= 200
+		return runtime.Journal.lastSeq() >= 200
 	})
 	sessionID := h.SessionID()
 	h.Close()
@@ -333,7 +333,7 @@ func TestHubSubagentCommandEventsNotPersisted(t *testing.T) {
 
 	// Replay a child-forwarded command event (stamped with SubagentID on the
 	// parent bus) followed by a parent-scoped command notice.
-	h.record(chanSpy(t, []*agent.Event{
+	runtime.record(chanSpy(t, []*agent.Event{
 		{Kind: agent.EventKindCommand, SubagentID: "child-1", Command: &agent.CommandEvent{
 			RequestID: "cmd-child", Name: agent.CommandCompact, Status: agent.CommandStatusAccepted, Message: "child compact notice",
 		}},
@@ -429,9 +429,9 @@ func TestHubLeaseRevocationSurfacesOwnershipLost(t *testing.T) {
 	}
 
 	// The next heartbeat tick must observe the loss and fail the renewal.
-	h.coordinatorMu.Lock()
-	coordinator := h.coordinator
-	h.coordinatorMu.Unlock()
+	runtime.coordinatorMu.Lock()
+	coordinator := runtime.coordinator
+	runtime.coordinatorMu.Unlock()
 	if coordinator == nil {
 		t.Fatal("hub has no coordinator after a turn")
 	}
@@ -458,9 +458,9 @@ func TestHubLeaseRevocationSurfacesOwnershipLost(t *testing.T) {
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("post-loss turn: %v", err)
 	}
-	h.coordinatorMu.Lock()
-	coordinator = h.coordinator
-	h.coordinatorMu.Unlock()
+	runtime.coordinatorMu.Lock()
+	coordinator = runtime.coordinator
+	runtime.coordinatorMu.Unlock()
 	if coordinator == nil || coordinator.ID() != sessionID {
 		t.Fatal("hub coordinator was replaced after lease loss")
 	}

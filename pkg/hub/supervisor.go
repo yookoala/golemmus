@@ -180,7 +180,7 @@ func (s *supervisor) newHub() (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	h.Runtime, h.rt = runtime, runtime
+	h.rt = runtime
 	return h, nil
 }
 
@@ -810,6 +810,13 @@ func (s *supervisor) closeRuntimeNow(runtime *Runtime) {
 		}
 	}
 	s.ordered = kept
+	keptAdopted := s.adopted[:0]
+	for _, registered := range s.adopted {
+		if registered != runtime {
+			keptAdopted = append(keptAdopted, registered)
+		}
+	}
+	s.adopted = keptAdopted
 	for attachID, owner := range s.attachRuntimes {
 		if owner == runtime {
 			delete(s.attachRuntimes, attachID)

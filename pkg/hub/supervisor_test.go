@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -85,7 +86,7 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 	if defaultRuntime == nil {
 		t.Fatal("supervisor has no default runtime")
 	}
-	if defaultRuntime != h.rt {
+	if defaultRuntime != h.defaultRuntime() {
 		t.Fatal("the hub's runtime is not the supervisor's default runtime")
 	}
 	if defaultRuntime.Agent == nil || defaultRuntime.Projector == nil || defaultRuntime.Journal == nil {
@@ -109,7 +110,7 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 	}
 
 	// The canonical transcript is the default runtime's projector.
-	snapshot := h.rt.Projector.Snapshot()
+	snapshot := h.defaultRuntime().Projector.Snapshot()
 	var sawUser, sawAssistant bool
 	for _, item := range snapshot.Items {
 		switch item.Kind {
@@ -613,13 +614,14 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	}()
 
 	// The default runtime is directory-bound to the hub's work directory.
-	if h.rt.Directory != dirA {
-		t.Fatalf("default runtime directory = %q, want %q", h.rt.Directory, dirA)
+	hubRuntime := h.defaultRuntime()
+	if hubRuntime.Directory != dirA {
+		t.Fatalf("default runtime directory = %q, want %q", hubRuntime.Directory, dirA)
 	}
-	if scope := h.rt.Agent.SessionsScope(); scope != dirA {
+	if scope := hubRuntime.Agent.SessionsScope(); scope != dirA {
 		t.Fatalf("default runtime sessions scope = %q, want the manager directory %q", scope, dirA)
 	}
-	if workDir := h.rt.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirA {
+	if workDir := hubRuntime.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirA {
 		t.Fatalf("default runtime executor workdir = %q, want %q", workDir, dirA)
 	}
 
@@ -627,7 +629,7 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open runtime for %s: %v", rowB.ID, err)
 	}
-	if runtimeB == h.rt {
+	if runtimeB == hubRuntime {
 		t.Fatal("opening a second session reused the default runtime")
 	}
 	if runtimeB.Directory != dirB {
@@ -650,14 +652,14 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	if prompt := promptOfAgent(t, runtimeB.Agent); !strings.Contains(prompt, "bravo-skill") {
 		t.Fatalf("runtime B system prompt does not carry the skill of %s:\n%s", dirB, prompt)
 	}
-	if prompt := promptOfAgent(t, h.rt.Agent); strings.Contains(prompt, "bravo-skill") {
+	if prompt := promptOfAgent(t, hubRuntime.Agent); strings.Contains(prompt, "bravo-skill") {
 		t.Fatalf("default runtime system prompt carries a skill of another directory:\n%s", prompt)
 	}
 	// Attach params apply only at factory construction.
 	if prompt := promptOfAgent(t, runtimeB.Agent); !strings.Contains(prompt, "b-only prompt") {
 		t.Fatalf("runtime B system prompt does not carry the attach system prompt:\n%s", prompt)
 	}
-	if prompt := promptOfAgent(t, h.rt.Agent); strings.Contains(prompt, "b-only prompt") {
+	if prompt := promptOfAgent(t, hubRuntime.Agent); strings.Contains(prompt, "b-only prompt") {
 		t.Fatalf("the attach system prompt leaked into the default runtime:\n%s", prompt)
 	}
 	// The skill tools are registered on the built agent (registry probe).
@@ -819,6 +821,74 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	directories := decodeDirectories(t, nextFrame(t, wireClient, 5*time.Second))
 	if len(directories) != 2 || directories[0] != dirA || directories[1] != dirB {
 		t.Fatalf("sessions_directories = %v, want both session directories newest-first", directories)
+	}
+}
+
+// TestHubNoPromotedRuntimeState pins the Phase 5 F2 shape: Hub embeds no
+// Runtime and mirrors none of its state — the default runtime is reachable
+// only through defaultRuntime(), and the hub-level accessors (SessionID,
+// Close) route through it.
+func TestHubNoPromotedRuntimeState(t *testing.T) {
+	hubType := reflect.TypeOf(Hub{})
+	for index := 0; index < hubType.NumField(); index++ {
+		field := hubType.Field(index)
+		if field.Anonymous {
+			t.Fatalf("Hub embeds %s; the default runtime must only be reachable through defaultRuntime()", field.Type)
+		}
+	}
+	for _, name := range []string{
+		"Agent", "Projector", "Journal", "Database", "Directory",
+		"coordinator", "coordinatorMu", "projMu", "recorderCancel",
+		"heartbeatDone", "restores", "controller", "graceTimer",
+		"factoryBuilt", "activeTurnID", "agentExitOnce",
+	} {
+		if _, found := hubType.FieldByName(name); found {
+			t.Fatalf("Hub still mirrors runtime state in field %q", name)
+		}
+	}
+
+	server := streamingMockServer(t, "promoted answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+
+	client := connectHub(t, h)
+	defer client.Close()
+	events, cancel := client.Subscribe()
+	defer cancel()
+	if err := client.Send(&agent.Request{Content: "promoted prompt", TurnID: "promoted-turn"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+
+	// Hub-level access resolves through defaultRuntime(), and the hub and
+	// supervisor report the same instance.
+	runtime := h.defaultRuntime()
+	if runtime == nil {
+		t.Fatal("hub has no default runtime after a turn")
+	}
+	if runtime != h.sup.defaultRuntime() {
+		t.Fatal("the hub's defaultRuntime() is not the supervisor's default runtime")
+	}
+	if h.SessionID() != runtime.SessionID() {
+		t.Fatalf("hub SessionID = %q, default runtime SessionID = %q: the accessor does not route through defaultRuntime()", h.SessionID(), runtime.SessionID())
+	}
+	if h.SessionID() == "" {
+		t.Fatal("hub SessionID is empty after a persisted turn")
+	}
+
+	h.Close()
+	if state := runtime.currentState(); state != RuntimeStateClosed {
+		t.Fatalf("default runtime state after Hub.Close = %q, want closed: Close must route through the supervisor's runtimes", state)
+	}
+	if err := h.sup.exitRuntimes(); err != nil {
+		t.Fatalf("exit runtimes: %v", err)
 	}
 }
 

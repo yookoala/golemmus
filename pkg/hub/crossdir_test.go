@@ -55,7 +55,7 @@ func TestCrossDirectoryAttachAndResume(t *testing.T) {
 		t.Fatalf("cross-directory attach result = %+v, want a restore handoff over row %s", attached, rowB.ID)
 	}
 	runtimeB := h.sup.runtimeFor(rowB.ID)
-	if runtimeB == nil || runtimeB == h.rt {
+	if runtimeB == nil || runtimeB == h.defaultRuntime() {
 		t.Fatalf("attached runtime = %v, want a second runtime for the row's directory", runtimeB)
 	}
 	if runtimeB.Directory != dirB {
