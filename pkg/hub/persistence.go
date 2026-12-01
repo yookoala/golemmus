@@ -110,10 +110,11 @@ func (rt *Runtime) adoptCoordinator(conversation db.ConversationSession, leaseTo
 	if rt.Database == nil {
 		return nil, fmt.Errorf("hub persistence requires a database")
 	}
-	if conversation.Directory != rt.Directory {
-		return nil, fmt.Errorf("restored session does not belong to the hub directory")
-	}
-	current, err := rt.Database.GetConversationSession(conversation.ID, conversation.Directory)
+	// No directory guard here: the runtime that adopted this session was built
+	// with a directory-matched sessions manager (supervisor.go), so the handoff
+	// it leases already belongs to it, and the fetch below is ID-first — the
+	// cross-directory attach of Phase 4 depends on that.
+	current, err := rt.Database.GetConversationSession(conversation.ID, "")
 	if err != nil {
 		return nil, err
 	}
