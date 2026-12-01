@@ -14,6 +14,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/executor/ssh"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -109,7 +110,9 @@ func (rt *Runtime) setState(state runtimeState) {
 
 // supervisorConfig is what the supervisor needs to build session runtimes:
 // the application config, the hub database, the default work directory, and
-// the lifecycle limits. Zero values take the named defaults.
+// the lifecycle limits. Zero values take the named defaults. ExecutorRunner
+// overrides the daemon-side SSH runner used for remote executors (tests
+// inject a fake); nil uses the real ssh command runner.
 type supervisorConfig struct {
 	Context         context.Context
 	AppConfig       *config.Config
@@ -118,6 +121,7 @@ type supervisorConfig struct {
 	WorkDir         string
 	DetachGrace     time.Duration
 	MaxLiveRuntimes int
+	ExecutorRunner  ssh.Runner
 }
 
 // supervisor owns the hub's session runtimes: a registry keyed by
@@ -137,6 +141,7 @@ type supervisor struct {
 	adopted        []*Runtime
 	primary        *Runtime
 	attachRuntimes map[string]*Runtime
+	executors      map[string]*executorEntry
 	closed         bool
 }
 
@@ -158,6 +163,7 @@ func newSupervisor(cfg supervisorConfig) *supervisor {
 		cfg:            cfg,
 		runtimes:       make(map[string]*Runtime),
 		attachRuntimes: make(map[string]*Runtime),
+		executors:      make(map[string]*executorEntry),
 	}
 }
 
@@ -613,6 +619,9 @@ func (s *supervisor) closeRuntimes() error {
 	for _, runtime := range runtimes {
 		failure = errors.Join(failure, runtime.close())
 	}
+	// Executor connections are hub-global: the registry only closes after
+	// every runtime has done its final save (daemon-shutdown close).
+	s.closeExecutors()
 	return failure
 }
 

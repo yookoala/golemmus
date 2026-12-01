@@ -96,6 +96,14 @@ type Runtime struct {
 	turnMu        sync.Mutex
 	activeTurnID  string
 	agentExitOnce sync.Once
+
+	// pendingExecutorCreds holds executor session credentials stored before
+	// this runtime has a conversation row (a fresh default runtime that
+	// connects an executor before its first send); credsMu guards them, and
+	// flushPendingExecutorCredentials keys them under the row id once it
+	// exists. See executors.go.
+	credsMu              sync.Mutex
+	pendingExecutorCreds map[string]db.ExecutorSessionCredential
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -380,6 +388,20 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsView(c, request)
 	case wire.MethodSessionsDetach:
 		result, response.Error = h.handleSessionsDetach(c, request)
+	case wire.MethodExecutorsList:
+		result, response.Error = h.handleExecutorsList(c, request)
+	case wire.MethodExecutorsConnect:
+		result, response.Error = h.handleExecutorsConnect(c, request)
+	case wire.MethodExecutorsCreate:
+		result, response.Error = h.handleExecutorsCreate(c, request)
+	case wire.MethodExecutorsDelete:
+		result, response.Error = h.handleExecutorsDelete(request)
+	case wire.MethodExecutorsDirs:
+		result, response.Error = h.handleExecutorsDirs(c, request)
+	case wire.MethodExecutorsHints:
+		result, response.Error = h.handleExecutorsHints(request)
+	case wire.MethodExecutorSwitch:
+		result, response.Error = h.handleExecutorSwitch(c, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook

@@ -161,6 +161,9 @@ func (rt *Runtime) ensureCoordinator() error {
 		// reached while coordinatorMu is held.
 		rt.hub.sup.indexRuntime(rt, coordinator.ID())
 	}
+	// A credential stored before this row existed (executor connect/create on
+	// a fresh default runtime) is keyed under the new row id now.
+	rt.flushPendingExecutorCredentials(coordinator.ID())
 	return nil
 }
 
