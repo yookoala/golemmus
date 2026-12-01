@@ -77,17 +77,21 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 		t.Fatalf("supervised hub: %v", err)
 	}
 
-	// The supervisor owns exactly one runtime at startup: the default one, and
-	// the hub-level Phase 3 surface is that same runtime.
-	if count := h.sup.runtimeCount(); count != 1 {
-		t.Fatalf("supervisor runtime count = %d, want the single default runtime", count)
+	// The supervisor wires the default runtime lazily: nothing is built before
+	// the first resolution, and the hub-level Phase 3 surface is that same
+	// runtime — the same instance while it is live.
+	if count := h.sup.runtimeCount(); count != 0 {
+		t.Fatalf("supervisor runtime count = %d, want the default runtime built lazily", count)
 	}
 	defaultRuntime := h.sup.defaultRuntime()
 	if defaultRuntime == nil {
-		t.Fatal("supervisor has no default runtime")
+		t.Fatal("supervisor did not build its default runtime on first resolution")
 	}
-	if defaultRuntime != h.defaultRuntime() {
-		t.Fatal("the hub's runtime is not the supervisor's default runtime")
+	if defaultRuntime != h.defaultRuntime() || defaultRuntime != h.sup.defaultRuntime() {
+		t.Fatal("the default runtime re-resolved to a different instance while live")
+	}
+	if count := h.sup.runtimeCount(); count != 1 {
+		t.Fatalf("supervisor runtime count = %d, want the single default runtime", count)
 	}
 	if defaultRuntime.Agent == nil || defaultRuntime.Projector == nil || defaultRuntime.Journal == nil {
 		t.Fatalf("default runtime is not fully built: %#v", defaultRuntime)
@@ -919,4 +923,159 @@ func decodeDirectories(t *testing.T, frame rawWireFrame) []string {
 		t.Fatalf("decode sessions_directories result: %v", err)
 	}
 	return result
+}
+
+// TestDefaultRuntimeAttachParamsFirstWins pins the Phase 5 F5 contract:
+// prepare_restore's optional AttachParams shape the default runtime only on
+// its first construction — the first requesting connection's agent config
+// wins, and a later connection with different flags cannot hijack the live
+// default runtime's prompt.
+func TestDefaultRuntimeAttachParamsFirstWins(t *testing.T) {
+	server := streamingMockServer(t, "first wins answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	seeded := createConversationRow(t, database, directory, "first wins row")
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	decodePrepare := func(frame rawWireFrame) wire.PrepareRestoreResult {
+		var result wire.PrepareRestoreResult
+		if err := json.Unmarshal(frame.Result, &result); err != nil {
+			t.Fatalf("decode prepare_restore result: %v", err)
+		}
+		return result
+	}
+
+	firstConn := dialRawHub(t, h)
+	first := decodePrepare(mustRPC(t, firstConn, "fw-prepare-1", wire.MethodPrepareRestore, wire.PrepareRestoreParams{
+		ID:           seeded.ID,
+		AttachParams: &wire.AttachParams{SystemPrompt: "first-wins alpha prompt"},
+	}))
+	runtime := h.sup.defaultRuntime()
+	if runtime == nil {
+		t.Fatal("prepare_restore with attach params did not resolve a default runtime")
+	}
+	if prompt := promptOfAgent(t, runtime.Agent); !strings.Contains(prompt, "first-wins alpha prompt") {
+		t.Fatalf("default runtime prompt built without the first request's attach params:\n%s", prompt)
+	}
+	mustRPC(t, firstConn, "fw-reject-1", wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: first.AttachID})
+
+	secondConn := dialRawHub(t, h)
+	second := decodePrepare(mustRPC(t, secondConn, "fw-prepare-2", wire.MethodPrepareRestore, wire.PrepareRestoreParams{
+		ID:           seeded.ID,
+		AttachParams: &wire.AttachParams{SystemPrompt: "second bravo prompt"},
+	}))
+	mustRPC(t, secondConn, "fw-reject-2", wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: second.AttachID})
+
+	if live := h.sup.defaultRuntime(); live != runtime {
+		t.Fatal("a later attach request replaced the live default runtime instead of leaving it alone")
+	}
+	prompt := promptOfAgent(t, runtime.Agent)
+	if !strings.Contains(prompt, "first-wins alpha prompt") {
+		t.Fatalf("live default runtime lost the first-wins prompt:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "second bravo prompt") {
+		t.Fatalf("the second connection hijacked the live default runtime's prompt:\n%s", prompt)
+	}
+}
+
+// TestDefaultRuntimeGraceClosesAndRebuilds pins Phase 5 F3 uniform grace:
+// the default runtime gets a real detach-grace timer like every other
+// runtime — final save, lease release, and registry drop — and the next
+// default-runtime resolution rebuilds a fresh instance from the hub config,
+// starting a new conversation row on its first turn.
+func TestDefaultRuntimeGraceClosesAndRebuilds(t *testing.T) {
+	server := streamingMockServer(t, "grace rebuild answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.DetachGrace = 150 * time.Millisecond
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	first := h.sup.defaultRuntime()
+	if first == nil {
+		t.Fatal("supervisor has no default runtime")
+	}
+
+	client := connectHub(t, h)
+	events, cancel := client.Subscribe()
+	if err := client.Send(&agent.Request{Content: "grace prompt", TurnID: "grace-turn"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	cancel()
+	sessionID := h.SessionID()
+	if sessionID == "" {
+		t.Fatal("default runtime has no conversation session after a turn")
+	}
+	if h.sup.defaultRuntime() != first {
+		t.Fatal("the default runtime re-resolved to a different instance while live")
+	}
+	if state := first.currentState(); state != RuntimeStateLive {
+		t.Fatalf("default runtime state = %q, want live", state)
+	}
+
+	// The last connection leaving puts the default runtime under the detach
+	// grace; its timer closes it like any other runtime.
+	client.Close()
+	waitFor(t, "grace-expiry close of the default runtime", func() bool {
+		return first.currentState() == RuntimeStateClosed && h.sup.runtimeCount() == 0
+	})
+	if _, err := database.LeaseConversationSession(sessionID, "", "outsider", 30*time.Second); err != nil {
+		t.Fatalf("outsider lease after the default runtime's grace close: %v", err)
+	}
+	_ = database.ReleaseConversationSessionLease(sessionID, "outsider")
+
+	rebuilt := h.sup.defaultRuntime()
+	if rebuilt == nil {
+		t.Fatal("no default runtime after the grace close: the lazy rebuild did not happen")
+	}
+	if rebuilt == first {
+		t.Fatal("the default runtime re-resolved to the closed instance, want a fresh rebuild")
+	}
+	if rebuilt.Directory != directory {
+		t.Fatalf("rebuilt runtime directory = %q, want the hub work directory %q", rebuilt.Directory, directory)
+	}
+	if rebuilt.currentState() != RuntimeStateLive {
+		t.Fatalf("rebuilt runtime state = %q, want live", rebuilt.currentState())
+	}
+
+	// The rebuilt default runtime starts a new row on its first turn; the
+	// closed row stays resumable (its lease is free, asserted above).
+	retry := connectHub(t, h)
+	defer retry.Close()
+	retryEvents, retryCancel := retry.Subscribe()
+	defer retryCancel()
+	if err := retry.Send(&agent.Request{Content: "rebuild prompt", TurnID: "rebuild-turn"}); err != nil {
+		t.Fatalf("rebuild send: %v", err)
+	}
+	if err := waitForTurnEnd(t, retryEvents); err != nil {
+		t.Fatalf("rebuild turn: %v", err)
+	}
+	if newID := h.SessionID(); newID == "" || newID == sessionID {
+		t.Fatalf("rebuilt default runtime session = %q, want a fresh row (old %q)", newID, sessionID)
+	}
 }

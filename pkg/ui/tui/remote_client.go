@@ -495,10 +495,18 @@ func (c *RemoteAgentClient) Shutdown() error {
 
 // PrepareRestore asks the hub to lease and prepare a conversation session
 // for restoration; the result carries the pending attach ID and the durable
-// baseline the client views before deciding.
+// baseline the client views before deciding. The client's stored agent
+// configuration (--system-prompt/--agent) travels with it: when this restore
+// is what makes the hub build its default runtime, that is the configuration
+// the runtime is built with.
 func (c *RemoteAgentClient) PrepareRestore(id string) (wire.PrepareRestoreResult, error) {
+	request := wire.PrepareRestoreParams{ID: id}
+	if c.attachParams.SystemPrompt != "" || c.attachParams.AgentProfile != "" {
+		attach := c.attachParams
+		request.AttachParams = &attach
+	}
 	var result wire.PrepareRestoreResult
-	if err := c.call(wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: id}, &result); err != nil {
+	if err := c.call(wire.MethodPrepareRestore, request, &result); err != nil {
 		return wire.PrepareRestoreResult{}, err
 	}
 	return result, nil

@@ -36,6 +36,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 func TestConfigHelpCommandDocumentsAndParsesExample(t *testing.T) {
@@ -2490,4 +2491,86 @@ func TestSharedHubClientCloseKeepsDaemonAlive(t *testing.T) {
 	if !strings.Contains(string(final.Transcript), "shared close continuation") {
 		t.Fatalf("final saved row = %q, want the continuation prompt persisted", final.Preview)
 	}
+}
+
+// TestResumeOverHubCarriesAgentFlags pins the Phase 5 F5 client half: the
+// --system-prompt/--agent configuration stored on the hub transport travels
+// inside prepare_restore's AttachParams, so a resume that makes the hub build
+// its default runtime builds it with the resuming client's agent config.
+func TestResumeOverHubCarriesAgentFlags(t *testing.T) {
+	hubSide, clientSide := net.Pipe()
+	client := tui.NewRemoteAgentClient(clientSide)
+	defer func() {
+		clientSide.Close()
+		hubSide.Close()
+	}()
+
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+	resumedRow := wire.SessionSummary{ID: "flags-resume-row", Directory: directory}
+
+	var framesMu sync.Mutex
+	var prepareParams json.RawMessage
+	responderDone := make(chan struct{})
+	go func() {
+		defer close(responderDone)
+		decoder := json.NewDecoder(hubSide)
+		encoder := json.NewEncoder(hubSide)
+		for {
+			var request wire.Request
+			if err := decoder.Decode(&request); err != nil {
+				return
+			}
+			var result any
+			switch request.Method {
+			case wire.MethodSessionsNewestAvailable:
+				result = wire.NewestAvailableResult{Session: resumedRow, Available: true}
+			case wire.MethodPrepareRestore:
+				framesMu.Lock()
+				prepareParams = append(json.RawMessage(nil), request.Params...)
+				framesMu.Unlock()
+				result = wire.PrepareRestoreResult{AttachID: "flags-attach", Session: resumedRow, Window: wire.Window{}}
+			case wire.MethodRestoreCommit:
+				result = wire.PrepareRestoreResult{AttachID: "flags-attach", Session: resumedRow, Window: wire.Window{}}
+			default:
+				result = map[string]bool{"ok": true}
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				return
+			}
+			if err := encoder.Encode(wire.Response{ID: request.ID, Result: encoded}); err != nil {
+				return
+			}
+		}
+	}()
+
+	client.SetAttachParams(wire.AttachParams{SystemPrompt: "resume flags prompt", AgentProfile: "flags-agent"})
+	if !resumeSessionOverHub(slog.Default(), client, directory) {
+		t.Fatal("resume over hub did not resume the newest available row")
+	}
+
+	framesMu.Lock()
+	captured := append(json.RawMessage(nil), prepareParams...)
+	framesMu.Unlock()
+	if len(captured) == 0 {
+		t.Fatal("the resume flow sent no prepare_restore frame")
+	}
+	var prepared wire.PrepareRestoreParams
+	if err := json.Unmarshal(captured, &prepared); err != nil {
+		t.Fatalf("decode captured prepare_restore params: %v", err)
+	}
+	if prepared.ID != resumedRow.ID {
+		t.Fatalf("prepare_restore session = %q, want %q", prepared.ID, resumedRow.ID)
+	}
+	if prepared.AttachParams == nil {
+		t.Fatalf("prepare_restore params = %s, want the client's attach params", captured)
+	}
+	if prepared.AttachParams.SystemPrompt != "resume flags prompt" || prepared.AttachParams.AgentProfile != "flags-agent" {
+		t.Fatalf("prepare_restore attach params = %+v, want the --system-prompt/--agent configuration", prepared.AttachParams)
+	}
+	clientSide.Close()
+	<-responderDone
 }

@@ -186,6 +186,13 @@ func New(rt *Runtime) (*Hub, error) {
 	if err := sup.adopt(rt); err != nil {
 		return nil, err
 	}
+	// The adopted runtime is this hub's default: an empty supervisor config
+	// cannot lazily build one.
+	sup.mu.Lock()
+	if sup.primary == nil {
+		sup.primary = rt
+	}
+	sup.mu.Unlock()
 	return h, nil
 }
 
@@ -298,12 +305,18 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 	case wire.MethodSend:
 		result, response.Error = h.handleSend(c, request)
 	case wire.MethodTerminate:
-		c.attachedRuntime().Agent.Terminate()
+		if runtime := c.attachedRuntime(); runtime != nil {
+			runtime.Agent.Terminate()
+		}
 	case wire.MethodEventsSubscribe:
 		h.handleSubscribe(c, request, &response)
 		return
 	case wire.MethodCommandsList:
-		result = c.attachedRuntime().Agent.Commands()
+		if runtime := c.attachedRuntime(); runtime != nil {
+			result = runtime.Agent.Commands()
+		} else {
+			response.Error = fmt.Sprintf("%s: the hub has no default runtime", request.Method)
+		}
 	case wire.MethodSessionsScopeCycle:
 		var params wire.ScopeCycleParams
 		if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -311,7 +324,13 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 			c.respond(response)
 			return
 		}
-		result = wire.ScopeResult{Scope: c.attachedRuntime().Agent.CycleSessionsScope(params.Delta)}
+		if runtime := c.attachedRuntime(); runtime == nil {
+			response.Error = fmt.Sprintf("%s: the hub has no default runtime", request.Method)
+			c.respond(response)
+			return
+		} else {
+			result = wire.ScopeResult{Scope: runtime.Agent.CycleSessionsScope(params.Delta)}
+		}
 	case wire.MethodSessionsScopeSet:
 		var params wire.ScopeSetParams
 		if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -319,10 +338,20 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 			c.respond(response)
 			return
 		}
-		c.attachedRuntime().Agent.SetSessionsScope(params.Scope)
-		result = wire.ScopeResult{Scope: c.attachedRuntime().Agent.SessionsScope()}
+		runtime := c.attachedRuntime()
+		if runtime == nil {
+			response.Error = fmt.Sprintf("%s: the hub has no default runtime", request.Method)
+			c.respond(response)
+			return
+		}
+		runtime.Agent.SetSessionsScope(params.Scope)
+		result = wire.ScopeResult{Scope: runtime.Agent.SessionsScope()}
 	case wire.MethodBackgroundSubagents:
-		result = wire.BackgroundSubagentsResult{Active: c.attachedRuntime().Agent.BackgroundSubagents()}
+		if runtime := c.attachedRuntime(); runtime != nil {
+			result = wire.BackgroundSubagentsResult{Active: runtime.Agent.BackgroundSubagents()}
+		} else {
+			result = wire.BackgroundSubagentsResult{}
+		}
 	case wire.MethodPrepareRestore:
 		result, response.Error = h.handlePrepareRestore(c, request)
 	case wire.MethodRestoreCommit:
@@ -388,6 +417,9 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 // arrive through the recorder.
 func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 	runtime := c.attachedRuntime()
+	if runtime == nil {
+		return nil, "send: the hub has no default runtime"
+	}
 	var params wire.SendParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
@@ -456,6 +488,11 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		return
 	}
 	runtime := c.attachedRuntime()
+	if runtime == nil {
+		response.Error = "events_subscribe: the hub has no default runtime"
+		c.respond(*response)
+		return
+	}
 	cancel, replayed, oldestSeq := runtime.Journal.subscribe(params.FromSeq, c.deliverEvent)
 	c.replaceSubscribeCancel(cancel)
 	attachSeq := params.FromSeq
@@ -646,6 +683,12 @@ func (h *Hub) handleSessionsDetach(c *conn, request wire.Request) (any, string) 
 	}
 	c.runtimeMu.Lock()
 	attached, role := c.runtime, c.role
+	if attached == nil {
+		// An unattached connection implicitly follows the hub's default
+		// runtime: that following is what a sessions_detach on the default's
+		// session ends. The follow itself stays dynamic.
+		attached = h.sup.peekDefaultRuntime()
+	}
 	c.role = roleNone
 	c.runtimeMu.Unlock()
 	if attached != target {
@@ -670,7 +713,12 @@ func (h *Hub) releaseConn(c *conn) {
 	c.runtime, c.claim, c.role = nil, nil, roleNone
 	c.runtimeMu.Unlock()
 	if runtime == nil {
-		return
+		// An unattached connection followed the hub's default runtime: its
+		// departure may be what detaches the default.
+		runtime = h.sup.peekDefaultRuntime()
+		if runtime == nil {
+			return
+		}
 	}
 	if h.sup.connClosed(c, runtime, role) {
 		h.sup.notifyRuntimeState(runtime, "", "", string(RuntimeStateDetached))
