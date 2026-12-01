@@ -64,6 +64,7 @@ func newRootCommand() *cobra.Command {
 	command.Flags().BoolVar(&printToken, "print-token", false, "Print the resolved hub token and exit")
 	command.Flags().StringVar(&opts.WorkDir, "work-dir", "", "Hub default session directory")
 	command.Flags().DurationVar(&opts.IdleTimeout, "idle-timeout", hub.DefaultIdleTimeout, "Exit after this long with no connections (0 disables)")
+	command.Flags().DurationVar(&opts.DetachGrace, "detach-grace", hub.DefaultDetachGrace, "How long an unattached session runtime stays live holding its lease")
 	command.AddCommand(newVersionCommand())
 	return command
 }

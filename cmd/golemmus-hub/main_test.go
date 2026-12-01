@@ -49,6 +49,17 @@ func TestHubPrintTokenUsesTokenFile(t *testing.T) {
 	}
 }
 
+// TestHubDaemonLifecycleFlagParity pins the daemon flag surface: golemmus-hub
+// accepts the same lifecycle flags the `golemmus hub` subcommand does.
+func TestHubDaemonLifecycleFlagParity(t *testing.T) {
+	command := newRootCommand()
+	for _, name := range []string{"socket", "listen", "token", "print-token", "work-dir", "idle-timeout", "detach-grace"} {
+		if command.Flags().Lookup(name) == nil {
+			t.Fatalf("golemmus-hub is missing the --%s lifecycle flag", name)
+		}
+	}
+}
+
 // TestHubPrintTokenFlagOverridesFile pins the precedence surface: an explicit
 // --token prints as-is without creating the token file, and a config
 // hub.token wins over the file but loses to the flag.

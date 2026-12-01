@@ -135,9 +135,9 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	if !baselineSeed {
 		t.Fatalf("commit baseline transcript = %#v, want the seeded conversation", committedBaseline.Window.Items)
 	}
-	hubB.projMu.Lock()
-	committed := hubB.rt.Projector.Snapshot()
-	hubB.projMu.Unlock()
+	runtimeB.projMu.Lock()
+	committed := runtimeB.Projector.Snapshot()
+	runtimeB.projMu.Unlock()
 	var committedSeed bool
 	for _, item := range committed.Items {
 		if item.Kind == transcript.KindUserMessage && item.Text == "seed prompt" {
@@ -148,9 +148,9 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("hub B projector after commit = %#v, want the seeded conversation", committed.Items)
 	}
 	// The hub coordinator adopted the restored session lease.
-	hubB.coordinatorMu.Lock()
-	adoptedID := hubB.coordinator.ID()
-	hubB.coordinatorMu.Unlock()
+	runtimeB.coordinatorMu.Lock()
+	adoptedID := runtimeB.coordinator.ID()
+	runtimeB.coordinatorMu.Unlock()
 	if adoptedID != seedID {
 		t.Fatalf("coordinator session = %s, want the restored %s", adoptedID, seedID)
 	}
@@ -162,9 +162,9 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	if err := waitForTurnEnd(t, eventsB); err != nil {
 		t.Fatalf("post-restore turn: %v", err)
 	}
-	hubB.projMu.Lock()
-	afterContinue := hubB.rt.Projector.Snapshot()
-	hubB.projMu.Unlock()
+	runtimeB.projMu.Lock()
+	afterContinue := runtimeB.Projector.Snapshot()
+	runtimeB.projMu.Unlock()
 	var sawContinue bool
 	for _, item := range afterContinue.Items {
 		if item.Kind == transcript.KindUserMessage && item.Text == "continued" {
@@ -276,7 +276,7 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 	recorded := make(chan *agent.Event, 1)
 	recorded <- &agent.Event{Kind: agent.EventKindSession, SessionHandoff: handoff}
 	close(recorded)
-	hubB.record(recorded)
+	runtimeB.record(recorded)
 
 	var attachID string
 	waitFor(t, "session frame with attach id", func() bool {
@@ -307,9 +307,9 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 	if !sawSeed {
 		t.Fatalf("baseline transcript = %#v, want the seeded conversation", baseline.Window.Items)
 	}
-	hubB.coordinatorMu.Lock()
-	adoptedID := hubB.coordinator.ID()
-	hubB.coordinatorMu.Unlock()
+	runtimeB.coordinatorMu.Lock()
+	adoptedID := runtimeB.coordinator.ID()
+	runtimeB.coordinatorMu.Unlock()
 	if adoptedID != seedID {
 		t.Fatalf("coordinator session = %s, want the restored %s", adoptedID, seedID)
 	}
@@ -446,5 +446,81 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 	}
 	if err := liveAgent.Exit(); err != nil {
 		t.Fatalf("hub B agent exit: %v", err)
+	}
+}
+
+// TestRepeatColdAttachReusesHandoff pins the Phase 5 F7 idempotence: a
+// connection that repeats prepare_restore on a session whose handoff it
+// already holds gets the same attach id and baseline, and the runtime holds
+// exactly one pending handoff — never a stack. After the handoff resolves, a
+// fresh prepare mints a fresh one.
+func TestRepeatColdAttachReusesHandoff(t *testing.T) {
+	server := streamingMockServer(t, "repeat handoff answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	seeded := createConversationRow(t, database, directory, "repeat handoff row")
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	client := dialRawHub(t, h)
+	decodePrepare := func(frame rawWireFrame) wire.PrepareRestoreResult {
+		var result wire.PrepareRestoreResult
+		if err := json.Unmarshal(frame.Result, &result); err != nil {
+			t.Fatalf("decode prepare_restore result: %v", err)
+		}
+		return result
+	}
+
+	first := decodePrepare(mustRPC(t, client, "rc-prepare-1", wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: seeded.ID}))
+	second := decodePrepare(mustRPC(t, client, "rc-prepare-2", wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: seeded.ID}))
+	if first.AttachID == "" {
+		t.Fatal("first prepare_restore carried no attach id")
+	}
+	if second.AttachID != first.AttachID {
+		t.Fatalf("repeat prepare_restore minted attach %q, want the pending %q reused", second.AttachID, first.AttachID)
+	}
+	if second.Session.ID != seeded.ID || first.Session.ID != seeded.ID {
+		t.Fatalf("prepare results carry sessions %q and %q, want the seeded %s", first.Session.ID, second.Session.ID, seeded.ID)
+	}
+	if second.TotalItems != first.TotalItems || second.AttachID != first.AttachID {
+		t.Fatalf("reused handoff baseline = %+v, want the first prepare's %+v", second, first)
+	}
+
+	runtime := h.defaultRuntime()
+	if ids := runtime.pendingRestoreIDs(); len(ids) != 1 {
+		t.Fatalf("pending handoffs = %v, want exactly one for the repeated prepare", ids)
+	}
+
+	// Resolving the handoff releases it: a later prepare for the same
+	// session is a fresh handoff, never the stale attach id.
+	mustRPC(t, client, "rc-reject-1", wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: first.AttachID})
+	if ids := runtime.pendingRestoreIDs(); len(ids) != 0 {
+		t.Fatalf("pending handoffs after reject = %v, want none", ids)
+	}
+	fresh := decodePrepare(mustRPC(t, client, "rc-prepare-3", wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: seeded.ID}))
+	if fresh.AttachID == first.AttachID {
+		t.Fatalf("prepare after reject reused the resolved attach id %q, want a fresh handoff", fresh.AttachID)
+	}
+	if ids := runtime.pendingRestoreIDs(); len(ids) != 1 {
+		t.Fatalf("pending handoffs after the fresh prepare = %v, want exactly one", ids)
+	}
+	if frame := rpcRoundTrip(t, client, "rc-commit-2", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: fresh.AttachID}); frame.Error != "" {
+		t.Fatalf("restore_commit on the fresh handoff: %s", frame.Error)
+	}
+	if ids := runtime.pendingRestoreIDs(); len(ids) != 0 {
+		t.Fatalf("pending handoffs after commit = %v, want none", ids)
+	}
+	if sessionID := h.SessionID(); sessionID != seeded.ID {
+		t.Fatalf("default runtime coordinator after commit = %s, want the restored %s", sessionID, seeded.ID)
 	}
 }

@@ -1790,6 +1790,14 @@ func TestPrivateHubAutostartLifecycle(t *testing.T) {
 	if transport.child == nil {
 		t.Fatal("autostart did not spawn a hub child")
 	}
+	// Phase 5 flag parity: autostart forwards --detach-grace (named default)
+	// to the private hub child; --idle-timeout stays daemon-default.
+	if _, ok := hubChildFlag(t, transport.child.Args, "detach-grace"); !ok {
+		t.Fatalf("autostart child args = %v, want --detach-grace forwarded", transport.child.Args)
+	}
+	if _, ok := hubChildFlag(t, transport.child.Args, "idle-timeout"); ok {
+		t.Fatalf("autostart child args = %v, want --idle-timeout left to the daemon default", transport.child.Args)
+	}
 	if _, err := os.Stat(transport.socketPath); err != nil {
 		t.Fatalf("hub socket: %v", err)
 	}
@@ -1850,6 +1858,33 @@ func TestPrivateHubAutostartLifecycle(t *testing.T) {
 		t.Fatalf("outsider lease after hub shutdown: %v", err)
 	}
 	_ = database.ReleaseConversationSessionLease(row.ID, "outsider")
+}
+
+// hubChildFlag reports whether one autostarted hub child was spawned with
+// --name and a parseable duration value, returning that value.
+func hubChildFlag(t *testing.T, args []string, name string) (time.Duration, bool) {
+	t.Helper()
+	for index, arg := range args {
+		if arg == "--"+name && index+1 < len(args) {
+			value, err := time.ParseDuration(args[index+1])
+			if err != nil {
+				t.Fatalf("--%s value = %q, want a parseable duration", name, args[index+1])
+			}
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+// TestGolemmusHubCommandLifecycleFlags pins the daemon flag parity: both
+// daemon binaries accept the same lifecycle flags.
+func TestGolemmusHubCommandLifecycleFlags(t *testing.T) {
+	command := newHubCommand()
+	for _, name := range []string{"idle-timeout", "detach-grace"} {
+		if command.Flags().Lookup(name) == nil {
+			t.Fatalf("golemmus hub is missing the --%s lifecycle flag", name)
+		}
+	}
 }
 
 // TestPrivateHubCrashSurfacesCleanError kills the hub child mid-session: the

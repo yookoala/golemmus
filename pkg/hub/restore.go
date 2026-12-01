@@ -26,12 +26,31 @@ func (h *Hub) handlePrepareRestore(c *conn, request wire.Request) (any, string) 
 		return nil, "prepare_restore requires a session id"
 	}
 	runtime := c.attachedRuntime()
+	if attachID, live := runtime.pendingConnRestore(c, params.ID); live {
+		if handoff, held := runtime.peekRestore(attachID); held {
+			// This connection already holds a pending handoff for the
+			// session: repeat the same result instead of stacking a second
+			// lease on the agent operation gate.
+			window, totalItems, windowErr := baselineWindow(handoff.Transcript())
+			if windowErr != nil {
+				return nil, fmt.Sprintf("%s: baseline window: %v", request.Method, windowErr)
+			}
+			return wire.PrepareRestoreResult{
+				AttachID:   attachID,
+				Session:    sessionSummaryOf(handoff.Session()),
+				Window:     window,
+				TotalItems: totalItems,
+				AttachSeq:  runtime.Journal.lastSeq(),
+			}, ""
+		}
+	}
 	handoff, err := runtime.Agent.PrepareSessionRestore(params.ID)
 	if err != nil {
 		return nil, err.Error()
 	}
 	attachID := uuid.NewString()
 	runtime.registerRestore(attachID, handoff)
+	runtime.registerConnRestore(c, params.ID, attachID)
 	h.sup.indexAttach(attachID, runtime)
 	conversation := handoff.Session()
 	window, totalItems, err := baselineWindow(handoff.Transcript())
@@ -130,13 +149,59 @@ func (rt *Runtime) registerRestore(attachID string, handoff *session.SessionRest
 	rt.restores[attachID] = handoff
 }
 
-func (rt *Runtime) takeRestore(attachID string) (*session.SessionRestoreHandoff, bool) {
+// connRestoreKey names one connection's pending prepare_restore for one
+// session on this runtime.
+type connRestoreKey struct {
+	c         *conn
+	sessionID string
+}
+
+// pendingConnRestore reports the attach id of the handoff this connection
+// already holds for the session, if any.
+func (rt *Runtime) pendingConnRestore(c *conn, sessionID string) (string, bool) {
+	rt.restoreMu.Lock()
+	defer rt.restoreMu.Unlock()
+	attachID, ok := rt.connRestores[connRestoreKey{c: c, sessionID: sessionID}]
+	return attachID, ok
+}
+
+// registerConnRestore records that this connection's prepare_restore for the
+// session is held under attachID.
+func (rt *Runtime) registerConnRestore(c *conn, sessionID, attachID string) {
+	rt.restoreMu.Lock()
+	defer rt.restoreMu.Unlock()
+	if rt.connRestores == nil {
+		rt.connRestores = make(map[connRestoreKey]string)
+	}
+	rt.connRestores[connRestoreKey{c: c, sessionID: sessionID}] = attachID
+}
+
+// peekRestore returns a pending handoff without taking it.
+func (rt *Runtime) peekRestore(attachID string) (*session.SessionRestoreHandoff, bool) {
 	rt.restoreMu.Lock()
 	defer rt.restoreMu.Unlock()
 	handoff, ok := rt.restores[attachID]
+	return handoff, ok
+}
+
+// dropConnRestoreLocked clears the (conn, session) entries that pointed at a
+// resolved handoff. restoreMu must be held.
+func (rt *Runtime) dropConnRestoreLocked(attachID string) {
+	for key, recorded := range rt.connRestores {
+		if recorded == attachID {
+			delete(rt.connRestores, key)
+		}
+	}
+}
+
+func (rt *Runtime) takeRestore(attachID string) (*session.SessionRestoreHandoff, bool) {
+	rt.restoreMu.Lock()
+	handoff, ok := rt.restores[attachID]
 	if ok {
 		delete(rt.restores, attachID)
+		rt.dropConnRestoreLocked(attachID)
 	}
+	rt.restoreMu.Unlock()
 	return handoff, ok
 }
 
@@ -147,6 +212,7 @@ func (rt *Runtime) rejectRestore(attachID string, reason error) bool {
 	handoff, ok := rt.restores[attachID]
 	if ok {
 		delete(rt.restores, attachID)
+		rt.dropConnRestoreLocked(attachID)
 	}
 	rt.restoreMu.Unlock()
 	if !ok {

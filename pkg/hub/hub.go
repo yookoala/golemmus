@@ -76,6 +76,13 @@ type Runtime struct {
 	stateMu sync.Mutex
 	state   runtimeState
 
+	// connRestores maps a (connection, session id) pair whose cold-attach
+	// prepare_restore handoff is already pending to its attach id, so a
+	// connection that repeats the prepare on a session it is already
+	// restoring reuses the handoff instead of stacking another one. Guarded
+	// by restoreMu.
+	connRestores map[connRestoreKey]string
+
 	// controller is the connection holding this runtime's explicit attach
 	// claim, and graceTimer is the pending detach-grace close; both are
 	// supervisor-owned and guarded by supervisor.mu. factoryBuilt marks a
@@ -119,11 +126,9 @@ func NewRuntimeWithPersistence(a *agent.Agent, database *db.DB, directory string
 // the supervisor's default runtime, which is what the Phase 3 single-client
 // behavior runs on.
 //
-// The default runtime is embedded so the Phase 3 hub-level surface — rt,
-// projMu, coordinator, coordinatorMu, record, ensureCoordinator — *is* that
-// runtime's state: nothing session-scoped is left hub-level.
+// The default runtime is not embedded: hub-level access goes through
+// defaultRuntime(), and nothing session-scoped is mirrored hub-level.
 type Hub struct {
-	*Runtime
 	rt             *Runtime
 	sup            *supervisor
 	closeOnce      sync.Once
@@ -172,7 +177,6 @@ func (h *Hub) currentWriteTimeout() time.Duration {
 func New(rt *Runtime) (*Hub, error) {
 	sup := newSupervisor(supervisorConfig{})
 	h := &Hub{
-		Runtime:      rt,
 		rt:           rt,
 		sup:          sup,
 		conns:        make(map[*conn]struct{}),
@@ -185,17 +189,15 @@ func New(rt *Runtime) (*Hub, error) {
 	return h, nil
 }
 
-// ensureCoordinator creates the runtime-owned conversation session row on
-// demand: on the first send for a fresh start, or lazily after a failed
-// resume. Restore commit installs its own adopted coordinator.
-func (h *Hub) ensureCoordinator() error {
-	return h.rt.ensureCoordinator()
-}
-
 // SessionID reports the hub's default conversation session id, or "" when the
-// default runtime has no persistence coordinator yet.
+// default runtime has no persistence coordinator yet. It resolves through
+// defaultRuntime().
 func (h *Hub) SessionID() string {
-	return h.rt.SessionID()
+	runtime := h.defaultRuntime()
+	if runtime == nil {
+		return ""
+	}
+	return runtime.SessionID()
 }
 
 // defaultRuntime reports the runtime connections attach to when they attached

@@ -25,6 +25,11 @@ const (
 	hubHealthCheckTimeout = 10 * time.Second
 	hubShutdownWait       = 5 * time.Second
 	hubDialRetryInterval  = 150 * time.Millisecond
+	// privateHubDetachGrace is the --detach-grace value autostart forwards to
+	// a private hub child (the hub default; Phase 5 flag parity). Autostart
+	// leaves --idle-timeout at the daemon default: a private hub dies with
+	// the TUI anyway.
+	privateHubDetachGrace = hub.DefaultDetachGrace
 )
 
 // hubExecutablePath resolves the executable used to spawn private hub
@@ -102,6 +107,7 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory string) (*hu
 		"--socket", socketPath,
 		"--token", token,
 		"--work-dir", directory,
+		"--detach-grace", privateHubDetachGrace.String(),
 	)
 	child.Stdout = logFile
 	child.Stderr = logFile
