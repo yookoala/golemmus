@@ -12,12 +12,12 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
-// handlePrepareRestore acquires the agent's operation gate, leases the
-// conversation session through the sessions manager, and registers the
-// pending handoff under a fresh attach ID. The result carries the durable
+// handlePrepareRestore acquires the attached runtime's agent operation gate,
+// leases the conversation session through its sessions manager, and registers
+// the pending handoff under a fresh attach ID. The result carries the durable
 // baseline (session summary plus normalized transcript) the client views
 // while deciding.
-func (h *Hub) handlePrepareRestore(request wire.Request) (any, string) {
+func (h *Hub) handlePrepareRestore(c *conn, request wire.Request) (any, string) {
 	var params wire.PrepareRestoreParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
@@ -25,19 +25,16 @@ func (h *Hub) handlePrepareRestore(request wire.Request) (any, string) {
 	if params.ID == "" {
 		return nil, "prepare_restore requires a session id"
 	}
-	handoff, err := h.rt.Agent.PrepareSessionRestore(params.ID)
+	runtime := c.attachedRuntime()
+	handoff, err := runtime.Agent.PrepareSessionRestore(params.ID)
 	if err != nil {
 		return nil, err.Error()
 	}
 	attachID := uuid.NewString()
-	h.restoreMu.Lock()
-	if h.restores == nil {
-		h.restores = make(map[string]*session.SessionRestoreHandoff)
-	}
-	h.restores[attachID] = handoff
-	h.restoreMu.Unlock()
+	runtime.registerRestore(attachID, handoff)
+	h.sup.indexAttach(attachID, runtime)
 	conversation := handoff.Session()
-	window, totalItems, err := h.baselineWindow(handoff.Transcript())
+	window, totalItems, err := baselineWindow(handoff.Transcript())
 	if err != nil {
 		return nil, err.Error()
 	}
@@ -46,32 +43,40 @@ func (h *Hub) handlePrepareRestore(request wire.Request) (any, string) {
 		Session:    sessionSummaryOf(conversation),
 		Window:     window,
 		TotalItems: totalItems,
-		AttachSeq:  h.rt.Journal.lastSeq(),
+		AttachSeq:  runtime.Journal.lastSeq(),
 	}, ""
 }
 
-// handleRestoreCommit acknowledges a pending handoff: the lease is
-// re-validated, the canonical projector and persistence coordinator swap to
-// the restored session, and the restored history is installed into the
+// handleRestoreCommit acknowledges a pending handoff — whichever runtime
+// prepared it, resolved through the supervisor's attach index: the lease is
+// re-validated, that runtime's canonical projector and persistence coordinator
+// swap to the restored session, and the restored history is installed into its
 // agent session.
-func (h *Hub) handleRestoreCommit(request wire.Request) (any, string) {
+func (h *Hub) handleRestoreCommit(c *conn, request wire.Request) (any, string) {
 	var params wire.RestoreCommitParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	handoff, ok := h.takeRestore(params.AttachID)
+	runtime, ok := h.sup.runtimeForAttach(params.AttachID)
 	if !ok {
+		runtime = c.attachedRuntime()
+	}
+	handoff, ok := runtime.takeRestore(params.AttachID)
+	if !ok {
+		h.sup.unindexAttach(params.AttachID)
 		return nil, fmt.Sprintf("unknown restore attach id %q", params.AttachID)
 	}
-	if err := handoff.Commit(func() error { return h.installRestore(handoff) }); err != nil {
+	if err := handoff.Commit(func() error { return runtime.installRestore(handoff) }); err != nil {
+		h.sup.unindexAttach(params.AttachID)
 		return nil, err.Error()
 	}
+	h.sup.unindexAttach(params.AttachID)
 	// The commit reply carries the restored baseline window (handoff
 	// transcripts are already normalized) so an interactive /sessions
 	// restore can rebuild the client conversation view from the same tail
 	// the hub installed, while attach_seq marks the journal position the
 	// client's event stream continues from.
-	window, totalItems, err := h.baselineWindow(handoff.Transcript())
+	window, totalItems, err := baselineWindow(handoff.Transcript())
 	if err != nil {
 		return nil, err.Error()
 	}
@@ -80,19 +85,25 @@ func (h *Hub) handleRestoreCommit(request wire.Request) (any, string) {
 		Session:    sessionSummaryOf(handoff.Session()),
 		Window:     window,
 		TotalItems: totalItems,
-		AttachSeq:  h.rt.Journal.lastSeq(),
+		AttachSeq:  runtime.Journal.lastSeq(),
 	}, ""
 }
 
 // handleRestoreReject refuses a pending handoff and releases its lease.
-func (h *Hub) handleRestoreReject(request wire.Request) (any, string) {
+func (h *Hub) handleRestoreReject(c *conn, request wire.Request) (any, string) {
 	var params wire.RestoreRejectParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	if !h.rejectRestore(params.AttachID, restoreRejectReason(params.Reason)) {
+	runtime, ok := h.sup.runtimeForAttach(params.AttachID)
+	if !ok {
+		runtime = c.attachedRuntime()
+	}
+	if !runtime.rejectRestore(params.AttachID, restoreRejectReason(params.Reason)) {
+		h.sup.unindexAttach(params.AttachID)
 		return nil, fmt.Sprintf("unknown restore attach id %q", params.AttachID)
 	}
+	h.sup.unindexAttach(params.AttachID)
 	return map[string]bool{"rejected": true}, ""
 }
 
@@ -103,30 +114,52 @@ func restoreRejectReason(reason string) error {
 	return errors.New(reason)
 }
 
-func (h *Hub) takeRestore(attachID string) (*session.SessionRestoreHandoff, bool) {
-	h.restoreMu.Lock()
-	defer h.restoreMu.Unlock()
-	handoff, ok := h.restores[attachID]
+// registerRestore holds one pending handoff for this runtime, under the attach
+// id the client commits or rejects through the restore RPCs.
+func (rt *Runtime) registerRestore(attachID string, handoff *session.SessionRestoreHandoff) {
+	rt.restoreMu.Lock()
+	defer rt.restoreMu.Unlock()
+	if rt.restores == nil {
+		rt.restores = make(map[string]*session.SessionRestoreHandoff)
+	}
+	rt.restores[attachID] = handoff
+}
+
+func (rt *Runtime) takeRestore(attachID string) (*session.SessionRestoreHandoff, bool) {
+	rt.restoreMu.Lock()
+	defer rt.restoreMu.Unlock()
+	handoff, ok := rt.restores[attachID]
 	if ok {
-		delete(h.restores, attachID)
+		delete(rt.restores, attachID)
 	}
 	return handoff, ok
 }
 
 // rejectRestore resolves a pending (or already resolved) handoff with a
 // rejection and releases its lease.
-func (h *Hub) rejectRestore(attachID string, reason error) bool {
-	h.restoreMu.Lock()
-	handoff, ok := h.restores[attachID]
+func (rt *Runtime) rejectRestore(attachID string, reason error) bool {
+	rt.restoreMu.Lock()
+	handoff, ok := rt.restores[attachID]
 	if ok {
-		delete(h.restores, attachID)
+		delete(rt.restores, attachID)
 	}
-	h.restoreMu.Unlock()
+	rt.restoreMu.Unlock()
 	if !ok {
 		return false
 	}
 	handoff.Reject(reason)
 	return true
+}
+
+// pendingRestoreIDs lists the handoffs this runtime still holds.
+func (rt *Runtime) pendingRestoreIDs() []string {
+	rt.restoreMu.Lock()
+	defer rt.restoreMu.Unlock()
+	ids := make([]string, 0, len(rt.restores))
+	for attachID := range rt.restores {
+		ids = append(ids, attachID)
+	}
+	return ids
 }
 
 // installRestore runs inside the handoff commit while its lease is
@@ -135,33 +168,42 @@ func (h *Hub) rejectRestore(attachID string, reason error) bool {
 // the restored row is only ever written from restored state — never from
 // the outgoing projector. The outgoing coordinator is saved and its lease
 // released after the swap freezes its transcript subscription.
-func (h *Hub) installRestore(handoff *session.SessionRestoreHandoff) error {
+func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error {
 	restored, err := projector.Restore(handoff.Transcript())
 	if err != nil {
 		return err
 	}
 	conversation := handoff.Session()
 	var adopted, outgoingCoordinator *coordinator
-	if h.rt.Database != nil {
-		adopted, err = adoptCoordinator(h, conversation, handoff.LeaseToken())
+	if rt.Database != nil {
+		adopted, err = rt.adoptCoordinator(conversation, handoff.LeaseToken())
 		if err != nil {
 			return err
 		}
 	}
-	h.projMu.Lock()
-	h.rt.Projector = restored
-	h.projMu.Unlock()
-	h.coordinatorMu.Lock()
-	outgoingCoordinator = h.coordinator
-	h.coordinator = adopted
-	h.coordinatorMu.Unlock()
+	rt.projMu.Lock()
+	rt.Projector = restored
+	rt.projMu.Unlock()
+	rt.coordinatorMu.Lock()
+	outgoingCoordinator = rt.coordinator
+	rt.coordinator = adopted
+	rt.coordinatorMu.Unlock()
 	if outgoingCoordinator != nil {
 		if err := outgoingCoordinator.Close(); err != nil {
-			h.persistenceErr = err
+			if rt.hub != nil {
+				rt.hub.recordPersistenceError(err)
+			}
 		}
 	}
 	if adopted != nil {
 		adopted.Observe()
+	}
+	if rt.hub != nil {
+		restoredID := ""
+		if adopted != nil {
+			restoredID = adopted.ID()
+		}
+		rt.hub.sup.indexRuntime(rt, restoredID)
 	}
 	return nil
 }

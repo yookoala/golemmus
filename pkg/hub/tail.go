@@ -94,18 +94,20 @@ func windowFor(snapshot transcript.Snapshot, limit int, beforeItemID string) (ta
 	return window, nil
 }
 
-// handleTranscriptTail serves one transcript page of the hub conversation.
-func (h *Hub) handleTranscriptTail(request wire.Request) (any, string) {
+// handleTranscriptTail serves one transcript page of the conversation the
+// connection is attached to.
+func (h *Hub) handleTranscriptTail(c *conn, request wire.Request) (any, string) {
 	var params wire.TranscriptTailParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	if params.SessionID != "" && params.SessionID != h.SessionID() {
+	runtime := c.attachedRuntime()
+	if params.SessionID != "" && params.SessionID != runtime.SessionID() {
 		return nil, fmt.Sprintf("transcript_tail session %q is not the hub conversation", params.SessionID)
 	}
-	h.projMu.Lock()
-	snapshot := h.rt.Projector.Snapshot()
-	h.projMu.Unlock()
+	runtime.projMu.Lock()
+	snapshot := runtime.Projector.Snapshot()
+	runtime.projMu.Unlock()
 	page, err := windowFor(snapshot, params.Limit, params.BeforeItemID)
 	if err != nil {
 		return nil, err.Error()
@@ -120,7 +122,7 @@ func (h *Hub) handleTranscriptTail(request wire.Request) (any, string) {
 
 // baselineWindow cuts the attach baseline (tail window plus bookkeeping) out
 // of a full normalized transcript.
-func (h *Hub) baselineWindow(full transcript.Snapshot) (wire.Window, int, error) {
+func baselineWindow(full transcript.Snapshot) (wire.Window, int, error) {
 	page, err := windowFor(full, DefaultTailLimit, "")
 	if err != nil {
 		return wire.Window{}, 0, err
