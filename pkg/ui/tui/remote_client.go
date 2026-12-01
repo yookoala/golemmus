@@ -13,6 +13,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -42,6 +43,15 @@ type RemoteAgentClient struct {
 	statusHandler func(wire.SessionStatus)
 	baselineMu    sync.Mutex
 	baseline      *wire.PrepareRestoreResult
+	// attachParams carries the TUI-side agent configuration (the hub-path
+	// --system-prompt/--agent flags) forwarded with every sessions_attach;
+	// the hub applies it only when it constructs the session's runtime.
+	attachParams wire.AttachParams
+	// sessionStates holds the latest session_state notification per session
+	// and an optional forwarder for the TUI's view layer.
+	sessionStateMu      sync.Mutex
+	sessionStates       map[string]wire.SessionStateParams
+	sessionStateHandler func(wire.SessionStateParams)
 }
 
 type remoteOutcome struct {
@@ -158,6 +168,21 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		c.statusMu.Unlock()
 		if handler != nil {
 			handler(status)
+		}
+	case wire.NotifySessionState:
+		var state wire.SessionStateParams
+		if err := json.Unmarshal(params, &state); err != nil {
+			return
+		}
+		c.sessionStateMu.Lock()
+		if c.sessionStates == nil {
+			c.sessionStates = make(map[string]wire.SessionStateParams)
+		}
+		c.sessionStates[state.SessionID] = state
+		handler := c.sessionStateHandler
+		c.sessionStateMu.Unlock()
+		if handler != nil {
+			handler(state)
 		}
 	}
 }
@@ -325,6 +350,125 @@ func (c *RemoteAgentClient) CycleSessionsScope(delta int) string {
 		return ""
 	}
 	return result.Scope
+}
+
+// SetAttachParams stores the TUI-side agent configuration forwarded with
+// every sessions_attach (the hub-path --system-prompt/--agent flags). The
+// hub applies it only when it constructs the attached session's runtime.
+func (c *RemoteAgentClient) SetAttachParams(params wire.AttachParams) {
+	c.attachParams = params
+}
+
+// AttachParams reports the stored sessions_attach agent configuration.
+func (c *RemoteAgentClient) AttachParams() wire.AttachParams {
+	return c.attachParams
+}
+
+// SetSessionStateHandler registers the callback for hub session_state
+// notifications (runtime lifecycle and role changes). Only one handler is kept.
+func (c *RemoteAgentClient) SetSessionStateHandler(handler func(wire.SessionStateParams)) {
+	c.sessionStateMu.Lock()
+	c.sessionStateHandler = handler
+	c.sessionStateMu.Unlock()
+}
+
+// SessionState reports the latest session_state notification the hub sent for
+// one conversation session, if any.
+func (c *RemoteAgentClient) SessionState(sessionID string) (wire.SessionStateParams, bool) {
+	c.sessionStateMu.Lock()
+	defer c.sessionStateMu.Unlock()
+	state, ok := c.sessionStates[sessionID]
+	return state, ok
+}
+
+// AttachSession claims the controller role for one conversation session: a
+// live join attaches to the running session outright, a closed row starts a
+// restore handoff (the result carries an attach id to commit through
+// CommitHubRestore). A session another connection controls comes back as a
+// session_busy error. The stored AttachParams travel with the call.
+func (c *RemoteAgentClient) AttachSession(sessionID string) (wire.SessionsAttachResult, error) {
+	var result wire.SessionsAttachResult
+	if err := c.call(wire.MethodSessionsAttach, wire.SessionsAttachParams{
+		SessionID:    sessionID,
+		AttachParams: c.attachParams,
+	}, &result); err != nil {
+		return wire.SessionsAttachResult{}, err
+	}
+	return result, nil
+}
+
+// ViewSession takes the read-only viewer role on one live session.
+func (c *RemoteAgentClient) ViewSession(sessionID string) (wire.SessionsAttachResult, error) {
+	var result wire.SessionsAttachResult
+	if err := c.call(wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID}, &result); err != nil {
+		return wire.SessionsAttachResult{}, err
+	}
+	return result, nil
+}
+
+// DetachSession releases this connection's controller claim on one session,
+// leaving its runtime in the hub's detach grace.
+func (c *RemoteAgentClient) DetachSession(sessionID string) error {
+	return c.call(wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID}, nil)
+}
+
+// WatchSession re-points the event stream at the session one attach just
+// claimed: the subscription starts at the attach's journal cursor, and the
+// client's last-delivered sequence is re-based to the same point so the new
+// session's journal replays instead of reading as already delivered.
+func (c *RemoteAgentClient) WatchSession(attach wire.SessionsAttachResult) error {
+	var result wire.EventsSubscribeResult
+	if err := c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{
+		FromSeq:   attach.AttachSeq,
+		SessionID: attach.SessionID,
+	}, &result); err != nil {
+		return err
+	}
+	// Consume the one-shot attach so a later Subscribe() does not overwrite
+	// this session-scoped subscription with a plain FromSeq-0 one.
+	c.attachOnce.Do(func() {})
+	c.lastSeq.Store(attach.AttachSeq)
+	return nil
+}
+
+// TranscriptWindow asks one transcript page of one conversation session; an
+// empty session id targets the session this connection is attached to.
+func (c *RemoteAgentClient) TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error) {
+	var result wire.TranscriptTailResult
+	if err := c.call(wire.MethodTranscriptTail, wire.TranscriptTailParams{
+		SessionID: sessionID, Limit: limit, BeforeItemID: beforeItemID,
+	}, &result); err != nil {
+		return wire.TranscriptTailResult{}, err
+	}
+	return result, nil
+}
+
+// SessionsList lists conversation sessions through the hub, mapped to the
+// session browser's row shape. An empty directory lists every directory the
+// hub holds rows in.
+func (c *RemoteAgentClient) SessionsList(directory string) ([]component.SessionBrowserRow, error) {
+	var infos []wire.SessionRuntimeInfo
+	if err := c.call(wire.MethodSessionsList, wire.SessionsListParams{Directory: directory}, &infos); err != nil {
+		return nil, err
+	}
+	rows := make([]component.SessionBrowserRow, 0, len(infos))
+	for _, info := range infos {
+		rows = append(rows, component.SessionBrowserRow{
+			ID: info.ID, Directory: info.Directory, Title: info.Title, Preview: info.Preview,
+			State: info.State, Live: info.Live, UpdatedAt: info.UpdatedAt,
+		})
+	}
+	return rows, nil
+}
+
+// SessionsDirectories lists the directories the hub holds conversation
+// sessions in, newest-first.
+func (c *RemoteAgentClient) SessionsDirectories() ([]string, error) {
+	var directories []string
+	if err := c.call(wire.MethodSessionsDirectories, struct{}{}, &directories); err != nil {
+		return nil, err
+	}
+	return directories, nil
 }
 
 // BackgroundSubagents detaches hub-side foreground subagents.

@@ -31,6 +31,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/ui/tui/connect"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 var (
@@ -526,18 +527,13 @@ func validateSimParagraphLimits(minimum, maximum int) error {
 }
 
 // warnHubPathIgnoredAgentFlags prints one stderr warning per agent-
-// configuration flag set on the socket-hub TUI path: the hub daemon owns the
-// agent configuration, so --system-prompt, --agent, and the provider-proxy
-// flags have no effect on the hub-side agent until Phase 4 override RPCs
-// exist. Flags that are unset stay silent.
+// configuration flag set on the socket-hub TUI path. As of Phase 4 the
+// hub TUI path forwards --system-prompt and --agent to the hub as
+// AttachParams (pkg/wire) on session attaches, so those two flags no
+// longer warn; the provider-proxy flags stay daemon-owned and still warn.
+// Flags that are unset stay silent.
 func warnHubPathIgnoredAgentFlags(systemPrompt, proxyURL, proxyAPIKey string, agentName []string) {
 	const reason = "ignored: the hub daemon owns agent configuration"
-	if strings.TrimSpace(systemPrompt) != "" {
-		fmt.Fprintf(os.Stderr, "--system-prompt %s\n", reason)
-	}
-	if len(agentName) > 0 && strings.TrimSpace(agentName[0]) != "" {
-		fmt.Fprintf(os.Stderr, "--agent %s\n", reason)
-	}
 	if strings.TrimSpace(proxyURL) != "" {
 		fmt.Fprintf(os.Stderr, "--proxy %s\n", reason)
 	}
@@ -609,6 +605,14 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 			l.Warn("Hub transport shutdown failed", "error", closeErr)
 		}
 	}()
+	// Phase 4: --system-prompt/--agent travel with the TUI's session attaches
+	// (sessions_attach AttachParams); the hub applies them when it builds the
+	// attached session's runtime.
+	attachParams := wire.AttachParams{SystemPrompt: strings.TrimSpace(systemPrompt)}
+	if len(agentName) > 0 {
+		attachParams.AgentProfile = strings.TrimSpace(agentName[0])
+	}
+	transport.client.SetAttachParams(attachParams)
 	tui.SetTitleSummarizer(nil)
 	if cfg != nil {
 		if providerConfig, ok := cfg.Providers[cfg.DefaultProvider]; ok {

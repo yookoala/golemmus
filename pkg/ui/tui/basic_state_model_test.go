@@ -4781,3 +4781,262 @@ func TestGlobalStateHubRestoreBranch(t *testing.T) {
 		t.Fatalf("fallback unexpectedly committed attach %q", plain.commit)
 	}
 }
+
+// browserFlowTestClient is the hub client surface the session browser drives:
+// a closed foreign-directory row attachable through the restore handshake,
+// with a baseline window and one older transcript page behind it.
+type browserFlowTestClient struct {
+	attachCalls  []string
+	tailCalls    []string
+	watchedFor   string
+	commits      []string
+	detachCalls  []string
+	viewRoleSeen bool
+}
+
+func (c *browserFlowTestClient) Send(*agent.Request) error { return nil }
+
+func (c *browserFlowTestClient) Subscribe() (<-chan *agent.Event, func()) {
+	stream := make(chan *agent.Event)
+	return stream, func() { close(stream) }
+}
+
+func (c *browserFlowTestClient) Terminate() {}
+
+func (c *browserFlowTestClient) SessionsScope() string { return "/work/a" }
+
+func (c *browserFlowTestClient) SessionsDirectories() ([]string, error) {
+	return []string{"/work/a", "/work/b"}, nil
+}
+
+func browserFlowRow(id, directory, title, state string, live bool) component.SessionBrowserRow {
+	return component.SessionBrowserRow{
+		ID: id, Directory: directory, Title: title, Preview: "preview " + title,
+		State: state, Live: live, UpdatedAt: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
+	}
+}
+
+func (c *browserFlowTestClient) SessionsList(directory string) ([]component.SessionBrowserRow, error) {
+	home := browserFlowRow("row-a", "/work/a", "home row", "live", true)
+	foreign := browserFlowRow("foreign-row", "/work/b", "foreign row", "closed", false)
+	switch directory {
+	case "", "*":
+		return []component.SessionBrowserRow{home, foreign}, nil
+	case "/work/a":
+		return []component.SessionBrowserRow{home}, nil
+	case "/work/b":
+		return []component.SessionBrowserRow{foreign}, nil
+	}
+	return nil, nil
+}
+
+func (c *browserFlowTestClient) AttachSession(sessionID string) (wire.SessionsAttachResult, error) {
+	c.attachCalls = append(c.attachCalls, sessionID)
+	summary := wire.SessionSummary{ID: sessionID, Directory: "/work/b", Title: "foreign row"}
+	return wire.SessionsAttachResult{
+		SessionID: sessionID, Role: "controller", AttachSeq: 9,
+		AttachID: "flow-attach", Session: &summary,
+	}, nil
+}
+
+func (c *browserFlowTestClient) ViewSession(sessionID string) (wire.SessionsAttachResult, error) {
+	c.viewRoleSeen = true
+	return wire.SessionsAttachResult{SessionID: sessionID, Role: "viewer", AttachSeq: 4}, nil
+}
+
+func (c *browserFlowTestClient) DetachSession(sessionID string) error {
+	c.detachCalls = append(c.detachCalls, sessionID)
+	return nil
+}
+
+func (c *browserFlowTestClient) WatchSession(attach wire.SessionsAttachResult) error {
+	c.watchedFor = attach.SessionID
+	return nil
+}
+
+func (c *browserFlowTestClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
+	c.commits = append(c.commits, attachID)
+	return wire.PrepareRestoreResult{
+		AttachID:   attachID,
+		Session:    wire.SessionSummary{ID: "foreign-row", Directory: "/work/b", Title: "foreign row"},
+		Window:     browserFlowWindow("turn-new", [2]string{"item-new-1", "item-new-2"}, [2]string{"newest prompt", "newest answer"}),
+		TotalItems: 4,
+		AttachSeq:  9,
+	}, nil
+}
+
+func (c *browserFlowTestClient) TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error) {
+	c.tailCalls = append(c.tailCalls, beforeItemID)
+	if beforeItemID == "" {
+		return wire.TranscriptTailResult{
+			Window:       browserFlowWindow("turn-new", [2]string{"item-new-1", "item-new-2"}, [2]string{"newest prompt", "newest answer"}),
+			OldestItemID: "item-new-1",
+			HasMore:      true,
+			TotalItems:   4,
+		}, nil
+	}
+	return wire.TranscriptTailResult{
+		Window:     browserFlowWindow("turn-old", [2]string{"item-old-1", "item-old-2"}, [2]string{"older prompt", "older answer"}),
+		TotalItems: 4,
+	}, nil
+}
+
+// browserFlowWindow builds one two-item transcript window for the paging test.
+func browserFlowWindow(turnID string, itemIDs [2]string, texts [2]string) wire.Window {
+	turn := transcript.Turn{ID: transcript.TurnID(turnID), State: transcript.StateSucceeded}
+	generation := transcript.Generation{ID: transcript.GenerationID(turnID + "-gen"), TurnID: turn.ID, State: transcript.StateSucceeded}
+	kinds := [2]transcript.Kind{transcript.KindUserMessage, transcript.KindAssistantText}
+	items := make([]transcript.Item, 0, 2)
+	for index := range itemIDs {
+		item := transcript.Item{
+			ID: transcript.ItemID(itemIDs[index]), TurnID: turn.ID, Kind: kinds[index],
+			State: transcript.StateSucceeded, Text: texts[index],
+		}
+		if kinds[index] == transcript.KindAssistantText {
+			item.GenerationID = generation.ID
+		}
+		items = append(items, item)
+	}
+	return wire.Window{
+		Items:       items,
+		Turns:       []transcript.Turn{turn},
+		Generations: []transcript.Generation{generation},
+	}
+}
+
+// feedBrowserListing runs one browser listing command and feeds its reply.
+func feedBrowserListing(t *testing.T, m BasicStateModel, cmd tea.Cmd) BasicStateModel {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("the browser produced no listing command")
+	}
+	msg, ok := cmd().(component.SessionBrowserRowsMsg)
+	if !ok {
+		t.Fatalf("browser listing produced %T, want SessionBrowserRowsMsg", cmd())
+	}
+	updated, _ := m.Update(msg)
+	return updated.(BasicStateModel)
+}
+
+// runBrowserModelCmd runs one model command and feeds its message back,
+// returning the model and the command that message produced.
+func runBrowserModelCmd(t *testing.T, m BasicStateModel, cmd tea.Cmd) (BasicStateModel, tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("the model produced no command")
+	}
+	updated, next := m.Update(cmd())
+	model, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("browser flow produced %T, want BasicStateModel", updated)
+	}
+	return model, next
+}
+
+func browserModelKey(t *testing.T, m BasicStateModel, msg tea.KeyMsg) (BasicStateModel, tea.Cmd) {
+	t.Helper()
+	updated, cmd := m.Update(msg)
+	model, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("key %s produced %T, want BasicStateModel", msg.String(), updated)
+	}
+	return model, cmd
+}
+
+// TestSessionBrowserFlowSwitchesConversationView drives the full Phase 4
+// client path: ctrl+g opens the browser, the directory selector reaches the
+// closed foreign-directory row, confirming it runs the restore handshake and
+// swaps the conversation view to the committed baseline, and `[`/`]` page the
+// transcript older and back.
+func TestSessionBrowserFlowSwitchesConversationView(t *testing.T) {
+	client := &browserFlowTestClient{}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
+
+	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
+	if !m.SessionBrowserVisible {
+		t.Fatal("ctrl+g did not open the session browser")
+	}
+	m = feedBrowserListing(t, m, cmd)
+	if len(m.SessionBrowser.Rows) != 1 || m.SessionBrowser.Rows[0].ID != "row-a" {
+		t.Fatalf("current-scope listing = %+v, want only the home-directory row", m.SessionBrowser.Rows)
+	}
+
+	for m.SessionBrowser.ScopeDirectory() != component.SessionBrowserScopeAll {
+		m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+		m = feedBrowserListing(t, m, cmd)
+	}
+	selected := -1
+	for index := range m.SessionBrowser.Rows {
+		if m.SessionBrowser.Rows[index].ID == "foreign-row" {
+			selected = index
+		}
+	}
+	if selected < 0 {
+		t.Fatalf("all-scope listing omits the foreign row: %+v", m.SessionBrowser.Rows)
+	}
+	m.SessionBrowser.Selected = selected
+
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserAttachMsg -> attach RPC command
+	m, _ = runBrowserModelCmd(t, m, cmd)   // attach result -> view swap
+	if m.SessionBrowserVisible {
+		t.Fatal("the browser stayed open after a confirmed attach")
+	}
+	if len(client.attachCalls) != 1 || client.attachCalls[0] != "foreign-row" {
+		t.Fatalf("attach calls = %v, want the foreign row", client.attachCalls)
+	}
+	if len(client.commits) != 1 || client.commits[0] != "flow-attach" {
+		t.Fatalf("restore commits = %v, want the attach handoff committed", client.commits)
+	}
+	if client.watchedFor != "foreign-row" {
+		t.Fatalf("event watch = %q, want the attached session", client.watchedFor)
+	}
+	baselineIDs := []string{"item-new-1", "item-new-2"}
+	if ids := conversationItemIDs(m.Conversation); !reflect.DeepEqual(ids, baselineIDs) {
+		t.Fatalf("view after attach = %v, want the committed baseline %v", ids, baselineIDs)
+	}
+	if m.SessionTitle != "foreign row" || m.SessionRole != "controller" {
+		t.Fatalf("view identity = %q/%q, want the attached session as controller", m.SessionTitle, m.SessionRole)
+	}
+
+	// `[` pages older items into the conversation.
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("[")})
+	m, _ = runBrowserModelCmd(t, m, cmd)
+	mergedIDs := []string{"item-old-1", "item-old-2", "item-new-1", "item-new-2"}
+	if ids := conversationItemIDs(m.Conversation); !reflect.DeepEqual(ids, mergedIDs) {
+		t.Fatalf("view after [ = %v, want the older page prepended %v", ids, mergedIDs)
+	}
+
+	// The transcript head is reached: another `[` reports it and fetches nothing.
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("[")})
+	if cmd != nil {
+		t.Fatal("paging past the transcript head issued a fetch")
+	}
+	if m.SessionError != "No older transcript pages" {
+		t.Fatalf("head status = %q, want the no-older-pages report", m.SessionError)
+	}
+
+	// `]` drops the older page again.
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("]")})
+	if cmd != nil {
+		t.Fatal("stepping newer issued a fetch")
+	}
+	if ids := conversationItemIDs(m.Conversation); !reflect.DeepEqual(ids, baselineIDs) {
+		t.Fatalf("view after ] = %v, want the baseline %v", ids, baselineIDs)
+	}
+}
+
+func conversationItemIDs(conversation *component.ConversationModel) []string {
+	if conversation == nil {
+		return nil
+	}
+	snapshot := conversation.Snapshot()
+	ids := make([]string, 0, len(snapshot.Items))
+	for _, item := range snapshot.Items {
+		ids = append(ids, string(item.ID))
+	}
+	return ids
+}
