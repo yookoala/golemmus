@@ -84,7 +84,9 @@ type conn struct {
 }
 
 // newConn starts the connection's writer goroutine. The writer owns all
-// stream writes; everything else hands it frames through the queue.
+// stream writes; everything else hands it frames through the queue. The
+// connection starts unattached: following the hub's default runtime is
+// resolved dynamically, so connecting never constructs the default runtime.
 func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 	c := &conn{
 		hub:        h,
@@ -92,7 +94,6 @@ func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 		queue:      make(chan outboundFrame, MaxConnectionQueue),
 		flush:      make(chan struct{}),
 		writerDone: make(chan struct{}),
-		runtime:    h.defaultRuntime(),
 	}
 	go c.serveWriter()
 	return c
@@ -106,6 +107,27 @@ func (c *conn) attachedRuntime() *Runtime {
 		return c.runtime
 	}
 	return c.hub.defaultRuntime()
+}
+
+// ownedRuntime reports the runtime this connection attached explicitly —
+// without the default-runtime fallback, so it never triggers a lazy build.
+func (c *conn) ownedRuntime() *Runtime {
+	c.runtimeMu.Lock()
+	defer c.runtimeMu.Unlock()
+	return c.runtime
+}
+
+// attachesTo reports whether the connection follows the given runtime, either
+// by explicit attachment or as an unattached connection following the hub's
+// default runtime. Unlike attachedRuntime it never constructs the default
+// runtime: counting, notification, and connection-release paths must not build
+// one just to observe it.
+func (c *conn) attachesTo(runtime *Runtime) bool {
+	attached := c.ownedRuntime()
+	if attached == nil {
+		attached = c.hub.sup.peekDefaultRuntime()
+	}
+	return attached != nil && attached == runtime
 }
 
 // currentRole reports this connection's role on its attached runtime: unset is
@@ -207,6 +229,10 @@ func (c *conn) write(frame outboundFrame, timeout time.Duration) bool {
 // stream closes.
 func (c *conn) closeWriteFailure(frame outboundFrame) {
 	runtime := c.attachedRuntime()
+	if runtime == nil {
+		// The hub is shutting down: no journal remains to gap-report against.
+		return
+	}
 	c.mu.Lock()
 	if c.closing {
 		c.mu.Unlock()
@@ -307,7 +333,12 @@ func (c *conn) queueEvent(frame wire.EventFrame) bool {
 // the connection did hold; queueing it must not block the recorder, so it
 // happens off the fan-out goroutine.
 func (c *conn) reportGap(missingSeq uint64) {
-	oldest := c.attachedRuntime().Journal.oldest()
+	runtime := c.attachedRuntime()
+	if runtime == nil {
+		c.beginClose()
+		return
+	}
+	oldest := runtime.Journal.oldest()
 	if oldest == 0 || oldest > missingSeq {
 		oldest = missingSeq
 	}

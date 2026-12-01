@@ -424,7 +424,7 @@ func (rt *Runtime) notifySessionStatus(status wire.SessionStatus) {
 	rt.hub.connMu.Lock()
 	defer rt.hub.connMu.Unlock()
 	for c := range rt.hub.conns {
-		if c.attachedRuntime() == rt {
+		if c.attachesTo(rt) {
 			c.notify(wire.NotifySessionStatus, status)
 		}
 	}

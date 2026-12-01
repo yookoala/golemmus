@@ -291,9 +291,14 @@ type BackgroundSubagentsResult struct {
 	Active bool `json:"active"`
 }
 
-// PrepareRestoreParams names the conversation session to restore.
+// PrepareRestoreParams names the conversation session to restore. AttachParams
+// are the agent configuration the requesting client wants the hub's default
+// runtime built with when this restore is what makes the hub construct it
+// (nil: today's stock configuration). A live default runtime keeps the agent
+// configuration it was built with.
 type PrepareRestoreParams struct {
-	ID string `json:"id"`
+	ID           string        `json:"id"`
+	AttachParams *AttachParams `json:"attach_params,omitempty"`
 }
 
 // Window is a transcript page: items in canonical snapshot order, plus

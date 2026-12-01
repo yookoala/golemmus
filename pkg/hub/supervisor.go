@@ -131,6 +131,7 @@ type supervisor struct {
 	hub *Hub
 
 	mu             sync.Mutex
+	buildMu        sync.Mutex
 	runtimes       map[string]*Runtime
 	ordered        []*Runtime
 	adopted        []*Runtime
@@ -168,7 +169,11 @@ func newSupervisedHub(cfg supervisorConfig) (*Hub, error) {
 	return newSupervisor(cfg).newHub()
 }
 
-// newHub builds the hub for this supervisor and adopts its default runtime.
+// newHub builds the hub for this supervisor. The default runtime is wired
+// lazily: defaultRuntime() resolves it on the first agent-touching use and
+// rebuilds it after a grace close. This is the daemon path: the hub no longer
+// pins one pre-built agent, the supervisor builds it through the same factory
+// it uses for attached sessions.
 func (s *supervisor) newHub() (*Hub, error) {
 	h := &Hub{
 		sup:          s,
@@ -176,18 +181,16 @@ func (s *supervisor) newHub() (*Hub, error) {
 		writeTimeout: DefaultConnectionWriteTimeout,
 	}
 	s.hub = h
-	runtime, err := s.openDefaultRuntime()
-	if err != nil {
-		return nil, err
-	}
-	h.rt = runtime
 	return h, nil
 }
 
-// openDefaultRuntime builds and adopts the default runtime for the hub's
-// configured work directory.
-func (s *supervisor) openDefaultRuntime() (*Runtime, error) {
-	a, err := s.newAgent(s.cfg.WorkDir, wire.AttachParams{})
+// openDefaultRuntime builds, adopts, and — when no default exists yet — pins
+// the default runtime for the hub's configured work directory with the given
+// attach parameters. They come from the request that triggers the
+// construction: the first request wins for the runtime it built, and a
+// post-grace rebuild re-applies the request that triggered the rebuild.
+func (s *supervisor) openDefaultRuntime(params wire.AttachParams) (*Runtime, error) {
+	a, err := s.newAgent(s.cfg.WorkDir, params)
 	if err != nil {
 		return nil, err
 	}
@@ -196,9 +199,26 @@ func (s *supervisor) openDefaultRuntime() (*Runtime, error) {
 		_ = a.Exit()
 		return nil, err
 	}
+	// The default runtime is a factory-built runtime like every other one:
+	// detach grace closes it, and defaultRuntime() re-resolves a fresh build
+	// afterwards.
+	runtime.factoryBuilt = true
 	if err := s.adopt(runtime); err != nil {
 		_ = a.Exit()
 		return nil, err
+	}
+	s.mu.Lock()
+	if s.primary == nil {
+		s.primary = runtime
+	}
+	winner := s.primary
+	s.mu.Unlock()
+	if winner != runtime {
+		// A concurrent resolution pinned a live default while this one was
+		// building: first-wins, and the duplicate closes before it ever
+		// leased a session.
+		s.closeRuntimeNow(runtime)
+		return winner, nil
 	}
 	return runtime, nil
 }
@@ -223,6 +243,10 @@ func (s *supervisor) openRuntime(sessionID string, params wire.AttachParams) (*R
 	if err != nil {
 		return nil, fmt.Errorf("resolve session %s: %w", sessionID, err)
 	}
+	// Opening a new session runtime resolves the hub's default runtime first:
+	// a configured hub always has one, and it counts against the
+	// MaxLiveRuntimes cap like every other session.
+	s.defaultRuntime()
 	if err := s.checkCapacity(); err != nil {
 		return nil, err
 	}
@@ -424,9 +448,6 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 		s.mu.Unlock()
 		return errors.New("runtime adopted without a hub")
 	}
-	if s.primary == nil {
-		s.primary = runtime
-	}
 	s.ordered = append(s.ordered, runtime)
 	s.adopted = append(s.adopted, runtime)
 	runtime.hub = s.hub
@@ -509,9 +530,55 @@ func (s *supervisor) runtimeFor(sessionID string) *Runtime {
 	return s.runtimes[sessionID]
 }
 
-// defaultRuntime returns the hub's default runtime: the runtime the Phase 3
-// hub behavior runs on for connections that attached no session explicitly.
-func (s *supervisor) defaultRuntime() *Runtime {
+// defaultRuntime reports the hub's default runtime: while a live default
+// exists it is that same instance — a connection joining a live default
+// runtime never replaces its agent configuration. With no live default and a
+// supervisor configured to build one (a daemon with a database and a work
+// directory) it resolves to a freshly built runtime, constructed with the
+// attach parameters of the request that triggered the resolution: startup is
+// lazy, and after a grace close the next resolution rebuilds from the hub
+// configuration.
+func (s *supervisor) defaultRuntime(params ...wire.AttachParams) *Runtime {
+	for {
+		s.mu.Lock()
+		if s.primary != nil {
+			if s.primary.currentState() != RuntimeStateClosed {
+				runtime := s.primary
+				s.mu.Unlock()
+				return runtime
+			}
+			s.primary = nil
+		}
+		buildable := !s.closed && s.cfg.DB != nil && s.cfg.WorkDir != ""
+		s.mu.Unlock()
+		if !buildable {
+			return nil
+		}
+		// One construction of the default at a time: the winner is re-checked
+		// under buildMu so concurrent resolvers share a single runtime.
+		s.buildMu.Lock()
+		if runtime := s.peekDefaultRuntime(); runtime != nil && runtime.currentState() != RuntimeStateClosed {
+			s.buildMu.Unlock()
+			return runtime
+		}
+		attach := wire.AttachParams{}
+		if len(params) > 0 {
+			attach = params[0]
+		}
+		runtime, err := s.openDefaultRuntime(attach)
+		s.buildMu.Unlock()
+		if err != nil {
+			s.cfg.Logger.Error("hub default runtime construction failed", "error", err)
+			return nil
+		}
+		return runtime
+	}
+}
+
+// peekDefaultRuntime reports the current default runtime without triggering a
+// lazy build: the attach-counting, notification, and connection-release paths
+// test against the default without constructing one.
+func (s *supervisor) peekDefaultRuntime() *Runtime {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.primary
@@ -612,6 +679,10 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 	if rowErr != nil {
 		return nil, false, false, fmt.Errorf("resolve session %s: %w", sessionID, rowErr)
 	}
+	// A cold attach resolves the hub's default runtime first: a configured
+	// hub always has one, and it counts against the MaxLiveRuntimes cap like
+	// every other session.
+	s.defaultRuntime()
 	if err := s.checkCapacity(); err != nil {
 		return nil, false, false, err
 	}
@@ -726,18 +797,15 @@ func (s *supervisor) connClosed(c *conn, runtime *Runtime, role sessionRole) boo
 	return s.armGrace(runtime)
 }
 
-// armGrace moves one runtime to detached and schedules its grace-expiry close.
-// Only factory-built runtimes are grace-closed: the hub's default runtime (and
-// any runtime adopted through hub.New) keeps the Phase 3 lifecycle of living
-// until the hub itself closes.
+// armGrace moves one runtime to detached and schedules its grace-expiry
+// close. Every runtime is grace-closed (Phase 5 F3 uniform grace) — including
+// the hub's default runtime, which defaultRuntime() then rebuilds on its next
+// resolution.
 func (s *supervisor) armGrace(runtime *Runtime) bool {
 	if runtime == nil || s.isClosed() {
 		return false
 	}
 	runtime.setState(RuntimeStateDetached)
-	if !runtime.factoryBuilt {
-		return true
-	}
 	s.mu.Lock()
 	if runtime.graceTimer != nil {
 		runtime.graceTimer.Stop()
@@ -773,8 +841,11 @@ func (s *supervisor) expireGrace(runtime *Runtime) {
 	if runtime.Agent != nil {
 		runtime.Agent.Terminate()
 	}
-	s.closeRuntimeNow(runtime)
+	// Notify while the closing runtime is still the hub's registered default:
+	// the connections following it see the close before defaultRuntime() can
+	// hand them a rebuilt instance.
 	s.notifySessionState(runtime, sessionID, "", string(RuntimeStateClosed))
+	s.closeRuntimeNow(runtime)
 }
 
 // drainInFlightTurn waits out the runtime's in-flight main turn, bounded by
@@ -803,6 +874,11 @@ func (s *supervisor) closeRuntimeNow(runtime *Runtime) {
 		return
 	}
 	s.mu.Lock()
+	if s.primary == runtime {
+		// The default runtime closed: the next defaultRuntime() resolution
+		// rebuilds a fresh one from the hub configuration.
+		s.primary = nil
+	}
 	kept := s.ordered[:0]
 	for _, registered := range s.ordered {
 		if registered != runtime {
@@ -840,7 +916,7 @@ func (s *supervisor) attachedConnCount(runtime *Runtime) int {
 	defer s.hub.connMu.Unlock()
 	count := 0
 	for c := range s.hub.conns {
-		if c.attachedRuntime() == runtime {
+		if c.attachesTo(runtime) {
 			count++
 		}
 	}
@@ -870,7 +946,7 @@ func (s *supervisor) notifySessionState(runtime *Runtime, sessionID, role, state
 	s.hub.connMu.Lock()
 	defer s.hub.connMu.Unlock()
 	for c := range s.hub.conns {
-		if c.attachedRuntime() == runtime {
+		if c.attachesTo(runtime) {
 			c.notify(wire.NotifySessionState, params)
 		}
 	}
@@ -941,7 +1017,7 @@ func (s *supervisor) attachedControllers(runtime *Runtime, except *conn) int {
 		if other == except {
 			continue
 		}
-		if other.attachedRuntime() == runtime && other.currentRole().isController() {
+		if other.attachesTo(runtime) && other.currentRole().isController() {
 			count++
 		}
 	}

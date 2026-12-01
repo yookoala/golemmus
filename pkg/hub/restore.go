@@ -25,7 +25,22 @@ func (h *Hub) handlePrepareRestore(c *conn, request wire.Request) (any, string) 
 	if params.ID == "" {
 		return nil, "prepare_restore requires a session id"
 	}
-	runtime := c.attachedRuntime()
+	// An explicitly attached runtime answers the restore. An unattached
+	// connection restores on the hub's default runtime, and the request's
+	// attach parameters are what a not-yet-built (or grace-closed) default
+	// is constructed with — a live default keeps the configuration it was
+	// built with.
+	runtime := c.ownedRuntime()
+	if runtime == nil {
+		attach := wire.AttachParams{}
+		if params.AttachParams != nil {
+			attach = *params.AttachParams
+		}
+		runtime = h.sup.defaultRuntime(attach)
+	}
+	if runtime == nil {
+		return nil, "prepare_restore: the hub has no default runtime"
+	}
 	if attachID, live := runtime.pendingConnRestore(c, params.ID); live {
 		if handoff, held := runtime.peekRestore(attachID); held {
 			// This connection already holds a pending handoff for the
@@ -79,6 +94,9 @@ func (h *Hub) handleRestoreCommit(c *conn, request wire.Request) (any, string) {
 	runtime, ok := h.sup.runtimeForAttach(params.AttachID)
 	if !ok {
 		runtime = c.attachedRuntime()
+		if runtime == nil {
+			return nil, fmt.Sprintf("unknown restore attach id %q", params.AttachID)
+		}
 	}
 	handoff, ok := runtime.takeRestore(params.AttachID)
 	if !ok {
@@ -122,6 +140,9 @@ func (h *Hub) handleRestoreReject(c *conn, request wire.Request) (any, string) {
 	runtime, ok := h.sup.runtimeForAttach(params.AttachID)
 	if !ok {
 		runtime = c.attachedRuntime()
+		if runtime == nil {
+			return nil, fmt.Sprintf("unknown restore attach id %q", params.AttachID)
+		}
 	}
 	if !runtime.rejectRestore(params.AttachID, restoreRejectReason(params.Reason)) {
 		h.sup.unindexAttach(params.AttachID)

@@ -128,6 +128,9 @@ func (h *Hub) handleTranscriptTail(c *conn, request wire.Request) (any, string) 
 func (h *Hub) tailSnapshot(c *conn, sessionID string) (transcript.Snapshot, error) {
 	if sessionID == "" {
 		runtime := c.attachedRuntime()
+		if runtime == nil {
+			return transcript.Snapshot{}, fmt.Errorf("transcript_tail: the hub has no default runtime")
+		}
 		runtime.projMu.Lock()
 		defer runtime.projMu.Unlock()
 		return runtime.Projector.Snapshot(), nil
