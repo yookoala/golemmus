@@ -146,6 +146,28 @@ func (m *BasicStateModel) routeSessionBrowserMsg(msg tea.Msg) (BasicStateModel, 
 	return *m, nil
 }
 
+// refreshBrowserRowFromSessionState applies one hub session_state notification
+// to the open browser in place: the listed row's badge follows the runtime
+// state the hub reports, with no re-list request. A notification for a session
+// the browser does not list changes nothing; a closed runtime also drops the
+// stale busy offer for that row.
+func (m *BasicStateModel) refreshBrowserRowFromSessionState(state wire.SessionStateParams) {
+	if !m.SessionBrowserVisible || state.SessionID == "" || state.State == "" {
+		return
+	}
+	for index, row := range m.SessionBrowser.Rows {
+		if row.ID != state.SessionID {
+			continue
+		}
+		m.SessionBrowser.Rows[index].State = state.State
+		m.SessionBrowser.Rows[index].Live = state.State != hubSessionStateClosed
+		if state.State == hubSessionStateClosed && m.SessionBrowser.Busy != nil && m.SessionBrowser.Busy.ID == state.SessionID {
+			m.SessionBrowser.Busy = nil
+		}
+		return
+	}
+}
+
 // attachBrowserRow dispatches one browser attach (or viewer join). View-swap
 // policy: confirming while the current session is streaming is refused with a
 // status hint — no mid-turn view swap. The RPC work runs in the returned

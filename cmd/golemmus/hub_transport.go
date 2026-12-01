@@ -81,8 +81,10 @@ func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory
 // socket path and token under the hub directory, the main binary's own `hub`
 // subcommand as the child (Setpgid so terminal Ctrl-C never reaches it), the
 // child's stdio in a hub log file, and a ping-backoff health check before the
-// transport is usable.
-func startPrivateHub(ctx context.Context, l *slog.Logger, directory string) (*hubTransport, error) {
+// transport is usable. Phase 5: the client's provider-proxy flags travel as
+// --proxy-url/--proxy-api-key so the daemon consumes the proxy at its own
+// config load; unset flags stay unforwarded.
+func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, proxyAPIKey string) (*hubTransport, error) {
 	hubDir := hub.HubDir()
 	if err := os.MkdirAll(hubDir, 0700); err != nil {
 		return nil, fmt.Errorf("create hub directory: %w", err)
@@ -109,6 +111,12 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory string) (*hu
 		"--work-dir", directory,
 		"--detach-grace", privateHubDetachGrace.String(),
 	)
+	if strings.TrimSpace(proxyURL) != "" {
+		child.Args = append(child.Args, "--proxy-url", strings.TrimSpace(proxyURL))
+	}
+	if strings.TrimSpace(proxyAPIKey) != "" {
+		child.Args = append(child.Args, "--proxy-api-key", strings.TrimSpace(proxyAPIKey))
+	}
 	child.Stdout = logFile
 	child.Stderr = logFile
 	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

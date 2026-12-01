@@ -303,6 +303,11 @@ type DaemonOptions struct {
 	// DetachGrace overrides how long an unattached session runtime stays
 	// alive holding its lease (zero: hub.DefaultDetachGrace).
 	DetachGrace time.Duration
+	// ProxyURL / ProxyAPIKey fetch the daemon's provider configuration from
+	// a provider proxy at startup (pkg/hub daemon_proxy.go), replacing the
+	// config file's providers the way the client path used to.
+	ProxyURL    string
+	ProxyAPIKey string
 	Logger      *slog.Logger
 }
 
@@ -332,6 +337,13 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 			return fmt.Errorf("load config: %w", err)
 		}
 		cfg = nil
+	}
+	// Phase 5: the daemon owns provider-proxy wiring. The --proxy-url /
+	// --proxy-api-key flags (forwarded by the TUI's autostart) are consumed
+	// here, before the supervisor builds any agent.
+	cfg, err = applyDaemonProxyConfig(ctx, cfg, opts.ProxyURL, opts.ProxyAPIKey)
+	if err != nil {
+		return fmt.Errorf("load provider proxy configuration: %w", err)
 	}
 
 	dataDir := filepath.Join(os.ExpandEnv("$HOME"), ".local", "share", "golemmus")

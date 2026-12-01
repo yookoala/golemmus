@@ -645,6 +645,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applySubagentSeed(msg)
 	case transcriptPageMsg:
 		return m.applyTranscriptPage(msg)
+	case hubSessionStateMsg:
+		// F6: an open browser row follows the hub's session_state report for
+		// its session; the global handler below still applies the view-level
+		// role/state effects.
+		m.refreshBrowserRowFromSessionState(wire.SessionStateParams(msg))
 	}
 	if m.ExecutorsPopupVisible {
 		if _, ok := msg.(tea.KeyMsg); ok {
