@@ -3,11 +3,18 @@ package hub
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"sync"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/wire"
 )
+
+// DefaultConnectionWriteTimeout bounds how long one connection write may block
+// before the hub treats the client as stalled (master §5.3). It applies to the
+// whole hub; tests that need a stalled client fast inject a shorter one through
+// Hub.SetWriteTimeout.
+const DefaultConnectionWriteTimeout = 10 * time.Second
 
 // MaxConnectionQueue is how many outbound frames one connection may fall
 // behind before the hub stops buffering for it. Journal fan-out runs on the
@@ -41,6 +48,13 @@ type conn struct {
 	flush      chan struct{}
 	writerDone chan struct{}
 
+	// runtime is the session runtime this connection is attached to: its
+	// journal is the event stream, its agent the target of send/terminate. A
+	// connection that never attached a session follows the hub's default
+	// runtime, which is the Phase 3 single-session behavior.
+	runtimeMu sync.Mutex
+	runtime   *Runtime
+
 	// attachMu serializes an attach replay against live fan-out: handleSubscribe
 	// holds it while it queues the replay, so live frames cannot land ahead of
 	// the frames the client asked to replay.
@@ -51,6 +65,9 @@ type conn struct {
 	dropping bool
 	gaps     int
 	timer    *time.Timer
+	// deliveredSeq is the newest event frame the writer got onto the stream; a
+	// write failure that carries no journal sequence reports the range after it.
+	deliveredSeq uint64
 
 	closedOnce       sync.Once
 	flushOnce        sync.Once
@@ -68,17 +85,31 @@ func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 		queue:      make(chan outboundFrame, MaxConnectionQueue),
 		flush:      make(chan struct{}),
 		writerDone: make(chan struct{}),
+		runtime:    h.defaultRuntime(),
 	}
 	go c.serveWriter()
 	return c
 }
 
+// attachedRuntime reports the runtime this connection drives and streams from.
+func (c *conn) attachedRuntime() *Runtime {
+	c.runtimeMu.Lock()
+	defer c.runtimeMu.Unlock()
+	if c.runtime != nil {
+		return c.runtime
+	}
+	return c.hub.defaultRuntime()
+}
+
 // outboundFrame is one line the writer sends: a notification or a response.
 // Responses share the queue with event frames so a stalled client delays them
 // the same way (and never the other way round), keeping the stream ordered.
+// seq carries the journal sequence of an event frame, so a dropped or
+// unwritable frame can be reported as a gap range.
 type outboundFrame struct {
 	notification *wire.Notification
 	response     *wire.Response
+	seq          uint64
 }
 
 func (f outboundFrame) encode() ([]byte, error) {
@@ -114,16 +145,91 @@ func (c *conn) serveWriter() {
 	}
 }
 
+// writeFrame writes one line under the hub's connection write deadline. A
+// client that cannot drain its socket within it is a stalled client: the write
+// fails, closeWriteFailure reports the gap it caused, and the stream is closed
+// so the recorder is never held up by it.
 func (c *conn) writeFrame(frame outboundFrame) bool {
+	if !c.write(frame, c.hub.currentWriteTimeout()) {
+		c.closeWriteFailure(frame)
+		return false
+	}
+	if frame.seq > 0 {
+		c.mu.Lock()
+		if frame.seq > c.deliveredSeq {
+			c.deliveredSeq = frame.seq
+		}
+		c.mu.Unlock()
+	}
+	return true
+}
+
+// write encodes and writes one frame, setting the peer's write deadline when
+// the stream supports one. The returned false is the caller's signal that the
+// stream is no longer usable.
+func (c *conn) write(frame outboundFrame, timeout time.Duration) bool {
 	encoded, err := frame.encode()
 	if err != nil {
 		return true
 	}
+	if timeout > 0 {
+		if peer, ok := c.rw.(net.Conn); ok {
+			_ = peer.SetWriteDeadline(time.Now().Add(timeout))
+		}
+	}
 	if _, err := c.rw.Write(append(encoded, '\n')); err != nil {
-		c.beginClose()
 		return false
 	}
 	return true
+}
+
+// closeWriteFailure tears a stalled connection down (master §5.3): the queued
+// backlog is abandoned — a client that missed its write deadline is not going
+// to drain it — and exactly one final event_gap is forced out for the frames it
+// did not receive, under the same close grace a reported gap gets. Then the
+// stream closes.
+func (c *conn) closeWriteFailure(frame outboundFrame) {
+	runtime := c.attachedRuntime()
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return
+	}
+	c.closing = true
+	c.dropping = true
+	c.gaps++
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	from := frame.seq
+	if from == 0 {
+		from = c.deliveredSeq + 1
+	}
+	oldest := runtime.Journal.oldest()
+	if oldest == 0 || oldest > from {
+		oldest = from
+	}
+	c.mu.Unlock()
+
+	// Abandon the queued backlog: it is bounded by MaxConnectionQueue frames and
+	// a client that already missed its write deadline will not drain it.
+drain:
+	for {
+		select {
+		case <-c.queue:
+		default:
+			break drain
+		}
+	}
+
+	notification := wire.Notification{
+		Method: wire.NotifyEventGap,
+		Params: mustJSON(wire.EventGapParams{FromSeq: from, OldestSeq: oldest}),
+	}
+	c.write(outboundFrame{notification: &notification}, eventGapCloseGrace)
+	c.flushOnce.Do(func() { close(c.flush) })
+	c.closeSubscriptions()
 }
 
 // enqueue hands one frame to the writer without ever blocking the caller: a
@@ -166,7 +272,7 @@ func (c *conn) queueEvent(frame wire.EventFrame) bool {
 	c.mu.Unlock()
 	notification := wire.Notification{Method: wire.NotifyEvent, Params: mustJSON(frame)}
 	select {
-	case c.queue <- outboundFrame{notification: &notification}:
+	case c.queue <- outboundFrame{notification: &notification, seq: frame.Seq}:
 		return true
 	case <-c.writerDone:
 		c.beginClose()

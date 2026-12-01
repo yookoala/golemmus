@@ -17,10 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -366,30 +364,14 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 		workDir = dataDir
 	}
 
-	skills, err := tool.DiscoverSkills(
-		os.ExpandEnv("$HOME/.agents/skills"),
-		os.ExpandEnv("$HOME/.config/golemmus/skills"),
-		"skills",
-	)
-	if err != nil {
-		return fmt.Errorf("error listing skills: %w", err)
-	}
-	a := agent.NewAgent(agent.OptionsFromConfig(agent.AgentConfig{
-		Context:          ctx,
-		ActorType:        agent.ActorTypeAgent,
-		AppConfig:        cfg,
-		Logger:           logger,
-		Skills:           skills,
-		DB:               database,
-		SessionDirectory: workDir,
-	})...)
-	go a.Run()
-
-	runtime, err := NewRuntimeWithPersistence(a, database, workDir)
-	if err != nil {
-		return err
-	}
-	h, err := New(runtime)
+	sup := newSupervisor(supervisorConfig{
+		Context:   ctx,
+		AppConfig: cfg,
+		DB:        database,
+		Logger:    logger,
+		WorkDir:   workDir,
+	})
+	h, err := sup.newHub()
 	if err != nil {
 		return err
 	}
@@ -405,8 +387,8 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 		"idle_timeout", opts.IdleTimeout.String())
 	serveErr := d.ServeListener(ctx, ln)
 	d.Close()
-	if exitErr := a.Exit(); exitErr != nil {
-		logger.Error("hub agent exit", "error", exitErr)
+	if exitErr := h.sup.exitRuntimes(); exitErr != nil {
+		logger.Error("hub session exit", "error", exitErr)
 	}
 	return serveErr
 }

@@ -1,7 +1,21 @@
 // Package hub hosts the embedded conversation hub: it owns the agent event
-// journal, the canonical transcript projector, and (from Task 5) session
-// persistence, serving clients over JSON-lines RPC connections in the same
-// framing style as the executor daemon.
+// journal, the canonical transcript projector, and session persistence,
+// serving clients over JSON-lines RPC connections in the same framing style
+// as the executor daemon.
+//
+// Hub state is per session runtime (supervisor.go): the supervisor owns a
+// registry of runtimes, each holding its own agent, journal, projector,
+// persistence coordinator, and restore handoffs. Hub itself holds transport
+// state plus the default runtime, and every RPC is resolved against the
+// runtime its connection is attached to.
+//
+// Event-gap bookkeeping is deliberately split: the hub reports gap ranges
+// ({from_seq, oldest_seq}) against its per-runtime journal, while each client
+// tracks its own cursor and deduplicates re-played frames (see
+// pkg/ui/tui.RemoteAgentClient). The hub never remembers what a given
+// connection has already seen — a client re-subscribes from its own last
+// delivered sequence, and anything older than the reported oldest_seq is
+// covered by the durable transcript baseline.
 package hub
 
 import (
@@ -11,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -20,23 +35,40 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
-// Runtime bundles the hub-owned state: the pinned agent, the canonical
-// transcript projector, the sequenced event journal, and optionally the
-// persistence binding (database plus canonical session directory).
+// Runtime is one session's hub-owned state — the supervisor's runtime unit
+// ("hubRuntime" in the Phase 4 plan): the session's agent, its canonical
+// transcript projector, its sequenced event journal, its persistence binding
+// with the coordinator that drives it, its lease heartbeat, and its restore
+// handoffs. NewRuntime and NewRuntimeWithPersistence build one; the supervisor
+// adopts it, records its agent's events, and starts its heartbeat.
 type Runtime struct {
 	Agent     *agent.Agent
 	Projector *projector.Projector
 	Journal   *journal
 	Database  *db.DB
 	Directory string
+
+	// Hub back-reference and the per-runtime state that used to sit on Hub.
+	// projMu guards projector mutations (the recorder, send-time appends, and
+	// restore swaps all mutate it), coordinatorMu guards the coordinator swap.
+	hub            *Hub
+	projMu         sync.Mutex
+	coordinator    *coordinator
+	coordinatorMu  sync.Mutex
+	recorderCancel func()
+	heartbeatDone  chan struct{}
+	closeOnce      sync.Once
+	restoreMu      sync.Mutex
+	restores       map[string]*session.SessionRestoreHandoff
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
 func NewRuntime(a *agent.Agent) *Runtime {
 	return &Runtime{
-		Agent:     a,
-		Projector: projector.New(),
-		Journal:   newJournal(DefaultJournalWindow),
+		Agent:         a,
+		Projector:     projector.New(),
+		Journal:       newJournal(DefaultJournalWindow),
+		heartbeatDone: make(chan struct{}),
 	}
 }
 
@@ -53,26 +85,27 @@ func NewRuntimeWithPersistence(a *agent.Agent, database *db.DB, directory string
 	return runtime, nil
 }
 
-// Hub serves hub RPC over connections it is handed. A single recorder
-// subscription fans the agent event stream into the journal and the
-// canonical projector; the projector is fed exactly the inputs the TUI fed
-// its main Conversation (main-conversation events, command notices) so the
-// persisted transcript matches the pre-hub layout.
+// Hub serves hub RPC over connections it is handed, dispatching each request
+// against the runtime its connection is attached to. Its default attachment is
+// the supervisor's default runtime, which is what the Phase 3 single-client
+// behavior runs on.
+//
+// The default runtime is embedded so the Phase 3 hub-level surface — rt,
+// projMu, coordinator, coordinatorMu, record, ensureCoordinator — *is* that
+// runtime's state: nothing session-scoped is left hub-level.
 type Hub struct {
-	rt              *Runtime
-	projMu          sync.Mutex
-	recorderCancel  func()
-	closeOnce       sync.Once
-	connMu          sync.Mutex
-	conns           map[*conn]struct{}
-	coordinator     *coordinator
-	coordinatorMu   sync.Mutex
-	persistenceDone chan struct{}
-	restoreMu       sync.Mutex
-	restores        map[string]*session.SessionRestoreHandoff
-	persistenceErr  error
-	shutdownMu      sync.Mutex
-	shutdownHook    func()
+	*Runtime
+	rt             *Runtime
+	sup            *supervisor
+	closeOnce      sync.Once
+	connMu         sync.Mutex
+	conns          map[*conn]struct{}
+	writeMu        sync.Mutex
+	writeTimeout   time.Duration
+	persistenceMu  sync.Mutex
+	persistenceErr error
+	shutdownMu     sync.Mutex
+	shutdownHook   func()
 }
 
 // SetShutdownHook registers the function the shutdown RPC runs after its
@@ -85,56 +118,70 @@ func (h *Hub) SetShutdownHook(hook func()) {
 	h.shutdownMu.Unlock()
 }
 
-// New attaches the hub runtime to its agent and starts recording. When the
-// runtime carries a persistence binding the hub creates its conversation
-// session row, takes the lease, and starts the lease heartbeat.
-func New(rt *Runtime) (*Hub, error) {
-	h := &Hub{
-		rt:              rt,
-		conns:           make(map[*conn]struct{}),
-		persistenceDone: make(chan struct{}),
-		restores:        make(map[string]*session.SessionRestoreHandoff),
+// SetWriteTimeout bounds how long one connection write may block before the
+// hub closes that connection with a final event_gap (master §5.3). It applies
+// to connections opened after the call; zero keeps the default.
+func (h *Hub) SetWriteTimeout(timeout time.Duration) {
+	h.writeMu.Lock()
+	if timeout > 0 {
+		h.writeTimeout = timeout
 	}
-	events, unsubscribe := rt.Agent.Subscribe()
-	h.recorderCancel = unsubscribe
-	go h.record(events)
-	if rt.Database != nil && rt.Directory != "" {
-		rt.Agent.InitializeHistory()
-		go h.heartbeat()
+	h.writeMu.Unlock()
+}
+
+// currentWriteTimeout reports the connection write deadline new connections
+// inherit.
+func (h *Hub) currentWriteTimeout() time.Duration {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	return h.writeTimeout
+}
+
+// New adopts an externally built runtime as the hub's default runtime and
+// starts recording it: the supervisor keeps the registry the hub dispatches
+// through.
+func New(rt *Runtime) (*Hub, error) {
+	sup := newSupervisor(supervisorConfig{})
+	h := &Hub{
+		Runtime:      rt,
+		rt:           rt,
+		sup:          sup,
+		conns:        make(map[*conn]struct{}),
+		writeTimeout: DefaultConnectionWriteTimeout,
+	}
+	sup.hub = h
+	if err := sup.adopt(rt); err != nil {
+		return nil, err
 	}
 	return h, nil
 }
 
-// ensureCoordinator creates the hub-owned conversation session row on
+// ensureCoordinator creates the runtime-owned conversation session row on
 // demand: on the first send for a fresh start, or lazily after a failed
 // resume. Restore commit installs its own adopted coordinator.
 func (h *Hub) ensureCoordinator() error {
-	h.coordinatorMu.Lock()
-	defer h.coordinatorMu.Unlock()
-	if h.coordinator != nil || h.rt.Database == nil || h.rt.Directory == "" {
-		return nil
-	}
-	coordinator, err := startCoordinator(h)
-	if err != nil {
-		return err
-	}
-	h.coordinator = coordinator
-	return nil
+	return h.rt.ensureCoordinator()
 }
 
-// SessionID reports the hub-owned conversation session id, or "" when the
-// hub has no persistence coordinator yet.
+// SessionID reports the hub's default conversation session id, or "" when the
+// default runtime has no persistence coordinator yet.
 func (h *Hub) SessionID() string {
-	h.coordinatorMu.Lock()
-	defer h.coordinatorMu.Unlock()
-	if h.coordinator == nil {
-		return ""
-	}
-	return h.coordinator.ID()
+	return h.rt.SessionID()
 }
 
-// Close rejects pending restore handoffs, performs the final persistence
-// save and lease release, and detaches the recorder subscription.
+// defaultRuntime reports the runtime connections attach to when they attached
+// no session explicitly: the supervisor's primary (default) runtime, which is
+// the hub's own runtime.
+func (h *Hub) defaultRuntime() *Runtime {
+	if runtime := h.sup.defaultRuntime(); runtime != nil {
+		return runtime
+	}
+	return h.rt
+}
+
+// Close rejects pending restore handoffs, performs every runtime's final
+// persistence save and lease release, and detaches each runtime's recorder
+// subscription.
 func (h *Hub) Close() {
 	h.closeOnce.Do(func() {
 		h.connMu.Lock()
@@ -146,78 +193,26 @@ func (h *Hub) Close() {
 		for _, c := range conns {
 			c.beginClose()
 		}
-		h.restoreMu.Lock()
-		attachIDs := make([]string, 0, len(h.restores))
-		for attachID := range h.restores {
-			attachIDs = append(attachIDs, attachID)
-		}
-		h.restoreMu.Unlock()
-		for _, attachID := range attachIDs {
-			h.rejectRestore(attachID, errors.New("hub closed"))
-		}
-		close(h.persistenceDone)
-		h.coordinatorMu.Lock()
-		coordinator := h.coordinator
-		h.coordinator = nil
-		h.coordinatorMu.Unlock()
-		if coordinator != nil {
-			if err := coordinator.Close(); err != nil {
-				h.persistenceErr = err
-			}
-		}
-		h.recorderCancel()
+		h.recordPersistenceError(h.sup.closeRuntimes())
 	})
+}
+
+// recordPersistenceError accumulates a persistence outcome reported by a
+// runtime.
+func (h *Hub) recordPersistenceError(err error) {
+	if err == nil {
+		return
+	}
+	h.persistenceMu.Lock()
+	defer h.persistenceMu.Unlock()
+	h.persistenceErr = errors.Join(h.persistenceErr, err)
 }
 
 // PersistenceError reports the final persistence outcome recorded by Close.
 func (h *Hub) PersistenceError() error {
+	h.persistenceMu.Lock()
+	defer h.persistenceMu.Unlock()
 	return h.persistenceErr
-}
-
-// record fans the agent event stream into the canonical projector and the
-// journal, mirroring the TUI's event routing (session_update.go
-// agentEventMsg) for the main conversation.
-func (h *Hub) record(events <-chan *agent.Event) {
-	for event := range events {
-		if event == nil {
-			return
-		}
-		h.projMu.Lock()
-		h.projectEventLocked(event)
-		h.projMu.Unlock()
-		attachID := event.AttachID
-		if event.Kind == agent.EventKindSession && event.SessionHandoff != nil {
-			// The handoff is a runtime pointer that cannot cross the wire:
-			// hold it under an attach id the client can commit or reject
-			// through the restore RPCs, exactly like a prepare_restore result.
-			attachID = uuid.NewString()
-			h.restoreMu.Lock()
-			h.restores[attachID] = event.SessionHandoff
-			h.restoreMu.Unlock()
-		}
-		h.rt.Journal.append(wire.EventFrameOf(event, attachID))
-	}
-}
-
-func (h *Hub) projectEventLocked(event *agent.Event) {
-	switch {
-	case event.Kind == agent.EventKindCommand && event.Command != nil && event.SubagentID == "":
-		// Forwarded child-agent command events carry SubagentID on the parent
-		// bus (subagentEventPublisher); the legacy TUI routed them to the
-		// subagent tab, never the main conversation transcript, so the
-		// canonical transcript must exclude them too.
-		// restore_pending/restore_failed are client-interpreted codes the
-		// TUI never fed to the main Conversation transcript.
-		if event.Command.Name == agent.CommandSessions &&
-			(event.Command.Code == "restore_pending" || event.Command.Code == "restore_failed") {
-			return
-		}
-		h.rt.Projector.AppendCommandNotice(event)
-	case (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.SubagentID == "":
-		if err := h.rt.Projector.Apply(event); err != nil {
-			h.rt.Projector.AppendErrorForTurn(event.TurnID, err)
-		}
-	}
 }
 
 // ServeConn reads newline-delimited wire requests until the stream ends and
@@ -264,14 +259,14 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 	case wire.MethodPing:
 		result = map[string]string{"status": "pong"}
 	case wire.MethodSend:
-		result, response.Error = h.handleSend(request)
+		result, response.Error = h.handleSend(c, request)
 	case wire.MethodTerminate:
-		h.rt.Agent.Terminate()
+		c.attachedRuntime().Agent.Terminate()
 	case wire.MethodEventsSubscribe:
 		h.handleSubscribe(c, request, &response)
 		return
 	case wire.MethodCommandsList:
-		result = h.rt.Agent.Commands()
+		result = c.attachedRuntime().Agent.Commands()
 	case wire.MethodSessionsScopeCycle:
 		var params wire.ScopeCycleParams
 		if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -279,7 +274,7 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 			c.respond(response)
 			return
 		}
-		result = wire.ScopeResult{Scope: h.rt.Agent.CycleSessionsScope(params.Delta)}
+		result = wire.ScopeResult{Scope: c.attachedRuntime().Agent.CycleSessionsScope(params.Delta)}
 	case wire.MethodSessionsScopeSet:
 		var params wire.ScopeSetParams
 		if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -287,18 +282,18 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 			c.respond(response)
 			return
 		}
-		h.rt.Agent.SetSessionsScope(params.Scope)
-		result = wire.ScopeResult{Scope: h.rt.Agent.SessionsScope()}
+		c.attachedRuntime().Agent.SetSessionsScope(params.Scope)
+		result = wire.ScopeResult{Scope: c.attachedRuntime().Agent.SessionsScope()}
 	case wire.MethodBackgroundSubagents:
-		result = wire.BackgroundSubagentsResult{Active: h.rt.Agent.BackgroundSubagents()}
+		result = wire.BackgroundSubagentsResult{Active: c.attachedRuntime().Agent.BackgroundSubagents()}
 	case wire.MethodPrepareRestore:
-		result, response.Error = h.handlePrepareRestore(request)
+		result, response.Error = h.handlePrepareRestore(c, request)
 	case wire.MethodRestoreCommit:
-		result, response.Error = h.handleRestoreCommit(request)
+		result, response.Error = h.handleRestoreCommit(c, request)
 	case wire.MethodRestoreReject:
-		result, response.Error = h.handleRestoreReject(request)
+		result, response.Error = h.handleRestoreReject(c, request)
 	case wire.MethodTranscriptTail:
-		result, response.Error = h.handleTranscriptTail(request)
+		result, response.Error = h.handleTranscriptTail(c, request)
 	case wire.MethodPromptHistoryList:
 		result, response.Error = h.handlePromptHistoryList(request)
 	case wire.MethodPromptHistoryRecord:
@@ -344,38 +339,39 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 // requests without a turn stage it until the turn's first event arrives,
 // and command requests contribute nothing until their command events
 // arrive through the recorder.
-func (h *Hub) handleSend(request wire.Request) (any, string) {
+func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
+	runtime := c.attachedRuntime()
 	var params wire.SendParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
 	if params.Request.Kind != agent.RequestKindCommand && params.Request.Content != "" {
-		if err := h.ensureCoordinator(); err != nil {
+		if err := runtime.ensureCoordinator(); err != nil {
 			return nil, fmt.Sprintf("hub persistence: %v", err)
 		}
-		model := h.rt.Agent.ActiveModelState()
-		h.projMu.Lock()
+		model := runtime.Agent.ActiveModelState()
+		runtime.projMu.Lock()
 		if params.Request.TurnID != "" {
-			if err := h.rt.Projector.AppendUserMessageForTurn("user:"+params.Request.TurnID, params.Request.TurnID, params.Request.Content, model.ModelID, model.ProviderName); err != nil {
-				h.rt.Projector.AppendError(err)
+			if err := runtime.Projector.AppendUserMessageForTurn("user:"+params.Request.TurnID, params.Request.TurnID, params.Request.Content, model.ModelID, model.ProviderName); err != nil {
+				runtime.Projector.AppendError(err)
 			}
 		} else {
-			h.rt.Projector.PendingUserMessage(params.Request.Content, model.ModelID, model.ProviderName)
+			runtime.Projector.PendingUserMessage(params.Request.Content, model.ModelID, model.ProviderName)
 		}
-		h.projMu.Unlock()
+		runtime.projMu.Unlock()
 	}
-	if err := h.rt.Agent.Send(&params.Request); err != nil {
+	if err := runtime.Agent.Send(&params.Request); err != nil {
 		return nil, err.Error()
 	}
 	return map[string]bool{"accepted": true}, ""
 }
 
-// handleSubscribe attaches, or re-attaches, the connection to the journal.
-// The attach response and the replay frames are queued ahead of any live
-// frame: handleSubscribe holds the connection's attach lock while it queues
-// and the fan-out closure takes the same lock, so a live frame cannot overtake
-// the replay it belongs behind. A re-subscribe after an event_gap reopens the
-// connection's queue and cancels the pending gap close.
+// handleSubscribe attaches, or re-attaches, the connection to its runtime's
+// journal. The attach response and the replay frames are queued ahead of any
+// live frame: handleSubscribe holds the connection's attach lock while it
+// queues and the fan-out closure takes the same lock, so a live frame cannot
+// overtake the replay it belongs behind. A re-subscribe after an event_gap
+// reopens the connection's queue and cancels the pending gap close.
 func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Response) {
 	var params wire.EventsSubscribeParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -390,12 +386,13 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		c.respond(*response)
 		return
 	}
-	cancel, replayed, oldestSeq := h.rt.Journal.subscribe(params.FromSeq, c.deliverEvent)
+	runtime := c.attachedRuntime()
+	cancel, replayed, oldestSeq := runtime.Journal.subscribe(params.FromSeq, c.deliverEvent)
 	c.replaceSubscribeCancel(cancel)
 	attachSeq := params.FromSeq
 	if len(replayed) > 0 {
 		attachSeq = replayed[len(replayed)-1].Seq
-	} else if last := h.rt.Journal.lastSeq(); last > attachSeq {
+	} else if last := runtime.Journal.lastSeq(); last > attachSeq {
 		attachSeq = last
 	}
 	result, err := json.Marshal(wire.EventsSubscribeResult{AttachSeq: attachSeq, OldestSeq: oldestSeq})
@@ -412,6 +409,50 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 			break
 		}
 		queued = c.queueEvent(frame)
+	}
+}
+
+// record fans this runtime's agent event stream into its canonical projector
+// and its journal, mirroring the TUI's event routing (session_update.go
+// agentEventMsg) for the main conversation.
+func (rt *Runtime) record(events <-chan *agent.Event) {
+	for event := range events {
+		if event == nil {
+			return
+		}
+		rt.projMu.Lock()
+		rt.projectEventLocked(event)
+		rt.projMu.Unlock()
+		attachID := event.AttachID
+		if event.Kind == agent.EventKindSession && event.SessionHandoff != nil {
+			// The handoff is a runtime pointer that cannot cross the wire:
+			// hold it under an attach id the client can commit or reject
+			// through the restore RPCs, exactly like a prepare_restore result.
+			attachID = uuid.NewString()
+			rt.registerRestore(attachID, event.SessionHandoff)
+		}
+		rt.Journal.append(wire.EventFrameOf(event, attachID))
+	}
+}
+
+func (rt *Runtime) projectEventLocked(event *agent.Event) {
+	switch {
+	case event.Kind == agent.EventKindCommand && event.Command != nil && event.SubagentID == "":
+		// Forwarded child-agent command events carry SubagentID on the parent
+		// bus (subagentEventPublisher); the legacy TUI routed them to the
+		// subagent tab, never the main conversation transcript, so the
+		// canonical transcript must exclude them too.
+		// restore_pending/restore_failed are client-interpreted codes the
+		// TUI never fed to the main Conversation transcript.
+		if event.Command.Name == agent.CommandSessions &&
+			(event.Command.Code == "restore_pending" || event.Command.Code == "restore_failed") {
+			return
+		}
+		rt.Projector.AppendCommandNotice(event)
+	case (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.SubagentID == "":
+		if err := rt.Projector.Apply(event); err != nil {
+			rt.Projector.AppendErrorForTurn(event.TurnID, err)
+		}
 	}
 }
 

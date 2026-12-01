@@ -24,7 +24,7 @@ const sessionLeaseTTL = 30 * time.Second
 // history mutations and canonical transcript snapshots. Persistence
 // behavior (snapshot shape, save points, lease semantics) mirrors the TUI
 // coordinator verbatim so hub-written rows restore through the legacy
-// restore path unchanged.
+// restore path unchanged. Every runtime owns its coordinator.
 type coordinator struct {
 	database         *db.DB
 	directory        string
@@ -48,10 +48,10 @@ type coordinator struct {
 	mu               sync.Mutex
 }
 
-// projectorRef re-resolves the canonical projector so restore swaps are
-// visible to autosave without rebuilding the coordinator.
+// projectorRef re-resolves the runtime's canonical projector so restore swaps
+// are visible to autosave without rebuilding the coordinator.
 type projectorRef struct {
-	hub *Hub
+	runtime *Runtime
 }
 
 // SubscribeTranscript registers the autosave listener while holding projMu:
@@ -59,33 +59,33 @@ type projectorRef struct {
 // recorder mutations, otherwise a snapshot read races with transcript writes
 // (and can panic mid-map-iteration when events are still streaming).
 func (r projectorRef) SubscribeTranscript(listener func(transcript.Snapshot)) func() {
-	r.hub.projMu.Lock()
-	defer r.hub.projMu.Unlock()
-	return r.hub.rt.Projector.Transcript().Subscribe(listener)
+	r.runtime.projMu.Lock()
+	defer r.runtime.projMu.Unlock()
+	return r.runtime.Projector.Transcript().Subscribe(listener)
 }
 
 func (r projectorRef) Snapshot() transcript.Snapshot {
-	r.hub.projMu.Lock()
-	defer r.hub.projMu.Unlock()
-	return r.hub.rt.Projector.Snapshot()
+	r.runtime.projMu.Lock()
+	defer r.runtime.projMu.Unlock()
+	return r.runtime.Projector.Snapshot()
 }
 
-func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseToken string, h *Hub, onStatus func(wire.SessionStatus)) *coordinator {
+func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseToken string, rt *Runtime, onStatus func(wire.SessionStatus)) *coordinator {
 	return &coordinator{
 		database: database, directory: conversation.Directory, sessionID: conversation.ID, leaseToken: leaseToken,
-		agent: h.rt.Agent, projector: projectorRef{hub: h}, onStatus: onStatus,
+		agent: rt.Agent, projector: projectorRef{runtime: rt}, onStatus: onStatus,
 		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Preview: conversation.Preview, Title: conversation.Title},
 	}
 }
 
-// startCoordinator creates the hub-owned conversation session row, takes the
+// startCoordinator creates the runtime's conversation session row, takes the
 // lease, and begins observing agent history and canonical transcript changes.
-func startCoordinator(h *Hub) (*coordinator, error) {
-	database, directory := h.rt.Database, h.rt.Directory
+func (rt *Runtime) startCoordinator() (*coordinator, error) {
+	database, directory := rt.Database, rt.Directory
 	if database == nil || directory == "" {
 		return nil, fmt.Errorf("hub persistence requires a database and session directory")
 	}
-	snapshot, err := coordinatorSnapshot(h)
+	snapshot, err := rt.coordinatorSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func startCoordinator(h *Hub) (*coordinator, error) {
 	if err != nil {
 		return nil, err
 	}
-	coordinator := newCoordinator(database, conversation, uuid.NewString(), h, h.notifySessionStatus)
+	coordinator := newCoordinator(database, conversation, uuid.NewString(), rt, rt.notifySessionStatus)
 	if _, err := database.LeaseConversationSession(conversation.ID, conversation.Directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
 		return nil, err
 	}
@@ -101,44 +101,77 @@ func startCoordinator(h *Hub) (*coordinator, error) {
 	return coordinator, nil
 }
 
-// adoptCoordinator attaches the hub to a conversation session whose lease
+// adoptCoordinator attaches the runtime to a conversation session whose lease
 // was already acquired by a restore handoff. It validates the lease and
 // seeds the coordinator but does not start observing yet: installRestore
 // observes only after the canonical projector has been swapped, so the
 // adopted row can never be written from the outgoing projector.
-func adoptCoordinator(h *Hub, conversation db.ConversationSession, leaseToken string) (*coordinator, error) {
-	if h.rt.Database == nil {
+func (rt *Runtime) adoptCoordinator(conversation db.ConversationSession, leaseToken string) (*coordinator, error) {
+	if rt.Database == nil {
 		return nil, fmt.Errorf("hub persistence requires a database")
 	}
-	if conversation.Directory != h.rt.Directory {
+	if conversation.Directory != rt.Directory {
 		return nil, fmt.Errorf("restored session does not belong to the hub directory")
 	}
-	current, err := h.rt.Database.GetConversationSession(conversation.ID, conversation.Directory)
+	current, err := rt.Database.GetConversationSession(conversation.ID, conversation.Directory)
 	if err != nil {
 		return nil, err
 	}
 	if current.LeaseToken != leaseToken || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
 		return nil, db.ErrSessionOwnershipLost
 	}
-	coordinator := newCoordinator(h.rt.Database, current, leaseToken, h, h.notifySessionStatus)
+	coordinator := newCoordinator(rt.Database, current, leaseToken, rt, rt.notifySessionStatus)
 	return coordinator, nil
 }
 
-func coordinatorSnapshot(h *Hub) (db.SessionSnapshot, error) {
-	historyData, err := h.rt.Agent.EncodeHistory()
+func (rt *Runtime) coordinatorSnapshot() (db.SessionSnapshot, error) {
+	historyData, err := rt.Agent.EncodeHistory()
 	if err != nil {
 		return db.SessionSnapshot{}, fmt.Errorf("encode agent history: %w", err)
 	}
 	// The recorder mutates the canonical projector under projMu while a
 	// first-send coordinator snapshot is taken, so the read must be locked.
-	h.projMu.Lock()
-	snapshot := h.rt.Projector.Snapshot()
-	h.projMu.Unlock()
+	rt.projMu.Lock()
+	snapshot := rt.Projector.Snapshot()
+	rt.projMu.Unlock()
 	transcriptData, err := json.Marshal(snapshot)
 	if err != nil {
 		return db.SessionSnapshot{}, fmt.Errorf("encode transcript: %w", err)
 	}
 	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Preview: sessionPreview(snapshot)}, nil
+}
+
+// ensureCoordinator creates this runtime's conversation session row on demand:
+// on the first send for a fresh start, or lazily after a failed resume.
+// Restore commit installs its own adopted coordinator.
+func (rt *Runtime) ensureCoordinator() error {
+	rt.coordinatorMu.Lock()
+	defer rt.coordinatorMu.Unlock()
+	if rt.coordinator != nil || rt.Database == nil || rt.Directory == "" {
+		return nil
+	}
+	coordinator, err := rt.startCoordinator()
+	if err != nil {
+		return err
+	}
+	rt.coordinator = coordinator
+	if rt.hub != nil {
+		// coordinator.ID() needs no lock, and the supervisor must never be
+		// reached while coordinatorMu is held.
+		rt.hub.sup.indexRuntime(rt, coordinator.ID())
+	}
+	return nil
+}
+
+// SessionID reports the conversation session id this runtime drives, or ""
+// while it has no persistence coordinator.
+func (rt *Runtime) SessionID() string {
+	rt.coordinatorMu.Lock()
+	defer rt.coordinatorMu.Unlock()
+	if rt.coordinator == nil {
+		return ""
+	}
+	return rt.coordinator.ID()
 }
 
 // Observe subscribes to agent history mutations and transcript snapshots.
@@ -358,32 +391,69 @@ func (s *coordinator) OwnershipLost() bool {
 	return s.lostLease
 }
 
-// heartbeat keeps the hub lease alive at the same TTL/3 cadence the TUI used
-// through its tea tick.
-func (h *Hub) heartbeat() {
+// heartbeat keeps this runtime's lease alive at the same TTL/3 cadence the TUI
+// used through its tea tick. It runs for the whole life of the runtime: a
+// detached runtime keeps renewing its lease while its grace period runs, so
+// the row stays the hub's until the runtime closes and releases it (no
+// lease-skip window for a resume that races the disconnect).
+func (rt *Runtime) heartbeat() {
 	ticker := time.NewTicker(sessionLeaseTTL / 3)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			h.coordinatorMu.Lock()
-			coordinator := h.coordinator
-			h.coordinatorMu.Unlock()
+			rt.coordinatorMu.Lock()
+			coordinator := rt.coordinator
+			rt.coordinatorMu.Unlock()
 			if coordinator != nil {
 				_ = coordinator.Heartbeat()
 			}
-		case <-h.persistenceDone:
+		case <-rt.heartbeatDone:
 			return
 		}
 	}
 }
 
-func (h *Hub) notifySessionStatus(status wire.SessionStatus) {
-	h.connMu.Lock()
-	defer h.connMu.Unlock()
-	for c := range h.conns {
-		c.notify(wire.NotifySessionStatus, status)
+// notifySessionStatus reports this runtime's persistence state to the
+// connections attached to it.
+func (rt *Runtime) notifySessionStatus(status wire.SessionStatus) {
+	if rt.hub == nil {
+		return
 	}
+	rt.hub.connMu.Lock()
+	defer rt.hub.connMu.Unlock()
+	for c := range rt.hub.conns {
+		if c.attachedRuntime() == rt {
+			c.notify(wire.NotifySessionStatus, status)
+		}
+	}
+}
+
+// close shuts this runtime down: pending handoffs rejected, heartbeat
+// cancelled, final coordinator save and lease release, recorder detached. It
+// returns the persistence outcome.
+func (rt *Runtime) close() error {
+	var failure error
+	rt.closeOnce.Do(func() {
+		if rt.hub != nil {
+			rt.hub.sup.unindexRuntime(rt)
+		}
+		for _, attachID := range rt.pendingRestoreIDs() {
+			rt.rejectRestore(attachID, errors.New("hub closed"))
+		}
+		close(rt.heartbeatDone)
+		rt.coordinatorMu.Lock()
+		coordinator := rt.coordinator
+		rt.coordinator = nil
+		rt.coordinatorMu.Unlock()
+		if coordinator != nil {
+			failure = coordinator.Close()
+		}
+		if rt.recorderCancel != nil {
+			rt.recorderCancel()
+		}
+	})
+	return failure
 }
 
 func sessionPreview(snapshot transcript.Snapshot) string {
