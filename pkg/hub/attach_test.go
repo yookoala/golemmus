@@ -545,3 +545,99 @@ func TestShutdownSavesAllRuntimes(t *testing.T) {
 		t.Fatalf("supervisor runtime count after shutdown = %d, want every runtime closed", count)
 	}
 }
+
+// TestViewerDepartureReArmsExpiredDetachGrace pins reviewer finding F1: when
+// the detach grace expires while a viewer is attached, expireGrace leaves the
+// runtime alone — and the departing viewer must re-arm that grace, or the
+// uncontrolled runtime stays registered detached forever with its heartbeat
+// renewing the lease and holding its MaxLiveRuntimes slot.
+func TestViewerDepartureReArmsExpiredDetachGrace(t *testing.T) {
+	server := streamingMockServer(t, "viewer rearm answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.DetachGrace = 2 * time.Second
+	cfg.MaxLiveRuntimes = 2 // the default runtime plus exactly one factory runtime
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := h.sup.exitRuntimes(); err != nil {
+			t.Errorf("exit runtimes: %v", err)
+		}
+	}()
+
+	row := createConversationRow(t, database, directory, "viewer rearm row")
+	controller := dialRawHub(t, h)
+	attached := decodeAttachResult(t, mustRPC(t, controller, "v-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
+	mustRPC(t, controller, "v-commit", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attached.AttachID})
+	mustRPC(t, controller, "v-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
+	mustRPC(t, controller, "v-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "viewer rearm prompt", TurnID: "viewer-rearm-turn"},
+	})
+	waitForEventFrame(t, controller, 15*time.Second, "the attached runtime's turn-end frame", func(event wire.EventFrame) bool {
+		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "viewer-rearm-turn"
+	})
+	waitFor(t, "the attached runtime's lease", func() bool {
+		current, loadErr := database.GetConversationSession(row.ID, "")
+		return loadErr == nil && current.LeaseToken != ""
+	})
+
+	viewer := dialRawHub(t, h)
+	mustRPC(t, viewer, "v-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: row.ID})
+	mustRPC(t, controller, "v-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: row.ID})
+	waitFor(t, "the detached runtime state", func() bool {
+		runtime := h.sup.runtimeFor(row.ID)
+		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+	})
+	controller.conn.Close()
+
+	// The grace expires while the viewer is still attached: the runtime is
+	// deliberately left alone, heartbeat renewing its lease.
+	time.Sleep(cfg.DetachGrace + time.Second)
+	runtime := h.sup.runtimeFor(row.ID)
+	if runtime == nil {
+		t.Fatal("the runtime closed while its viewer was still attached")
+	}
+	if state := runtime.currentState(); state != RuntimeStateDetached {
+		t.Fatalf("viewer-held runtime state = %s, want detached", state)
+	}
+
+	// The last attached connection — the viewer — departs after the grace
+	// expired: the grace must be re-armed (a fresh window, not an instant
+	// close) and then close the runtime for good.
+	viewer.conn.Close()
+	time.Sleep(500 * time.Millisecond)
+	if h.sup.runtimeFor(row.ID) == nil {
+		t.Fatal("the departed viewer's runtime closed instantly instead of re-arming its grace")
+	}
+	waitFor(t, "the re-armed grace to close the viewer-orphaned runtime", func() bool {
+		return h.sup.runtimeFor(row.ID) == nil
+	})
+	select {
+	case <-runtime.heartbeatDone:
+	default:
+		t.Fatal("the closed runtime's heartbeat is still renewing its lease")
+	}
+	var closed db.ConversationSession
+	waitFor(t, "the re-armed grace's lease release", func() bool {
+		var loadErr error
+		closed, loadErr = database.GetConversationSession(row.ID, "")
+		return loadErr == nil && closed.LeaseToken == "" && closed.LeaseExpiresAt == nil
+	})
+	if !strings.Contains(closed.Preview, "viewer rearm prompt") {
+		t.Fatalf("closed row preview = %q, want the final save of the viewer-held session", closed.Preview)
+	}
+
+	// The cap slot is free again: with MaxLiveRuntimes = 2 and the default
+	// runtime resident, a fresh cold attach over the just-closed row succeeds.
+	probe := dialRawHub(t, h)
+	reopened := decodeAttachResult(t, mustRPC(t, probe, "v-reopen", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
+	if reopened.AttachID == "" || reopened.Session == nil || reopened.Session.ID != row.ID {
+		t.Fatalf("reopen attach = %+v, want a cold handoff over the same row", reopened)
+	}
+}
