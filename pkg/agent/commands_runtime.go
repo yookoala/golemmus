@@ -228,8 +228,11 @@ func (c *sessionsCommand) finishSessionsSelection(request *Request) {
 		return
 	}
 	// ID-first maintenance makes foreign rows selectable in unscoped views;
-	// their resume and delete actions stay gated until the hub supervisor can
-	// bind a cold-attached agent to the session's directory.
+	// the in-agent /sessions command keeps their resume and delete actions
+	// gated to its own directory exactly as in Phase 1-3. Cross-directory
+	// resume is the hub's attach path instead: sessions_attach builds the
+	// cold-attached runtime bound to the row's own directory (pkg/hub
+	// supervisor.go), where this gate does not apply.
 	if sess.Directory != a.manager.Directory() && (command.Result.Action == "resume" || command.Result.Action == "request_delete") {
 		a.emitCommandEvent(request, CommandStatusRejected, "session_unavailable", "selected session belongs to another directory")
 		return

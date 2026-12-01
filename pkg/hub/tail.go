@@ -94,20 +94,20 @@ func windowFor(snapshot transcript.Snapshot, limit int, beforeItemID string) (ta
 	return window, nil
 }
 
-// handleTranscriptTail serves one transcript page of the conversation the
-// connection is attached to.
+// handleTranscriptTail serves one transcript page of one conversation session:
+// the connection's attached runtime when no session id is given, any runtime
+// the supervisor runs when one is, and a closed row's stored transcript blob
+// when nobody is driving it. An id the hub knows nothing about is a typed
+// rejection.
 func (h *Hub) handleTranscriptTail(c *conn, request wire.Request) (any, string) {
 	var params wire.TranscriptTailParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	runtime := c.attachedRuntime()
-	if params.SessionID != "" && params.SessionID != runtime.SessionID() {
-		return nil, fmt.Sprintf("transcript_tail session %q is not the hub conversation", params.SessionID)
+	snapshot, failure := h.tailSnapshot(c, params.SessionID)
+	if failure != nil {
+		return nil, failure.Error()
 	}
-	runtime.projMu.Lock()
-	snapshot := runtime.Projector.Snapshot()
-	runtime.projMu.Unlock()
 	page, err := windowFor(snapshot, params.Limit, params.BeforeItemID)
 	if err != nil {
 		return nil, err.Error()
@@ -118,6 +118,41 @@ func (h *Hub) handleTranscriptTail(c *conn, request wire.Request) (any, string) 
 		HasMore:      page.HasMore,
 		TotalItems:   page.TotalItems,
 	}, ""
+}
+
+// tailSnapshot resolves the canonical transcript one transcript_tail request
+// targets. A runtime the supervisor holds answers from its projector; a session
+// nobody drives answers from the transcript blob its row stores, validated on
+// the way in so a stored record is cut into a window under the same rules a
+// live transcript is — the window a client would have received at attach.
+func (h *Hub) tailSnapshot(c *conn, sessionID string) (transcript.Snapshot, error) {
+	if sessionID == "" {
+		runtime := c.attachedRuntime()
+		runtime.projMu.Lock()
+		defer runtime.projMu.Unlock()
+		return runtime.Projector.Snapshot(), nil
+	}
+	if runtime := h.sup.runtimeFor(sessionID); runtime != nil {
+		runtime.projMu.Lock()
+		defer runtime.projMu.Unlock()
+		return runtime.Projector.Snapshot(), nil
+	}
+	database := h.sup.database()
+	if database == nil {
+		return transcript.Snapshot{}, fmt.Errorf("transcript_tail session %q: the hub holds no conversation database", sessionID)
+	}
+	row, err := database.GetConversationSession(sessionID, "")
+	if err != nil {
+		return transcript.Snapshot{}, fmt.Errorf("transcript_tail session %q: %v", sessionID, err)
+	}
+	var snapshot transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &snapshot); err != nil {
+		return transcript.Snapshot{}, fmt.Errorf("transcript_tail session %q: decode stored transcript: %v", sessionID, err)
+	}
+	if err := snapshot.Validate(); err != nil {
+		return transcript.Snapshot{}, fmt.Errorf("transcript_tail session %q: stored transcript: %v", sessionID, err)
+	}
+	return snapshot, nil
 }
 
 // baselineWindow cuts the attach baseline (tail window plus bookkeeping) out
