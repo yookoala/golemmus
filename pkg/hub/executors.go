@@ -149,8 +149,13 @@ func (s *supervisor) connectExecutor(profile db.RemoteExecutorProfile) (*executo
 }
 
 // registerExecutor stores one entry under its profile id, closing whatever
-// connection previously held that identity.
+// connection previously held that identity. An ad-hoc setup dial has no
+// profile row yet (empty id): it stays unregistered until rekeyExecutor keys
+// it under the freshly saved profile.
 func (s *supervisor) registerExecutor(entry *executorEntry) {
+	if entry.profileID == "" {
+		return
+	}
 	s.mu.Lock()
 	previous := s.executors[entry.profileID]
 	s.executors[entry.profileID] = entry
@@ -491,22 +496,33 @@ func (h *Hub) handleExecutorsCreate(c *conn, request wire.Request) (any, string)
 		return nil, "executors_create: " + reason
 	}
 	entry := h.sup.executorEntryFor(profile.ID)
+	dialedAdHoc := false
 	if entry == nil {
 		connected, err := h.sup.connectExecutor(profile)
 		if err != nil {
 			return nil, fmt.Sprintf("executors_create: %v", err)
 		}
 		entry = connected
+		dialedAdHoc = profile.ID == ""
+	}
+	// An ad-hoc setup dial is only registered once the profile row is saved;
+	// a failed create must not leave its daemon connection open.
+	closeAdHoc := func() {
+		if dialedAdHoc {
+			closeExecutorEntry(entry)
+		}
 	}
 	callCtx, cancel := context.WithTimeout(supervisorBaseContext(h), ExecutorRPCTimeout)
 	defer cancel()
 	if params.CreateIfMissing {
 		if err := entry.client.MakeDirectory(callCtx, params.WorkDir); err != nil {
+			closeAdHoc()
 			return nil, fmt.Sprintf("executors_create: create remote directory: %v", err)
 		}
 	}
 	passwordBytes := make([]byte, 16)
 	if _, err := rand.Read(passwordBytes); err != nil {
+		closeAdHoc()
 		return nil, fmt.Sprintf("executors_create: generate executor session password: %v", err)
 	}
 	password := hex.EncodeToString(passwordBytes)
@@ -519,11 +535,13 @@ func (h *Hub) handleExecutorsCreate(c *conn, request wire.Request) (any, string)
 	}
 	summary, err := entry.client.CreateSession(callCtx, agentID, password, params.WorkDir)
 	if err != nil {
+		closeAdHoc()
 		return nil, fmt.Sprintf("executors_create: create remote executor session: %v", err)
 	}
 	profile.LastWorkDir = summary.WorkDir
 	saved, err := database.SaveRemoteExecutorProfile(profile)
 	if err != nil {
+		closeAdHoc()
 		return nil, fmt.Sprintf("executors_create: save remote executor profile: %v", err)
 	}
 	h.sup.rekeyExecutor(entry, saved)

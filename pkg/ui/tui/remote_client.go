@@ -480,6 +480,74 @@ func (c *RemoteAgentClient) BackgroundSubagents() bool {
 	return result.Active
 }
 
+// ExecutorsList reports the hub's executor overview: connected remote
+// executors, saved profiles, and daemon-side ssh host hints. It is part of
+// the Phase 5 hub executor seam (see executor_flow.go's hubExecutorClient).
+func (c *RemoteAgentClient) ExecutorsList() (wire.ExecutorsListResult, error) {
+	var result wire.ExecutorsListResult
+	if err := c.call(wire.MethodExecutorsList, struct{}{}, &result); err != nil {
+		return wire.ExecutorsListResult{}, err
+	}
+	return result, nil
+}
+
+// ExecutorsHints returns daemon-side ssh host entries for the setup form's
+// host autocomplete (the hub-path twin of the local path's ssh.LoadUserConfig).
+func (c *RemoteAgentClient) ExecutorsHints() ([]wire.ExecutorHostHint, error) {
+	var result wire.ExecutorsHintsResult
+	if err := c.call(wire.MethodExecutorsHints, wire.ExecutorsHintsParams{}, &result); err != nil {
+		return nil, err
+	}
+	return result.Hints, nil
+}
+
+// ExecutorsConnect dials one saved profile hub-side; the hub attaches the
+// stored remote-session credential inside the call, so a ready executor needs
+// no client-side work-directory step.
+func (c *RemoteAgentClient) ExecutorsConnect(profileID string) (wire.ExecutorsOpResult, error) {
+	var result wire.ExecutorsOpResult
+	if err := c.call(wire.MethodExecutorsConnect, wire.ExecutorsConnectParams{ProfileID: profileID}, &result); err != nil {
+		return wire.ExecutorsOpResult{}, err
+	}
+	return result, nil
+}
+
+// ExecutorsCreate runs the setup step hub-side: mkdir when asked, remote
+// session creation with a generated credential, profile persistence, and
+// credential keying under the hub session.
+func (c *RemoteAgentClient) ExecutorsCreate(params wire.ExecutorsCreateParams) (wire.ExecutorsOpResult, error) {
+	var result wire.ExecutorsOpResult
+	if err := c.call(wire.MethodExecutorsCreate, params, &result); err != nil {
+		return wire.ExecutorsOpResult{}, err
+	}
+	return result, nil
+}
+
+// ExecutorsDelete removes one saved profile hub-side, closing its registry
+// connection.
+func (c *RemoteAgentClient) ExecutorsDelete(profileID string) error {
+	return c.call(wire.MethodExecutorsDelete, wire.ExecutorsDeleteParams{ProfileID: profileID}, nil)
+}
+
+// ExecutorsDirs browses one remote filesystem through the hub.
+func (c *RemoteAgentClient) ExecutorsDirs(params wire.ExecutorsDirsParams) (wire.ExecutorsDirsResult, error) {
+	var result wire.ExecutorsDirsResult
+	if err := c.call(wire.MethodExecutorsDirs, params, &result); err != nil {
+		return wire.ExecutorsDirsResult{}, err
+	}
+	return result, nil
+}
+
+// ExecutorSwitch rebinds the hub-side session's workspace executor; "local"
+// (or empty) restores the agent's local executor.
+func (c *RemoteAgentClient) ExecutorSwitch(executorID string) (wire.ExecutorSwitchResult, error) {
+	var result wire.ExecutorSwitchResult
+	if err := c.call(wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: executorID}, &result); err != nil {
+		return wire.ExecutorSwitchResult{}, err
+	}
+	return result, nil
+}
+
 // Authenticate sends the mandatory auth first frame on a hub daemon
 // connection; every other RPC requires it.
 func (c *RemoteAgentClient) Authenticate(token string) error {

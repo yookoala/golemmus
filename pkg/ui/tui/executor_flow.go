@@ -21,6 +21,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/executor/ssh"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // RemoteConnector establishes a remote daemon connection for a saved profile.
@@ -202,6 +203,13 @@ type executorFlowState struct {
 	profile    db.RemoteExecutorProfile
 	connection RemoteExecutorConnection
 	cancel     context.CancelFunc
+	// hub is set when the flow runs over the Phase 5 hub executor RPCs: every
+	// remote-executor operation is a hub call and there is no in-process
+	// connection to close. saved marks whether the flow's profile already
+	// exists hub-side (connect/credential path) or is an ad-hoc setup host
+	// the hub only dials through the dirs/create RPCs.
+	hub   hubExecutorClient
+	saved bool
 }
 
 type executorConnectResultMsg struct {
@@ -263,6 +271,9 @@ func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 		m.syncViewedTab(time.Now())
 		return *m, nil
 	}
+	if hub, ok := m.Agent.(hubExecutorClient); ok {
+		return m.openExecutorsPopupOverHub(hub)
+	}
 	if m.RemoteConnector == nil {
 		if simulated, ok := m.Agent.(*SimAgentClient); ok {
 			m.RemoteConnector = simulated.remoteConnector()
@@ -309,6 +320,9 @@ func (m *BasicStateModel) closeExecutorsPopup() (BasicStateModel, tea.Cmd) {
 }
 
 func (m *BasicStateModel) startExecutorConnection(profile db.RemoteExecutorProfile) (BasicStateModel, tea.Cmd) {
+	if hub, ok := m.Agent.(hubExecutorClient); ok {
+		return m.startExecutorConnectionOverHub(hub, profile)
+	}
 	if m.RemoteConnector == nil {
 		if simulated, ok := m.Agent.(*SimAgentClient); ok {
 			m.RemoteConnector = simulated.remoteConnector()
@@ -392,7 +406,13 @@ func (m *BasicStateModel) openExecutorWorkDir() (BasicStateModel, tea.Cmd) {
 
 func (m *BasicStateModel) queryExecutorDirectories(prefix string) (BasicStateModel, tea.Cmd) {
 	flow := m.executorFlow
-	if flow == nil || flow.connection == nil {
+	if flow == nil {
+		return *m, nil
+	}
+	if flow.hub != nil {
+		return *m, queryExecutorDirectoriesOverHub(flow.token, flow.hub, flow.profile, prefix)
+	}
+	if flow.connection == nil {
 		return *m, nil
 	}
 	return *m, queryExecutorDirectories(flow.token, flow.connection, prefix)
@@ -419,7 +439,23 @@ func (m *BasicStateModel) handleExecutorDirectoriesResult(msg executorDirectorie
 
 func (m *BasicStateModel) chooseExecutorWorkDir(choice component.ExecutorsPopupWorkDirChosenMsg) (BasicStateModel, tea.Cmd) {
 	flow := m.executorFlow
-	if flow == nil || flow.connection == nil || strings.TrimSpace(choice.Path) == "" {
+	if flow == nil || strings.TrimSpace(choice.Path) == "" {
+		return *m, nil
+	}
+	if flow.hub != nil {
+		token, profile, hubClient, saved := flow.token, flow.profile, flow.hub, flow.saved
+		return *m, func() tea.Msg {
+			params := wire.ExecutorsCreateParams{WorkDir: choice.Path, CreateIfMissing: choice.CreateIfMissing}
+			if saved {
+				params.ProfileID = profile.ID
+			} else {
+				params.Host, params.User, params.KeyFile, params.Nickname = profile.Host, profile.User, profile.KeyFile, profile.Nickname
+			}
+			op, err := hubClient.ExecutorsCreate(params)
+			return executorHubOperationResultMsg{token: token, profile: profile, op: op, err: err}
+		}
+	}
+	if flow.connection == nil {
 		return *m, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -530,6 +566,13 @@ func (m *BasicStateModel) handleExecutorSwitchResult(msg executorSwitchResultMsg
 
 func (m *BasicStateModel) switchToLocalExecutor() (BasicStateModel, tea.Cmd) {
 	token := uuid.NewString()
+	if hub, ok := m.Agent.(hubExecutorClient); ok {
+		m.executorFlow = &executorFlowState{token: token, cancel: func() {}, hub: hub}
+		return *m, func() tea.Msg {
+			state, err := hub.ExecutorSwitch("local")
+			return executorHubSwitchResultMsg{token: token, state: state, err: err}
+		}
+	}
 	m.executorFlow = &executorFlowState{token: token, cancel: func() {}}
 	return *m, m.switchExecutorCmd(token, db.RemoteExecutorProfile{}, nil, nil, true)
 }
@@ -554,6 +597,19 @@ func (m *BasicStateModel) executorIdentity(profile db.RemoteExecutorProfile, pin
 }
 
 func (m *BasicStateModel) deleteExecutorProfile(profileID string) (BasicStateModel, tea.Cmd) {
+	if hub, ok := m.Agent.(hubExecutorClient); ok {
+		if err := hub.ExecutorsDelete(profileID); err != nil {
+			m.appendExecutorError(fmt.Errorf("delete remote executor profile: %w", err))
+			return *m, nil
+		}
+		list, err := hub.ExecutorsList()
+		if err != nil {
+			m.appendExecutorError(fmt.Errorf("refresh remote executor profiles: %w", err))
+			return *m, nil
+		}
+		m.ExecutorsPopup.SetProfiles(executorProfilesFromDTO(list.Profiles))
+		return *m, nil
+	}
 	if m.Database == nil {
 		return *m, nil
 	}
@@ -600,3 +656,193 @@ func attachExecutorSession(token string, profile db.RemoteExecutorProfile, conne
 }
 
 var _ RemoteConnector = sshRemoteConnector{}
+
+// hubExecutorClient is the Phase 5 executor seam: a hub-attached agent client
+// (RemoteAgentClient) runs every remote-executor operation daemon-side, so
+// the flow dispatches to these RPCs instead of the in-process connector,
+// database, or ssh config. Profiles, credentials, and live executor
+// connections are hub-owned; the client only carries popup state.
+type hubExecutorClient interface {
+	ExecutorsList() (wire.ExecutorsListResult, error)
+	ExecutorsHints() ([]wire.ExecutorHostHint, error)
+	ExecutorsConnect(profileID string) (wire.ExecutorsOpResult, error)
+	ExecutorsCreate(params wire.ExecutorsCreateParams) (wire.ExecutorsOpResult, error)
+	ExecutorsDelete(profileID string) error
+	ExecutorsDirs(params wire.ExecutorsDirsParams) (wire.ExecutorsDirsResult, error)
+	ExecutorSwitch(executorID string) (wire.ExecutorSwitchResult, error)
+}
+
+var _ hubExecutorClient = (*RemoteAgentClient)(nil)
+
+// hubExecutorDefaultWorkDir is the starting remote path when a profile has no
+// remembered work directory, matching the ssh connector's default.
+const hubExecutorDefaultWorkDir = "~/"
+
+// executorHubOperationResultMsg carries one executors_connect or
+// executors_create outcome for the hub flow. NeedsWorkDir routes into the
+// work-directory step; a ready executor routes straight into the switch.
+type executorHubOperationResultMsg struct {
+	token   string
+	profile db.RemoteExecutorProfile
+	op      wire.ExecutorsOpResult
+	err     error
+}
+
+// executorHubSwitchResultMsg carries one executor_switch outcome; the hub
+// reports the target runtime's resulting executor state.
+type executorHubSwitchResultMsg struct {
+	token string
+	state wire.ExecutorSwitchResult
+	err   error
+}
+
+func (m *BasicStateModel) openExecutorsPopupOverHub(hub hubExecutorClient) (BasicStateModel, tea.Cmd) {
+	list, err := hub.ExecutorsList()
+	if err != nil {
+		m.ensureConversation()
+		m.Conversation.AppendError(fmt.Errorf("load hub executor overview: %w", err))
+		m.OutputBox.Refresh()
+		return *m, nil
+	}
+	// Setup-form host autocomplete comes from the daemon-side ssh config
+	// (the hub-path twin of the local path's ssh.LoadUserConfig call).
+	hints, err := hub.ExecutorsHints()
+	if err != nil {
+		m.ensureConversation()
+		m.Conversation.AppendError(err)
+		m.OutputBox.Refresh()
+	}
+	m.ExecutorsPopup = component.NewExecutorsPopupModel(executorProfilesFromDTO(list.Profiles), m.effectiveExecutorID(), executorHostHintsFromDTO(hints))
+	m.ExecutorsPopupVisible = true
+	m.Focus = FocusExecutorsPopup
+	m.InputBox.Blur()
+	m.resize(m.ViewWidth, m.ViewHeight)
+	return *m, nil
+}
+
+func (m *BasicStateModel) startExecutorConnectionOverHub(hub hubExecutorClient, profile db.RemoteExecutorProfile) (BasicStateModel, tea.Cmd) {
+	token := uuid.NewString()
+	saved := false
+	for _, savedProfile := range m.ExecutorsPopup.Profiles {
+		if savedProfile.ID == profile.ID {
+			saved = true
+			break
+		}
+	}
+	m.executorFlow = &executorFlowState{token: token, profile: profile, cancel: func() {}, hub: hub, saved: saved}
+	m.ExecutorsPopup.Mode = component.ExecutorsModeConnecting
+	m.ExecutorsPopup.ConnectingLabel = profile.Label()
+	m.ExecutorsPopup.Status = "Connecting to " + profile.Label() + "..."
+	return *m, func() tea.Msg {
+		if !saved {
+			// An ad-hoc setup host has no hub profile yet: the hub dials it
+			// through the dirs and create RPCs, so the flow goes straight to
+			// the work-directory step.
+			return executorHubOperationResultMsg{token: token, profile: profile, op: wire.ExecutorsOpResult{
+				Executor:     wire.ExecutorSummary{Label: profile.Label(), Host: profile.Host, User: profile.User, Nickname: profile.Nickname},
+				NeedsWorkDir: true,
+			}}
+		}
+		op, err := hub.ExecutorsConnect(profile.ID)
+		return executorHubOperationResultMsg{token: token, profile: profile, op: op, err: err}
+	}
+}
+
+func (m *BasicStateModel) handleExecutorHubOperationResult(msg executorHubOperationResultMsg) (BasicStateModel, tea.Cmd) {
+	flow := m.executorFlow
+	if flow == nil || flow.token != msg.token {
+		return *m, nil
+	}
+	if msg.err != nil {
+		return m.executorConnectionFailed(fmt.Errorf("connect remote executor: %w", msg.err))
+	}
+	if msg.op.NeedsWorkDir {
+		return m.openExecutorWorkDirOverHub(msg.profile)
+	}
+	return m.switchExecutorOverHub(msg.op.Executor)
+}
+
+func (m *BasicStateModel) openExecutorWorkDirOverHub(profile db.RemoteExecutorProfile) (BasicStateModel, tea.Cmd) {
+	flow := m.executorFlow
+	if flow == nil || flow.hub == nil {
+		return m.executorConnectionFailed(errors.New("hub executor connection is unavailable"))
+	}
+	if profile.LastWorkDir == "" {
+		profile.LastWorkDir = hubExecutorDefaultWorkDir
+	}
+	flow.profile = profile
+	m.ExecutorsPopup.SetWorkingDirectory(profile)
+	m.ExecutorsPopup.ConnectingLabel = profile.Label()
+	return *m, queryExecutorDirectoriesOverHub(flow.token, flow.hub, profile, profile.LastWorkDir)
+}
+
+func queryExecutorDirectoriesOverHub(token string, hub hubExecutorClient, profile db.RemoteExecutorProfile, prefix string) tea.Cmd {
+	return func() tea.Msg {
+		result, err := hub.ExecutorsDirs(wire.ExecutorsDirsParams{
+			ExecutorID: profile.ID, Host: profile.Host, User: profile.User, KeyFile: profile.KeyFile, Nickname: profile.Nickname, Prefix: prefix,
+		})
+		return executorDirectoriesResultMsg{token: token, prefix: prefix, directories: result.Directories, exact: result.ExactExists, err: err}
+	}
+}
+
+// switchExecutorOverHub binds the hub-side executor onto the target runtime
+// (the hub keys the remote credential and composes the executor state
+// itself).
+func (m *BasicStateModel) switchExecutorOverHub(summary wire.ExecutorSummary) (BasicStateModel, tea.Cmd) {
+	flow := m.executorFlow
+	if flow == nil || flow.hub == nil {
+		return m.executorConnectionFailed(errors.New("hub executor connection is unavailable"))
+	}
+	token, hub := flow.token, flow.hub
+	return *m, func() tea.Msg {
+		state, err := hub.ExecutorSwitch(summary.ID)
+		return executorHubSwitchResultMsg{token: token, state: state, err: err}
+	}
+}
+
+func (m *BasicStateModel) handleExecutorHubSwitchResult(msg executorHubSwitchResultMsg) (BasicStateModel, tea.Cmd) {
+	flow := m.executorFlow
+	if flow == nil || flow.token != msg.token {
+		return *m, nil
+	}
+	if msg.err != nil {
+		return m.executorConnectionFailed(fmt.Errorf("switch remote executor: %w", msg.err))
+	}
+	state := msg.state.State
+	if state.ID == "" {
+		state.ID, state.Label = "local", "local"
+	}
+	m.ExecutorID, m.ExecutorLabel = state.ID, state.Label
+	m.normalizeExecutorState()
+	if m.ActiveTabID != "" && m.ActiveSubagentTab() == nil {
+		m.ActiveTabID = ""
+		m.bindActiveConversation(true)
+	}
+	m.Sidebar.Executor = m.ExecutorLabel
+	m.ExecutorsPopupVisible = false
+	m.Focus = FocusInputBox
+	m.executorFlow = nil
+	m.updateTurnStatus(time.Now())
+	return *m, m.InputBox.Focus()
+}
+
+func executorProfilesFromDTO(profiles []wire.ExecutorProfileInfo) []db.RemoteExecutorProfile {
+	converted := make([]db.RemoteExecutorProfile, 0, len(profiles))
+	for _, profile := range profiles {
+		converted = append(converted, db.RemoteExecutorProfile{
+			ID: profile.ID, Host: profile.Host, User: profile.User, KeyFile: profile.KeyFile,
+			Nickname: profile.Nickname, LastWorkDir: profile.LastWorkDir,
+		})
+	}
+	return converted
+}
+
+func executorHostHintsFromDTO(hints []wire.ExecutorHostHint) []ssh.HostEntry {
+	converted := make([]ssh.HostEntry, 0, len(hints))
+	for _, hint := range hints {
+		converted = append(converted, ssh.HostEntry{
+			Alias: hint.Alias, HostName: hint.HostName, User: hint.User, IdentityFile: hint.IdentityFile,
+		})
+	}
+	return converted
+}

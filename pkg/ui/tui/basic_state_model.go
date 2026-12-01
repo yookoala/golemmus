@@ -618,6 +618,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleExecutorSwitchResult(msg)
 	case executorWorkDirResultMsg:
 		return m.handleExecutorWorkDirResult(msg)
+	case executorHubOperationResultMsg:
+		return m.handleExecutorHubOperationResult(msg)
+	case executorHubSwitchResultMsg:
+		return m.handleExecutorHubSwitchResult(msg)
 	case component.SessionBrowserCloseMsg:
 		return m.closeSessionBrowser()
 	case component.SessionBrowserAttachMsg:
