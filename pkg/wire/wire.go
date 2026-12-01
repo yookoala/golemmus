@@ -25,6 +25,7 @@ const (
 	MethodPrepareRestore      = "prepare_restore"
 	MethodRestoreCommit       = "restore_commit"
 	MethodRestoreReject       = "restore_reject"
+	MethodTranscriptTail      = "transcript_tail"
 )
 
 // Notification method names (hub → client, no request id).
@@ -279,12 +280,60 @@ type PrepareRestoreParams struct {
 	ID string `json:"id"`
 }
 
+// Window is a transcript page: items in canonical snapshot order, plus
+// exactly the turns and generations those items reference. It rebuilds into
+// a valid transcript.Snapshot on its own (see SnapshotFromWindow), so a
+// client can seed a conversation view from a window without ever receiving
+// the full record.
+type Window struct {
+	Items       []transcript.Item       `json:"items"`
+	Turns       []transcript.Turn       `json:"turns"`
+	Generations []transcript.Generation `json:"generations"`
+}
+
+// SnapshotFromWindow rebuilds the window into a standalone transcript
+// snapshot; window+context passes transcript.Snapshot validation because the
+// window carries every turn and generation its items reference.
+func SnapshotFromWindow(window Window) transcript.Snapshot {
+	return transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       window.Turns,
+		Generations: window.Generations,
+		Items:       window.Items,
+	}
+}
+
 // PrepareRestoreResult carries the pending handoff and the durable baseline
-// (session summary + normalized transcript) the client views while deciding.
+// the client views while deciding: the tail window of the normalized
+// transcript (DefaultTailLimit items, never the full blob), the total item
+// count behind it, and the journal sequence the baseline is current at.
 type PrepareRestoreResult struct {
-	AttachID   string              `json:"attach_id"`
-	Session    SessionSummary      `json:"session"`
-	Transcript transcript.Snapshot `json:"transcript"`
+	AttachID   string         `json:"attach_id"`
+	Session    SessionSummary `json:"session"`
+	Window     Window         `json:"window"`
+	TotalItems int            `json:"total_items"`
+	AttachSeq  uint64         `json:"attach_seq"`
+}
+
+// TranscriptTailParams requests one page of the hub conversation transcript.
+// Limit 0 asks for the default page size; BeforeItemID fetches the page
+// ending just before that item (walking older). SessionID, when set, must
+// name the hub's current conversation.
+type TranscriptTailParams struct {
+	SessionID    string `json:"session_id,omitempty"`
+	Limit        int    `json:"limit"`
+	BeforeItemID string `json:"before_item_id,omitempty"`
+}
+
+// TranscriptTailResult reports one transcript window: OldestItemID is the
+// cursor for the next older page (empty when the window reaches the head of
+// the transcript), HasMore says whether older items exist, and TotalItems is
+// the size of the full record the window was cut from.
+type TranscriptTailResult struct {
+	Window       Window `json:"window"`
+	OldestItemID string `json:"oldest_item_id,omitempty"`
+	HasMore      bool   `json:"has_more"`
+	TotalItems   int    `json:"total_items"`
 }
 
 // RestoreCommitParams acknowledges a prepared restore handoff.

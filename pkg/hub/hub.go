@@ -279,6 +279,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleRestoreCommit(request)
 	case wire.MethodRestoreReject:
 		result, response.Error = h.handleRestoreReject(request)
+	case wire.MethodTranscriptTail:
+		result, response.Error = h.handleTranscriptTail(request)
 	default:
 		response.Error = fmt.Sprintf("unknown method %q", request.Method)
 		c.respond(response)
