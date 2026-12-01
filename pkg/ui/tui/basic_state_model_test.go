@@ -4981,7 +4981,13 @@ func TestSessionBrowserFlowSwitchesConversationView(t *testing.T) {
 
 	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserAttachMsg -> attach RPC command
-	m, _ = runBrowserModelCmd(t, m, cmd)   // attach result -> view swap
+	m, cmd = runBrowserModelCmd(t, m, cmd) // attach result -> view swap
+	if m.Focus != FocusInputBox || !m.InputBox.Focused {
+		t.Fatal("the view swap left the prompt bar unfocused")
+	}
+	if cmd == nil {
+		t.Fatal("the refocused prompt bar produced no focus command")
+	}
 	if m.SessionBrowserVisible {
 		t.Fatal("the browser stayed open after a confirmed attach")
 	}

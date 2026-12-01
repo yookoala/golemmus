@@ -253,7 +253,10 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	m.bindActiveConversation(true)
 	m.OutputBox.Title = m.SessionTitle
 	m.resize(m.ViewWidth, m.ViewHeight)
-	return *m, nil
+	// The browser stole key routing and blurred the prompt bar; a completed
+	// attach must hand both back or typed turns land nowhere.
+	m.Focus = FocusInputBox
+	return *m, m.InputBox.Focus()
 }
 
 // pageTranscript drives the in-conversation `[`/`]` tail paging: `[` fetches
