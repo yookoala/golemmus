@@ -2,6 +2,7 @@ package component
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -12,12 +13,13 @@ import (
 
 const (
 	modelSelectorDefaultWidth        = 64
-	modelSelectorDefaultHeight       = 14
+	modelSelectorDefaultHeight       = 16
 	modelSelectorMaxWidth            = 72
-	modelSelectorMaxHeight           = 16
+	modelSelectorMaxHeight           = 18
 	modelSelectorDiagnosticMaxWidth  = 88
 	modelSelectorDiagnosticMaxHeight = 22
 	modelSelectorHorizontalPadding   = 2
+	modelSelectorSearchBg            = "#2A2E38"
 )
 
 type ModelSelectorSelectedMsg struct {
@@ -47,21 +49,24 @@ type ModelSelectorModel struct {
 }
 
 func newModelSelectorSearchInput() textinput.Model {
+	searchBg := lipgloss.Color(modelSelectorSearchBg)
 	input := textinput.New()
 	input.Prompt = ""
 	input.Placeholder = "Type to filter..."
+	input.PromptStyle = lipgloss.NewStyle().
+		Background(searchBg)
 	input.TextStyle = lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#E2E8F0")).
-		Background(lipgloss.Color("#262626"))
+		Background(searchBg)
 	input.PlaceholderStyle = lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#6B7280")).
-		Background(lipgloss.Color("#262626"))
+		Background(searchBg)
 	input.Cursor.Style = lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#0F172A")).
 		Background(lipgloss.Color("#E2E8F0"))
 	input.Cursor.TextStyle = lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#E2E8F0")).
-		Background(lipgloss.Color("#262626"))
+		Background(searchBg)
 	input.Focus()
 	return input
 }
@@ -230,16 +235,18 @@ func matchesSearchTokens(opt agent.SelectionOption, tokens []string) bool {
 }
 
 type modelSelectorLayout struct {
-	width       int
-	height      int
-	innerWidth  int
-	hasHorizPad bool
-	hasVertPad  bool
-	hasTitle    bool
-	hasSearch   bool
-	hasFooter   bool
-	descLines   []string
-	optionRows  int
+	width              int
+	height             int
+	innerWidth         int
+	hasHorizPad        bool
+	hasVertPad         bool
+	hasTitle           bool
+	hasSearch          bool
+	hasSearchGapBefore bool
+	hasSearchGapAfter  bool
+	hasFooter          bool
+	descLines          []string
+	optionRows         int
 }
 
 func (m ModelSelectorModel) computeLayout() modelSelectorLayout {
@@ -278,6 +285,16 @@ func (m ModelSelectorModel) computeLayout() modelSelectorLayout {
 	if remaining >= 2 {
 		layout.hasFooter = true
 		remaining--
+	}
+	if layout.hasSearch {
+		if remaining >= 2 {
+			layout.hasSearchGapBefore = true
+			remaining--
+		}
+		if remaining >= 2 {
+			layout.hasSearchGapAfter = true
+			remaining--
+		}
 	}
 
 	if m.Description != "" && remaining > 0 {
@@ -342,7 +359,13 @@ func (m ModelSelectorModel) View() string {
 	}
 
 	if layout.hasSearch {
+		if layout.hasSearchGapBefore {
+			lines = append(lines, blankRow)
+		}
 		lines = append(lines, wrapRow(m.renderSearchRow(layout.innerWidth)))
+		if layout.hasSearchGapAfter {
+			lines = append(lines, blankRow)
+		}
 	}
 
 	if len(layout.descLines) > 0 {
@@ -380,11 +403,15 @@ func (m ModelSelectorModel) View() string {
 				}
 				end := min(len(m.filtered), first+slotRows)
 				labelCol, descCol := m.optionColumnWidths(layout.innerWidth)
+				var searchTokens []string
+				if m.searchEnabled() {
+					searchTokens = strings.Fields(strings.ToLower(m.searchInput.Value()))
+				}
 				rendered := 0
 				for i := first; i < end; i++ {
 					entry := m.Options[m.filtered[i]]
 					highlighted := i == m.selected && m.Focused
-					lines = append(lines, wrapRow(renderModelSelectorOptionRow(entry, labelCol, descCol, layout.innerWidth, highlighted)))
+					lines = append(lines, wrapRow(renderModelSelectorOptionRow(entry, labelCol, descCol, layout.innerWidth, highlighted, searchTokens)))
 					rendered++
 				}
 				for i := rendered; i < slotRows; i++ {
@@ -416,13 +443,27 @@ func (m ModelSelectorModel) View() string {
 }
 
 func (m ModelSelectorModel) renderSearchRow(innerWidth int) string {
+	if innerWidth <= 0 {
+		return ""
+	}
+	bg := lipgloss.NewStyle().Background(lipgloss.Color(modelSelectorSearchBg))
+	pad := ""
+	fieldWidth := innerWidth
+	if innerWidth >= 3 {
+		pad = bg.Render(" ")
+		fieldWidth = innerWidth - 2
+	}
+
 	search := m.searchInput
-	search.Width = max(1, innerWidth-1)
-	raw := ansi.Truncate(search.View(), innerWidth, "")
-	remaining := max(0, innerWidth-ansi.StringWidth(raw))
-	bg := lipgloss.NewStyle().Background(lipgloss.Color("#262626"))
+	search.Width = max(1, fieldWidth-1)
+	raw := strings.TrimRight(search.View(), " ")
+	raw = ansi.Truncate(raw, fieldWidth, "")
+	remaining := max(0, fieldWidth-ansi.StringWidth(raw))
 	if remaining > 0 {
-		return raw + bg.Render(strings.Repeat(" ", remaining))
+		raw += bg.Render(strings.Repeat(" ", remaining))
+	}
+	if pad != "" {
+		return pad + raw + pad
 	}
 	return raw
 }
@@ -460,10 +501,14 @@ func optionDisplayLabel(entry agent.SelectionOption) string {
 	return entry.Label
 }
 
-func renderModelSelectorOptionRow(entry agent.SelectionOption, labelCol, descCol, innerWidth int, highlighted bool) string {
+func renderModelSelectorOptionRow(entry agent.SelectionOption, labelCol, descCol, innerWidth int, highlighted bool, searchTokens []string) string {
+	if innerWidth <= 0 {
+		return ""
+	}
 	bg := lipgloss.Color("#1C1E24")
 	labelFg := lipgloss.Color("#E2E8F0")
 	descFg := lipgloss.Color("#94A3B8")
+	matchFg := lipgloss.Color("#5EEAD4")
 	if entry.Disabled {
 		labelFg = lipgloss.Color("#64748B")
 		descFg = lipgloss.Color("#64748B")
@@ -472,27 +517,118 @@ func renderModelSelectorOptionRow(entry agent.SelectionOption, labelCol, descCol
 		bg = lipgloss.Color("#E2E8F0")
 		labelFg = lipgloss.Color("#0F172A")
 		descFg = lipgloss.Color("#475569")
+		matchFg = lipgloss.Color("#0F766E")
 	}
 
 	labelStyle := lipgloss.NewStyle().Background(bg).Foreground(labelFg).Bold(highlighted)
 	descStyle := lipgloss.NewStyle().Background(bg).Foreground(descFg)
+	matchStyle := lipgloss.NewStyle().Background(bg).Foreground(matchFg).Bold(true)
 
-	labelText := optionDisplayLabel(entry)
+	renderLabelColumn := func(maxTextWidth, colWidth int) string {
+		fullLabel := optionDisplayLabel(entry)
+		truncFull := ansi.Truncate(fullLabel, maxTextWidth, "")
+		labelPart := truncFull
+		markerPart := ""
+		if entry.Selected && len(truncFull) > len(entry.Label) {
+			labelPart = entry.Label
+			markerPart = truncFull[len(entry.Label):]
+		}
+		padWidth := max(0, colWidth-ansi.StringWidth(truncFull))
+		var b strings.Builder
+		b.WriteString(renderHighlightedText(labelPart, searchTokens, labelStyle, matchStyle))
+		if tail := markerPart + strings.Repeat(" ", padWidth); tail != "" {
+			b.WriteString(labelStyle.Render(tail))
+		}
+		return b.String()
+	}
+
 	if descCol <= 0 {
-		return renderPaddedText(labelText, innerWidth, labelStyle)
+		return renderLabelColumn(innerWidth, innerWidth)
 	}
 
 	maxLabelText := max(0, labelCol-1)
 	if labelCol == 1 {
 		maxLabelText = 1
 	}
-	truncLabel := ansi.Truncate(labelText, maxLabelText, "")
-	labelSeg := truncLabel + strings.Repeat(" ", max(0, labelCol-ansi.StringWidth(truncLabel)))
+	labelRendered := renderLabelColumn(maxLabelText, labelCol)
 
 	truncDesc := ansi.Truncate(entry.Description, descCol, "")
-	descSeg := truncDesc + strings.Repeat(" ", max(0, descCol-ansi.StringWidth(truncDesc)))
+	descPad := max(0, descCol-ansi.StringWidth(truncDesc))
+	var descRendered strings.Builder
+	descRendered.WriteString(renderHighlightedText(truncDesc, searchTokens, descStyle, matchStyle))
+	if descPad > 0 {
+		descRendered.WriteString(descStyle.Render(strings.Repeat(" ", descPad)))
+	}
 
-	return labelStyle.Render(labelSeg) + descStyle.Render(descSeg)
+	return labelRendered + descRendered.String()
+}
+
+func renderHighlightedText(text string, tokens []string, baseStyle, matchStyle lipgloss.Style) string {
+	if text == "" {
+		return ""
+	}
+	if len(tokens) == 0 {
+		return baseStyle.Render(text)
+	}
+
+	runes := []rune(text)
+	lowerRunes := make([]rune, len(runes))
+	for i, r := range runes {
+		lowerRunes[i] = unicode.ToLower(r)
+	}
+
+	matched := make([]bool, len(runes))
+	anyMatch := false
+	for _, token := range tokens {
+		if token == "" {
+			continue
+		}
+		tokRunes := []rune(token)
+		for i, r := range tokRunes {
+			tokRunes[i] = unicode.ToLower(r)
+		}
+		tokLen := len(tokRunes)
+		if tokLen == 0 || tokLen > len(lowerRunes) {
+			continue
+		}
+		for i := 0; i <= len(lowerRunes)-tokLen; i++ {
+			match := true
+			for j := 0; j < tokLen; j++ {
+				if lowerRunes[i+j] != tokRunes[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				anyMatch = true
+				for j := 0; j < tokLen; j++ {
+					matched[i+j] = true
+				}
+			}
+		}
+	}
+
+	if !anyMatch {
+		return baseStyle.Render(text)
+	}
+
+	var b strings.Builder
+	start := 0
+	for start < len(runes) {
+		isMatch := matched[start]
+		end := start + 1
+		for end < len(runes) && matched[end] == isMatch {
+			end++
+		}
+		seg := string(runes[start:end])
+		if isMatch {
+			b.WriteString(matchStyle.Render(seg))
+		} else {
+			b.WriteString(baseStyle.Render(seg))
+		}
+		start = end
+	}
+	return b.String()
 }
 
 func renderPaddedText(text string, width int, style lipgloss.Style) string {
