@@ -100,9 +100,26 @@ const (
 	EventKindSelection     EventKind = "selection"
 	EventKindModelState    EventKind = "model_state"
 	EventKindExecutorState EventKind = "executor_state"
+	EventKindSandboxStatus EventKind = "sandbox_status"
 	EventKindAgentState    EventKind = "agent_state"
 	EventKindSubagent      EventKind = "subagent"
 )
+
+type SandboxStatusState string
+
+const (
+	SandboxStateRunning   SandboxStatusState = "running"
+	SandboxStateSucceeded SandboxStatusState = "succeeded"
+	SandboxStateFailed    SandboxStatusState = "failed"
+	SandboxStateCanceled  SandboxStatusState = "canceled"
+)
+
+type SandboxStatusEvent struct {
+	ID    string             `json:"id"`
+	Label string             `json:"label,omitempty"`
+	State SandboxStatusState `json:"state"`
+	Text  string             `json:"text"`
+}
 
 type ParsedUserInput struct {
 	Text    string

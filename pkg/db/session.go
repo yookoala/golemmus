@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -180,7 +181,10 @@ func (db *DB) DeleteConversationSession(id, directory string) error {
 		if result.RowsAffected == 0 {
 			return ErrSessionNotFound
 		}
-		return tx.Where("local_session_key = ?", sessions[0].ID).Delete(&ExecutorSessionCredential{}).Error
+		if err := tx.Where("local_session_key = ?", sessions[0].ID).Delete(&ExecutorSessionCredential{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("local_session_key = ?", sessions[0].ID).Delete(&LightSandboxSessionState{}).Error
 	})
 }
 
@@ -287,7 +291,10 @@ func (db *DB) PruneConversationSessions(olderThan time.Duration, directory strin
 		for i, session := range sessions {
 			ids[i] = session.ID
 		}
-		return tx.Where("local_session_key IN ?", ids).Delete(&ExecutorSessionCredential{}).Error
+		if err := tx.Where("local_session_key IN ?", ids).Delete(&ExecutorSessionCredential{}).Error; err != nil {
+			return err
+		}
+		return tx.Where("local_session_key IN ?", ids).Delete(&LightSandboxSessionState{}).Error
 	})
 	return deleted, err
 }
@@ -314,14 +321,72 @@ func (db *DB) MigrateConversationSessions(fromDirectory, toDirectory string) (in
 		if liveCount > 0 {
 			return ErrSessionLeased
 		}
+		var sessionIDs []string
+		if err := tx.Model(&ConversationSession{}).Where("directory = ?", from).Pluck("id", &sessionIDs).Error; err != nil {
+			return err
+		}
+		if len(sessionIDs) == 0 {
+			moved = 0
+			return nil
+		}
 		result := tx.Model(&ConversationSession{}).Where("directory = ?", from).UpdateColumn("directory", to)
+		if result.Error != nil {
+			return result.Error
+		}
 		moved = result.RowsAffected
-		return result.Error
+		return migrateLightSandboxSessionStates(tx, sessionIDs, from, to)
 	})
 	if err != nil {
 		return 0, err
 	}
 	return moved, nil
+}
+
+func migrateLightSandboxSessionStates(tx *gorm.DB, sessionIDs []string, from, to string) error {
+	if len(sessionIDs) == 0 {
+		return nil
+	}
+	if tx.Statement != nil && tx.Statement.Context != nil {
+		if err := tx.Statement.Context.Err(); err != nil {
+			return err
+		}
+	}
+	var states []LightSandboxSessionState
+	if err := tx.Where("local_session_key IN ?", sessionIDs).Find(&states).Error; err != nil {
+		if tx.Statement != nil && tx.Statement.Context != nil && tx.Statement.Context.Err() != nil {
+			return tx.Statement.Context.Err()
+		}
+		return err
+	}
+	for _, state := range states {
+		workDir := state.WorkDir
+		workDirChanged := false
+		if sameDirectoryPath(workDir, from) {
+			workDir = to
+			workDirChanged = true
+		}
+		rewrittenMounts, mountsChanged := RewriteSandboxMounts(state.Mounts(), from, to)
+		if !workDirChanged && !mountsChanged {
+			continue
+		}
+		if rewrittenMounts == nil {
+			rewrittenMounts = []SandboxMount{}
+		}
+		encoded, err := json.Marshal(rewrittenMounts)
+		if err != nil {
+			return fmt.Errorf("encode migrated sandbox mounts: %w", err)
+		}
+		if err := tx.Model(&LightSandboxSessionState{}).
+			Where("local_session_key = ?", state.LocalSessionKey).
+			Updates(map[string]any{
+				"work_dir":    workDir,
+				"mounts_json": string(encoded),
+				"updated_at":  time.Now().UTC(),
+			}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (db *DB) sessionWriteTransaction(work func(*gorm.DB) error) error {

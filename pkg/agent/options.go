@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -141,7 +142,7 @@ func (s *agentSpec) SetAgentDirs(dirs []string) {
 func (s *agentSpec) WorkDir() string {
 	s.profile.mu.RLock()
 	defer s.profile.mu.RUnlock()
-	if s.profile.executor != nil && s.profile.executor.Identity().IsRemote {
+	if s.profile.executor != nil && s.profile.executor.Identity().UsesExecutorBridge() {
 		if workDir := s.profile.executor.Identity().WorkDir; workDir != "" {
 			return workDir
 		}
@@ -175,7 +176,7 @@ func (s *agentSpec) setExecutor(active executor.Executor) {
 		return
 	}
 	identity := active.Identity()
-	if identity.IsRemote && identity.WorkDir != "" {
+	if identity.UsesExecutorBridge() && identity.WorkDir != "" {
 		s.profile.workDir = identity.WorkDir
 	} else {
 		s.profile.workDir = s.profile.localWorkDir
@@ -188,7 +189,42 @@ func (s *agentSpec) setExecutor(active executor.Executor) {
 func (s *agentSpec) SecurityContext() *tool.SecurityContext {
 	s.profile.mu.RLock()
 	defer s.profile.mu.RUnlock()
-	return tool.CloneSecurityContext(s.profile.security)
+	sc := tool.CloneSecurityContext(s.profile.security)
+	if s.profile.executor != nil && s.profile.executor.Identity().Kind == executor.KindLightSandbox {
+		identity := s.profile.executor.Identity()
+		allowed := allowedPathsFromMounts(identity.Mounts)
+		workDir := s.profile.workDir
+		if identity.WorkDir != "" {
+			workDir = identity.WorkDir
+		}
+		if sc == nil {
+			sc = &tool.SecurityContext{
+				AgentName:    s.profile.name,
+				WorkDir:      workDir,
+				AllowedPaths: allowed,
+			}
+		} else {
+			attachAllowedPaths(sc, allowed)
+		}
+	}
+	return sc
+}
+
+func allowedPathsFromMounts(mounts []executor.MountSpec) []tool.AllowedPath {
+	if len(mounts) == 0 {
+		return nil
+	}
+	out := make([]tool.AllowedPath, len(mounts))
+	for i, m := range mounts {
+		out[i] = tool.AllowedPath{Path: m.Path, ReadOnly: m.ReadOnly}
+	}
+	return out
+}
+
+func attachAllowedPaths(sc *tool.SecurityContext, allowed []tool.AllowedPath) {
+	for cur := sc; cur != nil; cur = cur.Parent {
+		cur.AllowedPaths = append([]tool.AllowedPath(nil), allowed...)
+	}
 }
 
 func (s *agentSpec) SetAgentProfile(name, description string, security *tool.SecurityContext) {
@@ -238,17 +274,42 @@ func (s *agentSpec) SetDB(database *db.DB) {
 func (s *agentSpec) ComposedSystemPrompt() string {
 	prompt := fmt.Sprintf("%s\n\n%s", s.sysPrompt, s.skills)
 	active := s.ActiveExecutor()
-	if active == nil || !active.Identity().IsRemote {
+	if active == nil {
 		return prompt
 	}
 	identity := active.Identity()
-	return prompt + fmt.Sprintf(`
+	switch {
+	case identity.Kind == executor.KindLightSandbox:
+		return prompt + fmt.Sprintf(`
+
+<light_sandbox_executor>
+Active executor: %s (source: %s, workdir: %s)
+Mounted host paths (1:1 path mapping): %s
+Workspace tools (read, write_file, edit_file, append_file, delete_file, glob_search, find, grep, git, bash) execute inside this Podman sandbox container.
+Harness configuration stays local: use golemmus_models, golemmus_agents, golemmus_agents_md, list_skills, and skill (do not use read or bash) to inspect models, agent profiles, local AGENTS.md, or skills.
+</light_sandbox_executor>`, identity.Label, identity.Source, identity.WorkDir, formatMountList(identity.Mounts, identity.WorkDir))
+	case identity.IsRemote:
+		return prompt + fmt.Sprintf(`
 
 <remote_executor>
 Active executor: %s (%s %s, workdir: %s)
 Workspace tools (read, write_file, edit_file, append_file, delete_file, glob_search, find, grep, git, bash) execute on the remote host.
 Harness configuration stays local: use golemmus_models, golemmus_agents, golemmus_agents_md, list_skills, and skill (do not use read or bash) to inspect models, agent profiles, local AGENTS.md, or skills.
 </remote_executor>`, identity.Label, identity.OS, identity.Arch, identity.WorkDir)
+	default:
+		return prompt
+	}
+}
+
+func formatMountList(mounts []executor.MountSpec, fallbackWorkDir string) string {
+	if len(mounts) == 0 {
+		return fallbackWorkDir
+	}
+	formatted := make([]string, len(mounts))
+	for i, m := range mounts {
+		formatted[i] = m.Format()
+	}
+	return strings.Join(formatted, ", ")
 }
 
 // AgentConfig declaratively describes the startup configuration of an Agent.

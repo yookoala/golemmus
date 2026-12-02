@@ -186,6 +186,7 @@ type Event struct {
 	Selection       *SelectionRequest
 	ModelState      *ModelState
 	ExecutorState   *ExecutorState
+	SandboxStatus   *SandboxStatusEvent
 	AgentState      *AgentState
 	SubagentID      string
 	ParentActorID   uuid.UUID
@@ -561,10 +562,25 @@ func (a *Agent) Send(req *Request) error {
 	}
 }
 
+// EnqueueSystemNotice records a system notice for conversation history,
+// deferring insertion until the end of any in-flight tool-call batch so
+// assistant(tool_calls) -> tool message adjacency is never broken.
+func (a *Agent) EnqueueSystemNotice(notice string) {
+	if a == nil || a.runner == nil || strings.TrimSpace(notice) == "" {
+		return
+	}
+	a.runner.EnqueueSystemNotice(notice)
+}
+
 // Exit signals the agent to stop its main loop and exit gracefully.
 func (a *Agent) Exit() error {
 	if a.subagents != nil {
 		a.subagents.TerminateAll()
+	}
+	if a.spec.ActorType() != ActorTypeSubAgent {
+		if active := a.spec.ActiveExecutor(); isRuntimeOwnedExecutor(active) {
+			_ = active.Close()
+		}
 	}
 	a.gate.Exit(a.events.Close)
 	return nil

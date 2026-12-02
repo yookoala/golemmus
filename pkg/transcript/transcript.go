@@ -41,6 +41,7 @@ type Item struct {
 	GenerationID GenerationID    `json:"generation_id,omitempty"`
 	Kind         Kind            `json:"kind"`
 	State        State           `json:"state"`
+	Stateful     bool            `json:"stateful,omitempty"`
 	Text         string          `json:"text,omitempty"`
 	Model        string          `json:"model,omitempty"`
 	Provider     string          `json:"provider,omitempty"`
@@ -347,6 +348,45 @@ func (t *Transcript) addNoticeLocked(itemID ItemID, turnID TurnID, text string, 
 	return nil
 }
 
+func (t *Transcript) StartNotice(itemID ItemID, turnID TurnID, text string) error {
+	return t.mutate(func() error { return t.startNoticeLocked(itemID, turnID, text) })
+}
+
+func (t *Transcript) startNoticeLocked(itemID ItemID, turnID TurnID, text string) error {
+	if err := t.validateNewItem(itemID, turnID); err != nil {
+		return err
+	}
+	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: StateRunning, Stateful: true, Text: text})
+	return nil
+}
+
+func (t *Transcript) UpdateNotice(itemID ItemID, text string, state State) error {
+	return t.mutate(func() error { return t.updateNoticeLocked(itemID, text, state) })
+}
+
+func (t *Transcript) updateNoticeLocked(itemID ItemID, text string, state State) error {
+	index, ok := t.itemIndex[itemID]
+	if !ok {
+		return fmt.Errorf("item %q does not exist", itemID)
+	}
+	item := &t.items[index]
+	if item.Kind != KindNotice {
+		return fmt.Errorf("item %q is not a notice", itemID)
+	}
+	if !isValidState(state) || state == StateStreaming {
+		return fmt.Errorf("invalid notice state %q", state)
+	}
+	if state == StateRunning {
+		turn, exists := t.turns[item.TurnID]
+		if !exists || turn.State != StateRunning {
+			return fmt.Errorf("turn %q is not active", item.TurnID)
+		}
+	}
+	item.Text = text
+	item.State = state
+	return nil
+}
+
 func (t *Transcript) FinishGeneration(turnID TurnID, generationID GenerationID, outcome State) error {
 	return t.mutate(func() error { return t.finishGenerationLocked(turnID, generationID, outcome) })
 }
@@ -400,7 +440,7 @@ func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 		}
 		if item.State == StateStreaming {
 			item.State = outcome
-		} else if item.Kind == KindToolInvocation && item.State == StateRunning {
+		} else if (item.Kind == KindToolInvocation || item.Kind == KindNotice) && item.State == StateRunning {
 			item.State = outcome
 			if outcome == StateSucceeded {
 				item.State = StateIncomplete
@@ -513,7 +553,7 @@ func (s Snapshot) Validate() error {
 				return fmt.Errorf("invalid %q item %q", item.Kind, item.ID)
 			}
 		case KindNotice:
-			if item.GenerationID != "" || item.Tool != nil || !isTerminalState(item.State) {
+			if item.GenerationID != "" || item.Tool != nil || item.State == StateStreaming || (item.State == StateRunning && !item.Stateful) {
 				return fmt.Errorf("invalid notice item %q", item.ID)
 			}
 		case KindAssistantText, KindReasoning:

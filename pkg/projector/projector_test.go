@@ -1,0 +1,179 @@
+package projector
+
+import (
+	"testing"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
+)
+
+func TestStatefulNoticeIdleOwnedTurnLifecycle(t *testing.T) {
+	p := New()
+
+	id := p.StartStatefulNotice("Starting sandbox: Go Dev...")
+	if id == "" {
+		t.Fatal("StartStatefulNotice returned empty item ID")
+	}
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("running snapshot invalid: %v", err)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].State != transcript.StateRunning {
+		t.Fatalf("turns = %+v, want 1 running owned turn", snap.Turns)
+	}
+	if len(snap.Items) != 1 || snap.Items[0].Kind != transcript.KindNotice || !snap.Items[0].Stateful || snap.Items[0].State != transcript.StateRunning {
+		t.Fatalf("items = %+v, want 1 running stateful notice", snap.Items)
+	}
+
+	p.UpdateStatefulNotice(id, "Pulling image golang:1.26...", transcript.StateRunning)
+	snap = p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("updated running snapshot invalid: %v", err)
+	}
+	if snap.Items[0].Text != "Pulling image golang:1.26..." || snap.Turns[0].State != transcript.StateRunning {
+		t.Fatalf("after running update: item=%+v turn=%+v", snap.Items[0], snap.Turns[0])
+	}
+
+	p.UpdateStatefulNotice(id, "Sandbox ready", transcript.StateSucceeded)
+	snap = p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("settled snapshot invalid: %v", err)
+	}
+	if snap.Items[0].State != transcript.StateSucceeded || snap.Items[0].Text != "Sandbox ready" {
+		t.Fatalf("settled item = %+v", snap.Items[0])
+	}
+	if snap.Turns[0].State != transcript.StateSucceeded {
+		t.Fatalf("owned turn = %+v, want StateSucceeded", snap.Turns[0])
+	}
+}
+
+func TestStatefulNoticeAttachesToActiveTurnWithoutClosingIt(t *testing.T) {
+	p := New()
+	if err := p.BeginTurn("turn-user"); err != nil {
+		t.Fatalf("BeginTurn: %v", err)
+	}
+
+	id := p.StartStatefulNotice("Restarting sandbox...")
+	if id == "" {
+		t.Fatal("StartStatefulNotice returned empty item ID")
+	}
+	p.UpdateStatefulNotice(id, "Sandbox restarted", transcript.StateSucceeded)
+
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snapshot invalid: %v", err)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].ID != "turn-user" || snap.Turns[0].State != transcript.StateRunning {
+		t.Fatalf("turns = %+v, want active turn-user still running", snap.Turns)
+	}
+	if len(snap.Items) != 1 || snap.Items[0].TurnID != "turn-user" || snap.Items[0].State != transcript.StateSucceeded || !snap.Items[0].Stateful {
+		t.Fatalf("items = %+v", snap.Items)
+	}
+}
+
+func TestApplySandboxStatusEvents(t *testing.T) {
+	p := New()
+
+	// Nil payload should be ignored cleanly.
+	if err := p.Apply(&agent.Event{Kind: agent.EventKindSandboxStatus}); err != nil {
+		t.Fatalf("Apply(nil sandbox status): %v", err)
+	}
+	if len(p.Snapshot().Items) != 0 {
+		t.Fatalf("expected 0 items after nil sandbox status, got %d", len(p.Snapshot().Items))
+	}
+
+	// Initiation cycle: running -> running progress -> succeeded.
+	if err := p.Apply(&agent.Event{
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "sandbox-init-1",
+			Label: "Go Dev",
+			State: agent.SandboxStateRunning,
+			Text:  "Starting sandbox: Go Dev...",
+		},
+	}); err != nil {
+		t.Fatalf("Apply(running 1): %v", err)
+	}
+	if err := p.Apply(&agent.Event{
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "sandbox-init-1",
+			Label: "Go Dev",
+			State: agent.SandboxStateRunning,
+			Text:  "Building image...",
+		},
+	}); err != nil {
+		t.Fatalf("Apply(running 2): %v", err)
+	}
+	if err := p.Apply(&agent.Event{
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "sandbox-init-1",
+			Label: "Go Dev",
+			State: agent.SandboxStateSucceeded,
+			Text:  "Sandbox ready: Go Dev",
+		},
+	}); err != nil {
+		t.Fatalf("Apply(succeeded): %v", err)
+	}
+
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snapshot invalid: %v", err)
+	}
+	if len(snap.Items) != 1 {
+		t.Fatalf("items count = %d, want 1 (updated in place)", len(snap.Items))
+	}
+	if snap.Items[0].Text != "Sandbox ready: Go Dev" || snap.Items[0].State != transcript.StateSucceeded || !snap.Items[0].Stateful {
+		t.Fatalf("item[0] = %+v", snap.Items[0])
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].State != transcript.StateSucceeded {
+		t.Fatalf("turns = %+v", snap.Turns)
+	}
+
+	// Subsequent canceled cycle with a new ID creates a second item, and immediate failure creates a third.
+	if err := p.Apply(&agent.Event{
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "sandbox-init-2",
+			State: agent.SandboxStateRunning,
+			Text:  "Starting sandbox 2...",
+		},
+	}); err != nil {
+		t.Fatalf("Apply(init-2 running): %v", err)
+	}
+	if err := p.Apply(&agent.Event{
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "sandbox-init-2",
+			State: agent.SandboxStateCanceled,
+			Text:  "Sandbox start canceled",
+		},
+	}); err != nil {
+		t.Fatalf("Apply(init-2 canceled): %v", err)
+	}
+	if err := p.Apply(&agent.Event{
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "sandbox-init-3",
+			State: agent.SandboxStateFailed,
+			Text:  "Podman not found",
+		},
+	}); err != nil {
+		t.Fatalf("Apply(init-3 failed): %v", err)
+	}
+
+	snap = p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("final snapshot invalid: %v", err)
+	}
+	if len(snap.Items) != 3 {
+		t.Fatalf("items count = %d, want 3", len(snap.Items))
+	}
+	if snap.Items[1].State != transcript.StateCanceled || snap.Items[1].Text != "Sandbox start canceled" {
+		t.Fatalf("item[1] = %+v", snap.Items[1])
+	}
+	if snap.Items[2].State != transcript.StateFailed || snap.Items[2].Text != "Podman not found" {
+		t.Fatalf("item[2] = %+v", snap.Items[2])
+	}
+}

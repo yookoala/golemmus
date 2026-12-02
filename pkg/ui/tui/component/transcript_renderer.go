@@ -28,7 +28,9 @@ type transcriptRenderCache struct {
 type transcriptRenderCacheKey struct {
 	kind      transcript.Kind
 	state     transcript.State
+	stateful  bool
 	text      string
+	runner    string
 	model     string
 	provider  string
 	tool      bool
@@ -158,12 +160,15 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 
 func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool, runner string) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
-		kind: item.Kind, state: item.State, text: item.Text, width: width,
+		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
 		selected: selected, expanded: expanded, collapsed: collapsed,
 	}
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
 		key.provider = item.Provider
+	}
+	if item.Kind == transcript.KindNotice && item.Stateful && item.State == transcript.StateRunning {
+		key.runner = runner
 	}
 	if item.Tool != nil {
 		key.tool = true
@@ -174,7 +179,7 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expa
 		key.result = item.Tool.Result
 		key.error = item.Tool.Error
 		if item.State == transcript.StateRunning {
-			key.text = runner
+			key.runner = runner
 		}
 	}
 	return key
@@ -263,6 +268,9 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 		if strings.TrimSpace(text) == "" {
 			return "", false
 		}
+		if item.Stateful {
+			return renderStatefulNotice(text, item.State, runner), true
+		}
 		if item.State == transcript.StateFailed || item.State == transcript.StateCanceled || item.State == transcript.StateIncomplete {
 			return "\x1b[31m" + text + "\x1b[0m", true
 		}
@@ -289,11 +297,53 @@ func transcriptEdge(item transcript.Item, selected bool) (string, string) {
 		case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
 			color = "#7F1D1D"
 		}
+	case transcript.KindNotice:
+		if item.Stateful {
+			switch item.State {
+			case transcript.StateRunning:
+				color = "#854D0E"
+			case transcript.StateSucceeded:
+				color = "#166534"
+			case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
+				color = "#7F1D1D"
+			}
+		}
 	}
 	if color == "" {
 		return "", ""
 	}
 	return color, "▎"
+}
+
+func renderStatefulNotice(text string, state transcript.State, runner string) string {
+	header, rest, hasRest := strings.Cut(text, "\n")
+	switch state {
+	case transcript.StateRunning:
+		out := "\x1b[93m" + statefulNoticeRunnerPrefix(runner) + " " + header + "\x1b[0m"
+		if hasRest {
+			out += "\n" + rest
+		}
+		return out
+	case transcript.StateSucceeded:
+		out := "\x1b[32m[✓] " + header + "\x1b[0m"
+		if hasRest {
+			out += "\n" + rest
+		}
+		return out
+	default:
+		return "\x1b[31m[✗] " + text + "\x1b[0m"
+	}
+}
+
+func statefulNoticeRunnerPrefix(runner string) string {
+	trimmed := strings.TrimSpace(runner)
+	if trimmed == "" {
+		return "[runner]"
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		return trimmed
+	}
+	return "[" + trimmed + "]"
 }
 
 func toolSummary(item transcript.Item, runner string) string {

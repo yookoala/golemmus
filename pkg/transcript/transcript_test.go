@@ -488,3 +488,95 @@ func TestRestoreRejectsTerminalTextInActiveGeneration(t *testing.T) {
 		t.Fatal("expected terminal text attached to an active generation to be rejected")
 	}
 }
+
+func TestStartAndUpdateNoticeLifecycleAndNormalization(t *testing.T) {
+	model := New()
+	var published []Snapshot
+	unsubscribe := model.Subscribe(func(s Snapshot) { published = append(published, s) })
+	defer unsubscribe()
+
+	if err := model.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	beforeStart := len(published)
+	if err := model.StartNotice("notice-1", "turn-1", "Starting sandbox: Go Dev..."); err != nil {
+		t.Fatalf("StartNotice: %v", err)
+	}
+	if len(published) <= beforeStart {
+		t.Fatal("StartNotice did not publish snapshot")
+	}
+	snap := model.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("running notice snapshot failed Validate: %v", err)
+	}
+	if len(snap.Items) != 1 || snap.Items[0].Kind != KindNotice || snap.Items[0].State != StateRunning || !snap.Items[0].Stateful {
+		t.Fatalf("running notice item = %+v", snap.Items)
+	}
+
+	beforeUpdate := len(published)
+	if err := model.UpdateNotice("notice-1", "Pulling image golang:1.26...\nWARN: using cached layer", StateRunning); err != nil {
+		t.Fatalf("UpdateNotice(running): %v", err)
+	}
+	if len(published) <= beforeUpdate {
+		t.Fatal("UpdateNotice(running) did not publish snapshot")
+	}
+	snap = model.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("updated running notice snapshot failed Validate: %v", err)
+	}
+	if snap.Items[0].Text != "Pulling image golang:1.26...\nWARN: using cached layer" || snap.Items[0].State != StateRunning {
+		t.Fatalf("updated running notice = %+v", snap.Items[0])
+	}
+
+	// Verify NormalizeInterrupted converts a running stateful notice to StateIncomplete cleanly.
+	normalized, err := NormalizeInterrupted(snap)
+	if err != nil {
+		t.Fatalf("NormalizeInterrupted on running notice: %v", err)
+	}
+	if normalized.Items[0].State != StateIncomplete || !normalized.Items[0].Stateful {
+		t.Fatalf("normalized notice item = %+v, want StateIncomplete and Stateful=true", normalized.Items[0])
+	}
+	if _, err := Restore(normalized); err != nil {
+		t.Fatalf("Restore(normalized): %v", err)
+	}
+
+	// Verify settling to terminal states (StateSucceeded, StateFailed, StateCanceled) publishes valid snapshots cleanly.
+	for _, terminal := range []State{StateSucceeded, StateFailed, StateCanceled} {
+		id := ItemID("notice-" + string(terminal))
+		if err := model.StartNotice(id, "turn-1", "init "+string(terminal)); err != nil {
+			t.Fatalf("StartNotice(%s): %v", terminal, err)
+		}
+		count := len(published)
+		if err := model.UpdateNotice(id, "done "+string(terminal), terminal); err != nil {
+			t.Fatalf("UpdateNotice(%s): %v", terminal, err)
+		}
+		if len(published) <= count {
+			t.Fatalf("UpdateNotice(%s) did not publish snapshot", terminal)
+		}
+		if err := model.Snapshot().Validate(); err != nil {
+			t.Fatalf("snapshot invalid after UpdateNotice(%s): %v", terminal, err)
+		}
+	}
+	if err := model.UpdateNotice("notice-1", "Sandbox ready", StateSucceeded); err != nil {
+		t.Fatalf("UpdateNotice(notice-1 succeeded): %v", err)
+	}
+	if err := model.AddNotice("plain-notice", "turn-1", "plain one-shot notice"); err != nil {
+		t.Fatalf("AddNotice: %v", err)
+	}
+	if err := model.FinishTurn("turn-1", StateSucceeded); err != nil {
+		t.Fatalf("FinishTurn: %v", err)
+	}
+
+	final := model.Snapshot()
+	data, err := json.Marshal(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTrip Snapshot
+	if err := json.Unmarshal(data, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if !roundTrip.Items[0].Stateful || roundTrip.Items[len(roundTrip.Items)-1].Stateful {
+		t.Fatalf("stateful JSON round-trip mismatch: first=%+v last=%+v", roundTrip.Items[0], roundTrip.Items[len(roundTrip.Items)-1])
+	}
+}
