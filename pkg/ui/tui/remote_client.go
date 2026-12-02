@@ -579,6 +579,52 @@ func (c *RemoteAgentClient) ExecutorSwitch(executorID string) (wire.ExecutorSwit
 	return result, nil
 }
 
+// SandboxProfileCreate creates a Light Sandbox profile on the hub.
+func (c *RemoteAgentClient) SandboxProfileCreate(params wire.SandboxProfileCreateParams) (wire.SandboxProfileInfo, error) {
+	var result wire.SandboxProfileInfo
+	if err := c.call(wire.MethodSandboxProfileCreate, params, &result); err != nil {
+		return wire.SandboxProfileInfo{}, err
+	}
+	return result, nil
+}
+
+// SandboxProfileDelete removes a Light Sandbox profile on the hub.
+func (c *RemoteAgentClient) SandboxProfileDelete(profileID string) error {
+	return c.call(wire.MethodSandboxProfileDelete, wire.SandboxProfileDeleteParams{ProfileID: profileID}, nil)
+}
+
+// SandboxLocalPaths queries hub-host filesystem autocomplete suggestions.
+func (c *RemoteAgentClient) SandboxLocalPaths(params wire.SandboxLocalPathsParams) (wire.SandboxLocalPathsResult, error) {
+	var result wire.SandboxLocalPathsResult
+	if err := c.call(wire.MethodSandboxLocalPaths, params, &result); err != nil {
+		return wire.SandboxLocalPathsResult{}, err
+	}
+	return result, nil
+}
+
+// SandboxValidatePath expands and validates a hub-host path.
+func (c *RemoteAgentClient) SandboxValidatePath(params wire.SandboxValidatePathParams) (wire.SandboxValidatePathResult, error) {
+	var result wire.SandboxValidatePathResult
+	if err := c.call(wire.MethodSandboxValidatePath, params, &result); err != nil {
+		return wire.SandboxValidatePathResult{}, err
+	}
+	return result, nil
+}
+
+// SandboxStart launches a Light Sandbox container on the attached hub runtime.
+func (c *RemoteAgentClient) SandboxStart(params wire.SandboxStartParams) (wire.SandboxStartResult, error) {
+	var result wire.SandboxStartResult
+	if err := c.call(wire.MethodSandboxStart, params, &result); err != nil {
+		return wire.SandboxStartResult{}, err
+	}
+	return result, nil
+}
+
+// SandboxCancel cancels an in-flight sandbox_start on the attached hub runtime.
+func (c *RemoteAgentClient) SandboxCancel() error {
+	return c.call(wire.MethodSandboxCancel, wire.SandboxCancelParams{}, nil)
+}
+
 // SubagentsState reports the hub-side snapshot of one session's subagent tree:
 // the list a viewer seeds its subagent tabs from when the children started
 // before it attached. An empty sessionID follows this connection's session.

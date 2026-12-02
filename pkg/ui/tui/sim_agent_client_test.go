@@ -15,6 +15,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 func TestSimAgentClientProducesDeterministicChunks(t *testing.T) {
@@ -978,5 +979,58 @@ func drainSimEventsUntilClosed(t *testing.T, events <-chan *agent.Event) {
 			t.Fatal("timed out draining simulation events after cancellation")
 			return
 		}
+	}
+}
+
+func TestSimAgentClientLightSandboxCRUDAndReadOnlyMountBadges(t *testing.T) {
+	workDir := t.TempDir()
+	client := NewSimAgentClient(SimAgentConfig{})
+	events, cancel := client.Subscribe()
+	defer cancel()
+
+	created, err := client.SandboxProfileCreate(wire.SandboxProfileCreateParams{
+		Name:       "Sim Go",
+		SourceType: "image",
+		ImageRef:   "golang:1.24",
+	})
+	if err != nil {
+		t.Fatalf("SandboxProfileCreate: %v", err)
+	}
+	list, err := client.ExecutorsList()
+	if err != nil || len(list.SandboxProfiles) != 1 || list.SandboxProfiles[0].ID != created.ID {
+		t.Fatalf("ExecutorsList = %+v err=%v", list, err)
+	}
+
+	startRes, err := client.SandboxStart(wire.SandboxStartParams{
+		ProfileID: created.ID,
+		WorkDir:   workDir,
+		Mounts:    []wire.SandboxMountDTO{{Path: "/etc/hosts", ReadOnly: true}},
+	})
+	if err != nil || startRes.InitID == "" {
+		t.Fatalf("SandboxStart = %+v err=%v", startRes, err)
+	}
+
+	var sawReady, sawROSwitch bool
+	deadline := time.After(3 * time.Second)
+	for !sawReady || !sawROSwitch {
+		select {
+		case ev := <-events:
+			if ev.Kind == agent.EventKindSandboxStatus && ev.SandboxStatus != nil && ev.SandboxStatus.State == agent.SandboxStateSucceeded {
+				sawReady = true
+			}
+			if ev.Kind == agent.EventKindExecutorState && strings.Contains(ev.Content, "/etc/hosts (ro)") {
+				sawROSwitch = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for sim sandbox events: sawReady=%v sawROSwitch=%v", sawReady, sawROSwitch)
+		}
+	}
+
+	if err := client.SandboxProfileDelete(created.ID); err != nil {
+		t.Fatalf("SandboxProfileDelete: %v", err)
+	}
+	list2, _ := client.ExecutorsList()
+	if len(list2.SandboxProfiles) != 0 {
+		t.Fatalf("expected 0 sandbox profiles after delete, got %d", len(list2.SandboxProfiles))
 	}
 }

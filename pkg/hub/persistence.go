@@ -451,6 +451,7 @@ func (rt *Runtime) close() error {
 	var failure error
 	rt.closeOnce.Do(func() {
 		rt.markClosing()
+		rt.abandonSandboxInitAndWait(10 * time.Second)
 		for _, attachID := range rt.pendingRestoreIDs() {
 			rt.rejectRestore(attachID, errors.New("hub closed"))
 		}

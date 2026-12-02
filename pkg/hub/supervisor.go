@@ -14,6 +14,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/executor/podman"
 	"github.com/yookoala/golemmus/pkg/executor/ssh"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -130,6 +131,7 @@ type supervisorConfig struct {
 	DetachGrace     time.Duration
 	MaxLiveRuntimes int
 	ExecutorRunner  ssh.Runner
+	PodmanRunner    podman.Runner
 
 	// TitleSummarizeTimeout bounds one hub-side session title summarization
 	// (summarizer.go); zero selects DefaultTitleSummarizeTimeout.

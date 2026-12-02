@@ -165,9 +165,41 @@ func (a *Agent) SwitchExecutor(next executor.Executor) error {
 	changed := previous.ID != state.ID || previous.Kind != state.Kind || previous.WorkDir != state.WorkDir || previous.MountsJSON != state.MountsJSON
 	if changed {
 		a.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, executorSwitchNotice(state)))
-		a.events.EmitStandalone(&Event{Kind: EventKindExecutorState, ExecutorState: &state})
+		a.events.EmitStandalone(&Event{
+			Kind:          EventKindExecutorState,
+			ExecutorState: &state,
+			Content:       FormatExecutorSwitchTranscriptNotice(state),
+		})
 	}
 	return nil
+}
+
+// EmitSandboxStatus publishes a standalone EventKindSandboxStatus event on the
+// agent's event bus so hub journals, canonical projectors, and all subscribed
+// clients receive the update in sequence order.
+func (a *Agent) EmitSandboxStatus(status SandboxStatusEvent) {
+	if a == nil {
+		return
+	}
+	copy := status
+	a.emitStandaloneEvent(&Event{
+		Kind:          EventKindSandboxStatus,
+		SandboxStatus: &copy,
+	})
+}
+
+// EmitExecutorState publishes the current ExecutorState without a transcript
+// notice, used after cold session restore so clients synchronize sidebar state
+// without appending duplicate switch notices.
+func (a *Agent) EmitExecutorState() {
+	if a == nil {
+		return
+	}
+	state := a.ActiveExecutorState()
+	a.events.EmitStandalone(&Event{
+		Kind:          EventKindExecutorState,
+		ExecutorState: &state,
+	})
 }
 
 // RestoreExecutor binds a restored session's executor and refreshes the

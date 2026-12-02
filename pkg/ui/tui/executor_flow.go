@@ -51,6 +51,23 @@ type executorHubSwitchResultMsg struct {
 	err   error
 }
 
+type sandboxLocalPathsResultMsg struct {
+	prefix      string
+	suggestions []string
+	exact       bool
+	isDir       bool
+	err         error
+}
+
+type sandboxStartResultMsg struct {
+	result wire.SandboxStartResult
+	err    error
+}
+
+type sandboxCancelResultMsg struct {
+	err error
+}
+
 func (m *BasicStateModel) hasActiveSubagents() bool {
 	if m.GlobalState.HasRunningSubagents() {
 		return true
@@ -60,6 +77,14 @@ func (m *BasicStateModel) hasActiveSubagents() bool {
 }
 
 func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
+	if m.GlobalState.isSandboxInitiating() {
+		m.ensureConversation()
+		m.Conversation.AppendError(errors.New("cannot switch executor while a sandbox is starting"))
+		m.SessionError = "Cannot switch executor while a sandbox is starting"
+		m.OutputBox.Refresh()
+		m.syncViewedTab(time.Now())
+		return *m, nil
+	}
 	if m.hasActiveSubagents() {
 		m.ensureConversation()
 		m.Conversation.AppendError(errors.New("cannot switch executor while subagents are running"))
@@ -85,6 +110,8 @@ func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 		m.effectiveExecutorID(),
 		executorHostHintsFromDTO(list.Hints),
 	)
+	m.ExecutorsPopup.SetSandboxProfiles(sandboxProfilesFromDTO(list.SandboxProfiles), "")
+	m.sessionSandbox = list.SessionSandbox
 	m.ExecutorsPopupVisible = true
 	m.Focus = FocusExecutorsPopup
 	m.InputBox.Blur()
@@ -96,6 +123,7 @@ func (m *BasicStateModel) closeExecutorsPopup() (BasicStateModel, tea.Cmd) {
 	m.ExecutorsPopupVisible = false
 	m.Focus = FocusInputBox
 	m.executorFlow = nil
+	m.sessionSandbox = nil
 	return *m, m.InputBox.Focus()
 }
 
@@ -312,4 +340,210 @@ func executorHostHintsFromDTO(hints []wire.ExecutorHostHint) []ssh.HostEntry {
 		})
 	}
 	return converted
+}
+
+func sandboxProfilesFromDTO(profiles []wire.SandboxProfileInfo) []db.LightSandboxProfile {
+	converted := make([]db.LightSandboxProfile, 0, len(profiles))
+	for _, p := range profiles {
+		converted = append(converted, db.LightSandboxProfile{
+			ID:                p.ID,
+			Name:              p.Name,
+			SourceType:        db.LightSandboxSourceType(p.SourceType),
+			ImageRef:          p.ImageRef,
+			ContainerfilePath: p.ContainerfilePath,
+		})
+	}
+	return converted
+}
+
+func sandboxProfileFromDTO(p wire.SandboxProfileInfo) db.LightSandboxProfile {
+	return db.LightSandboxProfile{
+		ID:                p.ID,
+		Name:              p.Name,
+		SourceType:        db.LightSandboxSourceType(p.SourceType),
+		ImageRef:          p.ImageRef,
+		ContainerfilePath: p.ContainerfilePath,
+	}
+}
+
+func (m *BasicStateModel) createSandboxProfile(msg component.ExecutorsPopupCreateSandboxMsg) (BasicStateModel, tea.Cmd) {
+	hub, ok := m.hubClient()
+	if !ok {
+		m.ExecutorsPopup.SetValidationError("light sandbox requires a hub connection")
+		return *m, nil
+	}
+	created, err := hub.SandboxProfileCreate(wire.SandboxProfileCreateParams{
+		Name:              msg.Name,
+		SourceType:        string(msg.SourceType),
+		ImageRef:          msg.ImageRef,
+		ContainerfilePath: msg.ContainerfilePath,
+	})
+	if err != nil {
+		m.ExecutorsPopup.SetValidationError(err.Error())
+		return *m, nil
+	}
+	if list, listErr := hub.ExecutorsList(); listErr == nil {
+		m.ExecutorsPopup.SetSandboxProfiles(sandboxProfilesFromDTO(list.SandboxProfiles), "")
+		m.sessionSandbox = list.SessionSandbox
+	}
+	return m.openSandboxMounts(sandboxProfileFromDTO(created))
+}
+
+func (m *BasicStateModel) selectSandboxProfile(profile db.LightSandboxProfile) (BasicStateModel, tea.Cmd) {
+	return m.openSandboxMounts(profile)
+}
+
+func (m *BasicStateModel) openSandboxMounts(profile db.LightSandboxProfile) (BasicStateModel, tea.Cmd) {
+	workDir := strings.TrimSpace(m.SessionDirectory)
+	if workDir == "" {
+		if hub, ok := m.hubClient(); ok {
+			workDir = strings.TrimSpace(hub.SessionDirectory())
+		}
+	}
+	var mounts []db.SandboxMount
+	if m.sessionSandbox != nil && m.sessionSandbox.ProfileID == profile.ID {
+		if strings.TrimSpace(m.sessionSandbox.WorkDir) != "" {
+			workDir = m.sessionSandbox.WorkDir
+		}
+		for _, mnt := range m.sessionSandbox.Mounts {
+			mounts = append(mounts, db.SandboxMount{Path: mnt.Path, ReadOnly: mnt.ReadOnly})
+		}
+	}
+	m.ExecutorsPopup.OpenSandboxMounts(profile, workDir, mounts)
+	return *m, nil
+}
+
+func (m *BasicStateModel) deleteSandboxProfile(profileID string) (BasicStateModel, tea.Cmd) {
+	hub, ok := m.hubClient()
+	if !ok {
+		return *m, nil
+	}
+	if err := hub.SandboxProfileDelete(profileID); err != nil {
+		m.appendExecutorError(fmt.Errorf("delete light sandbox profile: %w", err))
+		return *m, nil
+	}
+	list, err := hub.ExecutorsList()
+	if err != nil {
+		m.appendExecutorError(fmt.Errorf("refresh light sandbox profiles: %w", err))
+		return *m, nil
+	}
+	m.ExecutorsPopup.SetSandboxProfiles(sandboxProfilesFromDTO(list.SandboxProfiles), "")
+	m.sessionSandbox = list.SessionSandbox
+	return *m, nil
+}
+
+func (m *BasicStateModel) querySandboxLocalPaths(msg component.ExecutorsPopupLocalPathQueryMsg) (BasicStateModel, tea.Cmd) {
+	hub, ok := m.hubClient()
+	if !ok {
+		return *m, nil
+	}
+	prefix := msg.Prefix
+	dirsOnly := msg.DirsOnly
+	return *m, func() tea.Msg {
+		res, err := hub.SandboxLocalPaths(wire.SandboxLocalPathsParams{
+			Prefix:   prefix,
+			DirsOnly: dirsOnly,
+		})
+		return sandboxLocalPathsResultMsg{
+			prefix:      prefix,
+			suggestions: res.Suggestions,
+			exact:       res.ExactExists,
+			isDir:       res.IsDir,
+			err:         err,
+		}
+	}
+}
+
+func (m *BasicStateModel) handleSandboxLocalPathsResult(msg sandboxLocalPathsResultMsg) (BasicStateModel, tea.Cmd) {
+	if !m.ExecutorsPopupVisible || msg.err != nil {
+		return *m, nil
+	}
+	m.ExecutorsPopup.SetLocalPathSuggestions(msg.prefix, msg.suggestions, msg.exact, msg.isDir)
+	return *m, nil
+}
+
+func (m *BasicStateModel) validateSandboxLocalPath(msg component.ExecutorsPopupValidateLocalPathMsg) (BasicStateModel, tea.Cmd) {
+	hub, ok := m.hubClient()
+	if !ok {
+		m.ExecutorsPopup.SetValidationError("light sandbox requires a hub connection")
+		return *m, nil
+	}
+	res, err := hub.SandboxValidatePath(wire.SandboxValidatePathParams{
+		RawPath:  msg.RawPath,
+		DirsOnly: msg.DirsOnly,
+	})
+	if err != nil {
+		m.ExecutorsPopup.SetValidationError(err.Error())
+		return *m, nil
+	}
+	m.ExecutorsPopup.ApplyValidatedMountPath(db.SandboxMount{Path: res.ResolvedPath, ReadOnly: msg.ReadOnly}, msg.EditIndex)
+	return *m, nil
+}
+
+func (m *BasicStateModel) finishSandboxSelection(msg component.ExecutorsPopupFinishSandboxMsg) (BasicStateModel, tea.Cmd) {
+	hub, ok := m.hubClient()
+	if !ok {
+		return m.executorConnectionFailed(errors.New("light sandbox requires a hub connection"))
+	}
+	if m.hasActiveSubagents() {
+		return m.executorConnectionFailed(errors.New("cannot switch executor while subagents are running"))
+	}
+
+	mounts := make([]wire.SandboxMountDTO, 0, len(msg.Mounts))
+	for _, mnt := range msg.Mounts {
+		mounts = append(mounts, wire.SandboxMountDTO{Path: mnt.Path, ReadOnly: mnt.ReadOnly})
+	}
+	params := wire.SandboxStartParams{
+		ProfileID: msg.Profile.ID,
+		WorkDir:   msg.WorkDir,
+		Mounts:    mounts,
+	}
+
+	m.ExecutorsPopupVisible = false
+	m.Focus = FocusInputBox
+	m.executorFlow = nil
+	m.sessionSandbox = nil
+
+	runtime := m.ensureRuntime()
+	runtime.sandboxInitiating = true
+	runtime.sandboxInitID = ""
+	m.updateTurnStatus(time.Now())
+
+	startCmd := func() tea.Msg {
+		res, err := hub.SandboxStart(params)
+		return sandboxStartResultMsg{result: res, err: err}
+	}
+	return *m, tea.Batch(m.InputBox.Focus(), startCmd, m.GlobalState.ensureActivityTick())
+}
+
+func (m *BasicStateModel) handleSandboxStartResult(msg sandboxStartResultMsg) (BasicStateModel, tea.Cmd) {
+	runtime := m.ensureRuntime()
+	if msg.err != nil {
+		runtime.sandboxInitiating = false
+		runtime.sandboxInitID = ""
+		m.appendExecutorError(fmt.Errorf("start light sandbox: %w", msg.err))
+		return *m, nil
+	}
+	if runtime.sandboxInitiating && runtime.sandboxInitID == "" {
+		runtime.sandboxInitID = msg.result.InitID
+	}
+	m.updateTurnStatus(time.Now())
+	return *m, m.GlobalState.ensureActivityTick()
+}
+
+func (m *BasicStateModel) cancelSandboxInitiation() (BasicStateModel, tea.Cmd) {
+	hub, ok := m.hubClient()
+	if !ok || !m.GlobalState.isSandboxInitiating() {
+		return *m, nil
+	}
+	return *m, func() tea.Msg {
+		return sandboxCancelResultMsg{err: hub.SandboxCancel()}
+	}
+}
+
+func (m *BasicStateModel) handleSandboxCancelResult(msg sandboxCancelResultMsg) (BasicStateModel, tea.Cmd) {
+	if msg.err != nil {
+		m.appendExecutorError(fmt.Errorf("cancel light sandbox: %w", msg.err))
+	}
+	return *m, nil
 }

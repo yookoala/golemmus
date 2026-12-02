@@ -253,6 +253,9 @@ func (m FullScreenOutputStateModel) activityCell() string {
 }
 
 func fullScreenTurnIsActive(global GlobalState) bool {
+	if global.isSandboxInitiating() {
+		return true
+	}
 	if !global.Receiving {
 		return false
 	}
@@ -278,7 +281,7 @@ func fullScreenTurnIsActive(global GlobalState) bool {
 }
 
 func fullScreenTurnIsReady(global GlobalState) bool {
-	if global.Receiving || global.CancelRequested || global.SessionError != "" {
+	if global.Receiving || global.CancelRequested || global.SessionError != "" || global.isSandboxInitiating() {
 		return false
 	}
 	switch global.TurnPhase {
@@ -311,6 +314,9 @@ func compactFullScreenTurnStatus(global GlobalState) string {
 	}
 	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
 		return "Failed"
+	}
+	if global.isSandboxInitiating() {
+		return "Sandbox"
 	}
 	if global.Receiving && global.CancelRequested {
 		return "Cancel"
@@ -423,6 +429,9 @@ func fullScreenTurnStatus(global GlobalState) string {
 	}
 	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
 		return "Failed"
+	}
+	if global.isSandboxInitiating() {
+		return "Starting sandbox"
 	}
 	if global.Receiving && global.CancelRequested {
 		return "Canceling"

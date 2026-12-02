@@ -44,6 +44,12 @@ const (
 	MethodExecutorsDirs           = "executors_dirs"
 	MethodExecutorsHints          = "executors_hints"
 	MethodExecutorSwitch          = "executor_switch"
+	MethodSandboxProfileCreate    = "sandbox_profile_create"
+	MethodSandboxProfileDelete    = "sandbox_profile_delete"
+	MethodSandboxLocalPaths       = "sandbox_local_paths"
+	MethodSandboxValidatePath     = "sandbox_validate_path"
+	MethodSandboxStart            = "sandbox_start"
+	MethodSandboxCancel           = "sandbox_cancel"
 	MethodSubagentsState          = "subagents_state"
 	MethodSubagentInspect         = "subagent_inspect"
 )
@@ -87,28 +93,29 @@ type ToolCallFrame struct {
 
 // EventFrame is an agent.Event flattened for the wire.
 type EventFrame struct {
-	Seq             uint64                  `json:"seq"`
-	Kind            agent.EventKind         `json:"kind"`
-	ActorID         string                  `json:"actor_id"`
-	ActorType       agent.ActorType         `json:"actor_type"`
-	TurnID          string                  `json:"turn_id,omitempty"`
-	GenerationID    string                  `json:"generation_id,omitempty"`
-	GenerationState agent.GenerationState   `json:"generation_state,omitempty"`
-	ToolCall        *ToolCallFrame          `json:"tool_call,omitempty"`
-	Command         *agent.CommandEvent     `json:"command,omitempty"`
-	Selection       *agent.SelectionRequest `json:"selection,omitempty"`
-	ModelState      *agent.ModelState       `json:"model_state,omitempty"`
-	ExecutorState   *agent.ExecutorState    `json:"executor_state,omitempty"`
-	AgentState      *agent.AgentState       `json:"agent_state,omitempty"`
-	SubagentID      string                  `json:"subagent_id,omitempty"`
-	ParentActorID   string                  `json:"parent_actor_id,omitempty"`
-	Subagent        *agent.SubagentEvent    `json:"subagent,omitempty"`
-	Content         string                  `json:"content,omitempty"`
-	Type            agent.EventType         `json:"type"`
-	End             bool                    `json:"end"`
-	Phase           agent.TurnPhase         `json:"phase,omitempty"`
-	Detail          string                  `json:"detail,omitempty"`
-	OccurredAt      time.Time               `json:"occurred_at"`
+	Seq             uint64                    `json:"seq"`
+	Kind            agent.EventKind           `json:"kind"`
+	ActorID         string                    `json:"actor_id"`
+	ActorType       agent.ActorType           `json:"actor_type"`
+	TurnID          string                    `json:"turn_id,omitempty"`
+	GenerationID    string                    `json:"generation_id,omitempty"`
+	GenerationState agent.GenerationState     `json:"generation_state,omitempty"`
+	ToolCall        *ToolCallFrame            `json:"tool_call,omitempty"`
+	Command         *agent.CommandEvent       `json:"command,omitempty"`
+	Selection       *agent.SelectionRequest   `json:"selection,omitempty"`
+	ModelState      *agent.ModelState         `json:"model_state,omitempty"`
+	ExecutorState   *agent.ExecutorState      `json:"executor_state,omitempty"`
+	SandboxStatus   *agent.SandboxStatusEvent `json:"sandbox_status,omitempty"`
+	AgentState      *agent.AgentState         `json:"agent_state,omitempty"`
+	SubagentID      string                    `json:"subagent_id,omitempty"`
+	ParentActorID   string                    `json:"parent_actor_id,omitempty"`
+	Subagent        *agent.SubagentEvent      `json:"subagent,omitempty"`
+	Content         string                    `json:"content,omitempty"`
+	Type            agent.EventType           `json:"type"`
+	End             bool                      `json:"end"`
+	Phase           agent.TurnPhase           `json:"phase,omitempty"`
+	Detail          string                    `json:"detail,omitempty"`
+	OccurredAt      time.Time                 `json:"occurred_at"`
 }
 
 // SessionSummary is the wire-safe view of a ConversationSession without the
@@ -167,6 +174,10 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		state := *event.ExecutorState
 		frame.ExecutorState = &state
 	}
+	if event.SandboxStatus != nil {
+		status := *event.SandboxStatus
+		frame.SandboxStatus = &status
+	}
 	if event.AgentState != nil {
 		state := *event.AgentState
 		frame.AgentState = &state
@@ -195,6 +206,7 @@ func EventOf(frame EventFrame) *agent.Event {
 		Selection:       frame.Selection,
 		ModelState:      frame.ModelState,
 		ExecutorState:   frame.ExecutorState,
+		SandboxStatus:   frame.SandboxStatus,
 		AgentState:      frame.AgentState,
 		SubagentID:      frame.SubagentID,
 		Subagent:        frame.Subagent,
@@ -499,12 +511,39 @@ type ExecutorHostHint struct {
 	IdentityFile string `json:"identity_file,omitempty"`
 }
 
+// SandboxProfileInfo is one saved Light Sandbox (Podman) executor profile.
+type SandboxProfileInfo struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Label             string `json:"label"`
+	SourceType        string `json:"source_type"`
+	ImageRef          string `json:"image_ref,omitempty"`
+	ContainerfilePath string `json:"containerfile_path,omitempty"`
+}
+
+// SandboxMountDTO is one 1:1 host path mount for a Light Sandbox session.
+type SandboxMountDTO struct {
+	Path     string `json:"path"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+// SandboxSessionStateInfo is the persisted Light Sandbox configuration for the
+// target session runtime.
+type SandboxSessionStateInfo struct {
+	ProfileID string            `json:"profile_id"`
+	WorkDir   string            `json:"work_dir"`
+	Mounts    []SandboxMountDTO `json:"mounts,omitempty"`
+}
+
 // ExecutorsListResult is the hub's executor overview: connected executors,
-// saved profiles, and host hints.
+// saved remote profiles, host hints, Light Sandbox profiles, and the attached
+// session's saved Light Sandbox state (if any).
 type ExecutorsListResult struct {
-	Executors []ExecutorSummary     `json:"executors"`
-	Profiles  []ExecutorProfileInfo `json:"profiles"`
-	Hints     []ExecutorHostHint    `json:"host_hints,omitempty"`
+	Executors       []ExecutorSummary        `json:"executors"`
+	Profiles        []ExecutorProfileInfo    `json:"profiles"`
+	Hints           []ExecutorHostHint       `json:"host_hints,omitempty"`
+	SandboxProfiles []SandboxProfileInfo     `json:"sandbox_profiles,omitempty"`
+	SessionSandbox  *SandboxSessionStateInfo `json:"session_sandbox,omitempty"`
 }
 
 // ExecutorsConnectParams names the saved profile to dial. SessionID names the
@@ -586,6 +625,62 @@ type ExecutorSwitchParams struct {
 // switch.
 type ExecutorSwitchResult struct {
 	State agent.ExecutorState `json:"state"`
+}
+
+// SandboxProfileCreateParams creates a new Light Sandbox profile on the hub.
+type SandboxProfileCreateParams struct {
+	Name              string `json:"name"`
+	SourceType        string `json:"source_type"`
+	ImageRef          string `json:"image_ref,omitempty"`
+	ContainerfilePath string `json:"containerfile_path,omitempty"`
+}
+
+// SandboxProfileDeleteParams deletes one Light Sandbox profile on the hub.
+type SandboxProfileDeleteParams struct {
+	ProfileID string `json:"profile_id"`
+}
+
+// SandboxLocalPathsParams requests hub-host filesystem path autocomplete.
+type SandboxLocalPathsParams struct {
+	Prefix   string `json:"prefix,omitempty"`
+	DirsOnly bool   `json:"dirs_only,omitempty"`
+}
+
+// SandboxLocalPathsResult reports matching hub-host paths for a prefix.
+type SandboxLocalPathsResult struct {
+	Suggestions []string `json:"suggestions"`
+	ExactExists bool     `json:"exact_exists"`
+	IsDir       bool     `json:"is_dir"`
+}
+
+// SandboxValidatePathParams validates a raw hub-host path (expanding ~/$HOME).
+type SandboxValidatePathParams struct {
+	RawPath  string `json:"raw_path"`
+	DirsOnly bool   `json:"dirs_only,omitempty"`
+}
+
+// SandboxValidatePathResult carries the resolved absolute hub-host path.
+type SandboxValidatePathResult struct {
+	ResolvedPath string `json:"resolved_path"`
+}
+
+// SandboxStartParams initiates a Light Sandbox container on the target runtime.
+type SandboxStartParams struct {
+	ProfileID string            `json:"profile_id"`
+	WorkDir   string            `json:"work_dir"`
+	Mounts    []SandboxMountDTO `json:"mounts,omitempty"`
+	SessionID string            `json:"session_id,omitempty"`
+}
+
+// SandboxStartResult reports the initiation ID tracking live SandboxStatus
+// events emitted onto the runtime's event stream.
+type SandboxStartResult struct {
+	InitID string `json:"init_id"`
+}
+
+// SandboxCancelParams cancels an in-flight sandbox_start on the target runtime.
+type SandboxCancelParams struct {
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // SubagentsStateParams names the conversation session whose subagent tree to

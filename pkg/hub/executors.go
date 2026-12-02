@@ -360,9 +360,10 @@ func (h *Hub) connControlsRuntime(c *conn, runtime *Runtime) bool {
 }
 
 // handleExecutorsList reports the hub's executor overview: connected
-// registry entries, saved profiles, and a summary of the daemon-side SSH
-// config hosts.
-func (h *Hub) handleExecutorsList(_ *conn, request wire.Request) (any, string) {
+// registry entries, saved profiles, Light Sandbox profiles, the attached
+// session's saved Light Sandbox state (if any), and a summary of the
+// daemon-side SSH config hosts.
+func (h *Hub) handleExecutorsList(c *conn, request wire.Request) (any, string) {
 	result := wire.ExecutorsListResult{Executors: h.sup.executorSummaries()}
 	if database := h.sup.database(); database != nil {
 		profiles, err := database.ListRemoteExecutorProfiles()
@@ -374,6 +375,23 @@ func (h *Hub) handleExecutorsList(_ *conn, request wire.Request) (any, string) {
 				ID: profile.ID, Label: profile.Label(), Host: profile.Host, User: profile.User,
 				KeyFile: profile.KeyFile, Nickname: profile.Nickname, LastWorkDir: profile.LastWorkDir,
 			})
+		}
+		sandboxProfiles, err := database.ListLightSandboxProfiles()
+		if err != nil {
+			return nil, fmt.Sprintf("executors_list: %v", err)
+		}
+		for _, profile := range sandboxProfiles {
+			result.SandboxProfiles = append(result.SandboxProfiles, sandboxProfileToDTO(profile))
+		}
+		if c != nil {
+			if runtime := c.attachedRuntime(); runtime != nil {
+				if sessionID := runtime.SessionID(); sessionID != "" {
+					if state, err := database.GetLightSandboxSessionState(sessionID); err == nil && state != nil {
+						info := sandboxSessionStateToDTO(*state)
+						result.SessionSandbox = &info
+					}
+				}
+			}
 		}
 	}
 	if entries, err := ssh.LoadUserConfig(); err == nil {
@@ -629,11 +647,17 @@ func (h *Hub) handleExecutorSwitch(c *conn, request wire.Request) (any, string) 
 			return nil, fmt.Sprintf("executor_switch: executor %q has no attached remote session", params.ExecutorID)
 		}
 	}
+	runtime.cancelSandboxInit()
 	if err := runtime.Agent.SwitchExecutor(next); err != nil {
 		if errors.Is(err, agent.ErrSubagentsRunning) {
 			return nil, fmt.Sprintf("executor_switch: %s: %v", subagentsRunningReason, err)
 		}
 		return nil, fmt.Sprintf("executor_switch: %v", err)
+	}
+	if runtime.Database != nil {
+		if sessionID := runtime.SessionID(); sessionID != "" {
+			_ = runtime.Database.DeleteLightSandboxSessionState(sessionID)
+		}
 	}
 	return wire.ExecutorSwitchResult{State: runtime.Agent.ActiveExecutorState()}, ""
 }

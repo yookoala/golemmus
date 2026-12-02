@@ -103,6 +103,12 @@ type Runtime struct {
 	// projector. See subagent_rpc.go.
 	subagentProjectors     map[string]*projector.Projector
 	subagentProjectorOrder []string
+
+	// sandboxInit tracks an in-flight Light Sandbox container initiation for
+	// this runtime so sandbox_cancel, executor_switch, and runtime close can
+	// cancel and wait boundedly without leaking started containers.
+	sandboxInitMu sync.Mutex
+	sandboxInit   *sandboxInitState
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -353,6 +359,18 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleExecutorsHints(request)
 	case wire.MethodExecutorSwitch:
 		result, response.Error = h.handleExecutorSwitch(c, request)
+	case wire.MethodSandboxProfileCreate:
+		result, response.Error = h.handleSandboxProfileCreate(request)
+	case wire.MethodSandboxProfileDelete:
+		result, response.Error = h.handleSandboxProfileDelete(request)
+	case wire.MethodSandboxLocalPaths:
+		result, response.Error = h.handleSandboxLocalPaths(request)
+	case wire.MethodSandboxValidatePath:
+		result, response.Error = h.handleSandboxValidatePath(request)
+	case wire.MethodSandboxStart:
+		result, response.Error = h.handleSandboxStart(c, request)
+	case wire.MethodSandboxCancel:
+		result, response.Error = h.handleSandboxCancel(c, request)
 	case wire.MethodSubagentsState:
 		result, response.Error = h.handleSubagentsState(c, request)
 	case wire.MethodSubagentInspect:
@@ -772,6 +790,14 @@ func (rt *Runtime) projectEventLocked(event *agent.Event) {
 		// subagent tab, never the main conversation transcript, so the
 		// canonical transcript must exclude them too.
 		rt.Projector.AppendCommandNotice(event)
+	case event.Kind == agent.EventKindSandboxStatus && event.SandboxStatus != nil && event.SubagentID == "":
+		if err := rt.Projector.Apply(event); err != nil {
+			rt.Projector.AppendError(err)
+		}
+	case event.Kind == agent.EventKindExecutorState && event.Content != "" && event.SubagentID == "":
+		if err := rt.Projector.Apply(event); err != nil {
+			rt.Projector.AppendError(err)
+		}
 	case (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.SubagentID == "":
 		if err := rt.Projector.Apply(event); err != nil {
 			rt.Projector.AppendErrorForTurn(event.TurnID, err)
