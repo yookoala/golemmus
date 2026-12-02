@@ -380,6 +380,9 @@ func TestPhase5ExecutorSwitchHubSmoke(t *testing.T) {
 	transport := &hubTransport{socketPath: socketPath, token: phase5SmokeToken}
 
 	controller := dialSmokeClient(t, transport)
+	if _, err := controller.CreateSession(directory); err != nil {
+		t.Fatalf("sessions_create: %v", err)
+	}
 	controllerEvents, cancelControllerEvents := controller.Subscribe()
 	defer cancelControllerEvents()
 
@@ -413,8 +416,6 @@ func TestPhase5ExecutorSwitchHubSmoke(t *testing.T) {
 	// dials the fake-transport profile hub-side, completes the work-dir step,
 	// and switches the session executor mid-session.
 	viewer := dialSmokeClient(t, transport)
-	viewerEvents, cancelViewerEvents := viewer.Subscribe()
-	defer cancelViewerEvents()
 	viewAttach, err := viewer.ViewSession(titledRowID)
 	if err != nil {
 		t.Fatalf("sessions_view: %v", err)
@@ -422,6 +423,8 @@ func TestPhase5ExecutorSwitchHubSmoke(t *testing.T) {
 	if viewAttach.Role != "viewer" {
 		t.Fatalf("viewer attach = %+v, want the viewer role", viewAttach)
 	}
+	viewerEvents, cancelViewerEvents := viewer.Subscribe()
+	defer cancelViewerEvents()
 
 	list, err := controller.ExecutorsList()
 	if err != nil {
@@ -633,23 +636,19 @@ func TestPhase5SessionParityHubSmoke(t *testing.T) {
 	daemon := startPhase5Daemon(t, socketPath, directoryA, nil)
 	transport := &hubTransport{socketPath: socketPath, token: phase5SmokeToken}
 
-	// Leg (e): --system-prompt travels as attach params on the restore that
-	// builds the hub's default runtime (the TUI's hub startup path). The
-	// client rejects the seeded baseline and keeps talking to the freshly
-	// built default: the marker must land on that session's first provider
-	// request.
+	// Leg (e): --system-prompt travels as attach params on sessions_create
+	// (the TUI's fresh hub startup path): the marker must land on that
+	// session's first provider request.
 	controller := dialSmokeClient(t, transport)
 	controller.SetAttachParams(wire.AttachParams{SystemPrompt: phase5SmokeSystemMark})
-	preparedHome, err := controller.PrepareRestore(homeRow.ID)
+	createdHome, err := controller.CreateSession(directoryA)
 	if err != nil {
-		t.Fatalf("prepare_restore on the home row: %v", err)
+		t.Fatalf("sessions_create in home dir: %v", err)
 	}
-	if preparedHome.AttachID == "" || preparedHome.Session.ID != homeRow.ID {
-		t.Fatalf("prepare_restore result = %+v, want a pending restore of %s", preparedHome, homeRow.ID)
+	if createdHome.SessionID == "" || createdHome.Role != "controller" {
+		t.Fatalf("sessions_create result = %+v, want session id and controller role", createdHome)
 	}
-	if err := controller.RestoreReject(preparedHome.AttachID, "smoke: start fresh instead"); err != nil {
-		t.Fatalf("restore reject on the home row: %v", err)
-	}
+	_ = homeRow
 	controllerEvents, cancelControllerEvents := controller.Subscribe()
 	defer cancelControllerEvents()
 	turn := startSmokeTurn(t, controller, "p5 system probe turn")
@@ -658,14 +657,12 @@ func TestPhase5SessionParityHubSmoke(t *testing.T) {
 		for _, payload := range mock.systemMessages() {
 			t.Logf("provider system message: %q", payload)
 		}
-		t.Fatal("the default session's provider request never carried the --system-prompt attach param")
+		t.Fatal("the created session's provider request never carried the --system-prompt attach param")
 	}
 
 	// Leg (f): a foreign-directory row resumed through the sessions flow
 	// lands in the attached cross-directory session.
 	resumer := dialSmokeClient(t, transport)
-	resumerEvents, cancelResumerEvents := resumer.Subscribe()
-	defer cancelResumerEvents()
 	foreignList, err := resumer.SessionsList(directoryB)
 	if err != nil {
 		t.Fatalf("sessions_list %s: %v", directoryB, err)
@@ -687,6 +684,11 @@ func TestPhase5SessionParityHubSmoke(t *testing.T) {
 		t.Fatalf("resume attach = %+v, want a restore handoff", coldAttach)
 	}
 	prepared, err := resumer.CommitHubRestore(coldAttach.AttachID)
+	if err != nil {
+		t.Fatalf("commit foreign restore: %v", err)
+	}
+	resumerEvents, cancelResumerEvents := resumer.Subscribe()
+	defer cancelResumerEvents()
 	if err != nil {
 		t.Fatalf("restore commit: %v", err)
 	}

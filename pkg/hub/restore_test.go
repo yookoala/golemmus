@@ -35,6 +35,9 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("hub A: %v", err)
 	}
 	clientA := connectHub(t, hubA)
+	if _, err := clientA.AttachSession(runtimeA.SessionID()); err != nil {
+		t.Fatalf("attach A: %v", err)
+	}
 	eventsA, cancelA := clientA.Subscribe()
 	defer cancelA()
 	if err := clientA.Send(&agent.Request{Content: "seed prompt", TurnID: "turn-seed"}); err != nil {
@@ -43,7 +46,7 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	if err := waitForTurnEnd(t, eventsA); err != nil {
 		t.Fatalf("seed turn: %v", err)
 	}
-	seedID := hubA.SessionID()
+	seedID := runtimeA.SessionID()
 	if seedID == "" {
 		t.Fatal("hub A did not create a conversation session")
 	}
@@ -77,29 +80,22 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("create reject row: %v", err)
 	}
 
-	go seedAgentB.Run()
-	runtimeB, err := NewRuntimeWithPersistence(seedAgentB, database, directory)
-	if err != nil {
-		t.Fatalf("runtime B: %v", err)
-	}
-	hubB, err := New(runtimeB)
+	hubB, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
 	if err != nil {
 		t.Fatalf("hub B: %v", err)
 	}
 	defer hubB.Close()
 	clientB := connectHub(t, hubB)
 	defer clientB.Close()
-	eventsB, cancelB := clientB.Subscribe()
-	defer cancelB()
 
-	// Prepare the seeded session: the result carries the attach ID, the
+	// Cold attach the seeded session: the result carries the attach ID, the
 	// session summary, and the normalized transcript baseline.
-	prepared, err := clientB.PrepareRestore(seedID)
+	prepared, err := clientB.AttachSession(seedID)
 	if err != nil {
-		t.Fatalf("prepare_restore: %v", err)
+		t.Fatalf("sessions_attach: %v", err)
 	}
-	if prepared.AttachID == "" || prepared.Session.ID != seedID {
-		t.Fatalf("prepare result = %+v, want attach id and session %s", prepared, seedID)
+	if prepared.AttachID == "" || prepared.Session == nil || prepared.Session.ID != seedID || prepared.Window == nil {
+		t.Fatalf("attach result = %+v, want attach id, window, and session %s", prepared, seedID)
 	}
 	var haveSeedUser bool
 	for _, item := range prepared.Window.Items {
@@ -116,11 +112,6 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatal("outsider lease succeeded while the restore handoff was pending")
 	}
 
-	// A pending handoff occupies the agent operation gate.
-	if _, err := clientB.PrepareRestore(rejectRow.ID); err == nil {
-		t.Fatal("second prepare_restore succeeded while a handoff was pending")
-	}
-
 	// Commit installs the restored conversation as hub B's canonical state.
 	committedBaseline, err := clientB.RestoreCommit(prepared.AttachID)
 	if err != nil {
@@ -134,6 +125,10 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	}
 	if !baselineSeed {
 		t.Fatalf("commit baseline transcript = %#v, want the seeded conversation", committedBaseline.Window.Items)
+	}
+	runtimeB := hubB.sup.runtimeFor(seedID)
+	if runtimeB == nil {
+		t.Fatal("hub B has no runtime for restored session")
 	}
 	runtimeB.projMu.Lock()
 	committed := runtimeB.Projector.Snapshot()
@@ -156,6 +151,8 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 	}
 
 	// Hub B continues as a normal hub on top of the restored conversation.
+	eventsB, cancelB := clientB.Subscribe()
+	defer cancelB()
 	if err := clientB.Send(&agent.Request{Content: "continued", TurnID: "turn-continue"}); err != nil {
 		t.Fatalf("post-restore send: %v", err)
 	}
@@ -175,11 +172,11 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("post-restore projector = %#v, want the follow-up turn", afterContinue.Items)
 	}
 
-	// Reject path: prepare the second row and refuse it; the lease is
+	// Reject path: cold-attach the second row and refuse it; the lease is
 	// released for others.
-	preparedReject, err := clientB.PrepareRestore(rejectRow.ID)
+	preparedReject, err := clientB.AttachSession(rejectRow.ID)
 	if err != nil {
-		t.Fatalf("prepare_restore reject row: %v", err)
+		t.Fatalf("sessions_attach reject row: %v", err)
 	}
 	if err := clientB.RestoreReject(preparedReject.AttachID, "user declined"); err != nil {
 		t.Fatalf("restore_reject: %v", err)
@@ -204,7 +201,7 @@ func TestHubRestoreHandoffCommitAndReject(t *testing.T) {
 		t.Fatalf("seed agent exit: %v", err)
 	}
 	if err := seedAgentB.Exit(); err != nil {
-		t.Fatalf("hub B agent exit: %v", err)
+		t.Fatalf("seed agent B exit: %v", err)
 	}
 }
 
@@ -229,6 +226,9 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 		t.Fatalf("hub A: %v", err)
 	}
 	clientA := connectHub(t, hubA)
+	if _, err := clientA.AttachSession(runtimeA.SessionID()); err != nil {
+		t.Fatalf("attach A: %v", err)
+	}
 	eventsA, cancelA := clientA.Subscribe()
 	defer cancelA()
 	if err := clientA.Send(&agent.Request{Content: "attach seed", TurnID: "turn-attach-seed"}); err != nil {
@@ -237,7 +237,7 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 	if err := waitForTurnEnd(t, eventsA); err != nil {
 		t.Fatalf("seed turn: %v", err)
 	}
-	seedID := hubA.SessionID()
+	seedID := runtimeA.SessionID()
 	if seedID == "" {
 		t.Fatal("hub A did not create a conversation session")
 	}
@@ -264,6 +264,9 @@ func TestHubSessionHandoffAttachCommit(t *testing.T) {
 	defer hubB.Close()
 	clientB := connectHub(t, hubB)
 	defer clientB.Close()
+	if _, err := clientB.AttachSession(runtimeB.SessionID()); err != nil {
+		t.Fatalf("attach B: %v", err)
+	}
 	eventsB, cancelB := clientB.Subscribe()
 	defer cancelB()
 
@@ -339,6 +342,9 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 		t.Fatalf("hub A: %v", err)
 	}
 	clientA := connectHub(t, hubA)
+	if _, err := clientA.AttachSession(runtimeA.SessionID()); err != nil {
+		t.Fatalf("attach A: %v", err)
+	}
 	eventsA, cancelA := clientA.Subscribe()
 	defer cancelA()
 	if err := clientA.Send(&agent.Request{Content: "baseline seed", TurnID: "turn-baseline"}); err != nil {
@@ -347,7 +353,7 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 	if err := waitForTurnEnd(t, eventsA); err != nil {
 		t.Fatalf("seed turn: %v", err)
 	}
-	seedID := hubA.SessionID()
+	seedID := runtimeA.SessionID()
 	if seedID == "" {
 		t.Fatal("hub A did not create a conversation session")
 	}
@@ -357,23 +363,16 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 		t.Fatalf("seed agent exit: %v", err)
 	}
 
-	liveAgent := agent.NewAgent(
-		agent.WithAppConfig(mockAgentConfig(server.URL)),
-		agent.WithDB(database),
-		agent.WithSessionDirectory(directory),
-	)
-	go liveAgent.Run()
-	runtimeB, err := NewRuntimeWithPersistence(liveAgent, database, directory)
-	if err != nil {
-		t.Fatalf("runtime B: %v", err)
-	}
-	hubB, err := New(runtimeB)
+	hubB, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
 	if err != nil {
 		t.Fatalf("hub B: %v", err)
 	}
 	defer hubB.Close()
 	clientB := connectHub(t, hubB)
 	defer clientB.Close()
+	if _, err := clientB.CreateSession(directory); err != nil {
+		t.Fatalf("create session B: %v", err)
+	}
 	eventsB, cancelB := clientB.Subscribe()
 	defer cancelB()
 
@@ -385,9 +384,9 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 		t.Fatalf("outgoing turn: %v", err)
 	}
 
-	prepared, err := clientB.PrepareRestore(seedID)
+	prepared, err := clientB.AttachSession(seedID)
 	if err != nil {
-		t.Fatalf("prepare_restore: %v", err)
+		t.Fatalf("sessions_attach: %v", err)
 	}
 	// A concurrent poller makes the swap window observable: if the hub ever
 	// persists the outgoing conversation into the restored row — even
@@ -444,75 +443,49 @@ func TestHubRestoreCommitRowMatchesBaseline(t *testing.T) {
 	if !sawBaselineSeed || sawOutgoing {
 		t.Fatalf("restored row items = %#v, want the baseline conversation without the outgoing one", rowSnapshot.Items)
 	}
-	if err := liveAgent.Exit(); err != nil {
-		t.Fatalf("hub B agent exit: %v", err)
-	}
 }
 
-// TestRepeatColdAttachReusesHandoff pins the Phase 5 F7 idempotence: a
-// connection that repeats prepare_restore on a session whose handoff it
-// already holds gets the same attach id and baseline, and the runtime holds
-// exactly one pending handoff — never a stack. After the handoff resolves, a
-// fresh prepare mints a fresh one.
-func TestRepeatColdAttachReusesHandoff(t *testing.T) {
-	server := streamingMockServer(t, "repeat handoff answer")
+// TestColdAttachRejectAndReattach verifies that rejecting a cold-attach
+// restore handoff releases its lease and allows a fresh sessions_attach +
+// restore_commit to succeed cleanly.
+func TestColdAttachRejectAndReattach(t *testing.T) {
+	server := streamingMockServer(t, "reattach answer")
 	defer server.Close()
 	database := openTestDatabase(t)
 	directory := testSessionDirectory(t)
-	seeded := createConversationRow(t, database, directory, "repeat handoff row")
+	seeded := createConversationRow(t, database, directory, "reattach handoff row")
 
 	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	client := dialRawHub(t, h)
-	decodePrepare := func(frame rawWireFrame) wire.PrepareRestoreResult {
-		var result wire.PrepareRestoreResult
-		if err := json.Unmarshal(frame.Result, &result); err != nil {
-			t.Fatalf("decode prepare_restore result: %v", err)
-		}
-		return result
+	first := decodeAttachResult(t, mustRPC(t, client, "rc-attach-1", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: seeded.ID}))
+	if first.AttachID == "" || first.Session == nil || first.Session.ID != seeded.ID {
+		t.Fatalf("first cold attach = %+v, want attach id and session %s", first, seeded.ID)
 	}
-
-	first := decodePrepare(mustRPC(t, client, "rc-prepare-1", wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: seeded.ID}))
-	second := decodePrepare(mustRPC(t, client, "rc-prepare-2", wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: seeded.ID}))
-	if first.AttachID == "" {
-		t.Fatal("first prepare_restore carried no attach id")
+	runtime := h.sup.runtimeFor(seeded.ID)
+	if runtime == nil {
+		t.Fatal("missing runtime for cold-attached session")
 	}
-	if second.AttachID != first.AttachID {
-		t.Fatalf("repeat prepare_restore minted attach %q, want the pending %q reused", second.AttachID, first.AttachID)
-	}
-	if second.Session.ID != seeded.ID || first.Session.ID != seeded.ID {
-		t.Fatalf("prepare results carry sessions %q and %q, want the seeded %s", first.Session.ID, second.Session.ID, seeded.ID)
-	}
-	if second.TotalItems != first.TotalItems || second.AttachID != first.AttachID {
-		t.Fatalf("reused handoff baseline = %+v, want the first prepare's %+v", second, first)
-	}
-
-	runtime := h.defaultRuntime()
 	if ids := runtime.pendingRestoreIDs(); len(ids) != 1 {
-		t.Fatalf("pending handoffs = %v, want exactly one for the repeated prepare", ids)
+		t.Fatalf("pending handoffs = %v, want exactly one", ids)
 	}
 
-	// Resolving the handoff releases it: a later prepare for the same
-	// session is a fresh handoff, never the stale attach id.
+	// Resolving the handoff releases it: a later attach for the same session
+	// mints a fresh handoff, never the stale attach id.
 	mustRPC(t, client, "rc-reject-1", wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: first.AttachID})
 	if ids := runtime.pendingRestoreIDs(); len(ids) != 0 {
 		t.Fatalf("pending handoffs after reject = %v, want none", ids)
 	}
-	fresh := decodePrepare(mustRPC(t, client, "rc-prepare-3", wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: seeded.ID}))
-	if fresh.AttachID == first.AttachID {
-		t.Fatalf("prepare after reject reused the resolved attach id %q, want a fresh handoff", fresh.AttachID)
+	fresh := decodeAttachResult(t, mustRPC(t, client, "rc-attach-2", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: seeded.ID}))
+	if fresh.AttachID == "" || fresh.AttachID == first.AttachID {
+		t.Fatalf("attach after reject = %+v, want a fresh handoff distinct from %q", fresh, first.AttachID)
 	}
 	if ids := runtime.pendingRestoreIDs(); len(ids) != 1 {
-		t.Fatalf("pending handoffs after the fresh prepare = %v, want exactly one", ids)
+		t.Fatalf("pending handoffs after fresh attach = %v, want exactly one", ids)
 	}
 	if frame := rpcRoundTrip(t, client, "rc-commit-2", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: fresh.AttachID}); frame.Error != "" {
 		t.Fatalf("restore_commit on the fresh handoff: %s", frame.Error)
@@ -520,7 +493,7 @@ func TestRepeatColdAttachReusesHandoff(t *testing.T) {
 	if ids := runtime.pendingRestoreIDs(); len(ids) != 0 {
 		t.Fatalf("pending handoffs after commit = %v, want none", ids)
 	}
-	if sessionID := h.SessionID(); sessionID != seeded.ID {
-		t.Fatalf("default runtime coordinator after commit = %s, want the restored %s", sessionID, seeded.ID)
+	if runtime.SessionID() != seeded.ID || runtime.currentState() != RuntimeStateLive {
+		t.Fatalf("runtime after commit = (%s, %s), want (%s, live)", runtime.SessionID(), runtime.currentState(), seeded.ID)
 	}
 }

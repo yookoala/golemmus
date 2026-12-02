@@ -1378,6 +1378,9 @@ func TestSocketHubServesRemoteClient(t *testing.T) {
 	if err := client.Authenticate("bootstrap-token"); err != nil {
 		t.Fatalf("authenticate: %v", err)
 	}
+	if _, err := client.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach session: %v", err)
+	}
 	events, cancelEvents := client.Subscribe()
 	defer cancelEvents()
 	if err := client.Send(&agent.Request{Content: "hello hub bootstrap", TurnID: "turn-bootstrap"}); err != nil {
@@ -1398,7 +1401,7 @@ func TestSocketHubServesRemoteClient(t *testing.T) {
 			t.Fatal("timed out waiting for hub turn completion")
 		}
 	}
-	sessionID := h.SessionID()
+	sessionID := runtime.SessionID()
 	if sessionID == "" {
 		t.Fatal("hub did not create the session row on first send")
 	}
@@ -1611,6 +1614,9 @@ func TestPrivateHubAutostartLifecycle(t *testing.T) {
 		t.Fatalf("token file state = %v, want none: the autostart token is ephemeral", err)
 	}
 
+	if _, err := transport.client.CreateSession(directory); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
 	events, cancelEvents := transport.client.Subscribe()
 	defer cancelEvents()
 	if err := transport.client.Send(&agent.Request{Content: "autostart prompt", TurnID: "turn-autostart"}); err != nil {
@@ -1815,8 +1821,12 @@ func TestResumeOverSocketPicksNewestAvailable(t *testing.T) {
 	if !available || summary.ID != older.ID {
 		t.Fatalf("newest available = %+v available=%v, want the older row %q (newest %q is outsider-leased)", summary, available, older.ID, newest.ID)
 	}
-	if _, err := client.PrepareRestoreAndCommit(summary.ID); err != nil {
-		t.Fatalf("restore handshake: %v", err)
+	attach, err := client.AttachSession(summary.ID)
+	if err != nil {
+		t.Fatalf("attach session: %v", err)
+	}
+	if _, err := client.RestoreCommit(attach.AttachID); err != nil {
+		t.Fatalf("restore commit: %v", err)
 	}
 	tail, err := client.TranscriptTail(50, "")
 	if err != nil {
@@ -1937,6 +1947,13 @@ func TestTwoSocketClientsShareHubEvents(t *testing.T) {
 	}
 	defer clientB.Close()
 
+	if _, err := clientA.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach client A: %v", err)
+	}
+	if _, err := clientB.ViewSession(runtime.SessionID()); err != nil {
+		t.Fatalf("view client B: %v", err)
+	}
+
 	eventsA, cancelA := clientA.Subscribe()
 	defer cancelA()
 	eventsB, cancelB := clientB.Subscribe()
@@ -1976,6 +1993,17 @@ func TestTwoSocketClientsShareHubEvents(t *testing.T) {
 	awaitTurnEnd(eventsA, "fan-a")
 	drainQuiet(eventsA)
 	drainQuiet(eventsB)
+
+	// Hand controller role from A to B; A stays attached as viewer and streams B's turn.
+	if err := clientA.DetachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("detach A: %v", err)
+	}
+	if _, err := clientA.ViewSession(runtime.SessionID()); err != nil {
+		t.Fatalf("view A: %v", err)
+	}
+	if _, err := clientB.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach B: %v", err)
+	}
 
 	if err := clientB.Send(&agent.Request{Content: "fanout from B", TurnID: "fan-b"}); err != nil {
 		t.Fatalf("send B: %v", err)
@@ -2194,6 +2222,9 @@ func TestSharedHubClientCloseKeepsDaemonAlive(t *testing.T) {
 	if transport.child != nil {
 		t.Fatal("--hub transport spawned a hub child")
 	}
+	if _, err := transport.client.CreateSession(directory); err != nil {
+		t.Fatalf("shared-hub create session: %v", err)
+	}
 	events, cancelEvents := transport.client.Subscribe()
 	defer cancelEvents()
 	if err := transport.client.Send(&agent.Request{Content: "shared close prompt", TurnID: "shared-close-turn"}); err != nil {
@@ -2250,7 +2281,10 @@ func TestSharedHubClientCloseKeepsDaemonAlive(t *testing.T) {
 		t.Fatalf("session lease after the client close = %+v, want the hub lease renewed through the detach grace", reloaded)
 	}
 
-	// The next client continues the very same session.
+	// The next client re-attaches and continues the very same session.
+	if _, err := second.client.AttachSession(row.ID); err != nil {
+		t.Fatalf("re-attach shared session: %v", err)
+	}
 	secondEvents, cancelSecond := second.client.Subscribe()
 	defer cancelSecond()
 	if err := second.client.Send(&agent.Request{Content: "shared close continuation", TurnID: "shared-close-turn-2"}); err != nil {
@@ -2321,11 +2355,18 @@ func TestResumeOverHubCarriesAgentFlags(t *testing.T) {
 			switch request.Method {
 			case wire.MethodSessionsNewestAvailable:
 				result = wire.NewestAvailableResult{Session: resumedRow, Available: true}
-			case wire.MethodPrepareRestore:
+			case wire.MethodSessionsAttach:
 				framesMu.Lock()
 				prepareParams = append(json.RawMessage(nil), request.Params...)
 				framesMu.Unlock()
-				result = wire.PrepareRestoreResult{AttachID: "flags-attach", Session: resumedRow, Window: wire.Window{}}
+				emptyWin := wire.Window{}
+				result = wire.SessionsAttachResult{
+					SessionID: resumedRow.ID,
+					Role:      "controller",
+					AttachID:  "flags-attach",
+					Session:   &resumedRow,
+					Window:    &emptyWin,
+				}
 			case wire.MethodRestoreCommit:
 				result = wire.PrepareRestoreResult{AttachID: "flags-attach", Session: resumedRow, Window: wire.Window{}}
 			default:
@@ -2350,20 +2391,17 @@ func TestResumeOverHubCarriesAgentFlags(t *testing.T) {
 	captured := append(json.RawMessage(nil), prepareParams...)
 	framesMu.Unlock()
 	if len(captured) == 0 {
-		t.Fatal("the resume flow sent no prepare_restore frame")
+		t.Fatal("the resume flow sent no sessions_attach frame")
 	}
-	var prepared wire.PrepareRestoreParams
-	if err := json.Unmarshal(captured, &prepared); err != nil {
-		t.Fatalf("decode captured prepare_restore params: %v", err)
+	var attached wire.SessionsAttachParams
+	if err := json.Unmarshal(captured, &attached); err != nil {
+		t.Fatalf("decode captured sessions_attach params: %v", err)
 	}
-	if prepared.ID != resumedRow.ID {
-		t.Fatalf("prepare_restore session = %q, want %q", prepared.ID, resumedRow.ID)
+	if attached.SessionID != resumedRow.ID {
+		t.Fatalf("sessions_attach session = %q, want %q", attached.SessionID, resumedRow.ID)
 	}
-	if prepared.AttachParams == nil {
-		t.Fatalf("prepare_restore params = %s, want the client's attach params", captured)
-	}
-	if prepared.AttachParams.SystemPrompt != "resume flags prompt" || prepared.AttachParams.AgentProfile != "flags-agent" {
-		t.Fatalf("prepare_restore attach params = %+v, want the --system-prompt/--agent configuration", prepared.AttachParams)
+	if attached.SystemPrompt != "resume flags prompt" || attached.AgentProfile != "flags-agent" {
+		t.Fatalf("sessions_attach attach params = %+v, want the --system-prompt/--agent configuration", attached.AttachParams)
 	}
 	clientSide.Close()
 	<-responderDone

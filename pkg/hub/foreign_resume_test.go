@@ -68,14 +68,11 @@ func TestSessionsForeignResumeRoutesToAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	client := dialRawHub(t, h)
+	createdA := decodeAttachResult(t, mustRPC(t, client, "fr-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dirA}))
+	runtimeA := h.sup.runtimeFor(createdA.SessionID)
 	mustRPC(t, client, "fr-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
 
 	// The default runtime lives in dirA; the all-directories view makes the
@@ -128,8 +125,8 @@ func TestSessionsForeignResumeRoutesToAttach(t *testing.T) {
 		t.Fatalf("attach result = %+v, want the cold restore handshake on row %s", attached, rowB.ID)
 	}
 	runtimeB := h.sup.runtimeFor(rowB.ID)
-	if runtimeB == nil || runtimeB == h.defaultRuntime() {
-		t.Fatalf("attached runtime = %v, want a runtime distinct from the dirA default", runtimeB)
+	if runtimeB == nil || runtimeB == runtimeA {
+		t.Fatalf("attached runtime = %v, want a runtime distinct from the dirA runtime", runtimeB)
 	}
 	if runtimeB.Directory != dirB {
 		t.Fatalf("attached runtime directory = %q, want %q", runtimeB.Directory, dirB)
@@ -141,14 +138,14 @@ func TestSessionsForeignResumeRoutesToAttach(t *testing.T) {
 	mustRPC(t, client, "fr-watch", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0, SessionID: rowB.ID})
 
 	// The turn after the attach runs on the attached (foreign) runtime and
-	// persists on its row, not on the default runtime's directory.
+	// persists on its row, not on the dirA runtime's directory.
 	mustRPC(t, client, "fr-turn", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "foreign resumed turn", TurnID: "fr-turn-1"},
 	})
 	waitForEventFrame(t, client, 15*time.Second, "the resumed foreign turn completion", func(frame wire.EventFrame) bool {
 		return frame.Kind == agent.EventKindTurn && frame.TurnID == "fr-turn-1" && frame.End
 	})
-	if runtime := h.sup.runtimeFor(rowB.ID); runtime == nil || runtime == h.defaultRuntime() {
+	if runtime := h.sup.runtimeFor(rowB.ID); runtime == nil || runtime == runtimeA {
 		t.Fatalf("runtime after the resumed turn = %v, want the foreign runtime", runtime)
 	}
 	rows, err := database.ListConversationSessions(dirB)
@@ -191,12 +188,7 @@ func TestSessionsForeignResumeSecondControllerBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	first := dialRawHub(t, h)
 	attached := decodeAttachResult(t, mustRPC(t, first, "busy-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rowB.ID}))

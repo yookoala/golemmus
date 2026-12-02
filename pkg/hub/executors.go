@@ -273,12 +273,9 @@ func (s *supervisor) controllerIs(runtime *Runtime, c *conn) bool {
 	return runtime.controller == c
 }
 
-// Pending executor credentials: executors_connect and executors_create key
-// their credentials by the target runtime's conversation row id — the hub
-// port of the TUI's m.Session.ID() keying (executor_flow.go), so cascade
-// cleanup and cross-rebuild credential reuse keep working. A runtime without
-// a row yet (a fresh default before its first send) holds the credential
-// pending, and ensureCoordinator keys it under the row the moment it exists.
+// Executor credentials: executors_connect and executors_create key their
+// credentials by the target runtime's conversation row id, so cascade cleanup
+// and cross-rebuild credential reuse keep working.
 
 func (rt *Runtime) logExecutorCredential(action, profileID string, err error) {
 	if err == nil || rt.hub == nil || rt.hub.sup == nil {
@@ -288,109 +285,76 @@ func (rt *Runtime) logExecutorCredential(action, profileID string, err error) {
 		"error", err, "executor_profile_id", profileID)
 }
 
-// lookupExecutorCredential reports the stored (or pending) remote-session
-// credential pairing this runtime with one executor profile.
+// lookupExecutorCredential reports the stored remote-session credential
+// pairing this runtime with one executor profile.
 func (rt *Runtime) lookupExecutorCredential(profileID string) *db.ExecutorSessionCredential {
-	if profileID == "" {
+	if profileID == "" || rt.Database == nil {
 		return nil
 	}
-	if id := rt.SessionID(); id != "" && rt.Database != nil {
-		credential, err := rt.Database.GetExecutorSessionCredential(id, profileID)
-		if err != nil {
-			rt.logExecutorCredential("lookup", profileID, err)
-		} else if credential != nil {
-			return credential
-		}
-	}
-	rt.credsMu.Lock()
-	defer rt.credsMu.Unlock()
-	credential, ok := rt.pendingExecutorCreds[profileID]
-	if !ok {
+	id := rt.SessionID()
+	if id == "" {
 		return nil
 	}
-	return &credential
+	credential, err := rt.Database.GetExecutorSessionCredential(id, profileID)
+	if err != nil {
+		rt.logExecutorCredential("lookup", profileID, err)
+		return nil
+	}
+	return credential
 }
 
-// storeExecutorCredential persists one credential under this runtime's row
-// id, or holds it pending until the row exists.
+// storeExecutorCredential persists one credential under this runtime's row id.
 func (rt *Runtime) storeExecutorCredential(credential db.ExecutorSessionCredential) {
-	if credential.ExecutorProfileID == "" {
+	if credential.ExecutorProfileID == "" || rt.Database == nil {
 		return
 	}
-	if id := rt.SessionID(); id != "" && rt.Database != nil {
-		credential.LocalSessionKey = id
-		rt.logExecutorCredential("save", credential.ExecutorProfileID, rt.Database.SaveExecutorSessionCredential(credential))
+	id := rt.SessionID()
+	if id == "" {
 		return
 	}
-	rt.credsMu.Lock()
-	defer rt.credsMu.Unlock()
-	if rt.pendingExecutorCreds == nil {
-		rt.pendingExecutorCreds = make(map[string]db.ExecutorSessionCredential)
-	}
-	credential.LocalSessionKey = ""
-	rt.pendingExecutorCreds[credential.ExecutorProfileID] = credential
+	credential.LocalSessionKey = id
+	rt.logExecutorCredential("save", credential.ExecutorProfileID, rt.Database.SaveExecutorSessionCredential(credential))
 }
 
-// deleteExecutorCredential drops this runtime's credential for one profile,
-// stored or pending.
+// deleteExecutorCredential drops this runtime's credential for one profile.
 func (rt *Runtime) deleteExecutorCredential(profileID string) {
-	if profileID == "" {
+	if profileID == "" || rt.Database == nil {
 		return
 	}
-	if id := rt.SessionID(); id != "" && rt.Database != nil {
+	if id := rt.SessionID(); id != "" {
 		rt.logExecutorCredential("delete", profileID, rt.Database.DeleteExecutorSessionCredential(id, profileID))
-	}
-	rt.credsMu.Lock()
-	defer rt.credsMu.Unlock()
-	delete(rt.pendingExecutorCreds, profileID)
-}
-
-// flushPendingExecutorCredentials persists this runtime's pending credentials
-// under a freshly created conversation row.
-func (rt *Runtime) flushPendingExecutorCredentials(sessionID string) {
-	rt.credsMu.Lock()
-	defer rt.credsMu.Unlock()
-	if sessionID == "" || rt.Database == nil || len(rt.pendingExecutorCreds) == 0 {
-		return
-	}
-	for profileID, credential := range rt.pendingExecutorCreds {
-		credential.LocalSessionKey = sessionID
-		rt.logExecutorCredential("flush", profileID, rt.Database.SaveExecutorSessionCredential(credential))
-		delete(rt.pendingExecutorCreds, profileID)
 	}
 }
 
 // executorTargetRuntime resolves the runtime an executor RPC operates on: an
 // explicit session id must name a live registered runtime, and an empty one
-// follows the connection (its explicit attachment or the hub default).
+// follows the connection's attached runtime.
 func (h *Hub) executorTargetRuntime(c *conn, sessionID string) (*Runtime, string) {
 	if sessionID != "" {
 		runtime := h.sup.runtimeFor(sessionID)
-		if runtime == nil || runtime.currentState() == RuntimeStateClosed {
+		if runtime == nil || runtime.isClosing() || runtime.currentState() == RuntimeStateClosed {
 			return nil, fmt.Sprintf("unknown session %q", sessionID)
 		}
 		return runtime, ""
 	}
 	runtime := c.attachedRuntime()
 	if runtime == nil {
-		return nil, "the hub has no default runtime"
+		return nil, "no attached session"
 	}
 	return runtime, ""
 }
 
-// connControlsRuntime reports whether a connection may drive one runtime:
-// its role on that runtime when attached, the implicit (Phase 3) control of
-// the hub default when attached to nothing, or an explicit controller claim
-// on a runtime it attached elsewhere.
+// connControlsRuntime reports whether a connection holds the controller role
+// on one runtime.
 func (h *Hub) connControlsRuntime(c *conn, runtime *Runtime) bool {
+	if runtime == nil || c == nil {
+		return false
+	}
 	c.runtimeMu.Lock()
 	attached, role := c.runtime, c.role
 	c.runtimeMu.Unlock()
-	if attached == runtime {
-		return role.isController()
-	}
-	if attached == nil {
-		return role.isController() && runtime == h.sup.peekDefaultRuntime()
+	if attached == runtime && role.isController() {
+		return true
 	}
 	return h.sup.controllerIs(runtime, c)
 }

@@ -42,12 +42,7 @@ func TestCrossDirectoryAttachAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	client := dialRawHub(t, h)
 	attached := decodeAttachResult(t, mustRPC(t, client, "cd-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rowB.ID}))
@@ -55,8 +50,8 @@ func TestCrossDirectoryAttachAndResume(t *testing.T) {
 		t.Fatalf("cross-directory attach result = %+v, want a restore handoff over row %s", attached, rowB.ID)
 	}
 	runtimeB := h.sup.runtimeFor(rowB.ID)
-	if runtimeB == nil || runtimeB == h.defaultRuntime() {
-		t.Fatalf("attached runtime = %v, want a second runtime for the row's directory", runtimeB)
+	if runtimeB == nil {
+		t.Fatalf("attached runtime = nil, want a runtime for the row's directory")
 	}
 	if runtimeB.Directory != dirB {
 		t.Fatalf("attached runtime directory = %q, want %q", runtimeB.Directory, dirB)
@@ -100,10 +95,7 @@ func TestCrossDirectoryAttachAndResume(t *testing.T) {
 		t.Fatalf("persisted row directory = %q, want %q", row.Directory, dirB)
 	}
 	if rowsA, listErr := database.ListConversationSessions(dirA); listErr != nil || len(rowsA) != 0 {
-		t.Fatalf("hub directory rows = %v (%v), want the default runtime untouched", rowsA, listErr)
-	}
-	if sessionID := h.SessionID(); sessionID != "" {
-		t.Fatalf("default runtime coordinator = %s, want the hub directory to gain no session", sessionID)
+		t.Fatalf("hub directory rows = %v (%v), want dirA untouched", rowsA, listErr)
 	}
 
 	// transcript_tail on the connection now pages the attached transcript.
@@ -130,12 +122,7 @@ func TestTranscriptTailClosedSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	client := dialRawHub(t, h)
 	attached := decodeAttachResult(t, mustRPC(t, client, "ct-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
@@ -218,12 +205,7 @@ func TestResumeAfterGraceNoLeaseSkip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	client := dialRawHub(t, h)
 	attached := decodeAttachResult(t, mustRPC(t, client, "rr-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))

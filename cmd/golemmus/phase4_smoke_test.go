@@ -294,13 +294,14 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	// Leg (a): the controller runs a long mock turn; a second client joins as
 	// viewer mid-turn, streams the same turn, and is gated out of sending.
 	controller := dialSmokeClient(t, transport)
+	if _, err := controller.CreateSession(directoryA); err != nil {
+		t.Fatalf("sessions_create: %v", err)
+	}
 	controllerEvents, cancelControllerEvents := controller.Subscribe()
 	defer cancelControllerEvents()
 	turnA := startSmokeTurn(t, controller, "controller turn alpha")
 
 	viewer := dialSmokeClient(t, transport)
-	viewerEvents, cancelViewerEvents := viewer.Subscribe()
-	defer cancelViewerEvents()
 	liveRow := firstLiveSmokeRow(t, viewer)
 	viewAttach, err := viewer.ViewSession(liveRow.ID)
 	if err != nil {
@@ -309,6 +310,8 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	if viewAttach.Role != "viewer" || viewAttach.AttachID != "" {
 		t.Fatalf("viewer attach = %+v, want a live viewer role with no handoff", viewAttach)
 	}
+	viewerEvents, cancelViewerEvents := viewer.Subscribe()
+	defer cancelViewerEvents()
 	awaitSmokeTurnEnd(t, viewerEvents, turnA)
 
 	sendErr := viewer.Send(&agent.Request{Content: "viewer send", TurnID: "p4-viewer-send"})
@@ -331,8 +334,6 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	}
 
 	rejoin := dialSmokeClient(t, transport)
-	rejoinEvents, cancelRejoinEvents := rejoin.Subscribe()
-	defer cancelRejoinEvents()
 	rejoinAttach, err := rejoin.AttachSession(liveRow.ID)
 	if err != nil {
 		t.Fatalf("window re-attach: %v", err)
@@ -340,6 +341,8 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	if rejoinAttach.AttachID != "" || rejoinAttach.Role != "controller" {
 		t.Fatalf("re-attach = %+v, want a live controller join without a handoff", rejoinAttach)
 	}
+	rejoinEvents, cancelRejoinEvents := rejoin.Subscribe()
+	defer cancelRejoinEvents()
 	if row := smokeSessionRow(t, rejoin, liveRow.ID); row.State != "live" {
 		t.Fatalf("session state after re-attach = %q, want live", row.State)
 	}
@@ -369,8 +372,6 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	// Leg (c): the foreign-directory row shows up under its own directory,
 	// attaches through the restore handshake, and runs bound to that row.
 	cross := dialSmokeClient(t, transport)
-	crossEvents, cancelCrossEvents := cross.Subscribe()
-	defer cancelCrossEvents()
 	foreignList, err := cross.SessionsList(directoryB)
 	if err != nil {
 		t.Fatalf("sessions_list %s: %v", directoryB, err)
@@ -394,6 +395,8 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	if _, err := cross.CommitHubRestore(coldAttach.AttachID); err != nil {
 		t.Fatalf("restore commit: %v", err)
 	}
+	crossEvents, cancelCrossEvents := cross.Subscribe()
+	defer cancelCrossEvents()
 	// Re-point the event stream at the attached session's journal, the way
 	// the TUI's browser flow does after a cold attach.
 	if err := cross.WatchSession(coldAttach); err != nil {

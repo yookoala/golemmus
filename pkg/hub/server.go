@@ -409,9 +409,6 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 		"idle_timeout", opts.IdleTimeout.String())
 	serveErr := d.ServeListener(ctx, ln)
 	d.Close()
-	if exitErr := h.sup.exitRuntimes(); exitErr != nil {
-		logger.Error("hub session exit", "error", exitErr)
-	}
 	return serveErr
 }
 

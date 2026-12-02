@@ -22,7 +22,6 @@ const (
 	MethodSessionsScopeCycle      = "sessions_scope_cycle"
 	MethodSessionsScopeSet        = "sessions_scope_set"
 	MethodBackgroundSubagents     = "background_subagents"
-	MethodPrepareRestore          = "prepare_restore"
 	MethodRestoreCommit           = "restore_commit"
 	MethodRestoreReject           = "restore_reject"
 	MethodTranscriptTail          = "transcript_tail"
@@ -35,6 +34,7 @@ const (
 	MethodSessionsNewestAvailable = "sessions_newest_available"
 	MethodSessionsList            = "sessions_list"
 	MethodSessionsDirectories     = "sessions_directories"
+	MethodSessionsCreate          = "sessions_create"
 	MethodSessionsAttach          = "sessions_attach"
 	MethodSessionsView            = "sessions_view"
 	MethodSessionsDetach          = "sessions_detach"
@@ -304,16 +304,6 @@ type BackgroundSubagentsResult struct {
 	Active bool `json:"active"`
 }
 
-// PrepareRestoreParams names the conversation session to restore. AttachParams
-// are the agent configuration the requesting client wants the hub's default
-// runtime built with when this restore is what makes the hub construct it
-// (nil: today's stock configuration). A live default runtime keeps the agent
-// configuration it was built with.
-type PrepareRestoreParams struct {
-	ID           string        `json:"id"`
-	AttachParams *AttachParams `json:"attach_params,omitempty"`
-}
-
 // Window is a transcript page: items in canonical snapshot order, plus
 // exactly the turns and generations those items reference. It rebuilds into
 // a valid transcript.Snapshot on its own (see SnapshotFromWindow), so a
@@ -453,6 +443,14 @@ type SessionRuntimeInfo struct {
 	SessionSummary
 	Live  bool   `json:"live"`
 	State string `json:"state"`
+}
+
+// SessionsCreateParams requests a new conversation session bound to
+// Directory (or the hub's default work directory when empty) with the given
+// session-scoped AttachParams.
+type SessionsCreateParams struct {
+	Directory string `json:"directory,omitempty"`
+	AttachParams
 }
 
 // SessionsAttachParams names the conversation session to attach as controller

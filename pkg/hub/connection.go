@@ -49,17 +49,11 @@ type conn struct {
 	writerDone chan struct{}
 
 	// runtime is the session runtime this connection is attached to: its
-	// journal is the event stream, its agent the target of send/terminate. A
-	// connection that never attached a session follows the hub's default
-	// runtime, which is the Phase 3 single-session behavior. claim is the
-	// runtime this connection holds an explicit controller claim on through
-	// sessions_attach, and role is its role on the attached runtime: an
-	// attached connection with no explicit claim is the implicit controller
-	// (the Phase 3 behavior), sessions_view makes it a viewer, and a detached
-	// connection holds roleNone.
+	// journal is the event stream, its agent the target of send/terminate.
+	// New connections start unattached with roleNone until they call
+	// sessions_create, sessions_attach, or sessions_view.
 	runtimeMu sync.Mutex
 	runtime   *Runtime
-	claim     *Runtime
 	role      sessionRole
 
 	// attachMu serializes an attach replay against live fan-out: handleSubscribe
@@ -79,14 +73,13 @@ type conn struct {
 	closedOnce       sync.Once
 	flushOnce        sync.Once
 	cancelMu         sync.Mutex
-	cancels          []func()
 	subscribeCancels []func()
 }
 
 // newConn starts the connection's writer goroutine. The writer owns all
 // stream writes; everything else hands it frames through the queue. The
-// connection starts unattached: following the hub's default runtime is
-// resolved dynamically, so connecting never constructs the default runtime.
+// connection starts unattached with roleNone until it explicitly creates,
+// attaches, or views a session.
 func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 	c := &conn{
 		hub:        h,
@@ -94,46 +87,29 @@ func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 		queue:      make(chan outboundFrame, MaxConnectionQueue),
 		flush:      make(chan struct{}),
 		writerDone: make(chan struct{}),
+		role:       roleNone,
 	}
 	go c.serveWriter()
 	return c
 }
 
-// attachedRuntime reports the runtime this connection drives and streams from.
+// attachedRuntime reports the runtime this connection is attached to, or nil
+// when unattached.
 func (c *conn) attachedRuntime() *Runtime {
-	c.runtimeMu.Lock()
-	defer c.runtimeMu.Unlock()
-	if c.runtime != nil {
-		return c.runtime
-	}
-	return c.hub.defaultRuntime()
-}
-
-// ownedRuntime reports the runtime this connection attached explicitly —
-// without the default-runtime fallback, so it never triggers a lazy build.
-func (c *conn) ownedRuntime() *Runtime {
 	c.runtimeMu.Lock()
 	defer c.runtimeMu.Unlock()
 	return c.runtime
 }
 
-// attachesTo reports whether the connection follows the given runtime, either
-// by explicit attachment or as an unattached connection following the hub's
-// default runtime. Unlike attachedRuntime it never constructs the default
-// runtime: counting, notification, and connection-release paths must not build
-// one just to observe it.
+// attachesTo reports whether the connection is attached to the given runtime.
 func (c *conn) attachesTo(runtime *Runtime) bool {
-	attached := c.ownedRuntime()
-	if attached == nil {
-		attached = c.hub.sup.peekDefaultRuntime()
-	}
+	attached := c.attachedRuntime()
 	return attached != nil && attached == runtime
 }
 
-// currentRole reports this connection's role on its attached runtime: unset is
-// the implicit controller (Phase 3 parity), sessions_attach records the
-// explicit controller claim, sessions_view the read-only viewer, and a detach
-// leaves the connection with no role on that runtime.
+// currentRole reports this connection's role on its attached runtime:
+// roleNone before attach or after detach, roleController after
+// sessions_create or sessions_attach, and roleViewer after sessions_view.
 func (c *conn) currentRole() sessionRole {
 	c.runtimeMu.Lock()
 	defer c.runtimeMu.Unlock()
@@ -424,15 +400,8 @@ func (c *conn) notify(method string, params any) {
 	c.enqueue(outboundFrame{notification: &notification})
 }
 
-func (c *conn) addCancel(cancel func()) {
-	c.cancelMu.Lock()
-	c.cancels = append(c.cancels, cancel)
-	c.cancelMu.Unlock()
-}
-
 // replaceSubscribeCancel detaches the connection's previous journal
-// subscription (a re-subscribe must not leave two live emit closures behind)
-// without tearing down the connection's other cancellers.
+// subscription (a re-subscribe must not leave two live emit closures behind).
 func (c *conn) replaceSubscribeCancel(cancel func()) {
 	c.cancelMu.Lock()
 	previous := c.subscribeCancels
@@ -446,8 +415,7 @@ func (c *conn) replaceSubscribeCancel(cancel func()) {
 func (c *conn) closeSubscriptions() {
 	c.closedOnce.Do(func() {
 		c.cancelMu.Lock()
-		cancels := append(c.cancels, c.subscribeCancels...)
-		c.cancels = nil
+		cancels := c.subscribeCancels
 		c.subscribeCancels = nil
 		c.cancelMu.Unlock()
 		for _, cancel := range cancels {

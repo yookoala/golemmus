@@ -78,6 +78,9 @@ func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
 	}
 
 	client := connectHub(t, h)
+	if _, err := client.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
 	events, cancel := client.Subscribe()
 	defer cancel()
 	if err := client.Send(&agent.Request{Content: "persist this", TurnID: "turn-persist"}); err != nil {
@@ -86,7 +89,7 @@ func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("turn: %v", err)
 	}
-	sessionID := h.SessionID()
+	sessionID := runtime.SessionID()
 	if sessionID == "" {
 		t.Fatal("hub coordinator did not create a conversation session")
 	}
@@ -163,6 +166,9 @@ func TestHubCoordinatorSingleOwner(t *testing.T) {
 		t.Fatalf("hub new: %v", err)
 	}
 	client := connectHub(t, h)
+	if _, err := client.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
 	events, cancel := client.Subscribe()
 	defer cancel()
 	if err := client.Send(&agent.Request{Content: "own this", TurnID: "turn-owner"}); err != nil {
@@ -172,7 +178,7 @@ func TestHubCoordinatorSingleOwner(t *testing.T) {
 		t.Fatalf("turn: %v", err)
 	}
 	client.Close()
-	sessionID := h.SessionID()
+	sessionID := runtime.SessionID()
 	if sessionID == "" {
 		t.Fatal("hub coordinator did not create a conversation session")
 	}
@@ -267,13 +273,13 @@ func TestHubCoordinatorSnapshotRaceDuringFirstSend(t *testing.T) {
 	close(events)
 	go runtime.record(events)
 
-	if err := runtime.ensureCoordinator(); err != nil {
+	if _, err := runtime.ensureCoordinator(); err != nil {
 		t.Fatalf("first-send coordinator: %v", err)
 	}
 	waitFor(t, "recorder to drain the command burst", func() bool {
 		return runtime.Journal.lastSeq() >= 200
 	})
-	sessionID := h.SessionID()
+	sessionID := runtime.SessionID()
 	h.Close()
 	if persistenceErr := h.PersistenceError(); persistenceErr != nil {
 		t.Fatalf("hub persistence error: %v", persistenceErr)
@@ -318,6 +324,9 @@ func TestHubSubagentCommandEventsNotPersisted(t *testing.T) {
 	}
 	client := connectHub(t, h)
 	defer client.Close()
+	if _, err := client.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
 	events, cancel := client.Subscribe()
 	defer cancel()
 	if err := client.Send(&agent.Request{Content: "parent prompt", TurnID: "turn-parity"}); err != nil {
@@ -326,7 +335,7 @@ func TestHubSubagentCommandEventsNotPersisted(t *testing.T) {
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("turn: %v", err)
 	}
-	sessionID := h.SessionID()
+	sessionID := runtime.SessionID()
 	if sessionID == "" {
 		t.Fatal("hub did not create a conversation session")
 	}
@@ -404,6 +413,9 @@ func TestHubLeaseRevocationSurfacesOwnershipLost(t *testing.T) {
 	}
 	client := connectHub(t, h)
 	defer client.Close()
+	if _, err := client.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
 	status := make(chan wire.SessionStatus, 16)
 	client.SetSessionStatusHandler(func(s wire.SessionStatus) { status <- s })
 	events, cancel := client.Subscribe()
@@ -415,7 +427,7 @@ func TestHubLeaseRevocationSurfacesOwnershipLost(t *testing.T) {
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("turn: %v", err)
 	}
-	sessionID := h.SessionID()
+	sessionID := runtime.SessionID()
 	if sessionID == "" {
 		t.Fatal("hub did not create a conversation session")
 	}

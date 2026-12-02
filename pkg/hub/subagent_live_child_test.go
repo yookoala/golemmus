@@ -101,6 +101,7 @@ func TestSubagentInspectLiveChildTranscript(t *testing.T) {
 	}
 
 	client := dialRawHub(t, h)
+	mustRPC(t, client, "live-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rt.SessionID()})
 	result := decodeSubagentInspect(t, mustRPC(t, client, "live-insp", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: childID}))
 	if result.SubagentID != childID {
 		t.Fatalf("inspect id = %q, want the live child %q", result.SubagentID, childID)

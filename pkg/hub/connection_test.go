@@ -186,11 +186,33 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	healthy.startReader()
 	stalled := newRawWireClient(stalledSide) // reader deliberately never started
 
+	if err := healthy.send(wire.Request{
+		ID:     "attach-healthy",
+		Method: wire.MethodSessionsAttach,
+		Params: mustJSON(wire.SessionsAttachParams{SessionID: rt.SessionID()}),
+	}); err != nil {
+		t.Fatalf("healthy attach: %v", err)
+	}
+	select {
+	case frame := <-healthy.frames:
+		if frame.ID != "attach-healthy" && frame.Method != wire.NotifySessionState {
+			t.Fatalf("unexpected healthy frame = %+v", frame)
+		}
+		if frame.Method == wire.NotifySessionState {
+			frame = <-healthy.frames
+		}
+		if frame.ID != "attach-healthy" || frame.Error != "" {
+			t.Fatalf("healthy attach response = %+v", frame)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("healthy client did not receive its attach response")
+	}
+
 	subscribe := func(id string) wire.Request {
 		return wire.Request{
 			ID:     id,
 			Method: wire.MethodEventsSubscribe,
-			Params: mustJSON(wire.EventsSubscribeParams{FromSeq: 0}),
+			Params: mustJSON(wire.EventsSubscribeParams{FromSeq: 0, SessionID: rt.SessionID()}),
 		}
 	}
 	if err := healthy.send(subscribe("sub-healthy")); err != nil {
@@ -199,14 +221,20 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	if err := stalled.send(subscribe("sub-stalled")); err != nil {
 		t.Fatalf("stalled subscribe: %v", err)
 	}
-	// The healthy client reads its attach response first.
-	select {
-	case frame := <-healthy.frames:
-		if frame.ID != "sub-healthy" || frame.Method != "" {
-			t.Fatalf("first healthy frame = %+v, want the attach response", frame)
+	// The healthy client reads its subscribe response first.
+	for {
+		select {
+		case frame := <-healthy.frames:
+			if frame.Method == wire.NotifySessionState {
+				continue
+			}
+			if frame.ID != "sub-healthy" || frame.Method != "" {
+				t.Fatalf("first healthy frame = %+v, want the subscribe response", frame)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("healthy client did not receive its subscribe response")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("healthy client did not receive its attach response")
+		break
 	}
 
 	// Stream at least 1000 events through the hub while the stalled client
