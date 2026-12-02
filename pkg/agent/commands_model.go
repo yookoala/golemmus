@@ -3,6 +3,8 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -223,15 +225,33 @@ func (mc *modelCommand) discoverModelsForCommand(request *Request) {
 		a.emitCommandEvent(request, CommandStatusFailed, "no_models", "no models are available")
 		return
 	}
-	state := modelSelectionState{Targets: make([]modelSelectionTarget, 0, len(models))}
-	options := make([]SelectionOption, 0, len(models))
-	for _, model := range models {
+	sorted := append([]ModelInfo(nil), models...)
+	sort.Slice(sorted, func(i, j int) bool {
+		leftProvider := modelProviderDisplayName(sorted[i])
+		rightProvider := modelProviderDisplayName(sorted[j])
+		if lp, rp := strings.ToLower(leftProvider), strings.ToLower(rightProvider); lp != rp {
+			return lp < rp
+		}
+		if leftProvider != rightProvider {
+			return leftProvider < rightProvider
+		}
+		if sorted[i].ProviderKey != sorted[j].ProviderKey {
+			return sorted[i].ProviderKey < sorted[j].ProviderKey
+		}
+		if lm, rm := strings.ToLower(sorted[i].ID), strings.ToLower(sorted[j].ID); lm != rm {
+			return lm < rm
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	state := modelSelectionState{Targets: make([]modelSelectionTarget, 0, len(sorted))}
+	options := make([]SelectionOption, 0, len(sorted))
+	for _, model := range sorted {
 		optionID := uuid.NewString()
 		state.Targets = append(state.Targets, modelSelectionTarget{OptionID: optionID, Model: model})
 		options = append(options, SelectionOption{
 			ID:          optionID,
 			Label:       model.ID,
-			Description: model.ProviderName,
+			Description: modelProviderDisplayName(model),
 			Selected:    model.IsActive,
 		})
 	}
@@ -263,6 +283,13 @@ func (mc *modelCommand) discoverModelsForCommand(request *Request) {
 			Cancellable:  true,
 		},
 	})
+}
+
+func modelProviderDisplayName(model ModelInfo) string {
+	if model.ProviderName != "" {
+		return model.ProviderName
+	}
+	return model.ProviderKey
 }
 
 func (mc *modelCommand) reserveModelSelectionOrder() uint64 {

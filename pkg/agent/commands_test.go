@@ -921,6 +921,58 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 	}
 }
 
+func TestModelCommandGroupsByProviderAndSortsByModelName(t *testing.T) {
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+
+	// Seed heavy usage for Zeta / z-model so usage counts would otherwise pull it first.
+	for range 5 {
+		if err := database.RecordChoice("model", "z-model", "zeta"); err != nil {
+			t.Fatalf("RecordChoice: %v", err)
+		}
+	}
+
+	appConfig := &config.Config{
+		DefaultProvider: "zeta",
+		Providers: map[string]provider.ProviderConfig{
+			"zeta":  {Name: "Zeta", Model: "z-model", Models: []string{"z-model", "a-model"}},
+			"alpha": {Name: "Alpha", Model: "beta-2", Models: []string{"beta-2", "Alpha-1", "alpha-2"}},
+			"bare":  {Name: "", Model: "m2", Models: []string{"m2", "m1"}},
+		},
+	}
+	a := NewAgent(WithAppConfig(appConfig), WithDB(database))
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+
+	a.handleUserCommand(&Request{ID: "sorted-models", Command: &UserCommand{Name: CommandModel}})
+	selectionEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == "sorted-models"
+	})
+
+	type pair struct {
+		label       string
+		description string
+	}
+	got := make([]pair, 0, len(selectionEvent.Selection.Options))
+	for _, option := range selectionEvent.Selection.Options {
+		got = append(got, pair{label: option.Label, description: option.Description})
+	}
+	want := []pair{
+		{label: "Alpha-1", description: "Alpha"},
+		{label: "alpha-2", description: "Alpha"},
+		{label: "beta-2", description: "Alpha"},
+		{label: "m1", description: "bare"},
+		{label: "m2", description: "bare"},
+		{label: "a-model", description: "Zeta"},
+		{label: "z-model", description: "Zeta"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("model options order = %+v, want %+v", got, want)
+	}
+}
+
 func TestAgentExitClosesEventSubscriptions(t *testing.T) {
 	a := NewAgent()
 	events, unsubscribe := a.Subscribe()
