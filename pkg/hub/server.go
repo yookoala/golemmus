@@ -19,6 +19,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor/ssh"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -308,7 +309,11 @@ type DaemonOptions struct {
 	// config file's providers the way the client path used to.
 	ProxyURL    string
 	ProxyAPIKey string
-	Logger      *slog.Logger
+	// ExecutorRunner overrides the daemon-side SSH runner used for remote
+	// executors (nil: the real ssh command runner). Smoke tests inject a
+	// fake runner so the executor flow needs no sshd.
+	ExecutorRunner ssh.Runner
+	Logger         *slog.Logger
 }
 
 // ServeDaemon wires the full daemon: persistence-bound runtime, agent from
@@ -380,12 +385,13 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 	}
 
 	sup := newSupervisor(supervisorConfig{
-		Context:     ctx,
-		AppConfig:   cfg,
-		DB:          database,
-		Logger:      logger,
-		WorkDir:     workDir,
-		DetachGrace: opts.DetachGrace,
+		Context:        ctx,
+		AppConfig:      cfg,
+		DB:             database,
+		Logger:         logger,
+		WorkDir:        workDir,
+		DetachGrace:    opts.DetachGrace,
+		ExecutorRunner: opts.ExecutorRunner,
 	})
 	h, err := sup.newHub()
 	if err != nil {
