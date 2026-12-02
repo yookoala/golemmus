@@ -1,0 +1,48 @@
+package tui
+
+import (
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// HubClient is the unified hub capability interface for the TUI, covering
+// session lifecycle/browsing/paging, remote executor RPCs, and subagent
+// snapshot inspection on top of AgentClient. Both *RemoteAgentClient (real hub)
+// and *SimAgentClient (simulation / mock mode) satisfy it.
+type HubClient interface {
+	AgentClient
+	SessionDirectory() string
+
+	// Session lifecycle, listing, and transcript paging
+	AttachSession(sessionID string) (wire.SessionsAttachResult, error)
+	ViewSession(sessionID string) (wire.SessionsAttachResult, error)
+	DetachSession(sessionID string) error
+	DeleteSession(sessionID string) error
+	WatchSession(attach wire.SessionsAttachResult) error
+	CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error)
+	TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error)
+	SessionsList(directory string) ([]component.SessionBrowserRow, error)
+	SessionsDirectories() ([]string, error)
+
+	// Executor RPCs
+	ExecutorsList() (wire.ExecutorsListResult, error)
+	ExecutorsConnect(profileID string) (wire.ExecutorsOpResult, error)
+	ExecutorsCreate(params wire.ExecutorsCreateParams) (wire.ExecutorsOpResult, error)
+	ExecutorsDelete(profileID string) error
+	ExecutorsDirs(params wire.ExecutorsDirsParams) (wire.ExecutorsDirsResult, error)
+	ExecutorSwitch(executorID string) (wire.ExecutorSwitchResult, error)
+
+	// Subagent inspection
+	SubagentsState(sessionID string) (wire.SubagentsStateResult, error)
+}
+
+var (
+	_ HubClient = (*RemoteAgentClient)(nil)
+	_ HubClient = (*SimAgentClient)(nil)
+)
+
+// hubClient resolves the unified HubClient capability from m.Agent.
+func (m *BasicStateModel) hubClient() (HubClient, bool) {
+	client, ok := m.Agent.(HubClient)
+	return client, ok
+}

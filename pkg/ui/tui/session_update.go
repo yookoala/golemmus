@@ -1,14 +1,12 @@
 package tui
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/google/uuid"
@@ -34,38 +32,8 @@ type sessionRuntime struct {
 	pendingInitialMessage    string
 	hasPendingInitialMessage bool
 	activityTickScheduled    bool
-	pendingTitleContent      string
-	pendingTitlePrompt       string
-	pendingTitleTurnID       string
-	pendingTitleConversation *component.ConversationModel
-	titleInFlight            bool
 	titleResolved            bool
 	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
-}
-
-type titleSummaryMsg struct {
-	title string
-	err   error
-}
-
-const titleSummaryTimeout = 30 * time.Second
-
-func summarizeSessionTitle(summarizer func(string) (string, error), prompt string) tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), titleSummaryTimeout)
-		defer cancel()
-		result := make(chan titleSummaryMsg, 1)
-		go func() {
-			title, err := summarizer(prompt)
-			result <- titleSummaryMsg{title: title, err: err}
-		}()
-		select {
-		case summary := <-result:
-			return summary
-		case <-ctx.Done():
-			return titleSummaryMsg{err: ctx.Err()}
-		}
-	}
 }
 
 type SessionUpdate struct {
@@ -238,50 +206,6 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		g.PromptHistoryVersion++
 		g.mergePromptHistory([]db.PromptHistory{msg.prompt})
-	case titleSummaryMsg:
-		effect.Handled = true
-		runtime := g.ensureRuntime()
-		if !runtime.titleInFlight {
-			return effect
-		}
-		content, prompt := runtime.pendingTitleContent, runtime.pendingTitlePrompt
-		turnID, conversation := runtime.pendingTitleTurnID, runtime.pendingTitleConversation
-		runtime.pendingTitleContent = ""
-		runtime.pendingTitlePrompt = ""
-		runtime.pendingTitleTurnID = ""
-		runtime.pendingTitleConversation = nil
-		runtime.titleInFlight = false
-		g.Receiving = false
-		g.CancelRequested = false
-		title := strings.TrimSpace(msg.title)
-		if msg.err != nil || title == "" {
-			if msg.err != nil {
-				slog.Warn("session title summary failed; using prompt fallback", "error", msg.err)
-			}
-			title = fallbackSessionTitle(prompt)
-		}
-		g.setSessionTitle(title)
-		if g.Conversation != conversation {
-			// A session restore can replace the conversation while title
-			// summarization is pending. Preserve the existing behavior by
-			// releasing the original prompt into the newly active conversation.
-			submission := g.submitPrompt(content, false)
-			effect.Command = submission.Command
-			effect.RefreshConversation = submission.Refresh
-			effect.ClearPromptDraft = submission.ClearPromptDraft
-			return effect
-		}
-
-		g.ActiveTurnID = turnID
-		g.Receiving = true
-		g.CancelRequested = false
-		g.TurnPhase = agent.TurnPhaseConnecting
-		g.clearSessionErrorIfRecoverable()
-		g.LatestToken = ""
-		effect.Command = sendAgentRequest(g.Agent, &agent.Request{Content: prompt, TurnID: turnID})
-		if data := g.dataClient(); data != nil {
-			effect.Command = tea.Batch(effect.Command, recordPrompt(data, content))
-		}
 	case tuiSettingsLoadMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -552,30 +476,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		g.Conversation.AppendError(err)
 		return promptSubmission{Attempted: true, Refresh: true}
 	}
-	if runtime.titleEligible && !runtime.titleResolved && !runtime.titleInFlight {
-		// Phase 5: a hub-backed session gets its title from the daemon
-		// (hub/summarizer.go, delivered through session summaries), so the
-		// client-side summarizer belongs to sim and local agents only. Naming
-		// a title here would otherwise spend a model call the hub also spends.
-		if summarizer := configuredTitleSummarizer(); summarizer != nil && !hubManagedAgent(g.Agent) {
-			runtime.pendingTitleContent = content
-			runtime.pendingTitlePrompt = parsed.Text
-			runtime.pendingTitleTurnID = turnID
-			runtime.pendingTitleConversation = g.Conversation
-			runtime.titleInFlight = true
-			if clearPromptDraft {
-				g.PromptDraft = ""
-			}
-			g.Receiving = true
-			g.CancelRequested = false
-			g.TurnPhase = agent.TurnPhaseConnecting
-			return promptSubmission{
-				Command:          summarizeSessionTitle(summarizer, parsed.Text),
-				Refresh:          true,
-				ClearPromptDraft: clearPromptDraft,
-				Attempted:        true,
-			}
-		}
+	if runtime.titleEligible && !runtime.titleResolved {
 		g.setSessionTitle(fallbackSessionTitle(parsed.Text))
 	}
 
