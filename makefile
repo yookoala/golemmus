@@ -3,6 +3,8 @@ BASE_TAG := $(shell git describe --tags --abbrev=0 2>/dev/null)
 VERSION_TAG := $(if $(EXACT_TAG),$(EXACT_TAG),$(if $(BASE_TAG),$(BASE_TAG)+,))
 COMMIT_HASH := $(shell git rev-parse --short HEAD 2>/dev/null)
 
+all: bin/golemmus bin/golemmus-hub
+
 bin/golemmus: bin
 	go build -ldflags "-X main.versionTag=$(VERSION_TAG) -X main.commitHash=$(COMMIT_HASH)" -o $@ -v ./cmd/golemmus
 
@@ -13,6 +15,6 @@ bin:
 	mkdir bin
 
 clean:
-	rm -Rf bin
+	rm -f bin/golemmus bin/golemmus-hub
 
-.PHONY: clean bin/golemmus bin/golemmus-hub
+.PHONY: clean all bin/golemmus bin/golemmus-hub
