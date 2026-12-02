@@ -23,10 +23,8 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/proxy"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -61,7 +59,6 @@ func main() {
 	rootCmd.SetContext(ctx)
 
 	rootCmd.AddCommand(newTUICommand())
-	rootCmd.AddCommand(newHubCommand())
 	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(newConfigCommand())
 	rootCmd.AddCommand(newSessionCommand())
@@ -578,7 +575,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 	}
 	warnHubPathIgnoredAgentFlags(os.Stderr, tuiHubAddress != "", proxyURL, proxyAPIKey)
 	l := slog.Default()
-	cfg, err := loadHubPathAppConfig(l)
+	cfg, err := loadAppConfig(l)
 	if err != nil {
 		l.Error("Failed to load configuration", "error", err)
 		fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
@@ -594,7 +591,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		}
 	}
 	tui.SetDefaultEnterKeyMode(enterKeyMode)
-	directory, err := canonicalWorkingDirectory()
+	directory, err := db.CanonicalDirectory(".")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
 		return
@@ -623,13 +620,6 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		attachParams.AgentProfile = strings.TrimSpace(agentName[0])
 	}
 	transport.client.SetAttachParams(attachParams)
-	tui.SetTitleSummarizer(nil)
-	if cfg != nil {
-		if providerConfig, ok := cfg.Providers[cfg.DefaultProvider]; ok {
-			tui.SetTitleSummarizer(agent.NewSessionTitleSummarizer(providerConfig, providerConfig.Model))
-		}
-	}
-	defer tui.SetTitleSummarizer(nil)
 	if resume {
 		if !resumeSessionOverHub(l, transport.client, directory) {
 			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
@@ -640,47 +630,6 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return
 	}
-}
-
-func applyStartupAgent(a *agent.Agent, workDir, name string) error {
-	if name == "" {
-		return nil
-	}
-	if name == "default" {
-		return a.ApplyAgentProfile(&agent.AgentProfile{Name: "default"})
-	}
-	for _, entry := range agent.DiscoverAgentProfiles(agent.DefaultAgentDirs(workDir)...) {
-		if entry.Name != name {
-			continue
-		}
-		if entry.Err != nil {
-			return entry.Err
-		}
-		return a.ApplyAgentProfile(entry.Profile)
-	}
-	return fmt.Errorf("agent profile %q not found", name)
-}
-
-// canonicalWorkingDirectory resolves the TUI's session directory scope
-// exactly like db.CanonicalDirectory without opening the database: the hub
-// owns the DB on this path, the client only needs the scoped directory name.
-func canonicalWorkingDirectory() (string, error) {
-	absolute, err := filepath.Abs(".")
-	if err != nil {
-		return "", fmt.Errorf("resolve absolute directory: %w", err)
-	}
-	canonical, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return "", fmt.Errorf("resolve directory symlinks: %w", err)
-	}
-	info, err := os.Stat(canonical)
-	if err != nil {
-		return "", fmt.Errorf("stat directory: %w", err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("directory %s is not a directory", canonical)
-	}
-	return canonical, nil
 }
 
 func setupDb(l *slog.Logger) (database *db.DB, err error) {
@@ -699,16 +648,9 @@ func golemmusDataDir() string {
 	return os.ExpandEnv("$HOME/.local/share/golemmus")
 }
 
+// loadAppConfig reads the local user config file without contacting any
+// provider proxy; the hub daemon owns provider-proxy configuration.
 func loadAppConfig(l *slog.Logger) (*config.Config, error) {
-	return loadAppConfigWithProxy(l, "", "")
-}
-
-// loadHubPathAppConfig reads the user config for the hub TUI path without the
-// proxy FetchConfig pass: the daemon owns provider-proxy wiring (forwarded
-// flags on autostart, --proxy-url on a shared daemon), so the client only
-// needs the file's local settings — and fetching the proxy client-side would
-// spend the very round trip the daemon now makes.
-func loadHubPathAppConfig(l *slog.Logger) (*config.Config, error) {
 	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
 	cfg, err := config.Load(configPath)
 	if os.IsNotExist(err) {
@@ -719,98 +661,6 @@ func loadHubPathAppConfig(l *slog.Logger) (*config.Config, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
-}
-
-func loadAppConfigWithProxy(l *slog.Logger, proxyURL, proxyAPIKey string) (*config.Config, error) {
-	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
-	cfg, err := config.Load(configPath)
-	if os.IsNotExist(err) {
-		l.Warn("Config file not found, falling back to environment variables", "path", configPath)
-		cfg = nil
-	} else if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
-	}
-	if proxyURL == "" {
-		proxyURL = os.Getenv("GOLEMMUS_PROXY_URL")
-	}
-	if proxyAPIKey == "" {
-		proxyAPIKey = os.Getenv("GOLEMMUS_PROXY_API_KEY")
-	}
-	if cfg != nil {
-		if proxyURL == "" {
-			proxyURL = cfg.ProxyURL
-		}
-		if proxyAPIKey == "" {
-			proxyAPIKey = cfg.APIKey
-		}
-	}
-	if proxyURL == "" {
-		return cfg, nil
-	}
-	proxyConfig, err := proxy.FetchConfig(context.Background(), nil, proxyURL, proxyAPIKey)
-	if err != nil {
-		return nil, fmt.Errorf("load config from provider proxy: %w", err)
-	}
-	if cfg == nil {
-		return proxyConfig, nil
-	}
-	proxyConfig.Database = cfg.Database
-	proxyConfig.Session = cfg.Session
-	return proxyConfig, nil
-}
-
-func setupAgent(firstMessage, directory string, database *db.DB, cfg *config.Config, l *slog.Logger) (*agent.Agent, string, error) {
-	// Gather agent environment:
-	// $HOME/.config/golemmus/skills
-	// $PWD/skills
-	skills, err := tool.DiscoverSkills(
-		os.ExpandEnv("$HOME/.agents/skills"),
-		os.ExpandEnv("$HOME/.config/golemmus/skills"),
-		"skills",
-	)
-	if err != nil {
-		return nil, firstMessage, fmt.Errorf("error listing skills: %w", err)
-	}
-
-	if cfg != nil {
-		// Load from yaml config
-		providerName := cfg.DefaultProvider
-		providerCfg, exists := cfg.Providers[providerName]
-		if !exists {
-			return nil, firstMessage, fmt.Errorf("provider %q not found in config", providerName)
-		}
-
-		if providerCfg.Type != "openai" {
-			if _, exists := provider.Index.Get(providerCfg.Type); !exists {
-				// We don't have a specific provider type registered for this, but maybe it's compatible
-				l.Warn("Non-openai provider types are not fully supported yet, using as openai", "type", providerCfg.Type)
-			}
-		}
-	}
-
-	ctx := context.Background()
-
-	opts := agent.OptionsFromConfig(agent.AgentConfig{
-		Context:          ctx,
-		ActorType:        agent.ActorTypeAgent,
-		AppConfig:        cfg,
-		Logger:           l,
-		Skills:           skills,
-		DB:               database,
-		SessionDirectory: directory,
-	})
-
-	// Create a new agent with the provided configuration and logger
-	a := agent.NewAgent(opts...)
-
-	// Load DB selection history logic
-	if database != nil {
-		lastSelection, _ := database.GetLastChoice("model")
-		if lastSelection != nil {
-			a.RestoreLastModel()
-		}
-	}
-	return a, firstMessage, nil
 }
 
 func formatTerminalPhase(event *agent.Event) string {

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/hub"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
@@ -32,9 +33,52 @@ const (
 	privateHubDetachGrace = hub.DefaultDetachGrace
 )
 
-// hubExecutablePath resolves the executable used to spawn private hub
-// children; tests override it with a freshly built main binary.
-var hubExecutablePath = os.Executable
+// hubBinaryPath resolves the golemmus-hub executable used to spawn private hub
+// children; tests override it with a freshly built golemmus-hub binary.
+var hubBinaryPath = resolveHubBinary
+
+// resolveHubBinary locates the golemmus-hub binary, checking for a sibling
+// executable next to the running golemmus binary first and falling back to
+// PATH via exec.LookPath.
+func resolveHubBinary() (string, error) {
+	return resolveHubBinaryWith(os.Executable, exec.LookPath)
+}
+
+func resolveHubBinaryWith(executable func() (string, error), lookPath func(string) (string, error)) (string, error) {
+	const name = "golemmus-hub"
+	if executable != nil {
+		if exe, err := executable(); err == nil && exe != "" {
+			candidates := []string{filepath.Join(filepath.Dir(exe), name)}
+			if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && resolved != "" {
+				resolvedCandidate := filepath.Join(filepath.Dir(resolved), name)
+				if resolvedCandidate != candidates[0] {
+					candidates = append(candidates, resolvedCandidate)
+				}
+			}
+			for _, candidate := range candidates {
+				if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+					return candidate, nil
+				}
+			}
+		}
+	}
+	if lookPath != nil {
+		if path, err := lookPath(name); err == nil && path != "" {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("could not find %s next to golemmus binary or on PATH; install %s alongside golemmus or add it to PATH", name, name)
+}
+
+// hubConfigSettings reads the hub section of the user config file; a missing
+// or unreadable config simply means "no configured values".
+func hubConfigSettings() (token, workDir string) {
+	cfg, err := config.Load(filepath.Join(os.ExpandEnv("$HOME"), ".config", "golemmus", "config.yaml"))
+	if err != nil || cfg == nil {
+		return "", ""
+	}
+	return cfg.Hub.Token, cfg.Hub.WorkDir
+}
 
 // hubTransport is the TUI's hub connection: either a dial to an existing hub
 // daemon (--hub) or a privately autostarted hub child that the TUI owns.
@@ -78,10 +122,10 @@ func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory
 }
 
 // startPrivateHub autostarts the TUI's private hub child: an ephemeral
-// socket path and token under the hub directory, the main binary's own `hub`
-// subcommand as the child (Setpgid so terminal Ctrl-C never reaches it), the
-// child's stdio in a hub log file, and a ping-backoff health check before the
-// transport is usable. Phase 5: the client's provider-proxy flags travel as
+// socket path and token under the hub directory, the golemmus-hub binary as
+// the child (Setpgid so terminal Ctrl-C never reaches it), the child's stdio
+// in a hub log file, and a ping-backoff health check before the transport is
+// usable. Phase 5: the client's provider-proxy flags travel as
 // --proxy-url/--proxy-api-key so the daemon consumes the proxy at its own
 // config load; unset flags stay unforwarded.
 func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, proxyAPIKey string) (*hubTransport, error) {
@@ -100,12 +144,12 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, p
 	if err != nil {
 		return nil, fmt.Errorf("open hub log file: %w", err)
 	}
-	exe, err := hubExecutablePath()
+	hubBin, err := hubBinaryPath()
 	if err != nil {
 		_ = logFile.Close()
-		return nil, fmt.Errorf("resolve hub executable: %w", err)
+		return nil, fmt.Errorf("resolve hub binary: %w", err)
 	}
-	child := exec.Command(exe, "hub",
+	child := exec.Command(hubBin,
 		"--socket", socketPath,
 		"--token", token,
 		"--work-dir", directory,
