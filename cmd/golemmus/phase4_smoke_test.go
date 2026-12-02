@@ -59,10 +59,10 @@ func slowMockStreamServer(t *testing.T, reply string, delay time.Duration) *http
 	}))
 }
 
-// startSmokeDaemon spawns the real `golemmus hub` child on a unix socket with
+// startSmokeDaemon spawns the real `golemmus-hub` child on a unix socket with
 // a short detach grace and no idle timeout, and waits until it answers the
 // dial-and-auth handshake.
-func startSmokeDaemon(t *testing.T, binary, workDir string) *hubTransport {
+func startSmokeDaemon(t *testing.T, hubBinary, workDir string) *hubTransport {
 	t.Helper()
 	socketPath := filepath.Join(t.TempDir(), "phase4-hub.sock")
 	logPath := filepath.Join(t.TempDir(), "phase4-hub.log")
@@ -70,7 +70,7 @@ func startSmokeDaemon(t *testing.T, binary, workDir string) *hubTransport {
 	if err != nil {
 		t.Fatalf("open hub log: %v", err)
 	}
-	child := exec.Command(binary, "hub",
+	child := exec.Command(hubBinary,
 		"--socket", socketPath,
 		"--token", phase4SmokeToken,
 		"--work-dir", workDir,
@@ -288,8 +288,8 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 		_ = sqlDB.Close()
 	}
 
-	binary := buildGolemmusBinary(t)
-	transport := startSmokeDaemon(t, binary, directoryA)
+	hubBinary := buildHubBinary(t)
+	transport := startSmokeDaemon(t, hubBinary, directoryA)
 
 	// Leg (a): the controller runs a long mock turn; a second client joins as
 	// viewer mid-turn, streams the same turn, and is gated out of sending.
@@ -502,8 +502,9 @@ func TestPhase4TUIBrowserSmokePTY(t *testing.T) {
 	if err != nil {
 		t.Fatalf("canonical directory: %v", err)
 	}
+	hubBinary := buildHubBinary(t)
+	transport := startSmokeDaemon(t, hubBinary, directory)
 	binary := buildGolemmusBinary(t)
-	transport := startSmokeDaemon(t, binary, directory)
 
 	slave, err := os.OpenFile(slaveName, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {

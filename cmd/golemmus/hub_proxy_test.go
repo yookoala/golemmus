@@ -59,8 +59,8 @@ func TestAutostartForwardsProxyFlags(t *testing.T) {
 	defer server.Close()
 	writeTestHubConfig(t, home, server.URL, "")
 
-	binary := buildGolemmusBinary(t)
-	useGolemmusBinary(t, binary)
+	binary := buildHubBinary(t)
+	useHubBinary(t, binary)
 
 	directory, err := db.CanonicalDirectory(t.TempDir())
 	if err != nil {
@@ -121,16 +121,5 @@ func TestSharedHubProxyFlagStillWarns(t *testing.T) {
 	warnHubPathIgnoredAgentFlags(&clean, true, "", "")
 	if clean.Len() != 0 {
 		t.Fatalf("warnings for unset flags = %q, want silence", clean.String())
-	}
-}
-
-// TestHubDaemonProxyFlags pins daemon flag parity: both daemon binaries
-// expose --proxy-url/--proxy-api-key.
-func TestHubDaemonProxyFlags(t *testing.T) {
-	command := newHubCommand()
-	for _, name := range []string{"proxy-url", "proxy-api-key"} {
-		if command.Flags().Lookup(name) == nil {
-			t.Fatalf("golemmus hub is missing the --%s flag", name)
-		}
 	}
 }

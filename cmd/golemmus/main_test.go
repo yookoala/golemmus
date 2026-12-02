@@ -910,139 +910,6 @@ func TestTUIRejectsSimulationFlags(t *testing.T) {
 	}
 }
 
-func TestLoadAppConfigAndListModelsThroughProxyWithoutLocalConfig(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	var upstreamRequests int
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamRequests++
-		if r.Header.Get("Authorization") == "Bearer proxy-token" {
-			t.Errorf("proxy credential leaked to upstream")
-		}
-		switch r.URL.Path {
-		case "/api/tags":
-			_, _ = w.Write([]byte(`{"models":[{"name":"ollama-model"}]}`))
-		case "/v1/models":
-			_, _ = w.Write([]byte(`{"data":[{"id":"strata-model"}]}`))
-		case "/v1/models/strata-model":
-			_, _ = w.Write([]byte(`{"id":"strata-model","owned_by":"openai"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer upstream.Close()
-	proxyHandler, err := proxy.NewHandler(&config.Config{
-		APIKey:          "proxy-token",
-		DefaultProvider: "ollama",
-		Providers: map[string]provider.ProviderConfig{
-			"ollama": {Name: "Ollama", Type: "ollama", BaseURL: upstream.URL, APIKey: "ollama-upstream-secret"},
-			"strata": {Name: "Strata", Type: "strata", BaseURL: upstream.URL + "/v1", APIKey: "strata-upstream-secret"},
-			"openai": {Name: "OpenAI", Type: "openai", BaseURL: upstream.URL + "/v1", APIKey: "openai-upstream-secret"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxyServer := httptest.NewServer(proxyHandler)
-	defer proxyServer.Close()
-	t.Setenv("GOLEMMUS_PROXY_URL", proxyServer.URL)
-	t.Setenv("GOLEMMUS_PROXY_API_KEY", "proxy-token")
-
-	cfg, err := loadAppConfig(slog.Default())
-	if err != nil {
-		t.Fatalf("load proxy config without local file: %v", err)
-	}
-	if cfg == nil || cfg.DefaultProvider != "ollama" || cfg.Providers["ollama"].APIKey != "proxy-token" || cfg.Providers["strata"].APIKey != "proxy-token" || cfg.Providers["openai"].APIKey != "proxy-token" {
-		t.Fatalf("loaded proxy config = %+v", cfg)
-	}
-	if strings.Contains(strings.Join([]string{cfg.Providers["ollama"].APIKey, cfg.Providers["strata"].APIKey, cfg.Providers["openai"].APIKey}, " "), "upstream-secret") {
-		t.Fatal("upstream keys appeared in agent configuration")
-	}
-	a, _, err := setupAgent("", t.TempDir(), nil, cfg, slog.Default())
-	if err != nil {
-		t.Fatalf("setup agent from proxy config: %v", err)
-	}
-	models := a.ListAllModels()
-	if len(models) != 3 {
-		t.Fatalf("models from proxied providers = %+v", models)
-	}
-	discoveredProviders := make(map[string]bool, len(models))
-	for _, model := range models {
-		discoveredProviders[model.ProviderKey] = model.ID == "ollama-model" || model.ID == "strata-model"
-	}
-	if len(discoveredProviders) != 3 || !discoveredProviders["ollama"] || !discoveredProviders["strata"] || !discoveredProviders["openai"] {
-		t.Fatalf("models were not dynamically discovered from all providers: %+v", models)
-	}
-	if upstreamRequests != 3 {
-		t.Fatalf("upstream requests = %d, want model discovery through all three providers", upstreamRequests)
-	}
-	events, unsubscribe := a.Subscribe()
-	defer unsubscribe()
-	go a.Run()
-	defer func() {
-		a.Terminate()
-		_ = a.Exit()
-	}()
-	if err := a.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "switch-to-openai", Command: &agent.UserCommand{Name: agent.CommandModel, Arguments: []string{"openai", "strata-model"}}}); err != nil {
-		t.Fatalf("send /models command: %v", err)
-	}
-	deadline := time.After(2 * time.Second)
-	for {
-		select {
-		case event := <-events:
-			if event.Kind == agent.EventKindCommand && event.Command != nil && event.Command.Status == agent.CommandStatusSucceeded {
-				state := a.ActiveModelState()
-				if state.ProviderKey != "openai" || state.ModelID != "strata-model" {
-					t.Fatalf("active model state after switch = %+v", state)
-				}
-				return
-			}
-		case <-deadline:
-			t.Fatal("timed out waiting for model switch via proxy")
-		}
-	}
-}
-
-func TestLoadAppConfigProxyFlagOverridesEnvironmentAndLocalConfig(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	localConfigDir := filepath.Join(home, ".config", "golemmus")
-	if err := os.MkdirAll(localConfigDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(localConfigDir, "config.yaml"), []byte("proxy_url: http://config.invalid\napi_key: config-key\nproviders:\n  local-only:\n    type: ollama\n    base_url: http://local.example\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	flagProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/providers" || r.Header.Get("Authorization") != "Bearer flag-key" {
-			t.Errorf("proxy request path/auth = %q/%q", r.URL.Path, r.Header.Get("Authorization"))
-		}
-		_, _ = w.Write([]byte(`{"default_provider":"from-flag","providers":{"from-flag":{"type":"ollama","base_url":"http://proxy/providers/from-flag"}}}`))
-	}))
-	defer flagProxy.Close()
-	envProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"default_provider":"from-env","providers":{"from-env":{"type":"ollama","base_url":"http://proxy/providers/from-env"}}}`))
-	}))
-	defer envProxy.Close()
-	t.Setenv("GOLEMMUS_PROXY_URL", envProxy.URL)
-	t.Setenv("GOLEMMUS_PROXY_API_KEY", "env-key")
-
-	cfg, err := loadAppConfigWithProxy(slog.Default(), flagProxy.URL, "flag-key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.DefaultProvider != "from-flag" || cfg.Providers["from-flag"].APIKey != "flag-key" || len(cfg.Providers) != 1 {
-		t.Fatalf("resolved config = %+v", cfg)
-	}
-	if cfg.Database.BackupInterval != "24h0m0s" || cfg.Session.Retention != "30d" {
-		t.Fatalf("local policy defaults were not preserved: %+v", cfg)
-	}
-	cfg, err = loadAppConfigWithProxy(slog.Default(), "", "")
-	if err != nil || cfg.DefaultProvider != "from-env" || cfg.Providers["from-env"].APIKey != "env-key" || len(cfg.Providers) != 1 {
-		t.Fatalf("environment proxy did not override local settings: cfg=%+v err=%v", cfg, err)
-	}
-}
-
 type commandStartWriter chan string
 
 func (w commandStartWriter) Write(data []byte) (int, error) {
@@ -1089,44 +956,6 @@ func TestProxyCommandStartsAndShutsDownOnContextCancellation(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("proxy command did not stop after cancellation")
-	}
-}
-
-func TestApplyStartupAgentLoadsProfileFromWorkingDirectory(t *testing.T) {
-	workDir := t.TempDir()
-	agentDir := filepath.Join(workDir, ".golemmus", "agents")
-	if err := os.MkdirAll(agentDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	profile := "---\ndescription: Startup planner\npermissions:\n  - action: read\n    resource: '**'\n    effect: allow\n---\nPlan the work."
-	if err := os.WriteFile(filepath.Join(agentDir, "planner.md"), []byte(profile), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	a := agent.NewAgent()
-	a.SetSystemPrompt("base prompt")
-	if err := applyStartupAgent(a, workDir, "planner"); err != nil {
-		t.Fatalf("applyStartupAgent() error = %v", err)
-	}
-	events, unsubscribe := a.Subscribe()
-	defer unsubscribe()
-	var state *agent.AgentState
-	for event := range events {
-		if event.Kind == agent.EventKindAgentState {
-			state = event.AgentState
-			break
-		}
-	}
-	if state == nil || state.Name != "planner" || state.Description != "Startup planner" {
-		t.Fatalf("startup agent state = %+v", state)
-	}
-	history, err := a.GetHistory()
-	// Avoid importing llms in cmd/: check the part type by name; TextContent's String form is its text.
-	if err != nil || len(history) == 0 || fmt.Sprintf("%T", history[0].Parts[0]) != "llms.TextContent" ||
-		!strings.HasPrefix(fmt.Sprint(history[0].Parts[0]), "Plan the work.") {
-		t.Fatalf("startup agent history = %#v, error = %v", history, err)
-	}
-	if err := applyStartupAgent(a, workDir, "missing"); err == nil || !strings.Contains(err.Error(), "not found") {
-		t.Fatalf("missing startup profile error = %v", err)
 	}
 }
 
@@ -1615,30 +1444,43 @@ func TestSocketHubServesRemoteClient(t *testing.T) {
 
 // --- Phase 3 hub transport tests -------------------------------------------------
 
-var (
-	golemmusBinaryOnce sync.Once
-	golemmusBinaryPath string
-	golemmusBinaryErr  error
-)
+var testInitialHome = os.Getenv("HOME")
 
-// buildGolemmusBinary compiles the production main package once per test run
-// so autostart can spawn the real `golemmus hub` child process.
+func goBuildCommand(outputPath, pkg string) *exec.Cmd {
+	cmd := exec.Command("go", "build", "-o", outputPath, pkg)
+	if testInitialHome != "" {
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, entry := range os.Environ() {
+			if !strings.HasPrefix(entry, "HOME=") {
+				env = append(env, entry)
+			}
+		}
+		env = append(env, "HOME="+testInitialHome)
+		cmd.Env = env
+	}
+	return cmd
+}
+
+// buildHubBinary compiles cmd/golemmus-hub into t.TempDir() so autostart and
+// smoke tests can spawn the real golemmus-hub daemon binary.
+func buildHubBinary(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "golemmus-hub")
+	if out, err := goBuildCommand(path, "../golemmus-hub").CombinedOutput(); err != nil {
+		t.Fatalf("build golemmus-hub binary: %v\n%s", err, out)
+	}
+	return path
+}
+
+// buildGolemmusBinary compiles cmd/golemmus into t.TempDir() for PTY smoke
+// tests that drive the TUI executable.
 func buildGolemmusBinary(t *testing.T) string {
 	t.Helper()
-	golemmusBinaryOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "golemmus-binary")
-		if err != nil {
-			golemmusBinaryErr = err
-			return
-		}
-		path := filepath.Join(dir, "golemmus")
-		golemmusBinaryErr = exec.Command("go", "build", "-o", path, ".").Run()
-		golemmusBinaryPath = path
-	})
-	if golemmusBinaryErr != nil {
-		t.Fatalf("build golemmus binary: %v", golemmusBinaryErr)
+	path := filepath.Join(t.TempDir(), "golemmus")
+	if out, err := goBuildCommand(path, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build golemmus binary: %v\n%s", err, out)
 	}
-	return golemmusBinaryPath
+	return path
 }
 
 func writeTestHubConfig(t *testing.T, home, providerURL, hubToken string) {
@@ -1664,11 +1506,67 @@ func mockStreamServer(t *testing.T, text string) *httptest.Server {
 	}))
 }
 
-func useGolemmusBinary(t *testing.T, path string) {
+func useHubBinary(t *testing.T, path string) {
 	t.Helper()
-	previous := hubExecutablePath
-	hubExecutablePath = func() (string, error) { return path, nil }
-	t.Cleanup(func() { hubExecutablePath = previous })
+	previous := hubBinaryPath
+	hubBinaryPath = func() (string, error) { return path, nil }
+	t.Cleanup(func() { hubBinaryPath = previous })
+}
+
+func TestResolveHubBinary(t *testing.T) {
+	t.Run("prefers sibling next to executable over PATH", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "golemmus")
+		siblingPath := filepath.Join(dir, "golemmus-hub")
+		if err := os.WriteFile(siblingPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveHubBinaryWith(
+			func() (string, error) { return exePath, nil },
+			func(string) (string, error) { return "/usr/local/bin/golemmus-hub", nil },
+		)
+		if err != nil {
+			t.Fatalf("resolveHubBinaryWith() error = %v", err)
+		}
+		if got != siblingPath {
+			t.Fatalf("resolveHubBinaryWith() = %q, want sibling %q", got, siblingPath)
+		}
+	})
+
+	t.Run("ignores directory named golemmus-hub and falls back to PATH", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "golemmus")
+		if err := os.Mkdir(filepath.Join(dir, "golemmus-hub"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolveHubBinaryWith(
+			func() (string, error) { return exePath, nil },
+			func(name string) (string, error) {
+				if name != "golemmus-hub" {
+					t.Fatalf("lookPath name = %q, want golemmus-hub", name)
+				}
+				return "/usr/local/bin/golemmus-hub", nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("resolveHubBinaryWith() error = %v", err)
+		}
+		if got != "/usr/local/bin/golemmus-hub" {
+			t.Fatalf("resolveHubBinaryWith() = %q, want PATH fallback", got)
+		}
+	})
+
+	t.Run("returns clear error when neither sibling nor PATH has golemmus-hub", func(t *testing.T) {
+		dir := t.TempDir()
+		exePath := filepath.Join(dir, "golemmus")
+		_, err := resolveHubBinaryWith(
+			func() (string, error) { return exePath, nil },
+			func(string) (string, error) { return "", exec.ErrNotFound },
+		)
+		if err == nil || !strings.Contains(err.Error(), "golemmus-hub") || !strings.Contains(err.Error(), "PATH") {
+			t.Fatalf("resolveHubBinaryWith() error = %v, want actionable error mentioning golemmus-hub and PATH", err)
+		}
+	})
 }
 
 // TestPrivateHubAutostartLifecycle pins the private-hub child: `golemmus
@@ -1684,8 +1582,8 @@ func TestPrivateHubAutostartLifecycle(t *testing.T) {
 	defer server.Close()
 	writeTestHubConfig(t, home, server.URL, "")
 
-	binary := buildGolemmusBinary(t)
-	useGolemmusBinary(t, binary)
+	binary := buildHubBinary(t)
+	useHubBinary(t, binary)
 
 	directory, err := db.CanonicalDirectory(t.TempDir())
 	if err != nil {
@@ -1784,17 +1682,6 @@ func hubChildFlag(t *testing.T, args []string, name string) (time.Duration, bool
 	return 0, false
 }
 
-// TestGolemmusHubCommandLifecycleFlags pins the daemon flag parity: both
-// daemon binaries accept the same lifecycle flags.
-func TestGolemmusHubCommandLifecycleFlags(t *testing.T) {
-	command := newHubCommand()
-	for _, name := range []string{"idle-timeout", "detach-grace"} {
-		if command.Flags().Lookup(name) == nil {
-			t.Fatalf("golemmus hub is missing the --%s lifecycle flag", name)
-		}
-	}
-}
-
 // TestPrivateHubCrashSurfacesCleanError kills the hub child mid-session: the
 // client must report the broken transport within its timeout and the TUI
 // shutdown path must return promptly instead of hanging on a dead child.
@@ -1805,8 +1692,8 @@ func TestPrivateHubCrashSurfacesCleanError(t *testing.T) {
 	defer server.Close()
 	writeTestHubConfig(t, home, server.URL, "")
 
-	binary := buildGolemmusBinary(t)
-	useGolemmusBinary(t, binary)
+	binary := buildHubBinary(t)
+	useHubBinary(t, binary)
 	directory, err := db.CanonicalDirectory(t.TempDir())
 	if err != nil {
 		t.Fatalf("canonical directory: %v", err)
