@@ -2818,6 +2818,92 @@ func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
 	}
 }
 
+func TestBasicStateModelModelSelectorOverlaysExistingUI(t *testing.T) {
+	model := NewBasicStateModel("draft prompt text")
+	model.OutputBox.AppendUserMessage("existing transcript message", "", "")
+	model.ModelID = "gpt-4o"
+	model.ProviderName = "OpenAI"
+	model.syncPromptIdentity()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
+	model = updated.(BasicStateModel)
+
+	selection := &agent.SelectionRequest{
+		Name:      agent.CommandModel,
+		CommandID: "overlay-1",
+		Title:     "Select model",
+		Options: []agent.SelectionOption{
+			{ID: "1", Label: "claude-sonnet-4", Description: "Anthropic"},
+			{ID: "2", Label: "gpt-4o", Description: "OpenAI", Selected: true},
+		},
+		Cancellable: true,
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: selection}})
+	model = updated.(BasicStateModel)
+
+	view := ansi.Strip(model.View())
+	for _, expected := range []string{
+		"Select model",
+		"claude-sonnet-4",
+		"gpt-4o *",
+		"Anthropic",
+		"OpenAI",
+		"existing transcript message",
+		"draft prompt text",
+		"MODEL",
+	} {
+		if !strings.Contains(view, expected) {
+			t.Errorf("expected overlaid view to contain %q, got:\n%s", expected, view)
+		}
+	}
+}
+
+func TestBasicStateModelOpenModelSelectorSortsModelsByProviderAndModelName(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
+	model = updated.(BasicStateModel)
+
+	modelSelection := &agent.SelectionRequest{
+		Name:      agent.CommandModel,
+		CommandID: "sort-models",
+		Title:     "Select model",
+		Options: []agent.SelectionOption{
+			{ID: "z2", Label: "z-model", Description: "Zeta"},
+			{ID: "a2", Label: "beta-model", Description: "Alpha"},
+			{ID: "z1", Label: "a-model", Description: "Zeta"},
+			{ID: "a1", Label: "alpha-model", Description: "Alpha"},
+		},
+		Cancellable: true,
+	}
+	model.openModelSelector(modelSelection)
+
+	gotIDs := make([]string, 0, len(model.ModelSelector.Options))
+	for _, opt := range model.ModelSelector.Options {
+		gotIDs = append(gotIDs, opt.ID)
+	}
+	wantIDs := []string{"a1", "a2", "z1", "z2"}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("/models options order = %v, want %v", gotIDs, wantIDs)
+	}
+
+	// Non-/models selections (e.g. /agents) must preserve their incoming order.
+	agentSelection := &agent.SelectionRequest{
+		Name:      agent.CommandAgents,
+		CommandID: "agents-order",
+		Title:     "Select agent",
+		Options: []agent.SelectionOption{
+			{ID: "default", Label: "default", Description: "Built-in"},
+			{ID: "alpha", Label: "alpha", Description: "Alpha agent"},
+		},
+		Cancellable: true,
+	}
+	model.openModelSelector(agentSelection)
+	gotAgentIDs := []string{model.ModelSelector.Options[0].ID, model.ModelSelector.Options[1].ID}
+	wantAgentIDs := []string{"default", "alpha"}
+	if !reflect.DeepEqual(gotAgentIDs, wantAgentIDs) {
+		t.Fatalf("/agents options order = %v, want %v", gotAgentIDs, wantAgentIDs)
+	}
+}
+
 func TestBasicStateModelSelectionCancelReturnsTypedResult(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
