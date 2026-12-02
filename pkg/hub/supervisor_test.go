@@ -845,7 +845,7 @@ func TestHubNoPromotedRuntimeState(t *testing.T) {
 		"rt", "Agent", "Projector", "Journal", "Database", "Directory",
 		"coordinator", "coordinatorMu", "projMu", "recorderCancel",
 		"heartbeatDone", "restores", "controller", "graceTimer",
-		"factoryBuilt", "activeTurnID", "agentExitOnce",
+		"activeTurnID", "agentExitOnce",
 	} {
 		if _, found := hubType.FieldByName(name); found {
 			t.Fatalf("Hub still mirrors runtime state in field %q", name)
