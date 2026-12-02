@@ -180,6 +180,7 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 		}
 		rt.hub.sup.indexRuntime(rt, restoredID)
 	}
+	rt.restoreLightSandboxExecutor(conversation.ID, conversation.Directory)
 	return nil
 }
 

@@ -43,6 +43,7 @@ type BasicStateModel struct {
 	ExecutorsPopupVisible  bool
 	SessionBrowserVisible  bool
 	executorFlow           *executorFlowState
+	sessionSandbox         *wire.SandboxSessionStateInfo
 	CommandsLoaded         bool
 	Selection              *agent.SelectionRequest
 	PromptHistoryIndex     int
@@ -517,6 +518,24 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.queryExecutorDirectories(msg.Prefix)
 	case component.ExecutorsPopupWorkDirChosenMsg:
 		return m.chooseExecutorWorkDir(msg)
+	case component.ExecutorsPopupCreateSandboxMsg:
+		return m.createSandboxProfile(msg)
+	case component.ExecutorsPopupSelectSandboxMsg:
+		return m.selectSandboxProfile(msg.Profile)
+	case component.ExecutorsPopupDeleteSandboxMsg:
+		return m.deleteSandboxProfile(msg.ProfileID)
+	case component.ExecutorsPopupLocalPathQueryMsg:
+		return m.querySandboxLocalPaths(msg)
+	case component.ExecutorsPopupValidateLocalPathMsg:
+		return m.validateSandboxLocalPath(msg)
+	case component.ExecutorsPopupFinishSandboxMsg:
+		return m.finishSandboxSelection(msg)
+	case sandboxLocalPathsResultMsg:
+		return m.handleSandboxLocalPathsResult(msg)
+	case sandboxStartResultMsg:
+		return m.handleSandboxStartResult(msg)
+	case sandboxCancelResultMsg:
+		return m.handleSandboxCancelResult(msg)
 	case executorDirectoriesResultMsg:
 		return m.handleExecutorDirectoriesResult(msg)
 	case executorHubOperationResultMsg:
@@ -756,6 +775,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreCtrlPPaletteDraft(true)
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}
+		if msg.String() == "esc" && m.GlobalState.isSandboxInitiating() {
+			return m.cancelSandboxInitiation()
+		}
 		if msg.String() == "esc" && m.Receiving {
 			now := time.Now()
 			if m.stopConfirmationActive(now) {
@@ -863,10 +885,15 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.Model = state.ModelID
 	m.Sidebar.SubagentSummary = m.SubagentSummary()
 	m.Sidebar.SetTokenPeek(state.LatestToken)
-	m.Sidebar.Active = state.Receiving
+	m.Sidebar.Active = state.Receiving || m.GlobalState.isSandboxInitiating()
 	if warning := persistenceWarningText(state.SessionError); warning != "" {
 		m.Sidebar.Status = "Save warning"
 		m.Sidebar.APIStatus = warning
+		return
+	}
+	if m.ActiveSubagentTab() == nil && m.GlobalState.isSandboxInitiating() {
+		m.Sidebar.Status = "Starting sandbox"
+		m.Sidebar.APIStatus = "Press Esc to cancel"
 		return
 	}
 	if m.ActiveSubagentTab() == nil && m.stopConfirmationActive(now) {

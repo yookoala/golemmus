@@ -194,6 +194,12 @@ func (p *Projector) Apply(event *agent.Event) error {
 	if event.Kind == agent.EventKindSandboxStatus {
 		return p.applySandboxStatus(event.SandboxStatus)
 	}
+	if event.Kind == agent.EventKindExecutorState {
+		if event.Content == "" {
+			return nil
+		}
+		return p.apply(&agent.Event{Type: agent.EventTypeOperation, Content: event.Content, End: !p.receiving})
+	}
 	p.trackActivity(event)
 	if p.pendingUser != nil && event.SubagentID == "" && (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.TurnID != "" && !p.turns[event.TurnID] {
 		p.commitPendingUser(event.TurnID)

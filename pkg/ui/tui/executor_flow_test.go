@@ -3,13 +3,16 @@ package tui
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -326,8 +329,8 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 		t.Fatalf("popup did not open on the sim backend: %+v", executorFlowSnapshot(simModel))
 	}
 
-	// Step 2: move to the setup entry and enter setup mode.
-	for _, key := range []tea.KeyType{tea.KeyDown, tea.KeyEnter} {
+	// Step 2: move to the setup entry (past Local and New Light Sandbox) and enter setup mode.
+	for _, key := range []tea.KeyType{tea.KeyDown, tea.KeyDown, tea.KeyEnter} {
 		simModel, simSnapshots = driveExecutorFlow(t, simModel, tea.KeyMsg{Type: key})
 		hubModel, hubSnapshots = driveExecutorFlow(t, hubModel, tea.KeyMsg{Type: key})
 		assertExecutorSnapshotsEqual(t, "setup-select", simSnapshots, hubSnapshots)
@@ -489,4 +492,118 @@ func TestHubPathExecutorsNoLocalDB(t *testing.T) {
 			t.Fatalf("hub-path issued unexpected RPC %q in %v", method, calls)
 		}
 	}
+}
+
+func TestLightSandboxWizardAndStatusFlowOverHubClient(t *testing.T) {
+	workDir := t.TempDir()
+	roFile := workDir + "/notes.txt"
+	if err := writeTestFile(t, roFile, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	client := NewSimAgentClient(SimAgentConfig{})
+	events, cancel := client.Subscribe()
+	defer cancel()
+
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.SessionDirectory = workDir
+
+	// Open /executors and create a Light Sandbox profile
+	updated, _ := model.Update(component.InputSubmitMsg{Value: "/executors"})
+	model = updated.(BasicStateModel)
+	if !model.ExecutorsPopupVisible {
+		t.Fatal("executors popup did not open")
+	}
+
+	updated, _ = model.Update(component.ExecutorsPopupCreateSandboxMsg{
+		Name:       "Go Dev",
+		SourceType: db.SandboxSourceImage,
+		ImageRef:   "golang:1.24",
+	})
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopup.Mode != component.ExecutorsModeSandboxMounts {
+		t.Fatalf("expected SandboxMounts mode after create, got %v", model.ExecutorsPopup.Mode)
+	}
+
+	// Validate a read-only mount via HubClient RPC
+	updated, _ = model.Update(component.ExecutorsPopupValidateLocalPathMsg{
+		RawPath:   roFile,
+		ReadOnly:  true,
+		EditIndex: -1,
+		DirsOnly:  false,
+	})
+	model = updated.(BasicStateModel)
+	if len(model.ExecutorsPopup.SandboxMounts) == 0 {
+		t.Fatalf("expected validated mount added, got %+v", model.ExecutorsPopup.SandboxMounts)
+	}
+
+	// Finish sandbox wizard -> triggers SandboxStart RPC and gates prompt submission
+	updated, startCmd := model.Update(component.ExecutorsPopupFinishSandboxMsg{
+		Profile: model.ExecutorsPopup.SandboxProfile,
+		WorkDir: workDir,
+		Mounts:  model.ExecutorsPopup.SandboxMounts,
+	})
+	model = updated.(BasicStateModel)
+	if model.ExecutorsPopupVisible || !model.GlobalState.isSandboxInitiating() {
+		t.Fatalf("expected popup closed and sandboxInitiating=true, got visible=%v init=%v", model.ExecutorsPopupVisible, model.GlobalState.isSandboxInitiating())
+	}
+	if startCmd == nil {
+		t.Fatal("expected startCmd from finishSandboxSelection")
+	}
+
+	// Execute startCmd (which may be a tea.BatchMsg)
+	for _, msg := range runBatchCmds(startCmd) {
+		updated, _ = model.Update(msg)
+		model = updated.(BasicStateModel)
+	}
+
+	// Drain subscribed events into model until SandboxStateSucceeded arrives
+	deadline := time.After(3 * time.Second)
+	for model.GlobalState.isSandboxInitiating() {
+		select {
+		case ev := <-events:
+			updated, _ = model.Update(agentEventMsg{event: ev, events: events})
+			model = updated.(BasicStateModel)
+		case <-deadline:
+			t.Fatal("timed out waiting for sandbox initiation to finish")
+		}
+	}
+	if model.ExecutorID == "local" || !strings.Contains(model.ExecutorLabel, "Go Dev") {
+		t.Fatalf("expected active sandbox executor Go Dev, got id=%q label=%q", model.ExecutorID, model.ExecutorLabel)
+	}
+	snap := model.Conversation.Transcript.Snapshot()
+	var sawReady, sawSwitchWithRO bool
+	for _, item := range snap.Items {
+		if strings.Contains(item.Text, "Sandbox ready:") {
+			sawReady = true
+		}
+		if strings.Contains(item.Text, "[Executor switched to") && strings.Contains(item.Text, "(ro)") {
+			sawSwitchWithRO = true
+		}
+	}
+	if !sawReady || !sawSwitchWithRO {
+		t.Fatalf("missing expected transcript notices: sawReady=%v sawSwitchWithRO=%v items=%+v", sawReady, sawSwitchWithRO, snap.Items)
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string) error {
+	t.Helper()
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+func runBatchCmds(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, sub := range batch {
+			if sub != nil {
+				out = append(out, sub())
+			}
+		}
+		return out
+	}
+	return []tea.Msg{msg}
 }

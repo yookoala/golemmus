@@ -2,9 +2,12 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +15,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -222,12 +227,15 @@ type SimAgentConfig struct {
 type SimAgentClient struct {
 	mu sync.Mutex
 
-	config            SimAgentConfig
-	random            *rand.Rand
-	simProfiles       []wire.ExecutorProfileInfo
-	simDirs           map[string][]string
-	simKnownDirs      map[string]bool
-	simActiveExecutor agent.ExecutorState
+	config             SimAgentConfig
+	random             *rand.Rand
+	simProfiles        []wire.ExecutorProfileInfo
+	simSandboxProfiles []wire.SandboxProfileInfo
+	simSessionSandbox  *wire.SandboxSessionStateInfo
+	simSandboxCancel   context.CancelFunc
+	simDirs            map[string][]string
+	simKnownDirs       map[string]bool
+	simActiveExecutor  agent.ExecutorState
 
 	events              chan *agent.Event
 	subscriptionContext context.Context
@@ -430,8 +438,16 @@ func (c *SimAgentClient) ExecutorsList() (wire.ExecutorsListResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureSimExecutorsLocked()
+	var sessSandbox *wire.SandboxSessionStateInfo
+	if c.simSessionSandbox != nil {
+		cp := *c.simSessionSandbox
+		cp.Mounts = append([]wire.SandboxMountDTO(nil), c.simSessionSandbox.Mounts...)
+		sessSandbox = &cp
+	}
 	return wire.ExecutorsListResult{
-		Profiles: append([]wire.ExecutorProfileInfo(nil), c.simProfiles...),
+		Profiles:        append([]wire.ExecutorProfileInfo(nil), c.simProfiles...),
+		SandboxProfiles: append([]wire.SandboxProfileInfo(nil), c.simSandboxProfiles...),
+		SessionSandbox:  sessSandbox,
 	}, nil
 }
 
@@ -545,12 +561,247 @@ func (c *SimAgentClient) ExecutorSwitch(executorID string) (wire.ExecutorSwitchR
 		}
 	}
 	c.simActiveExecutor = state
+	c.simSessionSandbox = nil
+	if c.simSandboxCancel != nil {
+		c.simSandboxCancel()
+		c.simSandboxCancel = nil
+	}
 	ctx := c.subscriptionContext
 	c.mu.Unlock()
 	if ctx != nil {
-		c.publish(ctx, &agent.Event{Kind: agent.EventKindExecutorState, ExecutorState: &state})
+		c.publish(ctx, &agent.Event{
+			Kind:          agent.EventKindExecutorState,
+			ExecutorState: &state,
+			Content:       agent.FormatExecutorSwitchTranscriptNotice(state),
+		})
 	}
 	return wire.ExecutorSwitchResult{State: state}, nil
+}
+
+func (c *SimAgentClient) SandboxProfileCreate(params wire.SandboxProfileCreateParams) (wire.SandboxProfileInfo, error) {
+	name := strings.TrimSpace(params.Name)
+	if name == "" {
+		return wire.SandboxProfileInfo{}, errors.New("sandbox profile name is required")
+	}
+	sourceType := db.LightSandboxSourceType(strings.TrimSpace(params.SourceType))
+	profile := db.LightSandboxProfile{
+		ID:                uuid.NewString(),
+		Name:              name,
+		SourceType:        sourceType,
+		ImageRef:          strings.TrimSpace(params.ImageRef),
+		ContainerfilePath: strings.TrimSpace(params.ContainerfilePath),
+	}
+	switch sourceType {
+	case db.SandboxSourceImage:
+		if profile.ImageRef == "" {
+			return wire.SandboxProfileInfo{}, errors.New("image reference is required")
+		}
+		profile.ContainerfilePath = ""
+	case db.SandboxSourceContainerfile:
+		if profile.ContainerfilePath == "" {
+			return wire.SandboxProfileInfo{}, errors.New("Containerfile path is required")
+		}
+		resolved, err := simValidatePath(profile.ContainerfilePath, false)
+		if err != nil {
+			return wire.SandboxProfileInfo{}, err
+		}
+		if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+			return wire.SandboxProfileInfo{}, fmt.Errorf("Containerfile path must be a file: %s", resolved)
+		}
+		profile.ContainerfilePath = resolved
+		profile.ImageRef = ""
+	default:
+		return wire.SandboxProfileInfo{}, fmt.Errorf("unsupported source type %q", params.SourceType)
+	}
+	dto := wire.SandboxProfileInfo{
+		ID:                profile.ID,
+		Name:              profile.Name,
+		Label:             profile.Label(),
+		SourceType:        string(profile.SourceType),
+		ImageRef:          profile.ImageRef,
+		ContainerfilePath: profile.ContainerfilePath,
+	}
+	c.mu.Lock()
+	c.simSandboxProfiles = append(c.simSandboxProfiles, dto)
+	c.mu.Unlock()
+	return dto, nil
+}
+
+func (c *SimAgentClient) SandboxProfileDelete(profileID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.simSandboxProfiles[:0]
+	for _, p := range c.simSandboxProfiles {
+		if p.ID != profileID {
+			kept = append(kept, p)
+		}
+	}
+	c.simSandboxProfiles = kept
+	return nil
+}
+
+func (c *SimAgentClient) SandboxLocalPaths(params wire.SandboxLocalPathsParams) (wire.SandboxLocalPathsResult, error) {
+	suggestions, exact, isDir, err := executor.ListLocalPaths(params.Prefix, params.DirsOnly)
+	if err != nil {
+		return wire.SandboxLocalPathsResult{}, err
+	}
+	return wire.SandboxLocalPathsResult{
+		Suggestions: suggestions,
+		ExactExists: exact,
+		IsDir:       isDir,
+	}, nil
+}
+
+func (c *SimAgentClient) SandboxValidatePath(params wire.SandboxValidatePathParams) (wire.SandboxValidatePathResult, error) {
+	resolved, err := simValidatePath(params.RawPath, params.DirsOnly)
+	if err != nil {
+		return wire.SandboxValidatePathResult{}, err
+	}
+	return wire.SandboxValidatePathResult{ResolvedPath: resolved}, nil
+}
+
+func (c *SimAgentClient) SandboxStart(params wire.SandboxStartParams) (wire.SandboxStartResult, error) {
+	c.mu.Lock()
+	var profile *wire.SandboxProfileInfo
+	for i := range c.simSandboxProfiles {
+		if c.simSandboxProfiles[i].ID == params.ProfileID {
+			cp := c.simSandboxProfiles[i]
+			profile = &cp
+			break
+		}
+	}
+	if profile == nil {
+		c.mu.Unlock()
+		return wire.SandboxStartResult{}, fmt.Errorf("unknown simulated sandbox profile %q", params.ProfileID)
+	}
+	if c.simSandboxCancel != nil {
+		c.simSandboxCancel()
+	}
+	subCtx := c.subscriptionContext
+	if subCtx == nil {
+		subCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(subCtx)
+	c.simSandboxCancel = cancel
+	initID := uuid.NewString()
+	c.mu.Unlock()
+
+	workDir := strings.TrimSpace(params.WorkDir)
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	mounts := make([]executor.MountSpec, 0, len(params.Mounts)+1)
+	seen := map[string]bool{workDir: true}
+	mounts = append(mounts, executor.MountSpec{Path: workDir, ReadOnly: false})
+	for _, m := range params.Mounts {
+		if m.Path == "" || seen[m.Path] {
+			continue
+		}
+		seen[m.Path] = true
+		mounts = append(mounts, executor.MountSpec{Path: m.Path, ReadOnly: m.ReadOnly})
+	}
+	mountsJSON, _ := json.Marshal(mounts)
+	source := profile.ImageRef
+	if profile.SourceType == string(db.SandboxSourceContainerfile) {
+		source = profile.ContainerfilePath
+	}
+
+	c.workers.Add(1)
+	go func() {
+		defer c.workers.Done()
+		defer cancel()
+		c.publish(subCtx, &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    initID,
+				Label: profile.Label,
+				State: agent.SandboxStateRunning,
+				Text:  fmt.Sprintf("Starting sandbox %s (%s)...", profile.Label, source),
+			},
+		})
+		if runCtx.Err() != nil {
+			c.publish(subCtx, &agent.Event{
+				Kind: agent.EventKindSandboxStatus,
+				SandboxStatus: &agent.SandboxStatusEvent{
+					ID:    initID,
+					Label: profile.Label,
+					State: agent.SandboxStateCanceled,
+					Text:  fmt.Sprintf("Sandbox initiation canceled: %s", profile.Label),
+				},
+			})
+			return
+		}
+		state := agent.ExecutorState{
+			ID:         profile.ID,
+			Label:      profile.Label,
+			Kind:       executor.KindLightSandbox,
+			WorkDir:    workDir,
+			SourceType: profile.SourceType,
+			Source:     source,
+			MountsJSON: string(mountsJSON),
+		}
+		c.mu.Lock()
+		c.simActiveExecutor = state
+		c.simSessionSandbox = &wire.SandboxSessionStateInfo{
+			ProfileID: profile.ID,
+			WorkDir:   workDir,
+			Mounts:    append([]wire.SandboxMountDTO(nil), params.Mounts...),
+		}
+		c.simSandboxCancel = nil
+		c.mu.Unlock()
+
+		c.publish(subCtx, &agent.Event{
+			Kind:          agent.EventKindExecutorState,
+			ExecutorState: &state,
+			Content:       agent.FormatExecutorSwitchTranscriptNotice(state),
+		})
+		c.publish(subCtx, &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    initID,
+				Label: profile.Label,
+				State: agent.SandboxStateSucceeded,
+				Text:  fmt.Sprintf("Sandbox ready: %s (%s)", profile.Label, source),
+			},
+		})
+	}()
+
+	return wire.SandboxStartResult{InitID: initID}, nil
+}
+
+func (c *SimAgentClient) SandboxCancel() error {
+	c.mu.Lock()
+	cancel := c.simSandboxCancel
+	c.simSandboxCancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+func simValidatePath(raw string, dirsOnly bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("path must not be empty")
+	}
+	expanded, err := executor.ExpandLocalPath(trimmed)
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(expanded)
+	if err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(abs)
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", fmt.Errorf("path does not exist: %s", clean)
+	}
+	if dirsOnly && !info.IsDir() {
+		return "", fmt.Errorf("path must be a directory: %s", clean)
+	}
+	return clean, nil
 }
 
 func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {

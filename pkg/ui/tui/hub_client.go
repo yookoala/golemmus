@@ -32,6 +32,14 @@ type HubClient interface {
 	ExecutorsDirs(params wire.ExecutorsDirsParams) (wire.ExecutorsDirsResult, error)
 	ExecutorSwitch(executorID string) (wire.ExecutorSwitchResult, error)
 
+	// Light Sandbox RPCs
+	SandboxProfileCreate(params wire.SandboxProfileCreateParams) (wire.SandboxProfileInfo, error)
+	SandboxProfileDelete(profileID string) error
+	SandboxLocalPaths(params wire.SandboxLocalPathsParams) (wire.SandboxLocalPathsResult, error)
+	SandboxValidatePath(params wire.SandboxValidatePathParams) (wire.SandboxValidatePathResult, error)
+	SandboxStart(params wire.SandboxStartParams) (wire.SandboxStartResult, error)
+	SandboxCancel() error
+
 	// Subagent inspection
 	SubagentsState(sessionID string) (wire.SubagentsStateResult, error)
 }

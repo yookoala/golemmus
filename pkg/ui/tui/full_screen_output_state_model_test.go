@@ -488,3 +488,51 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 		}
 	}
 }
+
+func TestFullScreenOutputPreservesSandboxInitiatingStatusAndGating(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth = 100
+	model.ViewHeight = 20
+
+	updated, _ := model.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    "fs-init-1",
+				Label: "Go Dev (Light Sandbox)",
+				State: agent.SandboxStateRunning,
+				Text:  "Starting sandbox Go Dev...",
+			},
+		},
+	})
+	model = updated.(BasicStateModel)
+
+	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+	if !fullScreenTurnIsActive(full.GlobalState) || fullScreenTurnIsReady(full.GlobalState) {
+		t.Fatal("expected full-screen view to reflect active sandbox initiation")
+	}
+	if got := fullScreenTurnStatus(full.GlobalState); got != "Starting sandbox" {
+		t.Fatalf("fullScreenTurnStatus = %q, want Starting sandbox", got)
+	}
+	if got := compactFullScreenTurnStatus(full.GlobalState); got != "Sandbox" {
+		t.Fatalf("compactFullScreenTurnStatus = %q, want Sandbox", got)
+	}
+
+	// Terminal event received while in full-screen view unlocks state when returning to basic
+	updatedFull, _ := full.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    "fs-init-1",
+				Label: "Go Dev (Light Sandbox)",
+				State: agent.SandboxStateSucceeded,
+				Text:  "Sandbox ready",
+			},
+		},
+	})
+	full = updatedFull.(FullScreenOutputStateModel)
+	if full.GlobalState.isSandboxInitiating() {
+		t.Fatal("expected sandboxInitiating cleared in full-screen view on succeeded event")
+	}
+}

@@ -430,6 +430,8 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
 	if model.ExecutorsPopup.Mode != component.ExecutorsModeSetup {
@@ -3471,6 +3473,20 @@ func (c *browserFlowTestClient) ExecutorsDirs(wire.ExecutorsDirsParams) (wire.Ex
 func (c *browserFlowTestClient) ExecutorSwitch(string) (wire.ExecutorSwitchResult, error) {
 	return wire.ExecutorSwitchResult{}, nil
 }
+func (c *browserFlowTestClient) SandboxProfileCreate(wire.SandboxProfileCreateParams) (wire.SandboxProfileInfo, error) {
+	return wire.SandboxProfileInfo{}, nil
+}
+func (c *browserFlowTestClient) SandboxProfileDelete(string) error { return nil }
+func (c *browserFlowTestClient) SandboxLocalPaths(wire.SandboxLocalPathsParams) (wire.SandboxLocalPathsResult, error) {
+	return wire.SandboxLocalPathsResult{}, nil
+}
+func (c *browserFlowTestClient) SandboxValidatePath(wire.SandboxValidatePathParams) (wire.SandboxValidatePathResult, error) {
+	return wire.SandboxValidatePathResult{}, nil
+}
+func (c *browserFlowTestClient) SandboxStart(wire.SandboxStartParams) (wire.SandboxStartResult, error) {
+	return wire.SandboxStartResult{}, nil
+}
+func (c *browserFlowTestClient) SandboxCancel() error { return nil }
 
 func (c *browserFlowTestClient) SubagentsState(string) (wire.SubagentsStateResult, error) {
 	return wire.SubagentsStateResult{}, nil
@@ -3720,4 +3736,78 @@ func TestViewerOpensSessionsBrowserWithCurrentDirectoryScope(t *testing.T) {
 	if len(m.SessionBrowser.Rows) != 1 || m.SessionBrowser.Rows[0].ID != "row-a" {
 		t.Fatalf("viewer current-scope rows = %+v, want [row-a]", m.SessionBrowser.Rows)
 	}
+}
+
+func TestBasicStateModelSandboxStatusGatesPromptsAndEscCancels(t *testing.T) {
+	cancelCalled := false
+	client := &sandboxCancelSpyClient{onCancel: func() { cancelCalled = true }}
+	m := NewBasicStateModel()
+	m.Agent = client
+
+	// Receiving running EventKindSandboxStatus gates prompts and updates sidebar status
+	updated, _ := m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    "init-1",
+				Label: "Go Dev (Light Sandbox)",
+				State: agent.SandboxStateRunning,
+				Text:  "Starting sandbox Go Dev...",
+			},
+		},
+	})
+	m = updated.(BasicStateModel)
+	if !m.GlobalState.isSandboxInitiating() {
+		t.Fatal("expected isSandboxInitiating() == true while running")
+	}
+	if m.Sidebar.Status != "Starting sandbox" {
+		t.Fatalf("Sidebar.Status = %q, want Starting sandbox", m.Sidebar.Status)
+	}
+
+	// Prompt submission is gated while initiating
+	updated, submitCmd := m.Update(component.InputSubmitMsg{Value: "hello"})
+	m = updated.(BasicStateModel)
+	if submitCmd != nil || m.Receiving {
+		t.Fatalf("expected prompt gated while sandbox initiating, got cmd=%v receiving=%v", submitCmd != nil, m.Receiving)
+	}
+
+	// Pressing Esc invokes HubClient.SandboxCancel()
+	updated, escCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(BasicStateModel)
+	if escCmd == nil {
+		t.Fatal("expected Esc to return sandbox cancel cmd")
+	}
+	_ = escCmd()
+	if !cancelCalled {
+		t.Fatal("expected Esc to call HubClient.SandboxCancel()")
+	}
+
+	// Terminal SandboxStateCanceled unlocks prompt submission
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    "init-1",
+				Label: "Go Dev (Light Sandbox)",
+				State: agent.SandboxStateCanceled,
+				Text:  "Sandbox initiation canceled",
+			},
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.GlobalState.isSandboxInitiating() {
+		t.Fatal("expected isSandboxInitiating() == false after canceled")
+	}
+}
+
+type sandboxCancelSpyClient struct {
+	browserFlowTestClient
+	onCancel func()
+}
+
+func (c *sandboxCancelSpyClient) SandboxCancel() error {
+	if c.onCancel != nil {
+		c.onCancel()
+	}
+	return nil
 }

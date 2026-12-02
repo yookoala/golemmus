@@ -34,6 +34,12 @@ type sessionRuntime struct {
 	activityTickScheduled    bool
 	titleResolved            bool
 	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
+	sandboxInitiating        bool
+	sandboxInitID            string
+}
+
+func (g *GlobalState) isSandboxInitiating() bool {
+	return g != nil && g.runtime != nil && g.runtime.sandboxInitiating
 }
 
 type SessionUpdate struct {
@@ -363,10 +369,38 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
+		if msg.event.Kind == agent.EventKindSandboxStatus && msg.event.SandboxStatus != nil {
+			g.ensureConversation()
+			if err := g.Conversation.AppendEvent(msg.event); err != nil {
+				g.Conversation.AppendError(err)
+			}
+			runtime := g.ensureRuntime()
+			if msg.event.SandboxStatus.State == agent.SandboxStateRunning {
+				runtime.sandboxInitiating = true
+				runtime.sandboxInitID = msg.event.SandboxStatus.ID
+			} else if runtime.sandboxInitID == "" || runtime.sandboxInitID == msg.event.SandboxStatus.ID {
+				runtime.sandboxInitiating = false
+				runtime.sandboxInitID = ""
+			}
+			effect.RefreshConversation = true
+			if msg.event.SandboxStatus.State == agent.SandboxStateRunning {
+				effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
+			} else {
+				effect.Command = g.waitForNextEvent(msg.events)
+			}
+			return effect
+		}
 		if msg.event.Kind == agent.EventKindExecutorState && msg.event.ExecutorState != nil {
 			g.ExecutorID = msg.event.ExecutorState.ID
 			g.ExecutorLabel = msg.event.ExecutorState.Label
 			g.normalizeExecutorState()
+			if msg.event.Content != "" {
+				g.ensureConversation()
+				if err := g.Conversation.AppendEvent(msg.event); err != nil {
+					g.Conversation.AppendError(err)
+				}
+				effect.RefreshConversation = true
+			}
 			if g.ActiveTabID != "" && g.ActiveSubagentTab() == nil {
 				g.ActiveTabID = ""
 				effect.RefreshConversation = true
@@ -461,7 +495,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 			Attempted:        true,
 		}
 	}
-	if g.Receiving {
+	if g.Receiving || g.isSandboxInitiating() {
 		return promptSubmission{}
 	}
 	if g.Agent == nil {
@@ -564,7 +598,7 @@ func (g *GlobalState) ensureActivityTick() tea.Cmd {
 }
 
 func (g *GlobalState) hasReceivingActivity() bool {
-	if g.Receiving {
+	if g.Receiving || g.isSandboxInitiating() {
 		return true
 	}
 	for _, tab := range g.Subagents {
