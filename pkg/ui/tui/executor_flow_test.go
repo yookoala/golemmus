@@ -1,10 +1,8 @@
 package tui
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,7 +10,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -256,8 +253,7 @@ func driveExecutorFlow(t *testing.T, m BasicStateModel, msg tea.Msg) (BasicState
 // flow (as opposed to generic bubbletea UI plumbing).
 func isExecutorFlowMessage(msg tea.Msg) bool {
 	switch msg.(type) {
-	case executorConnectResultMsg, executorAttachResultMsg, executorDirectoriesResultMsg,
-		executorSwitchResultMsg, executorWorkDirResultMsg, executorHubOperationResultMsg, executorHubSwitchResultMsg,
+	case executorDirectoriesResultMsg, executorHubOperationResultMsg, executorHubSwitchResultMsg,
 		component.ExecutorsPopupWorkDirChosenMsg, component.ExecutorsPopupConnectProfileMsg,
 		component.ExecutorsPopupSelectLocalMsg, component.ExecutorsPopupStartSetupConnectMsg,
 		component.ExecutorsPopupWorkDirQueryMsg, component.ExecutorsPopupDeleteProfileMsg,
@@ -303,39 +299,17 @@ func assertExecutorSnapshotsEqual(t *testing.T, step string, sim, hub []executor
 
 // TestExecutorsPopupOverRPCParity drives the same user-message sequence —
 // open, set up a remote executor through the work-directory step, switch to
-// local, then reconnect the saved profile — against the in-process sim
-// backend and against the hub RPC backend, pinning that every visible popup
-// state and executor binding matches. It also pins the exact RPC sequence the
-// hub path emits: every remote-executor operation is a hub RPC, with no
-// client-side connector or database touch.
+// local, then reconnect the saved profile — against the simulated HubClient
+// backend (tui mock) and against the hub RPC backend, pinning that every
+// visible popup state and executor binding matches. It also pins the exact
+// RPC sequence the hub path emits: every remote-executor operation is a hub
+// RPC (with a single ExecutorsList call per popup open, no redundant
+// ExecutorsHints RPC), with no client-side connector or database touch.
 func TestExecutorsPopupOverRPCParity(t *testing.T) {
-	// sim backend: local database + mock daemon (the Phase 4 flow).
-	database, err := db.InitDB(filepath.Join(t.TempDir(), "parity-executors.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	underlying, err := database.DB.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = underlying.Close() })
-
-	connector := newMockRemoteConnector()
-	t.Cleanup(func() { _ = connector.Close() })
-	seed, err := connector.Connect(context.Background(), db.RemoteExecutorProfile{}, nil)
-	if err != nil {
-		t.Fatalf("seed the mock daemon: %v", err)
-	}
-	_ = seed.Close()
-	for _, child := range []string{"alpha", "beta"} {
-		if err := os.MkdirAll(filepath.Join(connector.root, "workspace", child), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	simClient := &executorSwitchTestClient{testAgentClient: &testAgentClient{}, localKey: "local-session-key"}
-	simModel := NewBasicStateModelWithData(database)
+	// sim backend: SimAgentClient implementing HubClient in memory.
+	simClient := NewSimAgentClient(SimAgentConfig{})
+	simModel := NewBasicStateModel("")
 	simModel.Agent = simClient
-	simModel.RemoteConnector = connector
 
 	// hub backend: scripted executor RPCs.
 	hub := newScriptedExecutorHub(t)
@@ -376,7 +350,7 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 	}
 
 	// Step 4: choose a nonexistent directory; both ask for confirmation.
-	simModel.ExecutorsPopup.WorkDir = filepath.Join(connector.root, "workspace", "newdir")
+	simModel.ExecutorsPopup.WorkDir = "~/newdir"
 	hubModel.ExecutorsPopup.WorkDir = "~/newdir"
 	simModel.ExecutorsPopup.SetDirectories(nil, false)
 	hubModel.ExecutorsPopup.SetDirectories(nil, false)
@@ -401,9 +375,9 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 	if simModel.ExecutorsPopupVisible || hubModel.ExecutorsPopupVisible {
 		t.Fatalf("popup left open after switch: sim=%t hub=%t", simModel.ExecutorsPopupVisible, hubModel.ExecutorsPopupVisible)
 	}
-	simProfiles, err := database.ListRemoteExecutorProfiles()
-	if err != nil || len(simProfiles) != 1 || simProfiles[0].ID != simModel.ExecutorID {
-		t.Fatalf("sim saved profiles = %+v executor=%q err=%v", simProfiles, simModel.ExecutorID, err)
+	simList, err := simClient.ExecutorsList()
+	if err != nil || len(simList.Profiles) != 1 || simList.Profiles[0].ID != simModel.ExecutorID {
+		t.Fatalf("sim saved profiles = %+v executor=%q err=%v", simList.Profiles, simModel.ExecutorID, err)
 	}
 	hub.mu.Lock()
 	hubCreated := hub.created
@@ -429,9 +403,7 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 		t.Fatalf("local switch: sim=%q/%q hub=%q/%q", simModel.ExecutorID, simModel.ExecutorLabel, hubModel.ExecutorID, hubModel.ExecutorLabel)
 	}
 
-	// Step 7: reconnect the saved profile. The hub resolves the stored
-	// credential inside executors_connect, so the visible sequence matches
-	// the sim's connect → attach → switch chain.
+	// Step 7: reconnect the saved profile.
 	simModel, simSnapshots = driveExecutorFlow(t, simModel, component.InputSubmitMsg{Value: "/executors"})
 	hubModel, hubSnapshots = driveExecutorFlow(t, hubModel, component.InputSubmitMsg{Value: "/executors"})
 	assertExecutorSnapshotsEqual(t, "reopen-profile", simSnapshots, hubSnapshots)
@@ -443,24 +415,22 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 	if simModel.ExecutorLabel != "test executor (deploy@mock-host)" || hubModel.ExecutorLabel != "test executor (deploy@mock-host)" {
 		t.Fatalf("reattach label parity: sim=%q hub=%q", simModel.ExecutorLabel, hubModel.ExecutorLabel)
 	}
-	if simModel.ExecutorID != simProfiles[0].ID || hubModel.ExecutorID != "hub-exec-1" {
+	if simModel.ExecutorID != simList.Profiles[0].ID || hubModel.ExecutorID != "hub-exec-1" {
 		t.Fatalf("reattach binding: sim=%q hub=%q", simModel.ExecutorID, hubModel.ExecutorID)
 	}
 
 	// The hub path issued only executor RPCs (plus the one-time command
-	// palette sync) — no local connector, no local database.
+	// palette sync) — one ExecutorsList per open (consuming list.Hints with no
+	// redundant ExecutorsHints RPC), no local connector, no local database.
 	want := []string{
 		wire.MethodCommandsList,
 		wire.MethodExecutorsList,
-		wire.MethodExecutorsHints,
 		wire.MethodExecutorsDirs,
 		wire.MethodExecutorsCreate,
 		wire.MethodExecutorSwitch,
 		wire.MethodExecutorsList,
-		wire.MethodExecutorsHints,
 		wire.MethodExecutorSwitch,
 		wire.MethodExecutorsList,
-		wire.MethodExecutorsHints,
 		wire.MethodExecutorsConnect,
 		wire.MethodExecutorSwitch,
 	}
@@ -472,8 +442,7 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 
 // TestHubPathExecutorsNoLocalDB pins the hub-path popup opening with no local
 // database and no client-side ssh/connector use: profiles and host hints
-// arrive entirely through executors_list, and no in-process connector is
-// armed.
+// arrive entirely through a single executors_list RPC.
 func TestHubPathExecutorsNoLocalDB(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	hub := newScriptedExecutorHub(t)
@@ -494,9 +463,6 @@ func TestHubPathExecutorsNoLocalDB(t *testing.T) {
 	model = updated.(BasicStateModel)
 	if !model.ExecutorsPopupVisible {
 		t.Fatal("executors popup did not open on the hub path")
-	}
-	if model.RemoteConnector != nil {
-		t.Fatalf("hub path armed an in-process connector: %T", model.RemoteConnector)
 	}
 	if len(model.ExecutorsPopup.Profiles) != 1 || model.ExecutorsPopup.Profiles[0].ID != "hub-exec-1" || model.ExecutorsPopup.Profiles[0].LastWorkDir != "/srv/work" {
 		t.Fatalf("popup profiles from executors_list = %+v", model.ExecutorsPopup.Profiles)
@@ -519,8 +485,7 @@ func TestHubPathExecutorsNoLocalDB(t *testing.T) {
 	}
 	for _, method := range calls {
 		if method != wire.MethodCommandsList && method != wire.MethodExecutorsList &&
-			method != wire.MethodExecutorsHints && method != wire.MethodExecutorsConnect &&
-			method != wire.MethodExecutorSwitch {
+			method != wire.MethodExecutorsConnect && method != wire.MethodExecutorSwitch {
 			t.Fatalf("hub-path issued unexpected RPC %q in %v", method, calls)
 		}
 	}

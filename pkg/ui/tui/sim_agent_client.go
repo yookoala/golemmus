@@ -12,7 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 const (
@@ -221,11 +222,12 @@ type SimAgentConfig struct {
 type SimAgentClient struct {
 	mu sync.Mutex
 
-	config         SimAgentConfig
-	random         *rand.Rand
-	localKey       string
-	activeExecutor executor.Executor
-	mockConnector  *mockRemoteConnector
+	config            SimAgentConfig
+	random            *rand.Rand
+	simProfiles       []wire.ExecutorProfileInfo
+	simDirs           map[string][]string
+	simKnownDirs      map[string]bool
+	simActiveExecutor agent.ExecutorState
 
 	events              chan *agent.Event
 	subscriptionContext context.Context
@@ -286,7 +288,9 @@ func NewSimAgentClient(config SimAgentConfig) *SimAgentClient {
 	return &SimAgentClient{
 		config:                      config,
 		random:                      random,
-		localKey:                    uuid.NewString(),
+		simDirs:                     map[string][]string{"~/": {"~/workspace"}},
+		simKnownDirs:                map[string]bool{"~/": true, "~/workspace": true},
+		simActiveExecutor:           agent.ExecutorState{ID: "local", Label: "local"},
 		traditionalChineseParagraph: random.Intn(2) == 1,
 	}
 }
@@ -361,40 +365,192 @@ func (c *SimAgentClient) Terminate() {
 	}
 }
 
-func (c *SimAgentClient) LocalSessionKey() string { return c.localKey }
-
 func (c *SimAgentClient) HasActiveSubagents() bool { return false }
 
-func (c *SimAgentClient) remoteConnector() RemoteConnector {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.mockConnector == nil {
-		c.mockConnector = newMockRemoteConnector()
-	}
-	return c.mockConnector
+func (c *SimAgentClient) SessionDirectory() string { return "" }
+
+func (c *SimAgentClient) AttachSession(string) (wire.SessionsAttachResult, error) {
+	return wire.SessionsAttachResult{}, errors.New("session browsing is unavailable in simulation mode")
 }
 
-// SwitchExecutor lets the mock TUI exercise the executor flow without an LLM
-// agent. It records the active executor and publishes the same state event.
-func (c *SimAgentClient) SwitchExecutor(next executor.Executor) error {
+func (c *SimAgentClient) ViewSession(string) (wire.SessionsAttachResult, error) {
+	return wire.SessionsAttachResult{}, errors.New("session browsing is unavailable in simulation mode")
+}
+
+func (c *SimAgentClient) DetachSession(string) error { return nil }
+
+func (c *SimAgentClient) DeleteSession(string) error {
+	return errors.New("session delete is unavailable in simulation mode")
+}
+
+func (c *SimAgentClient) WatchSession(wire.SessionsAttachResult) error { return nil }
+
+func (c *SimAgentClient) CommitHubRestore(string) (wire.PrepareRestoreResult, error) {
+	return wire.PrepareRestoreResult{}, errors.New("session restore is unavailable in simulation mode")
+}
+
+func (c *SimAgentClient) TranscriptWindow(string, int, string) (wire.TranscriptTailResult, error) {
+	return wire.TranscriptTailResult{}, errors.New("transcript paging is unavailable in simulation mode")
+}
+
+func (c *SimAgentClient) SessionsList(string) ([]component.SessionBrowserRow, error) {
+	return nil, errors.New("session browsing is unavailable in simulation mode")
+}
+
+func (c *SimAgentClient) SessionsDirectories() ([]string, error) { return nil, nil }
+
+func (c *SimAgentClient) SubagentsState(string) (wire.SubagentsStateResult, error) {
+	return wire.SubagentsStateResult{}, nil
+}
+
+func simExecutorLabel(nickname, user, host string) string {
+	target := host
+	if user != "" {
+		target = user + "@" + host
+	}
+	if nickname != "" {
+		return nickname + " (" + target + ")"
+	}
+	return target
+}
+
+func (c *SimAgentClient) ensureSimExecutorsLocked() {
+	if c.simDirs == nil {
+		c.simDirs = map[string][]string{"~/": {"~/workspace"}}
+	}
+	if c.simKnownDirs == nil {
+		c.simKnownDirs = map[string]bool{"~/": true, "~/workspace": true}
+	}
+	if c.simActiveExecutor.ID == "" {
+		c.simActiveExecutor = agent.ExecutorState{ID: "local", Label: "local"}
+	}
+}
+
+func (c *SimAgentClient) ExecutorsList() (wire.ExecutorsListResult, error) {
 	c.mu.Lock()
-	c.activeExecutor = next
-	state := agent.ExecutorState{ID: "local", Label: "local"}
-	if next != nil {
-		identity := next.Identity()
-		state = agent.ExecutorState{
-			ID: identity.ID, Label: identity.Label, IsRemote: identity.IsRemote,
-			Host: identity.Host, User: identity.User, OS: identity.OS, Arch: identity.Arch, WorkDir: identity.WorkDir,
+	defer c.mu.Unlock()
+	c.ensureSimExecutorsLocked()
+	return wire.ExecutorsListResult{
+		Profiles: append([]wire.ExecutorProfileInfo(nil), c.simProfiles...),
+	}, nil
+}
+
+func (c *SimAgentClient) ExecutorsConnect(profileID string) (wire.ExecutorsOpResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureSimExecutorsLocked()
+	for _, profile := range c.simProfiles {
+		if profile.ID == profileID {
+			return wire.ExecutorsOpResult{
+				Executor: wire.ExecutorSummary{
+					ID: profile.ID, Label: profile.Label, IsRemote: true,
+					Host: profile.Host, User: profile.User, Nickname: profile.Nickname,
+					WorkDir: profile.LastWorkDir, Ready: true,
+				},
+			}, nil
 		}
 	}
-	c.mu.Unlock()
+	return wire.ExecutorsOpResult{}, fmt.Errorf("unknown simulated executor profile %q", profileID)
+}
+
+func (c *SimAgentClient) ExecutorsCreate(params wire.ExecutorsCreateParams) (wire.ExecutorsOpResult, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureSimExecutorsLocked()
+	var profile wire.ExecutorProfileInfo
+	foundIdx := -1
+	if params.ProfileID != "" {
+		for index, candidate := range c.simProfiles {
+			if candidate.ID == params.ProfileID {
+				profile = candidate
+				foundIdx = index
+				break
+			}
+		}
+	}
+	if foundIdx < 0 {
+		id := params.ProfileID
+		if id == "" {
+			id = uuid.NewString()
+		}
+		profile = wire.ExecutorProfileInfo{
+			ID:       id,
+			Label:    simExecutorLabel(params.Nickname, params.User, params.Host),
+			Host:     params.Host,
+			User:     params.User,
+			KeyFile:  params.KeyFile,
+			Nickname: params.Nickname,
+		}
+	}
+	profile.LastWorkDir = params.WorkDir
+	if foundIdx >= 0 {
+		c.simProfiles[foundIdx] = profile
+	} else {
+		c.simProfiles = append(c.simProfiles, profile)
+	}
+	if params.WorkDir != "" {
+		c.simKnownDirs[params.WorkDir] = true
+	}
+	return wire.ExecutorsOpResult{
+		Executor: wire.ExecutorSummary{
+			ID: profile.ID, Label: profile.Label, IsRemote: true,
+			Host: profile.Host, User: profile.User, Nickname: profile.Nickname,
+			WorkDir: profile.LastWorkDir, Ready: true,
+		},
+	}, nil
+}
+
+func (c *SimAgentClient) ExecutorsDelete(profileID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := c.simProfiles[:0]
+	for _, profile := range c.simProfiles {
+		if profile.ID != profileID {
+			kept = append(kept, profile)
+		}
+	}
+	c.simProfiles = kept
+	return nil
+}
+
+func (c *SimAgentClient) ExecutorsDirs(params wire.ExecutorsDirsParams) (wire.ExecutorsDirsResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureSimExecutorsLocked()
+	return wire.ExecutorsDirsResult{
+		Directories: append([]string(nil), c.simDirs[params.Prefix]...),
+		ExactExists: c.simKnownDirs[params.Prefix],
+	}, nil
+}
+
+func (c *SimAgentClient) ExecutorSwitch(executorID string) (wire.ExecutorSwitchResult, error) {
+	c.mu.Lock()
+	c.ensureSimExecutorsLocked()
+	state := agent.ExecutorState{ID: "local", Label: "local"}
+	if executorID != "" && executorID != "local" {
+		matched := false
+		for _, profile := range c.simProfiles {
+			if profile.ID == executorID {
+				state = agent.ExecutorState{
+					ID: profile.ID, Label: profile.Label, IsRemote: true,
+					Host: profile.Host, User: profile.User, WorkDir: profile.LastWorkDir,
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			c.mu.Unlock()
+			return wire.ExecutorSwitchResult{}, fmt.Errorf("unknown simulated executor %q", executorID)
+		}
+	}
+	c.simActiveExecutor = state
 	ctx := c.subscriptionContext
 	c.mu.Unlock()
 	if ctx != nil {
 		c.publish(ctx, &agent.Event{Kind: agent.EventKindExecutorState, ExecutorState: &state})
 	}
-	return nil
+	return wire.ExecutorSwitchResult{State: state}, nil
 }
 
 func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string, paragraphCount int) {
@@ -963,9 +1119,5 @@ func (c *SimAgentClient) cancelSubscriptionAndWait() {
 		close(c.events)
 	}
 	close(c.subscriptionDone)
-	connector := c.mockConnector
 	c.mu.Unlock()
-	if connector != nil {
-		_ = connector.Close()
-	}
 }

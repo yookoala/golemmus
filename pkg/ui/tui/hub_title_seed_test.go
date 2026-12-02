@@ -49,21 +49,12 @@ func runHubFlowCommands(t *testing.T, m BasicStateModel, cmd tea.Cmd) BasicState
 	return m
 }
 
-// TestHubPathTitleSummarizerNotClientTriggered pins the Phase 5 seam: on the
-// hub path the TUI never calls the client-side title summarizer — titles are
-// generated hub-side and reach clients through session summaries — while the
-// display keeps its local fallback title until then. The other half (sim and
-// local clients still summarize client-side) is pinned by the pre-existing
-// summarizer tests in basic_state_model_test.go.
-func TestHubPathTitleSummarizerNotClientTriggered(t *testing.T) {
+// TestHubPathTitleUsesFallbackUntilHubStatusArrives pins that the TUI sets a
+// local fallback title synchronously on the first prompt, sends the prompt
+// immediately over RPC, and updates the title when a hubSessionStatusMsg
+// carrying the daemon-generated title arrives.
+func TestHubPathTitleUsesFallbackUntilHubStatusArrives(t *testing.T) {
 	hub := newScriptedExecutorHub(t)
-
-	calls := 0
-	SetTitleSummarizer(func(string) (string, error) {
-		calls++
-		return "client-side title", nil
-	})
-	t.Cleanup(func() { SetTitleSummarizer(nil) })
 
 	model := NewBasicStateModel("")
 	model.Agent = hub.client
@@ -71,9 +62,6 @@ func TestHubPathTitleSummarizerNotClientTriggered(t *testing.T) {
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: "hello world prompt"})
 	model = runHubFlowCommands(t, updated.(BasicStateModel), cmd)
 
-	if calls != 0 {
-		t.Fatalf("the hub path triggered the client title summarizer %d times, want 0", calls)
-	}
 	if want := fallbackSessionTitle("hello world prompt"); model.SessionTitle != want {
 		t.Fatalf("hub path session title = %q, want the local fallback %q until hub titles arrive", model.SessionTitle, want)
 	}
@@ -85,6 +73,12 @@ func TestHubPathTitleSummarizerNotClientTriggered(t *testing.T) {
 	}
 	if !sent {
 		t.Fatalf("the hub path never sent the prompt over RPC: %v", hub.servedCalls())
+	}
+
+	updated, _ = model.Update(hubSessionStatusMsg{Title: "Hub Summarized Title"})
+	model = updated.(BasicStateModel)
+	if model.SessionTitle != "Hub Summarized Title" || model.OutputBox.Title != "Hub Summarized Title" {
+		t.Fatalf("title after hubSessionStatusMsg = %q / output=%q", model.SessionTitle, model.OutputBox.Title)
 	}
 }
 
@@ -201,17 +195,18 @@ func TestViewerAttachSeedsSubagentTabs(t *testing.T) {
 	}
 }
 
-// TestSimAttachSeedingStaysStreamed pins that a client without the subagent
-// snapshot seam (the sim client) never triggers the hub seeding step: its
-// attach path emits no subagents_state fetch and its tabs still arrive through
-// streamed lifecycle events.
+// TestSimPathDoesNotSeedSubagentTabs pins that the sim client returns an empty
+// subagent snapshot (producing no subagentSeedMsg) while streamed lifecycle
+// events still populate subagent tabs.
 func TestSimPathDoesNotSeedSubagentTabs(t *testing.T) {
 	model := NewBasicStateModel()
 	client := NewSimAgentClient(SimAgentConfig{})
 	model.Agent = client
 
 	if cmd := model.seedSubagentTabs("some-session"); cmd != nil {
-		t.Fatal("the sim client (no subagents_state seam) produced a hub seed command")
+		if msg := cmd(); msg != nil {
+			t.Fatalf("the sim client produced unexpected subagent seed message: %#v", msg)
+		}
 	}
 	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindSubagent, SubagentID: "streamed-sub",

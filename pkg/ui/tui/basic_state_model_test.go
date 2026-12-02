@@ -1,11 +1,9 @@
 package tui
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
-	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -46,20 +43,6 @@ type activeSubagentsTestClient struct {
 }
 
 func (client *activeSubagentsTestClient) HasActiveSubagents() bool { return client.active }
-
-type executorSwitchTestClient struct {
-	*testAgentClient
-	localKey string
-	current  executor.Executor
-	switches int
-}
-
-func (client *executorSwitchTestClient) LocalSessionKey() string { return client.localKey }
-func (client *executorSwitchTestClient) SwitchExecutor(next executor.Executor) error {
-	client.current = next
-	client.switches++
-	return nil
-}
 
 func (client *commandListingTestClient) Commands() []agent.CommandInfo {
 	return client.commands
@@ -357,6 +340,7 @@ func TestBasicStateModelSettingsPaletteSelectionRestoresCtrlPDraft(t *testing.T)
 
 func TestBasicStateModelExecutorsCommandOpensPopupAndRestoresCtrlPDraft(t *testing.T) {
 	model := NewBasicStateModel("saved draft")
+	model.Agent = NewSimAgentClient(SimAgentConfig{})
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(component.InputSubmitMsg{Value: "/executors"})
@@ -373,6 +357,7 @@ func TestBasicStateModelExecutorsCommandOpensPopupAndRestoresCtrlPDraft(t *testi
 
 func TestBasicStateModelExecutorsPaletteSelectionOpensPopup(t *testing.T) {
 	model := NewBasicStateModel("saved draft")
+	model.Agent = &browserFlowTestClient{}
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
@@ -437,22 +422,10 @@ func TestBasicStateModelIgnoresStaleExecutorDirectorySuggestions(t *testing.T) {
 }
 
 func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testing.T) {
-	database, err := db.InitDB(filepath.Join(t.TempDir(), "executors.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	underlying, err := database.DB.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = underlying.Close() })
-
-	connector := newMockRemoteConnector()
-	t.Cleanup(func() { _ = connector.Close() })
-	client := &executorSwitchTestClient{testAgentClient: &testAgentClient{}, localKey: "local-session-key"}
-	model := NewBasicStateModelWithData(database)
+	client := NewSimAgentClient(SimAgentConfig{})
+	model := NewBasicStateModel()
 	model.Agent = client
-	model.RemoteConnector = connector
+
 	updated, _ := model.Update(component.InputSubmitMsg{Value: "/executors"})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
@@ -465,7 +438,7 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	updated, connectCmd := model.Update(component.ExecutorsPopupStartSetupConnectMsg{Host: "mock-host", User: "deploy", Nickname: "test executor"})
 	model = updated.(BasicStateModel)
 	if connectCmd == nil {
-		t.Fatal("setup did not start connector")
+		t.Fatal("setup did not start connection")
 	}
 	updated, queryCmd := model.Update(connectCmd())
 	model = updated.(BasicStateModel)
@@ -474,8 +447,7 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	}
 	updated, _ = model.Update(queryCmd())
 	model = updated.(BasicStateModel)
-	newDirectory := filepath.Join(model.executorFlow.connection.DefaultWorkDir(), "newdir")
-	model.ExecutorsPopup.WorkDir = newDirectory
+	model.ExecutorsPopup.WorkDir = "~/newdir"
 	model.ExecutorsPopup.SetDirectories(nil, false)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
@@ -502,29 +474,12 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	if model.ExecutorID == "local" || model.ExecutorLabel != "test executor (deploy@mock-host)" || model.ExecutorsPopupVisible {
 		t.Fatalf("remote executor switch = id:%q label:%q popup:%t", model.ExecutorID, model.ExecutorLabel, model.ExecutorsPopupVisible)
 	}
-	result, err := client.current.ExecuteTool(context.Background(), executor.ToolRequest{
-		ToolName: "bash",
-		Input:    `{"command":"printf bridge-alive"}`,
-	})
-	if err != nil || result.Status != "success" || !strings.Contains(result.Stdout, "bridge-alive") {
-		t.Fatalf("remote tool after executor switch = %#v, %v", result, err)
-	}
 	if !strings.Contains(model.Sidebar.View(), "EXECUTOR") || !strings.Contains(model.Sidebar.View(), "test executor (deploy@mock-host)") {
 		t.Fatalf("sidebar did not display remote executor: %q", model.Sidebar.View())
 	}
-	if info, err := os.Stat(newDirectory); err != nil || !info.IsDir() {
-		t.Fatalf("remote directory was not created: info=%v err=%v", info, err)
-	}
-	profiles, err := database.ListRemoteExecutorProfiles()
-	if err != nil || len(profiles) != 1 || profiles[0].Label() != model.ExecutorLabel {
-		t.Fatalf("saved profiles = %+v, err=%v", profiles, err)
-	}
-	credential, err := database.GetExecutorSessionCredential(client.localKey, profiles[0].ID)
-	if err != nil || credential == nil || len(credential.Password) != 32 || credential.WorkDir != newDirectory {
-		t.Fatalf("saved session credential = %+v, err=%v", credential, err)
-	}
-	firstSessionID := credential.RemoteSessionID
+	firstProfileID := model.ExecutorID
 
+	// Switch back to local.
 	updated, _ = model.Update(component.InputSubmitMsg{Value: "/executors"})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
@@ -538,10 +493,11 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	}
 	updated, _ = model.Update(switchCmd())
 	model = updated.(BasicStateModel)
-	if model.ExecutorID != "local" || client.current != nil {
-		t.Fatalf("switching local failed: executor=%q client current=%v", model.ExecutorID, client.current)
+	if model.ExecutorID != "local" || model.ExecutorLabel != "local" {
+		t.Fatalf("switching local failed: executor=%q label=%q", model.ExecutorID, model.ExecutorLabel)
 	}
 
+	// Reconnect the saved profile.
 	updated, _ = model.Update(component.InputSubmitMsg{Value: "/executors"})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
@@ -553,25 +509,19 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	if model.ExecutorsPopup.Mode != component.ExecutorsModeConnecting || connectCmd == nil {
 		t.Fatalf("saved remote profile did not begin connecting: mode=%v cmd=%t", model.ExecutorsPopup.Mode, connectCmd != nil)
 	}
-	updated, attachCmd := model.Update(connectCmd())
-	model = updated.(BasicStateModel)
-	if model.ExecutorsPopup.Mode != component.ExecutorsModeConnecting || attachCmd == nil {
-		t.Fatalf("saved remote profile did not attempt auto-attach: mode=%v cmd=%t", model.ExecutorsPopup.Mode, attachCmd != nil)
-	}
-	updated, switchCmd = model.Update(attachCmd())
+	updated, switchCmd = model.Update(connectCmd())
 	model = updated.(BasicStateModel)
 	if model.ExecutorsPopup.Mode != component.ExecutorsModeConnecting || switchCmd == nil {
-		t.Fatalf("attaching saved session did not proceed to switch: mode=%v cmd=%t", model.ExecutorsPopup.Mode, switchCmd != nil)
+		t.Fatalf("reconnecting saved profile did not proceed to switch: mode=%v cmd=%t", model.ExecutorsPopup.Mode, switchCmd != nil)
 	}
-	switchResult, ok := switchCmd().(executorSwitchResultMsg)
+	switchResult, ok := switchCmd().(executorHubSwitchResultMsg)
 	if !ok || switchResult.err != nil {
 		t.Fatalf("reattach switch result = %#v", switchResult)
 	}
 	updated, _ = model.Update(switchResult)
 	model = updated.(BasicStateModel)
-	reattached, err := database.GetExecutorSessionCredential(client.localKey, profiles[0].ID)
-	if err != nil || reattached == nil || reattached.RemoteSessionID != firstSessionID || model.ExecutorID != profiles[0].ID {
-		t.Fatalf("remote executor did not auto-reattach: credential=%+v executor=%q err=%v", reattached, model.ExecutorID, err)
+	if model.ExecutorID != firstProfileID || model.ExecutorLabel != "test executor (deploy@mock-host)" {
+		t.Fatalf("remote executor did not reattach: id=%q want=%q label=%q", model.ExecutorID, firstProfileID, model.ExecutorLabel)
 	}
 }
 
@@ -706,184 +656,7 @@ func TestBasicStateModelWithRestoredConversationAcceptsNewTurn(t *testing.T) {
 	}
 }
 
-func TestFirstPromptTitleSummaryHoldsAndReleasesOriginalPrompt(t *testing.T) {
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	SetTitleSummarizer(func(prompt string) (string, error) {
-		if prompt != "A first question" {
-			t.Errorf("summarizer prompt = %q", prompt)
-		}
-		close(entered)
-		<-release
-		return "First question", nil
-	})
-	t.Cleanup(func() { SetTitleSummarizer(nil) })
-
-	client := &testAgentClient{}
-	model := newBasicStateModelWithConversation(nil, nil, "")
-	model.Agent = client
-	model.ModelID, model.ProviderName = "qwen3-coder", "llama-remote"
-	updated, summarize := model.Update(component.InputSubmitMsg{Value: "A first question"})
-	model = updated.(BasicStateModel)
-	items := model.Conversation.Transcript.Snapshot().Items
-	if summarize == nil || !model.Receiving || len(client.requests) != 0 || len(items) != 1 || items[0].Text != "A first question" {
-		t.Fatalf("first prompt was not visible during title summary: receiving=%t requests=%d transcript=%+v", model.Receiving, len(client.requests), items)
-	}
-	if items[0].Model != "qwen3-coder" || items[0].Provider != "llama-remote" || !strings.Contains(ansi.Strip(model.OutputBox.Content), "A first question") {
-		t.Fatalf("submitted prompt metadata/render missing before agent event: item=%+v content=%q", items[0], ansi.Strip(model.OutputBox.Content))
-	}
-
-	result := make(chan tea.Msg, 1)
-	go func() { result <- summarize() }()
-	<-entered
-	if len(client.requests) != 0 {
-		t.Fatal("agent request was sent before title summary completed")
-	}
-	close(release)
-	updated, send := model.Update(<-result)
-	model = updated.(BasicStateModel)
-	if model.OutputBox.Title != "First question" || send == nil {
-		t.Fatalf("resolved title=%q send command=%t", model.OutputBox.Title, send != nil)
-	}
-	if msg := send(); msg == nil {
-		t.Fatal("released agent request returned no result")
-	}
-	if len(client.requests) != 1 || client.requests[0].Content != "A first question" {
-		t.Fatalf("released requests = %+v", client.requests)
-	}
-	if items = model.Conversation.Transcript.Snapshot().Items; len(items) != 1 || client.requests[0].TurnID != string(items[0].TurnID) {
-		t.Fatalf("title release duplicated or changed prompt turn: items=%+v request=%+v", items, client.requests[0])
-	}
-}
-
-func TestFirstPromptTitleSummaryReleasesIntoRestoredConversation(t *testing.T) {
-	SetTitleSummarizer(func(string) (string, error) { return "Restored session prompt", nil })
-	t.Cleanup(func() { SetTitleSummarizer(nil) })
-	client := &testAgentClient{}
-	model := newBasicStateModelWithConversation(nil, nil, "")
-	model.Agent = client
-	model.ModelID, model.ProviderName = "model-a", "provider-a"
-	updated, summarize := model.Update(component.InputSubmitMsg{Value: "first prompt"})
-	model = updated.(BasicStateModel)
-	originalConversation := model.Conversation
-	originalItems := originalConversation.Transcript.Snapshot().Items
-	if summarize == nil || len(originalItems) != 1 {
-		t.Fatalf("initial prompt was not appended before summary: command=%t items=%+v", summarize != nil, originalItems)
-	}
-
-	restoredConversation := component.NewConversationModel()
-	model.Conversation = restoredConversation
-	updated, send := model.Update(summarize())
-	model = updated.(BasicStateModel)
-	if send == nil {
-		t.Fatal("restored prompt release returned no agent command")
-	}
-	items := model.Conversation.Transcript.Snapshot().Items
-	if len(items) != 1 || items[0].Text != "first prompt" || items[0].Model != "model-a" || items[0].Provider != "provider-a" {
-		t.Fatalf("prompt did not land in restored conversation: %+v", items)
-	}
-	if items[0].TurnID == originalItems[0].TurnID {
-		t.Fatalf("restored prompt reused old turn ID %q", items[0].TurnID)
-	}
-	if got := originalConversation.Transcript.Snapshot().Items; len(got) != 1 {
-		t.Fatalf("original conversation prompt was duplicated: %+v", got)
-	}
-	_ = send()
-	if len(client.requests) != 1 || client.requests[0].TurnID != string(items[0].TurnID) {
-		t.Fatalf("restored prompt request = %+v, item = %+v", client.requests, items[0])
-	}
-}
-
-func TestFirstPromptTitleSummaryPreservesInputTypedDuringPrePhase(t *testing.T) {
-	SetTitleSummarizer(func(string) (string, error) { return "Pre phase", nil })
-	t.Cleanup(func() { SetTitleSummarizer(nil) })
-	client := &testAgentClient{}
-	model := newBasicStateModelWithConversation(nil, nil, "")
-	model.Agent = client
-	updated, summarize := model.Update(component.InputSubmitMsg{Value: "first prompt"})
-	model = updated.(BasicStateModel)
-	if summarize == nil {
-		t.Fatal("first prompt was not held during title summary")
-	}
-	model.SetInput("typed during pre-phase")
-	updated, send := model.Update(summarize())
-	model = updated.(BasicStateModel)
-	if model.InputBox.Value() != "typed during pre-phase" || model.PromptDraft != "typed during pre-phase" {
-		t.Fatalf("input typed during pre-phase lost on release: box=%q draft=%q", model.InputBox.Value(), model.PromptDraft)
-	}
-	if model.OutputBox.Title != "Pre phase" || send == nil {
-		t.Fatalf("title=%q send=%t", model.OutputBox.Title, send != nil)
-	}
-	if msg := send(); msg == nil {
-		t.Fatal("released agent request returned no result")
-	}
-	if len(client.requests) != 1 || client.requests[0].Content != "first prompt" {
-		t.Fatalf("released requests = %+v", client.requests)
-	}
-}
-
-func TestFirstPromptTitleSummaryPreservesEscapedSlashMessage(t *testing.T) {
-	SetTitleSummarizer(func(prompt string) (string, error) {
-		if prompt != "/literal" {
-			t.Errorf("summarizer prompt = %q, want %q", prompt, "/literal")
-		}
-		return "Literal slash", nil
-	})
-	t.Cleanup(func() { SetTitleSummarizer(nil) })
-	client := &testAgentClient{}
-	model := newBasicStateModelWithConversation(nil, nil, "")
-	model.Agent = client
-	updated, summarize := model.Update(component.InputSubmitMsg{Value: "//literal"})
-	model = updated.(BasicStateModel)
-	updated, send := model.Update(summarize())
-	model = updated.(BasicStateModel)
-	if send == nil {
-		t.Fatal("released escaped-slash message returned no command")
-	}
-	_ = send()
-	if len(client.requests) != 1 {
-		t.Fatalf("released escaped-slash request count = %d", len(client.requests))
-	}
-	if client.requests[0].Kind == agent.RequestKindCommand || client.requests[0].Content != "/literal" {
-		t.Fatalf("released escaped-slash request = %+v", *client.requests[0])
-	}
-}
-
-func TestFirstPromptTitleSummaryFailureUsesFallback(t *testing.T) {
-	for _, test := range []struct {
-		name  string
-		title string
-		err   error
-	}{
-		{name: "error", err: errors.New("summary failed")},
-		{name: "empty result"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			SetTitleSummarizer(func(string) (string, error) { return test.title, test.err })
-			t.Cleanup(func() { SetTitleSummarizer(nil) })
-			client := &testAgentClient{}
-			model := newBasicStateModelWithConversation(nil, nil, "")
-			model.Agent = client
-			updated, summarize := model.Update(component.InputSubmitMsg{Value: "A prompt whose summary fails"})
-			model = updated.(BasicStateModel)
-			if summarize == nil {
-				t.Fatal("title summary command is nil")
-			}
-			updated, send := model.Update(summarize())
-			model = updated.(BasicStateModel)
-			if model.OutputBox.Title != "A prompt whose summary fails" || send == nil {
-				t.Fatalf("fallback title=%q send command=%t", model.OutputBox.Title, send != nil)
-			}
-			_ = send()
-			if len(client.requests) != 1 || client.requests[0].Content != "A prompt whose summary fails" {
-				t.Fatalf("fallback requests = %+v", client.requests)
-			}
-		})
-	}
-}
-
-func TestFirstPromptWithoutSummarizerSetsFallbackSynchronously(t *testing.T) {
-	SetTitleSummarizer(nil)
+func TestFirstPromptSetsFallbackTitleSynchronously(t *testing.T) {
 	client := &testAgentClient{}
 	model := newBasicStateModelWithConversation(nil, nil, "")
 	model.Agent = client
@@ -903,11 +676,8 @@ func TestFirstPromptWithoutSummarizerSetsFallbackSynchronously(t *testing.T) {
 	}
 }
 
-func TestTitleSummaryRunsOnlyForFirstPromptOfFreshUntitledSession(t *testing.T) {
+func TestFallbackTitleRunsOnlyForFirstPromptOfFreshUntitledSession(t *testing.T) {
 	t.Run("non-empty conversation", func(t *testing.T) {
-		calls := 0
-		SetTitleSummarizer(func(string) (string, error) { calls++; return "unused", nil })
-		t.Cleanup(func() { SetTitleSummarizer(nil) })
 		conversation := component.NewConversationModel()
 		conversation.AppendUserMessage("previous prompt", "", "")
 		client := &testAgentClient{}
@@ -915,61 +685,50 @@ func TestTitleSummaryRunsOnlyForFirstPromptOfFreshUntitledSession(t *testing.T) 
 		model.Agent = client
 		updated, command := model.Update(component.InputSubmitMsg{Value: "next prompt"})
 		model = updated.(BasicStateModel)
-		if calls != 0 || command == nil {
-			t.Fatalf("resume summary calls=%d command=%t", calls, command != nil)
+		if command == nil || model.OutputBox.Title != "" {
+			t.Fatalf("resume title=%q command=%t", model.OutputBox.Title, command != nil)
 		}
 		_ = command()
 	})
 
 	t.Run("second message", func(t *testing.T) {
-		calls := 0
-		SetTitleSummarizer(func(string) (string, error) { calls++; return "first", nil })
-		t.Cleanup(func() { SetTitleSummarizer(nil) })
 		client := &testAgentClient{}
 		model := newBasicStateModelWithConversation(nil, nil, "")
 		model.Agent = client
 		updated, first := model.Update(component.InputSubmitMsg{Value: "first"})
 		model = updated.(BasicStateModel)
-		updated, send := model.Update(first())
-		model = updated.(BasicStateModel)
-		_ = send()
+		_ = first()
 		model.Receiving = false
 		updated, second := model.Update(component.InputSubmitMsg{Value: "second"})
 		model = updated.(BasicStateModel)
-		if calls != 1 || second == nil {
-			t.Fatalf("second prompt summary calls=%d command=%t", calls, second != nil)
+		if second == nil || model.OutputBox.Title != "first" {
+			t.Fatalf("second prompt title=%q command=%t", model.OutputBox.Title, second != nil)
 		}
 		_ = second()
 	})
 
 	t.Run("pre-set title", func(t *testing.T) {
-		calls := 0
-		SetTitleSummarizer(func(string) (string, error) { calls++; return "unused", nil })
-		t.Cleanup(func() { SetTitleSummarizer(nil) })
 		client := &testAgentClient{}
 		model := newBasicStateModelWithConversation(nil, nil, "")
 		model.Agent = client
 		model.setInitialSessionTitle("Injected title")
 		updated, command := model.Update(component.InputSubmitMsg{Value: "first"})
 		model = updated.(BasicStateModel)
-		if calls != 0 || command == nil || model.OutputBox.Title != "Injected title" {
-			t.Fatalf("pre-set title=%q summary calls=%d command=%t", model.OutputBox.Title, calls, command != nil)
+		if command == nil || model.OutputBox.Title != "Injected title" {
+			t.Fatalf("pre-set title=%q command=%t", model.OutputBox.Title, command != nil)
 		}
 		_ = command()
 	})
 }
 
-func TestCommandDoesNotConsumeFirstPromptTitleSummary(t *testing.T) {
-	calls := 0
-	SetTitleSummarizer(func(string) (string, error) { calls++; return "First prompt", nil })
-	t.Cleanup(func() { SetTitleSummarizer(nil) })
+func TestCommandDoesNotConsumeFirstPromptFallbackTitle(t *testing.T) {
 	client := &testAgentClient{}
 	model := newBasicStateModelWithConversation(nil, nil, "")
 	model.Agent = client
 	updated, command := model.Update(component.InputSubmitMsg{Value: "/compact"})
 	model = updated.(BasicStateModel)
-	if command == nil || calls != 0 {
-		t.Fatalf("command request=%t summary calls=%d", command != nil, calls)
+	if command == nil || model.OutputBox.Title != "" {
+		t.Fatalf("command request=%t title=%q", command != nil, model.OutputBox.Title)
 	}
 	_ = command()
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
@@ -983,15 +742,10 @@ func TestCommandDoesNotConsumeFirstPromptTitleSummary(t *testing.T) {
 		t.Fatal("command event did not add its output to the transcript")
 	}
 	model.Receiving = false
-	updated, summary := model.Update(component.InputSubmitMsg{Value: "first user prompt"})
+	updated, send := model.Update(component.InputSubmitMsg{Value: "first user prompt"})
 	model = updated.(BasicStateModel)
-	if summary == nil || calls != 0 || !model.Receiving {
-		t.Fatalf("first user prompt summary command=%t calls=%d receiving=%t", summary != nil, calls, model.Receiving)
-	}
-	updated, send := model.Update(summary())
-	model = updated.(BasicStateModel)
-	if calls != 1 || model.OutputBox.Title != "First prompt" || send == nil {
-		t.Fatalf("resolved title=%q calls=%d send=%t", model.OutputBox.Title, calls, send != nil)
+	if send == nil || !model.Receiving || model.OutputBox.Title != "first user prompt" {
+		t.Fatalf("resolved title=%q send=%t receiving=%t", model.OutputBox.Title, send != nil, model.Receiving)
 	}
 	_ = send()
 }
@@ -1682,6 +1436,7 @@ func TestGlobalStateSubagentEventCapturesExecutorID(t *testing.T) {
 
 func TestBasicStateModelExecutorSwitchDetachesAndReattachesIdleSubagentTabs(t *testing.T) {
 	model := NewBasicStateModel()
+	model.Agent = NewSimAgentClient(SimAgentConfig{})
 	model.ExecutorID, model.ExecutorLabel = "executor-a", "alpha"
 	model.Subagents = []*SubagentTabState{{ID: "child-a", Name: "researcher", ExecutorID: "executor-a", Status: agent.SubagentStatusSucceeded}}
 	model.ActiveTabID = "child-a"
@@ -3565,19 +3320,6 @@ func TestHubSessionStatusWarningPlumbing(t *testing.T) {
 	}
 }
 
-// hubRestoreTestClient is a fake AgentClient that also commits hub-held
-// restore handoffs (CommitHubRestore) like the remote client does.
-type hubRestoreTestClient struct {
-	*testAgentClient
-	result wire.PrepareRestoreResult
-	commit string
-}
-
-func (client *hubRestoreTestClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
-	client.commit = attachID
-	return client.result, nil
-}
-
 // browserFlowTestClient is the hub client surface the session browser drives:
 // a closed foreign-directory row attachable through the restore handshake,
 // with a baseline window and one older transcript page behind it.
@@ -3707,6 +3449,34 @@ func (c *browserFlowTestClient) TranscriptWindow(sessionID string, limit int, be
 		TotalItems: 4,
 	}, nil
 }
+
+func (c *browserFlowTestClient) ExecutorsList() (wire.ExecutorsListResult, error) {
+	return wire.ExecutorsListResult{}, nil
+}
+
+func (c *browserFlowTestClient) ExecutorsConnect(string) (wire.ExecutorsOpResult, error) {
+	return wire.ExecutorsOpResult{}, nil
+}
+
+func (c *browserFlowTestClient) ExecutorsCreate(wire.ExecutorsCreateParams) (wire.ExecutorsOpResult, error) {
+	return wire.ExecutorsOpResult{}, nil
+}
+
+func (c *browserFlowTestClient) ExecutorsDelete(string) error { return nil }
+
+func (c *browserFlowTestClient) ExecutorsDirs(wire.ExecutorsDirsParams) (wire.ExecutorsDirsResult, error) {
+	return wire.ExecutorsDirsResult{}, nil
+}
+
+func (c *browserFlowTestClient) ExecutorSwitch(string) (wire.ExecutorSwitchResult, error) {
+	return wire.ExecutorSwitchResult{}, nil
+}
+
+func (c *browserFlowTestClient) SubagentsState(string) (wire.SubagentsStateResult, error) {
+	return wire.SubagentsStateResult{}, nil
+}
+
+var _ HubClient = (*browserFlowTestClient)(nil)
 
 // browserFlowWindow builds one two-item transcript window for the paging test.
 func browserFlowWindow(turnID string, itemIDs [2]string, texts [2]string) wire.Window {

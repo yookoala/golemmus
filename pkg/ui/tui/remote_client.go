@@ -513,7 +513,7 @@ func (c *RemoteAgentClient) BackgroundSubagents() bool {
 
 // ExecutorsList reports the hub's executor overview: connected remote
 // executors, saved profiles, and daemon-side ssh host hints. It is part of
-// the Phase 5 hub executor seam (see executor_flow.go's hubExecutorClient).
+// HubClient.
 func (c *RemoteAgentClient) ExecutorsList() (wire.ExecutorsListResult, error) {
 	var result wire.ExecutorsListResult
 	if err := c.call(wire.MethodExecutorsList, struct{}{}, &result); err != nil {
@@ -523,7 +523,7 @@ func (c *RemoteAgentClient) ExecutorsList() (wire.ExecutorsListResult, error) {
 }
 
 // ExecutorsHints returns daemon-side ssh host entries for the setup form's
-// host autocomplete (the hub-path twin of the local path's ssh.LoadUserConfig).
+// host autocomplete.
 func (c *RemoteAgentClient) ExecutorsHints() ([]wire.ExecutorHostHint, error) {
 	var result wire.ExecutorsHintsResult
 	if err := c.call(wire.MethodExecutorsHints, wire.ExecutorsHintsParams{}, &result); err != nil {

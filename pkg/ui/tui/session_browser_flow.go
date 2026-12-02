@@ -16,32 +16,11 @@ import (
 // paging use; it mirrors hub.DefaultTailLimit, the window every attach carries.
 const tuiTailLimit = 500
 
-// hubSessionClient is the hub capability surface the session browser and the
-// view swap drive. *RemoteAgentClient satisfies it; local and sim clients do
-// not, and /sessions stays informational then.
-type hubSessionClient interface {
-	AttachSession(sessionID string) (wire.SessionsAttachResult, error)
-	ViewSession(sessionID string) (wire.SessionsAttachResult, error)
-	DetachSession(sessionID string) error
-	DeleteSession(sessionID string) error
-	WatchSession(attach wire.SessionsAttachResult) error
-	CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error)
-	TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error)
-	SessionsList(directory string) ([]component.SessionBrowserRow, error)
-	SessionsDirectories() ([]string, error)
-}
-
-// hubSessionClient resolves the browsing capability from m.Agent.
-func (m *BasicStateModel) hubSessionClient() (hubSessionClient, bool) {
-	client, ok := m.Agent.(hubSessionClient)
-	return client, ok
-}
-
 // browserListing adapts the browser's scopes to hub listing directories: the
 // current scope lists the directory of the session this connection views, and
 // the all scope asks the hub for everything (an empty directory argument).
 type browserListing struct {
-	client           hubSessionClient
+	client           HubClient
 	currentDirectory string
 }
 
@@ -125,13 +104,11 @@ type tailPagingState struct {
 func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	listing := component.SessionBrowserClient(noHubListing{})
 	current := m.SessionDirectory
-	if current == "" {
-		if provider, ok := m.Agent.(interface{ SessionDirectory() string }); ok {
-			current = provider.SessionDirectory()
+	if client, ok := m.hubClient(); ok {
+		if current == "" {
+			current = client.SessionDirectory()
 			m.SessionDirectory = current
 		}
-	}
-	if client, ok := m.hubSessionClient(); ok {
 		listing = browserListing{client: client, currentDirectory: current}
 	}
 	m.SessionBrowser = component.NewSessionBrowserModel(listing, current)
@@ -186,7 +163,7 @@ func (m *BasicStateModel) refreshBrowserRowFromSessionState(state wire.SessionSt
 // status hint — no mid-turn view swap. The RPC work runs in the returned
 // command and lands as sessionBrowserAttachResultMsg.
 func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, viewer bool) (BasicStateModel, tea.Cmd) {
-	client, ok := m.hubSessionClient()
+	client, ok := m.hubClient()
 	if !ok {
 		m.SessionBrowser.Status = "session attach needs a hub connection"
 		return *m, nil
@@ -205,7 +182,7 @@ func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, view
 // handshake for a cold row or the transcript tail for a live join, and the
 // subscription re-point. The returned message carries the baseline window the
 // view swap rebuilds from.
-func runHubAttach(client hubSessionClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
+func runHubAttach(client HubClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
 	var attach wire.SessionsAttachResult
 	var err error
 	if viewer {
@@ -258,7 +235,7 @@ func runHubAttach(client hubSessionClient, row component.SessionBrowserRow, view
 
 // deleteBrowserRow dispatches deletion of one confirmed closed session row.
 func (m *BasicStateModel) deleteBrowserRow(row component.SessionBrowserRow) (BasicStateModel, tea.Cmd) {
-	client, ok := m.hubSessionClient()
+	client, ok := m.hubClient()
 	if !ok {
 		m.SessionBrowser.Status = "session delete needs a hub connection"
 		return *m, nil
@@ -337,13 +314,6 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	return *m, tea.Batch(m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID))
 }
 
-// subagentSnapshotClient is the optional hub seam that reports a session's
-// subagent snapshot. *RemoteAgentClient carries it; sim and local clients do
-// not, and their subagent tabs keep arriving through streamed events.
-type subagentSnapshotClient interface {
-	SubagentsState(sessionID string) (wire.SubagentsStateResult, error)
-}
-
 // subagentSeedMsg carries one hub subagents_state response back to the model.
 type subagentSeedMsg struct {
 	SessionID string
@@ -351,10 +321,10 @@ type subagentSeedMsg struct {
 }
 
 // seedSubagentTabs fetches the hub-side subagent snapshot of a freshly attached
-// session. It is nil for a client without the seam (the sim/local paths stream
-// lifecycle events instead) and for an attach that resolved no session id.
+// session. It is nil for a client without HubClient or for an attach that
+// resolved no session id.
 func (m *BasicStateModel) seedSubagentTabs(sessionID string) tea.Cmd {
-	client, ok := m.Agent.(subagentSnapshotClient)
+	client, ok := m.hubClient()
 	if !ok || sessionID == "" {
 		return nil
 	}
@@ -409,7 +379,7 @@ func (m *BasicStateModel) pageTranscript(delta int) (BasicStateModel, tea.Cmd) {
 			m.SessionError = "No older transcript pages"
 			return *m, nil
 		}
-		client, ok := m.hubSessionClient()
+		client, ok := m.hubClient()
 		if !ok {
 			return *m, nil
 		}

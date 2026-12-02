@@ -27,15 +27,6 @@ type AgentClient interface {
 	Terminate()
 }
 
-// hubManagedAgent reports whether a session client is the hub RPC client. A
-// hub-backed session generates its title in the daemon (hub/summarizer.go) and
-// persists there, so the client-side title summarizer runs only for sim and
-// local agents.
-func hubManagedAgent(client AgentClient) bool {
-	_, ok := client.(*RemoteAgentClient)
-	return ok
-}
-
 type BasicStateModel struct {
 	GlobalState
 	Focus                  BasicStateFocus
@@ -46,14 +37,12 @@ type BasicStateModel struct {
 	SettingsPalette        component.SettingsPaletteModel
 	ExecutorsPopup         component.ExecutorsPopupModel
 	SessionBrowser         component.SessionBrowserModel
-	RemoteConnector        RemoteConnector
 	StopConfirmationUntil  time.Time
 	ModelSelectorVisible   bool
 	SettingsPaletteVisible bool
 	ExecutorsPopupVisible  bool
 	SessionBrowserVisible  bool
 	executorFlow           *executorFlowState
-	fallbackSessionKey     string
 	CommandsLoaded         bool
 	Selection              *agent.SelectionRequest
 	PromptHistoryIndex     int
@@ -83,8 +72,6 @@ const (
 var (
 	defaultEnterKeyModeMu sync.RWMutex
 	defaultEnterKeyMode   = component.EnterKeyModeSubmit
-	titleSummarizerMu     sync.RWMutex
-	titleSummarizer       func(string) (string, error)
 )
 
 // SetDefaultEnterKeyMode sets the config-derived mode used before persisted DB settings load.
@@ -101,19 +88,6 @@ func configuredDefaultEnterKeyMode() component.EnterKeyMode {
 	defaultEnterKeyModeMu.RLock()
 	defer defaultEnterKeyModeMu.RUnlock()
 	return defaultEnterKeyMode
-}
-
-// SetTitleSummarizer configures the optional one-shot session title generator.
-func SetTitleSummarizer(summarizer func(string) (string, error)) {
-	titleSummarizerMu.Lock()
-	titleSummarizer = summarizer
-	titleSummarizerMu.Unlock()
-}
-
-func configuredTitleSummarizer() func(string) (string, error) {
-	titleSummarizerMu.RLock()
-	defer titleSummarizerMu.RUnlock()
-	return titleSummarizer
 }
 
 type initialPromptMsg struct {
@@ -188,7 +162,6 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		Sidebar:            component.NewSidebarModel(),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, "local", nil),
-		fallbackSessionKey: uuid.NewString(),
 		PromptHistoryIndex: -1,
 	}
 	model.syncPromptIdentity()
@@ -207,7 +180,6 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		Sidebar:            component.NewSidebarModel(),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, global.ExecutorID, nil),
-		fallbackSessionKey: uuid.NewString(),
 		PromptHistoryIndex: -1,
 	}
 	model.OutputBox.Title = global.SessionTitle
@@ -545,16 +517,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.queryExecutorDirectories(msg.Prefix)
 	case component.ExecutorsPopupWorkDirChosenMsg:
 		return m.chooseExecutorWorkDir(msg)
-	case executorConnectResultMsg:
-		return m.handleExecutorConnectResult(msg)
-	case executorAttachResultMsg:
-		return m.handleExecutorAttachResult(msg)
 	case executorDirectoriesResultMsg:
 		return m.handleExecutorDirectoriesResult(msg)
-	case executorSwitchResultMsg:
-		return m.handleExecutorSwitchResult(msg)
-	case executorWorkDirResultMsg:
-		return m.handleExecutorWorkDirResult(msg)
 	case executorHubOperationResultMsg:
 		return m.handleExecutorHubOperationResult(msg)
 	case executorHubSwitchResultMsg:
