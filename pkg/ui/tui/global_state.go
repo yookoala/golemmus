@@ -32,11 +32,9 @@ type GlobalState struct {
 	ExecutorID    string
 	ExecutorLabel string
 
-	// Database provides persistent session data such as prompt history.
-	Database *db.DB
-	// Data is the hub-mode data seam (a RemoteAgentClient or equivalent).
-	// When set it takes precedence over Database for prompt history and
-	// settings traffic; when unset the legacy direct-database path applies.
+	// Data is the TUI's single data seam for persistent session data such as
+	// prompt history and TUI settings: *db.DB on sim harness runs,
+	// RemoteAgentClient on hub runs.
 	Data DataClient
 
 	// InitialMessage is the startup prompt, dispatched at most once by the session.
@@ -88,9 +86,6 @@ type GlobalState struct {
 
 	// Conversation stores transcript data and event-assembly state across views.
 	Conversation *component.ConversationModel
-
-	// Session persists conversation state for normal interactive TUI runs.
-	Session *SessionCoordinator
 
 	// TurnState contains progress data for the currently active agent turn.
 	TurnState

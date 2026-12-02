@@ -16,15 +16,14 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
-// sessionLeaseTTL matches the TUI coordinator lease window.
+// sessionLeaseTTL is the hub-side conversation lease window.
 const sessionLeaseTTL = 30 * time.Second
 
-// coordinator is the hub-side port of the TUI SessionCoordinator: it owns
-// the conversation session row, its lease, and autosave fan-in from agent
-// history mutations and canonical transcript snapshots. Persistence
-// behavior (snapshot shape, save points, lease semantics) mirrors the TUI
-// coordinator verbatim so hub-written rows restore through the legacy
-// restore path unchanged. Every runtime owns its coordinator.
+// coordinator is the hub-side persistence owner: it owns the conversation
+// session row, its lease, and autosave fan-in from agent history mutations
+// and canonical transcript snapshots. Snapshot shape, save points, and lease
+// semantics are the hub's own since the TUI-side coordinator was deleted;
+// every runtime owns its coordinator.
 type coordinator struct {
 	database         *db.DB
 	directory        string

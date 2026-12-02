@@ -37,8 +37,7 @@ func hubManagedAgent(client AgentClient) bool {
 }
 
 // sessionsScopeClient is the optional capability for switching the hub-side
-// sessions listing between directory views, asserted against m.Agent like
-// historySnapshotClient.
+// sessions listing between directory views, asserted against m.Agent.
 type sessionsScopeClient interface {
 	SessionsScope() string
 	CycleSessionsScope(delta int) string
@@ -152,36 +151,30 @@ type promptHistoryRecordMsg struct {
 }
 
 type activityTickMsg time.Time
-type sessionHeartbeatMsg time.Time
 
 func NewBasicStateModel(initialMessage ...string) BasicStateModel {
-	return NewBasicStateModelWithDB(nil, initialMessage...)
+	return NewBasicStateModelWithData(nil, initialMessage...)
 }
 
-func NewBasicStateModelWithDB(database *db.DB, initialMessage ...string) BasicStateModel {
+// NewBasicStateModelWithData builds a model whose prompt history and TUI
+// settings traffic goes through the DataClient seam: *db.DB on sim harness
+// runs, RemoteAgentClient on hub runs.
+func NewBasicStateModelWithData(data DataClient, initialMessage ...string) BasicStateModel {
 	initMsg := ""
 	if len(initialMessage) > 0 {
 		initMsg = initialMessage[0]
 	}
-	return newBasicStateModelWithConversation(database, component.NewConversationModel(), initMsg)
-}
-
-// NewBasicStateModelWithData builds a hub-mode model: no direct database,
-// with prompt history and settings traffic going through the DataClient
-// seam.
-func NewBasicStateModelWithData(data DataClient, initialMessage ...string) BasicStateModel {
-	m := NewBasicStateModelWithDB(nil, initialMessage...)
-	m.GlobalState.Data = data
+	m := newBasicStateModelWithConversation(data, component.NewConversationModel(), initMsg)
 	return m
 }
 
-func newBasicStateModelWithConversation(database *db.DB, conversation *component.ConversationModel, initMsg string) BasicStateModel {
+func newBasicStateModelWithConversation(data DataClient, conversation *component.ConversationModel, initMsg string) BasicStateModel {
 	if conversation == nil {
 		conversation = component.NewConversationModel()
 	}
 	outputBox := component.NewOutputBoxModelWithConversation(conversation)
 	global := GlobalState{
-		Database:         database,
+		Data:             data,
 		AgentName:        "default",
 		ExecutorID:       "local",
 		ExecutorLabel:    "local",
@@ -398,23 +391,16 @@ func overlayModal(view, modal string, width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
-func Run(initialMessage string, agentClient AgentClient, databases ...*db.DB) error {
-	var database *db.DB
-	if len(databases) > 0 {
-		database = databases[0]
-	}
-	m := NewBasicStateModelWithDB(database)
-	m.Agent = agentClient
-	m.InitialMessage = initialMessage
-	return runBasicStateModel(m)
+func Run(initialMessage string, agentClient AgentClient, data ...DataClient) error {
+	return RunWithConversation(initialMessage, "", agentClient, nil, data...)
 }
 
-func RunWithConversation(initialMessage, initialTitle string, agentClient AgentClient, conversation *component.ConversationModel, databases ...*db.DB) error {
-	var database *db.DB
-	if len(databases) > 0 {
-		database = databases[0]
+func RunWithConversation(initialMessage, initialTitle string, agentClient AgentClient, conversation *component.ConversationModel, data ...DataClient) error {
+	seam := DataClient(nil)
+	if len(data) > 0 {
+		seam = data[0]
 	}
-	m := newBasicStateModelWithConversation(database, conversation, "")
+	m := newBasicStateModelWithConversation(seam, conversation, "")
 	m.setInitialSessionTitle(initialTitle)
 	m.OutputBox.Title = m.SessionTitle
 	m.Agent = agentClient
@@ -432,13 +418,13 @@ func runBasicStateModel(m BasicStateModel) error {
 }
 
 // RunWithHub runs the TUI against a hub client. The hub owns session
-// persistence, so no client-side coordinator is created: m.Session stays
-// nil and the heartbeat/persistence ticks no-op. DataClient call sites are
-// wired automatically: when the client itself implements DataClient (the
-// RemoteAgentClient case) prompt history and settings traffic goes through
-// it; an explicit data client takes precedence. When the client carries a
-// restored baseline (prepare_restore/restore_commit ran before startup), the
-// conversation view starts from that snapshot.
+// persistence, so the client issues no persistence traffic of its own.
+// DataClient call sites are wired automatically: when the client itself
+// implements DataClient (the RemoteAgentClient case) prompt history and
+// settings traffic goes through it; an explicit data client takes
+// precedence. When the client carries a restored baseline
+// (prepare_restore/restore_commit ran before startup), the conversation view
+// starts from that snapshot.
 func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) error {
 	seam := DataClient(nil)
 	if len(data) > 0 {
@@ -490,57 +476,6 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 	return err
 }
 
-func RunWithSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string) error {
-	m := NewBasicStateModelWithDB(database)
-	m.Agent = agentClient
-	m.InitialMessage = initialMessage
-	history, ok := agentClient.(historySnapshotClient)
-	if !ok {
-		return errors.New("agent client does not support session history snapshots")
-	}
-	coordinator, err := NewSessionCoordinator(database, directory, history, m.Conversation)
-	if err != nil {
-		return err
-	}
-	m.Session = coordinator
-	var finalModel tea.Model
-	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
-	p := tea.NewProgram(m, tea.WithAltScreen())
-	finalModel, err = p.Run()
-	return err
-}
-
-func RunWithRestoredSession(initialMessage string, agentClient AgentClient, database *db.DB, directory string, restored db.ConversationSession) error {
-	restorer, ok := agentClient.(interface {
-		PrepareSessionRestore(string) (*session.SessionRestoreHandoff, error)
-	})
-	if !ok {
-		return errors.New("agent client does not support acknowledged session restoration")
-	}
-	handoff, err := restorer.PrepareSessionRestore(restored.ID)
-	if err != nil {
-		return err
-	}
-	defer handoff.Reject(errors.New("startup restore did not complete"))
-	m := NewBasicStateModelWithDB(database)
-	m.Agent = agentClient
-	m.InitialMessage = initialMessage
-	conversation, coordinator, err := prepareSessionHandoff(database, directory, agentClient, handoff)
-	if err != nil {
-		return err
-	}
-	effect := SessionUpdate{RestoreHandoff: handoff, RestoredConversation: conversation, RestoredSession: coordinator, RestoredTitle: restored.Title}
-	m.applySessionRestore(&effect)
-	if err := handoff.Wait(); err != nil {
-		return err
-	}
-	var finalModel tea.Model
-	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
-	p := tea.NewProgram(m, tea.WithAltScreen())
-	finalModel, err = p.Run()
-	return err
-}
-
 func closeFinalSessionModel(final tea.Model, fallback *GlobalState) {
 	switch model := final.(type) {
 	case BasicStateModel:
@@ -559,9 +494,6 @@ func closeFinalSessionModel(final tea.Model, fallback *GlobalState) {
 func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
 	cmds = append(cmds, m.GlobalState.InitCommands()...)
-	if m.Session != nil {
-		cmds = append(cmds, sessionHeartbeat())
-	}
 	return tea.Batch(cmds...)
 }
 
@@ -665,7 +597,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.syncSessionTitle()
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
-		if sessionUpdate.RestoreHandoff != nil || sessionUpdate.RestoreAttachID != "" {
+		if sessionUpdate.RestoreAttachID != "" {
 			m.applySessionRestore(&sessionUpdate)
 		}
 		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount

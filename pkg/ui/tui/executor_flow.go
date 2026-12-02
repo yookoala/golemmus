@@ -254,6 +254,17 @@ type executorWorkDirResultMsg struct {
 	err        error
 }
 
+// executorDatabase resolves the sim/local executor persistence: the Data
+// seam when the harness wired a direct *db.DB (sim harness path). Hub-mode
+// profiles and credentials travel through hub RPCs instead, so a hub data
+// client resolves to nil here.
+func (m *BasicStateModel) executorDatabase() *db.DB {
+	if database, ok := m.Data.(*db.DB); ok {
+		return database
+	}
+	return nil
+}
+
 func (m *BasicStateModel) hasActiveSubagents() bool {
 	if m.GlobalState.HasRunningSubagents() {
 		return true
@@ -282,9 +293,9 @@ func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 		}
 	}
 	profiles := []db.RemoteExecutorProfile(nil)
-	if m.Database != nil {
+	if m.executorDatabase() != nil {
 		var err error
-		profiles, err = m.Database.ListRemoteExecutorProfiles()
+		profiles, err = m.executorDatabase().ListRemoteExecutorProfiles()
 		if err != nil {
 			m.ensureConversation()
 			m.Conversation.AppendError(fmt.Errorf("load remote executor profiles: %w", err))
@@ -359,8 +370,8 @@ func (m *BasicStateModel) handleExecutorConnectResult(msg executorConnectResultM
 		return *m, m.InputBox.Focus()
 	}
 	m.executorFlow.connection = msg.connection
-	if msg.profile.ID != "" && m.Database != nil {
-		credential, err := m.Database.GetExecutorSessionCredential(m.localExecutorSessionKey(), msg.profile.ID)
+	if msg.profile.ID != "" && m.executorDatabase() != nil {
+		credential, err := m.executorDatabase().GetExecutorSessionCredential(m.localExecutorSessionKey(), msg.profile.ID)
 		if err != nil {
 			return m.executorConnectionFailed(fmt.Errorf("load executor session credential: %w", err))
 		}
@@ -379,8 +390,8 @@ func (m *BasicStateModel) handleExecutorAttachResult(msg executorAttachResultMsg
 		return *m, nil
 	}
 	if msg.err != nil {
-		if m.Database != nil && msg.profile.ID != "" {
-			_ = m.Database.DeleteExecutorSessionCredential(m.localExecutorSessionKey(), msg.profile.ID)
+		if m.executorDatabase() != nil && msg.profile.ID != "" {
+			_ = m.executorDatabase().DeleteExecutorSessionCredential(m.localExecutorSessionKey(), msg.profile.ID)
 		}
 		return m.openExecutorWorkDir()
 	}
@@ -481,13 +492,13 @@ func (m *BasicStateModel) chooseExecutorWorkDir(choice component.ExecutorsPopupW
 		if profile.ID == "" {
 			profile.ID = uuid.NewString()
 		}
-		if m.Database != nil {
-			saved, saveErr := m.Database.SaveRemoteExecutorProfile(profile)
+		if m.executorDatabase() != nil {
+			saved, saveErr := m.executorDatabase().SaveRemoteExecutorProfile(profile)
 			if saveErr != nil {
 				return executorWorkDirResultMsg{token: token, profile: profile, connection: connection, err: fmt.Errorf("save remote executor profile: %w", saveErr)}
 			}
 			profile = saved
-			if err := m.Database.SaveExecutorSessionCredential(db.ExecutorSessionCredential{
+			if err := m.executorDatabase().SaveExecutorSessionCredential(db.ExecutorSessionCredential{
 				LocalSessionKey: localKey, ExecutorProfileID: profile.ID, RemoteSessionID: summary.SessionID,
 				AgentID: localKey, Password: password, WorkDir: summary.WorkDir,
 			}); err != nil {
@@ -578,9 +589,6 @@ func (m *BasicStateModel) switchToLocalExecutor() (BasicStateModel, tea.Cmd) {
 }
 
 func (m *BasicStateModel) localExecutorSessionKey() string {
-	if m.Session != nil && m.Session.ID() != "" {
-		return m.Session.ID()
-	}
 	if client, ok := m.Agent.(interface{ LocalSessionKey() string }); ok {
 		if key := client.LocalSessionKey(); key != "" {
 			return key
@@ -610,14 +618,14 @@ func (m *BasicStateModel) deleteExecutorProfile(profileID string) (BasicStateMod
 		m.ExecutorsPopup.SetProfiles(executorProfilesFromDTO(list.Profiles))
 		return *m, nil
 	}
-	if m.Database == nil {
+	if m.executorDatabase() == nil {
 		return *m, nil
 	}
-	if err := m.Database.DeleteRemoteExecutorProfile(profileID); err != nil {
+	if err := m.executorDatabase().DeleteRemoteExecutorProfile(profileID); err != nil {
 		m.appendExecutorError(fmt.Errorf("delete remote executor profile: %w", err))
 		return *m, nil
 	}
-	profiles, err := m.Database.ListRemoteExecutorProfiles()
+	profiles, err := m.executorDatabase().ListRemoteExecutorProfiles()
 	if err != nil {
 		m.appendExecutorError(fmt.Errorf("refresh remote executor profiles: %w", err))
 		return *m, nil

@@ -436,7 +436,13 @@ func newTUICommand() *cobra.Command {
 			return nil
 		},
 		Run: func(cmd *cobra.Command, args []string) {
-			runTUICommand(prompt, systemPrompt, false, 0, 0, 0, 0, tui.Run, resume, proxyURL, proxyAPIKey, "", "", agentName)
+			runTUICommand(prompt, systemPrompt, false, 0, 0, 0, 0, func(message string, client tui.AgentClient, databases ...*db.DB) error {
+				data := make([]tui.DataClient, 0, len(databases))
+				for _, database := range databases {
+					data = append(data, database)
+				}
+				return tui.Run(message, client, data...)
+			}, resume, proxyURL, proxyAPIKey, "", "", agentName)
 		},
 	}
 	command.Flags().StringVar(&prompt, "prompt", "", "Initial prompt message")

@@ -10,8 +10,8 @@ import (
 
 // DataClient is the TUI's data seam: prompt history and TUI settings move
 // through it instead of a direct database handle. *db.DB satisfies it
-// structurally (the legacy direct-database path kept for sim and tests);
-// RemoteAgentClient serves it over the hub wire protocol.
+// structurally (the sim harness path); RemoteAgentClient serves it over the
+// hub wire protocol.
 type DataClient interface {
 	ListPrompts() ([]db.PromptHistory, error)
 	RecordPromptEntry(content string) (db.PromptHistory, error)
@@ -19,17 +19,10 @@ type DataClient interface {
 	SetTUISetting(key, value string) error
 }
 
-// dataClient resolves the seam for a state: the hub DataClient when wired,
-// the legacy direct database as fallback, and nil when neither exists (no
-// data commands are issued then).
+// dataClient resolves the seam for a state: the wired DataClient, or nil
+// when none exists (no data commands are issued then).
 func (g *GlobalState) dataClient() DataClient {
-	if g.Data != nil {
-		return g.Data
-	}
-	if g.Database != nil {
-		return g.Database
-	}
-	return nil
+	return g.Data
 }
 
 // DialHub opens an authenticated connection to a hub daemon: an address

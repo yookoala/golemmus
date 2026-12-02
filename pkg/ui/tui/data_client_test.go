@@ -46,28 +46,28 @@ func (s *stubDataClient) SetTUISetting(key, value string) error {
 	return nil
 }
 
-// TestGlobalStateDataSeamResolution pins the seam precedence: the hub
-// DataClient wins when wired, the legacy direct database is the fallback,
-// and a model with neither resolves to nil (no data commands fire).
+// TestGlobalStateDataSeamResolution pins the single-seam behavior: the
+// wired DataClient resolves (whatever concrete type it carries), and a
+// model with no seam resolves to nil (no data commands fire).
 func TestGlobalStateDataSeamResolution(t *testing.T) {
 	database := openTestDBForModel(t)
 	stub := &stubDataClient{prompts: []db.PromptHistory{{ID: 1, Content: "stub", CreatedAt: time.Now()}}}
 
-	global := GlobalState{Database: database, Data: stub}
+	global := GlobalState{Data: stub}
 	if got := global.dataClient(); got == nil || got != DataClient(stub) {
-		t.Fatalf("dataClient with both wired = %+v, want the Data seam", got)
+		t.Fatalf("dataClient with the seam wired = %+v, want the Data seam", got)
 	}
-	global = GlobalState{Database: database}
+	global = GlobalState{Data: database}
 	if got := global.dataClient(); got == nil {
-		t.Fatal("dataClient with only Database resolved to nil, want the legacy database seam")
+		t.Fatal("dataClient with a *db.DB seam resolved to nil, want the seam")
 	}
 	global = GlobalState{}
 	if got := global.dataClient(); got != nil {
 		t.Fatalf("dataClient with neither = %+v, want nil", got)
 	}
 
-	// InitCommands must use the seam: a hub-mode model (Data only, Database
-	// nil) starts the prompt-history and settings loads.
+	// InitCommands must use the seam: a model with only the Data seam wired
+	// starts the prompt-history and settings loads.
 	model := NewBasicStateModelWithData(stub)
 	model.GlobalState.Data = stub
 	commands := model.InitCommands()
