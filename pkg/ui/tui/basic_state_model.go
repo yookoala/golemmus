@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,6 +255,36 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 	}
 	m.SettingsPalette.Width = min(52, m.ViewWidth)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, m.ViewHeight)
+}
+
+func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) {
+	if selection == nil {
+		return
+	}
+	options := append([]agent.SelectionOption(nil), selection.Options...)
+	if selection.Name == agent.CommandModel {
+		sort.SliceStable(options, func(i, j int) bool {
+			if lp, rp := strings.ToLower(options[i].Description), strings.ToLower(options[j].Description); lp != rp {
+				return lp < rp
+			}
+			if options[i].Description != options[j].Description {
+				return options[i].Description < options[j].Description
+			}
+			if lm, rm := strings.ToLower(options[i].Label), strings.ToLower(options[j].Label); lm != rm {
+				return lm < rm
+			}
+			return options[i].Label < options[j].Label
+		})
+	}
+	m.Selection = selection
+	m.InputBox.Blur()
+	m.ModelSelector = component.NewModelSelectorModel(options)
+	m.ModelSelector.Title = selection.Title
+	m.ModelSelector.Description = selection.Description
+	m.ModelSelector.Cancellable = selection.Cancellable
+	m.ModelSelectorVisible = true
+	m.Focus = FocusModelSelector
+	m.resize(m.ViewWidth, m.ViewHeight)
 }
 
 func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
@@ -617,14 +648,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Sidebar.SetTokenPeek(sessionUpdate.TokenPeek)
 		}
 		if sessionUpdate.Selection != nil {
-			m.Selection = sessionUpdate.Selection
-			m.ModelSelector = component.NewModelSelectorModel(sessionUpdate.Selection.Options)
-			m.ModelSelector.Title = sessionUpdate.Selection.Title
-			m.ModelSelector.Description = sessionUpdate.Selection.Description
-			m.ModelSelector.Cancellable = sessionUpdate.Selection.Cancellable
-			m.ModelSelectorVisible = true
-			m.Focus = FocusModelSelector
-			m.resize(m.ViewWidth, m.ViewHeight)
+			m.openModelSelector(sessionUpdate.Selection)
 		}
 		switch msg := msg.(type) {
 		case agentEventMsg:
@@ -1247,15 +1271,6 @@ func (m BasicStateModel) View() string {
 	if m.GlobalState.ViewWidth <= 0 || m.GlobalState.ViewHeight <= 0 {
 		return ""
 	}
-	if m.ModelSelectorVisible {
-		return lipgloss.Place(
-			m.GlobalState.ViewWidth,
-			m.GlobalState.ViewHeight,
-			lipgloss.Center,
-			lipgloss.Center,
-			m.ModelSelector.View(),
-		)
-	}
 
 	output := m.OutputBox.View()
 	tabBarHeight := 0
@@ -1278,6 +1293,9 @@ func (m BasicStateModel) View() string {
 		view = lipgloss.JoinHorizontal(lipgloss.Top, main, gutter, m.Sidebar.View())
 	}
 	view = strings.TrimRight(view, "\n")
+	if m.ModelSelectorVisible {
+		view = overlayModal(view, m.ModelSelector.View(), m.ViewWidth, m.ViewHeight)
+	}
 	if m.SettingsPaletteVisible {
 		view = overlayModal(view, m.SettingsPalette.View(), m.ViewWidth, m.ViewHeight)
 	}
