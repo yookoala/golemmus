@@ -116,6 +116,14 @@ func (p *Projector) Snapshot() transcript.Snapshot {
 	return p.transcript.Snapshot()
 }
 
+// HasTurn reports whether this projector has already begun the given turn
+// id. Feeders that accumulate events whose turn lifecycle is owned by the
+// events themselves (stamped subagent events on the hub) use it to begin a
+// child's canonical turn once before applying its events.
+func (p *Projector) HasTurn(turnID string) bool {
+	return p.turns[turnID]
+}
+
 func (p *Projector) advanceID(value string) {
 	parts := strings.Split(value, "-")
 	if len(parts) != 2 {

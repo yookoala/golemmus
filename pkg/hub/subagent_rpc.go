@@ -56,6 +56,16 @@ func (rt *Runtime) projectSubagentEventLocked(event *agent.Event) {
 		target.AppendCommandNotice(event)
 		return
 	}
+	if event.TurnID != "" && !target.HasTurn(event.TurnID) {
+		// Stamped child events carry their own turn id: begin the child's
+		// canonical turn once so the generation lifecycle (started, deltas,
+		// terminal state) stays on one turn. Without this each event would
+		// open a synthetic turn and re-add the same generation id, failing
+		// with "generation ID already exists".
+		if err := target.BeginTurn(event.TurnID); err != nil {
+			return
+		}
+	}
 	if err := target.Apply(event); err != nil {
 		target.AppendErrorForTurn(event.TurnID, err)
 	}
