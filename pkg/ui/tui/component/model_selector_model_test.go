@@ -167,18 +167,25 @@ func TestModelSelectorRendersBorderlessSurfaceHighlightAndGreyProvider(t *testin
 	foundSearch := false
 	foundUnfocusedOption := false
 	foundHighlightedOption := false
-	for _, line := range lines[1 : len(lines)-1] {
+	blankRow := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", model.Width))
+	searchIdx := -1
+	for idx, line := range lines[1 : len(lines)-1] {
+		lineIdx := idx + 1
+		if w := ansi.StringWidth(line); w != model.Width {
+			t.Fatalf("expected row %d width %d, got %d: %q", lineIdx, model.Width, w, ansi.Strip(line))
+		}
+		if line == blankRow {
+			continue
+		}
 		if !strings.HasPrefix(line, darkPad) || !strings.HasSuffix(line, darkPad) {
 			t.Fatalf("expected 2-char #1C1E24 horizontal padding on row %q", line)
-		}
-		if w := ansi.StringWidth(ansi.Strip(line)); w != model.Width {
-			t.Fatalf("expected row width %d, got %d: %q", model.Width, w, ansi.Strip(line))
 		}
 		plain := ansi.Strip(line)
 		if strings.Contains(plain, "Type to filter...") {
 			foundSearch = true
-			if !strings.Contains(line, "48;2;38;38;38") {
-				t.Fatalf("search row missing #262626 background: %q", line)
+			searchIdx = lineIdx
+			if !strings.Contains(line, "48;2;42;46;56") {
+				t.Fatalf("search row missing #2A2E38 background: %q", line)
 			}
 		}
 		if strings.Contains(plain, "alpha") && strings.Contains(plain, "Local") {
@@ -208,6 +215,12 @@ func TestModelSelectorRendersBorderlessSurfaceHighlightAndGreyProvider(t *testin
 	}
 	if !foundSearch || !foundUnfocusedOption || !foundHighlightedOption {
 		t.Fatalf("missing expected rows: search=%t unfocused=%t highlighted=%t\n%s", foundSearch, foundUnfocusedOption, foundHighlightedOption, stripped)
+	}
+	if searchIdx <= 1 || searchIdx >= len(lines)-2 {
+		t.Fatalf("unexpected search row index %d in %d lines", searchIdx, len(lines))
+	}
+	if lines[searchIdx-1] != blankRow || lines[searchIdx+1] != blankRow {
+		t.Fatalf("expected #1C1E24 blank separator rows immediately before and after search row (idx=%d):\nbefore=%q\nafter=%q", searchIdx, lines[searchIdx-1], lines[searchIdx+1])
 	}
 }
 
@@ -357,8 +370,224 @@ func TestModelSelectorStrictlyRespectsDimensions(t *testing.T) {
 			if h := lipgloss.Height(view); h > tc.height {
 				t.Fatalf("view height %d exceeds limit %d:\n%s", h, tc.height, ansi.Strip(view))
 			}
+			lines := strings.Split(view, "\n")
+			if len(lines) > tc.height {
+				t.Fatalf("line count %d exceeds limit %d", len(lines), tc.height)
+			}
+			for i, line := range lines {
+				if w := ansi.StringWidth(line); w != tc.width {
+					t.Fatalf("line %d width %d != expected %d: %q", i, w, tc.width, ansi.Strip(line))
+				}
+			}
 		})
 	}
+}
+
+func assertEveryCellHasBackground(t *testing.T, row string, expectedWidth int, allowedBgs map[string]bool) {
+	t.Helper()
+	if got := ansi.StringWidth(row); got != expectedWidth {
+		t.Fatalf("row width = %d, want %d; row=%q", got, expectedWidth, row)
+	}
+	activeBg := ""
+	cellIdx := 0
+	for i := 0; i < len(row); {
+		if row[i] == 0x1b && i+1 < len(row) && row[i+1] == '[' {
+			end := i + 2
+			for end < len(row) && (row[end] < 0x40 || row[end] > 0x7e) {
+				end++
+			}
+			if end < len(row) && row[end] == 'm' {
+				params := row[i+2 : end]
+				if params == "" || params == "0" {
+					activeBg = ""
+				} else {
+					parts := strings.Split(params, ";")
+					for p := 0; p < len(parts); p++ {
+						if parts[p] == "0" || parts[p] == "49" {
+							activeBg = ""
+						} else if parts[p] == "48" && p+4 < len(parts) && parts[p+1] == "2" {
+							activeBg = strings.Join(parts[p:p+5], ";")
+							p += 4
+						}
+					}
+				}
+				i = end + 1
+				continue
+			}
+		}
+		if !allowedBgs[activeBg] {
+			t.Fatalf("unstyled or unexpected background %q at cell %d (byte %d, char %q) in row %q", activeBg, cellIdx, i, row[i], row)
+		}
+		// Advance by one UTF-8 rune.
+		_, size := utf8DecodeRuneInString(row[i:])
+		i += size
+		cellIdx++
+	}
+}
+
+func utf8DecodeRuneInString(s string) (rune, int) {
+	for _, r := range s {
+		return r, len(string(r))
+	}
+	return 0, 1
+}
+
+func TestModelSelectorSearchRowHasNoUnstyledCells(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	searchAllowed := map[string]bool{
+		"48;2;42;46;56":    true, // #2A2E38 search field bg
+		"48;2;226;232;240": true, // #E2E8F0 cursor bg
+	}
+	fullRowAllowed := map[string]bool{
+		"48;2;28;30;36":    true, // #1C1E24 outer surface padding
+		"48;2;42;46;56":    true, // #2A2E38 search field bg
+		"48;2;226;232;240": true, // #E2E8F0 cursor bg
+	}
+
+	options := []agent.SelectionOption{
+		{ID: "anth-sonnet", Label: "claude-sonnet-4", Description: "Anthropic"},
+		{ID: "oai-gpt4", Label: "gpt-4o", Description: "OpenAI"},
+	}
+
+	t.Run("placeholder state", func(t *testing.T) {
+		model := NewModelSelectorModel(options)
+		innerWidth := model.Width - modelSelectorHorizontalPadding*2
+		innerRow := model.renderSearchRow(innerWidth)
+		assertEveryCellHasBackground(t, innerRow, innerWidth, searchAllowed)
+
+		lines := strings.Split(model.View(), "\n")
+		blankRow := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", model.Width))
+		searchIdx := -1
+		for i, line := range lines {
+			if strings.Contains(ansi.Strip(line), "Type to filter...") {
+				searchIdx = i
+				assertEveryCellHasBackground(t, line, model.Width, fullRowAllowed)
+			}
+		}
+		if searchIdx <= 0 || searchIdx >= len(lines)-1 {
+			t.Fatalf("search row not found at expected position (idx=%d)", searchIdx)
+		}
+		if lines[searchIdx-1] != blankRow || lines[searchIdx+1] != blankRow {
+			t.Fatalf("expected #1C1E24 separator rows around search row")
+		}
+	})
+
+	t.Run("typed query with trailing spaces", func(t *testing.T) {
+		model := NewModelSelectorModel(options)
+		model = typeKeys(model, "claude   ")
+		innerWidth := model.Width - modelSelectorHorizontalPadding*2
+		innerRow := model.renderSearchRow(innerWidth)
+		assertEveryCellHasBackground(t, innerRow, innerWidth, searchAllowed)
+		if !strings.Contains(ansi.Strip(innerRow), "claude   ") {
+			t.Fatalf("expected typed query with trailing spaces in search row, got %q", ansi.Strip(innerRow))
+		}
+	})
+
+	t.Run("blurred state", func(t *testing.T) {
+		model := NewModelSelectorModel(options)
+		model.Blur()
+		innerWidth := model.Width - modelSelectorHorizontalPadding*2
+		innerRow := model.renderSearchRow(innerWidth)
+		assertEveryCellHasBackground(t, innerRow, innerWidth, map[string]bool{"48;2;42;46;56": true})
+	})
+
+	t.Run("narrow inner width", func(t *testing.T) {
+		model := NewModelSelectorModel(options)
+		for _, w := range []int{1, 2, 3, 5} {
+			innerRow := model.renderSearchRow(w)
+			assertEveryCellHasBackground(t, innerRow, w, searchAllowed)
+		}
+	})
+}
+
+func TestModelSelectorSearchMatchHighlighting(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	unfocusedMatchStyle := lipgloss.NewStyle().
+		Background(lipgloss.Color("#1C1E24")).
+		Foreground(lipgloss.Color("#5EEAD4")).
+		Bold(true)
+	highlightedMatchStyle := lipgloss.NewStyle().
+		Background(lipgloss.Color("#E2E8F0")).
+		Foreground(lipgloss.Color("#0F766E")).
+		Bold(true)
+
+	options := []agent.SelectionOption{
+		{ID: "anth-sonnet", Label: "claude-sonnet-4", Description: "Anthropic", Selected: true},
+		{ID: "anth-haiku", Label: "claude-haiku-3", Description: "Anthropic"},
+	}
+
+	t.Run("empty query has no match highlighting", func(t *testing.T) {
+		model := NewModelSelectorModel(options)
+		view := model.View()
+		if strings.Contains(view, "38;2;94;234;212") || strings.Contains(view, "38;2;15;118;110") {
+			t.Fatalf("expected no match highlight colors when query is empty, got:\n%q", view)
+		}
+	})
+
+	t.Run("multi-token query highlights label and description on both unfocused and highlighted rows", func(t *testing.T) {
+		model := NewModelSelectorModel(options)
+		model = typeKeys(model, "CLAUDE anth")
+		lines := strings.Split(model.View(), "\n")
+
+		foundHighlighted := false
+		foundUnfocused := false
+		for _, line := range lines {
+			if w := ansi.StringWidth(line); w != model.Width {
+				t.Fatalf("row width %d != %d: %q", w, model.Width, ansi.Strip(line))
+			}
+			plain := ansi.Strip(line)
+			if strings.Contains(plain, "claude-sonnet-4 *") && strings.Contains(plain, "Anthropic") {
+				foundHighlighted = true
+				if !strings.Contains(line, highlightedMatchStyle.Render("claude")) {
+					t.Fatalf("highlighted row missing #0F766E bold match on label %q: %q", "claude", line)
+				}
+				if !strings.Contains(line, highlightedMatchStyle.Render("Anth")) {
+					t.Fatalf("highlighted row missing #0F766E bold match on description %q: %q", "Anth", line)
+				}
+			}
+			if strings.Contains(plain, "claude-haiku-3") && strings.Contains(plain, "Anthropic") {
+				foundUnfocused = true
+				if !strings.Contains(line, unfocusedMatchStyle.Render("claude")) {
+					t.Fatalf("unfocused row missing #5EEAD4 bold match on label %q: %q", "claude", line)
+				}
+				if !strings.Contains(line, unfocusedMatchStyle.Render("Anth")) {
+					t.Fatalf("unfocused row missing #5EEAD4 bold match on description %q: %q", "Anth", line)
+				}
+			}
+		}
+		if !foundHighlighted || !foundUnfocused {
+			t.Fatalf("missing expected option rows: highlighted=%t unfocused=%t\n%s", foundHighlighted, foundUnfocused, ansi.Strip(model.View()))
+		}
+	})
+
+	t.Run("overlapping tokens merge cleanly and preserve Unicode", func(t *testing.T) {
+		baseStyle := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Foreground(lipgloss.Color("#E2E8F0"))
+		got := renderHighlightedText("Claude-模型-Sonnet", []string{"clau", "aude", "模型"}, baseStyle, unfocusedMatchStyle)
+		want := unfocusedMatchStyle.Render("Claude") + baseStyle.Render("-") + unfocusedMatchStyle.Render("模型") + baseStyle.Render("-Sonnet")
+		if got != want {
+			t.Fatalf("renderHighlightedText mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+		if ansi.Strip(got) != "Claude-模型-Sonnet" {
+			t.Fatalf("stripped text changed: %q", ansi.Strip(got))
+		}
+	})
+
+	t.Run("active marker is excluded from match highlighting", func(t *testing.T) {
+		entry := agent.SelectionOption{ID: "beta", Label: "beta", Description: "Remote", Selected: true}
+		row := renderModelSelectorOptionRow(entry, 12, 10, 22, false, []string{"*"})
+		if ansi.StringWidth(row) != 22 {
+			t.Fatalf("row width = %d, want 22", ansi.StringWidth(row))
+		}
+		if strings.Contains(row, "38;2;94;234;212") {
+			t.Fatalf("active marker ' *' should not be highlighted: %q", row)
+		}
+	})
 }
 
 func TestModelSelectorHandlesEmptyAndSingleItemLists(t *testing.T) {
