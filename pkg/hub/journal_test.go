@@ -97,7 +97,7 @@ func TestJournalRingAndReplay(t *testing.T) {
 		Content:  "original",
 		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "original tool", Arguments: `{"a":1}`},
 	}
-	deep.append(wire.EventFrameOf(source, "attach-1"))
+	deep.append(wire.EventFrameOf(source))
 	source.Content = "mutated"
 	source.ToolCall.Name = "mutated tool"
 	_, replayed, _ = deep.subscribe(0, func(frame wire.EventFrame) {})
@@ -109,8 +109,5 @@ func TestJournalRingAndReplay(t *testing.T) {
 	}
 	if replayed[0].ToolCall == nil || replayed[0].ToolCall.Name != "original tool" {
 		t.Fatalf("buffered tool call = %+v, want the pre-mutation copy", replayed[0].ToolCall)
-	}
-	if replayed[0].AttachID != "attach-1" {
-		t.Fatalf("attach id = %q, want attach-1", replayed[0].AttachID)
 	}
 }

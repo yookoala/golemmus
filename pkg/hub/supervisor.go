@@ -351,10 +351,6 @@ func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agen
 		cfg.SessionDirectory = directory
 	}
 	options := agent.OptionsFromConfig(cfg)
-	// Supervisor-built agents carry the hub-routed foreign resume capability:
-	// a /sessions resume on a foreign-directory row becomes the attach_foreign
-	// hand-off instead of the flat rejection (pkg/agent commands_runtime.go).
-	options = append(options, agent.WithForeignResumeAttach())
 	if directory != "" {
 		options = append(options, agent.WithExecutor(executor.NewLocalExecutor(directory)))
 	}

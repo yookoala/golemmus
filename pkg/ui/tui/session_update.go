@@ -23,13 +23,6 @@ import (
 // or lease errors) as a bubbletea message routed to GlobalState.Update.
 type hubSessionStatusMsg wire.SessionStatus
 
-// hubRestoreCommitter is the optional capability for acknowledging a
-// hub-held restore handoff (an EventKindSession frame's AttachID) through
-// the hub restore RPC.
-type hubRestoreCommitter interface {
-	CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error)
-}
-
 type sessionRuntime struct {
 	events                   <-chan *agent.Event
 	cancelSubscription       func()
@@ -41,8 +34,6 @@ type sessionRuntime struct {
 	pendingInitialMessage    string
 	hasPendingInitialMessage bool
 	activityTickScheduled    bool
-	restorePending           bool
-	lastRestoreAttachID      string
 	pendingTitleContent      string
 	pendingTitlePrompt       string
 	pendingTitleTurnID       string
@@ -78,18 +69,15 @@ func summarizeSessionTitle(summarizer func(string) (string, error), prompt strin
 }
 
 type SessionUpdate struct {
-	Handled              bool
-	Command              tea.Cmd
-	RefreshConversation  bool
-	ActivityTick         bool
-	WindowSize           bool
-	ClearPromptDraft     bool
-	Selection            *agent.SelectionRequest
-	TokenPeek            string
-	TUISettingsChanged   bool
-	RestoredConversation *component.ConversationModel
-	RestoredTitle        string
-	RestoreAttachID      string
+	Handled             bool
+	Command             tea.Cmd
+	RefreshConversation bool
+	ActivityTick        bool
+	WindowSize          bool
+	ClearPromptDraft    bool
+	Selection           *agent.SelectionRequest
+	TokenPeek           string
+	TUISettingsChanged  bool
 }
 
 type promptSubmission struct {
@@ -428,28 +416,6 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.CancelRequested = false
 		}
 		if msg.event.Kind == agent.EventKindCommand {
-			command := msg.event.Command
-			if command != nil && command.Name == agent.CommandSessions {
-				if command.Code == "restore_pending" {
-					g.ensureRuntime().restorePending = true
-					effect.Command = g.waitForNextEvent(msg.events)
-					return effect
-				}
-				if command.Code == "restore_failed" {
-					g.ensureRuntime().restorePending = false
-					g.SessionError = "Conversation session restore failed"
-					effect.Command = g.waitForNextEvent(msg.events)
-					return effect
-				}
-				if command.Code == "attach_foreign" && command.Status == agent.CommandStatusAccepted {
-					// The hub-routed foreign resume hand-off (pkg/agent
-					// WithForeignResumeAttach): drive the existing attach
-					// flow instead of a plain notice, keeping the event
-					// stream live while the attach RPC runs.
-					effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.foreignResumeAttachCmd(command.Message))
-					return effect
-				}
-			}
 			g.handleCommandEvent(msg.event.Command)
 			effect.RefreshConversation = true
 			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
@@ -482,42 +448,6 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				effect.RefreshConversation = true
 			}
 			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindSession {
-			effect.Command = g.waitForNextEvent(msg.events)
-			if msg.event.AttachID == "" || msg.event.AttachID == g.ensureRuntime().lastRestoreAttachID {
-				// Restore events arrive with a hub-held attach ID; anything
-				// else (including a replay of an already-committed attach)
-				// carries no session work for the client.
-				return effect
-			}
-			// Hub-held handoff: commit it through the restore RPC and
-			// rebuild the conversation from the returned baseline.
-			var prepared wire.PrepareRestoreResult
-			var err error
-			if committer, ok := g.Agent.(hubRestoreCommitter); ok {
-				prepared, err = committer.CommitHubRestore(msg.event.AttachID)
-			} else {
-				err = errors.New("agent client does not support hub restore commits")
-			}
-			var conversation *component.ConversationModel
-			if err == nil {
-				conversation, err = component.RestoreConversationModel(wire.SnapshotFromWindow(prepared.Window))
-			}
-			if err != nil {
-				g.ensureRuntime().restorePending = false
-				g.SessionError = "Conversation session restore failed"
-				return effect
-			}
-			title := ""
-			if prepared.Session.ID != "" {
-				title = prepared.Session.Title
-			}
-			effect.RestoreAttachID = msg.event.AttachID
-			effect.RestoredConversation = conversation
-			effect.RestoredTitle = title
-			g.ensureRuntime().lastRestoreAttachID = msg.event.AttachID
 			return effect
 		}
 		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
@@ -572,27 +502,6 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 	return effect
 }
 
-func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView func()) {
-	// Hub-side restore: the hub already committed the handoff and adopted
-	// persistence; the client only swaps in the restored view.
-	g.SessionTitle = effect.RestoredTitle
-	g.ensureRuntime().titleResolved = true
-	g.ensureRuntime().titleEligible = false
-	g.Conversation = effect.RestoredConversation
-	g.TurnState = TurnState{}
-	g.Subagents = nil
-	g.ActiveTabID = ""
-	g.LatestToken = ""
-	g.PromptDraft = ""
-	g.SessionError = ""
-	installView()
-	runtime := g.ensureRuntime()
-	runtime.restorePending = false
-	runtime.activityTickScheduled = false
-	effect.RefreshConversation = true
-	g.appendSubmission(effect, g.submitPendingInitialMessage())
-}
-
 func (g *GlobalState) requestCancellation() {
 	if !g.Receiving || g.CancelRequested {
 		return
@@ -604,9 +513,6 @@ func (g *GlobalState) requestCancellation() {
 }
 
 func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) promptSubmission {
-	if g.ensureRuntime().restorePending {
-		return promptSubmission{}
-	}
 	if strings.TrimSpace(content) == "" {
 		return promptSubmission{Attempted: true}
 	}
@@ -697,7 +603,7 @@ func (g *GlobalState) clearSessionErrorIfRecoverable() {
 
 func (g *GlobalState) submitPendingInitialMessage() promptSubmission {
 	runtime := g.ensureRuntime()
-	if runtime.initialMessageConsumed || !runtime.hasPendingInitialMessage || g.Receiving || runtime.restorePending {
+	if runtime.initialMessageConsumed || !runtime.hasPendingInitialMessage || g.Receiving {
 		return promptSubmission{}
 	}
 	submission := g.submitPrompt(runtime.pendingInitialMessage, false)

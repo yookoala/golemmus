@@ -402,19 +402,6 @@ func WithActorType(actorType ActorType) AgentOption {
 	})
 }
 
-// WithForeignResumeAttach enables the hub-routed foreign-session resume
-// capability: in the all-directories /sessions view, selecting resume on a
-// foreign-directory row hands the row to the hub's sessions_attach path (the
-// accepted attach_foreign command event) instead of rejecting it as
-// session_unavailable. The hub supervisor's agent factory sets it; sim and
-// local agents never get the option and keep the flat rejection.
-func WithForeignResumeAttach() AgentOption {
-	return newAgentOption("enable hub-routed foreign session resume", func(a *Agent) error {
-		a.foreignResumeAttach = true
-		return nil
-	})
-}
-
 func WithAppConfig(appConfig *config.Config) AgentOption {
 	description := "set app config to <nil>"
 	if appConfig != nil {

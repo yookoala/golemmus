@@ -141,15 +141,15 @@ func commandNoticeScript(t projectionTarget, errs *[]error) {
 	// selection_required command events produce no transcript output.
 	record(errs, "selection-required", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-1", Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Code: "selection_required"}}))
 	// Accepted notices while the projector is receiving keep their turn open (End=false).
-	record(errs, "sessions-accepted", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-2", Name: agent.CommandSessions, Status: agent.CommandStatusAccepted, Message: "sessions listed"}}))
-	record(errs, "sessions-rejected", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-3", Name: agent.CommandSessions, Status: agent.CommandStatusRejected, Message: "bad usage"}}))
+	record(errs, "agents-accepted", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-2", Name: agent.CommandAgents, Status: agent.CommandStatusAccepted, Message: "agents listed"}}))
+	record(errs, "agents-rejected", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-3", Name: agent.CommandAgents, Status: agent.CommandStatusRejected, Message: "bad usage"}}))
 	// Accepted compact commands begin their turn and mark the projector receiving.
 	record(errs, "compact-accepted", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-4", Name: agent.CommandCompact, Status: agent.CommandStatusAccepted, Message: "compaction started"}}))
 	record(errs, "compact-phase", t.AppendEventOrApply(&agent.Event{Kind: agent.EventKindTurn, TurnID: "cmd-4", Type: agent.EventTypeOperation, Phase: agent.TurnPhaseCompacting, Detail: "prior_context"}))
 	record(errs, "compact-result", t.AppendEventOrApply(&agent.Event{Kind: agent.EventKindTurn, TurnID: "cmd-4", Content: "compacted summary", Phase: agent.TurnPhaseCompacted}))
 	// After the turn completes, command notices end their target turns (End=true).
 	record(errs, "compact-end", t.AppendEventOrApply(&agent.Event{Kind: agent.EventKindTurn, TurnID: "cmd-4", End: true, Phase: agent.TurnPhaseCompleted}))
-	record(errs, "sessions-succeeded", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-5", Name: agent.CommandSessions, Status: agent.CommandStatusSucceeded, Message: "3 sessions"}}))
+	record(errs, "agents-succeeded", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-5", Name: agent.CommandAgents, Status: agent.CommandStatusSucceeded, Message: "3 agents"}}))
 }
 
 type script struct {

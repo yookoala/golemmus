@@ -151,6 +151,37 @@ func (h *Hub) handleSessionsDirectories(request wire.Request) (any, string) {
 	return directories, ""
 }
 
+// handleSessionsDelete deletes one closed, unleased conversation session row.
+// Sessions backed by a live/non-closed runtime or holding an active lease are
+// rejected with session_busy.
+func (h *Hub) handleSessionsDelete(request wire.Request) (any, string) {
+	database, failure := h.dataDatabase(request)
+	if database == nil {
+		return nil, failure
+	}
+	var params wire.SessionsSessionParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SessionID == "" {
+		return nil, "sessions_delete requires a session id"
+	}
+	if rt := h.sup.runtimeFor(params.SessionID); rt != nil && rt.currentState() != RuntimeStateClosed {
+		return nil, fmt.Sprintf("%s: cannot delete live session %s", sessionBusyReason, params.SessionID)
+	}
+	sess, err := database.GetConversationSession(params.SessionID, "")
+	if err != nil {
+		return nil, fmt.Sprintf("sessions_delete: %v", err)
+	}
+	if sess.LeaseToken != "" && sess.LeaseExpiresAt != nil && sess.LeaseExpiresAt.After(time.Now()) {
+		return nil, fmt.Sprintf("%s: session %s has an active lease", sessionBusyReason, params.SessionID)
+	}
+	if err := database.DeleteConversationSession(params.SessionID, ""); err != nil {
+		return nil, fmt.Sprintf("sessions_delete: %v", err)
+	}
+	return map[string]bool{"deleted": true}, ""
+}
+
 func promptRecordOf(prompt db.PromptHistory) wire.PromptRecord {
 	return wire.PromptRecord{ID: prompt.ID, Content: prompt.Content, CreatedAt: prompt.CreatedAt}
 }

@@ -72,19 +72,6 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.OutputBox.Title = m.SessionTitle
 	if sessionUpdate.Handled {
-		if sessionUpdate.RestoreAttachID != "" {
-			m.GlobalState.completeSessionRestore(&sessionUpdate, func() {
-				m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
-				m.OutputBox.Title = m.SessionTitle
-				m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
-				m.bindActiveConversation()
-				m.HelpVisible = false
-				m.peekActive = false
-				m.peekFrame = 0
-				m.peekColorIndex = 0
-				m.resize(m.ViewWidth, m.ViewHeight)
-			})
-		}
 		if sessionUpdate.TokenPeek != "" {
 			m.peekActive = true
 			m.peekFrame = (m.peekFrame + 1) % len(fullScreenPeekFrames)

@@ -68,6 +68,9 @@ type SessionBrowserAttachMsg struct{ Row SessionBrowserRow }
 // SessionBrowserViewMsg dispatches the read-only viewer role on one row.
 type SessionBrowserViewMsg struct{ Row SessionBrowserRow }
 
+// SessionBrowserDeleteMsg dispatches deletion of one confirmed closed row.
+type SessionBrowserDeleteMsg struct{ Row SessionBrowserRow }
+
 // SessionBrowserBusyMsg reports that an attach was refused because another
 // connection controls that session: the browser then offers the viewer role.
 type SessionBrowserBusyMsg struct{ SessionID string }
@@ -95,11 +98,13 @@ type SessionBrowserModel struct {
 	Status   string
 	// Busy is the session whose attach was refused; Enter now offers its
 	// viewer role instead.
-	Busy    *SessionBrowserRow
-	Loading bool
-	Request uint64
-	Width   int
-	Height  int
+	Busy *SessionBrowserRow
+	// ConfirmDelete is the closed session awaiting inline delete confirmation.
+	ConfirmDelete *SessionBrowserRow
+	Loading       bool
+	Request       uint64
+	Width         int
+	Height        int
 }
 
 // NewSessionBrowserModel builds the browser for one client-attached directory.
@@ -152,6 +157,7 @@ func (m *SessionBrowserModel) cycleScope(delta int) {
 	m.Scope = (m.Scope + delta + len(m.Scopes)) % len(m.Scopes)
 	m.Selected = 0
 	m.Busy = nil
+	m.ConfirmDelete = nil
 }
 
 // setScopes rebuilds the selector from the directories the hub reports, keeping
@@ -232,6 +238,9 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 		if m.Busy != nil {
 			m.Busy = matchingBrowserRow(m.Rows, m.Busy.ID)
 		}
+		if m.ConfirmDelete != nil {
+			m.ConfirmDelete = matchingBrowserRow(m.Rows, m.ConfirmDelete.ID)
+		}
 		if m.Status == "no sessions" && len(m.Rows) > 0 {
 			m.Status = ""
 		}
@@ -240,6 +249,7 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 		}
 		return m, nil
 	case SessionBrowserBusyMsg:
+		m.ConfirmDelete = nil
 		row := matchingBrowserRow(m.Rows, msg.SessionID)
 		if row == nil {
 			m.Status = "session busy"
@@ -253,6 +263,23 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 		m.Status = msg.Text
 		return m, nil
 	case tea.KeyMsg:
+		if m.ConfirmDelete != nil {
+			switch msg.String() {
+			case "y", "Y", "enter":
+				row := *m.ConfirmDelete
+				m.ConfirmDelete = nil
+				m.Status = ""
+				return m, func() tea.Msg { return SessionBrowserDeleteMsg{Row: row} }
+			case "n", "N", "esc":
+				m.ConfirmDelete = nil
+				m.Status = ""
+				return m, nil
+			case "ctrl+g":
+				m.ConfirmDelete = nil
+				return m, func() tea.Msg { return SessionBrowserCloseMsg{} }
+			}
+			return m, nil
+		}
 		switch msg.String() {
 		case "esc", "ctrl+g":
 			return m, func() tea.Msg { return SessionBrowserCloseMsg{} }
@@ -281,6 +308,20 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 				}
 				return m, func() tea.Msg { return SessionBrowserViewMsg{Row: *target} }
 			}
+		case "d", "backspace", "delete":
+			row := m.selectedRow()
+			if row == nil {
+				return m, nil
+			}
+			if row.Live || (row.State != "" && row.State != "closed") {
+				m.Status = "cannot delete a live session"
+				return m, nil
+			}
+			copyRow := *row
+			m.ConfirmDelete = &copyRow
+			m.Busy = nil
+			m.Status = fmt.Sprintf("delete %s? (y/enter confirm · n/esc cancel)", sessionBrowserRowLabel(*row))
+			return m, nil
 		case "enter":
 			row := m.selectedRow()
 			if row == nil {
@@ -355,12 +396,23 @@ func (m SessionBrowserModel) View() string {
 	if rows == 0 {
 		lines = append(lines, browserStyledRow("no sessions", width, browserRowStyle(false)))
 	}
-	footer := "enter attach · v view · tab scope · esc close"
+	footer := "enter attach · v view · d delete · tab scope · esc close"
 	if m.Status != "" {
 		footer = m.Status
 	}
 	lines = append(lines, browserStyledRow(footer, width, browserFooterStyle()))
 	return strings.Join(lines, "\n")
+}
+
+func sessionBrowserRowLabel(row SessionBrowserRow) string {
+	label := row.Title
+	if label == "" {
+		label = row.Preview
+	}
+	if label == "" {
+		label = row.ID
+	}
+	return ansi.Truncate(label, 24, "")
 }
 
 // browserPreviewWidth is the trailing preview column in a session row.

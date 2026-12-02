@@ -117,17 +117,14 @@ func TestHubServeConnRoundTrip(t *testing.T) {
 
 	// Hub-side capabilities surface through RPC.
 	commands := client.Commands()
-	var haveSessions bool
+	var haveModel bool
 	for _, command := range commands {
-		if command.Name == agent.CommandSessions {
-			haveSessions = true
+		if command.Name == agent.CommandModel {
+			haveModel = true
 		}
 	}
-	if !haveSessions {
-		t.Fatalf("commands_list = %v, want the sessions command", commands)
-	}
-	if scope := client.SessionsScope(); scope != agent.SessionsScopeAll {
-		t.Fatalf("sessions scope = %q, want %q for an agent without a session directory", scope, agent.SessionsScopeAll)
+	if !haveModel {
+		t.Fatalf("commands_list = %v, want the models command", commands)
 	}
 	if client.BackgroundSubagents() {
 		t.Fatalf("background_subagents reported active subagents without any spawn")

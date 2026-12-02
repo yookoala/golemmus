@@ -19,8 +19,6 @@ const (
 	MethodTerminate               = "terminate"
 	MethodEventsSubscribe         = "events_subscribe"
 	MethodCommandsList            = "commands_list"
-	MethodSessionsScopeCycle      = "sessions_scope_cycle"
-	MethodSessionsScopeSet        = "sessions_scope_set"
 	MethodBackgroundSubagents     = "background_subagents"
 	MethodRestoreCommit           = "restore_commit"
 	MethodRestoreReject           = "restore_reject"
@@ -38,6 +36,7 @@ const (
 	MethodSessionsAttach          = "sessions_attach"
 	MethodSessionsView            = "sessions_view"
 	MethodSessionsDetach          = "sessions_detach"
+	MethodSessionsDelete          = "sessions_delete"
 	MethodExecutorsList           = "executors_list"
 	MethodExecutorsConnect        = "executors_connect"
 	MethodExecutorsCreate         = "executors_create"
@@ -86,10 +85,7 @@ type ToolCallFrame struct {
 	State     agent.ToolCallState `json:"state"`
 }
 
-// EventFrame is an agent.Event flattened for the wire: pointer fields that
-// carry runtime objects are replaced by DTOs — SessionHandoff becomes
-// AttachID and *db.ConversationSession becomes a SessionSummary (no
-// History/Transcript blobs).
+// EventFrame is an agent.Event flattened for the wire.
 type EventFrame struct {
 	Seq             uint64                  `json:"seq"`
 	Kind            agent.EventKind         `json:"kind"`
@@ -113,8 +109,6 @@ type EventFrame struct {
 	Phase           agent.TurnPhase         `json:"phase,omitempty"`
 	Detail          string                  `json:"detail,omitempty"`
 	OccurredAt      time.Time               `json:"occurred_at"`
-	AttachID        string                  `json:"attach_id,omitempty"`
-	Session         *SessionSummary         `json:"session,omitempty"`
 }
 
 // SessionSummary is the wire-safe view of a ConversationSession without the
@@ -128,10 +122,9 @@ type SessionSummary struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// EventFrameOf snapshots an agent.Event into a wire DTO copy, dropping the
-// runtime-only SessionHandoff and *db.ConversationSession fields (the latter
-// summarized). The returned frame shares no pointers with the event.
-func EventFrameOf(event *agent.Event, attachID string) EventFrame {
+// EventFrameOf snapshots an agent.Event into a wire DTO copy. The returned
+// frame shares no pointers with the event.
+func EventFrameOf(event *agent.Event) EventFrame {
 	frame := EventFrame{
 		Seq:             event.Seq,
 		Kind:            event.Kind,
@@ -148,7 +141,6 @@ func EventFrameOf(event *agent.Event, attachID string) EventFrame {
 		Phase:           event.Phase,
 		Detail:          event.Detail,
 		OccurredAt:      event.OccurredAt,
-		AttachID:        attachID,
 	}
 	if event.ToolCall != nil {
 		frame.ToolCall = &ToolCallFrame{
@@ -187,19 +179,10 @@ func EventFrameOf(event *agent.Event, attachID string) EventFrame {
 		}
 		frame.Subagent = &subagent
 	}
-	if event.Session != nil {
-		frame.Session = &SessionSummary{
-			ID: event.Session.ID, Directory: event.Session.Directory,
-			Title: event.Session.Title, Preview: event.Session.Preview,
-			Version: event.Session.Version, UpdatedAt: event.Session.UpdatedAt,
-		}
-	}
 	return frame
 }
 
-// EventOf reconstructs the client-side agent.Event from a frame. The hub-side
-// runtime pointers (SessionHandoff, ConversationSession) are not rebuilt; the
-// TUI handles frames without them.
+// EventOf reconstructs the client-side agent.Event from a frame.
 func EventOf(frame EventFrame) *agent.Event {
 	event := &agent.Event{
 		Seq:             frame.Seq,
@@ -235,7 +218,6 @@ func EventOf(frame EventFrame) *agent.Event {
 	if parentID, err := uuid.Parse(frame.ParentActorID); err == nil {
 		event.ParentActorID = parentID
 	}
-	event.AttachID = frame.AttachID
 	return event
 }
 
@@ -280,22 +262,6 @@ type SessionStatus struct {
 	// changes after the connection attached (pkg/hub summarizer.go), so live
 	// clients keep their display in sync without re-listing sessions.
 	Title string `json:"title,omitempty"`
-}
-
-// ScopeCycleParams steps the hub-side sessions listing view scope.
-type ScopeCycleParams struct {
-	Delta int `json:"delta"`
-}
-
-// ScopeSetParams sets an explicit sessions listing view scope.
-type ScopeSetParams struct {
-	Scope string `json:"scope"`
-}
-
-// ScopeResult reports the effective sessions listing scope after a scope
-// RPC.
-type ScopeResult struct {
-	Scope string `json:"scope"`
 }
 
 // BackgroundSubagentsResult reports whether foreground subagents were
@@ -461,7 +427,7 @@ type SessionsAttachParams struct {
 	AttachParams
 }
 
-// SessionsSessionParams names the session a view or detach call targets.
+// SessionsSessionParams names the session a view, detach, or delete call targets.
 type SessionsSessionParams struct {
 	SessionID string `json:"session_id"`
 }

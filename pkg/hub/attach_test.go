@@ -206,8 +206,6 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 		{wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "viewer send", TurnID: "viewer-turn"}}},
 		{wire.MethodTerminate, nil},
 		{wire.MethodBackgroundSubagents, nil},
-		{wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 1}},
-		{wire.MethodSessionsScopeSet, wire.ScopeSetParams{Scope: directory}},
 		{wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: "gate-probe"}},
 		{wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: "gate-probe"}},
 	}

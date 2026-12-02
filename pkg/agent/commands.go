@@ -17,7 +17,6 @@ const (
 	CommandModel        CommandName = "models"
 	CommandCompact      CommandName = "compact"
 	CommandCompactFlush CommandName = "compact:flush"
-	CommandSessions     CommandName = "sessions"
 	CommandAgents       CommandName = "agents"
 )
 
@@ -101,7 +100,6 @@ const (
 	EventKindSelection     EventKind = "selection"
 	EventKindModelState    EventKind = "model_state"
 	EventKindExecutorState EventKind = "executor_state"
-	EventKindSession       EventKind = "session"
 	EventKindAgentState    EventKind = "agent_state"
 	EventKindSubagent      EventKind = "subagent"
 )
@@ -141,10 +139,6 @@ func ParseUserInput(input string) (ParsedUserInput, error) {
 	case CommandCompactFlush:
 		if len(fields) != 1 {
 			return ParsedUserInput{}, fmt.Errorf("usage: /compact:flush")
-		}
-	case CommandSessions:
-		if len(fields) != 1 {
-			return ParsedUserInput{}, fmt.Errorf("usage: /sessions")
 		}
 	case CommandAgents:
 		if len(fields) > 2 {
@@ -203,7 +197,7 @@ func (r CommandUIResult) Validate() error {
 	if r.Cancelled && (r.OptionID != "" || r.Action != "") {
 		return fmt.Errorf("selection result cannot contain both an option and cancellation")
 	}
-	if r.Action != "" && r.Action != "resume" && r.Action != "request_delete" && r.Action != "confirm_delete" && r.Action != "attach_foreign" {
+	if r.Action != "" {
 		return fmt.Errorf("unknown selection action %q", r.Action)
 	}
 	if !r.Cancelled && r.OptionID == "" {

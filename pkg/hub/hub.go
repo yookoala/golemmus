@@ -303,35 +303,6 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		} else {
 			response.Error = fmt.Sprintf("%s: no attached session", request.Method)
 		}
-	case wire.MethodSessionsScopeCycle:
-		var params wire.ScopeCycleParams
-		if err := json.Unmarshal(request.Params, &params); err != nil {
-			response.Error = fmt.Sprintf("invalid %s params: %v", request.Method, err)
-			c.respond(response)
-			return
-		}
-		if runtime := c.attachedRuntime(); runtime == nil {
-			response.Error = fmt.Sprintf("%s: no attached session", request.Method)
-			c.respond(response)
-			return
-		} else {
-			result = wire.ScopeResult{Scope: runtime.Agent.CycleSessionsScope(params.Delta)}
-		}
-	case wire.MethodSessionsScopeSet:
-		var params wire.ScopeSetParams
-		if err := json.Unmarshal(request.Params, &params); err != nil {
-			response.Error = fmt.Sprintf("invalid %s params: %v", request.Method, err)
-			c.respond(response)
-			return
-		}
-		runtime := c.attachedRuntime()
-		if runtime == nil {
-			response.Error = fmt.Sprintf("%s: no attached session", request.Method)
-			c.respond(response)
-			return
-		}
-		runtime.Agent.SetSessionsScope(params.Scope)
-		result = wire.ScopeResult{Scope: runtime.Agent.SessionsScope()}
 	case wire.MethodBackgroundSubagents:
 		if runtime := c.attachedRuntime(); runtime != nil {
 			result = wire.BackgroundSubagentsResult{Active: runtime.Agent.BackgroundSubagents()}
@@ -366,6 +337,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsView(c, request)
 	case wire.MethodSessionsDetach:
 		result, response.Error = h.handleSessionsDetach(c, request)
+	case wire.MethodSessionsDelete:
+		result, response.Error = h.handleSessionsDelete(request)
 	case wire.MethodExecutorsList:
 		result, response.Error = h.handleExecutorsList(c, request)
 	case wire.MethodExecutorsConnect:
@@ -527,17 +500,16 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 }
 
 // requiresSessionController classifies the dispatch table per the Phase 4
-// role gate: send, terminate, background_subagents, the sessions-scope
-// mutations, and the restore handshake all mutate (or claim) the attached
-// runtime's agent, so only that runtime's controller may call them. Everything
-// else — ping, events_subscribe, transcript_tail, commands_list,
-// sessions_create/attach/view/detach/list/directories/newest_available, the
-// hub-global data RPCs, and shutdown — is handled without a pre-existing
+// role gate: send, terminate, background_subagents, and the restore handshake
+// all mutate (or claim) the attached runtime's agent, so only that runtime's
+// controller may call them. Everything else — ping, events_subscribe,
+// transcript_tail, commands_list,
+// sessions_create/attach/view/detach/delete/list/directories/newest_available,
+// the hub-global data RPCs, and shutdown — is handled without a pre-existing
 // controller role.
 func requiresSessionController(method string) bool {
 	switch method {
 	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
-		wire.MethodSessionsScopeCycle, wire.MethodSessionsScopeSet,
 		wire.MethodRestoreCommit, wire.MethodRestoreReject:
 		return true
 	default:
@@ -617,6 +589,7 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 			Role:      RoleWireController,
 			AttachSeq: runtime.Journal.lastSeq(),
 			OldestSeq: runtime.Journal.oldest(),
+			Session:   runtime.sessionSummary(params.SessionID),
 		}, ""
 	}
 
@@ -690,7 +663,27 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 		Role:      RoleWireViewer,
 		AttachSeq: runtime.Journal.lastSeq(),
 		OldestSeq: runtime.Journal.oldest(),
+		Session:   runtime.sessionSummary(params.SessionID),
 	}, ""
+}
+
+// sessionSummary returns a wire-safe summary of the session this runtime
+// drives, preferring the stored row when persistence is attached and falling
+// back to the runtime's directory when no row is available.
+func (rt *Runtime) sessionSummary(sessionID string) *wire.SessionSummary {
+	if rt == nil {
+		return nil
+	}
+	if rt.Database != nil && sessionID != "" {
+		if row, err := rt.Database.GetConversationSession(sessionID, ""); err == nil {
+			summary := sessionSummaryOf(row)
+			return &summary
+		}
+	}
+	if rt.Directory == "" {
+		return nil
+	}
+	return &wire.SessionSummary{ID: sessionID, Directory: rt.Directory}
 }
 
 // handleSessionsDetach ends a connection's controller claim on one runtime —
@@ -762,15 +755,7 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)
 		rt.projMu.Unlock()
-		attachID := event.AttachID
-		if event.Kind == agent.EventKindSession && event.SessionHandoff != nil {
-			// The handoff is a runtime pointer that cannot cross the wire:
-			// hold it under an attach id the client can commit or reject
-			// through the restore RPCs, exactly like a prepare_restore result.
-			attachID = uuid.NewString()
-			rt.registerRestore(attachID, event.SessionHandoff)
-		}
-		rt.Journal.append(wire.EventFrameOf(event, attachID))
+		rt.Journal.append(wire.EventFrameOf(event))
 	}
 }
 
@@ -786,12 +771,6 @@ func (rt *Runtime) projectEventLocked(event *agent.Event) {
 		// bus (subagentEventPublisher); the legacy TUI routed them to the
 		// subagent tab, never the main conversation transcript, so the
 		// canonical transcript must exclude them too.
-		// restore_pending/restore_failed are client-interpreted codes the
-		// TUI never fed to the main Conversation transcript.
-		if event.Command.Name == agent.CommandSessions &&
-			(event.Command.Code == "restore_pending" || event.Command.Code == "restore_failed") {
-			return
-		}
 		rt.Projector.AppendCommandNotice(event)
 	case (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.SubagentID == "":
 		if err := rt.Projector.Apply(event); err != nil {
