@@ -308,6 +308,9 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	security := tool.SecurityContextFrom(ctx)
 	if security == nil {
 		security = m.parent.spec.SecurityContext()
+	} else if parentSC := m.parent.spec.SecurityContext(); parentSC != nil && len(parentSC.AllowedPaths) > 0 {
+		security = tool.CloneSecurityContext(security)
+		attachAllowedPaths(security, parentSC.AllowedPaths)
 	}
 	profileName, profileDescription := "default", ""
 	if profile != nil {

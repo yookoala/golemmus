@@ -17,6 +17,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
@@ -891,4 +892,109 @@ func newSubagentTestAgent(t *testing.T, baseURL, profileDir string, database *db
 		Rules:     []tool.PermissionRule{{Action: "delete_file", Resource: "*", Effect: tool.EffectDeny}},
 	})
 	return a, cancel
+}
+
+func TestSubagentInheritsLightSandboxExecutorAndMountedAllowedPaths(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	roCfg := filepath.Join(outsideDir, "app.conf")
+	if err := os.WriteFile(roCfg, []byte("secret-config-data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var childReadOutput string
+	var childWriteOutput string
+	var step int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload subagentTestChatRequest
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		step++
+		switch step {
+		case 1:
+			args, _ := json.Marshal(map[string]string{"filename": roCfg})
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{
+				testCall("sub_read", "read", string(args)),
+			}}, "tool_calls")
+		case 2:
+			for _, msg := range payload.Messages {
+				if msg.Role == "tool" && msg.ToolCallID == "sub_read" {
+					childReadOutput = msg.Content
+				}
+			}
+			args, _ := json.Marshal(map[string]string{"filename": roCfg, "content": "mutated"})
+			writeTestCompletion(writer, map[string]any{"tool_calls": []any{
+				testCall("sub_write", "write_file", string(args)),
+			}}, "tool_calls")
+		default:
+			for _, msg := range payload.Messages {
+				if msg.Role == "tool" && msg.ToolCallID == "sub_write" {
+					childWriteOutput = msg.Content
+				}
+			}
+			writeTestCompletion(writer, map[string]any{"content": "subagent finished check"}, "stop")
+		}
+	}))
+	defer server.Close()
+
+	profileDir := t.TempDir()
+	profileYAML := "---\ndescription: Inspects mounted files\npermissions:\n  - action: read\n    resource: \"**\"\n    effect: allow\n  - action: write\n    resource: \"**\"\n    effect: allow\n---\nInspect files."
+	if err := os.WriteFile(filepath.Join(profileDir, "inspector.md"), []byte(profileYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := NewAgent(
+		WithAppConfig(&config.Config{
+			DefaultProvider: "test",
+			Providers: map[string]provider.ProviderConfig{
+				"test": {BaseURL: server.URL, APIKey: "dummy", Model: "model", Models: []string{"model"}},
+			},
+		}),
+	)
+	parent.spec.SetAgentDirs([]string{profileDir})
+
+	sandbox := newTestSandboxExecutor(
+		workDir, "sandbox-sub", "Go Sandbox", "image", "golang:1.26",
+		[]executor.MountSpec{
+			{Path: workDir, ReadOnly: false},
+			{Path: roCfg, ReadOnly: true},
+		},
+	)
+	if err := parent.SwitchExecutor(sandbox); err != nil {
+		t.Fatalf("SwitchExecutor: %v", err)
+	}
+
+	rawRes, err := parent.subagents.Spawn(context.Background(), SpawnSubagentParams{
+		Prompt: "read and attempt to write mounted config",
+		Agent:  "inspector",
+		Model:  "test/model",
+	})
+	if err != nil {
+		t.Fatalf("Spawn(): %v", err)
+	}
+	res, ok := rawRes.(*SubagentResult)
+	if !ok || res.Status != "success" {
+		t.Fatalf("unexpected subagent result: %#v", rawRes)
+	}
+	if sandbox.calls < 2 {
+		t.Fatalf("expected child workspace tools to execute via parent Light Sandbox executor, got %d calls", sandbox.calls)
+	}
+	if !strings.Contains(childReadOutput, "secret-config-data") {
+		t.Fatalf("subagent read of mounted file outside WorkDir failed: %q", childReadOutput)
+	}
+	if !strings.Contains(strings.ToLower(childWriteOutput), "read-only") && !strings.Contains(strings.ToLower(childWriteOutput), "not permitted") {
+		t.Fatalf("subagent write_file on read-only mount was not rejected: %q", childWriteOutput)
+	}
+	data, err := os.ReadFile(roCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "secret-config-data" {
+		t.Fatalf("read-only mounted file was modified: %q", string(data))
+	}
+	if sandbox.closedCount != 0 {
+		t.Fatalf("subagent completion/cleanup unexpectedly closed parent sandbox executor (closedCount=%d)", sandbox.closedCount)
+	}
 }

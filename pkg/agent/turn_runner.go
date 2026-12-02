@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
@@ -26,6 +27,10 @@ type turnRunner struct {
 	compactor          session.ConversationCompactor
 	tokenEstimator     func([]llms.MessageContent, []llms.Tool) int
 	maxToolGenerations int
+
+	noticesMu            sync.Mutex
+	inToolBatch          bool
+	pendingSystemNotices []string
 }
 
 // TurnOutcome summarizes the terminal result of a single user turn.
@@ -77,6 +82,52 @@ func (r *turnRunner) SetMaxToolGenerations(max int) {
 
 func (r *turnRunner) SetEvents(events EventPublisher) { r.events = events }
 
+func (r *turnRunner) EnqueueSystemNotice(notice string) {
+	if strings.TrimSpace(notice) == "" {
+		return
+	}
+	r.noticesMu.Lock()
+	if !r.inToolBatch && r.gate != nil && !r.gate.IsBusy() && len(r.sess.Messages()) > 0 {
+		r.noticesMu.Unlock()
+		r.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, notice))
+		return
+	}
+	r.pendingSystemNotices = append(r.pendingSystemNotices, notice)
+	r.noticesMu.Unlock()
+}
+
+func (r *turnRunner) beginToolBatch() {
+	r.flushPendingSystemNotices()
+	r.noticesMu.Lock()
+	r.inToolBatch = true
+	r.noticesMu.Unlock()
+}
+
+func (r *turnRunner) finishToolBatchAndFlush() {
+	r.noticesMu.Lock()
+	r.inToolBatch = false
+	notices := r.pendingSystemNotices
+	r.pendingSystemNotices = nil
+	r.noticesMu.Unlock()
+	for _, notice := range notices {
+		r.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, notice))
+	}
+}
+
+func (r *turnRunner) flushPendingSystemNotices() {
+	r.noticesMu.Lock()
+	if r.inToolBatch || len(r.pendingSystemNotices) == 0 {
+		r.noticesMu.Unlock()
+		return
+	}
+	notices := r.pendingSystemNotices
+	r.pendingSystemNotices = nil
+	r.noticesMu.Unlock()
+	for _, notice := range notices {
+		r.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, notice))
+	}
+}
+
 func (r *turnRunner) MonitorInference(ctx context.Context, stopped <-chan struct{}, activity *InferenceActivity, cfg *provider.ProviderConfig) {
 	r.monitorInference(ctx, stopped, activity, cfg, r.events.Emit)
 }
@@ -113,6 +164,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 	}
 
 	r.sess.AppendUserPrompt(req.Content)
+	r.flushPendingSystemNotices()
 	refreshTurns := 5
 	if appConfig := r.modelRegistry.AppConfig(); appConfig != nil {
 		if policy, err := appConfig.SessionPolicy(); err == nil {
@@ -291,6 +343,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			}
 		}
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
+		if len(choice.ToolCalls) > 0 {
+			r.beginToolBatch()
+		}
 		assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
 		if choice.Content != "" {
 			assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
@@ -302,6 +357,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			r.sess.Append(assistant)
 		}
 		if len(choice.ToolCalls) == 0 {
+			r.flushPendingSystemNotices()
 			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 			finishRequest()
 			outcome.FinalOutput = choice.Content
@@ -357,6 +413,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
 			})
 		}
+		r.finishToolBatchAndFlush()
 		if ctx.Err() != nil {
 			detail := ctx.Err().Error()
 			finishRequest()

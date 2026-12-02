@@ -355,3 +355,104 @@ func quoteJSON(s string) string {
 	encoded, _ := json.Marshal(s)
 	return string(encoded)
 }
+
+func TestCheckPathPermissionAllowsMountedFileAndDirAndEnforcesReadOnly(t *testing.T) {
+	dirA := t.TempDir()
+	dirExtra := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	someappDir := filepath.Join(homeDir, ".config", "someapp")
+	if err := os.MkdirAll(someappDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fileCfg := filepath.Join(someappDir, "config.json")
+	if err := os.WriteFile(fileCfg, []byte(`{"theme":"dark"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	siblingCfg := filepath.Join(someappDir, "other.json")
+	if err := os.WriteFile(siblingCfg, []byte(`{"other":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []tool.AllowedPath{
+		{Path: fileCfg, ReadOnly: true},
+		{Path: dirExtra, ReadOnly: false},
+	}
+
+	// 1. Default mode (Rules == nil)
+	defaultCtx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		AgentName:    "coder",
+		WorkDir:      dirA,
+		AllowedPaths: allowed,
+	})
+	if err := tool.CheckPathPermission(defaultCtx, "read", fileCfg); err != nil {
+		t.Fatalf("default mode read on mounted ro file failed: %v", err)
+	}
+	for _, mutatingTool := range []string{"write_file", "edit_file", "append_file", "delete_file"} {
+		err := tool.CheckPathPermission(defaultCtx, mutatingTool, fileCfg)
+		if err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("default mode %s on ro file = %v, want read-only error", mutatingTool, err)
+		}
+	}
+	if err := tool.CheckPathPermission(defaultCtx, "write_file", filepath.Join(dirExtra, "data.txt")); err != nil {
+		t.Fatalf("default mode write in rw dirExtra failed: %v", err)
+	}
+
+	// 2. Profile-rule mode (allow read **, allow write **, deny write **/secret.txt)
+	profileSC := &tool.SecurityContext{
+		AgentName:    "implementer",
+		WorkDir:      dirA,
+		AllowedPaths: allowed,
+		Rules: []tool.PermissionRule{
+			{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+			{Action: "write", Resource: "**", Effect: tool.EffectAllow},
+			{Action: "write", Resource: "**/secret.txt", Effect: tool.EffectDeny},
+		},
+	}
+	profileCtx := tool.WithSecurityContext(context.Background(), profileSC)
+
+	if err := tool.CheckPathPermission(profileCtx, "read", fileCfg); err != nil {
+		t.Fatalf("profile mode read on mounted ro file failed: %v", err)
+	}
+	for _, mutatingTool := range []string{"write_file", "edit_file", "append_file", "delete_file"} {
+		err := tool.CheckPathPermission(profileCtx, mutatingTool, fileCfg)
+		if err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("profile mode %s on ro file = %v, want read-only error", mutatingTool, err)
+		}
+	}
+	if err := tool.CheckPathPermission(profileCtx, "read", filepath.Join(dirExtra, "sub", "notes.md")); err != nil {
+		t.Fatalf("profile mode read inside dirExtra failed: %v", err)
+	}
+	if err := tool.CheckPathPermission(profileCtx, "write_file", filepath.Join(dirExtra, "sub", "notes.md")); err != nil {
+		t.Fatalf("profile mode write inside dirExtra failed: %v", err)
+	}
+	if err := tool.CheckPathPermission(profileCtx, "read", siblingCfg); err == nil {
+		t.Fatalf("profile mode read on unmounted sibling %s was allowed", siblingCfg)
+	}
+	if err := tool.CheckPathPermission(profileCtx, "write_file", siblingCfg); err == nil {
+		t.Fatalf("profile mode write on unmounted sibling %s was allowed", siblingCfg)
+	}
+	if err := tool.CheckPathPermission(profileCtx, "write_file", filepath.Join(dirExtra, "secret.txt")); err == nil {
+		t.Fatal("profile mode write on dirExtra/secret.txt bypassed EffectDeny")
+	}
+	if err := tool.CheckPathPermission(profileCtx, "write_file", filepath.Join(dirExtra, "nested", "secret.txt")); err == nil {
+		t.Fatal("profile mode write on dirExtra/nested/secret.txt bypassed EffectDeny")
+	}
+
+	// 3. NarrowSecurityContext inherits AllowedPaths and preserves ReadOnly enforcement
+	childSC := tool.NarrowSecurityContext(profileSC, "subagent", "", []tool.PermissionRule{
+		{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+		{Action: "write", Resource: "**", Effect: tool.EffectAllow},
+	})
+	childCtx := tool.WithSecurityContext(context.Background(), childSC)
+	if err := tool.CheckPathPermission(childCtx, "read", fileCfg); err != nil {
+		t.Fatalf("narrowed child read on mounted ro file failed: %v", err)
+	}
+	if err := tool.CheckPathPermission(childCtx, "write_file", fileCfg); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("narrowed child write on mounted ro file = %v, want read-only error", err)
+	}
+	if err := tool.CheckPathPermission(childCtx, "read", siblingCfg); err == nil {
+		t.Fatal("narrowed child read on unmounted sibling was allowed")
+	}
+}

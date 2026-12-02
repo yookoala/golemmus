@@ -336,3 +336,98 @@ func (conn *dropExecConnection) Write(data []byte) (int, error) {
 	}
 	return n, err
 }
+
+func TestSecuritySnapshotPreservesAllowedPathsAndReadOnlyAcrossDaemonExec(t *testing.T) {
+	remote, _, client, _ := newRemoteSession(t)
+	defer client.Close()
+
+	extraDir := t.TempDir()
+	cfgDir := t.TempDir()
+	roFile := filepath.Join(cfgDir, "config.json")
+	siblingFile := filepath.Join(cfgDir, "other.json")
+	if err := os.WriteFile(roFile, []byte(`{"ok":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingFile, []byte(`{"no":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := (executor.MountSpec{Path: roFile, ReadOnly: true}).Format(); got != roFile+" (ro)" {
+		t.Fatalf("MountSpec.Format() ro = %q", got)
+	}
+	if got := (executor.MountSpec{Path: extraDir, ReadOnly: false}).Format(); got != extraDir {
+		t.Fatalf("MountSpec.Format() rw = %q", got)
+	}
+	sandboxIdentity := executor.Identity{ID: "sb-1", Kind: executor.KindLightSandbox}
+	if !sandboxIdentity.UsesExecutorBridge() {
+		t.Fatal("KindLightSandbox should use executor bridge")
+	}
+	localIdentity := executor.NewLocalExecutor(extraDir).Identity()
+	if localIdentity.UsesExecutorBridge() {
+		t.Fatal("local executor should not use executor bridge")
+	}
+
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		AgentName: "sandbox-agent",
+		AllowedPaths: []tool.AllowedPath{
+			{Path: roFile, ReadOnly: true},
+			{Path: extraDir, ReadOnly: false},
+		},
+		Rules: []tool.PermissionRule{
+			{Action: "read", Resource: "**", Effect: tool.EffectAllow},
+			{Action: "write", Resource: "**", Effect: tool.EffectAllow},
+			{Action: "write", Resource: "**/secret.txt", Effect: tool.EffectDeny},
+		},
+	})
+
+	readRes, err := remote.ExecuteWorkspaceTool(ctx, "read", `{"filename":`+mustJSON(t, roFile)+`}`)
+	if err != nil || readRes.Status != "success" || readRes.Raw != `{"ok":true}` {
+		t.Fatalf("remote read roFile = %#v, %v", readRes, err)
+	}
+
+	for _, call := range []struct {
+		name  string
+		input string
+	}{
+		{"write_file", `{"filename":` + mustJSON(t, roFile) + `,"content":"mutated"}`},
+		{"edit_file", `{"filename":` + mustJSON(t, roFile) + `,"old_text":"true","new_text":"false"}`},
+		{"append_file", `{"filename":` + mustJSON(t, roFile) + `,"text":"more"}`},
+		{"delete_file", `{"path":` + mustJSON(t, roFile) + `}`},
+	} {
+		res, err := remote.ExecuteWorkspaceTool(ctx, call.name, call.input)
+		if err != nil {
+			t.Fatalf("%s returned transport err: %v", call.name, err)
+		}
+		if res.Status != "error" || !strings.Contains(res.Message, "read-only") {
+			t.Fatalf("%s on roFile = %#v, want error containing 'read-only'", call.name, res)
+		}
+	}
+
+	extraTarget := filepath.Join(extraDir, "created.txt")
+	writeRes, err := remote.ExecuteWorkspaceTool(ctx, "write_file", `{"filename":`+mustJSON(t, extraTarget)+`,"content":"hello-extra"}`)
+	if err != nil || writeRes.Status != "success" {
+		t.Fatalf("remote write extraDir = %#v, %v", writeRes, err)
+	}
+	readExtra, err := remote.ExecuteWorkspaceTool(ctx, "read", `{"filename":`+mustJSON(t, extraTarget)+`}`)
+	if err != nil || readExtra.Status != "success" || readExtra.Raw != "hello-extra" {
+		t.Fatalf("remote read extraDir = %#v, %v", readExtra, err)
+	}
+
+	siblingRes, err := remote.ExecuteWorkspaceTool(ctx, "read", `{"filename":`+mustJSON(t, siblingFile)+`}`)
+	if err != nil || siblingRes.Status != "error" {
+		t.Fatalf("remote read unmounted sibling = %#v, %v; want error", siblingRes, err)
+	}
+	secretRes, err := remote.ExecuteWorkspaceTool(ctx, "write_file", `{"filename":`+mustJSON(t, filepath.Join(extraDir, "secret.txt"))+`,"content":"nope"}`)
+	if err != nil || secretRes.Status != "error" {
+		t.Fatalf("remote write denied secret.txt = %#v, %v; want error", secretRes, err)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}

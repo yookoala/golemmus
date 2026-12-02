@@ -21,11 +21,17 @@ type PermissionRule struct {
 	Effect   PermissionEffect `yaml:"effect" json:"effect"`
 }
 
+type AllowedPath struct {
+	Path     string `yaml:"path" json:"path"`
+	ReadOnly bool   `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+}
+
 type SecurityContext struct {
-	AgentName string
-	WorkDir   string
-	Rules     []PermissionRule
-	Parent    *SecurityContext
+	AgentName    string
+	WorkDir      string
+	AllowedPaths []AllowedPath
+	Rules        []PermissionRule
+	Parent       *SecurityContext
 }
 
 // CloneSecurityContext returns a deep copy of a security context and its parent chain.
@@ -34,6 +40,7 @@ func CloneSecurityContext(sc *SecurityContext) *SecurityContext {
 		return nil
 	}
 	clone := *sc
+	clone.AllowedPaths = append([]AllowedPath(nil), sc.AllowedPaths...)
 	clone.Rules = append([]PermissionRule(nil), sc.Rules...)
 	clone.Parent = CloneSecurityContext(sc.Parent)
 	return &clone
@@ -45,14 +52,19 @@ func NarrowSecurityContext(parent *SecurityContext, agentName, workDir string, r
 	if parent == nil && len(rules) == 0 {
 		return nil
 	}
-	if workDir == "" && parent != nil {
-		workDir = parent.WorkDir
+	var allowedPaths []AllowedPath
+	if parent != nil {
+		if workDir == "" {
+			workDir = parent.WorkDir
+		}
+		allowedPaths = append([]AllowedPath(nil), parent.AllowedPaths...)
 	}
 	return &SecurityContext{
-		AgentName: agentName,
-		WorkDir:   workDir,
-		Rules:     append([]PermissionRule(nil), rules...),
-		Parent:    CloneSecurityContext(parent),
+		AgentName:    agentName,
+		WorkDir:      workDir,
+		AllowedPaths: allowedPaths,
+		Rules:        append([]PermissionRule(nil), rules...),
+		Parent:       CloneSecurityContext(parent),
 	}
 }
 
@@ -155,12 +167,18 @@ func checkPathPermission(ctx context.Context, sc *SecurityContext, toolName, tar
 			return err
 		}
 	}
+	best := matchAllowedMount(workDir, sc.AllowedPaths, targetPath)
+	if best != nil && best.readOnly && actionMatches("write", toolName) {
+		return fmt.Errorf("agent %q is not permitted to use %s on read-only path %q", sc.AgentName, toolName, targetPath)
+	}
 	if len(sc.Rules) == 0 {
 		return nil
 	}
-	relative, relErr := filepath.Rel(workDir, targetPath)
-	inside := relErr == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
-	relative = filepath.ToSlash(relative)
+	inside := best != nil
+	relative := ""
+	if best != nil {
+		relative = best.relative
+	}
 
 	decision := PermissionEffect("")
 	for _, rule := range sc.Rules {
@@ -310,7 +328,67 @@ func expandHome(resource string) string {
 	if strings.HasPrefix(resource, "~/") {
 		return filepath.Join(home, resource[2:])
 	}
+	resource = strings.ReplaceAll(resource, "${HOME}", home)
 	return strings.ReplaceAll(resource, "$HOME", home)
+}
+
+type resolvedMount struct {
+	path     string
+	relative string
+	readOnly bool
+	explicit bool
+}
+
+func matchAllowedMount(workDir string, allowedPaths []AllowedPath, targetPath string) *resolvedMount {
+	var best *resolvedMount
+	if rel, err := filepath.Rel(workDir, targetPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		best = &resolvedMount{
+			path:     workDir,
+			relative: filepath.ToSlash(rel),
+			readOnly: false,
+			explicit: false,
+		}
+	}
+	for _, entry := range allowedPaths {
+		raw := expandHome(strings.TrimSpace(entry.Path))
+		if raw == "" {
+			continue
+		}
+		if !filepath.IsAbs(raw) {
+			raw = filepath.Join(workDir, raw)
+		}
+		mountPath, err := canonicalPath(raw)
+		if err != nil {
+			continue
+		}
+		info, statErr := os.Stat(mountPath)
+		var entryRel string
+		if statErr == nil && !info.IsDir() {
+			if targetPath != mountPath {
+				continue
+			}
+			entryRel = filepath.Base(targetPath)
+		} else {
+			rel, relErr := filepath.Rel(mountPath, targetPath)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if targetPath == mountPath && (statErr != nil || !info.IsDir()) {
+				entryRel = filepath.Base(targetPath)
+			} else {
+				entryRel = filepath.ToSlash(rel)
+			}
+		}
+		if best == nil || len(mountPath) > len(best.path) || (mountPath == best.path && (!best.explicit || entry.ReadOnly)) {
+			best = &resolvedMount{
+				path:     mountPath,
+				relative: entryRel,
+				readOnly: entry.ReadOnly,
+				explicit: true,
+			}
+		}
+	}
+	return best
 }
 
 func pathPatternMatches(pattern, value string) bool {

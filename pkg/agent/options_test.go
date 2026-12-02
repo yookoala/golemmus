@@ -12,6 +12,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -247,4 +248,51 @@ func TestOperationGateBeginOperationReturnsFalseAfterExit(t *testing.T) {
 
 func TestNewAgentDoesNotPanicWhenOptionFailsAfterNilLogger(t *testing.T) {
 	_ = NewAgent(WithLogger(nil), WithTurnMonitorOptions(TurnMonitorOptions{}))
+}
+
+func TestLightSandboxComposedSystemPromptAndDefaultSecurityContext(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	roFile := outsideDir + "/readonly.json"
+
+	a := NewAgent()
+	sandbox := newTestSandboxExecutor(
+		workDir, "sandbox-opt", "Rust Sandbox", "image", "docker.io/library/rust:1.85",
+		[]executor.MountSpec{
+			{Path: workDir, ReadOnly: false},
+			{Path: roFile, ReadOnly: true},
+		},
+	)
+	if err := a.SwitchExecutor(sandbox); err != nil {
+		t.Fatalf("SwitchExecutor: %v", err)
+	}
+
+	prompt := a.spec.ComposedSystemPrompt()
+	if strings.Contains(prompt, "<remote_executor>") {
+		t.Fatal("Light Sandbox prompt should not emit <remote_executor>")
+	}
+	for _, want := range []string{
+		"<light_sandbox_executor>",
+		"Active executor: Rust Sandbox (source: docker.io/library/rust:1.85, workdir: " + workDir + ")",
+		"Mounted host paths (1:1 path mapping): " + workDir + ", " + roFile + " (ro)",
+		"</light_sandbox_executor>",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("ComposedSystemPrompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// Default agent profile (zero explicit Rules) must still supply a SecurityContext carrying AllowedPaths
+	// so CheckPathPermission enforces ReadOnly mounts.
+	sc := a.spec.SecurityContext()
+	if sc == nil {
+		t.Fatal("SecurityContext() = nil when Light Sandbox is active, want AllowedPaths populated")
+	}
+	ctx := tool.WithSecurityContext(context.Background(), sc)
+	if err := tool.CheckPathPermission(ctx, "read", roFile); err != nil {
+		t.Fatalf("CheckPathPermission(read, roFile) error = %v, want nil", err)
+	}
+	if err := tool.CheckPathPermission(ctx, "write_file", roFile); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("CheckPathPermission(write_file, roFile) error = %v, want read-only denial", err)
+	}
 }

@@ -14,26 +14,54 @@ import (
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
-// Identity describes a local or remote tool execution environment.
+const (
+	KindLocal        = "local"
+	KindRemote       = "remote"
+	KindLightSandbox = "light_sandbox"
+)
+
+// MountSpec describes a 1:1 host-to-sandbox path mount.
+type MountSpec struct {
+	Path     string `json:"path"`
+	ReadOnly bool   `json:"read_only,omitempty"`
+}
+
+func (m MountSpec) Format() string {
+	if m.ReadOnly {
+		return m.Path + " (ro)"
+	}
+	return m.Path
+}
+
+// Identity describes a local, remote, or sandboxed tool execution environment.
 type Identity struct {
-	ID       string
-	Label    string
-	IsRemote bool
-	Host     string
-	User     string
-	KeyFile  string
-	Nickname string
-	OS       string
-	Arch     string
-	WorkDir  string
+	ID         string
+	Label      string
+	Kind       string
+	IsRemote   bool
+	Host       string
+	User       string
+	KeyFile    string
+	Nickname   string
+	OS         string
+	Arch       string
+	WorkDir    string
+	SourceType string
+	Source     string
+	Mounts     []MountSpec
+}
+
+func (i Identity) UsesExecutorBridge() bool {
+	return i.IsRemote || i.Kind == KindLightSandbox
 }
 
 // SecuritySnapshot is the JSON-safe representation of a tool security policy.
 type SecuritySnapshot struct {
-	AgentName string                `json:"agent_name,omitempty"`
-	WorkDir   string                `json:"work_dir,omitempty"`
-	Rules     []tool.PermissionRule `json:"rules,omitempty"`
-	Parent    *SecuritySnapshot     `json:"parent,omitempty"`
+	AgentName    string                `json:"agent_name,omitempty"`
+	WorkDir      string                `json:"work_dir,omitempty"`
+	AllowedPaths []tool.AllowedPath    `json:"allowed_paths,omitempty"`
+	Rules        []tool.PermissionRule `json:"rules,omitempty"`
+	Parent       *SecuritySnapshot     `json:"parent,omitempty"`
 }
 
 // ToolRequest is a workspace tool invocation sent to an executor.
@@ -87,7 +115,7 @@ func NewLocalExecutor(workDir string) *LocalExecutor {
 		workDir = absolute
 	}
 	return &LocalExecutor{
-		identity: Identity{ID: "local", Label: "local", WorkDir: workDir},
+		identity: Identity{ID: "local", Label: "local", Kind: KindLocal, WorkDir: workDir},
 		workDir:  workDir,
 	}
 }
@@ -180,10 +208,11 @@ func securitySnapshot(sc *tool.SecurityContext) *SecuritySnapshot {
 		return nil
 	}
 	return &SecuritySnapshot{
-		AgentName: sc.AgentName,
-		WorkDir:   sc.WorkDir,
-		Rules:     append([]tool.PermissionRule(nil), sc.Rules...),
-		Parent:    securitySnapshot(sc.Parent),
+		AgentName:    sc.AgentName,
+		WorkDir:      sc.WorkDir,
+		AllowedPaths: append([]tool.AllowedPath(nil), sc.AllowedPaths...),
+		Rules:        append([]tool.PermissionRule(nil), sc.Rules...),
+		Parent:       securitySnapshot(sc.Parent),
 	}
 }
 
@@ -192,10 +221,11 @@ func (s *SecuritySnapshot) securityContext() *tool.SecurityContext {
 		return nil
 	}
 	return &tool.SecurityContext{
-		AgentName: s.AgentName,
-		WorkDir:   s.WorkDir,
-		Rules:     append([]tool.PermissionRule(nil), s.Rules...),
-		Parent:    s.Parent.securityContext(),
+		AgentName:    s.AgentName,
+		WorkDir:      s.WorkDir,
+		AllowedPaths: append([]tool.AllowedPath(nil), s.AllowedPaths...),
+		Rules:        append([]tool.PermissionRule(nil), s.Rules...),
+		Parent:       s.Parent.securityContext(),
 	}
 }
 

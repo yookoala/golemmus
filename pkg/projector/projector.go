@@ -16,17 +16,19 @@ import (
 )
 
 type Projector struct {
-	transcript        *transcript.Transcript
-	activeTurnID      string
-	nextID            uint64
-	turns             map[string]bool
-	openTurns         map[string]bool
-	generations       map[generationKey]bool
-	textRuns          map[runKey]transcript.ItemID
-	lastRunKind       map[runGroup]transcript.Kind
-	toolItems         map[toolKey]transcript.ItemID
-	legacyGenerations map[string]string
-	pendingUser       *pendingUserMessage
+	transcript           *transcript.Transcript
+	activeTurnID         string
+	nextID               uint64
+	turns                map[string]bool
+	openTurns            map[string]bool
+	generations          map[generationKey]bool
+	textRuns             map[runKey]transcript.ItemID
+	lastRunKind          map[runGroup]transcript.Kind
+	toolItems            map[toolKey]transcript.ItemID
+	legacyGenerations    map[string]string
+	statefulNoticeTurns  map[transcript.ItemID]string
+	sandboxStatusNotices map[string]transcript.ItemID
+	pendingUser          *pendingUserMessage
 	// receiving and clientTurnID mirror the driving client's turn-receiving
 	// state so command notices pick the same End flag the TUI applies today
 	// (session_update.go handleCommandEvent).
@@ -63,14 +65,16 @@ type toolKey struct {
 
 func New() *Projector {
 	return &Projector{
-		transcript:        transcript.New(),
-		turns:             make(map[string]bool),
-		openTurns:         make(map[string]bool),
-		generations:       make(map[generationKey]bool),
-		textRuns:          make(map[runKey]transcript.ItemID),
-		lastRunKind:       make(map[runGroup]transcript.Kind),
-		toolItems:         make(map[toolKey]transcript.ItemID),
-		legacyGenerations: make(map[string]string),
+		transcript:           transcript.New(),
+		turns:                make(map[string]bool),
+		openTurns:            make(map[string]bool),
+		generations:          make(map[generationKey]bool),
+		textRuns:             make(map[runKey]transcript.ItemID),
+		lastRunKind:          make(map[runGroup]transcript.Kind),
+		toolItems:            make(map[toolKey]transcript.ItemID),
+		legacyGenerations:    make(map[string]string),
+		statefulNoticeTurns:  make(map[transcript.ItemID]string),
+		sandboxStatusNotices: make(map[string]transcript.ItemID),
 	}
 }
 
@@ -186,6 +190,9 @@ func (p *Projector) commitPendingUser(turnID string) {
 func (p *Projector) Apply(event *agent.Event) error {
 	if event == nil {
 		return nil
+	}
+	if event.Kind == agent.EventKindSandboxStatus {
+		return p.applySandboxStatus(event.SandboxStatus)
 	}
 	p.trackActivity(event)
 	if p.pendingUser != nil && event.SubagentID == "" && (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.TurnID != "" && !p.turns[event.TurnID] {
@@ -333,6 +340,96 @@ func (p *Projector) AppendErrorForTurn(turnID string, err error) {
 	}
 	if p.activeTurnID == turnID {
 		p.activeTurnID = ""
+	}
+}
+
+func (p *Projector) StartStatefulNotice(text string) transcript.ItemID {
+	if p.statefulNoticeTurns == nil {
+		p.statefulNoticeTurns = make(map[transcript.ItemID]string)
+	}
+	turnID := p.activeTurnID
+	ownedTurn := false
+	if turnID == "" || !p.openTurns[turnID] {
+		turnID = p.newID("turn")
+		if err := p.transcript.StartTurn(transcript.TurnID(turnID)); err != nil {
+			return ""
+		}
+		p.turns[turnID] = true
+		p.openTurns[turnID] = true
+		ownedTurn = true
+	}
+	itemID := transcript.ItemID(p.newID("notice"))
+	if err := p.transcript.StartNotice(itemID, transcript.TurnID(turnID), text); err != nil {
+		if ownedTurn {
+			_ = p.transcript.FinishTurn(transcript.TurnID(turnID), transcript.StateFailed)
+			p.openTurns[turnID] = false
+		}
+		return ""
+	}
+	if ownedTurn {
+		p.statefulNoticeTurns[itemID] = turnID
+	}
+	return itemID
+}
+
+func (p *Projector) UpdateStatefulNotice(itemID transcript.ItemID, text string, state transcript.State) {
+	if itemID == "" {
+		return
+	}
+	_ = p.transcript.UpdateNotice(itemID, text, state)
+	if state != transcript.StateRunning && p.statefulNoticeTurns != nil {
+		if turnID, owned := p.statefulNoticeTurns[itemID]; owned {
+			delete(p.statefulNoticeTurns, itemID)
+			if p.openTurns[turnID] {
+				_ = p.transcript.FinishTurn(transcript.TurnID(turnID), state)
+				p.openTurns[turnID] = false
+			}
+		}
+	}
+}
+
+func (p *Projector) applySandboxStatus(status *agent.SandboxStatusEvent) error {
+	if status == nil {
+		return nil
+	}
+	if p.sandboxStatusNotices == nil {
+		p.sandboxStatusNotices = make(map[string]transcript.ItemID)
+	}
+	key := strings.TrimSpace(status.ID)
+	if key == "" {
+		key = "sandbox-status"
+	}
+	state := transcriptStateForSandboxStatus(status.State)
+	itemID, exists := p.sandboxStatusNotices[key]
+	if !exists {
+		itemID = p.StartStatefulNotice(status.Text)
+		if itemID == "" {
+			return nil
+		}
+		if state == transcript.StateRunning {
+			p.sandboxStatusNotices[key] = itemID
+		} else {
+			p.UpdateStatefulNotice(itemID, status.Text, state)
+		}
+		return nil
+	}
+	p.UpdateStatefulNotice(itemID, status.Text, state)
+	if state != transcript.StateRunning {
+		delete(p.sandboxStatusNotices, key)
+	}
+	return nil
+}
+
+func transcriptStateForSandboxStatus(state agent.SandboxStatusState) transcript.State {
+	switch state {
+	case agent.SandboxStateRunning:
+		return transcript.StateRunning
+	case agent.SandboxStateSucceeded:
+		return transcript.StateSucceeded
+	case agent.SandboxStateCanceled:
+		return transcript.StateCanceled
+	default:
+		return transcript.StateFailed
 	}
 }
 

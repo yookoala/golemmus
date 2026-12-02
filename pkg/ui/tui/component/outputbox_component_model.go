@@ -53,10 +53,10 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 	}
 }
 
-// AdvanceToolSpinner refreshes running tool notices with the next dot-spinner frame.
+// AdvanceToolSpinner refreshes running tool and stateful notices with the next dot-spinner frame.
 func (m *OutputBoxCompModel) AdvanceToolSpinner() {
 	for _, item := range m.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindToolInvocation && item.State == transcript.StateRunning {
+		if (item.Kind == transcript.KindToolInvocation || item.Kind == transcript.KindNotice) && item.State == transcript.StateRunning {
 			m.toolSpinner, _ = m.toolSpinner.Update(m.toolSpinner.Tick())
 			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 			return

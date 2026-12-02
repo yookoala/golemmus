@@ -1228,3 +1228,114 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 		t.Fatalf("expected narrow wrapped reasoning body row to seal \\x1b[38;5;245m: %q", narrowLines[narrowReasoning.End-1])
 	}
 }
+
+func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+
+	conv := NewConversationModel()
+	noticeID := conv.StartStatefulNotice("Starting sandbox: Go Dev...\nWARN: layer cached")
+	if noticeID == "" {
+		t.Fatal("StartStatefulNotice returned empty ItemID")
+	}
+
+	// Verify NormalizeInterrupted + RestoreConversationModel works on running stateful notice.
+	interruptedSnap, err := transcript.NormalizeInterrupted(conv.Transcript.Snapshot())
+	if err != nil {
+		t.Fatalf("NormalizeInterrupted: %v", err)
+	}
+	if _, err := RestoreConversationModel(interruptedSnap); err != nil {
+		t.Fatalf("RestoreConversationModel(interrupted): %v", err)
+	}
+
+	runningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#854D0E")).Render("▎") + " "
+	succeededEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
+	failedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F1D1D")).Render("▎") + " "
+
+	// 1. Running stateful notice renders [runner] + #854D0E edge, and invalidates cache when runner or text changes.
+	var cache transcriptRenderCache
+	rendered, err := renderTranscriptWithCache(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache)
+	if err != nil {
+		t.Fatalf("render running stateful notice: %v", err)
+	}
+	span := rendered.ItemRows[string(noticeID)]
+	rows := strings.Split(rendered.Content, "\n")
+	if !strings.HasPrefix(rows[span.Start], runningEdge) {
+		t.Fatalf("running stateful notice row lacks #854D0E edge %q: %q", runningEdge, rows[span.Start])
+	}
+	if stripped := ansi.Strip(rows[span.Start]); !strings.Contains(stripped, "[runner] Starting sandbox: Go Dev...") {
+		t.Fatalf("running stateful notice header = %q, want [runner] prefix", stripped)
+	}
+
+	renderedFrame2, err := renderTranscriptWithCacheAndRunner(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache, "⠋ ")
+	if err != nil {
+		t.Fatalf("render running stateful notice frame 2: %v", err)
+	}
+	if stripped := ansi.Strip(renderedFrame2.Content); !strings.Contains(stripped, "[⠋] Starting sandbox: Go Dev...") {
+		t.Fatalf("spinner frame change did not invalidate cache: %q", stripped)
+	}
+
+	conv.UpdateStatefulNotice(noticeID, "Pulling image golang:1.26...\nWARN: layer cached", transcript.StateRunning)
+	renderedTextUpdate, err := renderTranscriptWithCacheAndRunner(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache, "⠋ ")
+	if err != nil {
+		t.Fatalf("render running stateful notice after text update: %v", err)
+	}
+	if stripped := ansi.Strip(renderedTextUpdate.Content); !strings.Contains(stripped, "[⠋] Pulling image golang:1.26...") {
+		t.Fatalf("text update on same spinner frame did not invalidate cache: %q", stripped)
+	}
+
+	// 2. Settling to StateSucceeded renders [✓] + #166534 edge and closes synthetic notice turn cleanly.
+	conv.UpdateStatefulNotice(noticeID, "Sandbox ready: Go Dev\nWARN: layer cached", transcript.StateSucceeded)
+	renderedSucceeded, err := renderTranscriptWithCache(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache)
+	if err != nil {
+		t.Fatalf("render succeeded stateful notice: %v", err)
+	}
+	span = renderedSucceeded.ItemRows[string(noticeID)]
+	rows = strings.Split(renderedSucceeded.Content, "\n")
+	if !strings.HasPrefix(rows[span.Start], succeededEdge) {
+		t.Fatalf("succeeded stateful notice row lacks #166534 edge %q: %q", succeededEdge, rows[span.Start])
+	}
+	if stripped := ansi.Strip(rows[span.Start]); !strings.Contains(stripped, "[✓] Sandbox ready: Go Dev") {
+		t.Fatalf("succeeded stateful notice header = %q, want [✓] prefix", stripped)
+	}
+	for _, turn := range conv.Transcript.Snapshot().Turns {
+		if turn.State == transcript.StateRunning {
+			t.Fatalf("expected synthetic notice turn to be closed after settling, got %+v", turn)
+		}
+	}
+
+	// 3. Settling to StateFailed renders [✗] + #7F1D1D edge.
+	failedID := conv.StartStatefulNotice("Starting broken sandbox...")
+	conv.UpdateStatefulNotice(failedID, "Sandbox failed: image not found", transcript.StateFailed)
+	// 4. Plain AddNotice (Stateful == false) renders unchanged with NO edge or [✓] prefix.
+	if err := conv.BeginTurn("turn-plain"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.AddNotice("plain-id", "turn-plain", "[Executor switched to local]"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishTurn("turn-plain", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	renderedMixed, err := renderTranscriptWithCache(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache)
+	if err != nil {
+		t.Fatalf("render mixed notices: %v", err)
+	}
+	rows = strings.Split(renderedMixed.Content, "\n")
+	failSpan := renderedMixed.ItemRows[string(failedID)]
+	if !strings.HasPrefix(rows[failSpan.Start], failedEdge) {
+		t.Fatalf("failed stateful notice row lacks #7F1D1D edge %q: %q", failedEdge, rows[failSpan.Start])
+	}
+	if stripped := ansi.Strip(rows[failSpan.Start]); !strings.Contains(stripped, "[✗] Sandbox failed: image not found") {
+		t.Fatalf("failed stateful notice = %q, want [✗] prefix", stripped)
+	}
+
+	plainSpan := renderedMixed.ItemRows["plain-id"]
+	plainRow := rows[plainSpan.Start]
+	if strings.Contains(plainRow, "▎") || strings.Contains(plainRow, "[✓]") || strings.Contains(plainRow, "[✗]") {
+		t.Fatalf("plain AddNotice unexpectedly rendered stateful edge or prefix: %q", plainRow)
+	}
+	if ansi.Strip(plainRow) != "[Executor switched to local]" {
+		t.Fatalf("plain AddNotice text = %q, want unchanged text", ansi.Strip(plainRow))
+	}
+}

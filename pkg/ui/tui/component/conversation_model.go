@@ -32,3 +32,13 @@ func RestoreConversationModel(snapshot transcript.Snapshot) (*ConversationModel,
 func (m *ConversationModel) AppendEvent(event *agent.Event) error {
 	return m.Projector.Apply(event)
 }
+
+// StartStatefulNotice delegates to projector.Projector.StartStatefulNotice.
+func (m *ConversationModel) StartStatefulNotice(text string) transcript.ItemID {
+	return m.Projector.StartStatefulNotice(text)
+}
+
+// UpdateStatefulNotice delegates to projector.Projector.UpdateStatefulNotice.
+func (m *ConversationModel) UpdateStatefulNotice(itemID transcript.ItemID, text string, state transcript.State) {
+	m.Projector.UpdateStatefulNotice(itemID, text, state)
+}
