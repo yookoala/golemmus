@@ -3,18 +3,21 @@ package component
 import (
 	"strings"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 )
 
 const (
-	modelSelectorDefaultWidth        = 48
-	modelSelectorDefaultHeight       = 12
-	modelSelectorMaxWidth            = 64
-	modelSelectorMaxHeight           = 12
+	modelSelectorDefaultWidth        = 64
+	modelSelectorDefaultHeight       = 14
+	modelSelectorMaxWidth            = 72
+	modelSelectorMaxHeight           = 16
 	modelSelectorDiagnosticMaxWidth  = 88
 	modelSelectorDiagnosticMaxHeight = 22
+	modelSelectorHorizontalPadding   = 2
 )
 
 type ModelSelectorSelectedMsg struct {
@@ -37,12 +40,44 @@ type ModelSelectorModel struct {
 	Description    string
 	Cancellable    bool
 
-	selected int
-	first    int
+	searchInput textinput.Model
+	filtered    []int
+	selected    int
+	first       int
+}
+
+func newModelSelectorSearchInput() textinput.Model {
+	input := textinput.New()
+	input.Prompt = ""
+	input.Placeholder = "Type to filter..."
+	input.TextStyle = lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#E2E8F0")).
+		Background(lipgloss.Color("#262626"))
+	input.PlaceholderStyle = lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#6B7280")).
+		Background(lipgloss.Color("#262626"))
+	input.Cursor.Style = lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#0F172A")).
+		Background(lipgloss.Color("#E2E8F0"))
+	input.Cursor.TextStyle = lipgloss.NewStyle().
+		Foreground(lipgloss.Color("#E2E8F0")).
+		Background(lipgloss.Color("#262626"))
+	input.Focus()
+	return input
 }
 
 func NewModelSelectorModel(options []agent.SelectionOption) ModelSelectorModel {
 	items := append([]agent.SelectionOption(nil), options...)
+	filtered := make([]int, len(items))
+	selected := 0
+	foundSelected := false
+	for i, entry := range items {
+		filtered[i] = i
+		if !foundSelected && entry.Selected {
+			selected = i
+			foundSelected = true
+		}
+	}
 	model := ModelSelectorModel{
 		Options:     items,
 		Width:       modelSelectorDefaultWidth,
@@ -50,18 +85,20 @@ func NewModelSelectorModel(options []agent.SelectionOption) ModelSelectorModel {
 		Focused:     true,
 		Title:       "Select an option",
 		Cancellable: true,
+		searchInput: newModelSelectorSearchInput(),
+		filtered:    filtered,
+		selected:    selected,
 	}
-	for i, entry := range items {
-		if entry.Selected {
-			model.selected = i
-			break
-		}
-	}
+	model.keepSelectionVisible()
 	return model
 }
 
 func (m ModelSelectorModel) Init() tea.Cmd {
 	return nil
+}
+
+func (m ModelSelectorModel) searchEnabled() bool {
+	return m.Description == "" && m.LoadingMessage == ""
 }
 
 func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
@@ -74,36 +111,56 @@ func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
 	}
 
 	switch keyMsg.String() {
-	case "up", "k":
+	case "up":
 		m.move(-1)
-	case "down", "j":
+		return m, nil
+	case "down":
 		m.move(1)
+		return m, nil
+	case "pgup":
+		m.movePage(-1)
+		return m, nil
+	case "pgdown":
+		m.movePage(1)
+		return m, nil
 	case "enter":
-		if len(m.Options) == 0 || m.Options[m.selected].Disabled {
+		if m.selected < 0 || m.selected >= len(m.filtered) {
 			return m, nil
 		}
-		optionID := m.Options[m.selected].ID
+		entry := m.Options[m.filtered[m.selected]]
+		if entry.Disabled {
+			return m, nil
+		}
+		optionID := entry.ID
 		return m, func() tea.Msg { return ModelSelectorSelectedMsg{OptionID: optionID} }
-	case "delete", "backspace":
-		if len(m.Options) == 0 || m.Options[m.selected].Disabled {
-			return m, nil
-		}
-		optionID := m.Options[m.selected].ID
-		return m, func() tea.Msg { return ModelSelectorDeleteMsg{OptionID: optionID} }
 	case "esc":
 		if m.Cancellable {
 			return m, func() tea.Msg { return ModelSelectorCanceledMsg{} }
 		}
+		return m, nil
 	}
+
+	if m.searchEnabled() {
+		prev := m.searchInput.Value()
+		var cmd tea.Cmd
+		m.searchInput, cmd = m.searchInput.Update(keyMsg)
+		if m.searchInput.Value() != prev {
+			m.applyFilter()
+		}
+		return m, cmd
+	}
+
 	return m, nil
 }
 
 func (m *ModelSelectorModel) Focus() {
 	m.Focused = true
+	m.searchInput.Focus()
 }
 
 func (m *ModelSelectorModel) Blur() {
 	m.Focused = false
+	m.searchInput.Blur()
 }
 
 func (m *ModelSelectorModel) SetSize(width, height int) {
@@ -118,50 +175,341 @@ func (m *ModelSelectorModel) SetSize(width, height int) {
 	m.keepSelectionVisible()
 }
 
-func (m ModelSelectorModel) View() string {
-	innerWidth := max(1, m.Width-2)
-	innerHeight := max(1, m.Height-2)
-	visibleRows := max(0, innerHeight-1-m.descriptionHeight())
-	end := min(len(m.Options), m.first+visibleRows)
-	lines := []string{modelSelectorTitle.Render(strings.ToUpper(m.Title))}
-	if m.Description != "" {
-		lines = append(lines, "", m.Description, "")
+func (m *ModelSelectorModel) applyFilter() {
+	prevSelectedID := ""
+	if m.selected >= 0 && m.selected < len(m.filtered) {
+		prevSelectedID = m.Options[m.filtered[m.selected]].ID
 	}
-	if m.LoadingMessage != "" {
-		lines = append(lines, m.LoadingMessage)
-	} else {
-		for i := m.first; i < end; i++ {
-			entry := m.Options[i]
-			marker := "  "
-			if i == m.selected && m.Focused {
-				marker = "> "
-			}
-			row := marker + entry.Label
-			if entry.Description != "" {
-				row += " (" + entry.Description + ")"
-			}
-			if entry.Selected {
-				row += " *"
-			}
-			if i == m.selected && m.Focused {
-				row = modelSelectorSelected.Render(row)
-			}
-			lines = append(lines, row)
+
+	tokens := strings.Fields(strings.ToLower(m.searchInput.Value()))
+	filtered := make([]int, 0, len(m.Options))
+	for i, opt := range m.Options {
+		if matchesSearchTokens(opt, tokens) {
+			filtered = append(filtered, i)
 		}
 	}
-	content := strings.Join(lines, "\n")
-	return modelSelectorStyle.
-		Width(innerWidth).
-		Height(innerHeight).
-		Render(content)
+	m.filtered = filtered
+
+	if len(m.filtered) == 0 {
+		m.selected = 0
+		m.first = 0
+		return
+	}
+
+	if prevSelectedID != "" {
+		for idx, optIdx := range m.filtered {
+			if m.Options[optIdx].ID == prevSelectedID {
+				m.selected = idx
+				m.keepSelectionVisible()
+				return
+			}
+		}
+	}
+
+	m.selected = 0
+	for idx, optIdx := range m.filtered {
+		if !m.Options[optIdx].Disabled {
+			m.selected = idx
+			break
+		}
+	}
+	m.keepSelectionVisible()
+}
+
+func matchesSearchTokens(opt agent.SelectionOption, tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	haystack := strings.ToLower(opt.Label + " " + opt.Description)
+	for _, token := range tokens {
+		if !strings.Contains(haystack, token) {
+			return false
+		}
+	}
+	return true
+}
+
+type modelSelectorLayout struct {
+	width       int
+	height      int
+	innerWidth  int
+	hasHorizPad bool
+	hasVertPad  bool
+	hasTitle    bool
+	hasSearch   bool
+	hasFooter   bool
+	descLines   []string
+	optionRows  int
+}
+
+func (m ModelSelectorModel) computeLayout() modelSelectorLayout {
+	width := m.Width
+	if width <= 0 {
+		width = modelSelectorDefaultWidth
+	}
+	height := m.Height
+	if height <= 0 {
+		height = modelSelectorDefaultHeight
+	}
+
+	layout := modelSelectorLayout{
+		width:      width,
+		height:     height,
+		innerWidth: width,
+	}
+	if width >= modelSelectorHorizontalPadding*2+1 {
+		layout.hasHorizPad = true
+		layout.innerWidth = width - modelSelectorHorizontalPadding*2
+	}
+
+	remaining := height
+	if remaining >= 1 {
+		layout.hasTitle = true
+		remaining--
+	}
+	if m.searchEnabled() && remaining >= 2 {
+		layout.hasSearch = true
+		remaining--
+	}
+	if remaining >= 3 {
+		layout.hasVertPad = true
+		remaining -= 2
+	}
+	if remaining >= 2 {
+		layout.hasFooter = true
+		remaining--
+	}
+
+	if m.Description != "" && remaining > 0 {
+		rawDesc := strings.Split(m.Description, "\n")
+		minOptionRows := 0
+		if len(m.filtered) > 0 && remaining > 1 {
+			minOptionRows = 1
+		}
+		maxDescRows := max(0, remaining-minOptionRows)
+		descBlock := rawDesc
+		if len(rawDesc)+2 <= maxDescRows {
+			descBlock = make([]string, 0, len(rawDesc)+2)
+			descBlock = append(descBlock, "")
+			descBlock = append(descBlock, rawDesc...)
+			descBlock = append(descBlock, "")
+		} else if len(descBlock) > maxDescRows {
+			descBlock = descBlock[:maxDescRows]
+		}
+		layout.descLines = descBlock
+		remaining -= len(descBlock)
+	}
+
+	layout.optionRows = max(0, remaining)
+	return layout
+}
+
+func (m ModelSelectorModel) View() string {
+	layout := m.computeLayout()
+	if layout.width <= 0 || layout.height <= 0 {
+		return ""
+	}
+
+	surfaceBg := lipgloss.Color("#1C1E24")
+	surfaceStyle := lipgloss.NewStyle().Background(surfaceBg)
+	pad := ""
+	if layout.hasHorizPad {
+		pad = surfaceStyle.Render(strings.Repeat(" ", modelSelectorHorizontalPadding))
+	}
+	blankRow := surfaceStyle.Render(strings.Repeat(" ", layout.width))
+	wrapRow := func(inner string) string {
+		if pad != "" {
+			return pad + inner + pad
+		}
+		return inner
+	}
+
+	lines := make([]string, 0, layout.height)
+	if layout.hasVertPad {
+		lines = append(lines, blankRow)
+	}
+
+	if layout.hasTitle {
+		title := m.Title
+		if title == "" {
+			title = "Select an option"
+		}
+		titleStyle := lipgloss.NewStyle().
+			Background(surfaceBg).
+			Foreground(lipgloss.Color("#94A3B8")).
+			Bold(true)
+		lines = append(lines, wrapRow(renderPaddedText(title, layout.innerWidth, titleStyle)))
+	}
+
+	if layout.hasSearch {
+		lines = append(lines, wrapRow(m.renderSearchRow(layout.innerWidth)))
+	}
+
+	if len(layout.descLines) > 0 {
+		descStyle := lipgloss.NewStyle().
+			Background(surfaceBg).
+			Foreground(lipgloss.Color("#E2E8F0"))
+		for _, descLine := range layout.descLines {
+			lines = append(lines, wrapRow(renderPaddedText(descLine, layout.innerWidth, descStyle)))
+		}
+	}
+
+	if layout.optionRows > 0 {
+		if m.LoadingMessage != "" {
+			loadingStyle := lipgloss.NewStyle().
+				Background(surfaceBg).
+				Foreground(lipgloss.Color("#94A3B8"))
+			lines = append(lines, wrapRow(renderPaddedText(m.LoadingMessage, layout.innerWidth, loadingStyle)))
+		} else {
+			slotRows := min(layout.optionRows, max(1, len(m.Options)))
+			if len(m.filtered) == 0 {
+				emptyStyle := lipgloss.NewStyle().
+					Background(surfaceBg).
+					Foreground(lipgloss.Color("#94A3B8"))
+				lines = append(lines, wrapRow(renderPaddedText("No matching options", layout.innerWidth, emptyStyle)))
+				for i := 1; i < slotRows; i++ {
+					lines = append(lines, blankRow)
+				}
+			} else {
+				first := m.first
+				if first < 0 {
+					first = 0
+				}
+				if first > len(m.filtered) {
+					first = len(m.filtered)
+				}
+				end := min(len(m.filtered), first+slotRows)
+				labelCol, descCol := m.optionColumnWidths(layout.innerWidth)
+				rendered := 0
+				for i := first; i < end; i++ {
+					entry := m.Options[m.filtered[i]]
+					highlighted := i == m.selected && m.Focused
+					lines = append(lines, wrapRow(renderModelSelectorOptionRow(entry, labelCol, descCol, layout.innerWidth, highlighted)))
+					rendered++
+				}
+				for i := rendered; i < slotRows; i++ {
+					lines = append(lines, blankRow)
+				}
+			}
+		}
+	}
+
+	if layout.hasFooter {
+		footer := "↑/↓ move · enter select"
+		if m.Cancellable {
+			footer = "↑/↓ move · enter select · esc close"
+		}
+		footerStyle := lipgloss.NewStyle().
+			Background(surfaceBg).
+			Foreground(lipgloss.Color("#94A3B8"))
+		lines = append(lines, wrapRow(renderPaddedText(footer, layout.innerWidth, footerStyle)))
+	}
+
+	if layout.hasVertPad {
+		lines = append(lines, blankRow)
+	}
+
+	if len(lines) > layout.height {
+		lines = lines[:layout.height]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m ModelSelectorModel) renderSearchRow(innerWidth int) string {
+	search := m.searchInput
+	search.Width = max(1, innerWidth-1)
+	raw := ansi.Truncate(search.View(), innerWidth, "")
+	remaining := max(0, innerWidth-ansi.StringWidth(raw))
+	bg := lipgloss.NewStyle().Background(lipgloss.Color("#262626"))
+	if remaining > 0 {
+		return raw + bg.Render(strings.Repeat(" ", remaining))
+	}
+	return raw
+}
+
+func (m ModelSelectorModel) optionColumnWidths(innerWidth int) (labelCol, descCol int) {
+	hasDesc := false
+	maxLabel := 0
+	maxDesc := 0
+	for _, idx := range m.filtered {
+		opt := m.Options[idx]
+		label := optionDisplayLabel(opt)
+		maxLabel = max(maxLabel, ansi.StringWidth(label))
+		if opt.Description != "" {
+			hasDesc = true
+			maxDesc = max(maxDesc, ansi.StringWidth(opt.Description))
+		}
+	}
+	if !hasDesc || innerWidth <= 2 {
+		return innerWidth, 0
+	}
+
+	desiredLabelCol := maxLabel + 2
+	reservedDesc := min(maxDesc, max(8, innerWidth/3))
+	maxLabelCol := max(1, innerWidth-reservedDesc)
+	labelCol = min(desiredLabelCol, maxLabelCol)
+	labelCol = max(1, min(labelCol, innerWidth))
+	descCol = max(0, innerWidth-labelCol)
+	return labelCol, descCol
+}
+
+func optionDisplayLabel(entry agent.SelectionOption) string {
+	if entry.Selected {
+		return entry.Label + " *"
+	}
+	return entry.Label
+}
+
+func renderModelSelectorOptionRow(entry agent.SelectionOption, labelCol, descCol, innerWidth int, highlighted bool) string {
+	bg := lipgloss.Color("#1C1E24")
+	labelFg := lipgloss.Color("#E2E8F0")
+	descFg := lipgloss.Color("#94A3B8")
+	if entry.Disabled {
+		labelFg = lipgloss.Color("#64748B")
+		descFg = lipgloss.Color("#64748B")
+	}
+	if highlighted {
+		bg = lipgloss.Color("#E2E8F0")
+		labelFg = lipgloss.Color("#0F172A")
+		descFg = lipgloss.Color("#475569")
+	}
+
+	labelStyle := lipgloss.NewStyle().Background(bg).Foreground(labelFg).Bold(highlighted)
+	descStyle := lipgloss.NewStyle().Background(bg).Foreground(descFg)
+
+	labelText := optionDisplayLabel(entry)
+	if descCol <= 0 {
+		return renderPaddedText(labelText, innerWidth, labelStyle)
+	}
+
+	maxLabelText := max(0, labelCol-1)
+	if labelCol == 1 {
+		maxLabelText = 1
+	}
+	truncLabel := ansi.Truncate(labelText, maxLabelText, "")
+	labelSeg := truncLabel + strings.Repeat(" ", max(0, labelCol-ansi.StringWidth(truncLabel)))
+
+	truncDesc := ansi.Truncate(entry.Description, descCol, "")
+	descSeg := truncDesc + strings.Repeat(" ", max(0, descCol-ansi.StringWidth(truncDesc)))
+
+	return labelStyle.Render(labelSeg) + descStyle.Render(descSeg)
+}
+
+func renderPaddedText(text string, width int, style lipgloss.Style) string {
+	if width <= 0 {
+		return ""
+	}
+	truncated := ansi.Truncate(text, width, "")
+	pad := max(0, width-ansi.StringWidth(truncated))
+	return style.Render(truncated + strings.Repeat(" ", pad))
 }
 
 func (m *ModelSelectorModel) move(delta int) {
-	if len(m.Options) == 0 {
+	if len(m.filtered) == 0 {
 		return
 	}
-	for i := m.selected + delta; i >= 0 && i < len(m.Options); i += delta {
-		if !m.Options[i].Disabled {
+	for i := m.selected + delta; i >= 0 && i < len(m.filtered); i += delta {
+		if !m.Options[m.filtered[i]].Disabled {
 			m.selected = i
 			break
 		}
@@ -169,23 +517,72 @@ func (m *ModelSelectorModel) move(delta int) {
 	m.keepSelectionVisible()
 }
 
+func (m *ModelSelectorModel) movePage(direction int) {
+	if len(m.filtered) == 0 {
+		return
+	}
+	step := max(1, m.visibleOptionRows())
+	if direction < 0 {
+		target := max(0, m.selected-step)
+		for i := target; i >= 0; i-- {
+			if !m.Options[m.filtered[i]].Disabled {
+				m.selected = i
+				m.keepSelectionVisible()
+				return
+			}
+		}
+		for i := target + 1; i < m.selected; i++ {
+			if !m.Options[m.filtered[i]].Disabled {
+				m.selected = i
+				m.keepSelectionVisible()
+				return
+			}
+		}
+		return
+	}
+	target := min(len(m.filtered)-1, m.selected+step)
+	for i := target; i < len(m.filtered); i++ {
+		if !m.Options[m.filtered[i]].Disabled {
+			m.selected = i
+			m.keepSelectionVisible()
+			return
+		}
+	}
+	for i := target - 1; i > m.selected; i-- {
+		if !m.Options[m.filtered[i]].Disabled {
+			m.selected = i
+			m.keepSelectionVisible()
+			return
+		}
+	}
+}
+
+func (m ModelSelectorModel) visibleOptionRows() int {
+	return max(1, m.computeLayout().optionRows)
+}
+
 func (m *ModelSelectorModel) keepSelectionVisible() {
-	visibleRows := max(1, m.Height-3-m.descriptionHeight())
+	if len(m.filtered) == 0 {
+		m.first = 0
+		return
+	}
+	visibleRows := m.visibleOptionRows()
 	if m.selected < m.first {
 		m.first = m.selected
 	}
 	if m.selected >= m.first+visibleRows {
 		m.first = m.selected - visibleRows + 1
 	}
-}
-
-func (m ModelSelectorModel) descriptionHeight() int {
-	if m.Description == "" {
-		return 0
+	maxFirst := max(0, len(m.filtered)-visibleRows)
+	if m.first > maxFirst {
+		m.first = maxFirst
 	}
-	return len(strings.Split(m.Description, "\n")) + 2
+	if m.first < 0 {
+		m.first = 0
+	}
 }
 
+// Shared styles retained for ExecutorsPopupModel.
 var (
 	modelSelectorStyle = lipgloss.NewStyle().
 				Border(lipgloss.RoundedBorder()).
