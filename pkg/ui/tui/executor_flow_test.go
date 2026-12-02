@@ -333,7 +333,7 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 		}
 	}
 	simClient := &executorSwitchTestClient{testAgentClient: &testAgentClient{}, localKey: "local-session-key"}
-	simModel := NewBasicStateModelWithDB(database)
+	simModel := NewBasicStateModelWithData(database)
 	simModel.Agent = simClient
 	simModel.RemoteConnector = connector
 
@@ -487,8 +487,8 @@ func TestHubPathExecutorsNoLocalDB(t *testing.T) {
 
 	model := NewBasicStateModel("")
 	model.Agent = hub.client
-	if model.Database != nil {
-		t.Fatal("hub-path model unexpectedly carries a local database")
+	if model.Data != nil {
+		t.Fatal("hub-path model unexpectedly carries a local data seam")
 	}
 	updated, _ := model.Update(component.InputSubmitMsg{Value: "/executors"})
 	model = updated.(BasicStateModel)

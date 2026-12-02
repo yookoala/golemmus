@@ -15,7 +15,7 @@ import (
 func TestFullScreenCtrlPPersistsTokenPeekSetting(t *testing.T) {
 	database := newTestPromptDatabase(t)
 	global := GlobalState{
-		Database:         database,
+		Data:             database,
 		Conversation:     component.NewConversationModel(),
 		TokenPeekVisible: true,
 	}

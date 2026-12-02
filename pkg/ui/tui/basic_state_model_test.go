@@ -1,39 +1,28 @@
 package tui
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
-	sasha "github.com/sashabaranov/go-openai"
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/projector"
-	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
-	"gorm.io/gorm"
 )
 
 type testAgentClient struct {
@@ -456,7 +445,7 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	connector := newMockRemoteConnector()
 	t.Cleanup(func() { _ = connector.Close() })
 	client := &executorSwitchTestClient{testAgentClient: &testAgentClient{}, localKey: "local-session-key"}
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithData(database)
 	model.Agent = client
 	model.RemoteConnector = connector
 	updated, _ := model.Update(component.InputSubmitMsg{Value: "/executors"})
@@ -640,7 +629,7 @@ func TestBasicStateModelCtrlPRestoresDraftAfterSmallTerminalHistoryNavigation(t 
 }
 
 func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
-	model, _, _, handoff := newSessionRestoreViewFixture(t)
+	model, _, attachID := newSessionRestoreViewFixture(t)
 	model.Initialized = true
 	model.ViewWidth, model.ViewHeight = 100, 30
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -648,8 +637,7 @@ func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
 	if !model.CommandsLoaded || len(model.InputBox.Commands) == 0 {
 		t.Fatal("initial command list was not loaded before restore")
 	}
-	leased := handoff.Session()
-	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
 	model = updated.(BasicStateModel)
 	wantCommands := append(append([]agent.CommandInfo(nil), model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"}, agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"})
 	if !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
@@ -1042,7 +1030,7 @@ func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing
 	})
 
 	t.Run("after session restore", func(t *testing.T) {
-		model, _, _, handoff := newSessionRestoreViewFixture(t)
+		model, _, attachID := newSessionRestoreViewFixture(t)
 		model.EnterKeyMode = component.EnterKeyModeNewline
 		model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
 		model.ReasoningCollapsed = true
@@ -1050,10 +1038,8 @@ func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing
 		model.Initialized = true
 		model.ViewWidth, model.ViewHeight = 100, 30
 
-		leased := handoff.Session()
 		updated, _ := model.Update(agentEventMsg{event: &agent.Event{
-			Kind: agent.EventKindSession, Session: &leased,
-			SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff,
+			Kind: agent.EventKindSession, AttachID: attachID,
 		}})
 		model = updated.(BasicStateModel)
 		if model.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !model.OutputBox.ReasoningCollapsed {
@@ -1438,13 +1424,11 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 		t.Fatalf("sidebar no longer follows the viewed subagent: model=%q provider=%q", model.Sidebar.Model, model.Sidebar.Provider)
 	}
 
-	restored, _, _, handoff := newSessionRestoreViewFixture(t)
+	restored, _, attachID := newSessionRestoreViewFixture(t)
 	restored.ModelID, restored.ProviderName = "restored-model", "restored-provider"
 	restored.ViewWidth, restored.ViewHeight = 100, 30
-	leased := handoff.Session()
 	updated, _ = restored.Update(agentEventMsg{event: &agent.Event{
-		Kind: agent.EventKindSession, Session: &leased,
-		SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff,
+		Kind: agent.EventKindSession, AttachID: attachID,
 	}})
 	restored = updated.(BasicStateModel)
 	restored.InputBox.SetSize(100, 10)
@@ -2070,7 +2054,7 @@ func TestStartupPromptIsSubmittedOnceAfterBusyTurnInAlternateView(t *testing.T) 
 	client := &testAgentClient{}
 	database := newTestPromptDatabase(t)
 	model := NewBasicStateModel("startup prompt")
-	model.Database = database
+	model.Data = database
 	model.InitialMessage = "startup prompt"
 	model.SetInput("unrelated draft")
 	model.Receiving = true
@@ -2317,7 +2301,7 @@ func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) 
 
 func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.T) {
 	database := newTestPromptDatabase(t)
-	instance1 := NewBasicStateModelWithDB(database)
+	instance1 := NewBasicStateModelWithData(database)
 	instance1.Agent = &commandListingTestClient{testAgentClient: &testAgentClient{}, commands: paletteTestCommands()}
 	updated, _ := instance1.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	instance1 = updated.(BasicStateModel)
@@ -2418,7 +2402,7 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 		t.Fatalf("persisted settings = %#v", settings)
 	}
 
-	instance2 := NewBasicStateModelWithDB(database)
+	instance2 := NewBasicStateModelWithData(database)
 	var loaded bool
 	for _, command := range instance2.GlobalState.InitCommands() {
 		if msg, ok := command().(tuiSettingsLoadMsg); ok {
@@ -3538,7 +3522,7 @@ func TestPromptHistoryLoadCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithData(database)
 	result := loadPromptHistory(database, 0)().(promptHistoryLoadMsg)
 	if result.err != nil {
 		t.Fatalf("history load failed: %v", result.err)
@@ -3553,7 +3537,7 @@ func TestPromptHistoryLoadCommand(t *testing.T) {
 func TestAcceptedPromptIsStoredAndImmediatelyRecallable(t *testing.T) {
 	database := newTestPromptDatabase(t)
 	client := &testAgentClient{}
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithData(database)
 	model.Agent = client
 
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: "  multiline\nprompt  "})
@@ -3600,7 +3584,7 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 		{content: "busy", receiving: true, agent: client},
 		{content: "missing agent"},
 	} {
-		model := NewBasicStateModelWithDB(database)
+		model := NewBasicStateModelWithData(database)
 		model.Agent = test.agent
 		model.Receiving = test.receiving
 		_, cmd := model.Update(component.InputSubmitMsg{Value: test.content})
@@ -3628,7 +3612,7 @@ func TestPromptHistoryDatabaseErrorsAreNonFatal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithData(database)
 	loadResult := loadPromptHistory(database, 0)().(promptHistoryLoadMsg)
 	updated, _ := model.Update(loadResult)
 	model = updated.(BasicStateModel)
@@ -3669,7 +3653,7 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 	if err := database.RecordPrompt("existing"); err != nil {
 		t.Fatal(err)
 	}
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModelWithData(database)
 	staleLoad := loadPromptHistory(database, model.PromptHistoryVersion)()
 	recordResult := recordPrompt(database, "submitted")()
 	updated, _ := model.Update(recordResult)
@@ -3688,9 +3672,15 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 	}
 }
 
+// sessionRestoreTestClient is a fake hub agent client that also commits
+// hub-held restore handoffs (CommitHubRestore, like RemoteAgentClient) so the
+// restore view fixture can drive the hub-mode EventKindSession path.
 type sessionRestoreTestClient struct {
 	*agent.Agent
-	requests []*agent.Request
+	requests      []*agent.Request
+	restoreResult wire.PrepareRestoreResult
+	restoreErr    error
+	commits       []string
 }
 
 func (client *sessionRestoreTestClient) Send(request *agent.Request) error {
@@ -3698,54 +3688,55 @@ func (client *sessionRestoreTestClient) Send(request *agent.Request) error {
 	return nil
 }
 
-func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, db.ConversationSession, *session.SessionRestoreHandoff) {
-	t.Helper()
-	database := newTestPromptDatabase(t)
-	directory, err := db.CanonicalDirectory(t.TempDir())
-	if err != nil {
-		t.Fatalf("resolve startup directory: %v", err)
+func (client *sessionRestoreTestClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
+	client.commits = append(client.commits, attachID)
+	if client.restoreErr != nil {
+		return wire.PrepareRestoreResult{}, client.restoreErr
 	}
-	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
+	return client.restoreResult, nil
+}
+
+// newSessionRestoreViewFixture builds the restore view fixture on the hub
+// path: the saved target session arrives as a hub-held restore handoff (the
+// fixture's canned PrepareRestoreResult committed through AttachID), exactly
+// the handshake resumeSessionOverHub and the session browser run.
+func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, string) {
+	t.Helper()
+	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithSessionDirectory("/restore-fixture"))}
 	client.InitializeHistory()
 	t.Cleanup(func() { _ = client.Exit() })
-	model := NewBasicStateModelWithDB(database)
+	model := NewBasicStateModel()
 	model.Agent = client
-	previous, err := NewSessionCoordinator(database, directory, client, model.Conversation)
-	if err != nil {
-		t.Fatalf("create active coordinator: %v", err)
-	}
-	model.Session = previous
-	targetHistory, err := session.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "saved system prompt"), llms.TextParts(llms.ChatMessageTypeHuman, "saved user prompt")}, 1)
-	if err != nil {
-		t.Fatalf("encode target history: %v", err)
-	}
 	targetConversation := component.NewConversationModel()
 	if err := targetConversation.AppendUserMessageForTurn("saved-user", "saved-turn", "saved user prompt", "", ""); err != nil {
 		t.Fatalf("create target transcript: %v", err)
 	}
-	transcriptData, err := json.Marshal(targetConversation.Transcript.Snapshot())
-	if err != nil {
-		t.Fatalf("encode target transcript: %v", err)
+	if err := targetConversation.AppendEvent(&agent.Event{TurnID: "saved-turn", Type: agent.EventTypeOperation, Content: "partial answer"}); err != nil {
+		t.Fatalf("seed running answer: %v", err)
 	}
-	target, err := database.CreateConversationSession(directory, db.SessionSnapshot{History: targetHistory, Transcript: transcriptData, Preview: "saved target", Title: "Saved target title"})
+	normalized, err := transcript.NormalizeInterrupted(targetConversation.Transcript.Snapshot())
 	if err != nil {
-		t.Fatalf("create restore target: %v", err)
+		t.Fatalf("normalize target transcript: %v", err)
 	}
-	handoff, err := client.PrepareSessionRestore(target.ID)
-	if err != nil {
-		t.Fatalf("prepare restore: %v", err)
+	client.restoreResult = wire.PrepareRestoreResult{
+		AttachID: "restore-attach",
+		Session:  wire.SessionSummary{ID: "session-target", Title: "Saved target title"},
+		Window: wire.Window{
+			Items:       normalized.Items,
+			Turns:       normalized.Turns,
+			Generations: normalized.Generations,
+		},
+		TotalItems: len(normalized.Items),
 	}
-	t.Cleanup(func() { handoff.Reject(errors.New("test cleanup")) })
-	return model, client, target, handoff
+	return model, client, client.restoreResult.AttachID
 }
 
 func TestSessionRestoreClearsPendingCtrlPPaletteDraft(t *testing.T) {
-	model, _, _, handoff := newSessionRestoreViewFixture(t)
+	model, _, attachID := newSessionRestoreViewFixture(t)
 	model.SetInput("stale draft")
 	model.paletteSavedDraft = "saved palette draft"
 	model.paletteSaveActive = true
-	leased := handoff.Session()
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
 	model = updated.(BasicStateModel)
 	if model.paletteSaveActive || model.paletteSavedDraft != "" {
 		t.Fatalf("session restore retained pending palette draft: active=%t saved=%q", model.paletteSaveActive, model.paletteSavedDraft)
@@ -3756,8 +3747,7 @@ func TestSessionRestoreClearsPendingCtrlPPaletteDraft(t *testing.T) {
 }
 
 func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
-	model, client, target, handoff := newSessionRestoreViewFixture(t)
-	previous := model.Session
+	model, client, attachID := newSessionRestoreViewFixture(t)
 	model.SetInput("stale draft")
 	model.ModelSelectorVisible = true
 	model.Selection = &agent.SelectionRequest{CommandID: "stale selection"}
@@ -3777,19 +3767,25 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 	model.Initialized = true
 	model.ViewWidth = 100
 	model.ViewHeight = 30
-	leased := handoff.Session()
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
 	model = updated.(BasicStateModel)
-	current, err := client.EncodeHistory()
-	if err != nil || string(current) != string(target.History) {
-		t.Fatalf("view did not acknowledge target history: %s, %v", current, err)
+	if len(client.commits) != 1 || client.commits[0] != attachID {
+		t.Fatalf("restore commits = %v, want exactly one commit of %s", client.commits, attachID)
 	}
-	if model.Session.ID() != target.ID || model.OutputBox.Title != "Saved target title" || model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || len(model.Subagents) != 0 || model.ActiveTabID != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
+	if model.SessionTitle != "Saved target title" || model.OutputBox.Title != "Saved target title" {
+		t.Fatalf("restored titles = %q/%q, want the committed session title", model.SessionTitle, model.OutputBox.Title)
+	}
+	var sawSaved bool
+	for _, item := range model.Conversation.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindUserMessage && item.Text == "saved user prompt" {
+			sawSaved = true
+		}
+	}
+	if !sawSaved {
+		t.Fatalf("restored conversation = %#v, want the committed baseline", model.Conversation.Transcript.Snapshot().Items)
+	}
+	if model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || len(model.Subagents) != 0 || model.ActiveTabID != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
 		t.Fatalf("restore did not install and reset the basic view: %+v", model.GlobalState)
-	}
-	old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
-	if err != nil || old.LeaseToken != "" {
-		t.Fatalf("previous lease was not released after acknowledgment: %+v, %v", old, err)
 	}
 	if strings.Count(model.OutputBox.Content, "[Session interrupted]") != 1 {
 		t.Fatalf("normalized transcript was not installed exactly once: %q", model.OutputBox.Content)
@@ -3797,7 +3793,7 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
 }
 
 func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) {
-	model, client, target, handoff := newSessionRestoreViewFixture(t)
+	model, client, attachID := newSessionRestoreViewFixture(t)
 	model.EnterKeyMode = component.EnterKeyModeNewline
 	model.ReasoningCollapsed = true
 	model.OutputBox.SetReasoningCollapsed(true)
@@ -3814,12 +3810,10 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) 
 	full.peekActive = true
 	full.peekFrame = 1
 	full.peekColorIndex = 2
-	leased := handoff.Session()
-	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}})
+	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
 	full = updated.(FullScreenOutputStateModel)
-	current, err := client.EncodeHistory()
-	if err != nil || string(current) != string(target.History) || full.Session.ID() != target.ID || full.OutputBox.Title != "Saved target title" || full.OutputBox.Conversation != full.Conversation {
-		t.Fatalf("full-screen view did not install acquired aggregate: %s, %v", current, err)
+	if len(client.commits) != 1 || client.commits[0] != attachID || full.OutputBox.Title != "Saved target title" || full.OutputBox.Conversation != full.Conversation {
+		t.Fatalf("full-screen view did not install acquired aggregate: commits=%v title=%q", client.commits, full.OutputBox.Title)
 	}
 	if full.TurnState != (TurnState{}) || full.LatestToken != "" || full.PromptDraft != "" || full.HelpVisible || full.peekActive || full.peekFrame != 0 || full.peekColorIndex != 0 {
 		t.Fatalf("full-screen restore retained transient state: %+v", full)
@@ -3838,86 +3832,45 @@ func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) 
 
 func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
 	for _, fullScreen := range []bool{false, true} {
-		for _, boundary := range []string{"history_client", "directory", "lease", "renewal", "previous_save", "rejection"} {
-			name := "basic/" + boundary
-			if fullScreen {
-				name = "full_screen/" + boundary
-			}
-			t.Run(name, func(t *testing.T) {
-				model, client, target, handoff := newSessionRestoreViewFixture(t)
-				original, err := client.EncodeHistory()
-				if err != nil {
-					t.Fatalf("encode original history: %v", err)
-				}
-				previous := model.Session
-				conversation := model.Conversation
-				model.PromptDraft = "preserve draft"
-				model.ActiveTurnID = "preserve turn"
-				model.LatestToken = "preserve token"
-				switch boundary {
-				case "history_client":
-					model.Agent = &testAgentClient{}
-				case "directory":
-					model.Session.directory = t.TempDir()
-				case "lease":
-					if err := model.Database.Model(&db.ConversationSession{}).Where("id = ?", target.ID).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
-						t.Fatalf("expire prepared lease: %v", err)
-					}
-				case "renewal":
-					failed := false
-					if err := model.Database.Callback().Update().Before("gorm:update").Register("test:fail_commit_renewal", func(tx *gorm.DB) {
-						if !failed {
-							failed = true
-							tx.AddError(errors.New("injected renewal failure"))
-						}
-					}); err != nil {
-						t.Fatalf("register renewal failure: %v", err)
-					}
-				case "previous_save":
-					updates := 0
-					if err := model.Database.Callback().Update().Before("gorm:update").Register("test:fail_previous_save", func(tx *gorm.DB) {
-						updates++
-						if updates == 2 {
-							tx.AddError(errors.New("injected previous-session save failure"))
-						}
-					}); err != nil {
-						t.Fatal(err)
-					}
-				case "rejection":
-					handoff.Reject(errors.New("handoff canceled before adoption"))
-				}
-				leased := handoff.Session()
-				message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}}
-				var global GlobalState
-				if fullScreen {
-					full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-					updated, _ := full.Update(message)
-					global = updated.(FullScreenOutputStateModel).GlobalState
-				} else {
-					updated, _ := model.Update(message)
-					global = updated.(BasicStateModel).GlobalState
-				}
-				current, err := client.EncodeHistory()
-				if err != nil || string(current) != string(original) || global.Session != previous || global.Conversation != conversation || global.PromptDraft != "preserve draft" || global.ActiveTurnID != "preserve turn" || global.LatestToken != "preserve token" {
-					t.Fatalf("failed adoption changed current aggregate: %+v, history %s, %v", global, current, err)
-				}
-				warning := "Conversation session restore failed"
-				if boundary == "previous_save" {
-					warning = "Conversation autosave failed"
-				}
-				if global.SessionError != warning {
-					t.Fatalf("failed adoption was not visible: %q", global.SessionError)
-				}
-				old, err := model.Database.GetConversationSession(previous.ID(), target.Directory)
-				if err != nil || old.LeaseToken != previous.leaseToken {
-					t.Fatalf("failed adoption released original lease: %+v, %v", old, err)
-				}
-				remaining, err := model.Database.GetConversationSession(target.ID, target.Directory)
-				if err != nil || remaining.LeaseToken != "" {
-					t.Fatalf("failed adoption retained target lease: %+v, %v", remaining, err)
-				}
-			})
+		name := "basic/commit_failure"
+		if fullScreen {
+			name = "full_screen/commit_failure"
 		}
+		t.Run(name, func(t *testing.T) {
+			model, client, attachID := newSessionRestoreViewFixture(t)
+			original, err := client.EncodeHistory()
+			if err != nil {
+				t.Fatalf("encode original history: %v", err)
+			}
+			conversation := model.Conversation
+			model.PromptDraft = "preserve draft"
+			model.ActiveTurnID = "preserve turn"
+			model.LatestToken = "preserve token"
+			// The hub-side equivalent of the old lease/renewal/save failure
+			// boundaries: the restore commit RPC itself fails. The viewed
+			// aggregate must stay exactly as it was.
+			client.restoreErr = errors.New("restore commit rejected")
+			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}}
+			var global GlobalState
+			if fullScreen {
+				full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
+				updated, _ := full.Update(message)
+				global = updated.(FullScreenOutputStateModel).GlobalState
+			} else {
+				updated, _ := model.Update(message)
+				global = updated.(BasicStateModel).GlobalState
+			}
+			current, err := client.EncodeHistory()
+			if err != nil || string(current) != string(original) || global.Conversation != conversation || global.PromptDraft != "preserve draft" || global.ActiveTurnID != "preserve turn" || global.LatestToken != "preserve token" {
+				t.Fatalf("failed adoption changed current aggregate: %+v, history %s, %v", global, current, err)
+			}
+			if global.SessionError != "Conversation session restore failed" {
+				t.Fatalf("failed adoption was not visible: %q", global.SessionError)
+			}
+			if global.SessionTitle != "" {
+				t.Fatalf("failed adoption installed a session title: %q", global.SessionTitle)
+			}
+		})
 	}
 }
 
@@ -3939,7 +3892,7 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			name = "full_screen"
 		}
 		t.Run(name, func(t *testing.T) {
-			model, client, target, handoff := newSessionRestoreViewFixture(t)
+			model, client, attachID := newSessionRestoreViewFixture(t)
 			model.ensureRuntime().restorePending = true
 			model.InitialMessage = "new startup prompt"
 			commands := model.GlobalState.InitCommands()
@@ -3951,8 +3904,7 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			}
 			events := make(chan *agent.Event, 1)
 			events <- nil
-			leased := handoff.Session()
-			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, Session: &leased, SessionLeaseToken: handoff.LeaseToken(), SessionHandoff: handoff}, events: events}
+			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}, events: events}
 			var installed tea.Model
 			var dispatch tea.Cmd
 			if fullScreen {
@@ -3969,696 +3921,19 @@ func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) 
 			if duplicate != nil {
 				t.Fatal("duplicate startup message dispatched work")
 			}
-			_, _ = installed.Update(message)
+			installed, _ = installed.Update(message)
 			if len(client.requests) != 1 {
-				t.Fatal("replayed handoff dispatched the startup prompt again")
+				t.Fatal("replayed restore dispatched the startup prompt again")
 			}
-			if _, err := model.Database.GetConversationSession(target.ID, target.Directory); err != nil {
-				t.Fatalf("startup restore lost its target session: %v", err)
-			}
-		})
-	}
-}
-
-func newSessionPersistenceViewFixture(t *testing.T, fullScreen bool) (tea.Model, *sessionRestoreTestClient, *db.DB) {
-	t.Helper()
-	database := newTestPromptDatabase(t)
-	directory, err := db.CanonicalDirectory(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
-	client.InitializeHistory()
-	t.Cleanup(func() { _ = client.Exit() })
-	model := NewBasicStateModelWithDB(database)
-	model.Agent = client
-	model.Session, err = NewSessionCoordinator(database, directory, client, model.Conversation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { model.GlobalState.Close() })
-	var view tea.Model = model
-	if fullScreen {
-		view = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-	}
-	view, _ = view.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
-	return view, client, database
-}
-
-func sessionPersistenceTestGlobal(view tea.Model) GlobalState {
-	if model, ok := view.(BasicStateModel); ok {
-		return model.GlobalState
-	}
-	return view.(FullScreenOutputStateModel).GlobalState
-}
-
-func TestSessionMutationPersistenceWithoutViewEvents(t *testing.T) {
-	for _, fullScreen := range []bool{false, true} {
-		name := "basic"
-		if fullScreen {
-			name = "full_screen"
-		}
-		t.Run(name, func(t *testing.T) {
-			view, client, database := newSessionPersistenceViewFixture(t, fullScreen)
-			global := sessionPersistenceTestGlobal(view)
-			history, err := session.EncodeHistory([]llms.MessageContent{
-				llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-				llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
-				llms.TextParts(llms.ChatMessageTypeAI, "partial answer"),
-			}, 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := client.RestoreHistory(history); err != nil {
-				t.Fatal(err)
-			}
-			if err := global.Conversation.AppendUserMessageForTurn("user", "turn", "prompt", "", ""); err != nil {
-				t.Fatal(err)
-			}
-			model := global.Conversation.Transcript
-			for _, mutate := range []func() error{
-				func() error { return model.StartGeneration("turn", "generation") },
-				func() error { return model.StartTextRun("text", "turn", "generation", transcript.KindAssistantText) },
-				func() error { return model.AppendText("text", "partial answer") },
-				func() error { return model.StartTool("tool", "turn", "generation", "call", "lookup", `{}`) },
-				func() error { return model.FinishTool("tool", "result", "", transcript.StateSucceeded) },
-				func() error { return model.FinishGeneration("turn", "generation", transcript.StateSucceeded) },
-				func() error { return model.FinishTurn("turn", transcript.StateSucceeded) },
-			} {
-				if err := mutate(); err != nil {
-					t.Fatal(err)
-				}
-				saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
-				var persisted transcript.Snapshot
-				if err != nil || json.Unmarshal(saved.Transcript, &persisted) != nil || !reflect.DeepEqual(persisted, model.Snapshot()) || string(saved.History) != string(history) {
-					t.Fatalf("mutation did not persist a complete aggregate: %+v, %v", saved, err)
-				}
-			}
-			if _, err := client.Pop(); err != nil {
-				t.Fatal(err)
-			}
-			current, _ := client.EncodeHistory()
-			global.Session.receiveHistory(session.HistoryMutation{Version: 1, Data: history})
-			saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
-			if err != nil || string(saved.History) != string(current) || saved.Preview != "prompt" {
-				t.Fatalf("edit or stale notification changed the persisted aggregate: %+v, %v", saved, err)
+			if len(client.commits) != 1 {
+				t.Fatalf("replayed restore committed the handoff again: %v", client.commits)
 			}
 		})
 	}
 }
 
-func TestSessionPersistenceFailuresRemainNonfatal(t *testing.T) {
-	for _, fullScreen := range []bool{false, true} {
-		for _, failure := range []string{"write", "ownership"} {
-			name := "basic/" + failure
-			if fullScreen {
-				name = "full_screen/" + failure
-			}
-			t.Run(name, func(t *testing.T) {
-				view, client, database := newSessionPersistenceViewFixture(t, fullScreen)
-				global := sessionPersistenceTestGlobal(view)
-				if failure == "ownership" {
-					if err := database.Model(&db.ConversationSession{}).Where("id = ?", global.Session.ID()).UpdateColumns(map[string]any{
-						"lease_token": "new-owner", "lease_expires_at": time.Now().Add(time.Hour),
-					}).Error; err != nil {
-						t.Fatal(err)
-					}
-				}
-				writes := 0
-				if err := database.Callback().Update().Before("gorm:update").Register("test:session_save", func(tx *gorm.DB) {
-					writes++
-					if failure == "write" {
-						tx.AddError(errors.New("injected autosave failure"))
-					}
-				}); err != nil {
-					t.Fatal(err)
-				}
-				view, _ = view.Update(component.InputSubmitMsg{Value: "prompt"})
-				global = sessionPersistenceTestGlobal(view)
-				countAfterFailure := writes
-				history, err := session.EncodeHistory([]llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "prompt")}, 1)
-				if err != nil || client.RestoreHistory(history) != nil {
-					t.Fatalf("history mutation failed: %v", err)
-				}
-				model := global.Conversation.Transcript
-				turn := transcript.TurnID(global.ActiveTurnID)
-				if err := model.StartGeneration(turn, "generation"); err != nil {
-					t.Fatal(err)
-				}
-				if err := model.StartTextRun("text", turn, "generation", transcript.KindAssistantText); err != nil {
-					t.Fatal(err)
-				}
-				if err := model.AppendText("text", "partial answer"); err != nil {
-					t.Fatal(err)
-				}
-				view, _ = view.Update(waitForSessionPersistence(global.Session)())
-				warning := "Conversation autosave failed"
-				visibleWarning := "Autosave failed"
-				if failure == "ownership" {
-					warning = "Conversation session lease ownership lost"
-					visibleWarning = "Lease lost"
-				}
-				global = sessionPersistenceTestGlobal(view)
-				if !global.Receiving || global.SessionError != warning || !strings.Contains(view.View(), visibleWarning) || model.Snapshot().Items[1].Text != "partial answer" || model.Snapshot().Turns[0].State != transcript.StateRunning {
-					t.Fatalf("write failure discarded partial state or was not visible: %+v, %+v", global, model.Snapshot())
-				}
-				view, _ = view.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
-				if sessionPersistenceTestGlobal(view).SessionError != warning {
-					t.Fatal("ordinary UI update cleared the persistence warning")
-				}
-				if failure == "ownership" {
-					_ = global.Session.Save(global.Conversation)
-					_ = global.Session.Heartbeat()
-					global.Close()
-					if !global.Session.OwnershipLost() || writes != countAfterFailure {
-						t.Fatalf("stale coordinator kept writing: writes = %d, want %d", writes, countAfterFailure)
-					}
-					current, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
-					if err != nil || current.LeaseToken != "new-owner" {
-						t.Fatalf("stale shutdown changed replacement ownership: %+v, %v", current, err)
-					}
-					return
-				}
-				if err := database.Callback().Update().Remove("test:session_save"); err != nil {
-					t.Fatal(err)
-				}
-				if err := model.AppendText("text", " and more"); err != nil {
-					t.Fatal(err)
-				}
-				view, _ = view.Update(waitForSessionPersistence(global.Session)())
-				saved, err := database.GetConversationSession(global.Session.ID(), global.Session.directory)
-				var snapshot transcript.Snapshot
-				if err != nil || json.Unmarshal(saved.Transcript, &snapshot) != nil || snapshot.Items[1].Text != "partial answer and more" || string(saved.History) != string(history) || sessionPersistenceTestGlobal(view).SessionError != "" {
-					t.Fatalf("recovery did not save retained partial content: %+v, %v", saved, err)
-				}
-			})
-		}
-	}
-}
-
-func TestSessionShutdownUsesFinalCoordinatorAfterSwitch(t *testing.T) {
-	for _, fullScreen := range []bool{false, true} {
-		name := "basic"
-		if fullScreen {
-			name = "full_screen"
-		}
-		t.Run(name, func(t *testing.T) {
-			initial, client, target, handoff := newSessionRestoreViewFixture(t)
-			originalHistory, err := client.EncodeHistory()
-			if err != nil {
-				t.Fatal(err)
-			}
-			old := initial.Session
-			var view tea.Model = initial
-			if fullScreen {
-				view = NewFullScreenOutputStateModel(initial.GlobalState, initial.OutputBox)
-			}
-			view, _ = view.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, SessionHandoff: handoff}})
-			global := sessionPersistenceTestGlobal(view)
-			if global.Session.ID() != target.ID {
-				t.Fatal("switch did not install target coordinator")
-			}
-			if err := global.Conversation.AppendUserMessageForTurn("fresh-user", "fresh-turn", "after switch", "", ""); err != nil {
-				t.Fatal(err)
-			}
-			savedHistory, err := client.EncodeHistory()
-			if err != nil {
-				t.Fatal(err)
-			}
-			global.Session.mu.Lock()
-			global.Session.snapshot.Preview = "final shutdown snapshot"
-			global.Session.mu.Unlock()
-			closeFinalSessionModel(view, &initial.GlobalState)
-			current, err := initial.Database.GetConversationSession(target.ID, target.Directory)
-			if err != nil || current.LeaseToken != "" || current.Preview != "final shutdown snapshot" || string(current.History) != string(savedHistory) {
-				t.Fatalf("shutdown did not save/release the final coordinator: %+v, %v", current, err)
-			}
-			previous, err := initial.Database.GetConversationSession(old.ID(), target.Directory)
-			if err != nil || previous.LeaseToken != "" || string(previous.History) != string(originalHistory) {
-				t.Fatalf("restore publication contaminated the previous session: %+v, %v", previous, err)
-			}
-			if _, err := client.Pop(); err != nil {
-				t.Fatal(err)
-			}
-			afterClose, err := initial.Database.GetConversationSession(target.ID, target.Directory)
-			if err != nil || string(afterClose.History) != string(current.History) {
-				t.Fatalf("closed coordinator kept observing mutations: %+v, %v", afterClose, err)
-			}
-		})
-	}
-}
-
-type crashRecoveryTool struct {
-	calls   atomic.Int32
-	started chan struct{}
-}
-
-func (stub *crashRecoveryTool) Info() llms.Tool {
-	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{
-		Name: "crash_tool", Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
-	}}
-}
-
-func (stub *crashRecoveryTool) Describe(context.Context, string) string {
-	return "Crash recovery test tool"
-}
-
-func (stub *crashRecoveryTool) Use(ctx context.Context, input string) (any, error) {
-	stub.calls.Add(1)
-	if stub.started != nil {
-		close(stub.started)
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	return "unexpected saved tool restart", nil
-}
-
-func writeCrashTestStream(writer http.ResponseWriter, delta map[string]any, reason string) error {
-	writer.Header().Set("Content-Type", "text/event-stream")
-	data, err := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": delta, "finish_reason": reason}}})
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(writer, "data: %s\n\n", data)
-	return err
-}
-
-func TestSessionCrashRecoveryWorker(t *testing.T) {
-	mode := os.Getenv("GOLEMMUS_TEST_CRASH_MODE")
-	if mode == "" {
-		return
-	}
-	stub := &crashRecoveryTool{started: make(chan struct{})}
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if mode == "tool" {
-			if err := writeCrashTestStream(writer, map[string]any{"content": "Starting saved tool.", "tool_calls": []any{map[string]any{
-				"index": 0, "id": "saved-call", "type": "function", "function": map[string]any{"name": "crash_tool", "arguments": `{}`},
-			}}}, "tool_calls"); err != nil {
-				t.Error(err)
-			}
-			_, _ = fmt.Fprint(writer, "data: [DONE]\n\n")
-			return
-		}
-		if err := writeCrashTestStream(writer, map[string]any{"content": "Partial text before crash."}, ""); err != nil {
-			t.Error(err)
-		}
-		writer.(http.Flusher).Flush()
-		<-request.Context().Done()
-	}))
-	database, err := db.InitDB(os.Getenv("GOLEMMUS_TEST_CRASH_DATABASE"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	directory := os.Getenv("GOLEMMUS_TEST_CRASH_DIRECTORY")
-	client := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
-		agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
-			"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
-		}}))
-	client.InitializeHistory()
-	model := NewBasicStateModelWithDB(database)
-	model.Agent = client
-	model.Session, err = NewSessionCoordinator(database, directory, client, model.Conversation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := model.Conversation.AppendUserMessageForTurn("crash-user", "crash-turn", "original crash prompt", "", ""); err != nil {
-		t.Fatal(err)
-	}
-	model.ActiveTurnID, model.Receiving = "crash-turn", true
-	var view tea.Model = model
-	if os.Getenv("GOLEMMUS_TEST_CRASH_VIEW") == "full_screen" {
-		view = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-	}
-	events, _ := client.Subscribe()
-	go client.Run()
-	if err := client.Send(&agent.Request{TurnID: "crash-turn", Content: "original crash prompt"}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.After(10 * time.Second)
-	for {
-		select {
-		case event := <-events:
-			view, _ = view.Update(agentEventMsg{event: event, events: events})
-			ready := mode == "text" && event.Phase == agent.TurnPhaseStreamingText && event.Content == "Partial text before crash."
-			if mode == "tool" && event.ToolCall != nil && event.ToolCall.State == agent.ToolCallStateStarted {
-				select {
-				case <-stub.started:
-					ready = true
-				case <-deadline:
-					t.Fatal("tool did not begin execution")
-				}
-			}
-			if ready {
-				global := sessionPersistenceTestGlobal(view)
-				if err := global.Session.Error(); err != nil {
-					t.Fatal(err)
-				}
-				if err := json.NewEncoder(os.Stdout).Encode(global.Session.ID()); err != nil {
-					t.Fatal(err)
-				}
-				select {}
-			}
-		case <-deadline:
-			t.Fatal("worker did not persist active text or tool execution")
-		}
-	}
-}
-
-func TestSessionCrashRecoveryPreservesPartialStateAndNextPromptContext(t *testing.T) {
-	for _, mode := range []string{"text", "tool"} {
-		for _, viewName := range []string{"basic", "full_screen"} {
-			t.Run(mode+"/"+viewName, func(t *testing.T) {
-				directory, err := db.CanonicalDirectory(t.TempDir())
-				if err != nil {
-					t.Fatal(err)
-				}
-				path := filepath.Join(t.TempDir(), "crash.db")
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSessionCrashRecoveryWorker$", "-test.timeout=15s")
-				command.Env = append(os.Environ(), "GOLEMMUS_TEST_CRASH_MODE="+mode, "GOLEMMUS_TEST_CRASH_VIEW="+viewName,
-					"GOLEMMUS_TEST_CRASH_DATABASE="+path, "GOLEMMUS_TEST_CRASH_DIRECTORY="+directory)
-				var stderr bytes.Buffer
-				command.Stderr = &stderr
-				stdout, err := command.StdoutPipe()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := command.Start(); err != nil {
-					t.Fatal(err)
-				}
-				waited := false
-				stop := func() {
-					if !waited {
-						_ = command.Process.Kill()
-						_ = command.Wait()
-						waited = true
-					}
-				}
-				t.Cleanup(stop)
-				var id string
-				ready := make(chan error, 1)
-				go func() { ready <- json.NewDecoder(stdout).Decode(&id) }()
-				select {
-				case err := <-ready:
-					if err != nil {
-						stop()
-						t.Fatalf("crash worker failed: %v\n%s", err, stderr.String())
-					}
-				case <-ctx.Done():
-					stop()
-					t.Fatalf("crash worker timed out: %s", stderr.String())
-				}
-				if err := command.Process.Kill(); err != nil {
-					t.Fatal(err)
-				}
-				if err := command.Wait(); err == nil {
-					t.Fatal("worker exited cleanly instead of being killed")
-				}
-				waited = true
-				database, err := db.InitDB(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				sqlDB, err := database.DB.DB()
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = sqlDB.Close() })
-				saved, err := database.GetConversationSession(id, directory)
-				if err != nil || saved.LeaseToken == "" || saved.LeaseExpiresAt == nil || !saved.LeaseExpiresAt.After(time.Now()) {
-					t.Fatalf("killed worker did not retain its live lease and aggregate: %+v, %v", saved, err)
-				}
-				var before transcript.Snapshot
-				if err := json.Unmarshal(saved.Transcript, &before); err != nil || len(before.Turns) != 1 || before.Turns[0].State != transcript.StateRunning {
-					t.Fatalf("worker did not die during an active turn: %+v, %v", before, err)
-				}
-				if _, err := database.LeaseConversationSession(id, directory, "premature-owner", time.Minute); !errors.Is(err, db.ErrSessionLeased) {
-					t.Fatalf("crashed lease was reclaimed before expiry: %v", err)
-				}
-				if err := database.Model(&db.ConversationSession{}).Where("id = ?", id).UpdateColumn("lease_expires_at", time.Now().Add(-time.Second)).Error; err != nil {
-					t.Fatal(err)
-				}
-				requests := make(chan sasha.ChatCompletionRequest, 2)
-				var requestCount atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-					var body sasha.ChatCompletionRequest
-					if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
-						t.Error(err)
-					}
-					requestCount.Add(1)
-					requests <- body
-					pending := make(map[string]bool)
-					for _, message := range body.Messages {
-						if message.Role == "tool" {
-							delete(pending, message.ToolCallID)
-							continue
-						}
-						if len(pending) != 0 {
-							writer.Header().Set("Content-Type", "application/json")
-							writer.WriteHeader(http.StatusBadRequest)
-							_ = json.NewEncoder(writer).Encode(map[string]any{"error": map[string]any{"message": "tool calls require results before the next message"}})
-							return
-						}
-						for _, call := range message.ToolCalls {
-							pending[call.ID] = true
-						}
-					}
-					if err := writeCrashTestStream(writer, map[string]any{"content": "Fresh response."}, "stop"); err != nil {
-						t.Error(err)
-					}
-					_, _ = fmt.Fprint(writer, "data: [DONE]\n\n")
-				}))
-				defer server.Close()
-				stub := &crashRecoveryTool{}
-				client := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory), agent.WithTools(tool.NewRegistry(stub)),
-					agent.WithAppConfig(&config.Config{DefaultProvider: "test", Providers: map[string]provider.ProviderConfig{
-						"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
-					}}))
-				defer func() { client.Terminate(); _ = client.Exit() }()
-				var view tea.Model
-				for restore := 0; restore < 2; restore++ {
-					handoff, err := client.PrepareSessionRestore(id)
-					if err != nil {
-						t.Fatal(err)
-					}
-					model := NewBasicStateModelWithDB(database)
-					model.Agent = client
-					conversation, coordinator, err := prepareSessionHandoff(database, directory, client, handoff)
-					if err != nil {
-						handoff.Reject(err)
-						t.Fatal(err)
-					}
-					effect := SessionUpdate{RestoreHandoff: handoff, RestoredConversation: conversation, RestoredSession: coordinator}
-					model.applySessionRestore(&effect)
-					if err := handoff.Wait(); err != nil {
-						t.Fatal(err)
-					}
-					view = model
-					if viewName == "full_screen" {
-						view = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-					}
-					view, _ = view.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
-					global := sessionPersistenceTestGlobal(view)
-					snapshot := global.Conversation.Transcript.Snapshot()
-					if len(snapshot.Turns) != 1 || snapshot.Turns[0].State != transcript.StateIncomplete || strings.Count(view.View(), "[Session interrupted]") != 1 {
-						t.Fatalf("repeated restore did not normalize exactly once: %+v\n%s", snapshot, view.View())
-					}
-					for index, generation := range before.Generations {
-						if generation.State == transcript.StateRunning && snapshot.Generations[index].State != transcript.StateIncomplete {
-							t.Fatalf("running generation was not marked incomplete: %+v", snapshot.Generations)
-						}
-					}
-					found := false
-					for _, item := range snapshot.Items {
-						if mode == "text" && item.Kind == transcript.KindAssistantText {
-							found = item.State == transcript.StateIncomplete && item.Text == "Partial text before crash."
-						}
-						if mode == "tool" && item.Kind == transcript.KindToolInvocation {
-							found = item.State == transcript.StateIncomplete && item.Tool != nil && item.Tool.CallID == "saved-call" && item.Tool.Name == "crash_tool" && item.Tool.Arguments == `{}`
-						}
-					}
-					current, err := client.EncodeHistory()
-					if !found || err != nil || string(current) != string(saved.History) {
-						t.Fatalf("crash restore lost partial state or changed saved context: %+v, %v", snapshot, err)
-					}
-					if restore == 0 {
-						global.Close()
-					}
-				}
-				t.Cleanup(func() { global := sessionPersistenceTestGlobal(view); global.Close() })
-				events, unsubscribe := client.Subscribe()
-				defer unsubscribe()
-				done := make(chan struct{})
-				go func() { defer close(done); client.Run() }()
-				defer func() {
-					client.Terminate()
-					_ = client.Exit()
-					select {
-					case <-done:
-					case <-time.After(time.Second):
-						t.Error("restored agent did not stop")
-					}
-				}()
-				if err := client.Send(&agent.Request{Kind: agent.RequestKindCommand, ID: "crash-startup-barrier", Command: &agent.UserCommand{Name: agent.CommandSessions}}); err != nil {
-					t.Fatal(err)
-				}
-				deadline := time.After(5 * time.Second)
-			startup:
-				for {
-					select {
-					case event := <-events:
-						if event.Kind == agent.EventKindTurn {
-							t.Fatalf("saved work restarted before a fresh prompt: %+v", event)
-						}
-						if event.Kind == agent.EventKindSelection {
-							break startup
-						}
-					case <-deadline:
-						t.Fatal("restored agent did not reach its startup barrier")
-					}
-				}
-				if requestCount.Load() != 0 || stub.calls.Load() != 0 {
-					t.Fatal("restore restarted saved provider or tool work")
-				}
-				if viewName == "full_screen" {
-					view, _ = view.Update(tea.KeyMsg{Type: tea.KeyEsc})
-				}
-				var send tea.Cmd
-				view, send = view.Update(component.InputSubmitMsg{Value: "fresh prompt after crash"})
-				executeSessionRestoreTestCommand(send)
-			completion:
-				for {
-					select {
-					case event := <-events:
-						view, _ = view.Update(agentEventMsg{event: event, events: events})
-						if event.End {
-							if event.Phase != agent.TurnPhaseCompleted {
-								t.Fatalf("fresh turn failed: %+v", event)
-							}
-							break completion
-						}
-					case <-deadline:
-						t.Fatal("fresh prompt after crash did not complete")
-					}
-				}
-				body := <-requests
-				history, _, err := session.DecodeHistory(saved.History)
-				expectedMessages := len(history) + 1
-				if mode == "tool" {
-					expectedMessages++
-					result := body.Messages[len(history)]
-					if result.Role != "tool" || result.ToolCallID != "saved-call" || !strings.Contains(result.Content, "interrupted") {
-						t.Fatalf("saved tool was not closed as interrupted: %+v", result)
-					}
-				}
-				if err != nil || len(body.Messages) != expectedMessages || body.Messages[len(body.Messages)-1].Content != "fresh prompt after crash" || requestCount.Load() != 1 || stub.calls.Load() != 0 {
-					t.Fatalf("fresh provider request did not use restored context exactly once: %+v, %v", body, err)
-				}
-				if body.Messages[1].Content != "original crash prompt" {
-					t.Fatalf("fresh request lost the original prompt: %+v", body.Messages)
-				}
-				if mode == "tool" && (len(body.Messages[2].ToolCalls) != 1 || body.Messages[2].ToolCalls[0].ID != "saved-call") {
-					t.Fatalf("fresh request lost the saved structured tool context: %+v", body.Messages)
-				}
-			})
-		}
-	}
-}
-
-func TestSessionCoordinatorKeepsCanonicalStartupDirectory(t *testing.T) {
-	for _, restore := range []bool{false, true} {
-		name := "new"
-		if restore {
-			name = "restored"
-		}
-		t.Run(name, func(t *testing.T) {
-			database := newTestPromptDatabase(t)
-			directory, err := db.CanonicalDirectory(t.TempDir())
-			if err != nil {
-				t.Fatalf("resolve startup directory: %v", err)
-			}
-			alias := filepath.Join(t.TempDir(), "alias")
-			if err := os.Symlink(directory, alias); err != nil {
-				t.Fatalf("create startup alias: %v", err)
-			}
-			history := agent.NewAgent()
-			history.InitializeHistory()
-			conversation := component.NewConversationModel()
-			var coordinator *SessionCoordinator
-			if restore {
-				snapshot, err := sessionSnapshot(history, conversation)
-				if err != nil {
-					t.Fatalf("encode session: %v", err)
-				}
-				session, err := database.CreateConversationSession(directory, snapshot)
-				if err != nil {
-					t.Fatalf("create restore target: %v", err)
-				}
-				coordinator, err = RestoreSessionCoordinator(database, alias, session, history)
-				if err != nil {
-					t.Fatalf("restore coordinator: %v", err)
-				}
-			} else {
-				coordinator, err = NewSessionCoordinator(database, alias, history, conversation)
-				if err != nil {
-					t.Fatalf("create coordinator: %v", err)
-				}
-			}
-			defer coordinator.Close()
-			if coordinator.directory != directory {
-				t.Fatalf("coordinator directory = %q, want %q", coordinator.directory, directory)
-			}
-			other := t.TempDir()
-			if err := os.Remove(alias); err != nil {
-				t.Fatalf("remove original alias: %v", err)
-			}
-			if err := os.Symlink(other, alias); err != nil {
-				t.Fatalf("redirect startup alias: %v", err)
-			}
-			t.Chdir(other)
-			if err := coordinator.Save(conversation); err != nil {
-				t.Fatalf("save after alias and working-directory change: %v", err)
-			}
-			session, err := database.GetConversationSession(coordinator.ID(), directory)
-			if err != nil || session.Directory != directory {
-				t.Fatalf("coordinator changed session directory: %+v, %v", session, err)
-			}
-			if _, err := AdoptRestoredSessionCoordinator(database, other, session, coordinator.leaseToken, history); err == nil {
-				t.Fatal("adopted a session from a substituted directory")
-			}
-			if adopted, err := AdoptRestoredSessionCoordinator(database, directory, session, coordinator.leaseToken, history); err != nil || adopted.directory != directory {
-				t.Fatalf("adopt canonical session = %+v, %v", adopted, err)
-			}
-		})
-	}
-}
-
-func TestSessionCoordinatorSetTitlePersistsTitle(t *testing.T) {
-	database := newTestPromptDatabase(t)
-	directory, err := db.CanonicalDirectory(t.TempDir())
-	if err != nil {
-		t.Fatalf("resolve directory: %v", err)
-	}
-	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(directory))}
-	client.InitializeHistory()
-	t.Cleanup(func() { _ = client.Exit() })
-	coordinator, err := NewSessionCoordinator(database, directory, client, component.NewConversationModel())
-	if err != nil {
-		t.Fatalf("create session coordinator: %v", err)
-	}
-	t.Cleanup(func() { _ = coordinator.Close() })
-
-	coordinator.SetTitle("Persisted title")
-	saved, err := database.GetConversationSession(coordinator.ID(), directory)
-	if err != nil {
-		t.Fatalf("get saved session: %v", err)
-	}
-	if saved.Title != "Persisted title" {
-		t.Fatalf("saved title = %q, want %q", saved.Title, "Persisted title")
-	}
-}
-
+// newTestPromptDatabase opens the sqlite database the prompt-history and
+// settings tests drive the DataClient seam through.
 func newTestPromptDatabase(t *testing.T) *db.DB {
 	t.Helper()
 	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
@@ -4673,9 +3948,6 @@ func newTestPromptDatabase(t *testing.T) *db.DB {
 	return database
 }
 
-// TestHubSessionStatusWarningPlumbing pins the remote persistence-warning
-// path: hub session_status notifications map onto the canonical
-// SessionError texts so the existing warning badges render unchanged.
 func TestHubSessionStatusWarningPlumbing(t *testing.T) {
 	model := newBasicStateModelWithConversation(nil, nil, "")
 	updated, _ := model.Update(hubSessionStatusMsg{Error: "save write failed"})
@@ -4765,7 +4037,8 @@ func TestGlobalStateHubRestoreBranch(t *testing.T) {
 		t.Fatalf("session title = %q, want Restored thread", current.SessionTitle)
 	}
 
-	// A frame with no attach id and no handoff keeps the legacy failure path.
+	// A frame with no attach id carries no session work: the legacy local
+	// handoff branch left with the coordinator.
 	plain := &hubRestoreTestClient{testAgentClient: &testAgentClient{}}
 	fallback := newBasicStateModelWithConversation(nil, nil, "")
 	fallback.Agent = plain
@@ -4774,8 +4047,8 @@ func TestGlobalStateHubRestoreBranch(t *testing.T) {
 	if !ok {
 		t.Fatalf("fallback model = %T, want BasicStateModel", updated)
 	}
-	if fallbackCurrent.SessionError != "Conversation session restore failed" {
-		t.Fatalf("fallback SessionError = %q, want the restore failure", fallbackCurrent.SessionError)
+	if fallbackCurrent.SessionError != "" {
+		t.Fatalf("fallback SessionError = %q, want no error for a handoff-less session frame", fallbackCurrent.SessionError)
 	}
 	if plain.commit != "" {
 		t.Fatalf("fallback unexpectedly committed attach %q", plain.commit)

@@ -72,7 +72,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.OutputBox.Title = m.SessionTitle
 	if sessionUpdate.Handled {
-		if sessionUpdate.RestoreHandoff != nil || sessionUpdate.RestoreAttachID != "" {
+		if sessionUpdate.RestoreAttachID != "" {
 			m.GlobalState.completeSessionRestore(&sessionUpdate, func() {
 				m.OutputBox = component.NewOutputBoxModelWithConversation(sessionUpdate.RestoredConversation)
 				m.OutputBox.Title = m.SessionTitle

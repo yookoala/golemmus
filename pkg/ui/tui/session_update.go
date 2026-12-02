@@ -42,8 +42,7 @@ type sessionRuntime struct {
 	hasPendingInitialMessage bool
 	activityTickScheduled    bool
 	restorePending           bool
-	lastSessionHandoff       *session.SessionRestoreHandoff
-	persistenceSession       *SessionCoordinator
+	lastRestoreAttachID      string
 	pendingTitleContent      string
 	pendingTitlePrompt       string
 	pendingTitleTurnID       string
@@ -51,10 +50,6 @@ type sessionRuntime struct {
 	titleInFlight            bool
 	titleResolved            bool
 	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
-}
-
-type sessionPersistenceMsg struct {
-	session *SessionCoordinator
 }
 
 type titleSummaryMsg struct {
@@ -82,26 +77,6 @@ func summarizeSessionTitle(summarizer func(string) (string, error), prompt strin
 	}
 }
 
-func waitForSessionPersistence(session *SessionCoordinator) tea.Cmd {
-	return func() tea.Msg {
-		select {
-		case <-session.changed:
-			return sessionPersistenceMsg{session: session}
-		case <-session.done:
-			return sessionPersistenceMsg{session: session}
-		}
-	}
-}
-
-func (g *GlobalState) watchSessionPersistence() tea.Cmd {
-	runtime := g.ensureRuntime()
-	if g.Session == nil || runtime.persistenceSession == g.Session {
-		return nil
-	}
-	runtime.persistenceSession = g.Session
-	return waitForSessionPersistence(g.Session)
-}
-
 type SessionUpdate struct {
 	Handled              bool
 	Command              tea.Cmd
@@ -113,9 +88,7 @@ type SessionUpdate struct {
 	TokenPeek            string
 	TUISettingsChanged   bool
 	RestoredConversation *component.ConversationModel
-	RestoredSession      *SessionCoordinator
 	RestoredTitle        string
-	RestoreHandoff       *session.SessionRestoreHandoff
 	RestoreAttachID      string
 }
 
@@ -161,9 +134,6 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 		runtime.subscriptionStarted = true
 		commands = append(commands, waitForAgentEventStream(runtime.events))
 	}
-	if command := g.watchSessionPersistence(); command != nil {
-		commands = append(commands, command)
-	}
 	if !runtime.initialMessageDispatched {
 		runtime.initialMessageDispatched = true
 		if g.InitialMessage != "" {
@@ -175,24 +145,10 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 }
 
 func (g *GlobalState) Close() {
-	if g.Session != nil {
-		g.persistSession()
-		_ = g.Session.Close()
-	}
 	if g.runtime != nil && g.runtime.cancelSubscription != nil {
 		g.runtime.cancelSubscription()
 		g.runtime.cancelSubscription = nil
 	}
-}
-
-func (g *GlobalState) persistSession() {
-	if g.Session == nil {
-		return
-	}
-	if err := g.Session.Save(g.Conversation); err != nil {
-		g.SessionError = "Conversation autosave failed"
-	}
-	g.refreshPersistenceError()
 }
 
 func persistenceWarningText(sessionError string) string {
@@ -206,32 +162,10 @@ func persistenceWarningText(sessionError string) string {
 	}
 }
 
-func (g *GlobalState) refreshPersistenceError() {
-	if g.Session == nil {
-		return
-	}
-	if err := g.Session.Error(); err != nil {
-		g.SessionError = "Conversation autosave failed"
-		if errors.Is(err, db.ErrSessionOwnershipLost) {
-			g.SessionError = "Conversation session lease ownership lost"
-		}
-	} else if g.SessionError == "Conversation autosave failed" || g.SessionError == "Conversation session lease renewal failed" || g.SessionError == "Conversation session lease ownership lost" {
-		g.SessionError = ""
-	}
-}
-
 func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 	g.normalizeExecutorState()
-	defer g.refreshPersistenceError()
 	effect := SessionUpdate{}
 	switch msg := msg.(type) {
-	case sessionPersistenceMsg:
-		effect.Handled = true
-		if msg.session == g.Session {
-			effect.Command = waitForSessionPersistence(g.Session)
-		} else {
-			effect.Command = g.watchSessionPersistence()
-		}
 	case tea.WindowSizeMsg:
 		g.ViewWidth, g.ViewHeight = msg.Width, msg.Height
 		g.Initialized = true
@@ -258,12 +192,6 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.Title != "" && msg.Title != g.SessionTitle {
 			g.SessionTitle = msg.Title
 		}
-	case sessionHeartbeatMsg:
-		effect.Handled = true
-		if err := g.Session.Heartbeat(); err != nil {
-			g.SessionError = "Conversation session lease renewal failed"
-		}
-		effect.Command = sessionHeartbeat()
 	case hubSessionStateMsg:
 		effect.Handled = true
 		state := wire.SessionStateParams(msg)
@@ -558,55 +486,38 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		if msg.event.Kind == agent.EventKindSession {
 			effect.Command = g.waitForNextEvent(msg.events)
-			handoff := msg.event.SessionHandoff
-			if handoff != nil && handoff == g.ensureRuntime().lastSessionHandoff {
+			if msg.event.AttachID == "" || msg.event.AttachID == g.ensureRuntime().lastRestoreAttachID {
+				// Restore events arrive with a hub-held attach ID; anything
+				// else (including a replay of an already-committed attach)
+				// carries no session work for the client.
 				return effect
 			}
-			if handoff == nil && msg.event.AttachID != "" {
-				// Hub-held handoff: commit it through the restore RPC and
-				// rebuild the conversation from the returned baseline.
-				var prepared wire.PrepareRestoreResult
-				var err error
-				if committer, ok := g.Agent.(hubRestoreCommitter); ok {
-					prepared, err = committer.CommitHubRestore(msg.event.AttachID)
-				} else {
-					err = errors.New("agent client does not support hub restore commits")
-				}
-				var conversation *component.ConversationModel
-				if err == nil {
-					conversation, err = component.RestoreConversationModel(wire.SnapshotFromWindow(prepared.Window))
-				}
-				if err != nil {
-					g.ensureRuntime().restorePending = false
-					g.SessionError = "Conversation session restore failed"
-					return effect
-				}
-				title := ""
-				if prepared.Session.ID != "" {
-					title = prepared.Session.Title
-				}
-				effect.RestoreAttachID = msg.event.AttachID
-				effect.RestoredConversation = conversation
-				effect.RestoredTitle = title
-				return effect
+			// Hub-held handoff: commit it through the restore RPC and
+			// rebuild the conversation from the returned baseline.
+			var prepared wire.PrepareRestoreResult
+			var err error
+			if committer, ok := g.Agent.(hubRestoreCommitter); ok {
+				prepared, err = committer.CommitHubRestore(msg.event.AttachID)
+			} else {
+				err = errors.New("agent client does not support hub restore commits")
 			}
-			var directory string
-			if g.Session != nil {
-				directory = g.Session.directory
+			var conversation *component.ConversationModel
+			if err == nil {
+				conversation, err = component.RestoreConversationModel(wire.SnapshotFromWindow(prepared.Window))
 			}
-			conversation, coordinator, err := prepareSessionHandoff(g.Database, directory, g.Agent, handoff)
 			if err != nil {
-				if handoff != nil {
-					handoff.Reject(err)
-				}
 				g.ensureRuntime().restorePending = false
 				g.SessionError = "Conversation session restore failed"
 				return effect
 			}
-			effect.RestoreHandoff = handoff
+			title := ""
+			if prepared.Session.ID != "" {
+				title = prepared.Session.Title
+			}
+			effect.RestoreAttachID = msg.event.AttachID
 			effect.RestoredConversation = conversation
-			effect.RestoredSession = coordinator
-			effect.RestoredTitle = handoff.Session().Title
+			effect.RestoredTitle = title
+			g.ensureRuntime().lastRestoreAttachID = msg.event.AttachID
 			return effect
 		}
 		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
@@ -662,66 +573,22 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 }
 
 func (g *GlobalState) completeSessionRestore(effect *SessionUpdate, installView func()) {
-	if effect.RestoreHandoff == nil {
-		// Hub-side restore: the hub already committed the handoff and
-		// adopted persistence; the client only swaps in the restored view.
-		g.Session = effect.RestoredSession
-		g.SessionTitle = effect.RestoredTitle
-		g.ensureRuntime().titleResolved = true
-		g.ensureRuntime().titleEligible = false
-		g.Conversation = effect.RestoredConversation
-		g.TurnState = TurnState{}
-		g.Subagents = nil
-		g.ActiveTabID = ""
-		g.LatestToken = ""
-		g.PromptDraft = ""
-		g.SessionError = ""
-		installView()
-		runtime := g.ensureRuntime()
-		runtime.restorePending = false
-		runtime.activityTickScheduled = false
-		effect.RefreshConversation = true
-		g.appendSubmission(effect, g.submitPendingInitialMessage())
-		return
-	}
-	previous := g.Session
-	if err := effect.RestoreHandoff.Commit(func() error {
-		if previous != nil {
-			if err := previous.StopObserving(); err != nil {
-				return err
-			}
-		}
-		g.Session = effect.RestoredSession
-		g.SessionTitle = effect.RestoredTitle
-		g.ensureRuntime().titleResolved = true
-		g.ensureRuntime().titleEligible = false
-		g.Conversation = effect.RestoredConversation
-		g.TurnState = TurnState{}
-		g.Subagents = nil
-		g.ActiveTabID = ""
-		g.LatestToken = ""
-		g.PromptDraft = ""
-		g.SessionError = ""
-		installView()
-		return nil
-	}); err != nil {
-		g.ensureRuntime().restorePending = false
-		g.SessionError = "Conversation session restore failed"
-		effect.RestoredConversation = nil
-		g.refreshPersistenceError()
-		return
-	}
+	// Hub-side restore: the hub already committed the handoff and adopted
+	// persistence; the client only swaps in the restored view.
+	g.SessionTitle = effect.RestoredTitle
+	g.ensureRuntime().titleResolved = true
+	g.ensureRuntime().titleEligible = false
+	g.Conversation = effect.RestoredConversation
+	g.TurnState = TurnState{}
+	g.Subagents = nil
+	g.ActiveTabID = ""
+	g.LatestToken = ""
+	g.PromptDraft = ""
+	g.SessionError = ""
+	installView()
 	runtime := g.ensureRuntime()
 	runtime.restorePending = false
-	runtime.lastSessionHandoff = effect.RestoreHandoff
 	runtime.activityTickScheduled = false
-	g.Session.Observe(g.Conversation)
-	g.refreshPersistenceError()
-	if previous != nil {
-		if err := previous.Close(); err != nil {
-			slog.Warn("previous conversation lease release failed", "error", err)
-		}
-	}
 	effect.RefreshConversation = true
 	g.appendSubmission(effect, g.submitPendingInitialMessage())
 }
@@ -823,7 +690,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 }
 
 func (g *GlobalState) clearSessionErrorIfRecoverable() {
-	if g.SessionError != "Conversation autosave failed" && g.SessionError != "Conversation session lease renewal failed" && (g.Session == nil || !g.Session.OwnershipLost()) {
+	if g.SessionError != "Conversation autosave failed" && g.SessionError != "Conversation session lease renewal failed" {
 		g.SessionError = ""
 	}
 }
@@ -843,7 +710,10 @@ func (g *GlobalState) submitPendingInitialMessage() promptSubmission {
 }
 
 func fallbackSessionTitle(prompt string) string {
-	return truncateSessionTitle(prompt)
+	if len(prompt) > 80 {
+		return prompt[:80]
+	}
+	return prompt
 }
 
 func (g *GlobalState) setSessionTitle(title string) {
@@ -851,9 +721,6 @@ func (g *GlobalState) setSessionTitle(title string) {
 	runtime := g.ensureRuntime()
 	runtime.titleResolved = true
 	runtime.titleEligible = false
-	if g.Session != nil {
-		g.Session.SetTitle(title)
-	}
 }
 
 func (g *GlobalState) setInitialSessionTitle(title string) {
@@ -899,10 +766,6 @@ func (g *GlobalState) hasReceivingActivity() bool {
 		}
 	}
 	return false
-}
-
-func sessionHeartbeat() tea.Cmd {
-	return tea.Tick(sessionLeaseTTL/3, func(now time.Time) tea.Msg { return sessionHeartbeatMsg(now) })
 }
 
 func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
