@@ -620,9 +620,18 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		attachParams.AgentProfile = strings.TrimSpace(agentName[0])
 	}
 	transport.client.SetAttachParams(attachParams)
+	resumed := false
 	if resume {
-		if !resumeSessionOverHub(l, transport.client, directory) {
+		resumed = resumeSessionOverHub(l, transport.client, directory)
+		if !resumed {
 			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
+		}
+	}
+	if !resumed {
+		if _, err := transport.client.CreateSession(directory); err != nil {
+			l.Error("Hub session creation failed", "error", err)
+			fmt.Fprintf(os.Stderr, "Error creating hub session: %v\n", err)
+			return
 		}
 	}
 	if err := tui.RunWithHub(firstMessage, transport.client); err != nil {

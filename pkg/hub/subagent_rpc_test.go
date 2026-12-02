@@ -86,7 +86,8 @@ func TestSubagentSnapshotForViewerSeed(t *testing.T) {
 	defer h.Close()
 
 	client := dialRawHub(t, h)
-	runtime := h.defaultRuntime()
+	created := decodeAttachResult(t, mustRPC(t, client, "seed-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	runtime := h.sup.runtimeFor(created.SessionID)
 	mustRPC(t, client, "seed-send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "seed a background subagent", TurnID: "seed-turn"}})
 	if !waitForActiveSubagents(t, runtime, 15*time.Second) {
 		t.Fatal("the background subagent never became active")
@@ -172,6 +173,7 @@ func TestSubagentInspectWindowed(t *testing.T) {
 	}
 
 	client := dialRawHub(t, h)
+	mustRPC(t, client, "insp-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rt.SessionID()})
 	full := decodeSubagentInspect(t, mustRPC(t, client, "insp-full", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: "child-1"}))
 	if full.TotalItems != 2 || len(full.Window.Items) != 2 {
 		t.Fatalf("full subagent window = %d items (%+v), want the 2 fed child items", full.TotalItems, full.Window.Items)

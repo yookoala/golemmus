@@ -58,6 +58,9 @@ func TestHubServeConnRoundTrip(t *testing.T) {
 	client := tui.NewRemoteAgentClient(clientSide)
 	defer client.Close()
 
+	if _, err := client.AttachSession(rt.SessionID()); err != nil {
+		t.Fatalf("attach session: %v", err)
+	}
 	events, cancel := client.Subscribe()
 	defer cancel()
 

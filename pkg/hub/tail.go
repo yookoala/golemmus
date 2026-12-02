@@ -8,8 +8,8 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
-// DefaultTailLimit is the attach-time transcript window: prepare_restore and
-// restore_commit carry the newest this many items (plus their turn and
+// DefaultTailLimit is the attach-time transcript window: cold sessions_attach
+// and restore_commit carry the newest this many items (plus their turn and
 // generation context) instead of the full record.
 const DefaultTailLimit = 500
 
@@ -129,7 +129,7 @@ func (h *Hub) tailSnapshot(c *conn, sessionID string) (transcript.Snapshot, erro
 	if sessionID == "" {
 		runtime := c.attachedRuntime()
 		if runtime == nil {
-			return transcript.Snapshot{}, fmt.Errorf("transcript_tail: the hub has no default runtime")
+			return transcript.Snapshot{}, fmt.Errorf("transcript_tail: no attached session")
 		}
 		runtime.projMu.Lock()
 		defer runtime.projMu.Unlock()

@@ -381,6 +381,20 @@ func (c *RemoteAgentClient) SessionState(sessionID string) (wire.SessionStatePar
 	return state, ok
 }
 
+// CreateSession asks the hub to create a fresh conversation session bound to
+// directory (or the hub's default work directory when empty) and claim the
+// controller role on it. The stored AttachParams travel with the call.
+func (c *RemoteAgentClient) CreateSession(directory string) (wire.SessionsAttachResult, error) {
+	var result wire.SessionsAttachResult
+	if err := c.call(wire.MethodSessionsCreate, wire.SessionsCreateParams{
+		Directory:    directory,
+		AttachParams: c.attachParams,
+	}, &result); err != nil {
+		return wire.SessionsAttachResult{}, err
+	}
+	return result, nil
+}
+
 // AttachSession claims the controller role for one conversation session: a
 // live join attaches to the running session outright, a closed row starts a
 // restore handoff (the result carries an attach id to commit through
@@ -584,25 +598,6 @@ func (c *RemoteAgentClient) Shutdown() error {
 	return c.call(wire.MethodShutdown, nil, nil)
 }
 
-// PrepareRestore asks the hub to lease and prepare a conversation session
-// for restoration; the result carries the pending attach ID and the durable
-// baseline the client views before deciding. The client's stored agent
-// configuration (--system-prompt/--agent) travels with it: when this restore
-// is what makes the hub build its default runtime, that is the configuration
-// the runtime is built with.
-func (c *RemoteAgentClient) PrepareRestore(id string) (wire.PrepareRestoreResult, error) {
-	request := wire.PrepareRestoreParams{ID: id}
-	if c.attachParams.SystemPrompt != "" || c.attachParams.AgentProfile != "" {
-		attach := c.attachParams
-		request.AttachParams = &attach
-	}
-	var result wire.PrepareRestoreResult
-	if err := c.call(wire.MethodPrepareRestore, request, &result); err != nil {
-		return wire.PrepareRestoreResult{}, err
-	}
-	return result, nil
-}
-
 // RestoreCommit acknowledges a prepared restore handoff; the hub installs
 // the restored session as its active conversation and returns the restored
 // baseline the client rebuilds its conversation view from.
@@ -625,27 +620,17 @@ func (c *RemoteAgentClient) RestoreReject(attachID string, reason string) error 
 	return c.call(wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: attachID, Reason: reason}, nil)
 }
 
-// PrepareRestoreAndCommit performs the full restore handshake and remembers
-// the committed baseline window so RunWithHub can start the conversation
-// view from the restored tail.
-func (c *RemoteAgentClient) PrepareRestoreAndCommit(id string) (wire.SessionSummary, error) {
-	prepared, err := c.PrepareRestore(id)
-	if err != nil {
-		return wire.SessionSummary{}, err
-	}
-	committed, err := c.RestoreCommit(prepared.AttachID)
-	if err != nil {
-		return prepared.Session, err
-	}
+// SetRestoredBaseline remembers a committed restore baseline window and title
+// so RunWithHub can start the conversation view from the restored tail.
+func (c *RemoteAgentClient) SetRestoredBaseline(committed wire.PrepareRestoreResult) {
 	c.baselineMu.Lock()
-	c.baseline = &committed
+	copyResult := committed
+	c.baseline = &copyResult
 	c.baselineMu.Unlock()
-	return committed.Session, nil
 }
 
 // RestoredBaseline reports the baseline transcript window (rebuilt into a
-// standalone snapshot) and session title left by a successful
-// PrepareRestoreAndCommit.
+// standalone snapshot) and session title stored via SetRestoredBaseline.
 func (c *RemoteAgentClient) RestoredBaseline() (transcript.Snapshot, string, bool) {
 	c.baselineMu.Lock()
 	defer c.baselineMu.Unlock()

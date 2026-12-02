@@ -35,7 +35,7 @@ func supervisorConfigFor(serverURL string, database *db.DB, directory string) su
 // through a hub whose state lives in a supervisor-owned runtime. Every
 // observable wire behavior must match the pre-supervisor hub: same client
 // calls, same events, same persisted row, same restore semantics.
-func TestSupervisorDefaultRuntimeParity(t *testing.T) {
+func TestSupervisorExplicitSessionLifecycle(t *testing.T) {
 	server := streamingMockServer(t, "supervisor answer")
 	defer server.Close()
 	database := openTestDatabase(t)
@@ -77,35 +77,43 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 		t.Fatalf("supervised hub: %v", err)
 	}
 
-	// The supervisor wires the default runtime lazily: nothing is built before
-	// the first resolution, and the hub-level Phase 3 surface is that same
-	// runtime — the same instance while it is live.
+	// A fresh supervised hub holds zero runtimes until a client explicitly
+	// creates or attaches a session.
 	if count := h.sup.runtimeCount(); count != 0 {
-		t.Fatalf("supervisor runtime count = %d, want the default runtime built lazily", count)
-	}
-	defaultRuntime := h.sup.defaultRuntime()
-	if defaultRuntime == nil {
-		t.Fatal("supervisor did not build its default runtime on first resolution")
-	}
-	if defaultRuntime != h.defaultRuntime() || defaultRuntime != h.sup.defaultRuntime() {
-		t.Fatal("the default runtime re-resolved to a different instance while live")
-	}
-	if count := h.sup.runtimeCount(); count != 1 {
-		t.Fatalf("supervisor runtime count = %d, want the single default runtime", count)
-	}
-	if defaultRuntime.Agent == nil || defaultRuntime.Projector == nil || defaultRuntime.Journal == nil {
-		t.Fatalf("default runtime is not fully built: %#v", defaultRuntime)
-	}
-	if defaultRuntime.Directory != directory {
-		t.Fatalf("default runtime directory = %q, want %q", defaultRuntime.Directory, directory)
+		t.Fatalf("supervisor runtime count = %d, want 0 before any session create/attach", count)
 	}
 
 	client := connectHub(t, h)
 	defer client.Close()
+
+	// Unattached connections cannot send until they create or attach a session.
+	if err := client.Send(&agent.Request{Content: "rejected", TurnID: "turn-rejected"}); err == nil {
+		t.Fatal("send on an unattached connection succeeded, want rejection")
+	}
+
+	created, err := client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("sessions_create: %v", err)
+	}
+	sessionID := created.SessionID
+	if sessionID == "" || created.Role != RoleWireController || created.Session == nil || created.Session.ID != sessionID {
+		t.Fatalf("sessions_create result = %+v, want session id, controller role, and summary", created)
+	}
+	if count := h.sup.runtimeCount(); count != 1 {
+		t.Fatalf("supervisor runtime count = %d, want 1", count)
+	}
+	createdRuntime := h.sup.runtimeFor(sessionID)
+	if createdRuntime == nil || createdRuntime.Agent == nil || createdRuntime.Projector == nil || createdRuntime.Journal == nil {
+		t.Fatalf("created runtime is not fully built: %#v", createdRuntime)
+	}
+	if createdRuntime.Directory != directory {
+		t.Fatalf("created runtime directory = %q, want %q", createdRuntime.Directory, directory)
+	}
+
 	events, cancel := client.Subscribe()
 	defer cancel()
 
-	// Send/stream: identical RPC sequence and event stream as Phase 3.
+	// Send/stream on the created session.
 	if err := client.Send(&agent.Request{Content: "hello supervisor", TurnID: "turn-abc"}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -113,8 +121,8 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 		t.Fatalf("turn: %v", err)
 	}
 
-	// The canonical transcript is the default runtime's projector.
-	snapshot := h.defaultRuntime().Projector.Snapshot()
+	// The canonical transcript is the runtime's projector.
+	snapshot := createdRuntime.Projector.Snapshot()
 	var sawUser, sawAssistant bool
 	for _, item := range snapshot.Items {
 		switch item.Kind {
@@ -129,19 +137,10 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 		}
 	}
 	if !sawUser || !sawAssistant {
-		t.Fatalf("default runtime projector = %#v, want the turn's user and assistant items", snapshot.Items)
+		t.Fatalf("runtime projector = %#v, want the turn's user and assistant items", snapshot.Items)
 	}
 
-	// Persistence: the first send created the coordinator row, and the hub
-	// wrote the same transcript the projector holds.
-	sessionID := h.SessionID()
-	if sessionID == "" {
-		t.Fatal("supervised hub did not create a conversation session")
-	}
-	runtime := h.sup.runtimeFor(sessionID)
-	if runtime == nil || runtime != defaultRuntime {
-		t.Fatal("the default runtime is not registered under its conversation session id")
-	}
+	// Persistence: the row existed from birth and carries the same transcript.
 	row, err := database.GetConversationSession(sessionID, "")
 	if err != nil {
 		t.Fatalf("read hub row: %v", err)
@@ -160,9 +159,12 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 		t.Fatal("outsider leased the row the hub coordinator holds")
 	}
 
-	// A second connection on the same hub joins the same runtime's stream.
+	// A second connection views the same runtime's stream.
 	second := connectHub(t, h)
 	defer second.Close()
+	if _, err := second.ViewSession(sessionID); err != nil {
+		t.Fatalf("view session: %v", err)
+	}
 	secondEvents, cancelSecond := second.Subscribe()
 	defer cancelSecond()
 	if err := client.Send(&agent.Request{Content: "second turn", TurnID: "turn-second"}); err != nil {
@@ -184,17 +186,16 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 		}
 	}
 
-	// Restore handoff: the supervisor resolves prepare_restore/restore_commit
-	// through the default runtime, which adopts the restored row exactly as the
-	// Phase 3 hub did.
-	prepared, err := client.PrepareRestore(seeded.ID)
+	// Cold attach + restore_commit on the seeded row opens a dedicated runtime
+	// and adopts the restored row.
+	attached, err := client.AttachSession(seeded.ID)
 	if err != nil {
-		t.Fatalf("prepare_restore: %v", err)
+		t.Fatalf("sessions_attach: %v", err)
 	}
-	if prepared.AttachID == "" || prepared.Session.ID != seeded.ID {
-		t.Fatalf("prepare result = %+v, want attach id and session %s", prepared, seeded.ID)
+	if attached.AttachID == "" || attached.Session == nil || attached.Session.ID != seeded.ID {
+		t.Fatalf("cold attach result = %+v, want attach id and session %s", attached, seeded.ID)
 	}
-	committed, err := client.RestoreCommit(prepared.AttachID)
+	committed, err := client.RestoreCommit(attached.AttachID)
 	if err != nil {
 		t.Fatalf("restore_commit: %v", err)
 	}
@@ -207,33 +208,22 @@ func TestSupervisorDefaultRuntimeParity(t *testing.T) {
 	if !committedSeed {
 		t.Fatalf("commit baseline = %#v, want the seeded conversation", committed.Window.Items)
 	}
-	defaultRuntime.coordinatorMu.Lock()
-	adoptedID := defaultRuntime.coordinator.ID()
-	defaultRuntime.coordinatorMu.Unlock()
-	if adoptedID != seeded.ID {
-		t.Fatalf("default runtime coordinator = %s, want the restored %s", adoptedID, seeded.ID)
-	}
-	if h.SessionID() != seeded.ID {
-		t.Fatalf("hub session id after restore = %s, want %s", h.SessionID(), seeded.ID)
-	}
-	if count := h.sup.runtimeCount(); count != 1 {
-		t.Fatalf("supervisor runtime count after restore = %d, want the single default runtime", count)
+	restoredRuntime := h.sup.runtimeFor(seeded.ID)
+	if restoredRuntime == nil || restoredRuntime.SessionID() != seeded.ID {
+		t.Fatalf("restored runtime = %+v, want session %s", restoredRuntime, seeded.ID)
 	}
 
-	// Close saves every runtime and releases its lease.
+	// Close saves every runtime, releases every lease, and exits agents.
 	h.Close()
 	if persistenceErr := h.PersistenceError(); persistenceErr != nil {
 		t.Fatalf("hub persistence error: %v", persistenceErr)
-	}
-	if err := h.sup.exitRuntimes(); err != nil {
-		t.Fatalf("exit runtimes: %v", err)
 	}
 	if _, err := database.LeaseConversationSession(seeded.ID, "", "outsider", 30*time.Second); err != nil {
 		t.Fatalf("outsider lease after hub close: %v", err)
 	}
 	_ = database.ReleaseConversationSessionLease(seeded.ID, "outsider")
 	if _, err := database.LeaseConversationSession(sessionID, "", "outsider", 30*time.Second); err != nil {
-		t.Fatalf("outsider lease on the replaced row after hub close: %v", err)
+		t.Fatalf("outsider lease on the first row after hub close: %v", err)
 	}
 	_ = database.ReleaseConversationSessionLease(sessionID, "outsider")
 }
@@ -392,11 +382,19 @@ func TestConnWriteDeadlineDisconnectsStalledConnection(t *testing.T) {
 	go h.ServeConn(hubHealthy)
 	healthy := newRawWireClient(healthySide)
 	healthy.startReader()
+	mustRPC(t, healthy, "attach-healthy", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rt.SessionID()})
 	if err := healthy.send(hubRequest("sub-healthy", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})); err != nil {
 		t.Fatalf("healthy subscribe: %v", err)
 	}
-	if frame := nextFrame(t, healthy, 5*time.Second); frame.ID != "sub-healthy" {
-		t.Fatalf("first healthy frame = %+v, want the attach response", frame)
+	for {
+		frame := nextFrame(t, healthy, 5*time.Second)
+		if frame.Method == wire.NotifySessionState {
+			continue
+		}
+		if frame.ID != "sub-healthy" {
+			t.Fatalf("first healthy frame = %+v, want the subscribe response", frame)
+		}
+		break
 	}
 	for turn := 0; turn < 3; turn++ {
 		if err := healthy.send(hubRequest("send-health", wire.MethodSend, wire.SendParams{
@@ -409,7 +407,7 @@ func TestConnWriteDeadlineDisconnectsStalledConnection(t *testing.T) {
 
 	// The stalled connection subscribes and then drains slower than the hub's
 	// injected write timeout, so one of its writes is cut off by the deadline.
-	stalled := newStalledPeerConn(hubRequest("sub-stalled", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0}))
+	stalled := newStalledPeerConn(hubRequest("sub-stalled", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0, SessionID: rt.SessionID()}))
 	h.SetWriteTimeout(stalledPeerDrainInterval / 3)
 	done := make(chan struct{})
 	go func() {
@@ -610,23 +608,27 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
-	// The default runtime is directory-bound to the hub's work directory.
-	hubRuntime := h.defaultRuntime()
+	// Creating a session in dirA builds a directory-bound runtime for dirA.
+	clientA := connectHub(t, h)
+	defer clientA.Close()
+	createdA, err := clientA.CreateSession(dirA)
+	if err != nil {
+		t.Fatalf("create session A: %v", err)
+	}
+	hubRuntime := h.sup.runtimeFor(createdA.SessionID)
+	if hubRuntime == nil {
+		t.Fatal("missing runtime for created session A")
+	}
 	if hubRuntime.Directory != dirA {
-		t.Fatalf("default runtime directory = %q, want %q", hubRuntime.Directory, dirA)
+		t.Fatalf("runtime A directory = %q, want %q", hubRuntime.Directory, dirA)
 	}
 	if scope := hubRuntime.Agent.SessionsScope(); scope != dirA {
-		t.Fatalf("default runtime sessions scope = %q, want the manager directory %q", scope, dirA)
+		t.Fatalf("runtime A sessions scope = %q, want the manager directory %q", scope, dirA)
 	}
 	if workDir := hubRuntime.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirA {
-		t.Fatalf("default runtime executor workdir = %q, want %q", workDir, dirA)
+		t.Fatalf("runtime A executor workdir = %q, want %q", workDir, dirA)
 	}
 
 	runtimeB, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{SystemPrompt: "b-only prompt"})
@@ -699,18 +701,21 @@ func TestMaxLiveRuntimesRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
+	client := connectHub(t, h)
+	defer client.Close()
+	if _, err := client.CreateSession(directory); err != nil {
+		t.Fatalf("create session A: %v", err)
+	}
 	if _, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{}); err != nil {
 		t.Fatalf("open runtime B: %v", err)
 	}
 	if _, err := h.sup.openRuntime(rowC.ID, wire.AttachParams{}); !errors.Is(err, ErrMaxSessionsReached) {
 		t.Fatalf("open runtime C = %v, want %s", err, maxSessionsReason)
+	}
+	if _, err := client.CreateSession(directory); err == nil || !strings.Contains(err.Error(), maxSessionsReason) {
+		t.Fatalf("sessions_create at capacity = %v, want %s", err, maxSessionsReason)
 	}
 	if count := h.sup.runtimeCount(); count != 2 {
 		t.Fatalf("supervisor runtime count = %d after a rejected open, want the cap (2) to stay intact", count)
@@ -742,17 +747,16 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
-	// A turn gives the default runtime its own row, and runtime B is opened
-	// without one being driven.
+	// Create a session in dirA and drive a turn; runtime B is opened alongside.
 	client := connectHub(t, h)
 	defer client.Close()
+	created, err := client.CreateSession(dirA)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	defaultID := created.SessionID
 	events, cancel := client.Subscribe()
 	defer cancel()
 	if err := client.Send(&agent.Request{Content: "listing prompt", TurnID: "listing-turn"}); err != nil {
@@ -761,7 +765,6 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("turn: %v", err)
 	}
-	defaultID := h.SessionID()
 	if _, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{}); err != nil {
 		t.Fatalf("open runtime B: %v", err)
 	}
@@ -828,20 +831,18 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	}
 }
 
-// TestHubNoPromotedRuntimeState pins the Phase 5 F2 shape: Hub embeds no
-// Runtime and mirrors none of its state — the default runtime is reachable
-// only through defaultRuntime(), and the hub-level accessors (SessionID,
-// Close) route through it.
+// TestHubNoPromotedRuntimeState pins that Hub embeds no Runtime, holds no
+// default runtime pointer, and mirrors none of Runtime's fields.
 func TestHubNoPromotedRuntimeState(t *testing.T) {
 	hubType := reflect.TypeOf(Hub{})
 	for index := 0; index < hubType.NumField(); index++ {
 		field := hubType.Field(index)
 		if field.Anonymous {
-			t.Fatalf("Hub embeds %s; the default runtime must only be reachable through defaultRuntime()", field.Type)
+			t.Fatalf("Hub embeds %s; runtimes must only be managed by supervisor", field.Type)
 		}
 	}
 	for _, name := range []string{
-		"Agent", "Projector", "Journal", "Database", "Directory",
+		"rt", "Agent", "Projector", "Journal", "Database", "Directory",
 		"coordinator", "coordinatorMu", "projMu", "recorderCancel",
 		"heartbeatDone", "restores", "controller", "graceTimer",
 		"factoryBuilt", "activeTurnID", "agentExitOnce",
@@ -862,6 +863,10 @@ func TestHubNoPromotedRuntimeState(t *testing.T) {
 
 	client := connectHub(t, h)
 	defer client.Close()
+	created, err := client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
 	events, cancel := client.Subscribe()
 	defer cancel()
 	if err := client.Send(&agent.Request{Content: "promoted prompt", TurnID: "promoted-turn"}); err != nil {
@@ -871,28 +876,14 @@ func TestHubNoPromotedRuntimeState(t *testing.T) {
 		t.Fatalf("turn: %v", err)
 	}
 
-	// Hub-level access resolves through defaultRuntime(), and the hub and
-	// supervisor report the same instance.
-	runtime := h.defaultRuntime()
+	runtime := h.sup.runtimeFor(created.SessionID)
 	if runtime == nil {
-		t.Fatal("hub has no default runtime after a turn")
-	}
-	if runtime != h.sup.defaultRuntime() {
-		t.Fatal("the hub's defaultRuntime() is not the supervisor's default runtime")
-	}
-	if h.SessionID() != runtime.SessionID() {
-		t.Fatalf("hub SessionID = %q, default runtime SessionID = %q: the accessor does not route through defaultRuntime()", h.SessionID(), runtime.SessionID())
-	}
-	if h.SessionID() == "" {
-		t.Fatal("hub SessionID is empty after a persisted turn")
+		t.Fatal("supervisor has no runtime for created session")
 	}
 
 	h.Close()
 	if state := runtime.currentState(); state != RuntimeStateClosed {
-		t.Fatalf("default runtime state after Hub.Close = %q, want closed: Close must route through the supervisor's runtimes", state)
-	}
-	if err := h.sup.exitRuntimes(); err != nil {
-		t.Fatalf("exit runtimes: %v", err)
+		t.Fatalf("runtime state after Hub.Close = %q, want closed: Close must route through the supervisor's runtimes", state)
 	}
 }
 
@@ -925,76 +916,58 @@ func decodeDirectories(t *testing.T, frame rawWireFrame) []string {
 	return result
 }
 
-// TestDefaultRuntimeAttachParamsFirstWins pins the Phase 5 F5 contract:
-// prepare_restore's optional AttachParams shape the default runtime only on
-// its first construction — the first requesting connection's agent config
-// wins, and a later connection with different flags cannot hijack the live
-// default runtime's prompt.
-func TestDefaultRuntimeAttachParamsFirstWins(t *testing.T) {
+// TestSessionAttachParamsFirstWins pins that AttachParams shape a runtime only
+// on its construction — a later connection joining that live/detached runtime
+// with different flags cannot replace the live runtime's system prompt.
+func TestSessionAttachParamsFirstWins(t *testing.T) {
 	server := streamingMockServer(t, "first wins answer")
 	defer server.Close()
 	database := openTestDatabase(t)
 	directory := testSessionDirectory(t)
-	seeded := createConversationRow(t, database, directory, "first wins row")
 
 	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
-
-	decodePrepare := func(frame rawWireFrame) wire.PrepareRestoreResult {
-		var result wire.PrepareRestoreResult
-		if err := json.Unmarshal(frame.Result, &result); err != nil {
-			t.Fatalf("decode prepare_restore result: %v", err)
-		}
-		return result
-	}
+	defer h.Close()
 
 	firstConn := dialRawHub(t, h)
-	first := decodePrepare(mustRPC(t, firstConn, "fw-prepare-1", wire.MethodPrepareRestore, wire.PrepareRestoreParams{
-		ID:           seeded.ID,
-		AttachParams: &wire.AttachParams{SystemPrompt: "first-wins alpha prompt"},
+	created := decodeAttachResult(t, mustRPC(t, firstConn, "fw-create-1", wire.MethodSessionsCreate, wire.SessionsCreateParams{
+		Directory:    directory,
+		AttachParams: wire.AttachParams{SystemPrompt: "first-wins alpha prompt"},
 	}))
-	runtime := h.sup.defaultRuntime()
+	runtime := h.sup.runtimeFor(created.SessionID)
 	if runtime == nil {
-		t.Fatal("prepare_restore with attach params did not resolve a default runtime")
+		t.Fatal("sessions_create with attach params did not build a runtime")
 	}
 	if prompt := promptOfAgent(t, runtime.Agent); !strings.Contains(prompt, "first-wins alpha prompt") {
-		t.Fatalf("default runtime prompt built without the first request's attach params:\n%s", prompt)
+		t.Fatalf("runtime prompt built without the first request's attach params:\n%s", prompt)
 	}
-	mustRPC(t, firstConn, "fw-reject-1", wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: first.AttachID})
+	mustRPC(t, firstConn, "fw-detach-1", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: created.SessionID})
 
 	secondConn := dialRawHub(t, h)
-	second := decodePrepare(mustRPC(t, secondConn, "fw-prepare-2", wire.MethodPrepareRestore, wire.PrepareRestoreParams{
-		ID:           seeded.ID,
-		AttachParams: &wire.AttachParams{SystemPrompt: "second bravo prompt"},
-	}))
-	mustRPC(t, secondConn, "fw-reject-2", wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: second.AttachID})
+	mustRPC(t, secondConn, "fw-attach-2", wire.MethodSessionsAttach, wire.SessionsAttachParams{
+		SessionID:    created.SessionID,
+		AttachParams: wire.AttachParams{SystemPrompt: "second bravo prompt"},
+	})
 
-	if live := h.sup.defaultRuntime(); live != runtime {
-		t.Fatal("a later attach request replaced the live default runtime instead of leaving it alone")
+	if live := h.sup.runtimeFor(created.SessionID); live != runtime {
+		t.Fatal("a later attach request replaced the live runtime instead of joining it")
 	}
 	prompt := promptOfAgent(t, runtime.Agent)
 	if !strings.Contains(prompt, "first-wins alpha prompt") {
-		t.Fatalf("live default runtime lost the first-wins prompt:\n%s", prompt)
+		t.Fatalf("live runtime lost the first-wins prompt:\n%s", prompt)
 	}
 	if strings.Contains(prompt, "second bravo prompt") {
-		t.Fatalf("the second connection hijacked the live default runtime's prompt:\n%s", prompt)
+		t.Fatalf("the second connection hijacked the live runtime's prompt:\n%s", prompt)
 	}
 }
 
-// TestDefaultRuntimeGraceClosesAndRebuilds pins Phase 5 F3 uniform grace:
-// the default runtime gets a real detach-grace timer like every other
-// runtime — final save, lease release, and registry drop — and the next
-// default-runtime resolution rebuilds a fresh instance from the hub config,
-// starting a new conversation row on its first turn.
-func TestDefaultRuntimeGraceClosesAndRebuilds(t *testing.T) {
+// TestCreatedSessionGraceClosesAndNewSessionStartsFresh pins uniform grace on
+// sessions created via sessions_create: disconnecting puts the runtime under
+// detach grace, expiry final-saves and releases its lease, and a subsequent
+// sessions_create starts a fresh runtime and row.
+func TestCreatedSessionGraceClosesAndNewSessionStartsFresh(t *testing.T) {
 	server := streamingMockServer(t, "grace rebuild answer")
 	defer server.Close()
 	database := openTestDatabase(t)
@@ -1006,19 +979,19 @@ func TestDefaultRuntimeGraceClosesAndRebuilds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
-
-	first := h.sup.defaultRuntime()
-	if first == nil {
-		t.Fatal("supervisor has no default runtime")
-	}
+	defer h.Close()
 
 	client := connectHub(t, h)
+	created, err := client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	sessionID := created.SessionID
+	first := h.sup.runtimeFor(sessionID)
+	if first == nil {
+		t.Fatal("supervisor has no runtime for created session")
+	}
+
 	events, cancel := client.Subscribe()
 	if err := client.Send(&agent.Request{Content: "grace prompt", TurnID: "grace-turn"}); err != nil {
 		t.Fatalf("send: %v", err)
@@ -1027,55 +1000,89 @@ func TestDefaultRuntimeGraceClosesAndRebuilds(t *testing.T) {
 		t.Fatalf("turn: %v", err)
 	}
 	cancel()
-	sessionID := h.SessionID()
-	if sessionID == "" {
-		t.Fatal("default runtime has no conversation session after a turn")
-	}
-	if h.sup.defaultRuntime() != first {
-		t.Fatal("the default runtime re-resolved to a different instance while live")
-	}
 	if state := first.currentState(); state != RuntimeStateLive {
-		t.Fatalf("default runtime state = %q, want live", state)
+		t.Fatalf("runtime state = %q, want live", state)
 	}
 
-	// The last connection leaving puts the default runtime under the detach
-	// grace; its timer closes it like any other runtime.
+	// The last connection leaving puts the runtime under detach grace; expiry
+	// closes it and releases its lease.
 	client.Close()
-	waitFor(t, "grace-expiry close of the default runtime", func() bool {
+	waitFor(t, "grace-expiry close of the created runtime", func() bool {
 		return first.currentState() == RuntimeStateClosed && h.sup.runtimeCount() == 0
 	})
 	if _, err := database.LeaseConversationSession(sessionID, "", "outsider", 30*time.Second); err != nil {
-		t.Fatalf("outsider lease after the default runtime's grace close: %v", err)
+		t.Fatalf("outsider lease after grace close: %v", err)
 	}
 	_ = database.ReleaseConversationSessionLease(sessionID, "outsider")
 
-	rebuilt := h.sup.defaultRuntime()
-	if rebuilt == nil {
-		t.Fatal("no default runtime after the grace close: the lazy rebuild did not happen")
+	// A new connection calling CreateSession gets a fresh runtime and fresh row.
+	retry := connectHub(t, h)
+	defer retry.Close()
+	created2, err := retry.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("second create session: %v", err)
 	}
-	if rebuilt == first {
-		t.Fatal("the default runtime re-resolved to the closed instance, want a fresh rebuild")
+	rebuilt := h.sup.runtimeFor(created2.SessionID)
+	if rebuilt == nil || rebuilt == first {
+		t.Fatal("second sessions_create did not build a fresh runtime")
+	}
+	if created2.SessionID == "" || created2.SessionID == sessionID {
+		t.Fatalf("second session id = %q, want a fresh row (old %q)", created2.SessionID, sessionID)
 	}
 	if rebuilt.Directory != directory {
-		t.Fatalf("rebuilt runtime directory = %q, want the hub work directory %q", rebuilt.Directory, directory)
+		t.Fatalf("rebuilt runtime directory = %q, want %q", rebuilt.Directory, directory)
 	}
 	if rebuilt.currentState() != RuntimeStateLive {
 		t.Fatalf("rebuilt runtime state = %q, want live", rebuilt.currentState())
 	}
+}
 
-	// The rebuilt default runtime starts a new row on its first turn; the
-	// closed row stays resumable (its lease is free, asserted above).
-	retry := connectHub(t, h)
-	defer retry.Close()
-	retryEvents, retryCancel := retry.Subscribe()
-	defer retryCancel()
-	if err := retry.Send(&agent.Request{Content: "rebuild prompt", TurnID: "rebuild-turn"}); err != nil {
-		t.Fatalf("rebuild send: %v", err)
+// TestRuntimeClosingGuardPreventsReclaim pins R10: once a runtime enters the
+// closing phase (before its final save finishes), attachSession, viewSession,
+// armGrace, releaseClaim, detachConnection, and connClosed all refuse to
+// re-claim or re-arm it.
+func TestRuntimeClosingGuardPreventsReclaim(t *testing.T) {
+	server := streamingMockServer(t, "closing guard answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
 	}
-	if err := waitForTurnEnd(t, retryEvents); err != nil {
-		t.Fatalf("rebuild turn: %v", err)
+	defer h.Close()
+
+	client := connectHub(t, h)
+	defer client.Close()
+	created, err := client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
 	}
-	if newID := h.SessionID(); newID == "" || newID == sessionID {
-		t.Fatalf("rebuilt default runtime session = %q, want a fresh row (old %q)", newID, sessionID)
+	runtime := h.sup.runtimeFor(created.SessionID)
+	if runtime == nil {
+		t.Fatal("missing runtime for created session")
+	}
+
+	// Simulate the runtime entering final-save closing while still indexed.
+	runtime.markClosing()
+
+	if _, _, busy, attachErr := h.sup.attachSession(created.SessionID, wire.AttachParams{}, &conn{}); attachErr != nil || !busy {
+		t.Fatalf("attachSession on closing runtime = (busy=%v, err=%v), want busy=true", busy, attachErr)
+	}
+	if _, ok := h.sup.viewSession(created.SessionID); ok {
+		t.Fatal("viewSession succeeded on a closing runtime, want false")
+	}
+	if h.sup.armGrace(runtime) {
+		t.Fatal("armGrace succeeded on a closing runtime, want false")
+	}
+	if h.sup.detachConnection(runtime.controller, runtime, roleController) {
+		t.Fatal("detachConnection succeeded on a closing runtime, want false")
+	}
+	if h.sup.connClosed(runtime.controller, runtime, roleController) {
+		t.Fatal("connClosed succeeded on a closing runtime, want false")
+	}
+	if h.sup.releaseClaim(runtime, runtime.controller) {
+		t.Fatal("releaseClaim armed grace on a closing runtime, want false")
 	}
 }

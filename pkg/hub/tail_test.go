@@ -101,6 +101,9 @@ func newTailHub(t *testing.T, snapshot transcript.Snapshot) (*agent.Agent, *Hub,
 	})
 	client := connectHub(t, h)
 	t.Cleanup(func() { client.Close() })
+	if _, err := client.AttachSession(rt.SessionID()); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
 	return a, h, client
 }
 
@@ -283,6 +286,9 @@ func TestTranscriptTailCursorAcrossRestore(t *testing.T) {
 		t.Fatalf("hub A: %v", err)
 	}
 	clientA := connectHub(t, hubA)
+	if _, err := clientA.AttachSession(runtimeA.SessionID()); err != nil {
+		t.Fatalf("attach A: %v", err)
+	}
 	eventsA, cancelA := clientA.Subscribe()
 	defer cancelA()
 	for turn := 0; turn < 3; turn++ {
@@ -293,7 +299,7 @@ func TestTranscriptTailCursorAcrossRestore(t *testing.T) {
 			t.Fatalf("cursor seed turn %d: %v", turn, err)
 		}
 	}
-	seedID := hubA.SessionID()
+	seedID := runtimeA.SessionID()
 	if seedID == "" {
 		t.Fatal("hub A did not create a conversation session")
 	}
@@ -311,17 +317,7 @@ func TestTranscriptTailCursorAcrossRestore(t *testing.T) {
 		t.Fatalf("seed agent exit: %v", err)
 	}
 
-	restoredAgent := agent.NewAgent(
-		agent.WithAppConfig(mockAgentConfig(server.URL)),
-		agent.WithDB(database),
-		agent.WithSessionDirectory(directory),
-	)
-	go restoredAgent.Run()
-	runtimeB, err := NewRuntimeWithPersistence(restoredAgent, database, directory)
-	if err != nil {
-		t.Fatalf("runtime B: %v", err)
-	}
-	hubB, err := New(runtimeB)
+	hubB, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
 	if err != nil {
 		t.Fatalf("hub B: %v", err)
 	}
@@ -329,9 +325,9 @@ func TestTranscriptTailCursorAcrossRestore(t *testing.T) {
 	clientB := connectHub(t, hubB)
 	defer clientB.Close()
 
-	prepared, err := clientB.PrepareRestore(seedID)
+	prepared, err := clientB.AttachSession(seedID)
 	if err != nil {
-		t.Fatalf("prepare_restore: %v", err)
+		t.Fatalf("sessions_attach: %v", err)
 	}
 	if _, err := clientB.RestoreCommit(prepared.AttachID); err != nil {
 		t.Fatalf("restore_commit: %v", err)
@@ -356,9 +352,6 @@ func TestTranscriptTailCursorAcrossRestore(t *testing.T) {
 	}
 	if _, err := transcript.Restore(wire.SnapshotFromWindow(afterTail.Window)); err != nil {
 		t.Fatalf("restored window fails transcript.Restore validation: %v", err)
-	}
-	if err := restoredAgent.Exit(); err != nil {
-		t.Fatalf("restored agent exit: %v", err)
 	}
 }
 
@@ -416,17 +409,7 @@ func TestRestoreCommitBaselineIsWindowed(t *testing.T) {
 		t.Fatalf("create crash row: %v", err)
 	}
 
-	liveAgent := agent.NewAgent(
-		agent.WithAppConfig(mockAgentConfig(server.URL)),
-		agent.WithDB(database),
-		agent.WithSessionDirectory(directory),
-	)
-	go liveAgent.Run()
-	runtimeB, err := NewRuntimeWithPersistence(liveAgent, database, directory)
-	if err != nil {
-		t.Fatalf("runtime B: %v", err)
-	}
-	hubB, err := New(runtimeB)
+	hubB, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
 	if err != nil {
 		t.Fatalf("hub B: %v", err)
 	}
@@ -434,12 +417,12 @@ func TestRestoreCommitBaselineIsWindowed(t *testing.T) {
 	clientB := connectHub(t, hubB)
 	defer clientB.Close()
 
-	prepared, err := clientB.PrepareRestore(crashRow.ID)
+	prepared, err := clientB.AttachSession(crashRow.ID)
 	if err != nil {
-		t.Fatalf("prepare_restore crash row: %v", err)
+		t.Fatalf("sessions_attach crash row: %v", err)
 	}
-	if len(prepared.Window.Items) != DefaultTailLimit {
-		t.Fatalf("prepare baseline = %d items, want the DefaultTailLimit window (%d)", len(prepared.Window.Items), DefaultTailLimit)
+	if prepared.Window == nil || len(prepared.Window.Items) != DefaultTailLimit {
+		t.Fatalf("attach baseline = %+v, want the DefaultTailLimit window (%d)", prepared.Window, DefaultTailLimit)
 	}
 	// Normalized record: 1200 scripted items + 1 crash streaming item + the
 	// appended [Session interrupted] notice.
@@ -501,8 +484,5 @@ func TestRestoreCommitBaselineIsWindowed(t *testing.T) {
 	}
 	if !rebuiltSawInterrupted {
 		t.Fatal("rebuilt conversation lost the [Session interrupted] semantics")
-	}
-	if err := liveAgent.Exit(); err != nil {
-		t.Fatalf("live agent exit: %v", err)
 	}
 }

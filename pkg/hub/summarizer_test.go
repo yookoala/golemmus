@@ -70,6 +70,7 @@ func TestHubSideTitleSummarizer(t *testing.T) {
 	defer h.Close()
 
 	client := dialRawHub(t, h)
+	mustRPC(t, client, "sum-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
 	mustRPC(t, client, "sum-send", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "draft the quarterly report", TurnID: "sum-turn"},
 	})
@@ -133,6 +134,7 @@ func TestHubSideTitleSummarizerFailureKeepsRowTitle(t *testing.T) {
 	defer h.Close()
 
 	client := dialRawHub(t, h)
+	mustRPC(t, client, "fail-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
 	mustRPC(t, client, "fail-send", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "an untitled conversation", TurnID: "fail-turn"},
 	})

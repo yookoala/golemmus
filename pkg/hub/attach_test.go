@@ -166,15 +166,14 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
-	// The Phase 3 implicit-controller path drives the default runtime's turn.
 	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "c-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	sessionID := created.SessionID
+	if sessionID == "" || created.Role != RoleWireController {
+		t.Fatalf("sessions_create result = %+v, want session id and controller role", created)
+	}
 	mustRPC(t, controller, "c-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{})
 	mustRPC(t, controller, "c-send", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "claim prompt", TurnID: "claim-turn"},
@@ -182,10 +181,6 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 	waitForEventFrame(t, controller, 15*time.Second, "the claim turn's end event", func(event wire.EventFrame) bool {
 		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "claim-turn"
 	})
-	sessionID := h.SessionID()
-	if sessionID == "" {
-		t.Fatal("the claim turn did not persist a conversation row")
-	}
 
 	// A second connection cannot claim the live session out from under its
 	// controller: attach reports the typed busy reason.
@@ -213,7 +208,6 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 		{wire.MethodBackgroundSubagents, nil},
 		{wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 1}},
 		{wire.MethodSessionsScopeSet, wire.ScopeSetParams{Scope: directory}},
-		{wire.MethodPrepareRestore, wire.PrepareRestoreParams{ID: sessionID}},
 		{wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: "gate-probe"}},
 		{wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: "gate-probe"}},
 	}
@@ -323,27 +317,18 @@ func TestDetachGraceKeepAliveAndReattach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "g-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	sessionID := created.SessionID
 	viewer := dialRawHub(t, h)
+	mustRPC(t, viewer, "v-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})
 	mustRPC(t, viewer, "v-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
 	mustRPC(t, controller, "g-send", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "grace keepalive prompt", TurnID: "grace-turn"},
 	})
-	var sessionID string
-	waitFor(t, "the in-flight turn's conversation row", func() bool {
-		sessionID = h.SessionID()
-		return sessionID != ""
-	})
-	// The turn is still streaming (10 chunks at 120ms); take the viewer role
-	// and detach while it runs.
-	mustRPC(t, viewer, "v-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})
+	// The turn is still streaming (10 chunks at 120ms); detach while it runs.
 	mustRPC(t, controller, "g-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
 	waitFor(t, "the detached state while the turn is in flight", func() bool {
 		runtime := h.sup.runtimeFor(sessionID)
@@ -403,12 +388,7 @@ func TestGraceExpiryClosesRuntimeAndReleasesLease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	row := createConversationRow(t, database, directory, "expiry session row")
 	client := dialRawHub(t, h)
@@ -486,14 +466,14 @@ func TestShutdownSavesAllRuntimes(t *testing.T) {
 			close(hookDone)
 		}
 	})
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	first := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, first, "s1-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	firstID := created.SessionID
+	if firstID == "" {
+		t.Fatal("sessions_create returned empty session id")
+	}
 	mustRPC(t, first, "s1-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{})
 	mustRPC(t, first, "s1-send", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "shutdown prompt one", TurnID: "shutdown-turn-1"},
@@ -501,10 +481,6 @@ func TestShutdownSavesAllRuntimes(t *testing.T) {
 	waitForEventFrame(t, first, 15*time.Second, "the first runtime's turn-end frame", func(event wire.EventFrame) bool {
 		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "shutdown-turn-1"
 	})
-	firstID := h.SessionID()
-	if firstID == "" {
-		t.Fatal("the first runtime did not persist a conversation row")
-	}
 
 	secondRow := createConversationRow(t, database, directory, "shutdown second session")
 	second := dialRawHub(t, h)
@@ -559,17 +535,12 @@ func TestViewerDepartureReArmsExpiredDetachGrace(t *testing.T) {
 
 	cfg := supervisorConfigFor(server.URL, database, directory)
 	cfg.DetachGrace = 2 * time.Second
-	cfg.MaxLiveRuntimes = 2 // the default runtime plus exactly one factory runtime
+	cfg.MaxLiveRuntimes = 1
 	h, err := newSupervisedHub(cfg)
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
-	defer func() {
-		h.Close()
-		if err := h.sup.exitRuntimes(); err != nil {
-			t.Errorf("exit runtimes: %v", err)
-		}
-	}()
+	defer h.Close()
 
 	row := createConversationRow(t, database, directory, "viewer rearm row")
 	controller := dialRawHub(t, h)

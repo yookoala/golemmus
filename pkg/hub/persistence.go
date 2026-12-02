@@ -88,25 +88,25 @@ func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseT
 
 // startCoordinator creates the runtime's conversation session row, takes the
 // lease, and begins observing agent history and canonical transcript changes.
-func (rt *Runtime) startCoordinator() (*coordinator, error) {
+func (rt *Runtime) startCoordinator() (*coordinator, db.ConversationSession, error) {
 	database, directory := rt.Database, rt.Directory
 	if database == nil || directory == "" {
-		return nil, fmt.Errorf("hub persistence requires a database and session directory")
+		return nil, db.ConversationSession{}, fmt.Errorf("hub persistence requires a database and session directory")
 	}
 	snapshot, err := rt.coordinatorSnapshot()
 	if err != nil {
-		return nil, err
+		return nil, db.ConversationSession{}, err
 	}
 	conversation, err := database.CreateConversationSession(directory, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, db.ConversationSession{}, err
 	}
 	coordinator := newCoordinator(database, conversation, uuid.NewString(), rt, rt.notifySessionStatus)
 	if _, err := database.LeaseConversationSession(conversation.ID, conversation.Directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
-		return nil, err
+		return nil, db.ConversationSession{}, err
 	}
 	coordinator.Observe()
-	return coordinator, nil
+	return coordinator, conversation, nil
 }
 
 // adoptCoordinator attaches the runtime to a conversation session whose lease
@@ -150,40 +150,38 @@ func (rt *Runtime) coordinatorSnapshot() (db.SessionSnapshot, error) {
 	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Preview: sessionPreview(snapshot)}, nil
 }
 
-// ensureCoordinator creates this runtime's conversation session row on demand:
-// on the first send for a fresh start, or lazily after a failed resume.
-// Restore commit installs its own adopted coordinator.
-func (rt *Runtime) ensureCoordinator() error {
+// ensureCoordinator creates this runtime's conversation session row if it does
+// not already have one, returning its summary when freshly created.
+func (rt *Runtime) ensureCoordinator() (wire.SessionSummary, error) {
 	rt.coordinatorMu.Lock()
-	defer rt.coordinatorMu.Unlock()
 	if rt.coordinator != nil || rt.Database == nil || rt.Directory == "" {
-		return nil
+		rt.coordinatorMu.Unlock()
+		return wire.SessionSummary{}, nil
 	}
-	coordinator, err := rt.startCoordinator()
+	coordinator, conversation, err := rt.startCoordinator()
 	if err != nil {
-		return err
+		rt.coordinatorMu.Unlock()
+		return wire.SessionSummary{}, err
 	}
 	rt.coordinator = coordinator
+	rt.coordinatorMu.Unlock()
 	if rt.hub != nil {
 		// coordinator.ID() needs no lock, and the supervisor must never be
 		// reached while coordinatorMu is held.
 		rt.hub.sup.indexRuntime(rt, coordinator.ID())
 	}
-	// A credential stored before this row existed (executor connect/create on
-	// a fresh default runtime) is keyed under the new row id now.
-	rt.flushPendingExecutorCredentials(coordinator.ID())
-	return nil
+	return sessionSummaryOf(conversation), nil
 }
 
-// SessionID reports the conversation session id this runtime drives, or ""
-// while it has no persistence coordinator.
+// SessionID reports the conversation session id this runtime drives, or its
+// synthetic id for an in-memory runtime without persistence.
 func (rt *Runtime) SessionID() string {
 	rt.coordinatorMu.Lock()
 	defer rt.coordinatorMu.Unlock()
-	if rt.coordinator == nil {
-		return ""
+	if rt.coordinator != nil {
+		return rt.coordinator.ID()
 	}
-	return rt.coordinator.ID()
+	return rt.syntheticID
 }
 
 // Observe subscribes to agent history mutations and transcript snapshots.
@@ -452,6 +450,7 @@ func (rt *Runtime) notifySessionStatus(status wire.SessionStatus) {
 func (rt *Runtime) close() error {
 	var failure error
 	rt.closeOnce.Do(func() {
+		rt.markClosing()
 		for _, attachID := range rt.pendingRestoreIDs() {
 			rt.rejectRestore(attachID, errors.New("hub closed"))
 		}

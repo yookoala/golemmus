@@ -141,6 +141,12 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 		t.Fatalf("save profile: %v", err)
 	}
 	client := dialRawHub(t, h)
+	createdSession := decodeAttachResult(t, mustRPC(t, client, "el-sess-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	sessionID := createdSession.SessionID
+	runtime := h.sup.runtimeFor(sessionID)
+	if runtime == nil {
+		t.Fatal("sessions_create did not register runtime")
+	}
 
 	// connect dials daemon-side; with no stored credential the hub stops at
 	// the work-directory step, keeping the connection for the next RPCs.
@@ -164,8 +170,8 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 		t.Fatalf("executors_dirs on %s: exact_exists = false, want true", filepath.Join(runner.root, "workspace"))
 	}
 
-	// create: mkdir + remote session with a generated credential. The default
-	// runtime has no row yet, so the credential is held pending on it.
+	// create: mkdir + remote session with a generated credential, immediately
+	// persisted under the runtime's session row id.
 	newDir := filepath.Join(runner.root, "workspace", "remote-work")
 	created := executorsOpResult(t, mustRPC(t, client, "el-create", wire.MethodExecutorsCreate, wire.ExecutorsCreateParams{
 		ProfileID: profile.ID, WorkDir: newDir, CreateIfMissing: true,
@@ -177,10 +183,6 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 		t.Fatalf("created executor work dir = %q, want %q", created.Executor.WorkDir, newDir)
 	}
 
-	// The pending credential is keyed by the conversation row the first turn
-	// creates (mirroring the TUI's connect-then-persist order).
-	mustRPC(t, client, "el-send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "executor lifecycle", TurnID: "el-turn"}})
-	sessionID := waitForSessionRow(t, h)
 	cred, err := database.GetExecutorSessionCredential(sessionID, profile.ID)
 	if err != nil {
 		t.Fatalf("load executor session credential: %v", err)
@@ -202,15 +204,11 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 		t.Fatalf("executors_list profiles = %+v, want the saved profile", list.Profiles)
 	}
 
-	// switch rebinds the default runtime: state and system prompt follow.
+	// switch rebinds the runtime: state and system prompt follow.
 	switchFrame := mustRPC(t, client, "el-switch", wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: profile.ID})
 	var switched wire.ExecutorSwitchResult
 	if err := json.Unmarshal(switchFrame.Result, &switched); err != nil {
 		t.Fatalf("decode executor_switch: %v", err)
-	}
-	runtime := h.defaultRuntime()
-	if runtime == nil {
-		t.Fatal("no default runtime after executor_switch")
 	}
 	state := runtime.Agent.ActiveExecutorState()
 	if state.ID != profile.ID || !state.IsRemote || state.WorkDir != newDir {
@@ -235,6 +233,9 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 	if len(list.Executors) != 1 || !list.Executors[0].Ready {
 		t.Fatalf("executors after runtime close = %+v, want the registry entry intact", list.Executors)
 	}
+
+	// Create a new session so executors_connect has an active target runtime.
+	mustRPC(t, client, "el-sess-create-2", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
 
 	// Reconnect dedupes by identity: the previous daemon stream closes.
 	reconnect := executorsOpResult(t, mustRPC(t, client, "el-connect-2", wire.MethodExecutorsConnect, wire.ExecutorsConnectParams{ProfileID: profile.ID}))
@@ -271,21 +272,6 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 	if opened, closed := runner.counters(); opened != 3 || closed != 3 {
 		t.Fatalf("runner streams after hub Close = %d open/%d closed, want 3/3 (daemon shutdown closes the registry)", opened, closed)
 	}
-}
-
-// waitForSessionRow polls until the hub's default runtime has persisted its
-// conversation row, returning the row id.
-func waitForSessionRow(t *testing.T, h *Hub) string {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if id := h.SessionID(); id != "" {
-			return id
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the hub default runtime never created its conversation row")
-	return ""
 }
 
 // TestExecutorSwitchBindsRuntimeAndRejectsSubagents pins that executor_switch
@@ -352,6 +338,8 @@ func TestExecutorSwitchBindsRuntimeAndRejectsSubagents(t *testing.T) {
 		t.Fatalf("save profile: %v", err)
 	}
 	client := dialRawHub(t, h)
+	createdSess := decodeAttachResult(t, mustRPC(t, client, "sw-sess-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	runtime := h.sup.runtimeFor(createdSess.SessionID)
 
 	executorsOpResult(t, mustRPC(t, client, "sw-connect", wire.MethodExecutorsConnect, wire.ExecutorsConnectParams{ProfileID: profile.ID}))
 	newDir := filepath.Join(runner.root, "workspace", "switched")
@@ -359,7 +347,6 @@ func TestExecutorSwitchBindsRuntimeAndRejectsSubagents(t *testing.T) {
 		ProfileID: profile.ID, WorkDir: newDir, CreateIfMissing: true,
 	}))
 	mustRPC(t, client, "sw-switch", wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: profile.ID})
-	runtime := h.defaultRuntime()
 	if state := runtime.Agent.ActiveExecutorState(); state.ID != profile.ID || !state.IsRemote {
 		t.Fatalf("active executor after switch = %+v, want the remote profile %s", state, profile.ID)
 	}
@@ -431,8 +418,8 @@ func TestExecutorRoleGate(t *testing.T) {
 	}
 
 	controller := dialRawHub(t, h)
-	mustRPC(t, controller, "rg-send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "role gate", TurnID: "rg-turn"}})
-	sessionID := waitForSessionRow(t, h)
+	createdSess := decodeAttachResult(t, mustRPC(t, controller, "rg-create-sess", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	sessionID := createdSess.SessionID
 	executorsOpResult(t, mustRPC(t, controller, "rg-connect", wire.MethodExecutorsConnect, wire.ExecutorsConnectParams{ProfileID: profile.ID}))
 	newDir := filepath.Join(runner.root, "workspace", "gate")
 	executorsOpResult(t, mustRPC(t, controller, "rg-create", wire.MethodExecutorsCreate, wire.ExecutorsCreateParams{
@@ -453,10 +440,16 @@ func TestExecutorRoleGate(t *testing.T) {
 		t.Fatalf("viewer executor_switch = %q, want the typed viewer_readonly rejection", frame.Error)
 	}
 
-	// An unattached connection (Phase 3 implicit controller) may switch.
+	// An unattached connection cannot switch another session's executor.
 	unattached := dialRawHub(t, h)
-	mustRPC(t, unattached, "rg-u-switch", wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: profile.ID})
-	if state := h.defaultRuntime().Agent.ActiveExecutorState(); state.ID != profile.ID {
-		t.Fatalf("active executor after implicit-controller switch = %+v, want profile %s", state, profile.ID)
+	frame = rpcRoundTrip(t, unattached, "rg-u-switch", wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{SessionID: sessionID, ExecutorID: profile.ID})
+	if !strings.Contains(frame.Error, "viewer_readonly") {
+		t.Fatalf("unattached executor_switch = %q, want viewer_readonly rejection", frame.Error)
+	}
+
+	// The controller itself may switch.
+	mustRPC(t, controller, "rg-c-switch", wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: profile.ID})
+	if state := h.sup.runtimeFor(sessionID).Agent.ActiveExecutorState(); state.ID != profile.ID {
+		t.Fatalf("active executor after controller switch = %+v, want profile %s", state, profile.ID)
 	}
 }
