@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,91 +43,6 @@ type Agent struct {
 	subagentWatchdogOptions *SubagentWatchdogOptions
 	subagentParent          *SubagentManager
 	subagentRecord          *subagentRecord
-	sessionsScopeMu         sync.Mutex
-	sessionsScopeDir        string
-	foreignResumeAttach     bool
-}
-
-// SessionsScopeAll is the sessions-view scope sentinel meaning "every
-// directory". An empty scope means the manager directory: the default
-// directory-scoped view.
-const SessionsScopeAll = "*"
-
-// SessionsScope returns the effective sessions listing scope: the manager's
-// directory when unset, a specific directory, or SessionsScopeAll.
-func (a *Agent) SessionsScope() string {
-	a.sessionsScopeMu.Lock()
-	defer a.sessionsScopeMu.Unlock()
-	return a.effectiveSessionsScopeLocked()
-}
-
-func (a *Agent) effectiveSessionsScopeLocked() string {
-	if a.sessionsScopeDir != "" {
-		return a.sessionsScopeDir
-	}
-	if a.manager == nil {
-		return ""
-	}
-	return a.manager.Directory()
-}
-
-// SetSessionsScope sets the sessions listing view scope. "" resets to the
-// manager directory and SessionsScopeAll lists every directory; any other
-// value scopes listings to that directory.
-func (a *Agent) SetSessionsScope(scope string) {
-	if scope != "" && scope != SessionsScopeAll {
-		if canonical, err := db.CanonicalDirectory(scope); err == nil {
-			scope = canonical
-		}
-	}
-	a.sessionsScopeMu.Lock()
-	defer a.sessionsScopeMu.Unlock()
-	a.sessionsScopeDir = scope
-}
-
-// CycleSessionsScope walks the sessions view scope by delta steps through the
-// current directory, the directories that hold conversation sessions, the
-// all-directories sentinel, and back to the current directory; it returns the
-// new scope.
-func (a *Agent) CycleSessionsScope(delta int) string {
-	a.sessionsScopeMu.Lock()
-	defer a.sessionsScopeMu.Unlock()
-	directories := a.sessionsScopeCycleLocked()
-	current := a.effectiveSessionsScopeLocked()
-	position := -1
-	for index, directory := range directories {
-		if directory == current {
-			position = index
-			break
-		}
-	}
-	if position < 0 {
-		position = 0
-	}
-	count := len(directories)
-	next := directories[((position+delta)%count+count)%count]
-	a.sessionsScopeDir = next
-	return next
-}
-
-func (a *Agent) sessionsScopeCycleLocked() []string {
-	directories := make([]string, 0, 8)
-	managerDirectory := ""
-	if a.manager != nil {
-		managerDirectory = a.manager.Directory()
-		directories = append(directories, managerDirectory)
-	}
-	if database := a.spec.DB(); database != nil {
-		known, err := database.ListConversationSessionDirectories()
-		if err == nil {
-			for _, directory := range known {
-				if directory != managerDirectory {
-					directories = append(directories, directory)
-				}
-			}
-		}
-	}
-	return append(directories, SessionsScopeAll)
 }
 
 type TurnPhase string
@@ -260,28 +174,22 @@ type Event struct {
 	// Seq is the event-bus sequence number assigned by stamp when the
 	// event is published; it is monotonic per agent instance and shared
 	// verbatim by every subscriber of the same event.
-	Seq               uint64 `json:"seq"`
-	Kind              EventKind
-	ActorID           uuid.UUID
-	ActorType         ActorType
-	TurnID            string
-	GenerationID      string
-	GenerationState   GenerationState
-	ToolCall          *ToolCallEvent
-	Command           *CommandEvent
-	Selection         *SelectionRequest
-	ModelState        *ModelState
-	ExecutorState     *ExecutorState
-	AgentState        *AgentState
-	Session           *db.ConversationSession
-	SessionLeaseToken string
-	SessionHandoff    *session.SessionRestoreHandoff
-	// AttachID identifies a hub-held restore handoff when the runtime
-	// pointer cannot travel to the client (wire frames carry it verbatim).
-	AttachID      string
-	SubagentID    string
-	ParentActorID uuid.UUID
-	Subagent      *SubagentEvent
+	Seq             uint64 `json:"seq"`
+	Kind            EventKind
+	ActorID         uuid.UUID
+	ActorType       ActorType
+	TurnID          string
+	GenerationID    string
+	GenerationState GenerationState
+	ToolCall        *ToolCallEvent
+	Command         *CommandEvent
+	Selection       *SelectionRequest
+	ModelState      *ModelState
+	ExecutorState   *ExecutorState
+	AgentState      *AgentState
+	SubagentID      string
+	ParentActorID   uuid.UUID
+	Subagent        *SubagentEvent
 
 	Content    string
 	Type       EventType
@@ -334,7 +242,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a.runner = newTurnRunner(&a.spec, a.sess, a.modelRegistry, a.gate, newProviderPingMonitor(DefaultTurnMonitorOptions()))
 	modelCmd := newModelCommand(a)
 	a.commands = newCommandRouter(a.gate, modelCmd)
-	a.commands.Register(modelCmd, newSessionsCommand(a), newCompactCommand(a), newCompactFlushCommand(a), newAgentsCommand(a))
+	a.commands.Register(modelCmd, newCompactCommand(a), newCompactFlushCommand(a), newAgentsCommand(a))
 
 	// Apply the provided configurations to the agent.
 	for _, opt := range opts {

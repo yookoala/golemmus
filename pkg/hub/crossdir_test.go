@@ -56,9 +56,6 @@ func TestCrossDirectoryAttachAndResume(t *testing.T) {
 	if runtimeB.Directory != dirB {
 		t.Fatalf("attached runtime directory = %q, want %q", runtimeB.Directory, dirB)
 	}
-	if scope := runtimeB.Agent.SessionsScope(); scope != dirB {
-		t.Fatalf("attached runtime sessions scope = %q, want %q", scope, dirB)
-	}
 	if workDir := runtimeB.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirB {
 		t.Fatalf("attached runtime executor workdir = %q, want %q", workDir, dirB)
 	}

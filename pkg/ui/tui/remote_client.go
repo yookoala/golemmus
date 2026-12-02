@@ -52,6 +52,8 @@ type RemoteAgentClient struct {
 	sessionStateMu      sync.Mutex
 	sessionStates       map[string]wire.SessionStateParams
 	sessionStateHandler func(wire.SessionStateParams)
+	sessionDirMu        sync.Mutex
+	sessionDirectory    string
 }
 
 type remoteOutcome struct {
@@ -333,23 +335,21 @@ func (c *RemoteAgentClient) Commands() []agent.CommandInfo {
 	return commands
 }
 
-// SessionsScope reports the hub-side sessions listing scope through a
-// zero-step cycle.
-func (c *RemoteAgentClient) SessionsScope() string {
-	var result wire.ScopeResult
-	if err := c.call(wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 0}, &result); err != nil {
-		return ""
-	}
-	return result.Scope
+// SessionDirectory reports the working directory of the session this client
+// most recently created, attached to, viewed, or restored.
+func (c *RemoteAgentClient) SessionDirectory() string {
+	c.sessionDirMu.Lock()
+	defer c.sessionDirMu.Unlock()
+	return c.sessionDirectory
 }
 
-// CycleSessionsScope steps the hub-side sessions listing scope.
-func (c *RemoteAgentClient) CycleSessionsScope(delta int) string {
-	var result wire.ScopeResult
-	if err := c.call(wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: delta}, &result); err != nil {
-		return ""
+func (c *RemoteAgentClient) setSessionDirectory(directory string) {
+	if directory == "" {
+		return
 	}
-	return result.Scope
+	c.sessionDirMu.Lock()
+	c.sessionDirectory = directory
+	c.sessionDirMu.Unlock()
 }
 
 // SetAttachParams stores the TUI-side agent configuration forwarded with
@@ -392,6 +392,11 @@ func (c *RemoteAgentClient) CreateSession(directory string) (wire.SessionsAttach
 	}, &result); err != nil {
 		return wire.SessionsAttachResult{}, err
 	}
+	if result.Session != nil && result.Session.Directory != "" {
+		c.setSessionDirectory(result.Session.Directory)
+	} else if directory != "" {
+		c.setSessionDirectory(directory)
+	}
 	return result, nil
 }
 
@@ -408,6 +413,9 @@ func (c *RemoteAgentClient) AttachSession(sessionID string) (wire.SessionsAttach
 	}, &result); err != nil {
 		return wire.SessionsAttachResult{}, err
 	}
+	if result.Session != nil && result.Session.Directory != "" {
+		c.setSessionDirectory(result.Session.Directory)
+	}
 	return result, nil
 }
 
@@ -417,6 +425,9 @@ func (c *RemoteAgentClient) ViewSession(sessionID string) (wire.SessionsAttachRe
 	if err := c.call(wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID}, &result); err != nil {
 		return wire.SessionsAttachResult{}, err
 	}
+	if result.Session != nil && result.Session.Directory != "" {
+		c.setSessionDirectory(result.Session.Directory)
+	}
 	return result, nil
 }
 
@@ -424,6 +435,12 @@ func (c *RemoteAgentClient) ViewSession(sessionID string) (wire.SessionsAttachRe
 // leaving its runtime in the hub's detach grace.
 func (c *RemoteAgentClient) DetachSession(sessionID string) error {
 	return c.call(wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID}, nil)
+}
+
+// DeleteSession asks the hub to delete one closed, unleased conversation
+// session row.
+func (c *RemoteAgentClient) DeleteSession(sessionID string) error {
+	return c.call(wire.MethodSessionsDelete, wire.SessionsSessionParams{SessionID: sessionID}, nil)
 }
 
 // WatchSession re-points the event stream at the session one attach just
@@ -606,11 +623,14 @@ func (c *RemoteAgentClient) RestoreCommit(attachID string) (wire.PrepareRestoreR
 	if err := c.call(wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachID}, &result); err != nil {
 		return wire.PrepareRestoreResult{}, err
 	}
+	if result.Session.Directory != "" {
+		c.setSessionDirectory(result.Session.Directory)
+	}
 	return result, nil
 }
 
-// CommitHubRestore acknowledges a hub-held handoff published as an
-// EventKindSession frame's attach id (an interactive /sessions restore).
+// CommitHubRestore acknowledges a hub-held restore handoff opened by
+// sessions_attach on a closed row.
 func (c *RemoteAgentClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
 	return c.RestoreCommit(attachID)
 }
@@ -627,6 +647,9 @@ func (c *RemoteAgentClient) SetRestoredBaseline(committed wire.PrepareRestoreRes
 	copyResult := committed
 	c.baseline = &copyResult
 	c.baselineMu.Unlock()
+	if committed.Session.Directory != "" {
+		c.setSessionDirectory(committed.Session.Directory)
+	}
 }
 
 // RestoredBaseline reports the baseline transcript window (rebuilt into a

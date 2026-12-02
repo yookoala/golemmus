@@ -111,44 +111,43 @@ func TestRemoteClientDemultiplex(t *testing.T) {
 	defer cancel()
 
 	type callOutcome struct {
-		scope string
-		err   error
+		dirs []string
+		err  error
 	}
-	scopeDone := make(chan callOutcome, 1)
+	dirsDone := make(chan callOutcome, 1)
 	commandsDone := make(chan []agent.CommandInfo, 1)
 	go func() {
-		var result wire.ScopeResult
-		err := client.call(wire.MethodSessionsScopeCycle, wire.ScopeCycleParams{Delta: 1}, &result)
-		scopeDone <- callOutcome{scope: result.Scope, err: err}
+		dirs, err := client.SessionsDirectories()
+		dirsDone <- callOutcome{dirs: dirs, err: err}
 	}()
 	go func() { commandsDone <- client.Commands() }()
 
-	scopeRequest := fake.awaitRequest(t)
+	dirsRequest := fake.awaitRequest(t)
 	otherRequest := fake.awaitRequest(t)
-	if scopeRequest.Method == wire.MethodCommandsList {
-		scopeRequest, otherRequest = otherRequest, scopeRequest
+	if dirsRequest.Method == wire.MethodCommandsList {
+		dirsRequest, otherRequest = otherRequest, dirsRequest
 	}
 	commandsRequest := otherRequest
-	if scopeRequest.Method != wire.MethodSessionsScopeCycle || commandsRequest.Method != wire.MethodCommandsList {
-		t.Fatalf("request methods = %q/%q, want scope cycle and commands list", scopeRequest.Method, commandsRequest.Method)
+	if dirsRequest.Method != wire.MethodSessionsDirectories || commandsRequest.Method != wire.MethodCommandsList {
+		t.Fatalf("request methods = %q/%q, want sessions_directories and commands_list", dirsRequest.Method, commandsRequest.Method)
 	}
-	// Answer the commands call first even though the scope call arrived
+	// Answer the commands call first even though the directories call arrived
 	// first.
-	fake.respond(wire.Response{ID: commandsRequest.ID, Result: mustJSON(t, []agent.CommandInfo{{Name: agent.CommandSessions, Description: "list"}})})
-	fake.respond(wire.Response{ID: scopeRequest.ID, Result: mustJSON(t, wire.ScopeResult{Scope: agent.SessionsScopeAll})})
+	fake.respond(wire.Response{ID: commandsRequest.ID, Result: mustJSON(t, []agent.CommandInfo{{Name: agent.CommandCompact, Description: "compact"}})})
+	fake.respond(wire.Response{ID: dirsRequest.ID, Result: mustJSON(t, []string{"/work/a"})})
 
 	select {
-	case outcome := <-scopeDone:
-		if outcome.err != nil || outcome.scope != agent.SessionsScopeAll {
-			t.Fatalf("scope call = %+v, want scope %q", outcome, agent.SessionsScopeAll)
+	case outcome := <-dirsDone:
+		if outcome.err != nil || len(outcome.dirs) != 1 || outcome.dirs[0] != "/work/a" {
+			t.Fatalf("dirs call = %+v, want [/work/a]", outcome)
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("scope call did not complete")
+		t.Fatal("dirs call did not complete")
 	}
 	select {
 	case commands := <-commandsDone:
-		if len(commands) != 1 || commands[0].Name != agent.CommandSessions {
-			t.Fatalf("commands = %v, want the sessions command", commands)
+		if len(commands) != 1 || commands[0].Name != agent.CommandCompact {
+			t.Fatalf("commands = %v, want the compact command", commands)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("commands call did not complete")

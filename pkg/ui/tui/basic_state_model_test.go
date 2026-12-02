@@ -18,7 +18,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
-	"github.com/yookoala/golemmus/pkg/projector"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -173,7 +172,11 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	model.Agent = client
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	wantCommands := append(append([]agent.CommandInfo(nil), client.commands...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"}, agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"})
+	wantCommands := append(append([]agent.CommandInfo(nil), client.commands...),
+		agent.CommandInfo{Name: "sessions", Description: "List, resume, view, or delete conversation sessions"},
+		agent.CommandInfo{Name: "settings", Description: "Open the settings popup"},
+		agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"},
+	)
 	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
 	}
@@ -373,6 +376,8 @@ func TestBasicStateModelExecutorsPaletteSelectionOpensPopup(t *testing.T) {
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	model = updated.(BasicStateModel)
@@ -628,32 +633,9 @@ func TestBasicStateModelCtrlPRestoresDraftAfterSmallTerminalHistoryNavigation(t 
 	}
 }
 
-func TestBasicStateModelSessionRestoreReloadsCommandPalette(t *testing.T) {
-	model, _, attachID := newSessionRestoreViewFixture(t)
-	model.Initialized = true
-	model.ViewWidth, model.ViewHeight = 100, 30
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	model = updated.(BasicStateModel)
-	if !model.CommandsLoaded || len(model.InputBox.Commands) == 0 {
-		t.Fatal("initial command list was not loaded before restore")
-	}
-	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
-	model = updated.(BasicStateModel)
-	wantCommands := append(append([]agent.CommandInfo(nil), model.Agent.(interface{ Commands() []agent.CommandInfo }).Commands()...), agent.CommandInfo{Name: "settings", Description: "Open the settings popup"}, agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"})
-	if !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
-		t.Fatalf("restored input box lost command listing: %+v", model.InputBox.Commands)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
-	model = updated.(BasicStateModel)
-	if model.InputBox.PaletteRows() == 0 || !strings.Contains(model.InputBox.View(), "/models") {
-		t.Fatalf("palette did not reopen after restore: rows=%d view=%q", model.InputBox.PaletteRows(), model.InputBox.View())
-	}
-}
-
 func paletteTestCommands() []agent.CommandInfo {
 	return []agent.CommandInfo{
 		{Name: agent.CommandModel, Description: "Show or switch the active model"},
-		{Name: agent.CommandSessions, Description: "List, resume, or delete conversation sessions"},
 		{Name: agent.CommandCompact, Description: "Compact the conversation to free context"},
 		{Name: agent.CommandCompactFlush, Description: "Flush the cached model context size"},
 		{Name: agent.CommandAgents, Description: "Switch the active agent"},
@@ -1026,24 +1008,6 @@ func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing
 		model := NewBasicStateModelFromGlobalState(global)
 		if model.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !model.OutputBox.ReasoningCollapsed {
 			t.Fatalf("reconstructed component settings: enter=%q reasoningCollapsed=%t", model.InputBox.EnterKeyMode, model.OutputBox.ReasoningCollapsed)
-		}
-	})
-
-	t.Run("after session restore", func(t *testing.T) {
-		model, _, attachID := newSessionRestoreViewFixture(t)
-		model.EnterKeyMode = component.EnterKeyModeNewline
-		model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
-		model.ReasoningCollapsed = true
-		model.OutputBox.SetReasoningCollapsed(true)
-		model.Initialized = true
-		model.ViewWidth, model.ViewHeight = 100, 30
-
-		updated, _ := model.Update(agentEventMsg{event: &agent.Event{
-			Kind: agent.EventKindSession, AttachID: attachID,
-		}})
-		model = updated.(BasicStateModel)
-		if model.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !model.OutputBox.ReasoningCollapsed {
-			t.Fatalf("restored component settings: enter=%q reasoningCollapsed=%t", model.InputBox.EnterKeyMode, model.OutputBox.ReasoningCollapsed)
 		}
 	})
 }
@@ -1422,18 +1386,6 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 	}
 	if model.Sidebar.Model != "child-model" || model.Sidebar.Provider != "child-provider" {
 		t.Fatalf("sidebar no longer follows the viewed subagent: model=%q provider=%q", model.Sidebar.Model, model.Sidebar.Provider)
-	}
-
-	restored, _, attachID := newSessionRestoreViewFixture(t)
-	restored.ModelID, restored.ProviderName = "restored-model", "restored-provider"
-	restored.ViewWidth, restored.ViewHeight = 100, 30
-	updated, _ = restored.Update(agentEventMsg{event: &agent.Event{
-		Kind: agent.EventKindSession, AttachID: attachID,
-	}})
-	restored = updated.(BasicStateModel)
-	restored.InputBox.SetSize(100, 10)
-	if got := ansi.Strip(restored.InputBox.View()); !strings.Contains(got, "restored-model · restored-provider") {
-		t.Fatalf("restored prompt lost submission identity: %q", got)
 	}
 }
 
@@ -3109,119 +3061,6 @@ func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
 	}
 }
 
-type sessionsScopeTestClient struct {
-	*testAgentClient
-	scope  string
-	cycles []int
-}
-
-func (client *sessionsScopeTestClient) SessionsScope() string { return client.scope }
-
-func (client *sessionsScopeTestClient) CycleSessionsScope(delta int) string {
-	client.cycles = append(client.cycles, delta)
-	return "cycled-scope"
-}
-
-func runSelectionCycleCommand(t *testing.T, cmd tea.Cmd) {
-	t.Helper()
-	if cmd == nil {
-		t.Fatal("scope cycle returned no command")
-	}
-	result := cmd()
-	batch, ok := result.(tea.BatchMsg)
-	if !ok {
-		t.Fatalf("scope cycle command = %T, expected batched commands", result)
-	}
-	for _, command := range batch {
-		if command != nil {
-			command()
-		}
-	}
-}
-
-func TestSessionsSelectionScopeSelector(t *testing.T) {
-	sessionsSelection := &agent.SelectionRequest{
-		Name: agent.CommandSessions, Interaction: "session_manager", CommandID: "sessions-1",
-		Title:        "Conversation sessions",
-		Options:      []agent.SelectionOption{{ID: "session-a", Label: "2026-11-30 12:00:00", Description: "local session"}},
-		Continuation: json.RawMessage(`{"version":1,"command":"sessions","correlation":"sessions-1","state":"token"}`),
-		Cancellable:  true,
-	}
-
-	client := &sessionsScopeTestClient{testAgentClient: &testAgentClient{}}
-	model := NewBasicStateModel()
-	model.Agent = client
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: sessionsSelection}})
-	model = updated.(BasicStateModel)
-	if !model.ModelSelectorVisible || model.Selection == nil || model.Selection.Interaction != "session_manager" {
-		t.Fatalf("sessions selection did not open the selection view: visible=%t selection=%+v", model.ModelSelectorVisible, model.Selection)
-	}
-
-	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
-	model = updated.(BasicStateModel)
-	if model.ModelSelectorVisible || model.Selection != nil {
-		t.Fatal("scope cycle should cancel the current selection locally")
-	}
-	if len(client.cycles) != 1 || client.cycles[0] != 1 {
-		t.Fatalf("recorded scope cycles = %v; want [+1]", client.cycles)
-	}
-	runSelectionCycleCommand(t, cmd)
-	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command == nil || client.requests[0].Command.Name != agent.CommandSessions || client.requests[0].Command.Result != nil {
-		t.Fatalf("scope cycle did not re-send the sessions command: %#v", client.requests)
-	}
-
-	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: sessionsSelection}})
-	model = updated.(BasicStateModel)
-	if !model.ModelSelectorVisible {
-		t.Fatal("re-emitted selection did not reopen the selection view")
-	}
-	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
-	model = updated.(BasicStateModel)
-	if len(client.cycles) != 2 || client.cycles[1] != -1 {
-		t.Fatalf("recorded scope cycles = %v; want [+1, -1]", client.cycles)
-	}
-	runSelectionCycleCommand(t, cmd)
-	if len(client.requests) != 2 || client.requests[1].Command.Name != agent.CommandSessions {
-		t.Fatalf("reverse scope cycle did not re-send the sessions command: %#v", client.requests)
-	}
-
-	plain := &testAgentClient{}
-	model.Agent = plain
-	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: sessionsSelection}})
-	model = updated.(BasicStateModel)
-	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
-	model = updated.(BasicStateModel)
-	if !model.ModelSelectorVisible || model.Selection == nil || model.Selection.Interaction != "session_manager" {
-		t.Fatal("scope keys without the seam must leave the selection untouched")
-	}
-	if cmd != nil {
-		cmd()
-	}
-	if len(plain.requests) != 0 {
-		t.Fatalf("scope keys without the seam submitted %v; want nothing", plain.requests)
-	}
-
-	plain2 := &testAgentClient{}
-	model.Agent = plain2
-	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSelection, Selection: &agent.SelectionRequest{
-		Name: agent.CommandModel, Interaction: "model_selector", CommandID: "models-1",
-		Title: "Select model", Options: []agent.SelectionOption{{ID: "model-a", Label: "model-a"}},
-		Continuation: json.RawMessage(`{"version":1,"command":"models","correlation":"models-1"}`), Cancellable: true,
-	}}})
-	model = updated.(BasicStateModel)
-	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
-	model = updated.(BasicStateModel)
-	if !model.ModelSelectorVisible || model.Selection == nil || model.Selection.Interaction != "model_selector" {
-		t.Fatal("scope keys must not affect non-session_manager selections")
-	}
-	if cmd != nil {
-		cmd()
-	}
-	if len(plain2.requests) != 0 {
-		t.Fatalf("scope keys on another selection submitted %v; want nothing", plain2.requests)
-	}
-}
-
 func TestBasicStateModelSelectionCancelReturnsTypedResult(t *testing.T) {
 	client := &testAgentClient{}
 	model := NewBasicStateModel()
@@ -3672,208 +3511,6 @@ func TestPromptHistoryMergePreservesConcurrentRecord(t *testing.T) {
 	}
 }
 
-// sessionRestoreTestClient is a fake hub agent client that also commits
-// hub-held restore handoffs (CommitHubRestore, like RemoteAgentClient) so the
-// restore view fixture can drive the hub-mode EventKindSession path.
-type sessionRestoreTestClient struct {
-	*agent.Agent
-	requests      []*agent.Request
-	restoreResult wire.PrepareRestoreResult
-	restoreErr    error
-	commits       []string
-}
-
-func (client *sessionRestoreTestClient) Send(request *agent.Request) error {
-	client.requests = append(client.requests, request)
-	return nil
-}
-
-func (client *sessionRestoreTestClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
-	client.commits = append(client.commits, attachID)
-	if client.restoreErr != nil {
-		return wire.PrepareRestoreResult{}, client.restoreErr
-	}
-	return client.restoreResult, nil
-}
-
-// newSessionRestoreViewFixture builds the restore view fixture on the hub
-// path: the saved target session arrives as a hub-held restore handoff (the
-// fixture's canned PrepareRestoreResult committed through AttachID), exactly
-// the handshake resumeSessionOverHub and the session browser run.
-func newSessionRestoreViewFixture(t *testing.T) (BasicStateModel, *sessionRestoreTestClient, string) {
-	t.Helper()
-	client := &sessionRestoreTestClient{Agent: agent.NewAgent(agent.WithSessionDirectory("/restore-fixture"))}
-	client.InitializeHistory()
-	t.Cleanup(func() { _ = client.Exit() })
-	model := NewBasicStateModel()
-	model.Agent = client
-	targetConversation := component.NewConversationModel()
-	if err := targetConversation.AppendUserMessageForTurn("saved-user", "saved-turn", "saved user prompt", "", ""); err != nil {
-		t.Fatalf("create target transcript: %v", err)
-	}
-	if err := targetConversation.AppendEvent(&agent.Event{TurnID: "saved-turn", Type: agent.EventTypeOperation, Content: "partial answer"}); err != nil {
-		t.Fatalf("seed running answer: %v", err)
-	}
-	normalized, err := transcript.NormalizeInterrupted(targetConversation.Transcript.Snapshot())
-	if err != nil {
-		t.Fatalf("normalize target transcript: %v", err)
-	}
-	client.restoreResult = wire.PrepareRestoreResult{
-		AttachID: "restore-attach",
-		Session:  wire.SessionSummary{ID: "session-target", Title: "Saved target title"},
-		Window: wire.Window{
-			Items:       normalized.Items,
-			Turns:       normalized.Turns,
-			Generations: normalized.Generations,
-		},
-		TotalItems: len(normalized.Items),
-	}
-	return model, client, client.restoreResult.AttachID
-}
-
-func TestSessionRestoreClearsPendingCtrlPPaletteDraft(t *testing.T) {
-	model, _, attachID := newSessionRestoreViewFixture(t)
-	model.SetInput("stale draft")
-	model.paletteSavedDraft = "saved palette draft"
-	model.paletteSaveActive = true
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
-	model = updated.(BasicStateModel)
-	if model.paletteSaveActive || model.paletteSavedDraft != "" {
-		t.Fatalf("session restore retained pending palette draft: active=%t saved=%q", model.paletteSaveActive, model.paletteSavedDraft)
-	}
-	if model.InputBox.Value() != "" || model.PromptDraft != "" {
-		t.Fatalf("session restore did not keep restored draft intact: input=%q prompt=%q", model.InputBox.Value(), model.PromptDraft)
-	}
-}
-
-func TestSessionRestoreAcknowledgesHistoryAndResetsBasicView(t *testing.T) {
-	model, client, attachID := newSessionRestoreViewFixture(t)
-	model.SetInput("stale draft")
-	model.ModelSelectorVisible = true
-	model.Selection = &agent.SelectionRequest{CommandID: "stale selection"}
-	model.Receiving = true
-	model.CancelRequested = true
-	model.ActiveTurnID = "stale turn"
-	model.TurnPhase = agent.TurnPhaseExecutingTool
-	model.TurnDetail = "stale tool"
-	model.LastActivity = time.Now()
-	model.LatestToken = "stale token"
-	model.Sidebar.SetTokenPeek("stale token")
-	model.StopConfirmationUntil = time.Now().Add(time.Hour)
-	model.PromptHistoryIndex = 1
-	model.PromptHistoryDraft = "stale history draft"
-	model.Subagents = []*SubagentTabState{{ID: "stale-child", Conversation: component.NewConversationModel()}}
-	model.ActiveTabID = "stale-child"
-	model.Initialized = true
-	model.ViewWidth = 100
-	model.ViewHeight = 30
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
-	model = updated.(BasicStateModel)
-	if len(client.commits) != 1 || client.commits[0] != attachID {
-		t.Fatalf("restore commits = %v, want exactly one commit of %s", client.commits, attachID)
-	}
-	if model.SessionTitle != "Saved target title" || model.OutputBox.Title != "Saved target title" {
-		t.Fatalf("restored titles = %q/%q, want the committed session title", model.SessionTitle, model.OutputBox.Title)
-	}
-	var sawSaved bool
-	for _, item := range model.Conversation.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindUserMessage && item.Text == "saved user prompt" {
-			sawSaved = true
-		}
-	}
-	if !sawSaved {
-		t.Fatalf("restored conversation = %#v, want the committed baseline", model.Conversation.Transcript.Snapshot().Items)
-	}
-	if model.OutputBox.Conversation != model.Conversation || model.TurnState != (TurnState{}) || model.LatestToken != "" || len(model.Subagents) != 0 || model.ActiveTabID != "" || model.PromptDraft != "" || model.InputBox.Value() != "" || model.ModelSelectorVisible || model.Selection != nil || !model.StopConfirmationUntil.IsZero() || model.PromptHistoryIndex != -1 || model.PromptHistoryDraft != "" || model.Focus != FocusInputBox {
-		t.Fatalf("restore did not install and reset the basic view: %+v", model.GlobalState)
-	}
-	if strings.Count(model.OutputBox.Content, "[Session interrupted]") != 1 {
-		t.Fatalf("normalized transcript was not installed exactly once: %q", model.OutputBox.Content)
-	}
-}
-
-func TestSessionRestoreAcknowledgesHistoryAndResetsFullScreenView(t *testing.T) {
-	model, client, attachID := newSessionRestoreViewFixture(t)
-	model.EnterKeyMode = component.EnterKeyModeNewline
-	model.ReasoningCollapsed = true
-	model.OutputBox.SetReasoningCollapsed(true)
-	model.Initialized = true
-	model.ViewWidth = 100
-	model.ViewHeight = 30
-	model.PromptDraft = "stale draft"
-	model.Receiving = true
-	model.CancelRequested = true
-	model.ActiveTurnID = "stale turn"
-	model.LatestToken = "stale token"
-	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-	full.HelpVisible = true
-	full.peekActive = true
-	full.peekFrame = 1
-	full.peekColorIndex = 2
-	updated, _ := full.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}})
-	full = updated.(FullScreenOutputStateModel)
-	if len(client.commits) != 1 || client.commits[0] != attachID || full.OutputBox.Title != "Saved target title" || full.OutputBox.Conversation != full.Conversation {
-		t.Fatalf("full-screen view did not install acquired aggregate: commits=%v title=%q", client.commits, full.OutputBox.Title)
-	}
-	if full.TurnState != (TurnState{}) || full.LatestToken != "" || full.PromptDraft != "" || full.HelpVisible || full.peekActive || full.peekFrame != 0 || full.peekColorIndex != 0 {
-		t.Fatalf("full-screen restore retained transient state: %+v", full)
-	}
-	if !full.ReasoningCollapsed || !full.OutputBox.ReasoningCollapsed || full.EnterKeyMode != component.EnterKeyModeNewline {
-		t.Fatalf("full-screen restore lost preferences: global reasoning=%t output reasoning=%t enter=%q", full.ReasoningCollapsed, full.OutputBox.ReasoningCollapsed, full.EnterKeyMode)
-	}
-	returned := full.returnToBasic(nil)
-	if returned.InputBox.Value() != "" || returned.ModelSelectorVisible || returned.Selection != nil || returned.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !returned.OutputBox.ReasoningCollapsed {
-		t.Fatal("returning to basic view revived transient restore state")
-	}
-	if strings.Count(full.OutputBox.Content, "[Session interrupted]") != 1 {
-		t.Fatalf("full-screen transcript normalization count changed: %q", full.OutputBox.Content)
-	}
-}
-
-func TestSessionRestoreViewFailuresPreserveCurrentAggregate(t *testing.T) {
-	for _, fullScreen := range []bool{false, true} {
-		name := "basic/commit_failure"
-		if fullScreen {
-			name = "full_screen/commit_failure"
-		}
-		t.Run(name, func(t *testing.T) {
-			model, client, attachID := newSessionRestoreViewFixture(t)
-			original, err := client.EncodeHistory()
-			if err != nil {
-				t.Fatalf("encode original history: %v", err)
-			}
-			conversation := model.Conversation
-			model.PromptDraft = "preserve draft"
-			model.ActiveTurnID = "preserve turn"
-			model.LatestToken = "preserve token"
-			// The hub-side equivalent of the old lease/renewal/save failure
-			// boundaries: the restore commit RPC itself fails. The viewed
-			// aggregate must stay exactly as it was.
-			client.restoreErr = errors.New("restore commit rejected")
-			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}}
-			var global GlobalState
-			if fullScreen {
-				full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-				updated, _ := full.Update(message)
-				global = updated.(FullScreenOutputStateModel).GlobalState
-			} else {
-				updated, _ := model.Update(message)
-				global = updated.(BasicStateModel).GlobalState
-			}
-			current, err := client.EncodeHistory()
-			if err != nil || string(current) != string(original) || global.Conversation != conversation || global.PromptDraft != "preserve draft" || global.ActiveTurnID != "preserve turn" || global.LatestToken != "preserve token" {
-				t.Fatalf("failed adoption changed current aggregate: %+v, history %s, %v", global, current, err)
-			}
-			if global.SessionError != "Conversation session restore failed" {
-				t.Fatalf("failed adoption was not visible: %q", global.SessionError)
-			}
-			if global.SessionTitle != "" {
-				t.Fatalf("failed adoption installed a session title: %q", global.SessionTitle)
-			}
-		})
-	}
-}
-
 func executeSessionRestoreTestCommand(command tea.Cmd) {
 	if command == nil {
 		return
@@ -3882,53 +3519,6 @@ func executeSessionRestoreTestCommand(command tea.Cmd) {
 		for _, nested := range batch {
 			executeSessionRestoreTestCommand(nested)
 		}
-	}
-}
-
-func TestSessionRestoreDispatchesStartupPromptOnceAfterCompletion(t *testing.T) {
-	for _, fullScreen := range []bool{false, true} {
-		name := "basic"
-		if fullScreen {
-			name = "full_screen"
-		}
-		t.Run(name, func(t *testing.T) {
-			model, client, attachID := newSessionRestoreViewFixture(t)
-			model.ensureRuntime().restorePending = true
-			model.InitialMessage = "new startup prompt"
-			commands := model.GlobalState.InitCommands()
-			startup := commands[len(commands)-1]()
-			updated, pendingCommand := model.Update(startup)
-			model = updated.(BasicStateModel)
-			if pendingCommand != nil || len(client.requests) != 0 {
-				t.Fatal("startup prompt dispatched before restore completed")
-			}
-			events := make(chan *agent.Event, 1)
-			events <- nil
-			message := agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: attachID}, events: events}
-			var installed tea.Model
-			var dispatch tea.Cmd
-			if fullScreen {
-				full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-				installed, dispatch = full.Update(message)
-			} else {
-				installed, dispatch = model.Update(message)
-			}
-			executeSessionRestoreTestCommand(dispatch)
-			if len(client.requests) != 1 || client.requests[0].Content != "new startup prompt" {
-				t.Fatalf("restore dispatched wrong work: %+v", client.requests)
-			}
-			installed, duplicate := installed.Update(startup)
-			if duplicate != nil {
-				t.Fatal("duplicate startup message dispatched work")
-			}
-			installed, _ = installed.Update(message)
-			if len(client.requests) != 1 {
-				t.Fatal("replayed restore dispatched the startup prompt again")
-			}
-			if len(client.commits) != 1 {
-				t.Fatalf("replayed restore committed the handoff again: %v", client.commits)
-			}
-		})
 	}
 }
 
@@ -3988,73 +3578,6 @@ func (client *hubRestoreTestClient) CommitHubRestore(attachID string) (wire.Prep
 	return client.result, nil
 }
 
-// TestGlobalStateHubRestoreBranch pins the hub-mode EventKindSession path:
-// a frame without a runtime handoff but with an attach id is committed
-// through the client and the returned baseline replaces the conversation.
-func TestGlobalStateHubRestoreBranch(t *testing.T) {
-	baseline := projector.New()
-	if err := baseline.AppendUserMessageForTurn("user:turn-hub", "turn-hub", "restored via hub", "test-model", "test"); err != nil {
-		t.Fatalf("seed baseline: %v", err)
-	}
-	baselineSnapshot := baseline.Snapshot()
-	client := &hubRestoreTestClient{
-		testAgentClient: &testAgentClient{},
-		result: wire.PrepareRestoreResult{
-			AttachID: "attach-hub",
-			Session:  wire.SessionSummary{ID: "session-hub", Title: "Restored thread"},
-			Window: wire.Window{
-				Items:       baselineSnapshot.Items,
-				Turns:       baselineSnapshot.Turns,
-				Generations: baselineSnapshot.Generations,
-			},
-			TotalItems: len(baselineSnapshot.Items),
-		},
-	}
-	model := newBasicStateModelWithConversation(nil, nil, "")
-	model.Agent = client
-	events := make(chan *agent.Event, 8)
-	updated, _ := model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession, AttachID: "attach-hub"}, events: events})
-	current, ok := updated.(BasicStateModel)
-	if !ok {
-		t.Fatalf("updated model = %T, want BasicStateModel", updated)
-	}
-	if client.commit != "attach-hub" {
-		t.Fatalf("commit attach = %q, want attach-hub", client.commit)
-	}
-	if current.Conversation == nil {
-		t.Fatal("hub restore did not swap in the restored conversation")
-	}
-	var sawRestored bool
-	for _, item := range current.Conversation.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindUserMessage && item.Text == "restored via hub" {
-			sawRestored = true
-		}
-	}
-	if !sawRestored {
-		t.Fatalf("restored conversation = %#v, want the baseline user message", current.Conversation.Transcript.Snapshot().Items)
-	}
-	if current.SessionTitle != "Restored thread" {
-		t.Fatalf("session title = %q, want Restored thread", current.SessionTitle)
-	}
-
-	// A frame with no attach id carries no session work: the legacy local
-	// handoff branch left with the coordinator.
-	plain := &hubRestoreTestClient{testAgentClient: &testAgentClient{}}
-	fallback := newBasicStateModelWithConversation(nil, nil, "")
-	fallback.Agent = plain
-	updated, _ = fallback.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindSession}, events: events})
-	fallbackCurrent, ok := updated.(BasicStateModel)
-	if !ok {
-		t.Fatalf("fallback model = %T, want BasicStateModel", updated)
-	}
-	if fallbackCurrent.SessionError != "" {
-		t.Fatalf("fallback SessionError = %q, want no error for a handoff-less session frame", fallbackCurrent.SessionError)
-	}
-	if plain.commit != "" {
-		t.Fatalf("fallback unexpectedly committed attach %q", plain.commit)
-	}
-}
-
 // browserFlowTestClient is the hub client surface the session browser drives:
 // a closed foreign-directory row attachable through the restore handshake,
 // with a baseline window and one older transcript page behind it.
@@ -4064,7 +3587,11 @@ type browserFlowTestClient struct {
 	watchedFor   string
 	commits      []string
 	detachCalls  []string
+	deleteCalls  []string
+	deleteErr    error
+	deletedIDs   map[string]bool
 	viewRoleSeen bool
+	sessionDir   string
 }
 
 func (c *browserFlowTestClient) Send(*agent.Request) error { return nil }
@@ -4076,7 +3603,12 @@ func (c *browserFlowTestClient) Subscribe() (<-chan *agent.Event, func()) {
 
 func (c *browserFlowTestClient) Terminate() {}
 
-func (c *browserFlowTestClient) SessionsScope() string { return "/work/a" }
+func (c *browserFlowTestClient) SessionDirectory() string {
+	if c.sessionDir != "" {
+		return c.sessionDir
+	}
+	return "/work/a"
+}
 
 func (c *browserFlowTestClient) SessionsDirectories() ([]string, error) {
 	return []string{"/work/a", "/work/b"}, nil
@@ -4092,15 +3624,37 @@ func browserFlowRow(id, directory, title, state string, live bool) component.Ses
 func (c *browserFlowTestClient) SessionsList(directory string) ([]component.SessionBrowserRow, error) {
 	home := browserFlowRow("row-a", "/work/a", "home row", "live", true)
 	foreign := browserFlowRow("foreign-row", "/work/b", "foreign row", "closed", false)
+	filter := func(rows ...component.SessionBrowserRow) []component.SessionBrowserRow {
+		out := make([]component.SessionBrowserRow, 0, len(rows))
+		for _, row := range rows {
+			if c.deletedIDs[row.ID] {
+				continue
+			}
+			out = append(out, row)
+		}
+		return out
+	}
 	switch directory {
 	case "", "*":
-		return []component.SessionBrowserRow{home, foreign}, nil
+		return filter(home, foreign), nil
 	case "/work/a":
-		return []component.SessionBrowserRow{home}, nil
+		return filter(home), nil
 	case "/work/b":
-		return []component.SessionBrowserRow{foreign}, nil
+		return filter(foreign), nil
 	}
 	return nil, nil
+}
+
+func (c *browserFlowTestClient) DeleteSession(sessionID string) error {
+	c.deleteCalls = append(c.deleteCalls, sessionID)
+	if c.deleteErr != nil {
+		return c.deleteErr
+	}
+	if c.deletedIDs == nil {
+		c.deletedIDs = make(map[string]bool)
+	}
+	c.deletedIDs[sessionID] = true
+	return nil
 }
 
 func (c *browserFlowTestClient) AttachSession(sessionID string) (wire.SessionsAttachResult, error) {
@@ -4320,141 +3874,80 @@ func conversationItemIDs(conversation *component.ConversationModel) []string {
 	return ids
 }
 
-// foreignResumeCommandEvent is the attach_foreign hand-off a hub-built agent
-// emits when a /sessions selection resumes a foreign-directory row.
-func foreignResumeCommandEvent(sessionID string) *agent.Event {
-	return &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
-		RequestID: "foreign-resume-request", Name: agent.CommandSessions,
-		Status: agent.CommandStatusAccepted, Code: "attach_foreign", Message: sessionID,
-	}}
-}
+func TestSessionsCommandOpensBrowserAndDeletesClosedRow(t *testing.T) {
+	client := &browserFlowTestClient{sessionDir: "/work/b"}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
 
-// TestForeignResumeCommandEventDrivesHubAttach pins the TUI half of the
-// foreign-resume routing: the attach_foreign command event drives the existing
-// hub attach flow (sessions_attach through the same seam the browser uses),
-// and the completed attach binds the viewed conversation to the foreign
-// session exactly like a browser attach.
-func TestForeignResumeCommandEventDrivesHubAttach(t *testing.T) {
-	client := &viewerSeedTestClient{browserFlowTestClient: &browserFlowTestClient{}}
-	model := NewBasicStateModel()
-	model.Agent = client
-	model.CommandsLoaded = true
-	model.ViewWidth, model.ViewHeight = 120, 40
+	// /switch is no longer a local browser command.
+	updated, _ := m.Update(component.InputSubmitMsg{Value: "/switch"})
+	m = updated.(BasicStateModel)
+	if m.SessionBrowserVisible {
+		t.Fatal("/switch should no longer open the session browser")
+	}
 
-	updated, cmd := model.Update(agentEventMsg{event: foreignResumeCommandEvent("foreign-row")})
-	model = updated.(BasicStateModel)
-	if cmd == nil {
-		t.Fatal("the attach_foreign hand-off emitted no attach command")
+	// /sessions opens the hub-backed session browser in the current directory scope.
+	updated, cmd := m.Update(component.InputSubmitMsg{Value: "/sessions"})
+	m = updated.(BasicStateModel)
+	if !m.SessionBrowserVisible {
+		t.Fatal("/sessions did not open the session browser")
 	}
-	produced := cmd()
-	resMsg, isAttach := produced.(sessionBrowserAttachResultMsg)
-	if !isAttach {
-		t.Fatalf("the attach command produced %T, want the browser-attach result message", produced)
+	m = feedBrowserListing(t, m, cmd)
+	if len(m.SessionBrowser.Rows) != 1 || m.SessionBrowser.Rows[0].ID != "foreign-row" {
+		t.Fatalf("current-scope rows = %+v, want only foreign-row in /work/b", m.SessionBrowser.Rows)
 	}
-	if resMsg.Attach.SessionID != "foreign-row" || len(client.attachCalls) != 1 || client.attachCalls[0] != "foreign-row" {
-		t.Fatalf("attach produced %+v after calls %v, want exactly one sessions_attach for foreign-row", resMsg.Attach, client.attachCalls)
-	}
-	applied, followUp := model.Update(resMsg)
-	model, isModel := applied.(BasicStateModel)
-	if !isModel {
-		t.Fatalf("the attach result produced %T, want BasicStateModel", applied)
-	}
-	_ = followUp
-	if model.tailPaging == nil || model.tailPaging.sessionID != "foreign-row" {
-		t.Fatalf("tail paging = %+v, want the view bound to the foreign session", model.tailPaging)
-	}
-	if model.SessionRole == "" || model.SessionState != "live" {
-		t.Fatalf("session role/state = %q/%q, want the completed controller attach", model.SessionRole, model.SessionState)
-	}
-}
 
-// busyAttachTestClient answers sessions_attach with the hub's typed
-// session_busy refusal.
-type busyAttachTestClient struct {
-	*browserFlowTestClient
-}
+	// Press d then y to confirm deletion -> calls DeleteSession and refreshes the list.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = updated.(BasicStateModel)
+	if m.SessionBrowser.ConfirmDelete == nil || m.SessionBrowser.ConfirmDelete.ID != "foreign-row" {
+		t.Fatalf("ConfirmDelete = %+v, want foreign-row", m.SessionBrowser.ConfirmDelete)
+	}
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	m = updated.(BasicStateModel)
+	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserDeleteMsg -> delete RPC cmd
+	m, cmd = runBrowserModelCmd(t, m, cmd) // sessionBrowserDeleteResultMsg -> refresh cmd
+	m = feedBrowserListing(t, m, cmd)
+	if len(client.deleteCalls) != 1 || client.deleteCalls[0] != "foreign-row" {
+		t.Fatalf("delete calls = %v, want [foreign-row]", client.deleteCalls)
+	}
+	if len(m.SessionBrowser.Rows) != 0 {
+		t.Fatalf("rows after delete refresh = %+v, want empty", m.SessionBrowser.Rows)
+	}
 
-func (c *busyAttachTestClient) AttachSession(sessionID string) (wire.SessionsAttachResult, error) {
-	c.attachCalls = append(c.attachCalls, sessionID)
-	return wire.SessionsAttachResult{}, errors.New("sessions_attach: session_busy: another connection controls this session")
-}
-
-// TestForeignResumeBusySurfacesCommandNoticeKeepsSelection pins the busy half
-// on the client: a second controller on the target turns the attach into a
-// session_busy command notice in the conversation, the view stays on the
-// original session, and the /sessions selection state survives.
-func TestForeignResumeBusySurfacesCommandNoticeKeepsSelection(t *testing.T) {
-	client := &busyAttachTestClient{browserFlowTestClient: &browserFlowTestClient{}}
-	model := NewBasicStateModel()
-	model.Agent = client
-	model.CommandsLoaded = true
-	model.ViewWidth, model.ViewHeight = 120, 40
-	model.Selection = &agent.SelectionRequest{Name: agent.CommandSessions, CommandID: "pending-selection"}
-
-	updated, cmd := model.Update(agentEventMsg{event: foreignResumeCommandEvent("foreign-row")})
-	model = updated.(BasicStateModel)
-	if cmd == nil {
-		t.Fatal("the attach_foreign hand-off emitted no attach command")
-	}
-	noticeMsg, isEvent := cmd().(agentEventMsg)
-	if !isEvent {
-		t.Fatalf("the busy attach produced %T, want a command-notice event message", cmd())
-	}
-	applied, _ := model.Update(noticeMsg)
-	model, isModel := applied.(BasicStateModel)
-	if !isModel {
-		t.Fatalf("the notice produced %T, want BasicStateModel", applied)
-	}
-	var sawBusy bool
-	if model.Conversation != nil {
-		for _, item := range model.Conversation.Snapshot().Items {
-			if strings.Contains(item.Text, "session_busy") {
-				sawBusy = true
-			}
-		}
-	}
-	if !sawBusy {
-		t.Fatalf("conversation items = %v, want a session_busy command notice", conversationItemIDs(model.Conversation))
-	}
-	if model.tailPaging != nil {
-		t.Fatalf("tail paging = %+v, want the viewed session untouched after a busy attach", model.tailPaging)
-	}
-	if model.Selection == nil || model.Selection.CommandID != "pending-selection" {
-		t.Fatalf("selection = %+v, want the /sessions selection state intact", model.Selection)
+	// Delete error surfaces in m.SessionBrowser.Status without closing the browser.
+	client.deleteErr = errors.New("session_busy: cannot delete")
+	m.SessionBrowser.Rows = []component.SessionBrowserRow{browserFlowRow("err-row", "/work/b", "err row", "closed", false)}
+	m.SessionBrowser.Selected = 0
+	updated, cmd = m.Update(component.SessionBrowserDeleteMsg{Row: m.SessionBrowser.Rows[0]})
+	m = updated.(BasicStateModel)
+	m, _ = runBrowserModelCmd(t, m, cmd)
+	if !strings.Contains(m.SessionBrowser.Status, "delete failed") || !strings.Contains(m.SessionBrowser.Status, "session_busy") {
+		t.Fatalf("status after delete failure = %q, want delete failed with session_busy", m.SessionBrowser.Status)
 	}
 }
 
-// TestForeignResumeRejectedCommandStaysPlainNotice pins that the interception
-// only reacts to attach_foreign: the old rejection (what sim and local agents
-// still produce) flows through as a plain command notice and never drives an
-// attach.
-func TestForeignResumeRejectedCommandStaysPlainNotice(t *testing.T) {
-	client := &viewerSeedTestClient{browserFlowTestClient: &browserFlowTestClient{}}
-	model := NewBasicStateModel()
-	model.Agent = client
-	model.CommandsLoaded = true
+func TestViewerOpensSessionsBrowserWithCurrentDirectoryScope(t *testing.T) {
+	client := &browserFlowTestClient{sessionDir: "/work/a"}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.SessionRole = "viewer"
+	m.SessionDirectory = "/work/a"
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
 
-	rejected := &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
-		RequestID: "rejected-resume", Name: agent.CommandSessions,
-		Status: agent.CommandStatusRejected, Code: "session_unavailable", Message: "selected session belongs to another directory",
-	}}
-	updated, _ := model.Update(agentEventMsg{event: rejected})
-	model = updated.(BasicStateModel)
-	if len(client.attachCalls) != 0 {
-		t.Fatalf("attach calls = %v, want no hub attach driven by the old rejection", client.attachCalls)
+	updated, cmd := m.Update(component.InputSubmitMsg{Value: "/sessions"})
+	m = updated.(BasicStateModel)
+	if !m.SessionBrowserVisible {
+		t.Fatal("viewer /sessions did not open the session browser")
 	}
-	if model.tailPaging != nil {
-		t.Fatalf("tail paging = %+v, want the view untouched", model.tailPaging)
+	if m.SessionBrowser.CurrentDirectory != "/work/a" {
+		t.Fatalf("viewer browser CurrentDirectory = %q, want /work/a", m.SessionBrowser.CurrentDirectory)
 	}
-	var sawRejection bool
-	if model.Conversation != nil {
-		for _, item := range model.Conversation.Snapshot().Items {
-			if strings.Contains(item.Text, "belongs to another directory") {
-				sawRejection = true
-			}
-		}
-	}
-	if !sawRejection {
-		t.Fatalf("conversation items = %v, want the rejection notice", conversationItemIDs(model.Conversation))
+	m = feedBrowserListing(t, m, cmd)
+	if len(m.SessionBrowser.Rows) != 1 || m.SessionBrowser.Rows[0].ID != "row-a" {
+		t.Fatalf("viewer current-scope rows = %+v, want [row-a]", m.SessionBrowser.Rows)
 	}
 }

@@ -36,13 +36,6 @@ func hubManagedAgent(client AgentClient) bool {
 	return ok
 }
 
-// sessionsScopeClient is the optional capability for switching the hub-side
-// sessions listing between directory views, asserted against m.Agent.
-type sessionsScopeClient interface {
-	SessionsScope() string
-	CycleSessionsScope(delta int) string
-}
-
 type BasicStateModel struct {
 	GlobalState
 	Focus                  BasicStateFocus
@@ -72,7 +65,7 @@ type BasicStateModel struct {
 const stopConfirmationWindow = 2 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
-const tuiSwitchCommand = agent.CommandName("switch")
+const tuiSessionsCommand = agent.CommandName("sessions")
 
 type BasicStateFocus int
 
@@ -450,6 +443,9 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 	}
 	m := newBasicStateModelWithConversation(nil, conversation, "")
 	m.GlobalState.Data = seam
+	if dirProvider, ok := client.(interface{ SessionDirectory() string }); ok {
+		m.SessionDirectory = dirProvider.SessionDirectory()
+	}
 	m.setInitialSessionTitle(initialTitle)
 	m.OutputBox.Title = m.SessionTitle
 	m.Agent = client
@@ -523,7 +519,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return updated, cmd
 	}
 	if submit, ok := msg.(component.InputSubmitMsg); ok &&
-		strings.TrimSpace(submit.Value) == "/"+string(tuiSwitchCommand) {
+		strings.TrimSpace(submit.Value) == "/"+string(tuiSessionsCommand) {
 		m.InputBox.SetValue("")
 		m.PromptDraft = ""
 		m.resetPromptHistoryNavigation()
@@ -569,10 +565,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.attachBrowserRow(msg.Row, false)
 	case component.SessionBrowserViewMsg:
 		return m.attachBrowserRow(msg.Row, true)
+	case component.SessionBrowserDeleteMsg:
+		return m.deleteBrowserRow(msg.Row)
 	case component.SessionBrowserRowsMsg, component.SessionBrowserStatusMsg, component.SessionBrowserBusyMsg:
 		return m.routeSessionBrowserMsg(msg)
 	case sessionBrowserAttachResultMsg:
 		return m.completeBrowserAttach(msg)
+	case sessionBrowserDeleteResultMsg:
+		return m.completeBrowserDelete(msg)
 	case subagentSeedMsg:
 		return m.applySubagentSeed(msg)
 	case transcriptPageMsg:
@@ -597,9 +597,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.syncSessionTitle()
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
-		if sessionUpdate.RestoreAttachID != "" {
-			m.applySessionRestore(&sessionUpdate)
-		}
 		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
 			m.bindActiveConversation(true)
@@ -664,19 +661,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
-		action := ""
-		switch m.Selection.Interaction {
-		case "session_manager":
-			action = "resume"
-		case "confirm_delete":
-			action = "confirm_delete"
-		}
-		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID, Action: action})
-	case component.ModelSelectorDeleteMsg:
-		if !m.ModelSelectorVisible || m.Selection == nil || m.Selection.Interaction != "session_manager" {
-			return m, nil
-		}
-		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID, Action: "request_delete"})
+		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID})
 	case component.ModelSelectorCanceledMsg:
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
@@ -764,18 +749,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Quit
 		}
-		if m.ModelSelectorVisible && m.Selection != nil && m.Selection.Interaction == "session_manager" {
-			switch msg.String() {
-			case "[":
-				return m.cycleSessionsScope(-1)
-			case "]":
-				return m.cycleSessionsScope(1)
-			}
-		}
 		if !m.ModelSelectorVisible && m.tailPaging != nil {
-			// In-conversation transcript_tail paging; the model selector's
-			// session_manager scope cycle above keeps precedence, and a
-			// session without paging keeps plain typing.
+			// In-conversation transcript_tail paging; a session without
+			// paging keeps plain typing.
 			switch msg.String() {
 			case "[":
 				return m.pageTranscript(-1)
@@ -901,38 +877,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
-}
-
-func (m *BasicStateModel) applySessionRestore(effect *SessionUpdate) {
-	if m.executorFlow != nil {
-		m.executorFlow.cancel()
-		if m.executorFlow.connection != nil {
-			_ = m.executorFlow.connection.Close()
-		}
-		m.executorFlow = nil
-	}
-	m.GlobalState.completeSessionRestore(effect, func() {
-		m.InputBox = component.NewInputBoxModel()
-		m.syncAgentCommands()
-		m.InputBox.SetEnterKeyMode(m.EnterKeyMode)
-		m.syncPromptIdentity()
-		m.OutputBox = component.NewOutputBoxModelWithConversation(effect.RestoredConversation)
-		m.OutputBox.Title = m.SessionTitle
-		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
-		m.Sidebar = component.NewSidebarModel()
-		m.ModelSelector = component.NewModelSelectorModel(nil)
-		m.ExecutorsPopup = component.NewExecutorsPopupModel(nil, m.ExecutorID, nil)
-		m.ModelSelectorVisible = false
-		m.ExecutorsPopupVisible = false
-		m.Selection = nil
-		m.StopConfirmationUntil = time.Time{}
-		m.Focus = FocusInputBox
-		m.PromptHistoryIndex = -1
-		m.PromptHistoryDraft = ""
-		m.paletteSaveActive = false
-		m.paletteSavedDraft = ""
-		m.resize(m.ViewWidth, m.ViewHeight)
-	})
 }
 
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {
@@ -1175,28 +1119,6 @@ func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Mod
 	return model, tea.Batch(focusCmd, sendAgentRequest(model.Agent, request))
 }
 
-// cycleSessionsScope cancels the current sessions selection locally, cycles
-// the hub-side directory view scope, and re-sends the sessions command
-// through the regular command path so a fresh selection with the new scope
-// arrives. Agents without the sessionsScopeClient capability ignore the keys.
-func (m BasicStateModel) cycleSessionsScope(delta int) (tea.Model, tea.Cmd) {
-	scopeClient, ok := m.Agent.(sessionsScopeClient)
-	if !ok {
-		return m, nil
-	}
-	scopeClient.CycleSessionsScope(delta)
-	m.Selection = nil
-	m.ModelSelectorVisible = false
-	updated, focusCmd := m.restoreInputFocus()
-	model := updated.(BasicStateModel)
-	request := &agent.Request{
-		Kind:    agent.RequestKindCommand,
-		ID:      uuid.NewString(),
-		Command: &agent.UserCommand{Name: agent.CommandSessions},
-	}
-	return model, tea.Batch(focusCmd, sendAgentRequest(model.Agent, request))
-}
-
 func (m *BasicStateModel) navigatePromptHistory(direction string) {
 	if direction == "up" {
 		if len(m.PromptHistory) == 0 {
@@ -1292,6 +1214,7 @@ func (m *BasicStateModel) syncAgentCommands() {
 		commands = append(commands, lister.Commands()...)
 	}
 	commands = append(commands,
+		agent.CommandInfo{Name: tuiSessionsCommand, Description: "List, resume, view, or delete conversation sessions"},
 		agent.CommandInfo{Name: tuiSettingsCommand, Description: "Open the settings popup"},
 		agent.CommandInfo{Name: tuiExecutorsCommand, Description: "Switch or setup the tool execution environment"},
 	)

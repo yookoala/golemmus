@@ -801,7 +801,7 @@ func TestInputBoxCommandPaletteHighlightPersistsAndClamps(t *testing.T) {
 func testPaletteCommands() []agent.CommandInfo {
 	return []agent.CommandInfo{
 		{Name: agent.CommandModel, Description: "Show or switch the active model"},
-		{Name: agent.CommandSessions, Description: "List, resume, or delete conversation sessions"},
+		{Name: agent.CommandName("sessions"), Description: "List, resume, or delete conversation sessions"},
 		{Name: agent.CommandCompact, Description: "Compact the conversation to free context"},
 		{Name: agent.CommandCompactFlush, Description: "Flush the cached model context size"},
 		{Name: agent.CommandAgents, Description: "Switch the active agent"},

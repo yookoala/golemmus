@@ -488,7 +488,7 @@ func openSmokePTY(t *testing.T) (*os.File, string) {
 
 // TestPhase4TUIBrowserSmokePTY runs the real TUI binary over a real PTY
 // against the smoke hub: the prompt bar opens the session browser with
-// /switch (the browser header lands on screen), ctrl+g closes it, and Ctrl-C
+// /sessions (the browser header lands on screen), ctrl+g closes it, and Ctrl-C
 // exits cleanly with the shared hub child left serving. Skips when no PTY
 // exists.
 func TestPhase4TUIBrowserSmokePTY(t *testing.T) {
@@ -556,8 +556,8 @@ func TestPhase4TUIBrowserSmokePTY(t *testing.T) {
 
 	// Let the TUI paint its startup frame, then drive the browser keys.
 	time.Sleep(2 * time.Second)
-	if _, err := master.Write([]byte("/switch\r")); err != nil {
-		t.Fatalf("write /switch to PTY: %v", err)
+	if _, err := master.Write([]byte("/sessions\r")); err != nil {
+		t.Fatalf("write /sessions to PTY: %v", err)
 	}
 	var output string
 	select {

@@ -48,11 +48,6 @@ func (rt *Runtime) projectSubagentEventLocked(event *agent.Event) {
 		if event.Command == nil {
 			return
 		}
-		// Same transcript rule as the main conversation: restore_pending and
-		// restore_failed are client-interpreted codes, never transcript items.
-		if event.Command.Code == "restore_pending" || event.Command.Code == "restore_failed" {
-			return
-		}
 		target.AppendCommandNotice(event)
 		return
 	}

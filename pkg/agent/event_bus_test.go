@@ -70,7 +70,7 @@ func TestEventSeqMonotonicAndShared(t *testing.T) {
 	// Published events share one pointer — and therefore one Seq — across
 	// all subscribers, and sequences strictly increase per bus.
 	a.emitEvent(&Event{Kind: EventKindTurn, TurnID: "turn-1", Content: "emit"})
-	a.events.EmitCommand(&Request{ID: "req-1", Command: &UserCommand{Name: CommandSessions}}, CommandStatusAccepted, "", "listed")
+	a.events.EmitCommand(&Request{ID: "req-1", Command: &UserCommand{Name: CommandCompact}}, CommandStatusAccepted, "", "listed")
 	a.emitStandaloneEvent(&Event{Kind: EventKindAgentState, AgentState: &AgentState{Name: "default"}})
 	wantPublished := []EventKind{EventKindTurn, EventKindCommand, EventKindAgentState}
 	for _, want := range wantPublished {
@@ -97,7 +97,7 @@ func TestEventSeqMonotonicAndShared(t *testing.T) {
 		record:        &subagentRecord{},
 	}
 	forwarder.Emit(&Event{Content: "forwarded turn work"})
-	forwarder.EmitStandalone(&Event{Kind: EventKindCommand, Type: EventTypeOperation, Command: &CommandEvent{RequestID: "req-2", Name: CommandSessions, Status: CommandStatusSucceeded}})
+	forwarder.EmitStandalone(&Event{Kind: EventKindCommand, Type: EventTypeOperation, Command: &CommandEvent{RequestID: "req-2", Name: CommandCompact, Status: CommandStatusSucceeded}})
 
 	wantForwarded := []EventKind{EventKindTurn, EventKindCommand}
 	for _, want := range wantForwarded {

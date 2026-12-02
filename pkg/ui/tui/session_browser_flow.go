@@ -18,21 +18,20 @@ const tuiTailLimit = 500
 
 // hubSessionClient is the hub capability surface the session browser and the
 // view swap drive. *RemoteAgentClient satisfies it; local and sim clients do
-// not, and /switch stays informational then.
+// not, and /sessions stays informational then.
 type hubSessionClient interface {
 	AttachSession(sessionID string) (wire.SessionsAttachResult, error)
 	ViewSession(sessionID string) (wire.SessionsAttachResult, error)
 	DetachSession(sessionID string) error
+	DeleteSession(sessionID string) error
 	WatchSession(attach wire.SessionsAttachResult) error
 	CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error)
 	TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error)
 	SessionsList(directory string) ([]component.SessionBrowserRow, error)
 	SessionsDirectories() ([]string, error)
-	SessionsScope() string
 }
 
-// hubSessionClient resolves the browsing capability from m.Agent, the same
-// optional-assertion pattern sessionsScopeClient uses.
+// hubSessionClient resolves the browsing capability from m.Agent.
 func (m *BasicStateModel) hubSessionClient() (hubSessionClient, bool) {
 	client, ok := m.Agent.(hubSessionClient)
 	return client, ok
@@ -41,7 +40,10 @@ func (m *BasicStateModel) hubSessionClient() (hubSessionClient, bool) {
 // browserListing adapts the browser's scopes to hub listing directories: the
 // current scope lists the directory of the session this connection views, and
 // the all scope asks the hub for everything (an empty directory argument).
-type browserListing struct{ client hubSessionClient }
+type browserListing struct {
+	client           hubSessionClient
+	currentDirectory string
+}
 
 func (l browserListing) SessionsList(scope string) ([]component.SessionBrowserRow, error) {
 	directory := scope
@@ -49,7 +51,7 @@ func (l browserListing) SessionsList(scope string) ([]component.SessionBrowserRo
 	case component.SessionBrowserScopeAll:
 		directory = ""
 	case component.SessionBrowserScopeCurrent:
-		directory = l.client.SessionsScope()
+		directory = l.currentDirectory
 	}
 	return l.client.SessionsList(directory)
 }
@@ -96,6 +98,12 @@ type sessionBrowserAttachResultMsg struct {
 	ErrIsBusy bool
 }
 
+// sessionBrowserDeleteResultMsg is one browser delete outcome.
+type sessionBrowserDeleteResultMsg struct {
+	Row component.SessionBrowserRow
+	Err error
+}
+
 // transcriptPageMsg is one older transcript page fetched by `[`.
 type transcriptPageMsg struct {
 	SessionID string
@@ -116,10 +124,15 @@ type tailPagingState struct {
 // openSessionBrowser opens the session browser popup over the current view.
 func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	listing := component.SessionBrowserClient(noHubListing{})
-	current := ""
+	current := m.SessionDirectory
+	if current == "" {
+		if provider, ok := m.Agent.(interface{ SessionDirectory() string }); ok {
+			current = provider.SessionDirectory()
+			m.SessionDirectory = current
+		}
+	}
 	if client, ok := m.hubSessionClient(); ok {
-		listing = browserListing{client: client}
-		current = client.SessionsScope()
+		listing = browserListing{client: client, currentDirectory: current}
 	}
 	m.SessionBrowser = component.NewSessionBrowserModel(listing, current)
 	m.SessionBrowser.Width = min(68, max(24, m.ViewWidth))
@@ -243,52 +256,31 @@ func runHubAttach(client hubSessionClient, row component.SessionBrowserRow, view
 	return msg
 }
 
-// foreignResumeAttachCmd drives the existing hub attach flow for one
-// attach_foreign hand-off from the agent's /sessions command (pkg/agent
-// WithForeignResumeAttach): the controller claim runs the same RPC sequence a
-// browser attach uses; a busy or failed attach lands as a rejected sessions
-// command notice so the open selection stays retryable; a completed attach
-// lands as the browser-attach result the view swap consumes.
-func (g *GlobalState) foreignResumeAttachCmd(sessionID string) tea.Cmd {
-	if sessionID == "" {
-		return nil
-	}
-	client, ok := g.Agent.(hubSessionClient)
+// deleteBrowserRow dispatches deletion of one confirmed closed session row.
+func (m *BasicStateModel) deleteBrowserRow(row component.SessionBrowserRow) (BasicStateModel, tea.Cmd) {
+	client, ok := m.hubSessionClient()
 	if !ok {
-		return func() tea.Msg {
-			return foreignResumeNotice(sessionID, errors.New("foreign session resume needs a hub connection"))
-		}
+		m.SessionBrowser.Status = "session delete needs a hub connection"
+		return *m, nil
 	}
-	if g.Receiving {
-		return func() tea.Msg {
-			return foreignResumeNotice(sessionID, errors.New("finish or terminate the current turn first"))
-		}
-	}
-	return func() tea.Msg {
-		msg := runHubAttach(client, component.SessionBrowserRow{ID: sessionID}, false)
-		if msg.Err != nil {
-			return foreignResumeNotice(sessionID, msg.Err)
-		}
-		return msg
+	return *m, func() tea.Msg {
+		return sessionBrowserDeleteResultMsg{Row: row, Err: client.DeleteSession(row.ID)}
 	}
 }
 
-// foreignResumeNotice renders one failed foreign resume as a rejected
-// sessions command event through the regular command-notice path; the busy
-// refusal keeps the hub's session_busy reason in its message.
-func foreignResumeNotice(sessionID string, err error) agentEventMsg {
-	code := "attach_failed"
-	if strings.Contains(err.Error(), "session_busy") {
-		code = "session_busy"
+// completeBrowserDelete refreshes the open browser list after a successful
+// delete or surfaces the error in the browser status line.
+func (m *BasicStateModel) completeBrowserDelete(msg sessionBrowserDeleteResultMsg) (BasicStateModel, tea.Cmd) {
+	if !m.SessionBrowserVisible {
+		return *m, nil
 	}
-	return agentEventMsg{event: &agent.Event{
-		Kind: agent.EventKindCommand,
-		Command: &agent.CommandEvent{
-			RequestID: "foreign-resume", Name: agent.CommandSessions,
-			Status: agent.CommandStatusRejected, Code: code,
-			Message: fmt.Sprintf("resume session %s: %v", sessionID, err),
-		},
-	}}
+	if msg.Err != nil {
+		m.SessionBrowser.Status = fmt.Sprintf("delete failed: %v", msg.Err)
+		return *m, nil
+	}
+	m.SessionBrowser.Status = "session deleted"
+	m.SessionBrowser.Loading = true
+	return *m, m.SessionBrowser.Init()
 }
 
 // completeBrowserAttach applies a successful attach as a view swap: the
@@ -320,6 +312,11 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	}
 	if title != "" {
 		m.SessionTitle = title
+	}
+	if msg.Attach.Session != nil && msg.Attach.Session.Directory != "" {
+		m.SessionDirectory = msg.Attach.Session.Directory
+	} else if msg.Row.Directory != "" {
+		m.SessionDirectory = msg.Row.Directory
 	}
 	m.SessionRole = msg.Attach.Role
 	m.SessionState = "live"

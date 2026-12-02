@@ -624,9 +624,6 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	if hubRuntime.Directory != dirA {
 		t.Fatalf("runtime A directory = %q, want %q", hubRuntime.Directory, dirA)
 	}
-	if scope := hubRuntime.Agent.SessionsScope(); scope != dirA {
-		t.Fatalf("runtime A sessions scope = %q, want the manager directory %q", scope, dirA)
-	}
 	if workDir := hubRuntime.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirA {
 		t.Fatalf("runtime A executor workdir = %q, want %q", workDir, dirA)
 	}
@@ -640,9 +637,6 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	}
 	if runtimeB.Directory != dirB {
 		t.Fatalf("runtime B directory = %q, want %q", runtimeB.Directory, dirB)
-	}
-	if scope := runtimeB.Agent.SessionsScope(); scope != dirB {
-		t.Fatalf("runtime B sessions scope = %q, want the row directory %q", scope, dirB)
 	}
 	if workDir := runtimeB.Agent.ActiveExecutor().Identity().WorkDir; workDir != dirB {
 		t.Fatalf("runtime B executor workdir = %q, want the row directory %q", workDir, dirB)

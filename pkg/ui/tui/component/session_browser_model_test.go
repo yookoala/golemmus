@@ -188,6 +188,65 @@ func TestSessionBrowserFlow(t *testing.T) {
 	}
 }
 
+func TestSessionBrowserDeleteConfirmation(t *testing.T) {
+	dirA := "/work/a"
+	liveRow := browserRow("session-live", dirA, "live work", "live", true)
+	closedRow := browserRow("session-closed", dirA, "old work", "closed", false)
+	client := &browserTestClient{
+		rows: map[string][]SessionBrowserRow{
+			SessionBrowserScopeCurrent: {liveRow, closedRow},
+		},
+		directories: []string{dirA},
+	}
+	m := NewSessionBrowserModel(client, dirA)
+	m, _ = m.Update(runBrowserCmd(t, m.Init()))
+
+	// Pressing d on a live row refuses to delete and does not enter confirmation.
+	selectBrowserRow(t, &m, liveRow.ID)
+	var cmd tea.Cmd
+	m, cmd = sendBrowserKey(t, m, "d")
+	if cmd != nil {
+		t.Fatalf("deleting a live row emitted a command: %v", cmd)
+	}
+	if m.ConfirmDelete != nil {
+		t.Fatalf("live row entered ConfirmDelete: %+v", m.ConfirmDelete)
+	}
+	if !strings.Contains(m.Status, "cannot delete a live session") {
+		t.Fatalf("live delete status = %q, want refusal message", m.Status)
+	}
+
+	// Pressing d on a closed row opens inline confirmation; n/esc cancels.
+	selectBrowserRow(t, &m, closedRow.ID)
+	m, cmd = sendBrowserKey(t, m, "d")
+	if cmd != nil {
+		t.Fatalf("opening delete confirmation emitted a command: %v", cmd)
+	}
+	if m.ConfirmDelete == nil || m.ConfirmDelete.ID != closedRow.ID {
+		t.Fatalf("ConfirmDelete = %+v, want %s", m.ConfirmDelete, closedRow.ID)
+	}
+	if !strings.Contains(m.View(), "confirm") {
+		t.Fatalf("confirmation prompt missing from view:\n%s", m.View())
+	}
+	m, cmd = sendBrowserKey(t, m, "n")
+	if cmd != nil || m.ConfirmDelete != nil || m.Status != "" {
+		t.Fatalf("canceling delete left state: cmd=%v confirm=%+v status=%q", cmd, m.ConfirmDelete, m.Status)
+	}
+
+	// Confirming with y emits SessionBrowserDeleteMsg for that row.
+	m, _ = sendBrowserKey(t, m, "backspace")
+	if m.ConfirmDelete == nil || m.ConfirmDelete.ID != closedRow.ID {
+		t.Fatalf("backspace did not open ConfirmDelete: %+v", m.ConfirmDelete)
+	}
+	m, cmd = sendBrowserKey(t, m, "y")
+	deleteMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserDeleteMsg)
+	if !ok || deleteMsg.Row.ID != closedRow.ID {
+		t.Fatalf("confirm delete msg = %#v, want SessionBrowserDeleteMsg for %s", deleteMsg, closedRow.ID)
+	}
+	if m.ConfirmDelete != nil {
+		t.Fatalf("ConfirmDelete was not cleared after confirmation: %+v", m.ConfirmDelete)
+	}
+}
+
 // TestSessionBrowserStaleListingIgnored pins that a listing that comes back for
 // a scope the browser has since left behind does not replace the current rows.
 func TestSessionBrowserStaleListingIgnored(t *testing.T) {

@@ -73,9 +73,11 @@ type GlobalState struct {
 	// SessionRole reports the hub role ("controller" or "viewer") this
 	// connection holds on the session it currently views; SessionState is
 	// the lifecycle state ("live", "detached", …) the hub's session_state
-	// notification most recently reported for it.
-	SessionRole  string
-	SessionState string
+	// notification most recently reported for it; SessionDirectory is the
+	// working directory of the currently attached conversation session.
+	SessionRole      string
+	SessionState     string
+	SessionDirectory string
 
 	// tailPaging carries the `[`/`]` transcript_tail paging state of the
 	// session currently viewed (nil until an attach or restore seeds it).
