@@ -869,11 +869,11 @@ func (s *supervisor) expireGrace(runtime *Runtime) {
 	if runtime.Agent != nil {
 		runtime.Agent.Terminate()
 	}
-	// Notify while the closing runtime is still the hub's registered default:
-	// the connections following it see the close before defaultRuntime() can
-	// hand them a rebuilt instance.
-	s.notifySessionState(runtime, sessionID, "", string(RuntimeStateClosed))
+	// Close first, then notify: a connection that reacts to the closed
+	// session_state (resume, foreign attach) must find the row's final save
+	// done and its lease released, never refused busy mid-close.
 	s.closeRuntimeNow(runtime)
+	s.notifySessionState(runtime, sessionID, "", string(RuntimeStateClosed))
 }
 
 // drainInFlightTurn waits out the runtime's in-flight main turn, bounded by
@@ -895,11 +895,18 @@ func (s *supervisor) drainInFlightTurn(runtime *Runtime) {
 	}
 }
 
-// closeRuntimeNow drops one runtime from the registry and shuts it down:
-// final save and lease release, then Agent.Exit() for its whole subagent tree.
+// closeRuntimeNow shuts one runtime down and drops it from the registry:
+// final save and lease release, then Agent.Exit() for its whole subagent
+// tree, then the registry prune — so any observation of the runtime as gone
+// implies its lease is already released.
 func (s *supervisor) closeRuntimeNow(runtime *Runtime) {
 	if runtime == nil {
 		return
+	}
+	failure := runtime.close()
+	failure = errors.Join(failure, runtime.exitAgent())
+	if failure != nil && s.hub != nil {
+		s.hub.recordPersistenceError(failure)
 	}
 	s.mu.Lock()
 	if s.primary == runtime {
@@ -927,11 +934,6 @@ func (s *supervisor) closeRuntimeNow(runtime *Runtime) {
 		}
 	}
 	s.mu.Unlock()
-	failure := runtime.close()
-	failure = errors.Join(failure, runtime.exitAgent())
-	if failure != nil && s.hub != nil {
-		s.hub.recordPersistenceError(failure)
-	}
 }
 
 // attachedConnCount counts the live connections currently attached to one

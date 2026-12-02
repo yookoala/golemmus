@@ -444,15 +444,14 @@ func (rt *Runtime) notifySessionStatus(status wire.SessionStatus) {
 }
 
 // close shuts this runtime down: pending handoffs rejected, heartbeat
-// cancelled, final coordinator save and lease release, recorder detached. It
+// cancelled, final coordinator save and lease release, recorder detached. The
+// closed state is published only after that final save and lease release
+// completed: a client that reacts to the close (resume, foreign attach) must
+// find the row's lease already free, never busy in the final-save window. It
 // returns the persistence outcome.
 func (rt *Runtime) close() error {
 	var failure error
 	rt.closeOnce.Do(func() {
-		rt.setState(RuntimeStateClosed)
-		if rt.hub != nil {
-			rt.hub.sup.unindexRuntime(rt)
-		}
 		for _, attachID := range rt.pendingRestoreIDs() {
 			rt.rejectRestore(attachID, errors.New("hub closed"))
 		}
@@ -463,6 +462,10 @@ func (rt *Runtime) close() error {
 		rt.coordinatorMu.Unlock()
 		if coordinator != nil {
 			failure = coordinator.Close()
+		}
+		rt.setState(RuntimeStateClosed)
+		if rt.hub != nil {
+			rt.hub.sup.unindexRuntime(rt)
 		}
 		if rt.recorderCancel != nil {
 			rt.recorderCancel()
