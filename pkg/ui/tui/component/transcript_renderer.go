@@ -26,20 +26,20 @@ type transcriptRenderCache struct {
 }
 
 type transcriptRenderCacheKey struct {
-	kind      transcript.Kind
-	state     transcript.State
-	stateful  bool
-	text      string
-	runner    string
-	model     string
-	provider  string
-	tool      bool
-	callID    string
-	name      string
-	arguments string
-	intent    string
-	result    string
-	error     string
+	kind             transcript.Kind
+	state            transcript.State
+	stateful         bool
+	text             string
+	runner           string
+	model            string
+	provider         string
+	tool             bool
+	callID           string
+	name             string
+	arguments        string
+	intent           string
+	result           string
+	error            string
 	width            int
 	selected         bool
 	expanded         bool
