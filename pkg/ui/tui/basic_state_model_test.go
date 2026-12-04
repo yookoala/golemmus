@@ -2813,8 +2813,72 @@ func TestBasicStateModelRoutesModelCommandToAgent(t *testing.T) {
 	if len(client.requests) != 1 || client.requests[0].Kind != agent.RequestKindCommand || client.requests[0].Command.Name != agent.CommandModel {
 		t.Fatalf("/models was not routed as an agent command: %#v", client.requests)
 	}
-	if model.ModelSelectorVisible || model.InputBox.Value() != "" || model.OutputBox.Content != "" {
+	if model.ModelSelectorVisible || model.InputBox.Value() != "" {
 		t.Fatal("TUI should wait for an agent selection event without showing local model data")
+	}
+	items := model.OutputBox.Transcript.Snapshot().Items
+	if len(items) != 1 || items[0].Kind != transcript.KindNotice || !items[0].Stateful || items[0].State != transcript.StateRunning || !strings.Contains(items[0].Text, "Fetching models") {
+		t.Fatalf("expected only a running fetching-models notice, got %#v", items)
+	}
+}
+
+func TestBasicStateModelModelFetchNoticeResolvesOnModelEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		event    *agent.Event
+		wantText string
+		want     transcript.State
+	}{
+		{
+			name:     "selection popup opens",
+			event:    &agent.Event{Kind: agent.EventKindSelection, Selection: &agent.SelectionRequest{Name: agent.CommandModel, CommandID: "request-1", Title: "Select model", Options: []agent.SelectionOption{{ID: "opaque-option", Label: "model-a", Description: "Provider A"}}}},
+			wantText: "Models ready",
+			want:     transcript.StateSucceeded,
+		},
+		{
+			name:     "discovery fails",
+			event:    &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusFailed, Code: "no_models", Message: "no models are available"}},
+			wantText: "no models are available",
+			want:     transcript.StateFailed,
+		},
+		{
+			name:     "selection canceled",
+			event:    &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"}},
+			wantText: "Model selection canceled",
+			want:     transcript.StateCanceled,
+		},
+		{
+			name:     "direct switch starts",
+			event:    &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"}},
+			wantText: "model change started",
+			want:     transcript.StateSucceeded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &testAgentClient{}
+			model := NewBasicStateModel()
+			model.Agent = client
+			updated, _ := model.Update(component.InputSubmitMsg{Value: "/models"})
+			model = updated.(BasicStateModel)
+
+			updated, _ = model.Update(agentEventMsg{event: tc.event})
+			model = updated.(BasicStateModel)
+
+			items := model.OutputBox.Transcript.Snapshot().Items
+			var notice *transcript.Item
+			for i := range items {
+				if items[i].Kind == transcript.KindNotice && items[i].Stateful {
+					notice = &items[i]
+					break
+				}
+			}
+			if notice == nil {
+				t.Fatal("no stateful fetching-models notice was started")
+			}
+			if notice.State != tc.want || notice.Text != tc.wantText {
+				t.Fatalf("notice = state %q text %q, want %q / %q", notice.State, notice.Text, tc.want, tc.wantText)
+			}
+		})
 	}
 }
 

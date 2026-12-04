@@ -13,6 +13,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -252,6 +253,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.ensureConversation()
 			if msg.command {
 				g.Conversation.AppendError(msg.err)
+				g.finishModelFetchNotice(msg.err.Error(), transcript.StateFailed)
 			} else {
 				if msg.turnID == g.ActiveTurnID {
 					g.Receiving = false
@@ -363,6 +365,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		if msg.event.Kind == agent.EventKindSelection && msg.event.Selection != nil {
 			selection := *msg.event.Selection
+			if selection.Name == agent.CommandModel {
+				g.finishModelFetchNotice("Models ready", transcript.StateSucceeded)
+			}
 			effect.Selection = &selection
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
@@ -499,11 +504,19 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 		if clearPromptDraft {
 			g.PromptDraft = ""
 		}
-		return promptSubmission{
+		submission := promptSubmission{
 			Command:          sendAgentRequest(g.Agent, &agent.Request{Kind: agent.RequestKindCommand, ID: uuid.NewString(), Command: parsed.Command}),
 			ClearPromptDraft: clearPromptDraft,
 			Attempted:        true,
 		}
+		if parsed.Command.Name == agent.CommandModel {
+			// Model discovery can take a moment; show a transient status line
+			// instead of leaving the transcript silent until the selection
+			// popup arrives.
+			g.startModelFetchNotice()
+			submission.Refresh = true
+		}
+		return submission
 	}
 	if g.Receiving || g.isSandboxInitiating() {
 		return promptSubmission{}
@@ -666,8 +679,18 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 	switch command.Status {
 	case agent.CommandStatusRejected, agent.CommandStatusFailed:
 		g.ensureConversation()
+		if command.Name == agent.CommandModel {
+			g.finishModelFetchNotice(modelFetchNoticeText(command.Message), transcript.StateFailed)
+		}
 		g.Conversation.AppendError(errors.New(command.Message))
 	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
+		if command.Name == agent.CommandModel {
+			if command.Status == agent.CommandStatusCanceled {
+				g.finishModelFetchNotice("Model selection canceled", transcript.StateCanceled)
+			} else if command.Message != "" {
+				g.finishModelFetchNotice(modelFetchNoticeText(command.Message), transcript.StateSucceeded)
+			}
+		}
 		if command.Message != "" {
 			g.ensureConversation()
 			if err := g.Conversation.AppendEvent(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message, End: !g.Receiving}); err != nil {
@@ -675,6 +698,36 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 			}
 		}
 	}
+}
+
+// startModelFetchNotice opens the stateful transcript line shown while the
+// agent resolves models for /models. A second /models while one is pending
+// reuses the open notice.
+func (g *GlobalState) startModelFetchNotice() {
+	if g.modelFetchNoticeID != "" {
+		return
+	}
+	g.ensureConversation()
+	g.modelFetchNoticeID = g.Conversation.StartStatefulNotice("Fetching models...")
+}
+
+// finishModelFetchNotice closes the pending model-fetch notice with a final
+// text and state, and forgets it.
+func (g *GlobalState) finishModelFetchNotice(text string, state transcript.State) {
+	if g.modelFetchNoticeID == "" {
+		return
+	}
+	g.Conversation.UpdateStatefulNotice(g.modelFetchNoticeID, text, state)
+	g.modelFetchNoticeID = ""
+}
+
+// modelFetchNoticeText falls back to a generic message when the agent reported
+// an empty one.
+func modelFetchNoticeText(message string) string {
+	if message == "" {
+		return "Model request failed"
+	}
+	return message
 }
 
 func (g *GlobalState) mergePromptHistory(prompts []db.PromptHistory) {

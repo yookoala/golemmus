@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
@@ -23,6 +24,9 @@ type modelRegistry struct {
 	activeModel       string
 	contextSizeMu     sync.Mutex
 	contextSizeCache  map[string]cachedContextSize
+	modelsMu          sync.Mutex
+	modelsCache       []ModelInfo
+	modelsRefreshing  bool
 }
 
 type cachedContextSize struct {
@@ -169,7 +173,22 @@ func (r *modelRegistry) SnapshotActiveRoute() (*provider.ProviderConfig, string,
 
 // --- candidates ---
 
-// ListAllModels queries all active providers and groups models into a single list
+// modelDiscoveryTimeout bounds how long a model discovery waits for provider
+// listings that have not answered yet. Providers still silent at the deadline
+// contribute their configured fallback model (if any) instead of blocking the
+// whole discovery. It is a package-level variable so tests can shrink it.
+var modelDiscoveryTimeout = 2 * time.Second
+
+// providerFetchResult carries one provider's contribution to a discovery.
+type providerFetchResult struct {
+	providerKey string
+	models      []ModelInfo
+}
+
+// ListAllModels queries all active providers concurrently and groups their
+// models into a single sorted list. Providers that have not answered within
+// modelDiscoveryTimeout fall back to their configured main model rather than
+// stalling the discovery.
 func (r *modelRegistry) ListAllModels() []ModelInfo {
 	r.ioLock.RLock()
 	appConfig := r.appConfig
@@ -181,38 +200,60 @@ func (r *modelRegistry) ListAllModels() []ModelInfo {
 		return nil
 	}
 
+	keys := make([]string, 0, len(appConfig.Providers))
+	for key := range appConfig.Providers {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	fetched := make(chan providerFetchResult, len(keys))
+	for _, key := range keys {
+		provConf := appConfig.Providers[key]
+		go func() {
+			fetched <- providerFetchResult{
+				providerKey: key,
+				models:      r.fetchProviderModels(key, provConf, activeProviderKey, activeModel),
+			}
+		}()
+	}
+
+	deadline := time.NewTimer(modelDiscoveryTimeout)
+	defer deadline.Stop()
+	answered := make(map[string]bool, len(keys))
 	var results []ModelInfo
+collect:
+	for range keys {
+		select {
+		case result := <-fetched:
+			answered[result.providerKey] = true
+			results = append(results, result.models...)
+		case <-deadline.C:
+			break collect
+		}
+	}
+	// Harvest anything that landed alongside the timeout so late arrivals
+	// already in the channel buffer are not lost.
+drain:
+	for {
+		select {
+		case result := <-fetched:
+			answered[result.providerKey] = true
+			results = append(results, result.models...)
+		default:
+			break drain
+		}
+	}
 
-	// Loop over providers to get models
-	for key, provConf := range appConfig.Providers {
-		// If models are hardcoded:
-		if len(provConf.Models) > 0 {
-			for _, m := range provConf.Models {
-				results = append(results, ModelInfo{
-					ID:           m,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == m,
-				})
+	if len(answered) < len(keys) {
+		var missing []string
+		for _, key := range keys {
+			if !answered[key] {
+				missing = append(missing, key)
 			}
-		} else {
-			// Query the actual models array via Provider Index
-			if provType, exists := provider.Index.Get(provConf.Type); exists {
-				fetchedModels, err := provType.GetModelIds(&provConf)
-				if err == nil && len(fetchedModels) > 0 {
-					for _, m := range fetchedModels {
-						results = append(results, ModelInfo{
-							ID:           m,
-							ProviderKey:  key,
-							ProviderName: provConf.Name,
-							IsActive:     activeProviderKey == key && activeModel == m,
-						})
-					}
-					continue // move onto next provider
-				}
-			}
-
-			// Fallback: Defaulting to the configured main model for this provider if fetching fails
+		}
+		slog.Warn("model discovery timed out for providers", "timeout", modelDiscoveryTimeout, "providers", missing)
+		for _, key := range missing {
+			provConf := appConfig.Providers[key]
 			if provConf.Model != "" {
 				results = append(results, ModelInfo{
 					ID:           provConf.Model,
@@ -252,6 +293,100 @@ func (r *modelRegistry) ListAllModels() []ModelInfo {
 	})
 
 	return results
+}
+
+// fetchProviderModels gathers one provider's contribution to a discovery:
+// hardcoded model entries win, a live listing is preferred otherwise, and the
+// configured main model is the last-resort fallback.
+func (r *modelRegistry) fetchProviderModels(key string, provConf provider.ProviderConfig, activeProviderKey, activeModel string) []ModelInfo {
+	if len(provConf.Models) > 0 {
+		models := make([]ModelInfo, 0, len(provConf.Models))
+		for _, m := range provConf.Models {
+			models = append(models, ModelInfo{
+				ID:           m,
+				ProviderKey:  key,
+				ProviderName: provConf.Name,
+				IsActive:     activeProviderKey == key && activeModel == m,
+			})
+		}
+		return models
+	}
+	if provType, exists := provider.Index.Get(provConf.Type); exists {
+		if fetchedModels, err := provType.GetModelIds(&provConf); err == nil && len(fetchedModels) > 0 {
+			models := make([]ModelInfo, 0, len(fetchedModels))
+			for _, m := range fetchedModels {
+				models = append(models, ModelInfo{
+					ID:           m,
+					ProviderKey:  key,
+					ProviderName: provConf.Name,
+					IsActive:     activeProviderKey == key && activeModel == m,
+				})
+			}
+			return models
+		}
+	}
+	if provConf.Model != "" {
+		return []ModelInfo{{
+			ID:           provConf.Model,
+			ProviderKey:  key,
+			ProviderName: provConf.Name,
+			IsActive:     activeProviderKey == key && activeModel == provConf.Model,
+		}}
+	}
+	return nil
+}
+
+// RefreshModels runs a full discovery and publishes the result as the
+// registry's model cache, returning the discovered list.
+func (r *modelRegistry) RefreshModels() []ModelInfo {
+	models := r.ListAllModels()
+	r.modelsMu.Lock()
+	r.modelsCache = models
+	r.modelsMu.Unlock()
+	return models
+}
+
+// WarmModelsCache starts a background model refresh when none is already in
+// flight. The hub calls it when a session agent is created so the first
+// /models can serve a cached list immediately.
+func (r *modelRegistry) WarmModelsCache() {
+	r.modelsMu.Lock()
+	if r.modelsRefreshing {
+		r.modelsMu.Unlock()
+		return
+	}
+	r.modelsRefreshing = true
+	r.modelsMu.Unlock()
+	go func() {
+		defer func() {
+			r.modelsMu.Lock()
+			r.modelsRefreshing = false
+			r.modelsMu.Unlock()
+		}()
+		r.RefreshModels()
+	}()
+}
+
+// CachedModels returns the published model cache, re-marking the current
+// active model so a switch after publication is reflected without waiting for
+// a new discovery. It returns nil when nothing was published yet.
+func (r *modelRegistry) CachedModels() []ModelInfo {
+	r.modelsMu.Lock()
+	cached := r.modelsCache
+	r.modelsMu.Unlock()
+	if cached == nil {
+		return nil
+	}
+	r.ioLock.RLock()
+	activeProviderKey := r.activeProviderKey
+	activeModel := r.activeModel
+	r.ioLock.RUnlock()
+	models := make([]ModelInfo, len(cached))
+	for i, model := range cached {
+		model.IsActive = activeProviderKey == model.ProviderKey && activeModel == model.ID
+		models[i] = model
+	}
+	return models
 }
 
 // --- active route ---

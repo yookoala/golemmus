@@ -368,6 +368,24 @@ func (a *Agent) ListAllModels() []ModelInfo {
 	return a.modelRegistry.ListAllModels()
 }
 
+// CachedModels returns the published model cache, or nil when no discovery has
+// been published yet.
+func (a *Agent) CachedModels() []ModelInfo {
+	return a.modelRegistry.CachedModels()
+}
+
+// RefreshModels runs a full model discovery, publishes the result as the
+// registry's model cache, and returns the discovered list.
+func (a *Agent) RefreshModels() []ModelInfo {
+	return a.modelRegistry.RefreshModels()
+}
+
+// WarmModelsCache starts a background model refresh when none is already in
+// flight, so a later /models can serve a cached list immediately.
+func (a *Agent) WarmModelsCache() {
+	a.modelRegistry.WarmModelsCache()
+}
+
 // RestoreLastModel loads the most recent model selected by the user.
 // Uses DB history if available, ignores error if the DB fails to read.
 func (a *Agent) RestoreLastModel() {

@@ -363,6 +363,9 @@ func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agen
 	}
 	a := agent.NewAgent(options...)
 	a.RestoreLastModel()
+	// Warm the model cache in the background so the first /models can serve a
+	// cached list immediately while providers are queried for fresh data.
+	a.WarmModelsCache()
 	if params.AgentProfile != "" {
 		profile, err := s.agentProfile(directory, params.AgentProfile)
 		if err != nil {
