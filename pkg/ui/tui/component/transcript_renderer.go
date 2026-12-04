@@ -22,7 +22,22 @@ type RenderedTranscript struct {
 }
 
 type transcriptRenderCache struct {
-	items map[transcript.ItemID]transcriptRenderCacheEntry
+	items  map[transcript.ItemID]transcriptRenderCacheEntry
+	groups map[string]transcriptGroupRenderCacheEntry
+}
+
+type transcriptGroupRenderCacheEntry struct {
+	key        string
+	wrapped    string
+	rowCount   int
+	headerRows int
+	childSpans []groupChildSpan
+}
+
+type groupChildSpan struct {
+	itemID string
+	start  int
+	end    int
 }
 
 type transcriptRenderCacheKey struct {
@@ -58,6 +73,7 @@ type transcriptRenderOptions struct {
 	runner               string
 	liveStatus           string
 	showStreamingSpinner bool
+	groupTools           bool
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
@@ -93,7 +109,36 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	if opts.showStreamingSpinner && strings.TrimSpace(opts.liveStatus) == "" {
 		streamingItemID = latestVisibleStreamingItemID(snapshot.Items)
 	}
-	for _, item := range snapshot.Items {
+	var blocks []transcriptRenderBlock
+	if opts.groupTools {
+		blocks = groupTranscriptItems(snapshot.Items)
+	} else {
+		blocks = make([]transcriptRenderBlock, len(snapshot.Items))
+		for i := range snapshot.Items {
+			blocks[i] = transcriptRenderBlock{Item: &snapshot.Items[i]}
+		}
+	}
+	for _, block := range blocks {
+		if block.Group != nil {
+			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner)
+			if visibleItemCount > 0 {
+				content.WriteString("\n\n")
+				row++
+			} else {
+				content.WriteString("\n")
+				row++
+			}
+			start := row
+			content.WriteString(entry.wrapped)
+			row += entry.rowCount
+			itemRows[block.Group.ID] = RowSpan{Start: start, End: start + entry.headerRows}
+			for _, child := range entry.childSpans {
+				itemRows[child.itemID] = RowSpan{Start: start + child.start, End: start + child.end}
+			}
+			visibleItemCount++
+			continue
+		}
+		item := *block.Item
 		itemID := string(item.ID)
 		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
 		selected := itemID == selectedItemID
