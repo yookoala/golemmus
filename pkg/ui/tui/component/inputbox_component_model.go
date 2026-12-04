@@ -2,6 +2,7 @@ package component
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -198,6 +199,65 @@ func (m *InputBoxCompModel) Blur() {
 
 func (m InputBoxCompModel) Value() string {
 	return m.TextArea.Value()
+}
+
+// VisualLineCount returns the number of soft-wrapped visual lines required to
+// display the current draft inside an input box of outerWidth columns.
+func (m InputBoxCompModel) VisualLineCount(outerWidth int) int {
+	if outerWidth <= 0 {
+		outerWidth, _ = m.dimensions()
+	}
+	contentWidth, _, _ := inputHorizontalLayout(outerWidth)
+	total := 0
+	for _, line := range strings.Split(m.Value(), "\n") {
+		total += wrappedInputLineCount(line, contentWidth)
+	}
+	return max(1, total)
+}
+
+func wrappedInputLineCount(line string, width int) int {
+	if width <= 0 {
+		return 1
+	}
+	rows := 1
+	rowWidth := 0
+	rowHasContent := false
+	wordWidth := 0
+	lastCharWidth := 0
+	spaces := 0
+	for _, r := range line {
+		if unicode.IsSpace(r) {
+			spaces++
+		} else {
+			rWidth := ansi.StringWidth(string(r))
+			wordWidth += rWidth
+			lastCharWidth = rWidth
+		}
+		if spaces > 0 {
+			if rowWidth+wordWidth+spaces > width {
+				rows++
+				rowWidth = wordWidth + spaces
+			} else {
+				rowWidth += wordWidth + spaces
+			}
+			rowHasContent = true
+			spaces = 0
+			wordWidth = 0
+			lastCharWidth = 0
+		} else if wordWidth+lastCharWidth > width {
+			if rowHasContent {
+				rows++
+			}
+			rowWidth = wordWidth
+			rowHasContent = true
+			wordWidth = 0
+			lastCharWidth = 0
+		}
+	}
+	if rowWidth+wordWidth+spaces >= width {
+		rows++
+	}
+	return rows
 }
 
 func (m InputBoxCompModel) CursorAtInputStart() bool {

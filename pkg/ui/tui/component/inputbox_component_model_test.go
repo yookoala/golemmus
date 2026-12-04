@@ -807,3 +807,36 @@ func testPaletteCommands() []agent.CommandInfo {
 		{Name: agent.CommandAgents, Description: "Switch the active agent"},
 	}
 }
+
+func TestInputBoxVisualLineCountMatchesSoftWrapping(t *testing.T) {
+	const outerWidth = 25 // contentWidth = 25 - 1 - 4 = 20
+	for _, tc := range []struct {
+		name string
+		text string
+		want int
+	}{
+		{"empty", "", 1},
+		{"short", "hello world", 1},
+		{"just_under_width", strings.Repeat("a", 19), 1},
+		{"exact_width_wraps_cursor", strings.Repeat("a", 20), 2},
+		{"soft_wrapped_words", "one two three four five six seven", 2},
+		{"long_unbreakable_token", strings.Repeat("x", 45), 3},
+		{"wide_cjk_runes", strings.Repeat("界", 11), 2},
+		{"explicit_and_soft_wrap", "first line\n" + strings.Repeat("b", 25), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := NewInputBoxModel(tc.text)
+			model.SetSize(outerWidth, 10)
+			got := model.VisualLineCount(outerWidth)
+			if got != tc.want {
+				t.Fatalf("VisualLineCount(%q) = %d, want %d", tc.text, got, tc.want)
+			}
+			// For single-paragraph drafts, VisualLineCount must match textarea's own wrapped height.
+			if !strings.Contains(tc.text, "\n") {
+				if taHeight := model.TextArea.LineInfo().Height; got != taHeight {
+					t.Fatalf("VisualLineCount(%q) = %d, textarea LineInfo().Height = %d", tc.text, got, taHeight)
+				}
+			}
+		})
+	}
+}

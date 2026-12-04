@@ -3946,3 +3946,46 @@ func TestBasicStateModelCursorBlinkAndTitleSyncDoNotFlickerOutputBottom(t *testi
 		t.Fatalf("last output row after title update = %q, want %q", got, "LAST-STREAM-LINE")
 	}
 }
+
+func TestBasicStateModelInputBoxAutoGrowsOnSoftWrapAndShrinksBack(t *testing.T) {
+	m := NewBasicStateModel("")
+	// Width 60 with sidebar gives a narrow main pane so typing wraps quickly; Height 30 gives cap available/2 = 15.
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	m = updated.(BasicStateModel)
+	initialHeight := m.InputBox.Height
+	if initialHeight != 5 {
+		t.Fatalf("initial InputBox.Height = %d, want 5", initialHeight)
+	}
+
+	// Type a long single-line prompt (no \n / Ctrl+J) that wraps across multiple visual rows.
+	longText := "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau"
+	for _, r := range longText {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		m = updated.(BasicStateModel)
+	}
+	if strings.Contains(m.InputBox.Value(), "\n") {
+		t.Fatalf("unexpected newline in typed draft: %q", m.InputBox.Value())
+	}
+	if m.InputBox.Height <= initialHeight {
+		t.Fatalf("InputBox.Height did not auto-grow on soft-wrap: got %d, initial %d", m.InputBox.Height, initialHeight)
+	}
+	grownHeight := m.InputBox.Height
+
+	// Widening the terminal should shrink the input box as wrapped lines unwrap.
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
+	m = updated.(BasicStateModel)
+	if m.InputBox.Height >= grownHeight {
+		t.Fatalf("InputBox.Height did not shrink after widening terminal: got %d, was %d", m.InputBox.Height, grownHeight)
+	}
+
+	// Narrow back, then delete text via SetInput("") / backspace and verify it shrinks back to initial height.
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	m = updated.(BasicStateModel)
+	for range len(longText) {
+		updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+		m = updated.(BasicStateModel)
+	}
+	if m.InputBox.Height != initialHeight {
+		t.Fatalf("InputBox.Height after deleting wrapped text = %d, want %d", m.InputBox.Height, initialHeight)
+	}
+}

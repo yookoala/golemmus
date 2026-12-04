@@ -868,7 +868,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			available := m.ViewHeight - tabBarHeight
 			if available >= 10 {
 				mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-				draftLines := strings.Count(m.InputBox.Value(), "\n") + 2
+				draftLines := m.InputBox.VisualLineCount(mainWidth) + 1
 				m.InputBox.SetSize(mainWidth, dynamicInputBoxHeight(available, draftLines))
 			}
 		}
@@ -1200,7 +1200,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	inputHeight := 0
 	paletteRows := 0
 	if available >= 10 {
-		draftLines := strings.Count(m.InputBox.Value(), "\n") + 1
+		draftLines := m.InputBox.VisualLineCount(mainWidth)
 		inputHeight = dynamicInputBoxHeight(available, draftLines)
 		paletteRows = min(m.InputBox.PaletteMatchCount(), 5, available-1-inputHeight)
 		if paletteRows < 0 {
