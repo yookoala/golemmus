@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/google/uuid"
@@ -335,8 +336,20 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				tab.LastActivity = msg.event.OccurredAt
 			}
 			switch msg.event.Phase {
+			case agent.TurnPhaseProviderReachable:
+				if !msg.event.OccurredAt.IsZero() {
+					tab.ProviderReachableAt = msg.event.OccurredAt
+				} else {
+					tab.ProviderReachableAt = time.Now()
+				}
+			case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
+			default:
+				tab.ProviderReachableAt = time.Time{}
+			}
+			switch msg.event.Phase {
 			case agent.TurnPhaseCompleted, agent.TurnPhaseFailed, agent.TurnPhaseCanceled:
 				tab.Receiving = false
+				tab.ProviderReachableAt = time.Time{}
 			default:
 				tab.Receiving = true
 			}
@@ -439,9 +452,21 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
 				g.LastActivity = msg.event.OccurredAt
 			}
+			switch msg.event.Phase {
+			case agent.TurnPhaseProviderReachable:
+				if !msg.event.OccurredAt.IsZero() {
+					g.ProviderReachableAt = msg.event.OccurredAt
+				} else {
+					g.ProviderReachableAt = time.Now()
+				}
+			case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
+			default:
+				g.ProviderReachableAt = time.Time{}
+			}
 			if msg.event.End {
 				g.Receiving = false
 				g.CancelRequested = false
+				g.ProviderReachableAt = time.Time{}
 				g.clearSessionErrorIfRecoverable()
 			}
 		}
@@ -541,6 +566,8 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	g.Receiving = true
 	g.CancelRequested = false
 	g.TurnPhase = agent.TurnPhaseConnecting
+	g.LastActivity = time.Now()
+	g.ProviderReachableAt = time.Time{}
 	g.clearSessionErrorIfRecoverable()
 	g.LatestToken = ""
 	if clearPromptDraft {

@@ -300,6 +300,9 @@ type TurnState struct {
 
 	// LastActivity records when the latest meaningful turn activity occurred.
 	LastActivity time.Time
+
+	// ProviderReachableAt records when the latest provider reachability check succeeded.
+	ProviderReachableAt time.Time
 }
 
 // PromptHistoryState stores editor history and its asynchronous load version.

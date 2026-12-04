@@ -921,6 +921,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.SubagentSummary = m.SubagentSummary()
 	m.Sidebar.SetTokenPeek(state.LatestToken)
 	m.Sidebar.Active = state.Receiving || m.GlobalState.isSandboxInitiating()
+	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))
 	if warning := persistenceWarningText(state.SessionError); warning != "" {
 		m.Sidebar.Status = "Save warning"
 		m.Sidebar.APIStatus = warning
@@ -1003,8 +1004,12 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 }
 
 func (m BasicStateModel) viewedGlobalState() GlobalState {
-	state := m.GlobalState
-	if tab := m.ActiveSubagentTab(); tab != nil {
+	return m.GlobalState.viewedState()
+}
+
+func (g GlobalState) viewedState() GlobalState {
+	state := g
+	if tab := g.ActiveSubagentTab(); tab != nil {
 		state.AgentName = tab.Name
 		state.ProviderName = tab.ProviderName
 		state.ModelID = tab.ModelID
@@ -1013,6 +1018,46 @@ func (m BasicStateModel) viewedGlobalState() GlobalState {
 		state.TurnState = tab.TurnState
 	}
 	return state
+}
+
+// outputLiveStatus returns the ephemeral provider-waiting status line shown at
+// the bottom of the output box while waiting on the model provider. Non-waiting
+// phases (including reasoning, text streaming, tool execution, and completed
+// turns) return "" so the temporary widget disappears.
+func outputLiveStatus(state GlobalState, now time.Time) string {
+	if !state.Receiving || state.CancelRequested {
+		return ""
+	}
+	elapsed := time.Duration(0)
+	if !state.LastActivity.IsZero() && now.After(state.LastActivity) {
+		elapsed = now.Sub(state.LastActivity).Round(time.Second)
+	}
+	switch state.TurnPhase {
+	case "", agent.TurnPhaseConnecting, agent.TurnPhaseWaitingForModel:
+		if elapsed >= 5*time.Second {
+			return "Waiting for provider..." + elapsed.String()
+		}
+		return "Waiting for provider..."
+	case agent.TurnPhaseNoRecentActivity:
+		if elapsed > 0 {
+			return "Waiting for provider..." + elapsed.String()
+		}
+		if state.TurnDetail != "" {
+			return "Waiting for provider..." + state.TurnDetail
+		}
+		return "Waiting for provider..."
+	case agent.TurnPhaseCheckingProvider:
+		return "Waiting for provider (checking reachability)..."
+	case agent.TurnPhaseProviderReachable:
+		if !state.ProviderReachableAt.IsZero() {
+			return fmt.Sprintf("Waiting for provider (reachable at %s)...", state.ProviderReachableAt.Local().Format("15:04"))
+		}
+		return "Waiting for provider (reachable)..."
+	case agent.TurnPhaseProviderUnavailable:
+		return "Waiting for provider (unavailable)..."
+	default:
+		return ""
+	}
 }
 
 func (m *BasicStateModel) syncViewedTab(now time.Time) {

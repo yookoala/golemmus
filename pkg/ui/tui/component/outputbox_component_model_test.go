@@ -375,12 +375,63 @@ func TestOutputBoxRendersOnlyPhaseMilestones(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseNoRecentActivity, Detail: "12s"})
 	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseCheckingProvider})
+	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseProviderReachable})
 	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseProviderUnavailable, Detail: "connection refused"})
 	model.AppendEvent(&agent.Event{Phase: agent.TurnPhaseStreamingText, Content: "token"})
-	for _, expected := range []string{"No activity for 12s", "Checking provider reachability", "Provider unavailable: connection refused", "token"} {
+	for _, unexpected := range []string{"No activity for 12s", "Checking provider reachability", "Provider reachable"} {
+		if strings.Contains(model.Content, unexpected) {
+			t.Errorf("transient waiting notice %q should not be persisted in output: %q", unexpected, model.Content)
+		}
+	}
+	for _, expected := range []string{"Provider unavailable: connection refused", "token"} {
 		if !strings.Contains(model.Content, expected) {
 			t.Errorf("output missing %q: %q", expected, model.Content)
 		}
+	}
+}
+
+func TestOutputBoxLiveStatusMorphsAnimatesAndDisappearsWithoutMutatingTranscript(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(60, 10)
+	model.AppendUserMessage("hello", "gpt-4", "openai")
+	itemsBefore := len(model.Transcript.Snapshot().Items)
+	rowsBefore := len(model.ItemRows)
+
+	model.SetLiveStatus("Waiting for provider...")
+	if got := len(model.Transcript.Snapshot().Items); got != itemsBefore {
+		t.Fatalf("transcript items = %d, want %d", got, itemsBefore)
+	}
+	if got := len(model.ItemRows); got != rowsBefore {
+		t.Fatalf("ItemRows count = %d, want %d", got, rowsBefore)
+	}
+	firstFrame := strings.TrimSpace(ansi.Strip(model.toolSpinner.View()))
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, firstFrame+" Waiting for provider...") {
+		t.Fatalf("live status missing spinner + text: %q", visible)
+	}
+
+	model.AdvanceToolSpinner()
+	nextFrame := strings.TrimSpace(ansi.Strip(model.toolSpinner.View()))
+	if nextFrame == firstFrame {
+		t.Fatalf("expected spinner frame to advance from %q", firstFrame)
+	}
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, nextFrame+" Waiting for provider...") {
+		t.Fatalf("live status did not update spinner frame to %q: %q", nextFrame, visible)
+	}
+
+	model.SetLiveStatus("Waiting for provider (checking reachability)...")
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Waiting for provider (checking reachability)...") || strings.Contains(visible, "Waiting for provider...") {
+		t.Fatalf("live status did not morph cleanly: %q", visible)
+	}
+
+	model.SetLiveStatus("")
+	if visible := ansi.Strip(model.Content); strings.Contains(visible, "Waiting for provider") {
+		t.Fatalf("live status did not disappear when cleared: %q", visible)
+	}
+	// Advancing spinner when idle should be a no-op.
+	frameAfterClear := model.toolSpinner.View()
+	model.AdvanceToolSpinner()
+	if model.toolSpinner.View() != frameAfterClear {
+		t.Fatalf("spinner advanced while idle: got %q, want %q", model.toolSpinner.View(), frameAfterClear)
 	}
 }
 

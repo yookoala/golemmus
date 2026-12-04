@@ -53,6 +53,11 @@ type transcriptRenderCacheEntry struct {
 	rowCount int
 }
 
+type transcriptRenderOptions struct {
+	runner     string
+	liveStatus string
+}
+
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
 	return renderTranscriptWithState(snapshot, width, "", nil, nil)
 }
@@ -66,6 +71,11 @@ func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, selected
 }
 
 func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, runner string) (RenderedTranscript, error) {
+	return renderTranscriptWithOptions(snapshot, width, selectedItemID, expandedItems, collapsedItems, cache, transcriptRenderOptions{runner: runner})
+}
+
+func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, opts transcriptRenderOptions) (RenderedTranscript, error) {
+	runner := opts.runner
 	if width <= 0 {
 		return RenderedTranscript{}, fmt.Errorf("render width must be positive")
 	}
@@ -155,7 +165,51 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 		itemRows[string(item.ID)] = RowSpan{Start: start, End: row}
 		visibleItemCount++
 	}
+	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, width); statusBlock != "" {
+		if visibleItemCount > 0 {
+			content.WriteString("\n\n")
+		} else {
+			content.WriteString("\n")
+		}
+		content.WriteString(statusBlock)
+	}
 	return RenderedTranscript{Content: content.String(), ItemRows: itemRows}, nil
+}
+
+func renderLiveStatusBlock(status, runner string, width int) string {
+	text := strings.TrimSpace(safeTranscriptText(status))
+	if text == "" || width <= 0 {
+		return ""
+	}
+	statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	spinnerText := strings.TrimSpace(ansi.Strip(runner))
+	if spinnerText == "" {
+		spinnerText = "⠋"
+	}
+	spinnerWidth := ansi.StringWidth(spinnerText)
+	hasPrefix := width >= spinnerWidth+2
+	wrapWidth := width
+	if hasPrefix {
+		wrapWidth = width - spinnerWidth - 1
+	}
+	wrapped := sealANSILines(ansi.Wrap(statusStyle.Render(text), max(1, wrapWidth), " "))
+	if !hasPrefix {
+		return wrapped
+	}
+	prefix := spinnerText
+	if lipgloss.ColorProfile() != termenv.Ascii {
+		prefix = spinnerStyle.Render(spinnerText)
+	}
+	indent := strings.Repeat(" ", spinnerWidth+1)
+	lines := strings.Split(wrapped, "\n")
+	for index := range lines {
+		if index == 0 {
+			lines[index] = prefix + " " + lines[index]
+		} else {
+			lines[index] = indent + lines[index]
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool, runner string) transcriptRenderCacheKey {

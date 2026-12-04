@@ -4108,3 +4108,92 @@ func TestBasicStateModelInputBoxAutoGrowsOnSoftWrapAndShrinksBack(t *testing.T) 
 		t.Fatalf("InputBox.Height after deleting wrapped text = %d, want %d", m.InputBox.Height, initialHeight)
 	}
 }
+
+func TestBasicStateModelProviderWaitingStatusMorphsAndDisappears(t *testing.T) {
+	m := NewBasicStateModel("")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	start := time.Date(2026, 12, 5, 10, 30, 0, 0, time.Local)
+	m.Receiving = true
+	m.ActiveTurnID = "turn-1"
+	m.TurnPhase = agent.TurnPhaseConnecting
+	m.LastActivity = start
+	m.updateTurnStatus(start.Add(2 * time.Second))
+	if m.OutputBox.LiveStatus != "Waiting for provider..." {
+		t.Fatalf("LiveStatus at 2s = %q, want %q", m.OutputBox.LiveStatus, "Waiting for provider...")
+	}
+
+	// Activity tick at +5s morphs to include elapsed duration.
+	updated, _ = m.Update(activityTickMsg(start.Add(5 * time.Second)))
+	m = updated.(BasicStateModel)
+	if m.OutputBox.LiveStatus != "Waiting for provider...5s" {
+		t.Fatalf("LiveStatus at 5s = %q, want %q", m.OutputBox.LiveStatus, "Waiting for provider...5s")
+	}
+
+	// TurnPhaseNoRecentActivity at +10s morphs without adding a persisted notice.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		TurnID:     "turn-1",
+		Type:       agent.EventTypeOperation,
+		Phase:      agent.TurnPhaseNoRecentActivity,
+		Detail:     "10s",
+		OccurredAt: start.Add(10 * time.Second),
+	}})
+	m = updated.(BasicStateModel)
+	m.updateTurnStatus(start.Add(10 * time.Second))
+	if m.OutputBox.LiveStatus != "Waiting for provider...10s" {
+		t.Fatalf("LiveStatus at 10s = %q, want %q", m.OutputBox.LiveStatus, "Waiting for provider...10s")
+	}
+
+	// Checking reachability morphs the same ephemeral widget.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		TurnID:     "turn-1",
+		Type:       agent.EventTypeOperation,
+		Phase:      agent.TurnPhaseCheckingProvider,
+		OccurredAt: start.Add(11 * time.Second),
+	}})
+	m = updated.(BasicStateModel)
+	if m.OutputBox.LiveStatus != "Waiting for provider (checking reachability)..." {
+		t.Fatalf("LiveStatus while checking = %q", m.OutputBox.LiveStatus)
+	}
+
+	// Provider reachable shows local HH:MM timestamp.
+	reachableAt := time.Date(2026, 12, 5, 10, 30, 12, 0, time.Local)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		TurnID:     "turn-1",
+		Type:       agent.EventTypeOperation,
+		Phase:      agent.TurnPhaseProviderReachable,
+		OccurredAt: reachableAt,
+	}})
+	m = updated.(BasicStateModel)
+	wantReachable := "Waiting for provider (reachable at 10:30)..."
+	if m.OutputBox.LiveStatus != wantReachable {
+		t.Fatalf("LiveStatus when reachable = %q, want %q", m.OutputBox.LiveStatus, wantReachable)
+	}
+
+	// Verify none of the 3 waiting messages were persisted into the transcript.
+	if items := m.OutputBox.Transcript.Snapshot().Items; len(items) != 0 {
+		t.Fatalf("expected 0 persisted transcript items for waiting phases, got %+v", items)
+	}
+
+	// Once reasoning starts, the ephemeral provider-waiting widget disappears
+	// because reasoning has its own persistent widget in the output box.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		TurnID:       "turn-1",
+		GenerationID: "gen-1",
+		Type:         agent.EventTypeReasoning,
+		Phase:        agent.TurnPhaseStreamingReasoning,
+		Content:      "analyzing",
+		OccurredAt:   start.Add(15 * time.Second),
+	}})
+	m = updated.(BasicStateModel)
+	if m.OutputBox.LiveStatus != "" {
+		t.Fatalf("LiveStatus during reasoning = %q, want empty", m.OutputBox.LiveStatus)
+	}
+	if !m.ProviderReachableAt.IsZero() {
+		t.Fatalf("ProviderReachableAt should reset once streaming resumes, got %v", m.ProviderReachableAt)
+	}
+	if visible := ansi.Strip(m.OutputBox.Content); strings.Contains(visible, "Waiting for provider") || !strings.Contains(visible, "Thinking:") {
+		t.Fatalf("output should show Thinking widget without Waiting for provider: %q", visible)
+	}
+}
