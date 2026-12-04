@@ -140,6 +140,11 @@ func commandNoticeScript(t projectionTarget, errs *[]error) {
 	record(errs, "pending-gen-incomplete", t.AppendEventOrApply(&agent.Event{Kind: agent.EventKindTurn, TurnID: "turn-2", GenerationID: "gen-2", GenerationState: agent.GenerationStateIncomplete}))
 	// selection_required command events produce no transcript output.
 	record(errs, "selection-required", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-1", Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Code: "selection_required"}}))
+	// Abandoned selections — canceled or superseded — produce no transcript
+	// output either; the popup closing is the visible result.
+	record(errs, "model-canceled", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-6", Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"}}))
+	record(errs, "model-superseded", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-7", Name: agent.CommandModel, Status: agent.CommandStatusSuperseded, Message: "a newer model selection was received"}}))
+	record(errs, "agents-canceled", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-8", Name: agent.CommandAgents, Status: agent.CommandStatusCanceled, Message: "agent selection canceled"}}))
 	// Accepted notices while the projector is receiving keep their turn open (End=false).
 	record(errs, "agents-accepted", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-2", Name: agent.CommandAgents, Status: agent.CommandStatusAccepted, Message: "agents listed"}}))
 	record(errs, "agents-rejected", t.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{RequestID: "cmd-3", Name: agent.CommandAgents, Status: agent.CommandStatusRejected, Message: "bad usage"}}))

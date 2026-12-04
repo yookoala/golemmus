@@ -2827,6 +2827,7 @@ func TestBasicStateModelModelFetchNoticeClosesOnResolution(t *testing.T) {
 		name      string
 		event     *agent.Event
 		wantError string // expected "[Error: ...]" line; empty means none
+		wantEmpty bool   // transcript should be empty after resolution
 	}{
 		{
 			name:  "selection popup opens",
@@ -2837,8 +2838,9 @@ func TestBasicStateModelModelFetchNoticeClosesOnResolution(t *testing.T) {
 			event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"}},
 		},
 		{
-			name:  "selection canceled",
-			event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"}},
+			name:      "selection canceled",
+			event:     &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"}},
+			wantEmpty: true,
 		},
 		{
 			name:      "discovery fails",
@@ -2864,6 +2866,12 @@ func TestBasicStateModelModelFetchNoticeClosesOnResolution(t *testing.T) {
 			// Resolution: the fetch line leaves no trace of its own.
 			if _, ok := findStatefulNotice(model); ok {
 				t.Fatalf("fetching-models notice survived resolution: %#v", model.OutputBox.Transcript.Snapshot().Items)
+			}
+			if tc.wantEmpty {
+				if items := model.OutputBox.Transcript.Snapshot().Items; len(items) != 0 {
+					t.Fatalf("resolution left transcript items: %#v", items)
+				}
+				return
 			}
 			foundError := false
 			for _, item := range model.OutputBox.Transcript.Snapshot().Items {
@@ -2892,6 +2900,23 @@ func findStatefulNotice(model BasicStateModel) (transcript.Item, bool) {
 		}
 	}
 	return transcript.Item{}, false
+}
+
+func TestBasicStateModelAgentSelectionCanceledLeavesNoLine(t *testing.T) {
+	client := &testAgentClient{}
+	model := NewBasicStateModel()
+	model.Agent = client
+	updated, _ := model.Update(component.InputSubmitMsg{Value: "/agents"})
+	model = updated.(BasicStateModel)
+
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{
+		Name: agent.CommandAgents, Status: agent.CommandStatusCanceled, Message: "agent selection canceled",
+	}}})
+	model = updated.(BasicStateModel)
+
+	if items := model.OutputBox.Transcript.Snapshot().Items; len(items) != 0 {
+		t.Fatalf("canceled agent selection left transcript items: %#v", items)
+	}
 }
 
 func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {
