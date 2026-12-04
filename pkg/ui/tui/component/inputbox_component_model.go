@@ -304,8 +304,28 @@ func (m *InputBoxCompModel) SetSize(width, height int) {
 	surfaceHeight := outerHeight - m.PaletteRows()
 	contentWidth, _, _ := inputHorizontalLayout(outerWidth)
 	viewportHeight := inputViewportHeight(surfaceHeight)
+	previousWidth := m.TextArea.Width()
+	previousHeight := m.TextArea.Height()
 	m.TextArea.SetWidth(contentWidth)
 	m.TextArea.SetHeight(viewportHeight)
+	if previousWidth != contentWidth || previousHeight != viewportHeight {
+		// bubbles/textarea does not clamp its internal viewport YOffset when
+		// height grows or wrapping changes, which can leave earlier lines
+		// scrolled above the viewport with blank rows below. Reset via
+		// SetValue and restore the exact logical cursor position.
+		value := m.TextArea.Value()
+		if value != "" {
+			line := m.TextArea.Line()
+			lineInfo := m.TextArea.LineInfo()
+			col := lineInfo.StartColumn + lineInfo.ColumnOffset
+			m.TextArea.SetValue(value)
+			for m.TextArea.Line() > line {
+				m.TextArea.CursorStart()
+				m.TextArea.CursorUp()
+			}
+			m.TextArea.SetCursor(col)
+		}
+	}
 	// Seed the viewport content before resizing it so cursor repositioning can
 	// scroll to an existing multiline draft on the first allocated render.
 	m.TextArea.View()
