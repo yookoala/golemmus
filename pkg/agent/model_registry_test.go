@@ -2,9 +2,11 @@ package agent
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"gopkg.in/yaml.v3"
 )
@@ -117,5 +119,52 @@ func TestModelRegistryCachesUnknownContextSizeAfterInspectionFailure(t *testing.
 	}
 	if providerType.calls != 1 {
 		t.Fatalf("failed metadata lookup called %d times, want 1", providerType.calls)
+	}
+}
+
+func TestModelRegistryRestoreLastModelDoesNotDuplicateChoiceHistory(t *testing.T) {
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	if err := database.RecordChoice("model", "model-b", "secondary"); err != nil {
+		t.Fatalf("record choice: %v", err)
+	}
+
+	appConfig := &config.Config{
+		DefaultProvider: "primary",
+		Providers: map[string]provider.ProviderConfig{
+			"primary": {
+				Name:   "Primary",
+				Type:   "openai",
+				Model:  "model-a",
+				Models: []string{"model-a"},
+			},
+			"secondary": {
+				Name:   "Secondary",
+				Type:   "openai",
+				Model:  "model-b",
+				Models: []string{"model-b"},
+			},
+		},
+	}
+
+	registry := newModelRegistry()
+	registry.ConfigureApp(appConfig)
+	registry.SetDB(database)
+
+	registry.RestoreLastModel()
+
+	state := registry.ActiveModelState()
+	if state.ProviderKey != "secondary" || state.ProviderName != "Secondary" || state.ModelID != "model-b" {
+		t.Fatalf("active model after restore = %+v, want secondary/Secondary/model-b", state)
+	}
+
+	counts, err := database.GetChoiceCounts("model")
+	if err != nil {
+		t.Fatalf("get choice counts: %v", err)
+	}
+	if got := counts["secondary::model-b"]; got != 1 {
+		t.Fatalf("choice count for secondary::model-b = %d, want 1 (restore must not record a duplicate choice)", got)
 	}
 }

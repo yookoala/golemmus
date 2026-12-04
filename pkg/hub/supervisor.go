@@ -357,6 +357,7 @@ func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agen
 		options = append(options, agent.WithExecutor(executor.NewLocalExecutor(directory)))
 	}
 	a := agent.NewAgent(options...)
+	a.RestoreLastModel()
 	if params.AgentProfile != "" {
 		profile, err := s.agentProfile(directory, params.AgentProfile)
 		if err != nil {
