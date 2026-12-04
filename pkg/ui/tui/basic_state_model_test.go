@@ -2822,36 +2822,28 @@ func TestBasicStateModelRoutesModelCommandToAgent(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelModelFetchNoticeResolvesOnModelEvents(t *testing.T) {
+func TestBasicStateModelModelFetchNoticeClosesOnResolution(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		event    *agent.Event
-		wantText string
-		want     transcript.State
+		name      string
+		event     *agent.Event
+		wantError string // expected "[Error: ...]" line; empty means none
 	}{
 		{
-			name:     "selection popup opens",
-			event:    &agent.Event{Kind: agent.EventKindSelection, Selection: &agent.SelectionRequest{Name: agent.CommandModel, CommandID: "request-1", Title: "Select model", Options: []agent.SelectionOption{{ID: "opaque-option", Label: "model-a", Description: "Provider A"}}}},
-			wantText: "Models ready",
-			want:     transcript.StateSucceeded,
+			name:  "selection popup opens",
+			event: &agent.Event{Kind: agent.EventKindSelection, Selection: &agent.SelectionRequest{Name: agent.CommandModel, CommandID: "request-1", Title: "Select model", Options: []agent.SelectionOption{{ID: "opaque-option", Label: "model-a", Description: "Provider A"}}}},
 		},
 		{
-			name:     "discovery fails",
-			event:    &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusFailed, Code: "no_models", Message: "no models are available"}},
-			wantText: "no models are available",
-			want:     transcript.StateFailed,
+			name:  "model change starts",
+			event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"}},
 		},
 		{
-			name:     "selection canceled",
-			event:    &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"}},
-			wantText: "Model selection canceled",
-			want:     transcript.StateCanceled,
+			name:  "selection canceled",
+			event: &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"}},
 		},
 		{
-			name:     "direct switch starts",
-			event:    &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"}},
-			wantText: "model change started",
-			want:     transcript.StateSucceeded,
+			name:      "discovery fails",
+			event:     &agent.Event{Kind: agent.EventKindCommand, Command: &agent.CommandEvent{Name: agent.CommandModel, Status: agent.CommandStatusFailed, Code: "no_models", Message: "no models are available"}},
+			wantError: "[Error: no models are available]",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2861,25 +2853,45 @@ func TestBasicStateModelModelFetchNoticeResolvesOnModelEvents(t *testing.T) {
 			updated, _ := model.Update(component.InputSubmitMsg{Value: "/models"})
 			model = updated.(BasicStateModel)
 
+			// While the fetch is pending, the fetching line is visible.
+			if notice, ok := findStatefulNotice(model); !ok || notice.State != transcript.StateRunning || !strings.Contains(notice.Text, "Fetching models") {
+				t.Fatalf("expected a running fetching-models notice, got %+v", notice)
+			}
+
 			updated, _ = model.Update(agentEventMsg{event: tc.event})
 			model = updated.(BasicStateModel)
 
-			items := model.OutputBox.Transcript.Snapshot().Items
-			var notice *transcript.Item
-			for i := range items {
-				if items[i].Kind == transcript.KindNotice && items[i].Stateful {
-					notice = &items[i]
-					break
+			// Resolution: the fetch line leaves no trace of its own.
+			if _, ok := findStatefulNotice(model); ok {
+				t.Fatalf("fetching-models notice survived resolution: %#v", model.OutputBox.Transcript.Snapshot().Items)
+			}
+			foundError := false
+			for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+				if item.Kind != transcript.KindNotice || item.State != transcript.StateFailed {
+					continue
+				}
+				foundError = true
+				if tc.wantError == "" {
+					t.Fatalf("unexpected error line %q", item.Text)
+				}
+				if item.Text != tc.wantError {
+					t.Fatalf("error line = %q, want %q", item.Text, tc.wantError)
 				}
 			}
-			if notice == nil {
-				t.Fatal("no stateful fetching-models notice was started")
-			}
-			if notice.State != tc.want || notice.Text != tc.wantText {
-				t.Fatalf("notice = state %q text %q, want %q / %q", notice.State, notice.Text, tc.want, tc.wantText)
+			if tc.wantError != "" && !foundError {
+				t.Fatalf("expected error line %q, items: %#v", tc.wantError, model.OutputBox.Transcript.Snapshot().Items)
 			}
 		})
 	}
+}
+
+func findStatefulNotice(model BasicStateModel) (transcript.Item, bool) {
+	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+		if item.Kind == transcript.KindNotice && item.Stateful {
+			return item, true
+		}
+	}
+	return transcript.Item{}, false
 }
 
 func TestBasicStateModelSelectionReturnsContinuationResult(t *testing.T) {

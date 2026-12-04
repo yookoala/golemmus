@@ -580,3 +580,59 @@ func TestStartAndUpdateNoticeLifecycleAndNormalization(t *testing.T) {
 		t.Fatalf("stateful JSON round-trip mismatch: first=%+v last=%+v", roundTrip.Items[0], roundTrip.Items[len(roundTrip.Items)-1])
 	}
 }
+
+func TestRemoveNoticeDropsItemAndKeepsRestIndexed(t *testing.T) {
+	model := New()
+	if err := model.AddUserMessage("user", "turn-1", "prompt", "", ""); err != nil {
+		t.Fatalf("AddUserMessage: %v", err)
+	}
+	for _, text := range []string{"first", "second", "third"} {
+		if err := model.AddNotice(ItemID(text), "turn-1", text); err != nil {
+			t.Fatalf("AddNotice(%s): %v", text, err)
+		}
+	}
+
+	// Non-notice items and unknown IDs are rejected without mutating anything.
+	if err := model.RemoveNotice("user"); err == nil {
+		t.Fatal("RemoveNotice(user message) should fail")
+	}
+	if err := model.RemoveNotice("missing"); err == nil {
+		t.Fatal("RemoveNotice(unknown ID) should fail")
+	}
+
+	var published []Snapshot
+	unsubscribe := model.Subscribe(func(s Snapshot) { published = append(published, s) })
+	defer unsubscribe()
+
+	if err := model.RemoveNotice("second"); err != nil {
+		t.Fatalf("RemoveNotice(second): %v", err)
+	}
+	if len(published) == 0 {
+		t.Fatal("RemoveNotice did not publish a snapshot")
+	}
+	snap := model.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snapshot after removal invalid: %v", err)
+	}
+	if len(snap.Items) != 3 || snap.Items[0].ID != "user" || snap.Items[1].ID != "first" || snap.Items[2].ID != "third" {
+		t.Fatalf("items after removal = %+v, want user, first, third", snap.Items)
+	}
+
+	// Items that shifted after the removed one stay addressable.
+	if err := model.UpdateNotice("third", "updated third", StateSucceeded); err != nil {
+		t.Fatalf("UpdateNotice(third) after reindex: %v", err)
+	}
+	if err := model.AddNotice("fourth", "turn-1", "fourth"); err != nil {
+		t.Fatalf("AddNotice(fourth): %v", err)
+	}
+	if err := model.RemoveNotice("third"); err != nil {
+		t.Fatalf("RemoveNotice(third): %v", err)
+	}
+	final := model.Snapshot()
+	if err := final.Validate(); err != nil {
+		t.Fatalf("final snapshot invalid: %v", err)
+	}
+	if len(final.Items) != 3 || final.Items[0].ID != "user" || final.Items[1].ID != "first" || final.Items[2].ID != "fourth" {
+		t.Fatalf("final items = %+v, want user, first, fourth", final.Items)
+	}
+}

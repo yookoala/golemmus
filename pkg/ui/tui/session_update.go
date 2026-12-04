@@ -14,7 +14,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -254,7 +253,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.ensureConversation()
 			if msg.command {
 				g.Conversation.AppendError(msg.err)
-				g.finishModelFetchNotice(msg.err.Error(), transcript.StateFailed)
+				g.closeModelFetchNotice()
 			} else {
 				if msg.turnID == g.ActiveTurnID {
 					g.Receiving = false
@@ -379,7 +378,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.event.Kind == agent.EventKindSelection && msg.event.Selection != nil {
 			selection := *msg.event.Selection
 			if selection.Name == agent.CommandModel {
-				g.finishModelFetchNotice("Models ready", transcript.StateSucceeded)
+				// The selection popup is the outcome of /models; the pending
+				// fetch line closes without a result.
+				g.closeModelFetchNotice()
 			}
 			effect.Selection = &selection
 			effect.Command = g.waitForNextEvent(msg.events)
@@ -705,18 +706,14 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 	}
 	switch command.Status {
 	case agent.CommandStatusRejected, agent.CommandStatusFailed:
-		g.ensureConversation()
 		if command.Name == agent.CommandModel {
-			g.finishModelFetchNotice(modelFetchNoticeText(command.Message), transcript.StateFailed)
+			g.closeModelFetchNotice()
 		}
+		g.ensureConversation()
 		g.Conversation.AppendError(errors.New(command.Message))
 	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
 		if command.Name == agent.CommandModel {
-			if command.Status == agent.CommandStatusCanceled {
-				g.finishModelFetchNotice("Model selection canceled", transcript.StateCanceled)
-			} else if command.Message != "" {
-				g.finishModelFetchNotice(modelFetchNoticeText(command.Message), transcript.StateSucceeded)
-			}
+			g.closeModelFetchNotice()
 		}
 		if command.Message != "" {
 			g.ensureConversation()
@@ -738,23 +735,15 @@ func (g *GlobalState) startModelFetchNotice() {
 	g.modelFetchNoticeID = g.Conversation.StartStatefulNotice("Fetching models...")
 }
 
-// finishModelFetchNotice closes the pending model-fetch notice with a final
-// text and state, and forgets it.
-func (g *GlobalState) finishModelFetchNotice(text string, state transcript.State) {
+// closeModelFetchNotice closes the pending model-fetch notice without a
+// result: the selection popup — or the error line the caller already appended
+// — is the outcome of /models, so the fetch line leaves no trace.
+func (g *GlobalState) closeModelFetchNotice() {
 	if g.modelFetchNoticeID == "" {
 		return
 	}
-	g.Conversation.UpdateStatefulNotice(g.modelFetchNoticeID, text, state)
+	g.Conversation.CloseStatefulNotice(g.modelFetchNoticeID)
 	g.modelFetchNoticeID = ""
-}
-
-// modelFetchNoticeText falls back to a generic message when the agent reported
-// an empty one.
-func modelFetchNoticeText(message string) string {
-	if message == "" {
-		return "Model request failed"
-	}
-	return message
 }
 
 func (g *GlobalState) mergePromptHistory(prompts []db.PromptHistory) {

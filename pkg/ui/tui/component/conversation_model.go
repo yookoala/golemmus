@@ -42,3 +42,8 @@ func (m *ConversationModel) StartStatefulNotice(text string) transcript.ItemID {
 func (m *ConversationModel) UpdateStatefulNotice(itemID transcript.ItemID, text string, state transcript.State) {
 	m.Projector.UpdateStatefulNotice(itemID, text, state)
 }
+
+// CloseStatefulNotice delegates to projector.Projector.CloseStatefulNotice.
+func (m *ConversationModel) CloseStatefulNotice(itemID transcript.ItemID) {
+	m.Projector.CloseStatefulNotice(itemID)
+}

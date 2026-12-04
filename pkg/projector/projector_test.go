@@ -71,6 +71,62 @@ func TestStatefulNoticeAttachesToActiveTurnWithoutClosingIt(t *testing.T) {
 	}
 }
 
+func TestCloseStatefulNoticeRemovesItemAndClosesOwnedTurn(t *testing.T) {
+	p := New()
+	id := p.StartStatefulNotice("Fetching models...")
+	if id == "" {
+		t.Fatal("StartStatefulNotice returned empty item ID")
+	}
+
+	p.CloseStatefulNotice(id)
+
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("closed snapshot invalid: %v", err)
+	}
+	if len(snap.Items) != 0 {
+		t.Fatalf("items = %+v, want the notice removed", snap.Items)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].State != transcript.StateSucceeded {
+		t.Fatalf("turns = %+v, want the owned turn closed", snap.Turns)
+	}
+
+	// Closing an empty or already-closed ID is a no-op.
+	p.CloseStatefulNotice("")
+	p.CloseStatefulNotice(id)
+	snap = p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snapshot after no-op closes invalid: %v", err)
+	}
+	if len(snap.Items) != 0 || len(snap.Turns) != 1 {
+		t.Fatalf("no-op closes changed the record: %+v", snap)
+	}
+}
+
+func TestCloseStatefulNoticeKeepsAttachedTurnOpen(t *testing.T) {
+	p := New()
+	if err := p.BeginTurn("turn-user"); err != nil {
+		t.Fatalf("BeginTurn: %v", err)
+	}
+	id := p.StartStatefulNotice("Fetching models...")
+	if id == "" {
+		t.Fatal("StartStatefulNotice returned empty item ID")
+	}
+
+	p.CloseStatefulNotice(id)
+
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("closed snapshot invalid: %v", err)
+	}
+	if len(snap.Items) != 0 {
+		t.Fatalf("items = %+v, want the notice removed", snap.Items)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].ID != "turn-user" || snap.Turns[0].State != transcript.StateRunning {
+		t.Fatalf("turns = %+v, want the attached turn left open", snap.Turns)
+	}
+}
+
 func TestApplySandboxStatusEvents(t *testing.T) {
 	p := New()
 
