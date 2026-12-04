@@ -91,7 +91,9 @@ type GlobalState struct {
 	Conversation *component.ConversationModel
 
 	// modelFetchNoticeID tracks the stateful transcript notice shown while a
-	// /models discovery is pending; cleared once the selection resolves.
+	// /models discovery is pending. It is removed without a result once the
+	// selection resolves or the fetch fails; errors surface as normal error
+	// lines instead.
 	modelFetchNoticeID transcript.ItemID
 
 	// TurnState contains progress data for the currently active agent turn.

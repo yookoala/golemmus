@@ -394,6 +394,25 @@ func (p *Projector) UpdateStatefulNotice(itemID transcript.ItemID, text string, 
 	}
 }
 
+// CloseStatefulNotice removes a stateful notice whose result lives outside the
+// transcript — for instance a selection popup — so the record keeps no trace
+// of it. When the notice had opened its own idle turn, that turn closes with
+// it; a notice attached to an already-open turn leaves that turn untouched.
+func (p *Projector) CloseStatefulNotice(itemID transcript.ItemID) {
+	if itemID == "" {
+		return
+	}
+	turnID, owned := p.statefulNoticeTurns[itemID]
+	delete(p.statefulNoticeTurns, itemID)
+	if err := p.transcript.RemoveNotice(itemID); err != nil {
+		return
+	}
+	if owned && p.openTurns[turnID] {
+		_ = p.transcript.FinishTurn(transcript.TurnID(turnID), transcript.StateSucceeded)
+		p.openTurns[turnID] = false
+	}
+}
+
 func (p *Projector) applySandboxStatus(status *agent.SandboxStatusEvent) error {
 	if status == nil {
 		return nil

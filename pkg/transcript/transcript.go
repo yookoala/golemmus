@@ -364,6 +364,27 @@ func (t *Transcript) UpdateNotice(itemID ItemID, text string, state State) error
 	return t.mutate(func() error { return t.updateNoticeLocked(itemID, text, state) })
 }
 
+// RemoveNotice deletes a notice item from the record. Stateful notices that
+// resolve without a durable result — for instance a selection popup — leave no
+// trace behind. Items after the removed one are re-indexed.
+func (t *Transcript) RemoveNotice(itemID ItemID) error {
+	return t.mutate(func() error {
+		index, ok := t.itemIndex[itemID]
+		if !ok {
+			return fmt.Errorf("item %q does not exist", itemID)
+		}
+		if t.items[index].Kind != KindNotice {
+			return fmt.Errorf("item %q is not a notice", itemID)
+		}
+		t.items = append(t.items[:index], t.items[index+1:]...)
+		for i := index; i < len(t.items); i++ {
+			t.itemIndex[t.items[i].ID] = i
+		}
+		delete(t.itemIndex, itemID)
+		return nil
+	})
+}
+
 func (t *Transcript) updateNoticeLocked(itemID ItemID, text string, state State) error {
 	index, ok := t.itemIndex[itemID]
 	if !ok {
