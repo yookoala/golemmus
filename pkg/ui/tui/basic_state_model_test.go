@@ -3897,3 +3897,52 @@ func (c *sandboxCancelSpyClient) SandboxCancel() error {
 	}
 	return nil
 }
+
+func TestBasicStateModelCursorBlinkAndTitleSyncDoNotFlickerOutputBottom(t *testing.T) {
+	m := NewBasicStateModel("")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	m = updated.(BasicStateModel)
+
+	var sb strings.Builder
+	for i := 1; i <= 30; i++ {
+		sb.WriteString("streaming line\n")
+	}
+	sb.WriteString("LAST-STREAM-LINE")
+	if err := m.OutputBox.BeginTurn("turn-1"); err != nil {
+		t.Fatalf("begin turn: %v", err)
+	}
+	if err := m.OutputBox.AppendEvent(&agent.Event{
+		TurnID:  "turn-1",
+		Type:    agent.EventTypeText,
+		Phase:   agent.TurnPhaseStreamingText,
+		Content: sb.String(),
+	}); err != nil {
+		t.Fatalf("append event: %v", err)
+	}
+
+	initialOffset := m.OutputBox.Viewport.YOffset
+
+	// Send a non-layout message (mirrors cursor.BlinkMsg falling through to FocusInputBox).
+	type dummyBlinkMsg struct{}
+	updated, _ = m.Update(dummyBlinkMsg{})
+	m = updated.(BasicStateModel)
+
+	if m.OutputBox.Viewport.YOffset != initialOffset {
+		t.Fatalf("YOffset changed on non-layout message: got %d, want %d", m.OutputBox.Viewport.YOffset, initialOffset)
+	}
+	viewLines := strings.Split(ansi.Strip(m.OutputBox.View()), "\n")
+	if got := strings.TrimSpace(viewLines[len(viewLines)-1]); got != "LAST-STREAM-LINE" {
+		t.Fatalf("last output row after blink = %q, want %q", got, "LAST-STREAM-LINE")
+	}
+
+	// Trigger title arrival via hubSessionStatusMsg and confirm bottom stays pinned.
+	updated, _ = m.Update(hubSessionStatusMsg{Title: "Generated Title"})
+	m = updated.(BasicStateModel)
+	if !m.OutputBox.Viewport.AtBottom() {
+		t.Fatal("expected viewport to remain at bottom after hubSessionStatusMsg sets title")
+	}
+	viewLines = strings.Split(ansi.Strip(m.OutputBox.View()), "\n")
+	if got := strings.TrimSpace(viewLines[len(viewLines)-1]); got != "LAST-STREAM-LINE" {
+		t.Fatalf("last output row after title update = %q, want %q", got, "LAST-STREAM-LINE")
+	}
+}

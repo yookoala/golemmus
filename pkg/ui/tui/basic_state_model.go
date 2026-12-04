@@ -872,10 +872,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.InputBox.SetSize(mainWidth, dynamicInputBoxHeight(available, draftLines))
 			}
 		}
+		previousValue := m.InputBox.Value()
+		previousPaletteCount := m.InputBox.PaletteMatchCount()
 		var cmd tea.Cmd
 		m.InputBox, cmd = m.InputBox.Update(msg)
 		m.PromptDraft = m.InputBox.Value()
-		m.resize(m.ViewWidth, m.ViewHeight)
+		if m.PromptDraft != previousValue || m.InputBox.PaletteMatchCount() != previousPaletteCount {
+			m.resize(m.ViewWidth, m.ViewHeight)
+		}
 		m.restoreCtrlPPaletteDraft(false)
 		return m, cmd
 	}
