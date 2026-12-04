@@ -640,3 +640,111 @@ func TestOutputBoxAdvanceSpinnerAnimatesLatestStreamingItem(t *testing.T) {
 		t.Fatalf("spinner advanced after turn completed: got %q, want %q", model.toolSpinner.View(), frameAfterDone)
 	}
 }
+
+func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(80, 16)
+	if err := model.AppendUserMessageForTurn("user-1", "turn-1", "inspect files", "gpt-4", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateStarted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "gen-1",
+		Type:     agent.EventTypeToolCallRequest,
+		ToolCall: &agent.ToolCallEvent{CallID: "c1", Name: "read", Arguments: `{"filename":"a.go"}`, Intent: `Read file "a.go"`, State: agent.ToolCallStateStarted},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "gen-1",
+		Type:     agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "c1", Name: "read", Arguments: `{"filename":"a.go"}`, Intent: `Read file "a.go"`, Result: "package a", State: agent.ToolCallStateSucceeded},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "gen-1",
+		Type:     agent.EventTypeToolCallRequest,
+		ToolCall: &agent.ToolCallEvent{CallID: "c2", Name: "read", Arguments: `{"filename":"b.go"}`, Intent: `Read file "b.go"`, State: agent.ToolCallStateStarted},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Running 2-call explore group is collapsed by default and animates spinner.
+	initialFrame := ansi.Strip(model.toolSpinner.View())
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, initialFrame+"  Exploring 2 files (a.go, b.go)... ▸") {
+		t.Fatalf("expected collapsed running explore group, got:\n%s", visible)
+	}
+	model.AdvanceToolSpinner()
+	nextFrame := ansi.Strip(model.toolSpinner.View())
+	if nextFrame == initialFrame || !strings.Contains(ansi.Strip(model.Content), nextFrame+"  Exploring 2 files") {
+		t.Fatalf("expected running tool group spinner to advance from %q to %q", initialFrame, nextFrame)
+	}
+
+	// Finish call c2 and select the group via keyboard 'j'.
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "gen-1",
+		Type:     agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "c2", Name: "read", Arguments: `{"filename":"b.go"}`, Intent: `Read file "b.go"`, Result: "package b", State: agent.ToolCallStateSucceeded},
+	})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if !strings.HasPrefix(model.SelectedItemID, "group:") {
+		t.Fatalf("SelectedItemID = %q, want group:*", model.SelectedItemID)
+	}
+	groupID := model.SelectedItemID
+
+	// Press Enter to expand the group.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Explored 2 files (a.go, b.go) ▾") || !strings.Contains(visible, `Read file "a.go"`) {
+		t.Fatalf("group did not expand on Enter:\n%s", visible)
+	}
+
+	// Appending a 3rd consecutive read keeps the same stable group ID selected & expanded.
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "gen-1",
+		Type:     agent.EventTypeToolCallRequest,
+		ToolCall: &agent.ToolCallEvent{CallID: "c3", Name: "read", Arguments: `{"filename":"c.go"}`, Intent: `Read file "c.go"`, State: agent.ToolCallStateStarted},
+	})
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "gen-1",
+		Type:     agent.EventTypeToolCallResponse,
+		ToolCall: &agent.ToolCallEvent{CallID: "c3", Name: "read", Arguments: `{"filename":"c.go"}`, Intent: `Read file "c.go"`, Result: "package c", State: agent.ToolCallStateSucceeded},
+	})
+	if model.SelectedItemID != groupID {
+		t.Fatalf("SelectedItemID changed after group grew: got %q, want %q", model.SelectedItemID, groupID)
+	}
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Explored 3 files (a.go, b.go, c.go) ▾") {
+		t.Fatalf("grown group did not stay expanded with 3 files:\n%s", visible)
+	}
+
+	// Press 'j' to step into the first child tool, then Enter to expand its Arguments/Result.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if strings.HasPrefix(model.SelectedItemID, "group:") || model.SelectedItemID == "" {
+		t.Fatalf("expected 'j' to step into child tool, got %q", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Arguments:") || !strings.Contains(visible, "package a") {
+		t.Fatalf("expected expanded child tool details:\n%s", visible)
+	}
+
+	// Mouse click on the group header selects it, and second click collapses it.
+	headerRow := model.ItemRows[groupID].Start - model.Viewport.YOffset
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
+	if model.SelectedItemID != groupID {
+		t.Fatalf("mouse click did not select group header %q: got %q", groupID, model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Explored 3 files (a.go, b.go, c.go) ▸") || strings.Contains(visible, "package a") {
+		t.Fatalf("second mouse click did not collapse group:\n%s", visible)
+	}
+
+	// Completing the turn makes AdvanceToolSpinner a no-op.
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseCompleted, End: true})
+	frameDone := model.toolSpinner.View()
+	model.AdvanceToolSpinner()
+	if model.toolSpinner.View() != frameDone {
+		t.Fatalf("spinner advanced after grouped tools completed")
+	}
+}

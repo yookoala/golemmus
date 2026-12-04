@@ -180,6 +180,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		runner:               m.toolSpinner.View(),
 		liveStatus:           m.LiveStatus,
 		showStreamingSpinner: true,
+		groupTools:           true,
 	})
 	if err != nil {
 		return
@@ -212,21 +213,58 @@ func (m *OutputBoxCompModel) Refresh() {
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
+func (m *OutputBoxCompModel) orderedRenderIDs() []string {
+	blocks := groupTranscriptItems(m.Transcript.Snapshot().Items)
+	ids := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Group != nil {
+			ids = append(ids, block.Group.ID)
+			if toolGroupIsExpanded(*block.Group, m.ExpandedItems) {
+				for _, child := range block.Group.Items {
+					ids = append(ids, string(child.ID))
+				}
+			}
+			continue
+		}
+		ids = append(ids, string(block.Item.ID))
+	}
+	return ids
+}
+
+func (m *OutputBoxCompModel) selectableItemIDs() []string {
+	blocks := groupTranscriptItems(m.Transcript.Snapshot().Items)
+	var selectable []string
+	for _, block := range blocks {
+		if block.Group != nil {
+			selectable = append(selectable, block.Group.ID)
+			if toolGroupIsExpanded(*block.Group, m.ExpandedItems) {
+				for _, child := range block.Group.Items {
+					selectable = append(selectable, string(child.ID))
+				}
+			}
+			continue
+		}
+		if block.Item.Kind == transcript.KindReasoning || block.Item.Kind == transcript.KindToolInvocation {
+			selectable = append(selectable, string(block.Item.ID))
+		}
+	}
+	return selectable
+}
+
 func (m *OutputBoxCompModel) captureScrollAnchor(offset int) (scrollAnchor, bool) {
-	items := m.Transcript.Snapshot().Items
 	var previous scrollAnchor
-	for _, item := range items {
-		span, exists := m.ItemRows[string(item.ID)]
+	for _, itemID := range m.orderedRenderIDs() {
+		span, exists := m.ItemRows[itemID]
 		if !exists {
 			continue
 		}
 		if offset < span.Start {
-			return scrollAnchor{itemID: string(item.ID)}, true
+			return scrollAnchor{itemID: itemID}, true
 		}
 		if offset < span.End {
-			return scrollAnchor{itemID: string(item.ID), row: offset - span.Start}, true
+			return scrollAnchor{itemID: itemID, row: offset - span.Start}, true
 		}
-		previous = scrollAnchor{itemID: string(item.ID), row: span.End - span.Start - 1}
+		previous = scrollAnchor{itemID: itemID, row: span.End - span.Start - 1}
 	}
 	if previous.itemID == "" {
 		return scrollAnchor{}, false
@@ -270,19 +308,10 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 }
 
 func (m *OutputBoxCompModel) selectItemAtRow(row int) {
-	for itemID, span := range m.ItemRows {
-		if row < span.Start || row >= span.End {
+	for _, itemID := range m.selectableItemIDs() {
+		span, exists := m.ItemRows[itemID]
+		if !exists || row < span.Start || row >= span.End {
 			continue
-		}
-		selectable := false
-		for _, item := range m.Transcript.Snapshot().Items {
-			if string(item.ID) == itemID && (item.Kind == transcript.KindReasoning || item.Kind == transcript.KindToolInvocation) {
-				selectable = true
-				break
-			}
-		}
-		if !selectable {
-			return
 		}
 		if m.SelectedItemID == itemID {
 			m.toggleSelectedItem()
@@ -296,12 +325,7 @@ func (m *OutputBoxCompModel) selectItemAtRow(row int) {
 }
 
 func (m *OutputBoxCompModel) moveSelection(direction int) {
-	var selectable []string
-	for _, item := range m.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindReasoning || item.Kind == transcript.KindToolInvocation {
-			selectable = append(selectable, string(item.ID))
-		}
-	}
+	selectable := m.selectableItemIDs()
 	if len(selectable) == 0 {
 		m.SelectedItemID = ""
 		return
@@ -332,6 +356,14 @@ func (m *OutputBoxCompModel) moveSelection(direction int) {
 func (m *OutputBoxCompModel) toggleSelectedItem() {
 	if m.SelectedItemID == "" {
 		return
+	}
+	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
+		if block.Group != nil && block.Group.ID == m.SelectedItemID {
+			m.ExpandedItems[block.Group.ID] = !toolGroupIsExpanded(*block.Group, m.ExpandedItems)
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			m.ensureSelectedItemVisible()
+			return
+		}
 	}
 	for _, item := range m.Transcript.Snapshot().Items {
 		if string(item.ID) != m.SelectedItemID {

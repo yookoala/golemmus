@@ -81,7 +81,7 @@ func groupTranscriptItems(items []transcript.Item) []transcriptRenderBlock {
 			if nextCategory != category {
 				break
 			}
-			if category == toolCategoryOther && (item.Tool.Name == "" || next.Tool.Name != item.Tool.Name) {
+			if category == toolCategoryOther && (strings.TrimSpace(item.Tool.Name) == "" || next.Tool.Name != item.Tool.Name) {
 				break
 			}
 			j++
