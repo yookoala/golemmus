@@ -441,10 +441,13 @@ func TestOutputBoxSeparatesAndHighlightsFailures(t *testing.T) {
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseFailed, Content: "truncated response"})
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "read_file (call_a): missing filename"})
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "requesting correction 1/2"})
-	for _, expected := range []string{"\n\n\x1b[31mtruncated response", "\n\n\x1b[31mread_file (call_a): missing filename", "\n\n\x1b[31mrequesting correction 1/2"} {
+	for _, expected := range []string{"\x1b[31m✗  truncated response", "\x1b[31m✗  read_file (call_a): missing filename", "\x1b[31m✗  requesting correction 1/2"} {
 		if !strings.Contains(model.Content, expected) {
 			t.Errorf("missing visible failure %q: %q", expected, model.Content)
 		}
+	}
+	if strings.Count(model.Content, "\n\n") < 3 {
+		t.Errorf("expected failures to be separated into distinct blocks: %q", model.Content)
 	}
 }
 
@@ -484,7 +487,7 @@ func TestOutputBoxWrapsLongANSIStyledOutput(t *testing.T) {
 			t.Fatalf("expected wrapped line width <= 8, got %d: %q", width, line)
 		}
 	}
-	visibleOutput := strings.ReplaceAll(ansi.Strip(model.Viewport.View()), "\n", "")
+	visibleOutput := strings.ReplaceAll(strings.ReplaceAll(ansi.Strip(model.Viewport.View()), "\n", ""), " ", "")
 	if !strings.Contains(visibleOutput, "abcdefghijklmnopq") {
 		t.Fatalf("expected wrapped viewport to retain output, got %q", model.Viewport.View())
 	}

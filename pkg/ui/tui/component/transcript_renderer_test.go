@@ -182,7 +182,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 	if !strings.HasPrefix(visible, "\n▌") || !strings.Contains(visible, "\n▌  question") || !strings.Contains(visible, "\n▌  - · -") {
 		t.Fatalf("user input-box block missing: %q", visible)
 	}
-	for _, expected := range []string{"▎ Thinking: \n▎ thinking", "answer", "▎ ✅  Read file \"a\"", "[Conversation compacted]"} {
+	for _, expected := range []string{"▎ Thinking: \n▎ thinking", "answer", "▎ ✅  Read file \"a\"", "▎ ✓  Conversation compacted"} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("rendered transcript missing %q in %q", expected, visible)
 		}
@@ -761,13 +761,16 @@ func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing
 			t.Fatalf("collapsed reasoning content row lacks dark edge or text: %q", collapsedLine)
 		}
 	}
-	for _, id := range []string{"answer", "notice"} {
-		span := rendered.ItemRows[id]
-		for row := span.Start; row < span.End; row++ {
-			if strings.Contains(lines[row], "▎") {
-				t.Errorf("non-edged %s row %d contains edge glyph: %q", id, row, lines[row])
-			}
+	answerSpan := rendered.ItemRows["answer"]
+	for row := answerSpan.Start; row < answerSpan.End; row++ {
+		if strings.Contains(lines[row], "▎") {
+			t.Errorf("non-edged answer row %d contains edge glyph: %q", row, lines[row])
 		}
+	}
+	noticeLine := lines[rendered.ItemRows["notice"].Start]
+	noticeEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#475569")).Render("▎") + " "
+	if !strings.HasPrefix(noticeLine, noticeEdge) || !strings.Contains(ansi.Strip(noticeLine), "•  a notice") {
+		t.Fatalf("info notice line lacks slate edge or icon: %q", noticeLine)
 	}
 	toolLine := lines[rendered.ItemRows["tool"].Start]
 	toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
@@ -1208,9 +1211,10 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	if errorSpan.End-errorSpan.Start < 2 {
 		t.Fatalf("expected error notice to wrap across multiple rows, got %+v", errorSpan)
 	}
+	errorEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F1D1D")).Render("▎") + " "
 	for row := errorSpan.Start; row < errorSpan.End; row++ {
 		line := lines[row]
-		if !strings.HasPrefix(line, "\x1b[31m") || !strings.HasSuffix(line, "\x1b[0m") {
+		if !strings.HasPrefix(line, errorEdge) || !strings.Contains(line, "\x1b[31m") || !strings.HasSuffix(line, "\x1b[0m") {
 			t.Fatalf("error row %d lacks self-contained red SGR formatting: %q", row, line)
 		}
 	}
@@ -1306,7 +1310,7 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 	// 3. Settling to StateFailed renders [✗] + #7F1D1D edge.
 	failedID := conv.StartStatefulNotice("Starting broken sandbox...")
 	conv.UpdateStatefulNotice(failedID, "Sandbox failed: image not found", transcript.StateFailed)
-	// 4. Plain AddNotice (Stateful == false) renders unchanged with NO edge or [✓] prefix.
+	// 4. Plain AddNotice (Stateful == false) renders with info edge and bullet icon (no stateful [✓]/[✗] prefix).
 	if err := conv.BeginTurn("turn-plain"); err != nil {
 		t.Fatal(err)
 	}
@@ -1332,11 +1336,66 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 
 	plainSpan := renderedMixed.ItemRows["plain-id"]
 	plainRow := rows[plainSpan.Start]
-	if strings.Contains(plainRow, "▎") || strings.Contains(plainRow, "[✓]") || strings.Contains(plainRow, "[✗]") {
-		t.Fatalf("plain AddNotice unexpectedly rendered stateful edge or prefix: %q", plainRow)
+	infoEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#475569")).Render("▎") + " "
+	if !strings.HasPrefix(plainRow, infoEdge) || strings.Contains(plainRow, "[✓]") || strings.Contains(plainRow, "[✗]") {
+		t.Fatalf("plain AddNotice should render info edge without stateful bracketed prefix: %q", plainRow)
 	}
-	if ansi.Strip(plainRow) != "[Executor switched to local]" {
-		t.Fatalf("plain AddNotice text = %q, want unchanged text", ansi.Strip(plainRow))
+	if ansi.Strip(plainRow) != "▎ •  Executor switched to local" {
+		t.Fatalf("plain AddNotice text = %q, want %q", ansi.Strip(plainRow), "▎ •  Executor switched to local")
+	}
+}
+
+func TestRenderTranscriptPlainNoticeOptionATones(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	tr := transcript.New()
+	if err := tr.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		id        transcript.ItemID
+		text      string
+		state     transcript.State
+		edgeColor string
+		ansiColor string
+		wantStrip string
+	}{
+		{"n-unavail", "[Provider unavailable: connection refused]", transcript.StateSucceeded, "#7F1D1D", "\x1b[31m", "▎ ✗  Provider unavailable: connection refused"},
+		{"n-unavail-ipv6", "[Provider unavailable: dial tcp [::1]:8080: connection refused]", transcript.StateSucceeded, "#7F1D1D", "\x1b[31m", "▎ ✗  Provider unavailable: dial tcp [::1]:8080: connection refused"},
+		{"n-failed", "[Turn failed: deadline exceeded]", transcript.StateFailed, "#7F1D1D", "\x1b[31m", "▎ ✗  Turn failed: deadline exceeded"},
+		{"n-cancel", "[Turn canceled]", transcript.StateCanceled, "#854D0E", "\x1b[93m", "▎ ⊘  Turn canceled"},
+		{"n-warn", "[Auto-compaction skipped: unknown window]", transcript.StateSucceeded, "#854D0E", "\x1b[93m", "▎ !  Auto-compaction skipped: unknown window"},
+		{"n-compact", "[Conversation compacted]", transcript.StateSucceeded, "#166534", "\x1b[32m", "▎ ✓  Conversation compacted"},
+		{"n-info", "[Subagent researcher completed (succeeded)]", transcript.StateSucceeded, "#475569", "\x1b[38;5;245m", "▎ •  Subagent researcher completed (succeeded)"},
+	}
+	for _, tc := range cases {
+		if err := tr.AddNoticeWithState(tc.id, "turn-1", tc.text, tc.state); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rendered, err := RenderTranscript(tr.Snapshot(), 80)
+	if err != nil {
+		t.Fatalf("RenderTranscript failed: %v", err)
+	}
+	rows := strings.Split(rendered.Content, "\n")
+	for _, tc := range cases {
+		span := rendered.ItemRows[string(tc.id)]
+		row := rows[span.Start]
+		wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(tc.edgeColor)).Render("▎") + " "
+		if !strings.HasPrefix(row, wantEdge) {
+			t.Errorf("%s edge mismatch: got %q, want prefix %q", tc.id, row, wantEdge)
+		}
+		if !strings.Contains(row, tc.ansiColor) {
+			t.Errorf("%s missing color %q in %q", tc.id, tc.ansiColor, row)
+		}
+		if got := ansi.Strip(row); got != tc.wantStrip {
+			t.Errorf("%s stripped = %q, want %q", tc.id, got, tc.wantStrip)
+		}
+	}
+
+	// Narrow width (< 3) omits edge cleanly without panicking.
+	if _, err := RenderTranscript(tr.Snapshot(), 2); err != nil {
+		t.Fatalf("narrow RenderTranscript failed: %v", err)
 	}
 }
 
