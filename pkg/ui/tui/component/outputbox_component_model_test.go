@@ -494,3 +494,58 @@ func hasAdjacentOutputLines(content, first, second string) bool {
 	}
 	return false
 }
+
+func TestOutputBoxSyncViewportHeightKeepsBottomPinnedWithoutTrailingBlanks(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(60, 10)
+	model.SyncViewportHeight()
+
+	var sb strings.Builder
+	for i := 1; i <= 25; i++ {
+		sb.WriteString("line ")
+		sb.WriteString(strings.Repeat("x", 10))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("FINAL-BOTTOM-LINE")
+	if err := model.BeginTurn("turn-1"); err != nil {
+		t.Fatalf("begin turn: %v", err)
+	}
+	if err := model.AppendEvent(&agent.Event{
+		TurnID:  "turn-1",
+		Type:    agent.EventTypeText,
+		Phase:   agent.TurnPhaseStreamingText,
+		Content: sb.String(),
+	}); err != nil {
+		t.Fatalf("append event: %v", err)
+	}
+
+	// Simulate basic-mode resize: SetSize followed by SyncViewportHeight.
+	model.SetSize(60, 10)
+	model.SyncViewportHeight()
+	if !model.Viewport.AtBottom() {
+		t.Fatal("expected viewport to remain at bottom after SetSize + SyncViewportHeight")
+	}
+	lines := strings.Split(ansi.Strip(model.View()), "\n")
+	if got := strings.TrimSpace(lines[len(lines)-1]); got != "FINAL-BOTTOM-LINE" {
+		t.Fatalf("last visible row after SetSize + SyncViewportHeight = %q, want %q (all rows: %q)", got, "FINAL-BOTTOM-LINE", lines)
+	}
+
+	// Simulate session title appearing (viewport shrinks by 1 row).
+	model.Title = "Session Title"
+	model.SyncViewportHeight()
+	if !model.Viewport.AtBottom() {
+		t.Fatal("expected viewport to remain at bottom when title appears")
+	}
+	lines = strings.Split(ansi.Strip(model.View()), "\n")
+	if got := strings.TrimSpace(lines[len(lines)-1]); got != "FINAL-BOTTOM-LINE" {
+		t.Fatalf("last visible row after title appears = %q, want %q", got, "FINAL-BOTTOM-LINE")
+	}
+
+	// Simulate manual scroll up: SyncViewportHeight must preserve non-bottom offset.
+	model.Viewport.SetYOffset(3)
+	model.Title = ""
+	model.SyncViewportHeight()
+	if model.Viewport.YOffset != 3 {
+		t.Fatalf("manual scroll YOffset = %d, want 3", model.Viewport.YOffset)
+	}
+}

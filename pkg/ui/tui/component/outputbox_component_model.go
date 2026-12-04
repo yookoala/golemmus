@@ -89,7 +89,17 @@ func (m *OutputBoxCompModel) SyncViewportHeight() {
 	if m.Title != "" {
 		rows--
 	}
-	m.Viewport.Height = max(1, rows)
+	nextHeight := max(1, rows)
+	if m.Viewport.Height == nextHeight {
+		return
+	}
+	wasAtBottom := m.Viewport.AtBottom()
+	m.Viewport.Height = nextHeight
+	if wasAtBottom {
+		m.Viewport.GotoBottom()
+		return
+	}
+	m.Viewport.SetYOffset(m.Viewport.YOffset)
 }
 
 func (m *OutputBoxCompModel) BeginTurn(turnID string) error {
