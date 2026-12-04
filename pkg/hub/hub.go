@@ -39,6 +39,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -90,10 +91,12 @@ type Runtime struct {
 	activeTurnID  string
 	agentExitOnce sync.Once
 
-	// titleSummarizer/titleSummarizeTimeout come from the supervisor config at
-	// adopt time and feed the coordinator's one-shot hub-side title generation
-	// (summarizer.go).
-	titleSummarizer       func(string) (string, error)
+	// titleRoute/titleModel/titleSummarizeTimeout come from the supervisor
+	// config at adopt time and feed the coordinator's one-shot hub-side title
+	// generation (summarizer.go): the daemon configuration's fallback route,
+	// used only when the conversation's agent has no active model.
+	titleRoute            *provider.ProviderConfig
+	titleModel            string
 	titleSummarizeTimeout time.Duration
 
 	// subagentProjectors accumulate the transcript of each stamped child event

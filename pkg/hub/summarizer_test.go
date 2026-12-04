@@ -4,10 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -158,5 +162,108 @@ func TestHubSideTitleSummarizerFailureKeepsRowTitle(t *testing.T) {
 		if session.Directory == directory && session.Title != "" {
 			t.Fatalf("failed summarizer wrote title %q, want the row title left as-is", session.Title)
 		}
+	}
+}
+
+// titleRequestRecord is one non-streaming (summarizer) completion request the
+// mock provider saw.
+type titleRequestRecord struct {
+	Model  string
+	System string
+}
+
+// TestHubSideTitleSummarizerUsesConversationModelWithoutDefaultProvider pins
+// the reported bug: with no default_provider in the daemon config the hub-side
+// summarizer was nil, so the first turn finalized yet the row title — and
+// therefore the TUI's tab, which shows the raw first-prompt fallback until a
+// hub title lands — stayed the unprocessed prompt forever. The conversation's
+// own model (restored here from the last model choice) must summarize instead,
+// and the summarizer request must carry the no-more-than-10-words spec.
+func TestHubSideTitleSummarizerUsesConversationModelWithoutDefaultProvider(t *testing.T) {
+	var mu sync.Mutex
+	var records []titleRequestRecord
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Stream   bool   `json:"stream"`
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if payload.Stream {
+			writeExecutorCompletion(writer, map[string]any{"content": "hub turn answer"}, "stop")
+			return
+		}
+		system := ""
+		for _, message := range payload.Messages {
+			if message.Role == "system" {
+				system = message.Content
+			}
+		}
+		mu.Lock()
+		records = append(records, titleRequestRecord{Model: payload.Model, System: system})
+		mu.Unlock()
+		writer.Header().Set("Content-Type", "application/json")
+		encoded, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{
+				"message":       map[string]any{"role": "assistant", "content": "conversation model title"},
+				"finish_reason": "stop",
+			}},
+		})
+		_, _ = writer.Write(encoded)
+	}))
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	if err := database.RecordChoice("model", "chat-model", "test"); err != nil {
+		t.Fatalf("record model choice: %v", err)
+	}
+	directory := testSessionDirectory(t)
+	appConfig := &config.Config{Providers: map[string]provider.ProviderConfig{
+		"test": {BaseURL: server.URL, APIKey: "dummy", Model: "default-model", Models: []string{"default-model", "chat-model"}},
+	}}
+	h, err := newSupervisedHub(supervisorConfig{AppConfig: appConfig, DB: database, WorkDir: directory})
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	client := dialRawHub(t, h)
+	mustRPC(t, client, "conv-model-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
+	mustRPC(t, client, "conv-model-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "first prompt of the conversation", TurnID: "conv-model-turn"},
+	})
+
+	// The row appears at session creation; the title must follow from the
+	// conversation's own model even though the config carries no
+	// default_provider.
+	var title string
+	deadline := time.Now().Add(10 * time.Second)
+	for title == "" && time.Now().Before(deadline) {
+		for _, session := range listConversationTitles(t, client) {
+			if session.Directory == directory {
+				title = session.Title
+			}
+		}
+		if title == "" {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if title != "conversation model title" {
+		t.Fatalf("conversation row title = %q, want the title summarized by the conversation's own model with no default_provider configured", title)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(records) != 1 || records[0].Model != "chat-model" {
+		t.Fatalf("summarizer requests = %+v, want exactly one from the conversation model chat-model", records)
+	}
+	if !strings.Contains(records[0].System, "10 words") {
+		t.Fatalf("summarizer system prompt = %q, want the no-more-than-10-words spec", records[0].System)
 	}
 }

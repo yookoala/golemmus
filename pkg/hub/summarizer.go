@@ -7,6 +7,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -14,19 +15,35 @@ import (
 // provider that hangs must not hold the runtime's title open forever.
 const DefaultTitleSummarizeTimeout = 30 * time.Second
 
-// titleSummarizerFor builds the hub-side session title summarizer from the
-// daemon configuration's default provider, exactly like the client used to
-// build its own. A config without a usable default provider has no hub-side
-// summarizer (nil), which leaves titles exactly where they are.
-func titleSummarizerFor(cfg *config.Config) func(string) (string, error) {
+// defaultTitleRoute reports the daemon configuration's default provider route,
+// the fallback for title summarization. ok is false when the configuration
+// carries no usable default provider; the conversation's own model is then the
+// only route left.
+func defaultTitleRoute(cfg *config.Config) (*provider.ProviderConfig, string, bool) {
 	if cfg == nil || cfg.DefaultProvider == "" {
-		return nil
+		return nil, "", false
 	}
 	providerConfig, ok := cfg.Providers[cfg.DefaultProvider]
-	if !ok {
-		return nil
+	if !ok || strings.TrimSpace(providerConfig.Model) == "" {
+		return nil, "", false
 	}
-	return agent.NewSessionTitleSummarizer(providerConfig, providerConfig.Model)
+	return &providerConfig, providerConfig.Model, true
+}
+
+// titleRoute resolves the provider route for one title attempt: the
+// conversation agent's active model first — the LLM that answers the session,
+// exactly like the turn runner — then the daemon configuration's default
+// provider as fallback. ok is false when neither route exists.
+func (s *coordinator) titleRoute() (*provider.ProviderConfig, string, bool) {
+	if s.agent != nil {
+		if cfg, model := s.agent.ActiveProviderRoute(); cfg != nil && strings.TrimSpace(model) != "" {
+			return cfg, model, true
+		}
+	}
+	if s.defaultRoute != nil && strings.TrimSpace(s.defaultModel) != "" {
+		return s.defaultRoute, s.defaultModel, true
+	}
+	return nil, "", false
 }
 
 // maybeSummarizeTitleLocked asks the hub-side summarizer for a title once, on
@@ -35,7 +52,7 @@ func titleSummarizerFor(cfg *config.Config) func(string) (string, error) {
 // neither the autosave path nor the lease waits on a model. A failed or timed
 // attempt leaves the row title exactly as it was.
 func (s *coordinator) maybeSummarizeTitleLocked(snapshot transcript.Snapshot) {
-	if s.summarizer == nil || s.titleRequested || s.closed || s.paused {
+	if s.titleRequested || s.closed || s.paused {
 		return
 	}
 	if strings.TrimSpace(s.snapshot.Title) != "" {
@@ -49,9 +66,15 @@ func (s *coordinator) maybeSummarizeTitleLocked(snapshot transcript.Snapshot) {
 	go s.summarizeTitle(prompt)
 }
 
-// summarizeTitle runs one bounded summarization and stores the result through
-// the coordinator's own save-and-notify path.
+// summarizeTitle resolves the summarization route (the conversation's own
+// model, else the daemon default), runs one bounded summarization on it, and
+// stores the result through the coordinator's own save-and-notify path.
 func (s *coordinator) summarizeTitle(prompt string) {
+	route, model, ok := s.titleRoute()
+	if !ok {
+		slog.Warn("hub title summarization skipped: no provider route", "session_id", s.sessionID)
+		return
+	}
 	timeout := s.titleTimeout
 	if timeout <= 0 {
 		timeout = DefaultTitleSummarizeTimeout
@@ -61,8 +84,9 @@ func (s *coordinator) summarizeTitle(prompt string) {
 		err   error
 	}
 	attempt := make(chan outcome, 1)
+	summarize := agent.NewSessionTitleSummarizer(*route, model)
 	go func() {
-		title, err := s.summarizer(prompt)
+		title, err := summarize(prompt)
 		attempt <- outcome{title: title, err: err}
 	}()
 	timer := time.NewTimer(timeout)

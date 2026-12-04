@@ -16,6 +16,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/executor/podman"
 	"github.com/yookoala/golemmus/pkg/executor/ssh"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -147,10 +148,12 @@ type supervisor struct {
 	cfg supervisorConfig
 	hub *Hub
 
-	// titleSummarizer is the hub-side session title generator built from
-	// cfg.AppConfig's default provider (nil when there is none); adopt hands
-	// it to every runtime it takes in. See summarizer.go.
-	titleSummarizer func(string) (string, error)
+	// titleRoute/titleModel are the hub-side session title fallback route from
+	// cfg.AppConfig's default provider (nil route when there is none); adopt
+	// hands them to every runtime it takes in. The conversation's own active
+	// model is preferred at summarization time. See summarizer.go.
+	titleRoute *provider.ProviderConfig
+	titleModel string
 
 	mu             sync.Mutex
 	runtimes       map[string]*Runtime
@@ -177,12 +180,14 @@ func newSupervisor(cfg supervisorConfig) *supervisor {
 	if cfg.TitleSummarizeTimeout <= 0 {
 		cfg.TitleSummarizeTimeout = DefaultTitleSummarizeTimeout
 	}
+	titleRoute, titleModel, _ := defaultTitleRoute(cfg.AppConfig)
 	return &supervisor{
-		cfg:             cfg,
-		titleSummarizer: titleSummarizerFor(cfg.AppConfig),
-		runtimes:        make(map[string]*Runtime),
-		attachRuntimes:  make(map[string]*Runtime),
-		executors:       make(map[string]*executorEntry),
+		cfg:            cfg,
+		titleRoute:     titleRoute,
+		titleModel:     titleModel,
+		runtimes:       make(map[string]*Runtime),
+		attachRuntimes: make(map[string]*Runtime),
+		executors:      make(map[string]*executorEntry),
 	}
 }
 
@@ -461,7 +466,8 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 	}
 	s.ordered = append(s.ordered, runtime)
 	runtime.hub = s.hub
-	runtime.titleSummarizer = s.titleSummarizer
+	runtime.titleRoute = s.titleRoute
+	runtime.titleModel = s.titleModel
 	runtime.titleSummarizeTimeout = s.cfg.TitleSummarizeTimeout
 	runtime.setState(RuntimeStateLive)
 	s.mu.Unlock()

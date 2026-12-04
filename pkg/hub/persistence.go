@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -45,10 +46,12 @@ type coordinator struct {
 	cancelTranscript func()
 	onStatus         func(wire.SessionStatus)
 
-	// Hub-side title generation (summarizer.go): the summarizer and its bound
-	// come from the runtime's supervisor config and never change after the
-	// coordinator is built; titleRequested records the single attempt.
-	summarizer     func(string) (string, error)
+	// Hub-side title generation (summarizer.go): defaultRoute/defaultModel are
+	// the daemon configuration's fallback route, fixed when the coordinator is
+	// built; the conversation's own active model is preferred at attempt time.
+	// titleRequested records the single attempt.
+	defaultRoute   *provider.ProviderConfig
+	defaultModel   string
 	titleTimeout   time.Duration
 	titleRequested bool
 
@@ -81,7 +84,7 @@ func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseT
 	return &coordinator{
 		database: database, directory: conversation.Directory, sessionID: conversation.ID, leaseToken: leaseToken,
 		agent: rt.Agent, projector: projectorRef{runtime: rt}, onStatus: onStatus,
-		summarizer: rt.titleSummarizer, titleTimeout: rt.titleSummarizeTimeout,
+		defaultRoute: rt.titleRoute, defaultModel: rt.titleModel, titleTimeout: rt.titleSummarizeTimeout,
 		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Preview: conversation.Preview, Title: conversation.Title},
 	}
 }
