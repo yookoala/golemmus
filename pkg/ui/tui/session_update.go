@@ -715,6 +715,9 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 		if command.Name == agent.CommandModel {
 			g.closeModelFetchNotice()
 		}
+		if command.SelectionAbandoned() {
+			return
+		}
 		if command.Message != "" {
 			g.ensureConversation()
 			if err := g.Conversation.AppendEvent(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message, End: !g.Receiving}); err != nil {

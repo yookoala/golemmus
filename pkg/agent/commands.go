@@ -81,6 +81,21 @@ type CommandEvent struct {
 	Message   string        `json:"message,omitempty"`
 }
 
+// SelectionAbandoned reports whether this event ended a model or agent
+// selection without a switch: canceled by the user, superseded by a newer
+// selection, or canceled during shutdown. The visible result is the popup
+// closing (or the newer selection's own outcome), so the event message is
+// transcript noise and the transcript builders skip it.
+func (e *CommandEvent) SelectionAbandoned() bool {
+	if e == nil {
+		return false
+	}
+	if e.Name != CommandModel && e.Name != CommandAgents {
+		return false
+	}
+	return e.Status == CommandStatusCanceled || e.Status == CommandStatusSuperseded
+}
+
 type ModelState struct {
 	ProviderKey  string `json:"provider_key"`
 	ProviderName string `json:"provider_name"`

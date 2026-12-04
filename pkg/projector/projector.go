@@ -249,6 +249,12 @@ func (p *Projector) AppendCommandNotice(event *agent.Event) error {
 	case agent.CommandStatusRejected, agent.CommandStatusFailed:
 		p.AppendError(errors.New(command.Message))
 	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
+		// An abandoned selection leaves the transcript alone: the popup
+		// closing (or the newer selection's own outcome) is the visible
+		// result. Keep this in step with GlobalState.handleCommandEvent.
+		if command.SelectionAbandoned() {
+			return nil
+		}
 		if command.Message != "" {
 			if err := p.apply(&agent.Event{Type: agent.EventTypeOperation, Content: command.Message, End: !p.receiving}); err != nil {
 				p.AppendError(err)
