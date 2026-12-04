@@ -384,10 +384,7 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 		if item.Stateful {
 			return renderStatefulNotice(text, item.State, runner), true
 		}
-		if item.State == transcript.StateFailed || item.State == transcript.StateCanceled || item.State == transcript.StateIncomplete {
-			return "\x1b[31m" + text + "\x1b[0m", true
-		}
-		return text, true
+		return renderPlainNotice(text, item.State), true
 	default:
 		return "", false
 	}
@@ -420,12 +417,84 @@ func transcriptEdge(item transcript.Item, selected bool) (string, string) {
 			case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
 				color = "#7F1D1D"
 			}
+		} else {
+			color = plainNoticeSpecFor(safeTranscriptText(item.Text), item.State).edgeColor
 		}
 	}
 	if color == "" {
 		return "", ""
 	}
 	return color, "▎"
+}
+
+type plainNoticeSpec struct {
+	edgeColor string
+	icon      string
+	ansiColor string
+}
+
+func cleanNoticeText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !strings.Contains(trimmed, "\n") && hasSingleOuterBrackets(trimmed) {
+		if inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1]); inner != "" {
+			return inner
+		}
+	}
+	return text
+}
+
+func hasSingleOuterBrackets(text string) bool {
+	if len(text) < 2 || text[0] != '[' || text[len(text)-1] != ']' {
+		return false
+	}
+	depth := 0
+	for index := 0; index < len(text); index++ {
+		switch text[index] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 && index != len(text)-1 {
+				return false
+			}
+			if depth < 0 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func plainNoticeSpecFor(text string, state transcript.State) plainNoticeSpec {
+	cleaned := strings.TrimSpace(cleanNoticeText(text))
+	switch {
+	case state == transcript.StateFailed || state == transcript.StateIncomplete:
+		return plainNoticeSpec{edgeColor: "#7F1D1D", icon: "✗", ansiColor: "\x1b[31m"}
+	case state == transcript.StateCanceled:
+		return plainNoticeSpec{edgeColor: "#854D0E", icon: "⊘", ansiColor: "\x1b[93m"}
+	case strings.HasPrefix(cleaned, "Provider unavailable:"),
+		strings.HasPrefix(cleaned, "Error:"),
+		strings.HasPrefix(cleaned, "Turn failed"),
+		strings.HasPrefix(cleaned, "Compaction failed"):
+		return plainNoticeSpec{edgeColor: "#7F1D1D", icon: "✗", ansiColor: "\x1b[31m"}
+	case strings.HasPrefix(cleaned, "Turn canceled"),
+		strings.HasPrefix(cleaned, "Compaction canceled"):
+		return plainNoticeSpec{edgeColor: "#854D0E", icon: "⊘", ansiColor: "\x1b[93m"}
+	case strings.HasPrefix(cleaned, "Auto-compaction skipped"),
+		strings.HasPrefix(cleaned, "Warning:"):
+		return plainNoticeSpec{edgeColor: "#854D0E", icon: "!", ansiColor: "\x1b[93m"}
+	case cleaned == "Conversation compacted":
+		return plainNoticeSpec{edgeColor: "#166534", icon: "✓", ansiColor: "\x1b[32m"}
+	default:
+		return plainNoticeSpec{edgeColor: "#475569", icon: "•", ansiColor: "\x1b[38;5;245m"}
+	}
+}
+
+func renderPlainNotice(text string, state transcript.State) string {
+	cleaned := cleanNoticeText(text)
+	spec := plainNoticeSpecFor(text, state)
+	body := spec.icon + "  " + cleaned
+	return spec.ansiColor + body + "\x1b[0m"
 }
 
 func renderStatefulNotice(text string, state transcript.State, runner string) string {
