@@ -438,7 +438,7 @@ func (r *modelRegistry) RestoreLastModel() {
 	if r.db != nil {
 		lastSelection, err := r.db.GetLastChoice("model")
 		if err == nil && lastSelection != nil {
-			r.switchActiveModel(lastSelection.Provider, lastSelection.ChoiceID)
+			_ = r.switchActiveModelWithoutRecording(lastSelection.Provider, lastSelection.ChoiceID)
 		}
 	}
 }

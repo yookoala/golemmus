@@ -14,8 +14,10 @@ import (
 
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
+	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -1078,5 +1080,139 @@ func TestRuntimeClosingGuardPreventsReclaim(t *testing.T) {
 	}
 	if h.sup.releaseClaim(runtime, runtime.controller) {
 		t.Fatal("releaseClaim armed grace on a closing runtime, want false")
+	}
+}
+
+func TestSupervisorRestoresLastSelectedModelOnSessionCreate(t *testing.T) {
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	if err := database.RecordChoice("model", "chosen-model", "alt"); err != nil {
+		t.Fatalf("record model choice: %v", err)
+	}
+
+	appCfg := &config.Config{
+		DefaultProvider: "default",
+		Providers: map[string]provider.ProviderConfig{
+			"default": {
+				Name:   "Default Provider",
+				Type:   "openai",
+				Model:  "default-model",
+				Models: []string{"default-model"},
+			},
+			"alt": {
+				Name:   "Alt Provider",
+				Type:   "openai",
+				Model:  "chosen-model",
+				Models: []string{"chosen-model", "profile-model"},
+			},
+		},
+	}
+
+	h, err := newSupervisedHub(supervisorConfig{
+		AppConfig: appCfg,
+		DB:        database,
+		WorkDir:   directory,
+	})
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	client := connectHub(t, h)
+	defer client.Close()
+
+	created, err := client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	runtime := h.sup.runtimeFor(created.SessionID)
+	if runtime == nil {
+		t.Fatal("missing runtime for created session")
+	}
+	gotState := runtime.Agent.ActiveModelState()
+	if gotState.ProviderKey != "alt" || gotState.ProviderName != "Alt Provider" || gotState.ModelID != "chosen-model" {
+		t.Fatalf("active model state = %+v, want alt/Alt Provider/chosen-model", gotState)
+	}
+
+	// Verify the initial ModelState event replayed to the TUI carries the restored model.
+	events, cancel := client.Subscribe()
+	defer cancel()
+	deadline := time.After(2 * time.Second)
+	var seenModel *agent.ModelState
+	for seenModel == nil {
+		select {
+		case ev := <-events:
+			if ev != nil && ev.Kind == agent.EventKindModelState && ev.ModelState != nil {
+				seenModel = ev.ModelState
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for initial EventKindModelState")
+		}
+	}
+	if seenModel.ProviderName != "Alt Provider" || seenModel.ModelID != "chosen-model" {
+		t.Fatalf("initial EventKindModelState = %+v, want Alt Provider/chosen-model", seenModel)
+	}
+
+	// Verify an explicit --agent profile model still overrides the restored DB choice.
+	agentDir := filepath.Join(directory, ".golemmus", "agents")
+	if err := os.MkdirAll(agentDir, 0755); err != nil {
+		t.Fatalf("mkdir agent dir: %v", err)
+	}
+	profileBody := "---\nmodel: alt/profile-model\n---\nYou are a coder.\n"
+	if err := os.WriteFile(filepath.Join(agentDir, "coder.md"), []byte(profileBody), 0644); err != nil {
+		t.Fatalf("write agent profile: %v", err)
+	}
+	profileClient := connectHub(t, h)
+	defer profileClient.Close()
+	profileClient.SetAttachParams(wire.AttachParams{AgentProfile: "coder"})
+	profileCreated, err := profileClient.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("create profile session: %v", err)
+	}
+	profileRuntime := h.sup.runtimeFor(profileCreated.SessionID)
+	if profileRuntime == nil {
+		t.Fatal("missing runtime for profile session")
+	}
+	profileState := profileRuntime.Agent.ActiveModelState()
+	if profileState.ProviderKey != "alt" || profileState.ModelID != "profile-model" {
+		t.Fatalf("profile active model = %+v, want alt/profile-model", profileState)
+	}
+}
+
+func TestSupervisorKeepsConfigDefaultWhenNoModelHistoryExists(t *testing.T) {
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	appCfg := &config.Config{
+		DefaultProvider: "default",
+		Providers: map[string]provider.ProviderConfig{
+			"default": {
+				Name:   "Default Provider",
+				Type:   "openai",
+				Model:  "default-model",
+				Models: []string{"default-model"},
+			},
+		},
+	}
+
+	h, err := newSupervisedHub(supervisorConfig{
+		AppConfig: appCfg,
+		DB:        database,
+		WorkDir:   directory,
+	})
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	client := connectHub(t, h)
+	defer client.Close()
+	created, err := client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	runtime := h.sup.runtimeFor(created.SessionID)
+	gotState := runtime.Agent.ActiveModelState()
+	if gotState.ProviderKey != "default" || gotState.ModelID != "default-model" {
+		t.Fatalf("active model state = %+v, want default/default-model", gotState)
 	}
 }
