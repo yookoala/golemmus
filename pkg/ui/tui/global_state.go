@@ -7,6 +7,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
@@ -88,6 +89,10 @@ type GlobalState struct {
 
 	// Conversation stores transcript data and event-assembly state across views.
 	Conversation *component.ConversationModel
+
+	// modelFetchNoticeID tracks the stateful transcript notice shown while a
+	// /models discovery is pending; cleared once the selection resolves.
+	modelFetchNoticeID transcript.ItemID
 
 	// TurnState contains progress data for the currently active agent turn.
 	TurnState

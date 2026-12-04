@@ -182,7 +182,13 @@ func (mc *modelCommand) startModelSelection(request *Request, state modelSelecti
 		if a.gate.IsShuttingDown() {
 			return
 		}
-		for _, available := range a.ListAllModels() {
+		// Validate against the same snapshot the selection popup was built
+		// from; switchActiveModel still re-checks the provider live.
+		candidates := a.CachedModels()
+		if len(candidates) == 0 {
+			candidates = a.ListAllModels()
+		}
+		for _, available := range candidates {
 			if available.ProviderKey == selected.ProviderKey && available.ID == selected.ID {
 				mc.completeModelSelection(request, &available, CommandStatusAccepted, "", "")
 				return
@@ -206,7 +212,16 @@ func (mc *modelCommand) discoverModelsForCommand(request *Request) {
 	if a.gate.IsShuttingDown() {
 		return
 	}
-	models := a.ListAllModels()
+	var models []ModelInfo
+	if cached := a.CachedModels(); len(cached) > 0 {
+		models = cached
+		// The cached list may lag the providers; refresh in the background so
+		// the next /models serves fresh data. The popup on screen keeps the
+		// list it was built from to keep its option IDs stable.
+		a.WarmModelsCache()
+	} else {
+		models = a.RefreshModels()
+	}
 	if a.gate.IsShuttingDown() {
 		return
 	}
