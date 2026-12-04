@@ -3969,6 +3969,10 @@ func TestBasicStateModelInputBoxAutoGrowsOnSoftWrapAndShrinksBack(t *testing.T) 
 	if m.InputBox.Height <= initialHeight {
 		t.Fatalf("InputBox.Height did not auto-grow on soft-wrap: got %d, initial %d", m.InputBox.Height, initialHeight)
 	}
+	grownView := ansi.Strip(m.InputBox.View())
+	if !strings.Contains(grownView, "alpha") || !strings.Contains(grownView, "tau") {
+		t.Fatalf("soft-wrapped input box hid first or last wrapped line:\n%s", grownView)
+	}
 	grownHeight := m.InputBox.Height
 
 	// Widening the terminal should shrink the input box as wrapped lines unwrap.

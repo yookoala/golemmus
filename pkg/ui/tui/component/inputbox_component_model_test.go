@@ -840,3 +840,40 @@ func TestInputBoxVisualLineCountMatchesSoftWrapping(t *testing.T) {
 		})
 	}
 }
+
+func TestInputBoxSetSizeGrowthKeepsFirstWrappedLineVisibleAndCursorPosition(t *testing.T) {
+	const outerWidth = 25 // contentWidth = 20
+	model := NewInputBoxModel("")
+	model.SetSize(outerWidth, 5) // viewportHeight = 1
+
+	// Type past the first line's width (2 wrapped rows) while viewportHeight is still 1 (this scrolls textarea's viewport down).
+	typed := "FIRSTWORD second THIRD"
+	for _, r := range typed {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	// Expand InputBox to fit both wrapped lines (viewportHeight = 2).
+	model.SetSize(outerWidth, 6)
+
+	view := ansi.Strip(model.View())
+	if !strings.Contains(view, "FIRSTWORD") || !strings.Contains(view, "THIRD") {
+		t.Fatalf("expanded input box did not keep both first and second wrapped lines visible:\n%s", view)
+	}
+
+	// Verify cursor position in the middle of a multiline draft is preserved across SetSize growth.
+	multi := NewInputBoxModel("first line\nsecond line")
+	multi.SetSize(outerWidth, 5)
+	multi.CursorToInputStart()
+	for range 3 {
+		multi, _ = multi.Update(tea.KeyMsg{Type: tea.KeyRight})
+	}
+	beforeLine := multi.TextArea.Line()
+	beforeInfo := multi.TextArea.LineInfo()
+	beforeCol := beforeInfo.StartColumn + beforeInfo.ColumnOffset
+
+	multi.SetSize(outerWidth, 6)
+	afterInfo := multi.TextArea.LineInfo()
+	afterCol := afterInfo.StartColumn + afterInfo.ColumnOffset
+	if multi.TextArea.Line() != beforeLine || afterCol != beforeCol {
+		t.Fatalf("cursor moved across SetSize: got (line=%d, col=%d), want (line=%d, col=%d)", multi.TextArea.Line(), afterCol, beforeLine, beforeCol)
+	}
+}
