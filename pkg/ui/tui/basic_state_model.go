@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -120,6 +121,10 @@ type promptHistoryRecordMsg struct {
 }
 
 type activityTickMsg time.Time
+
+// spinnerTickMsg animates spinners at the spinner's own frame rate, faster
+// than the 1 Hz activityTickMsg that refreshes the elapsed-time status.
+type spinnerTickMsg time.Time
 
 func NewBasicStateModel(initialMessage ...string) BasicStateModel {
 	return NewBasicStateModelWithData(nil, initialMessage...)
@@ -641,6 +646,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.ActivityTick {
 			statusTime = time.Time(msg.(activityTickMsg))
+		}
+		if sessionUpdate.SpinnerTick {
 			m.Sidebar.AdvanceSpinner()
 			m.OutputBox.AdvanceToolSpinner()
 		}
@@ -1178,6 +1185,12 @@ func (m *BasicStateModel) resetPromptHistoryNavigation() {
 
 func activityTick() tea.Cmd {
 	return tea.Tick(time.Second, func(now time.Time) tea.Msg { return activityTickMsg(now) })
+}
+
+// spinnerTick drives spinner animation at the dot spinner's frame rate,
+// independent of the 1 Hz activity tick.
+func spinnerTick() tea.Cmd {
+	return tea.Tick(spinner.Dot.FPS, func(now time.Time) tea.Msg { return spinnerTickMsg(now) })
 }
 
 func (m BasicStateModel) restoreInputFocus() (tea.Model, tea.Cmd) {

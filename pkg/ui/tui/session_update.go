@@ -32,6 +32,7 @@ type sessionRuntime struct {
 	pendingInitialMessage    string
 	hasPendingInitialMessage bool
 	activityTickScheduled    bool
+	spinnerTickScheduled     bool
 	titleResolved            bool
 	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
 	sandboxInitiating        bool
@@ -47,6 +48,7 @@ type SessionUpdate struct {
 	Command             tea.Cmd
 	RefreshConversation bool
 	ActivityTick        bool
+	SpinnerTick         bool
 	WindowSize          bool
 	ClearPromptDraft    bool
 	Selection           *agent.SelectionRequest
@@ -140,6 +142,14 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if g.hasReceivingActivity() {
 			effect.ActivityTick = true
 			effect.Command = g.ensureActivityTick()
+		}
+	case spinnerTickMsg:
+		runtime := g.ensureRuntime()
+		runtime.spinnerTickScheduled = false
+		effect.Handled = true
+		if g.hasReceivingActivity() {
+			effect.SpinnerTick = true
+			effect.Command = g.ensureSpinnerTick()
 		}
 	case hubSessionStatusMsg:
 		effect.Handled = true
@@ -585,16 +595,40 @@ func (g *GlobalState) waitForNextEvent(events <-chan *agent.Event) tea.Cmd {
 	return waitForAgentEventStream(events)
 }
 
+// ensureActivityTick arms the turn clocks: a 1 Hz activity tick that refreshes
+// the elapsed-time status and a faster spinner tick that animates spinners at
+// their own frame rate. Each clock re-arms independently while receiving
+// activity, and either may already be pending.
 func (g *GlobalState) ensureActivityTick() tea.Cmd {
 	if !g.hasReceivingActivity() {
 		return nil
 	}
 	runtime := g.ensureRuntime()
-	if runtime.activityTickScheduled {
+	var cmds []tea.Cmd
+	if !runtime.activityTickScheduled {
+		runtime.activityTickScheduled = true
+		cmds = append(cmds, activityTick())
+	}
+	if !runtime.spinnerTickScheduled {
+		runtime.spinnerTickScheduled = true
+		cmds = append(cmds, spinnerTick())
+	}
+	if len(cmds) == 0 {
 		return nil
 	}
-	runtime.activityTickScheduled = true
-	return activityTick()
+	return tea.Batch(cmds...)
+}
+
+func (g *GlobalState) ensureSpinnerTick() tea.Cmd {
+	if !g.hasReceivingActivity() {
+		return nil
+	}
+	runtime := g.ensureRuntime()
+	if runtime.spinnerTickScheduled {
+		return nil
+	}
+	runtime.spinnerTickScheduled = true
+	return spinnerTick()
 }
 
 func (g *GlobalState) hasReceivingActivity() bool {

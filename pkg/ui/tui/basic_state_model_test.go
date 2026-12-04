@@ -2632,6 +2632,57 @@ func TestTurnPhaseStatusAndInactivityTick(t *testing.T) {
 	}
 }
 
+func TestEnsureActivityTickArmsActivityAndSpinnerClocks(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Receiving = true
+	if model.GlobalState.ensureActivityTick() == nil {
+		t.Fatal("receiving turn scheduled no turn clock")
+	}
+	if !model.runtime.activityTickScheduled || !model.runtime.spinnerTickScheduled {
+		t.Fatalf("turn clocks: activity=%t spinner=%t; want both armed", model.runtime.activityTickScheduled, model.runtime.spinnerTickScheduled)
+	}
+	if model.GlobalState.ensureActivityTick() != nil {
+		t.Fatal("pending turn clocks scheduled a duplicate")
+	}
+}
+
+func TestSpinnerTickAnimatesSpinnersOnItsOwnFastClock(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Receiving = true
+	model.TurnPhase = agent.TurnPhaseStreamingText
+	model.syncViewedTab(time.Now())
+	if !model.Sidebar.Active {
+		t.Fatal("receiving turn did not activate the sidebar spinner")
+	}
+	before := model.Sidebar.View()
+
+	updated, activityTick := model.Update(activityTickMsg(time.Now()))
+	model = updated.(BasicStateModel)
+	if model.Sidebar.View() != before {
+		t.Fatal("the 1 Hz activity tick should not advance spinner frames")
+	}
+	if activityTick == nil || !model.runtime.activityTickScheduled {
+		t.Fatal("activity tick lost its successor")
+	}
+
+	updated, tick := model.Update(spinnerTickMsg(time.Now()))
+	model = updated.(BasicStateModel)
+	if tick == nil || !model.runtime.spinnerTickScheduled {
+		t.Fatalf("spinner tick did not schedule its successor: cmd=%t", tick != nil)
+	}
+	if model.Sidebar.View() == before {
+		t.Fatal("spinner tick did not advance the sidebar spinner frame")
+	}
+
+	model.Receiving = false
+	model.TurnPhase = agent.TurnPhaseCompleted
+	updated, _ = model.Update(spinnerTickMsg(time.Now()))
+	model = updated.(BasicStateModel)
+	if model.runtime.spinnerTickScheduled {
+		t.Fatal("late spinner tick restarted the clock after the turn ended")
+	}
+}
+
 func TestTurnPhaseSidebarMapping(t *testing.T) {
 	tests := []struct {
 		phase     agent.TurnPhase

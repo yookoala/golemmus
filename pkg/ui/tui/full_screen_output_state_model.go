@@ -86,7 +86,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			windowSize := msg.(tea.WindowSizeMsg)
 			m.resize(windowSize.Width, windowSize.Height)
 		}
-		if sessionUpdate.ActivityTick {
+		if sessionUpdate.SpinnerTick {
 			m.OutputBox.AdvanceToolSpinner()
 		}
 		if sessionUpdate.Selection != nil {
