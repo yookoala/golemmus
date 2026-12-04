@@ -600,3 +600,40 @@ func TestOutputBoxSyncViewportHeightKeepsBottomPinnedWithoutTrailingBlanks(t *te
 		t.Fatalf("manual scroll YOffset = %d, want 3", model.Viewport.YOffset)
 	}
 }
+
+func TestOutputBoxAdvanceSpinnerAnimatesLatestStreamingItem(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(60, 12)
+	model.AppendEvent(&agent.Event{
+		TurnID:       "turn-1",
+		GenerationID: "gen-1",
+		Type:         agent.EventTypeText,
+		Phase:        agent.TurnPhaseStreamingText,
+		Content:      "streaming reply",
+	})
+
+	firstFrame := strings.TrimSpace(ansi.Strip(model.toolSpinner.View()))
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, firstFrame+" streaming reply") {
+		t.Fatalf("streaming item missing top-left spinner %q: %q", firstFrame, visible)
+	}
+
+	model.AdvanceToolSpinner()
+	nextFrame := strings.TrimSpace(ansi.Strip(model.toolSpinner.View()))
+	if nextFrame == firstFrame {
+		t.Fatalf("expected spinner to advance during streaming text")
+	}
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, nextFrame+" streaming reply") {
+		t.Fatalf("streaming item did not update to next spinner frame %q: %q", nextFrame, visible)
+	}
+
+	// Completing the turn removes the spinner and makes AdvanceToolSpinner a no-op.
+	model.AppendEvent(&agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseCompleted, End: true})
+	if visible := ansi.Strip(model.Content); strings.Contains(visible, nextFrame) || !strings.Contains(visible, "streaming reply") {
+		t.Fatalf("completed item should not retain spinner: %q", visible)
+	}
+	frameAfterDone := model.toolSpinner.View()
+	model.AdvanceToolSpinner()
+	if model.toolSpinner.View() != frameAfterDone {
+		t.Fatalf("spinner advanced after turn completed: got %q, want %q", model.toolSpinner.View(), frameAfterDone)
+	}
+}
