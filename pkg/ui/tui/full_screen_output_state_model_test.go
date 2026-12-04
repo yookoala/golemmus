@@ -470,8 +470,9 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 	})
 	model.resize(model.ViewWidth, model.ViewHeight)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
-	if got := ansi.Strip(full.OutputBox.Content); !strings.HasPrefix(got, "\n▎ Thinking: \n▎ first thinking row") {
-		t.Fatalf("full-screen reasoning label is not on its own row: %q", got)
+	gotLines := strings.Split(ansi.Strip(full.OutputBox.Content), "\n")
+	if len(gotLines) < 3 || !strings.HasSuffix(gotLines[1], " Thinking: ") || gotLines[2] != "▎ first thinking row" {
+		t.Fatalf("full-screen reasoning label is not on its own row: %q", ansi.Strip(full.OutputBox.Content))
 	}
 	full.OutputBox.Viewport.SetYOffset(2)
 

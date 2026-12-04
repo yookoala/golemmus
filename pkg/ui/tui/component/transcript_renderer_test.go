@@ -1339,3 +1339,125 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 		t.Fatalf("plain AddNotice text = %q, want unchanged text", ansi.Strip(plainRow))
 	}
 }
+
+func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	tr := transcript.New()
+	if err := tr.AddUserMessage("user-1", "turn-1", "hi", "gpt-4", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTextRun("reason-1", "turn-1", "gen-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("reason-1", "line one\nline two"); err != nil {
+		t.Fatal(err)
+	}
+
+	var cache transcriptRenderCache
+	// 1. Streaming reasoning gets top-left spinner on row 0 and ▎ on body rows.
+	rendered, err := renderTranscriptWithOptions(tr.Snapshot(), 24, "", nil, nil, &cache, transcriptRenderOptions{
+		runner:               "⠋",
+		showStreamingSpinner: true,
+	})
+	if err != nil {
+		t.Fatalf("render streaming reasoning: %v", err)
+	}
+	rows := strings.Split(ansi.Strip(rendered.Content), "\n")
+	span := rendered.ItemRows["reason-1"]
+	if rows[span.Start] != "⠋ Thinking: " {
+		t.Fatalf("streaming reasoning row 0 = %q, want %q", rows[span.Start], "⠋ Thinking: ")
+	}
+	if rows[span.Start+1] != "▎ line one" {
+		t.Fatalf("streaming reasoning row 1 = %q, want %q", rows[span.Start+1], "▎ line one")
+	}
+	for row, line := range rows {
+		if w := ansi.StringWidth(line); w > 24 {
+			t.Fatalf("row %d width = %d > 24: %q", row, w, line)
+		}
+	}
+
+	// 2. Collapsed streaming reasoning still shows top-left spinner on row 0.
+	renderedCollapsed, err := renderTranscriptWithOptions(tr.Snapshot(), 24, "", nil, map[string]bool{"reason-1": true}, nil, transcriptRenderOptions{
+		runner:               "⠙",
+		showStreamingSpinner: true,
+	})
+	if err != nil {
+		t.Fatalf("render collapsed streaming reasoning: %v", err)
+	}
+	collapsedRows := strings.Split(ansi.Strip(renderedCollapsed.Content), "\n")
+	cSpan := renderedCollapsed.ItemRows["reason-1"]
+	if collapsedRows[cSpan.Start] != "⠙ Thinking: " || collapsedRows[cSpan.Start+1] != "▎ [collapsed]" {
+		t.Fatalf("collapsed streaming reasoning = %q", collapsedRows[cSpan.Start:cSpan.End])
+	}
+
+	// 3. Once assistant text starts streaming in the same generation, spinner moves to assistant text.
+	if err := tr.StartTextRun("text-1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("text-1", "hello world\nsecond line"); err != nil {
+		t.Fatal(err)
+	}
+	renderedText, err := renderTranscriptWithOptions(tr.Snapshot(), 24, "", nil, nil, &cache, transcriptRenderOptions{
+		runner:               "⠹",
+		showStreamingSpinner: true,
+	})
+	if err != nil {
+		t.Fatalf("render streaming assistant text: %v", err)
+	}
+	rows = strings.Split(ansi.Strip(renderedText.Content), "\n")
+	rSpan := renderedText.ItemRows["reason-1"]
+	tSpan := renderedText.ItemRows["text-1"]
+	if rows[rSpan.Start] != "▎ Thinking: " {
+		t.Fatalf("reasoning should stop spinning once assistant text starts: %q", rows[rSpan.Start])
+	}
+	if rows[tSpan.Start] != "⠹ hello world" || rows[tSpan.Start+1] != "  second line" {
+		t.Fatalf("streaming assistant text = %q", rows[tSpan.Start:tSpan.End])
+	}
+
+	// 4. When liveStatus is non-empty (mid-stream stall), only the ephemeral status widget spins.
+	renderedStalled, err := renderTranscriptWithOptions(tr.Snapshot(), 40, "", nil, nil, &cache, transcriptRenderOptions{
+		runner:               "⠸",
+		liveStatus:           "Waiting for provider...10s",
+		showStreamingSpinner: true,
+	})
+	if err != nil {
+		t.Fatalf("render stalled stream: %v", err)
+	}
+	stalledRows := strings.Split(ansi.Strip(renderedStalled.Content), "\n")
+	tSpan = renderedStalled.ItemRows["text-1"]
+	if stalledRows[tSpan.Start] != "hello world" {
+		t.Fatalf("stalled assistant text should not double-spin: %q", stalledRows[tSpan.Start])
+	}
+	if !strings.Contains(stalledRows[len(stalledRows)-1], "⠸ Waiting for provider...10s") {
+		t.Fatalf("expected ephemeral status spinner at bottom: %q", stalledRows[len(stalledRows)-1])
+	}
+
+	// 5. Finishing the generation removes the spinner from assistant text.
+	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	renderedDone, err := renderTranscriptWithOptions(tr.Snapshot(), 24, "", nil, nil, &cache, transcriptRenderOptions{
+		runner:               "⠼",
+		showStreamingSpinner: true,
+	})
+	if err != nil {
+		t.Fatalf("render finished generation: %v", err)
+	}
+	doneRows := strings.Split(ansi.Strip(renderedDone.Content), "\n")
+	tSpan = renderedDone.ItemRows["text-1"]
+	if doneRows[tSpan.Start] != "hello world" || doneRows[tSpan.Start+1] != "second line" {
+		t.Fatalf("finished assistant text should not have spinner or indent: %q", doneRows[tSpan.Start:tSpan.End])
+	}
+
+	// 6. Narrow width (< 3) does not panic or overflow.
+	if _, err := renderTranscriptWithOptions(tr.Snapshot(), 2, "", nil, nil, nil, transcriptRenderOptions{
+		runner:               "⠋",
+		liveStatus:           "Waiting",
+		showStreamingSpinner: true,
+	}); err != nil {
+		t.Fatalf("narrow render failed: %v", err)
+	}
+}

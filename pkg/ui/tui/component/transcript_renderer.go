@@ -40,10 +40,11 @@ type transcriptRenderCacheKey struct {
 	intent    string
 	result    string
 	error     string
-	width     int
-	selected  bool
-	expanded  bool
-	collapsed bool
+	width            int
+	selected         bool
+	expanded         bool
+	collapsed        bool
+	streamingSpinner bool
 }
 
 type transcriptRenderCacheEntry struct {
@@ -54,8 +55,9 @@ type transcriptRenderCacheEntry struct {
 }
 
 type transcriptRenderOptions struct {
-	runner     string
-	liveStatus string
+	runner               string
+	liveStatus           string
+	showStreamingSpinner bool
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
@@ -87,11 +89,16 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	itemRows := make(map[string]RowSpan)
 	row := 0
 	visibleItemCount := 0
+	var streamingItemID transcript.ItemID
+	if opts.showStreamingSpinner && strings.TrimSpace(opts.liveStatus) == "" {
+		streamingItemID = latestVisibleStreamingItemID(snapshot.Items)
+	}
 	for _, item := range snapshot.Items {
 		itemID := string(item.ID)
 		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
 		selected := itemID == selectedItemID
-		key := transcriptRenderCacheKeyFor(item, width, selected, expanded, collapsed, runner)
+		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
+		key := transcriptRenderCacheKeyFor(item, width, selected, expanded, collapsed, runner, streamingSpinner)
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
@@ -105,10 +112,16 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				} else {
 					edgeColor, edgeGlyph := transcriptEdge(item, selected)
 					hasEdge := edgeGlyph != "" && width >= 3
-					wrapWidth := width
+					spinnerText, spinnerWidth := normalizedSpinnerText(runner)
+					useStreamingSpinner := streamingSpinner && width >= spinnerWidth+2
+					gutterWidth := 0
 					if hasEdge {
-						wrapWidth = width - 2
+						gutterWidth = 2
 					}
+					if useStreamingSpinner && spinnerWidth+1 > gutterWidth {
+						gutterWidth = spinnerWidth + 1
+					}
+					wrapWidth := width - gutterWidth
 					if item.Kind == transcript.KindAssistantText {
 						text = markdownToANSI(text, wrapWidth, lipgloss.NewStyle())
 					} else if item.Kind == transcript.KindReasoning {
@@ -121,14 +134,26 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						text = "\x1b[37mThinking: \x1b[0m\n" + text
 					}
 					wrapped = sealANSILines(ansi.Wrap(text, wrapWidth, " "))
-					if hasEdge {
+					if hasEdge || useStreamingSpinner {
 						edgeCell := " "
-						if lipgloss.ColorProfile() != termenv.Ascii {
+						if hasEdge && lipgloss.ColorProfile() != termenv.Ascii {
 							edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
+						}
+						spinnerCell := spinnerText
+						if useStreamingSpinner && lipgloss.ColorProfile() != termenv.Ascii {
+							spinnerCell = spinnerStyle.Render(spinnerText)
 						}
 						lines := strings.Split(wrapped, "\n")
 						for index := range lines {
-							lines[index] = edgeCell + " " + lines[index]
+							if index == 0 && useStreamingSpinner {
+								pad := max(1, gutterWidth-spinnerWidth)
+								lines[index] = spinnerCell + strings.Repeat(" ", pad) + lines[index]
+							} else if hasEdge {
+								pad := max(1, gutterWidth-1)
+								lines[index] = edgeCell + strings.Repeat(" ", pad) + lines[index]
+							} else {
+								lines[index] = strings.Repeat(" ", gutterWidth) + lines[index]
+							}
 						}
 						wrapped = strings.Join(lines, "\n")
 					}
@@ -176,17 +201,48 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	return RenderedTranscript{Content: content.String(), ItemRows: itemRows}, nil
 }
 
+func normalizedSpinnerText(runner string) (string, int) {
+	spinnerText := strings.TrimSpace(ansi.Strip(runner))
+	if spinnerText == "" {
+		spinnerText = "⠋"
+	}
+	return spinnerText, ansi.StringWidth(spinnerText)
+}
+
+func latestVisibleStreamingItemID(items []transcript.Item) transcript.ItemID {
+	for index := len(items) - 1; index >= 0; index-- {
+		item := items[index]
+		if !transcriptItemVisible(item) {
+			continue
+		}
+		if (item.Kind == transcript.KindReasoning || item.Kind == transcript.KindAssistantText) && item.State == transcript.StateStreaming {
+			return item.ID
+		}
+		return ""
+	}
+	return ""
+}
+
+func transcriptItemVisible(item transcript.Item) bool {
+	switch item.Kind {
+	case transcript.KindUserMessage, transcript.KindAssistantText, transcript.KindReasoning:
+		return safeTranscriptText(item.Text) != ""
+	case transcript.KindToolInvocation:
+		return item.Tool != nil
+	case transcript.KindNotice:
+		return strings.TrimSpace(safeTranscriptText(item.Text)) != ""
+	default:
+		return false
+	}
+}
+
 func renderLiveStatusBlock(status, runner string, width int) string {
 	text := strings.TrimSpace(safeTranscriptText(status))
 	if text == "" || width <= 0 {
 		return ""
 	}
 	statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	spinnerText := strings.TrimSpace(ansi.Strip(runner))
-	if spinnerText == "" {
-		spinnerText = "⠋"
-	}
-	spinnerWidth := ansi.StringWidth(spinnerText)
+	spinnerText, spinnerWidth := normalizedSpinnerText(runner)
 	hasPrefix := width >= spinnerWidth+2
 	wrapWidth := width
 	if hasPrefix {
@@ -212,14 +268,17 @@ func renderLiveStatusBlock(status, runner string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool, runner string) transcriptRenderCacheKey {
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool, runner string, streamingSpinner bool) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
-		selected: selected, expanded: expanded, collapsed: collapsed,
+		selected: selected, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
 	}
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
 		key.provider = item.Provider
+	}
+	if streamingSpinner {
+		key.runner = runner
 	}
 	if item.Kind == transcript.KindNotice && item.Stateful && item.State == transcript.StateRunning {
 		key.runner = runner

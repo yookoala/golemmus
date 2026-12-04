@@ -77,7 +77,11 @@ func (m *OutputBoxCompModel) hasActiveSpinner() bool {
 	if m.LiveStatus != "" {
 		return true
 	}
-	for _, item := range m.Transcript.Snapshot().Items {
+	items := m.Transcript.Snapshot().Items
+	if latestVisibleStreamingItemID(items) != "" {
+		return true
+	}
+	for _, item := range items {
 		if (item.Kind == transcript.KindToolInvocation || item.Kind == transcript.KindNotice) && item.State == transcript.StateRunning {
 			return true
 		}
@@ -173,8 +177,9 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		effectiveCollapsedItems[itemID] = collapsed
 	}
 	rendered, err := renderTranscriptWithOptions(snapshot, max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, transcriptRenderOptions{
-		runner:     m.toolSpinner.View(),
-		liveStatus: m.LiveStatus,
+		runner:               m.toolSpinner.View(),
+		liveStatus:           m.LiveStatus,
+		showStreamingSpinner: true,
 	})
 	if err != nil {
 		return
