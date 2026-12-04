@@ -23,6 +23,7 @@ type OutputBoxCompModel struct {
 	ExpandedItems      map[string]bool
 	CollapsedItems     map[string]bool
 	ReasoningCollapsed bool
+	LiveStatus         string
 	renderCache        transcriptRenderCache
 	toolSpinner        spinner.Model
 }
@@ -53,15 +54,35 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 	}
 }
 
-// AdvanceToolSpinner refreshes running tool and stateful notices with the next dot-spinner frame.
+// SetLiveStatus updates the ephemeral bottom status line without mutating the
+// transcript. When unchanged, it is a no-op to avoid redundant renders.
+func (m *OutputBoxCompModel) SetLiveStatus(status string) {
+	if m.LiveStatus == status {
+		return
+	}
+	m.LiveStatus = status
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// AdvanceToolSpinner refreshes running tool, stateful notice, and ephemeral
+// live status widgets with the next dot-spinner frame.
 func (m *OutputBoxCompModel) AdvanceToolSpinner() {
+	if m.hasActiveSpinner() {
+		m.toolSpinner, _ = m.toolSpinner.Update(m.toolSpinner.Tick())
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	}
+}
+
+func (m *OutputBoxCompModel) hasActiveSpinner() bool {
+	if m.LiveStatus != "" {
+		return true
+	}
 	for _, item := range m.Transcript.Snapshot().Items {
 		if (item.Kind == transcript.KindToolInvocation || item.Kind == transcript.KindNotice) && item.State == transcript.StateRunning {
-			m.toolSpinner, _ = m.toolSpinner.Update(m.toolSpinner.Tick())
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (m *OutputBoxCompModel) SetSize(width, height int) {
@@ -151,7 +172,10 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	for itemID, collapsed := range m.CollapsedItems {
 		effectiveCollapsedItems[itemID] = collapsed
 	}
-	rendered, err := renderTranscriptWithCacheAndRunner(snapshot, max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, m.toolSpinner.View())
+	rendered, err := renderTranscriptWithOptions(snapshot, max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, transcriptRenderOptions{
+		runner:     m.toolSpinner.View(),
+		liveStatus: m.LiveStatus,
+	})
 	if err != nil {
 		return
 	}

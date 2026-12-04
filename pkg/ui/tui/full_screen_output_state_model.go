@@ -3,6 +3,7 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -33,6 +34,7 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 		OutputBox:   output,
 		peekActive:  global.LatestToken != "",
 	}
+	model.syncLiveStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
 }
@@ -72,6 +74,10 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.OutputBox.Title = m.SessionTitle
 	if sessionUpdate.Handled {
+		statusTime := time.Now()
+		if sessionUpdate.ActivityTick {
+			statusTime = time.Time(msg.(activityTickMsg))
+		}
 		if sessionUpdate.TokenPeek != "" {
 			m.peekActive = true
 			m.peekFrame = (m.peekFrame + 1) % len(fullScreenPeekFrames)
@@ -89,6 +95,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.SpinnerTick {
 			m.OutputBox.AdvanceToolSpinner()
 		}
+		m.syncLiveStatus(statusTime)
 		if sessionUpdate.Selection != nil {
 			return m.returnToBasic(sessionUpdate.Selection), sessionUpdate.Command
 		}
@@ -161,6 +168,11 @@ func (m *FullScreenOutputStateModel) bindActiveConversation() {
 		m.OutputBox.Transcript = conversation.Transcript
 		m.OutputBox.Refresh()
 	}
+	m.syncLiveStatus(time.Now())
+}
+
+func (m *FullScreenOutputStateModel) syncLiveStatus(now time.Time) {
+	m.OutputBox.SetLiveStatus(outputLiveStatus(m.GlobalState.viewedState(), now))
 }
 
 func (m *FullScreenOutputStateModel) scroll(delta int) {

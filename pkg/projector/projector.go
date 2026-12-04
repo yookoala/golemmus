@@ -579,12 +579,6 @@ func isTerminalGenerationState(state agent.GenerationState) bool {
 
 func phaseNotice(event *agent.Event) string {
 	switch event.Phase {
-	case agent.TurnPhaseNoRecentActivity:
-		return "[No activity for " + event.Detail + "]"
-	case agent.TurnPhaseCheckingProvider:
-		return "[Checking provider reachability]"
-	case agent.TurnPhaseProviderReachable:
-		return "[Provider reachable; active stream may still be stalled]"
 	case agent.TurnPhaseProviderUnavailable:
 		return "[Provider unavailable: " + event.Detail + "]"
 	case agent.TurnPhaseCanceled:

@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -534,5 +535,48 @@ func TestFullScreenOutputPreservesSandboxInitiatingStatusAndGating(t *testing.T)
 	full = updatedFull.(FullScreenOutputStateModel)
 	if full.GlobalState.isSandboxInitiating() {
 		t.Fatal("expected sandboxInitiating cleared in full-screen view on succeeded event")
+	}
+}
+
+func TestFullScreenOutputStateModelSyncsProviderLiveStatus(t *testing.T) {
+	start := time.Date(2026, 12, 5, 10, 30, 0, 0, time.Local)
+	global := GlobalState{
+		Initialized:  true,
+		ViewWidth:    80,
+		ViewHeight:   20,
+		Conversation: component.NewConversationModel(),
+		TurnState: TurnState{
+			Receiving:    true,
+			ActiveTurnID: "turn-1",
+			TurnPhase:    agent.TurnPhaseConnecting,
+			LastActivity: start,
+		},
+	}
+	full := NewFullScreenOutputStateModel(global, component.NewOutputBoxModelWithConversation(global.Conversation))
+	updated, _ := full.Update(activityTickMsg(start.Add(6 * time.Second)))
+	full = updated.(FullScreenOutputStateModel)
+	if full.OutputBox.LiveStatus != "Waiting for provider...6s" {
+		t.Fatalf("full-screen LiveStatus = %q, want %q", full.OutputBox.LiveStatus, "Waiting for provider...6s")
+	}
+
+	updated, _ = full.Update(agentEventMsg{event: &agent.Event{
+		TurnID:     "turn-1",
+		Type:       agent.EventTypeOperation,
+		Phase:      agent.TurnPhaseProviderReachable,
+		OccurredAt: time.Date(2026, 12, 5, 10, 30, 15, 0, time.Local),
+	}})
+	full = updated.(FullScreenOutputStateModel)
+	if full.OutputBox.LiveStatus != "Waiting for provider (reachable at 10:30)..." {
+		t.Fatalf("full-screen LiveStatus when reachable = %q", full.OutputBox.LiveStatus)
+	}
+
+	updated, _ = full.Update(agentEventMsg{event: &agent.Event{
+		TurnID: "turn-1",
+		Phase:  agent.TurnPhaseCompleted,
+		End:    true,
+	}})
+	full = updated.(FullScreenOutputStateModel)
+	if full.OutputBox.LiveStatus != "" {
+		t.Fatalf("full-screen LiveStatus after turn completion = %q, want empty", full.OutputBox.LiveStatus)
 	}
 }
