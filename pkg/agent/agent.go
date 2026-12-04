@@ -379,6 +379,16 @@ func (a *Agent) ActiveModelState() ModelState {
 	return a.modelRegistry.ActiveModelState()
 }
 
+// ActiveProviderRoute returns a copy of the provider configuration bound to
+// the active model together with the active model ID, or (nil, "") when no
+// provider is bound. Callers outside the agent — the hub's title summarizer —
+// use it to run one-shot completions on the conversation's own model.
+func (a *Agent) ActiveProviderRoute() (*provider.ProviderConfig, string) {
+	cfg, model, unlock := a.modelRegistry.SnapshotActiveRoute()
+	defer unlock()
+	return cfg, model
+}
+
 // RegisterCommand adds an externally implemented command to the registry.
 // Must be called before the agent's run loop starts. The name must be
 // non-empty and unused.
