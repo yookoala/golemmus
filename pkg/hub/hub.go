@@ -70,26 +70,32 @@ type Runtime struct {
 	restoreMu      sync.Mutex
 	restores       map[string]*session.SessionRestoreHandoff
 
-	// stateMu guards the lifecycle state (runtimeState) the supervisor drives
-	// (closed → restoring → live → detached → closed) and the closing flag set
-	// before final save so a runtime mid-close cannot be re-claimed.
-	stateMu sync.Mutex
-	state   runtimeState
-	closing bool
+	// stateMu guards the internal residency flags the supervisor drives:
+	// restoring (cold attach handoff in flight), closing (shutting down before
+	// final save so no concurrent attach/view can re-claim), and closed (final
+	// save and lease release completed). None of these are exposed on the wire.
+	stateMu   sync.Mutex
+	restoring bool
+	closing   bool
+	closed    bool
 
 	// syntheticID identifies an in-memory runtime adopted via hub.New without
 	// a database so callers can still attach to it by session id.
 	syntheticID string
 
-	// controller is the connection holding this runtime's controller claim, and
-	// graceTimer is the pending detach-grace close; both are supervisor-owned
-	// and guarded by supervisor.mu. turnMu guards the in-flight main-turn id
-	// the grace drain waits on.
-	controller    *conn
-	graceTimer    *time.Timer
-	turnMu        sync.Mutex
-	activeTurnID  string
-	agentExitOnce sync.Once
+	// controller is the connection holding this runtime's controller claim;
+	// lastPublicState, idleSince, cooldownTimer, and cooldownGen track public
+	// state transitions and idle warm-cooldown eviction. All five are
+	// supervisor-owned and guarded by supervisor.mu. turnMu guards the
+	// in-flight main-turn id.
+	controller      *conn
+	lastPublicState string
+	idleSince       time.Time
+	cooldownTimer   *time.Timer
+	cooldownGen     uint64
+	turnMu          sync.Mutex
+	activeTurnID    string
+	agentExitOnce   sync.Once
 
 	// titleRoute/titleModel/titleSummarizeTimeout come from the supervisor
 	// config at adopt time and feed the coordinator's one-shot hub-side title
@@ -467,12 +473,11 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 			return
 		}
 		if oldRuntime != nil && oldRuntime != target && oldRole == roleController {
-			if detached := h.sup.releaseClaim(oldRuntime, c); detached {
-				h.sup.notifyRuntimeState(oldRuntime, "", "", string(RuntimeStateDetached))
-			}
 			c.runtimeMu.Lock()
 			c.runtime, c.role = target, roleViewer
 			c.runtimeMu.Unlock()
+			h.sup.releaseClaim(oldRuntime, c)
+			h.sup.reconcileRuntime(target)
 		} else if oldRuntime != target {
 			c.runtimeMu.Lock()
 			c.runtime = target
@@ -480,6 +485,10 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 				c.role = roleViewer
 			}
 			c.runtimeMu.Unlock()
+			if oldRuntime != nil {
+				h.sup.reconcileRuntime(oldRuntime)
+			}
+			h.sup.reconcileRuntime(target)
 		}
 	}
 	c.attachMu.Lock()
@@ -540,7 +549,7 @@ func requiresSessionController(method string) bool {
 
 // handleSessionsCreate creates a fresh directory-bound conversation session
 // row + runtime + lease, claims the controller role for the calling
-// connection, and notifies session_state (live).
+// connection, and notifies session_state (attached).
 func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) {
 	var params wire.SessionsCreateParams
 	if len(request.Params) > 0 {
@@ -556,12 +565,14 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 	oldRuntime, oldRole := c.runtime, c.role
 	c.runtime, c.role = runtime, roleController
 	c.runtimeMu.Unlock()
-	if oldRuntime != nil && oldRuntime != runtime && oldRole == roleController {
-		if detached := h.sup.releaseClaim(oldRuntime, c); detached {
-			h.sup.notifyRuntimeState(oldRuntime, "", "", string(RuntimeStateDetached))
+	if oldRuntime != nil && oldRuntime != runtime {
+		if oldRole == roleController {
+			h.sup.releaseClaim(oldRuntime, c)
+		} else {
+			h.sup.reconcileRuntime(oldRuntime)
 		}
 	}
-	h.sup.notifyRuntimeState(runtime, summary.ID, RoleWireController, string(RuntimeStateLive))
+	h.sup.notifyRuntimeState(runtime, summary.ID, RoleWireController, h.sup.publicState(runtime))
 	return wire.SessionsAttachResult{
 		SessionID: summary.ID,
 		Role:      RoleWireController,
@@ -571,11 +582,11 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 }
 
 // handleSessionsAttach claims the controller role on one conversation session.
-// A live (or detached, or restoring) runtime answers with a live-join result
-// carrying the journal cursor; a closed row first gets a directory-bound
-// runtime in restoring and a PrepareRestore-shaped handoff the client
-// completes through restore_commit/restore_reject. A session another
-// connection already controls reports the typed session_busy rejection.
+// A warm runtime answers with a live-join result carrying the journal cursor;
+// an evicted row first gets a directory-bound runtime in internal restoring
+// substate and a PrepareRestore-shaped handoff the client completes through
+// restore_commit/restore_reject. A session another connection already controls
+// reports the typed session_busy rejection.
 func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) {
 	var params wire.SessionsAttachParams
 	if err := json.Unmarshal(request.Params, &params); err != nil {
@@ -597,12 +608,14 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 	oldRuntime, oldRole := c.runtime, c.role
 	c.runtime, c.role = runtime, roleController
 	c.runtimeMu.Unlock()
-	if oldRuntime != nil && oldRuntime != runtime && oldRole == roleController {
-		if detached := h.sup.releaseClaim(oldRuntime, c); detached {
-			h.sup.notifyRuntimeState(oldRuntime, "", "", string(RuntimeStateDetached))
+	if oldRuntime != nil && oldRuntime != runtime {
+		if oldRole == roleController {
+			h.sup.releaseClaim(oldRuntime, c)
+		} else {
+			h.sup.reconcileRuntime(oldRuntime)
 		}
 	}
-	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireController, string(runtime.currentState()))
+	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireController, h.sup.publicState(runtime))
 
 	if !cold {
 		return wire.SessionsAttachResult{
@@ -673,12 +686,15 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 	oldRuntime, oldRole := c.runtime, c.role
 	c.runtime, c.role = runtime, roleViewer
 	c.runtimeMu.Unlock()
-	if oldRuntime != nil && oldRole == roleController {
-		if detached := h.sup.releaseClaim(oldRuntime, c); detached {
-			h.sup.notifyRuntimeState(oldRuntime, "", "", string(RuntimeStateDetached))
+	if oldRuntime != nil {
+		if oldRole == roleController {
+			h.sup.releaseClaim(oldRuntime, c)
+		} else if oldRuntime != runtime {
+			h.sup.reconcileRuntime(oldRuntime)
 		}
 	}
-	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, string(runtime.currentState()))
+	h.sup.reconcileRuntime(runtime)
+	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, h.sup.publicState(runtime))
 	return wire.SessionsAttachResult{
 		SessionID: params.SessionID,
 		Role:      RoleWireViewer,
@@ -730,16 +746,14 @@ func (h *Hub) handleSessionsDetach(c *conn, request wire.Request) (any, string) 
 	}
 	c.runtime, c.role = nil, roleNone
 	c.runtimeMu.Unlock()
-	detached := h.sup.detachConnection(c, target, role)
-	if detached {
-		h.sup.notifyRuntimeState(target, params.SessionID, "", string(RuntimeStateDetached))
-	}
+	h.sup.detachConnection(c, target, role)
 	return map[string]bool{"accepted": true}, ""
 }
 
 // releaseConn reports a closed connection to the supervisor: a controller
-// claim it held is released into the detach grace, and a departing viewer on
-// an uncontrolled runtime re-arms grace if it was the last connection.
+// claim it held is released and runtime state is reconciled, and a departing
+// viewer on an idle uncontrolled runtime arms cooldown if it was the last
+// connection.
 func (h *Hub) releaseConn(c *conn) {
 	c.runtimeMu.Lock()
 	runtime, role := c.runtime, c.role
@@ -748,35 +762,41 @@ func (h *Hub) releaseConn(c *conn) {
 	if runtime == nil {
 		return
 	}
-	if h.sup.connClosed(c, runtime, role) {
-		h.sup.notifyRuntimeState(runtime, "", "", string(RuntimeStateDetached))
-	}
+	h.sup.connClosed(c, runtime, role)
 }
 
 // record fans this runtime's agent event stream into its canonical projector
 // and its journal, mirroring the TUI's event routing (session_update.go
 // agentEventMsg) for the main conversation. It also tracks the in-flight main
-// turn so the detach-grace drain knows what to wait for.
+// turn and reconciles runtime state on main turn start/end and subagent events.
 func (rt *Runtime) record(events <-chan *agent.Event) {
 	for event := range events {
 		if event == nil {
 			return
 		}
-		if event.Kind == agent.EventKindTurn {
+		reconcile := false
+		if event.Kind == agent.EventKindTurn && event.SubagentID == "" {
 			rt.turnMu.Lock()
 			if event.End {
 				if rt.activeTurnID == event.TurnID {
 					rt.activeTurnID = ""
+					reconcile = true
 				}
 			} else if rt.activeTurnID == "" {
 				rt.activeTurnID = event.TurnID
+				reconcile = true
 			}
 			rt.turnMu.Unlock()
+		} else if event.Kind == agent.EventKindSubagent {
+			reconcile = true
 		}
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)
 		rt.projMu.Unlock()
 		rt.Journal.append(wire.EventFrameOf(event))
+		if reconcile && rt.hub != nil && rt.hub.sup != nil {
+			rt.hub.sup.reconcileRuntime(rt)
+		}
 	}
 }
 

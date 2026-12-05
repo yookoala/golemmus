@@ -249,28 +249,28 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 	}); frame.Error == "" || !strings.Contains(frame.Error, "controller") {
 		t.Fatalf("send after viewer detach = %q, want a controller-role rejection", frame.Error)
 	}
-	if info := sessionRuntimeInfo(t, second, "b-list-live", sessionID); !info.Live || info.State != string(RuntimeStateLive) {
-		t.Fatalf("session state after a viewer detach = %+v, want the runtime to stay live", info)
+	if info := sessionRuntimeInfo(t, second, "b-list-live", sessionID); !info.Live || info.State != wire.SessionStateAttached {
+		t.Fatalf("session state after a viewer detach = %+v, want the runtime to stay attached", info)
 	}
 
-	// The controller detaches: the runtime goes detached, then a re-attach
-	// within grace returns a live-join controller result.
+	// The controller detaches: the runtime goes idle in cooldown, then a re-attach
+	// within cooldown returns a live-join controller result.
 	mustRPC(t, controller, "c-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
-	waitFor(t, "the default runtime to report detached", func() bool {
+	waitFor(t, "the default runtime to report idle", func() bool {
 		runtime := h.sup.runtimeFor(sessionID)
-		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+		return runtime != nil && h.sup.publicState(runtime) == wire.SessionStateIdle
 	})
 	reattach := decodeAttachResult(t, mustRPC(t, controller, "c-reattach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}))
 	if reattach.Role != RoleWireController || reattach.SessionID != sessionID || reattach.AttachSeq == 0 {
 		t.Fatalf("live-join result = %+v, want the controller role with a journal cursor", reattach)
 	}
-	if runtime := h.sup.runtimeFor(sessionID); runtime == nil || runtime.currentState() != RuntimeStateLive {
-		t.Fatalf("re-attach did not return the runtime to live: %+v", runtime)
+	if runtime := h.sup.runtimeFor(sessionID); runtime == nil || h.sup.publicState(runtime) != wire.SessionStateAttached {
+		t.Fatalf("re-attach did not return the runtime to attached: %+v", runtime)
 	}
 
-	// A cold attach on a closed row opens a restoring runtime, holds the
-	// controller claim for its conn (busy for others, viewer allowed), and
-	// completes through the unchanged restore_commit protocol.
+	// A cold attach on a closed row opens an internally restoring runtime (reporting
+	// public state attached), holds the controller claim for its conn (busy for
+	// others, viewer allowed), and completes through the unchanged restore_commit protocol.
 	row := createConversationRow(t, database, directory, "cold attach row")
 	cold := dialRawHub(t, h)
 	coldResult := decodeAttachResult(t, mustRPC(t, cold, "cold-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}))
@@ -278,8 +278,8 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 		coldResult.Session == nil || coldResult.Session.ID != row.ID {
 		t.Fatalf("cold attach result = %+v, want a PrepareRestore-shaped claim", coldResult)
 	}
-	if runtime := h.sup.runtimeFor(row.ID); runtime == nil || runtime.currentState() != RuntimeStateRestoring {
-		t.Fatalf("cold attach runtime state = %v, want restoring", runtime)
+	if runtime := h.sup.runtimeFor(row.ID); runtime == nil || !runtime.isRestoring() || h.sup.publicState(runtime) != wire.SessionStateAttached {
+		t.Fatalf("cold attach runtime = %v, want restoring=true and public state=%q", runtime, wire.SessionStateAttached)
 	}
 	if frame := rpcRoundTrip(t, second, "cold-busy", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: row.ID}); frame.Error == "" ||
 		!strings.Contains(frame.Error, sessionBusyReason) {
@@ -294,8 +294,8 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 	if commitResult.AttachID != coldResult.AttachID || commitResult.Session.ID != row.ID {
 		t.Fatalf("restore_commit result = %+v, want the cold attach's handoff %s", commitResult, coldResult.AttachID)
 	}
-	if info := sessionRuntimeInfo(t, second, "b-list-cold", row.ID); info.State != string(RuntimeStateLive) || !info.Live {
-		t.Fatalf("cold-attached session after commit = %+v, want live", info)
+	if info := sessionRuntimeInfo(t, second, "b-list-cold", row.ID); info.State != wire.SessionStateAttached || !info.Live {
+		t.Fatalf("cold-attached session after commit = %+v, want attached", info)
 	}
 }
 
@@ -328,9 +328,9 @@ func TestDetachGraceKeepAliveAndReattach(t *testing.T) {
 	})
 	// The turn is still streaming (10 chunks at 120ms); detach while it runs.
 	mustRPC(t, controller, "g-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
-	waitFor(t, "the detached state while the turn is in flight", func() bool {
+	waitFor(t, "the running state while the turn is in flight", func() bool {
 		runtime := h.sup.runtimeFor(sessionID)
-		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+		return runtime != nil && h.sup.publicState(runtime) == wire.SessionStateRunning
 	})
 
 	// The in-flight turn completes despite the detach, and the viewer keeps
@@ -349,8 +349,8 @@ func TestDetachGraceKeepAliveAndReattach(t *testing.T) {
 	if row.LeaseToken == "" || row.LeaseExpiresAt == nil || !row.LeaseExpiresAt.After(time.Now()) {
 		t.Fatalf("detached session lease = %+v, want the hub lease renewed throughout grace", row)
 	}
-	if info := sessionRuntimeInfo(t, viewer, "v-list", sessionID); !info.Live || info.State != string(RuntimeStateDetached) {
-		t.Fatalf("sessions_list during grace = %+v, want detached-but-live", info)
+	if info := sessionRuntimeInfo(t, viewer, "v-list", sessionID); info.Live || info.State != wire.SessionStateIdle {
+		t.Fatalf("sessions_list after turn with viewer only = %+v, want idle (live=false)", info)
 	}
 
 	// Re-attach within grace: same runtime, controller role, agent still
@@ -359,8 +359,8 @@ func TestDetachGraceKeepAliveAndReattach(t *testing.T) {
 	if rejoin.Role != RoleWireController || rejoin.AttachSeq == 0 {
 		t.Fatalf("re-attach result = %+v, want a live-join controller claim", rejoin)
 	}
-	if runtime := h.sup.runtimeFor(sessionID); runtime == nil || runtime.currentState() != RuntimeStateLive {
-		t.Fatal("re-attach did not restore the live state")
+	if runtime := h.sup.runtimeFor(sessionID); runtime == nil || h.sup.publicState(runtime) != wire.SessionStateAttached {
+		t.Fatal("re-attach did not restore the attached state")
 	}
 	mustRPC(t, controller, "g-send-2", wire.MethodSend, wire.SendParams{
 		Request: agent.Request{Content: "post rejoin prompt", TurnID: "grace-turn-2"},
@@ -405,9 +405,9 @@ func TestGraceExpiryClosesRuntimeAndReleasesLease(t *testing.T) {
 	})
 
 	mustRPC(t, client, "x-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: row.ID})
-	waitFor(t, "the attached runtime to report detached", func() bool {
+	waitFor(t, "the attached runtime to report idle", func() bool {
 		runtime := h.sup.runtimeFor(row.ID)
-		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+		return runtime != nil && h.sup.publicState(runtime) == wire.SessionStateIdle
 	})
 	// Nobody re-attaches and the connection goes away: the grace timer expires.
 	client.conn.Close()
@@ -492,9 +492,9 @@ func TestShutdownSavesAllRuntimes(t *testing.T) {
 		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "shutdown-turn-2"
 	})
 	mustRPC(t, second, "s2-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: secondRow.ID})
-	waitFor(t, "the attached runtime to report detached before shutdown", func() bool {
+	waitFor(t, "the attached runtime to report idle before shutdown", func() bool {
 		runtime := h.sup.runtimeFor(secondRow.ID)
-		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+		return runtime != nil && h.sup.publicState(runtime) == wire.SessionStateIdle
 	})
 
 	mustRPC(t, first, "s-shutdown", wire.MethodShutdown, nil)
@@ -559,21 +559,21 @@ func TestViewerDepartureReArmsExpiredDetachGrace(t *testing.T) {
 	viewer := dialRawHub(t, h)
 	mustRPC(t, viewer, "v-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: row.ID})
 	mustRPC(t, controller, "v-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: row.ID})
-	waitFor(t, "the detached runtime state", func() bool {
+	waitFor(t, "the idle runtime state", func() bool {
 		runtime := h.sup.runtimeFor(row.ID)
-		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+		return runtime != nil && h.sup.publicState(runtime) == wire.SessionStateIdle
 	})
 	controller.conn.Close()
 
-	// The grace expires while the viewer is still attached: the runtime is
-	// deliberately left alone, heartbeat renewing its lease.
+	// The grace window elapses while the viewer is still attached: the runtime is
+	// kept warm in memory, heartbeat renewing its lease, while reporting idle.
 	time.Sleep(cfg.DetachGrace + time.Second)
 	runtime := h.sup.runtimeFor(row.ID)
 	if runtime == nil {
 		t.Fatal("the runtime closed while its viewer was still attached")
 	}
-	if state := runtime.currentState(); state != RuntimeStateDetached {
-		t.Fatalf("viewer-held runtime state = %s, want detached", state)
+	if state := h.sup.publicState(runtime); state != wire.SessionStateIdle {
+		t.Fatalf("viewer-held runtime state = %s, want %s", state, wire.SessionStateIdle)
 	}
 
 	// The last attached connection — the viewer — departs after the grace
@@ -609,4 +609,89 @@ func TestViewerDepartureReArmsExpiredDetachGrace(t *testing.T) {
 	if reopened.AttachID == "" || reopened.Session == nil || reopened.Session.ID != row.ID {
 		t.Fatalf("reopen attach = %+v, want a cold handoff over the same row", reopened)
 	}
+}
+
+func TestDetachedRunningTurnSurvivesPastCooldown(t *testing.T) {
+	// Stream lasts longer than DetachGrace; detaching must keep the session
+	// "running" past DetachGrace and only evict once the turn completes + cooldown elapses.
+	server := slowStreamingMockServer(t, "long running background reply", 6, 150*time.Millisecond)
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	cfg := supervisorConfigFor(server.URL, database, dir)
+	cfg.DetachGrace = 250 * time.Millisecond
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+	sessionID := created.SessionID
+
+	mustRPC(t, controller, "send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "run in background", TurnID: "bg-turn"},
+	})
+	// Wait until the runtime observes active work, then detach the controller.
+	waitFor(t, "runtime to enter running state", func() bool {
+		rt := h.sup.runtimeFor(sessionID)
+		return rt != nil && h.sup.publicState(rt) == wire.SessionStateRunning
+	})
+	mustRPC(t, controller, "detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
+
+	// Past DetachGrace while the turn is still streaming: runtime must stay alive and "running".
+	time.Sleep(cfg.DetachGrace + 100*time.Millisecond)
+	observer := dialRawHub(t, h)
+	info := sessionRuntimeInfo(t, observer, "list-running", sessionID)
+	if info.State != wire.SessionStateRunning || !info.Live {
+		t.Fatalf("detached running session = %+v, want state=%q live=true", info, wire.SessionStateRunning)
+	}
+
+	// Once the turn finishes and cooldown expires, the runtime evicts cleanly and reports "idle".
+	waitFor(t, "runtime to evict after turn completes and cooldown expires", func() bool {
+		return h.sup.runtimeFor(sessionID) == nil
+	})
+	info = sessionRuntimeInfo(t, observer, "list-idle", sessionID)
+	if info.State != wire.SessionStateIdle || info.Live {
+		t.Fatalf("post-cooldown session = %+v, want state=%q live=false", info, wire.SessionStateIdle)
+	}
+}
+
+func TestIdleViewerKeepsRuntimeWarmAndReportsIdle(t *testing.T) {
+	server := streamingMockServer(t, "viewer warm reply")
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	cfg := supervisorConfigFor(server.URL, database, dir)
+	cfg.DetachGrace = 200 * time.Millisecond
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+	sessionID := created.SessionID
+
+	viewer := dialRawHub(t, h)
+	mustRPC(t, viewer, "view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})
+
+	// Controller leaves: session reports "idle" (Live=false), but viewer keeps runtime warm past DetachGrace.
+	mustRPC(t, controller, "detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionID})
+	time.Sleep(cfg.DetachGrace + 150*time.Millisecond)
+	if h.sup.runtimeFor(sessionID) == nil {
+		t.Fatal("runtime was evicted while viewer was still attached")
+	}
+	info := sessionRuntimeInfo(t, viewer, "list-viewed-idle", sessionID)
+	if info.State != wire.SessionStateIdle || info.Live {
+		t.Fatalf("viewer-held idle session = %+v, want state=%q live=false", info, wire.SessionStateIdle)
+	}
+
+	// Closing the last viewer arms cooldown and evicts the runtime.
+	viewer.conn.Close()
+	waitFor(t, "runtime to evict after last viewer disconnects", func() bool {
+		return h.sup.runtimeFor(sessionID) == nil
+	})
 }

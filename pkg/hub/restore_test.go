@@ -377,7 +377,8 @@ func TestColdAttachRejectAndReattach(t *testing.T) {
 	if ids := runtime.pendingRestoreIDs(); len(ids) != 0 {
 		t.Fatalf("pending handoffs after commit = %v, want none", ids)
 	}
-	if runtime.SessionID() != seeded.ID || runtime.currentState() != RuntimeStateLive {
-		t.Fatalf("runtime after commit = (%s, %s), want (%s, live)", runtime.SessionID(), runtime.currentState(), seeded.ID)
+	if runtime.SessionID() != seeded.ID || runtime.isRestoring() || h.sup.publicState(runtime) != wire.SessionStateAttached {
+		t.Fatalf("runtime after commit = (%s, restoring=%v, state=%s), want (%s, restoring=false, %s)",
+			runtime.SessionID(), runtime.isRestoring(), h.sup.publicState(runtime), seeded.ID, wire.SessionStateAttached)
 	}
 }

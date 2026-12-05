@@ -413,10 +413,21 @@ type SessionsListParams struct {
 	Directory string `json:"directory,omitempty"`
 }
 
+// Public session lifecycle states reported on the wire in SessionRuntimeInfo
+// and SessionStateParams. Internal hub substates (restoring, warm cooldown,
+// closing/closed) are never exposed on the wire.
+const (
+	SessionStateRunning  = "running"
+	SessionStateAttached = "attached"
+	SessionStateIdle     = "idle"
+)
+
 // SessionRuntimeInfo is one conversation row plus the hub-side state of the
-// runtime driving it: State is "closed" (a row with no agent), "restoring",
-// "live", or "detached", and Live is true for every state that holds a running
-// agent. Row blobs (history, transcript) stay hub-side.
+// runtime driving it: State is "running" (active turn, subagent, or sandbox
+// startup), "attached" (controller attached with no active work), or "idle"
+// (no active work and no controller, whether evicted or warm in cooldown/viewed).
+// Live is true for "running" and "attached", and false for "idle". Row blobs
+// (history, transcript) stay hub-side.
 type SessionRuntimeInfo struct {
 	SessionSummary
 	Live  bool   `json:"live"`
@@ -461,8 +472,8 @@ type SessionsAttachResult struct {
 }
 
 // SessionStateParams is the payload of the session_state notification the hub
-// emits when a session's runtime changes lifecycle state or a connection's
-// role on it changes.
+// emits when a session's public state ("running", "attached", or "idle")
+// changes or a connection's role on it changes.
 type SessionStateParams struct {
 	SessionID string `json:"session_id"`
 	Role      string `json:"role,omitempty"`

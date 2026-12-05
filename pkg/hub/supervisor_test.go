@@ -445,8 +445,8 @@ func TestConnWriteDeadlineDisconnectsStalledConnection(t *testing.T) {
 	}
 	var lastEventSeq uint64
 	for _, frame := range frames[:len(frames)-1] {
-		if frame.ID != "" {
-			// The subscribe response itself, which is not an event frame.
+		if frame.ID != "" || frame.Method == wire.NotifySessionState {
+			// Skip the subscribe response and session_state lifecycle transitions.
 			continue
 		}
 		if frame.Method != wire.NotifyEvent {
@@ -745,7 +745,11 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	}
 	defer h.Close()
 
-	// Create a session in dirA and drive a turn; runtime B is opened alongside.
+	// Attach a second client to rowB, then create a session in dirA and drive a
+	// turn so dirA is newest while both sessions have active controllers.
+	clientB := dialRawHub(t, h)
+	mustRPC(t, clientB, "attach-b", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rowB.ID})
+
 	client := connectHub(t, h)
 	defer client.Close()
 	created, err := client.CreateSession(dirA)
@@ -760,9 +764,6 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	}
 	if err := waitForTurnEnd(t, events); err != nil {
 		t.Fatalf("turn: %v", err)
-	}
-	if _, err := h.sup.openRuntime(rowB.ID, wire.AttachParams{}); err != nil {
-		t.Fatalf("open runtime B: %v", err)
 	}
 
 	connSide, serverSide := net.Pipe()
@@ -789,8 +790,8 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	if hubRow.Directory != dirA || hubRow.Preview != "listing prompt" {
 		t.Fatalf("hub row summary = %+v, want its directory and prompt preview", hubRow)
 	}
-	if !hubRow.Live || hubRow.State != string(RuntimeStateLive) {
-		t.Fatalf("hub row state = %+v, want live", hubRow)
+	if !hubRow.Live || hubRow.State != wire.SessionStateAttached {
+		t.Fatalf("hub row state = %+v, want attached", hubRow)
 	}
 	openedRow, ok := byID[rowB.ID]
 	if !ok {
@@ -799,15 +800,15 @@ func TestSessionsListCarriesLiveState(t *testing.T) {
 	if openedRow.Directory != dirB || openedRow.Preview != "listing session b" {
 		t.Fatalf("opened row summary = %+v, want the stored directory and preview", openedRow)
 	}
-	if !openedRow.Live || openedRow.State != string(RuntimeStateLive) {
-		t.Fatalf("opened row state = %+v, want live", openedRow)
+	if !openedRow.Live || openedRow.State != wire.SessionStateAttached {
+		t.Fatalf("opened row state = %+v, want attached", openedRow)
 	}
 	quietRow, ok := byID[rowC.ID]
 	if !ok {
 		t.Fatalf("sessions_list omits row %s: %+v", rowC.ID, listed)
 	}
-	if quietRow.Live || quietRow.State != string(RuntimeStateClosed) {
-		t.Fatalf("unopened row state = %+v, want closed", quietRow)
+	if quietRow.Live || quietRow.State != wire.SessionStateIdle {
+		t.Fatalf("unopened row state = %+v, want idle", quietRow)
 	}
 
 	if err := wireClient.send(hubRequest("list-dir-b", wire.MethodSessionsList, wire.SessionsListParams{Directory: dirB})); err != nil {
@@ -878,8 +879,8 @@ func TestHubNoPromotedRuntimeState(t *testing.T) {
 	}
 
 	h.Close()
-	if state := runtime.currentState(); state != RuntimeStateClosed {
-		t.Fatalf("runtime state after Hub.Close = %q, want closed: Close must route through the supervisor's runtimes", state)
+	if !runtime.isClosed() {
+		t.Fatalf("runtime not closed after Hub.Close: Close must route through the supervisor's runtimes")
 	}
 }
 
@@ -996,15 +997,15 @@ func TestCreatedSessionGraceClosesAndNewSessionStartsFresh(t *testing.T) {
 		t.Fatalf("turn: %v", err)
 	}
 	cancel()
-	if state := first.currentState(); state != RuntimeStateLive {
-		t.Fatalf("runtime state = %q, want live", state)
+	if state := h.sup.publicState(first); state != wire.SessionStateAttached {
+		t.Fatalf("runtime state = %q, want %q", state, wire.SessionStateAttached)
 	}
 
-	// The last connection leaving puts the runtime under detach grace; expiry
+	// The last connection leaving puts the runtime under cooldown; expiry
 	// closes it and releases its lease.
 	client.Close()
-	waitFor(t, "grace-expiry close of the created runtime", func() bool {
-		return first.currentState() == RuntimeStateClosed && h.sup.runtimeCount() == 0
+	waitFor(t, "cooldown-expiry close of the created runtime", func() bool {
+		return first.isClosed() && h.sup.runtimeCount() == 0
 	})
 	if _, err := database.LeaseConversationSession(sessionID, "", "outsider", 30*time.Second); err != nil {
 		t.Fatalf("outsider lease after grace close: %v", err)
@@ -1028,8 +1029,8 @@ func TestCreatedSessionGraceClosesAndNewSessionStartsFresh(t *testing.T) {
 	if rebuilt.Directory != directory {
 		t.Fatalf("rebuilt runtime directory = %q, want %q", rebuilt.Directory, directory)
 	}
-	if rebuilt.currentState() != RuntimeStateLive {
-		t.Fatalf("rebuilt runtime state = %q, want live", rebuilt.currentState())
+	if state := h.sup.publicState(rebuilt); state != wire.SessionStateAttached {
+		t.Fatalf("rebuilt runtime state = %q, want %q", state, wire.SessionStateAttached)
 	}
 }
 
@@ -1069,8 +1070,12 @@ func TestRuntimeClosingGuardPreventsReclaim(t *testing.T) {
 	if _, ok := h.sup.viewSession(created.SessionID); ok {
 		t.Fatal("viewSession succeeded on a closing runtime, want false")
 	}
-	if h.sup.armGrace(runtime) {
-		t.Fatal("armGrace succeeded on a closing runtime, want false")
+	h.sup.reconcileRuntime(runtime)
+	h.sup.mu.Lock()
+	armed := runtime.cooldownTimer != nil
+	h.sup.mu.Unlock()
+	if armed {
+		t.Fatal("reconcileRuntime armed cooldown timer on a closing runtime")
 	}
 	if h.sup.detachConnection(runtime.controller, runtime, roleController) {
 		t.Fatal("detachConnection succeeded on a closing runtime, want false")
@@ -1079,7 +1084,7 @@ func TestRuntimeClosingGuardPreventsReclaim(t *testing.T) {
 		t.Fatal("connClosed succeeded on a closing runtime, want false")
 	}
 	if h.sup.releaseClaim(runtime, runtime.controller) {
-		t.Fatal("releaseClaim armed grace on a closing runtime, want false")
+		t.Fatal("releaseClaim released claim on a closing runtime, want false")
 	}
 }
 

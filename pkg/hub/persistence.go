@@ -466,7 +466,7 @@ func (rt *Runtime) close() error {
 		if coordinator != nil {
 			failure = coordinator.Close()
 		}
-		rt.setState(RuntimeStateClosed)
+		rt.markClosed()
 		if rt.hub != nil {
 			rt.hub.sup.unindexRuntime(rt)
 		}

@@ -332,7 +332,7 @@ func (rt *Runtime) deleteExecutorCredential(profileID string) {
 func (h *Hub) executorTargetRuntime(c *conn, sessionID string) (*Runtime, string) {
 	if sessionID != "" {
 		runtime := h.sup.runtimeFor(sessionID)
-		if runtime == nil || runtime.isClosing() || runtime.currentState() == RuntimeStateClosed {
+		if runtime == nil || runtime.isClosing() || runtime.isClosed() {
 			return nil, fmt.Sprintf("unknown session %q", sessionID)
 		}
 		return runtime, ""
