@@ -297,3 +297,37 @@ func TestAppendCommandNoticeMorphsModelSwitchAndDropsUserCancel(t *testing.T) {
 		t.Fatalf("snapshot invalid: %v", err)
 	}
 }
+
+func TestApplyPreservesStampedTurnIDAcrossGenerationAndTools(t *testing.T) {
+	p := New()
+	events := []*agent.Event{
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateStarted},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", Phase: agent.TurnPhaseStreamingReasoning, Type: agent.EventTypeReasoning, Content: "thinking "},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "hello "},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "world"},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", Type: agent.EventTypeToolCallRequest, ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read", Arguments: `{"path":"a.go"}`, Intent: "Read a.go", State: agent.ToolCallStateStarted}},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", Type: agent.EventTypeToolCallResponse, ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read", Result: "package a", State: agent.ToolCallStateSucceeded}},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateSucceeded},
+	}
+	for i, ev := range events {
+		if err := p.Apply(ev); err != nil {
+			t.Fatalf("event %d Apply failed: %v", i, err)
+		}
+	}
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snapshot invalid: %v", err)
+	}
+	if len(snap.Turns) != 1 || snap.Turns[0].ID != "child-turn-1" {
+		t.Fatalf("turns = %+v, want single turn child-turn-1", snap.Turns)
+	}
+	if len(snap.Generations) != 1 || snap.Generations[0].ID != "gen-1" || snap.Generations[0].State != transcript.StateSucceeded {
+		t.Fatalf("generations = %+v, want single succeeded generation gen-1", snap.Generations)
+	}
+	if len(snap.Items) != 3 ||
+		snap.Items[0].Kind != transcript.KindReasoning || snap.Items[0].Text != "thinking " ||
+		snap.Items[1].Kind != transcript.KindAssistantText || snap.Items[1].Text != "hello world" ||
+		snap.Items[2].Kind != transcript.KindToolInvocation || snap.Items[2].State != transcript.StateSucceeded {
+		t.Fatalf("items = %+v, want reasoning + merged assistant text + succeeded tool item", snap.Items)
+	}
+}

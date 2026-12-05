@@ -274,8 +274,10 @@ func (p *Projector) apply(event *agent.Event) error {
 	if turnID == "" {
 		turnID = p.activeTurnID
 	}
-	if turnID == "" || !p.turns[turnID] {
+	if turnID == "" {
 		turnID = p.newID("turn")
+	}
+	if !p.turns[turnID] {
 		if err := p.BeginTurn(turnID); err != nil {
 			return err
 		}

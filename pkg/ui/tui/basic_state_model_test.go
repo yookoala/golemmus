@@ -1361,6 +1361,38 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	}
 }
 
+func TestSubagentTabStreamsStampedGenerationAndToolCallsWithoutErrors(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+
+	events := []*agent.Event{
+		{Kind: agent.EventKindSubagent, SubagentID: "child-1", Subagent: &agent.SubagentEvent{SubagentID: "child-1", Name: "worker", Status: agent.SubagentStatusRunning}},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-uuid-1", GenerationState: agent.GenerationStateStarted},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-uuid-1", Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "checking "},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-uuid-1", Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "files"},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-uuid-1", Type: agent.EventTypeToolCallRequest, ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read", Arguments: `{"path":"main.go"}`, Intent: "Read main.go", State: agent.ToolCallStateStarted}},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-uuid-1", Type: agent.EventTypeToolCallResponse, ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read", Result: "ok", State: agent.ToolCallStateSucceeded}},
+		{Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn-1", GenerationID: "gen-uuid-1", GenerationState: agent.GenerationStateSucceeded},
+	}
+	for _, ev := range events {
+		updated, _ = model.Update(agentEventMsg{event: ev})
+		model = updated.(BasicStateModel)
+	}
+	if len(model.Subagents) != 1 {
+		t.Fatalf("subagents = %d, want 1", len(model.Subagents))
+	}
+	items := model.Subagents[0].Conversation.Transcript.Snapshot().Items
+	for _, item := range items {
+		if strings.Contains(item.Text, "[Error:") {
+			t.Fatalf("unexpected error item in subagent transcript: %+v", items)
+		}
+	}
+	if len(items) != 2 || items[0].Text != "checking files" || items[1].Kind != transcript.KindToolInvocation || items[1].State != transcript.StateSucceeded {
+		t.Fatalf("subagent items = %+v, want assistant text + succeeded tool", items)
+	}
+}
+
 func TestGlobalStateExecutorSwitchFiltersSubagentTabsAndSummary(t *testing.T) {
 	state := GlobalState{
 		Conversation:  component.NewConversationModel(),
