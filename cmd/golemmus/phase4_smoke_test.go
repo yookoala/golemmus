@@ -233,7 +233,7 @@ func createSmokeRow(t *testing.T, database *db.DB, directory, title string) db.C
 		t.Fatalf("encode empty transcript: %v", err)
 	}
 	row, err := database.CreateConversationSession(directory, db.SessionSnapshot{
-		History:    []byte(`{"version":1,"messages":[{"role":"system","parts":[{"type":"text","text":"phase4 smoke history"}]}],"last_user_index":-1}`),
+		History:    []byte(`{"version":1,"messages":[{"role":"system","parts":[{"type":"text","text":"phase4 smoke history"}]},{"role":"human","parts":[{"type":"text","text":"smoke prompt"}]}],"last_user_index":1}`),
 		Transcript: transcriptData,
 		Preview:    title,
 		Title:      title,

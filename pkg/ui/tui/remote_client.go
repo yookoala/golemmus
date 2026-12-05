@@ -464,6 +464,15 @@ func (c *RemoteAgentClient) AttachSession(sessionID string) (wire.SessionsAttach
 	return result, nil
 }
 
+// RenameSession updates the attached conversation session's title on the hub.
+func (c *RemoteAgentClient) RenameSession(title string) (wire.SessionsRenameResult, error) {
+	var result wire.SessionsRenameResult
+	if err := c.call(wire.MethodSessionsRename, wire.SessionsRenameParams{Title: title}, &result); err != nil {
+		return wire.SessionsRenameResult{}, err
+	}
+	return result, nil
+}
+
 // ViewSession takes the read-only viewer role on one live session.
 func (c *RemoteAgentClient) ViewSession(sessionID string) (wire.SessionsAttachResult, error) {
 	var result wire.SessionsAttachResult

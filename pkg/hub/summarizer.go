@@ -101,7 +101,7 @@ func (s *coordinator) summarizeTitle(prompt string) {
 		if title == "" {
 			return
 		}
-		s.SetTitle(title)
+		s.setAutoTitle(title)
 	case <-timer.C:
 		slog.Warn("hub title summarization timed out", "session_id", s.sessionID, "timeout", timeout)
 	}

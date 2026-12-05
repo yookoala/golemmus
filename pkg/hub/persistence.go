@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -268,6 +270,23 @@ func (s *coordinator) SetTitle(title string) {
 	if s.closed || s.paused {
 		return
 	}
+	s.titleRequested = true
+	s.snapshot.Title = title
+	_ = s.saveLocked()
+	s.notifyLocked()
+}
+
+// setAutoTitle stores a hub-summarized title only if the session still has no
+// title, so an in-flight summarization cannot overwrite a manual rename.
+func (s *coordinator) setAutoTitle(title string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.paused || strings.TrimSpace(s.snapshot.Title) != "" {
+		return
+	}
 	s.snapshot.Title = title
 	_ = s.saveLocked()
 	s.notifyLocked()
@@ -406,7 +425,11 @@ func (s *coordinator) Close() error {
 		s.mu.Unlock()
 		return nil
 	}
-	saveErr := s.saveLocked()
+	empty := !sessionHasPrompt(s.snapshot.History, s.snapshot.Transcript)
+	var saveErr error
+	if !empty {
+		saveErr = s.saveLocked()
+	}
 	s.closed = true
 	lostLease := s.lostLease
 	cancelHistory, cancelTranscript := s.cancelHistory, s.cancelTranscript
@@ -424,6 +447,9 @@ func (s *coordinator) Close() error {
 	err := s.database.ReleaseConversationSessionLease(s.sessionID, s.leaseToken)
 	if err != nil {
 		slog.Error("conversation lease release failed", "session_id", s.sessionID, "error", err)
+	}
+	if empty && err == nil {
+		_ = s.database.DeleteConversationSession(s.sessionID, "")
 	}
 	return errors.Join(saveErr, err)
 }
@@ -522,6 +548,35 @@ func sessionPreview(snapshot transcript.Snapshot) string {
 		}
 	}
 	return "New conversation"
+}
+
+// sessionHasPrompt reports whether a conversation session has at least one
+// user prompt in either its transcript or its LLM history.
+func sessionHasPrompt(historyData, transcriptData []byte) bool {
+	if len(transcriptData) > 0 {
+		var snap transcript.Snapshot
+		if json.Unmarshal(transcriptData, &snap) == nil {
+			for _, item := range snap.Items {
+				if item.Kind == transcript.KindUserMessage {
+					return true
+				}
+			}
+		}
+	}
+	if len(historyData) > 0 {
+		msgs, lastUserIndex, err := session.DecodeHistory(historyData)
+		if err == nil {
+			if lastUserIndex >= 0 {
+				return true
+			}
+			for _, msg := range msgs {
+				if msg.Role == llms.ChatMessageTypeHuman {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func truncatePreview(title string) string {
