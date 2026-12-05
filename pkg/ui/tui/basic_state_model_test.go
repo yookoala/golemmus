@@ -2864,8 +2864,10 @@ func TestBasicStateModelModelFetchNoticeClosesOnResolution(t *testing.T) {
 			model = updated.(BasicStateModel)
 
 			// Resolution: the fetch line leaves no trace of its own.
-			if _, ok := findStatefulNotice(model); ok {
-				t.Fatalf("fetching-models notice survived resolution: %#v", model.OutputBox.Transcript.Snapshot().Items)
+			for _, item := range model.OutputBox.Transcript.Snapshot().Items {
+				if item.Kind == transcript.KindNotice && strings.Contains(item.Text, "Fetching models") {
+					t.Fatalf("fetching-models notice survived resolution: %#v", model.OutputBox.Transcript.Snapshot().Items)
+				}
 			}
 			if tc.wantEmpty {
 				if items := model.OutputBox.Transcript.Snapshot().Items; len(items) != 0 {
@@ -4232,5 +4234,74 @@ func TestBasicStateModelProviderWaitingStatusMorphsAndDisappears(t *testing.T) {
 	}
 	if visible := ansi.Strip(m.OutputBox.Content); strings.Contains(visible, "Waiting for provider") || !strings.Contains(visible, "Thinking:") {
 		t.Fatalf("output should show Thinking widget without Waiting for provider: %q", visible)
+	}
+}
+
+func TestBasicStateModelModelSwitchMorphsSingleWidgetAndDropsUserCancel(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// Start model switch -> opens a single running stateful notice.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: "req-switch-1",
+			Name:      agent.CommandModel,
+			Status:    agent.CommandStatusAccepted,
+			Message:   "model change started",
+		},
+	}})
+	m = updated.(BasicStateModel)
+	items := m.OutputBox.Transcript.Snapshot().Items
+	if len(items) != 1 || !items[0].Stateful || items[0].State != transcript.StateRunning || items[0].Text != "model change started" {
+		t.Fatalf("items after start = %+v, want 1 running stateful notice", items)
+	}
+
+	// Complete model switch -> morphs the same notice in-place with from -> to record.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: "req-switch-1",
+			Name:      agent.CommandModel,
+			Status:    agent.CommandStatusSucceeded,
+			Message:   "Model switched: gpt-4o (OpenAI) → claude-sonnet-4 (Anthropic)",
+		},
+	}})
+	m = updated.(BasicStateModel)
+	items = m.OutputBox.Transcript.Snapshot().Items
+	if len(items) != 1 {
+		t.Fatalf("items after switch = %d, want 1 morphed item: %+v", len(items), items)
+	}
+	if !items[0].Stateful || items[0].State != transcript.StateSucceeded || items[0].Text != "Model switched: gpt-4o (OpenAI) → claude-sonnet-4 (Anthropic)" {
+		t.Fatalf("morphed item = %+v", items[0])
+	}
+	if visible := ansi.Strip(m.OutputBox.Content); !strings.Contains(visible, "[✓] Model switched: gpt-4o (OpenAI) → claude-sonnet-4 (Anthropic)") || strings.Contains(visible, "model change started") {
+		t.Fatalf("output did not morph cleanly: %q", visible)
+	}
+
+	// User-initiated cancel leaves no record in the transcript.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: "req-cancel-1",
+			Name:      agent.CommandModel,
+			Status:    agent.CommandStatusPending,
+			Message:   "model change will apply after the current operation",
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindCommand,
+		Command: &agent.CommandEvent{
+			RequestID: "req-cancel-1",
+			Name:      agent.CommandModel,
+			Status:    agent.CommandStatusCanceled,
+			Message:   "model selection canceled",
+		},
+	}})
+	m = updated.(BasicStateModel)
+	if items := m.OutputBox.Transcript.Snapshot().Items; len(items) != 1 {
+		t.Fatalf("user-canceled model switch should leave no extra transcript item, got %+v", items)
 	}
 }

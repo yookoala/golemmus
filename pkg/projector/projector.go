@@ -28,6 +28,7 @@ type Projector struct {
 	legacyGenerations    map[string]string
 	statefulNoticeTurns  map[transcript.ItemID]string
 	sandboxStatusNotices map[string]transcript.ItemID
+	modelSwitchNotices   map[string]transcript.ItemID
 	pendingUser          *pendingUserMessage
 	// receiving and clientTurnID mirror the driving client's turn-receiving
 	// state so command notices pick the same End flag the TUI applies today
@@ -75,6 +76,7 @@ func New() *Projector {
 		legacyGenerations:    make(map[string]string),
 		statefulNoticeTurns:  make(map[transcript.ItemID]string),
 		sandboxStatusNotices: make(map[string]transcript.ItemID),
+		modelSwitchNotices:   make(map[string]transcript.ItemID),
 	}
 }
 
@@ -236,6 +238,9 @@ func (p *Projector) AppendCommandNotice(event *agent.Event) error {
 	}
 	command := event.Command
 	if (command.Name == agent.CommandModel || command.Name == agent.CommandAgents) && command.Status == agent.CommandStatusAccepted && command.Code == "selection_required" {
+		return nil
+	}
+	if command.Name == agent.CommandModel && p.ApplyModelCommandNotice(command) {
 		return nil
 	}
 	if command.Name == agent.CommandCompact && command.Status == agent.CommandStatusAccepted {
@@ -416,6 +421,82 @@ func (p *Projector) CloseStatefulNotice(itemID transcript.ItemID) {
 	if owned && p.openTurns[turnID] {
 		_ = p.transcript.FinishTurn(transcript.TurnID(turnID), transcript.StateSucceeded)
 		p.openTurns[turnID] = false
+	}
+}
+
+// ApplyModelCommandNotice projects /models switch lifecycle events into a
+// single morphing stateful notice keyed by command.RequestID. User-initiated
+// cancellations (CommandStatusCanceled with empty Code) close any pending
+// switch notice without leaving a transcript record. Returns true when the
+// command event was handled and the caller should not append a separate notice.
+func (p *Projector) ApplyModelCommandNotice(command *agent.CommandEvent) bool {
+	if command == nil || command.Name != agent.CommandModel {
+		return false
+	}
+	if p.modelSwitchNotices == nil {
+		p.modelSwitchNotices = make(map[string]transcript.ItemID)
+	}
+	key := strings.TrimSpace(command.RequestID)
+	if key == "" {
+		key = "model-switch"
+	}
+	switch command.Status {
+	case agent.CommandStatusAccepted, agent.CommandStatusPending:
+		if command.Code == "selection_required" || command.Message == "" {
+			return false
+		}
+		if itemID, exists := p.modelSwitchNotices[key]; exists {
+			p.UpdateStatefulNotice(itemID, command.Message, transcript.StateRunning)
+			return true
+		}
+		if itemID := p.StartStatefulNotice(command.Message); itemID != "" {
+			p.modelSwitchNotices[key] = itemID
+		}
+		return true
+	case agent.CommandStatusSucceeded:
+		text := command.Message
+		if text == "" {
+			text = "Model switched"
+		}
+		if itemID, exists := p.modelSwitchNotices[key]; exists {
+			p.UpdateStatefulNotice(itemID, text, transcript.StateSucceeded)
+			delete(p.modelSwitchNotices, key)
+			return true
+		}
+		if itemID := p.StartStatefulNotice(text); itemID != "" {
+			p.UpdateStatefulNotice(itemID, text, transcript.StateSucceeded)
+		}
+		return true
+	case agent.CommandStatusCanceled:
+		if command.Code == "" {
+			if itemID, exists := p.modelSwitchNotices[key]; exists {
+				p.CloseStatefulNotice(itemID)
+				delete(p.modelSwitchNotices, key)
+			}
+			return true
+		}
+		if itemID, exists := p.modelSwitchNotices[key]; exists {
+			p.UpdateStatefulNotice(itemID, command.Message, transcript.StateCanceled)
+			delete(p.modelSwitchNotices, key)
+			return true
+		}
+		return false
+	case agent.CommandStatusSuperseded:
+		if itemID, exists := p.modelSwitchNotices[key]; exists {
+			p.UpdateStatefulNotice(itemID, command.Message, transcript.StateCanceled)
+			delete(p.modelSwitchNotices, key)
+			return true
+		}
+		return false
+	case agent.CommandStatusFailed:
+		if itemID, exists := p.modelSwitchNotices[key]; exists {
+			p.UpdateStatefulNotice(itemID, command.Message, transcript.StateFailed)
+			delete(p.modelSwitchNotices, key)
+			return true
+		}
+		return false
+	default:
+		return false
 	}
 }
 

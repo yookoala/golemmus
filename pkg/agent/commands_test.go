@@ -989,3 +989,22 @@ func TestAgentExitClosesEventSubscriptions(t *testing.T) {
 		t.Fatal("event stream remained open after agent shutdown")
 	}
 }
+
+func TestFormatModelSwitchMessageRecordsFromAndTo(t *testing.T) {
+	got := formatModelSwitchMessage(
+		ModelState{ProviderKey: "openai", ProviderName: "OpenAI", ModelID: "gpt-4o"},
+		ModelState{ProviderKey: "openrouter", ProviderName: "OpenRouter", ModelID: "anthropic/claude-sonnet-4"},
+	)
+	want := "Model switched: gpt-4o (OpenAI) → anthropic/claude-sonnet-4 (OpenRouter)"
+	if got != want {
+		t.Fatalf("formatModelSwitchMessage = %q, want %q", got, want)
+	}
+
+	gotInitial := formatModelSwitchMessage(
+		ModelState{},
+		ModelState{ProviderKey: "openai", ProviderName: "OpenAI", ModelID: "gpt-4o"},
+	)
+	if wantInitial := "Model switched to gpt-4o (OpenAI)"; gotInitial != wantInitial {
+		t.Fatalf("formatModelSwitchMessage(empty prev) = %q, want %q", gotInitial, wantInitial)
+	}
+}
