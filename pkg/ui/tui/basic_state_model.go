@@ -39,11 +39,13 @@ type BasicStateModel struct {
 	SettingsPalette        component.SettingsPaletteModel
 	ExecutorsPopup         component.ExecutorsPopupModel
 	SessionBrowser         component.SessionBrowserModel
+	RewindPicker           component.RewindPickerModel
 	StopConfirmationUntil  time.Time
 	ModelSelectorVisible   bool
 	SettingsPaletteVisible bool
 	ExecutorsPopupVisible  bool
 	SessionBrowserVisible  bool
+	RewindPickerVisible    bool
 	executorFlow           *executorFlowState
 	sessionSandbox         *wire.SandboxSessionStateInfo
 	CommandsLoaded         bool
@@ -70,6 +72,7 @@ const (
 	FocusSettingsPalette
 	FocusExecutorsPopup
 	FocusSessionBrowser
+	FocusRewindPicker
 )
 
 var (

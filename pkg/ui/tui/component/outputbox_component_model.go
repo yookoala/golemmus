@@ -20,6 +20,7 @@ type OutputBoxCompModel struct {
 	Transcript         *transcript.Transcript
 	ItemRows           map[string]RowSpan
 	SelectedItemID     string
+	HighlightItemID    string
 	ExpandedItems      map[string]bool
 	CollapsedItems     map[string]bool
 	ReasoningCollapsed bool
@@ -179,6 +180,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	rendered, err := renderTranscriptWithOptions(snapshot, max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, transcriptRenderOptions{
 		runner:               m.toolSpinner.View(),
 		liveStatus:           m.LiveStatus,
+		highlightItemID:      m.HighlightItemID,
 		showStreamingSpinner: true,
 		groupTools:           true,
 	})
@@ -211,6 +213,19 @@ func (m *OutputBoxCompModel) setViewportContent() {
 
 func (m *OutputBoxCompModel) Refresh() {
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// CenterOnItem scrolls the viewport so itemID sits in the vertical middle of
+// the visible area (used by full-screen rewind preview).
+func (m *OutputBoxCompModel) CenterOnItem(itemID string) bool {
+	span, ok := m.ItemRows[itemID]
+	if !ok {
+		return false
+	}
+	mid := (span.Start + span.End) / 2
+	target := max(0, mid-m.Viewport.Height/2)
+	m.Viewport.SetYOffset(target)
+	return true
 }
 
 func (m *OutputBoxCompModel) orderedRenderIDs() []string {

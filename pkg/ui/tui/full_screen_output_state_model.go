@@ -21,6 +21,12 @@ type FullScreenOutputStateModel struct {
 	peekActive     bool
 	peekFrame      int
 	peekColorIndex int
+	rewindPreview  *rewindPreviewState
+}
+
+type rewindPreviewState struct {
+	targetItemID string
+	picker       component.RewindPickerModel
 }
 
 func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBoxCompModel) FullScreenOutputStateModel {
@@ -36,6 +42,26 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 	}
 	model.syncLiveStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
+	return model
+}
+
+// NewRewindPreviewFullScreenModel opens FullScreenOutputStateModel in rewind
+// preview mode showing previewConv centered on and highlighting targetItemID.
+// Quitting preview returns to BasicStateModel with picker still open.
+func NewRewindPreviewFullScreenModel(global GlobalState, previewConv *component.ConversationModel, targetItemID string, picker component.RewindPickerModel) FullScreenOutputStateModel {
+	output := component.NewOutputBoxModelWithConversation(previewConv)
+	output.HighlightItemID = targetItemID
+	output.Title = global.SessionTitle
+	model := FullScreenOutputStateModel{
+		GlobalState: global,
+		OutputBox:   output,
+		rewindPreview: &rewindPreviewState{
+			targetItemID: targetItemID,
+			picker:       picker,
+		},
+	}
+	model.resize(global.ViewWidth, global.ViewHeight)
+	model.OutputBox.CenterOnItem(targetItemID)
 	return model
 }
 
@@ -85,18 +111,23 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if previousToken != "" && m.LatestToken == "" {
 			m.peekActive = false
 		}
-		if sessionUpdate.RefreshConversation {
+		if sessionUpdate.RefreshConversation && m.rewindPreview == nil {
 			m.bindActiveConversation()
 		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
 			m.resize(windowSize.Width, windowSize.Height)
+			if m.rewindPreview != nil {
+				m.OutputBox.CenterOnItem(m.rewindPreview.targetItemID)
+			}
 		}
-		if sessionUpdate.SpinnerTick {
+		if sessionUpdate.SpinnerTick && m.rewindPreview == nil {
 			m.OutputBox.AdvanceToolSpinner()
 		}
-		m.syncLiveStatus(statusTime)
-		if sessionUpdate.Selection != nil {
+		if m.rewindPreview == nil {
+			m.syncLiveStatus(statusTime)
+		}
+		if sessionUpdate.Selection != nil && m.rewindPreview == nil {
 			return m.returnToBasic(sessionUpdate.Selection), sessionUpdate.Command
 		}
 		return m, sessionUpdate.Command
@@ -186,9 +217,15 @@ func (m FullScreenOutputStateModel) contentHeight() int {
 
 func (m FullScreenOutputStateModel) statusBar() string {
 	leftWidth, centerWidth, rightWidth := fullScreenStatusColumnWidths(m.ViewWidth)
-	return fullScreenStatusColumn(leftWidth, lipgloss.Left, m.statusSegment(leftWidth)) +
+	left := m.statusSegment(leftWidth)
+	right := m.mouseHelpSegment(rightWidth)
+	if m.rewindPreview != nil {
+		left = ansi.Truncate("REWIND PREVIEW · Esc/q return to picker", leftWidth, "…")
+		right = ansi.Truncate("↑/↓ scroll · Enter disabled", rightWidth, "")
+	}
+	return fullScreenStatusColumn(leftWidth, lipgloss.Left, left) +
 		fullScreenStatusColumn(centerWidth, lipgloss.Center, ansi.Truncate(m.scrollPercent(), centerWidth, "")) +
-		fullScreenStatusColumn(rightWidth, lipgloss.Right, m.mouseHelpSegment(rightWidth))
+		fullScreenStatusColumn(rightWidth, lipgloss.Right, right)
 }
 
 var fullScreenStatusBarStyle = lipgloss.NewStyle().
@@ -420,6 +457,15 @@ func (m FullScreenOutputStateModel) scrollPercent() string {
 
 func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequest) BasicStateModel {
 	model := NewBasicStateModelFromGlobalState(m.GlobalState)
+	if m.rewindPreview != nil {
+		model.RewindPicker = m.rewindPreview.picker
+		model.RewindPicker.SetSize(model.ViewWidth, model.ViewHeight)
+		model.RewindPickerVisible = true
+		model.Focus = FocusRewindPicker
+		model.InputBox.Blur()
+		model.resize(model.ViewWidth, model.ViewHeight)
+		return model
+	}
 	model.OutputBox = m.OutputBox
 	model.resize(model.ViewWidth, model.ViewHeight)
 	if selection == nil {
