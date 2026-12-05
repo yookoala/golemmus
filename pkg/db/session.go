@@ -37,17 +37,19 @@ type ConversationSession struct {
 	Version        int       `gorm:"not null"`
 	History        []byte    `gorm:"not null"`
 	Transcript     []byte    `gorm:"not null"`
-	Preview        string    `gorm:"not null"`
+	Checkpoints    []byte
+	Preview        string `gorm:"not null"`
 	Title          string
 	LeaseToken     string     `gorm:"index"`
 	LeaseExpiresAt *time.Time `gorm:"index"`
 }
 
 type SessionSnapshot struct {
-	History    []byte
-	Transcript []byte
-	Preview    string
-	Title      string
+	History     []byte
+	Transcript  []byte
+	Checkpoints []byte
+	Preview     string
+	Title       string
 }
 
 func CanonicalDirectory(directory string) (string, error) {
@@ -78,13 +80,14 @@ func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapsh
 		return ConversationSession{}, err
 	}
 	session := ConversationSession{
-		ID:         uuid.NewString(),
-		Directory:  canonical,
-		Version:    ConversationSessionVersion,
-		History:    append([]byte(nil), snapshot.History...),
-		Transcript: append([]byte(nil), snapshot.Transcript...),
-		Preview:    snapshot.Preview,
-		Title:      snapshot.Title,
+		ID:          uuid.NewString(),
+		Directory:   canonical,
+		Version:     ConversationSessionVersion,
+		History:     append([]byte(nil), snapshot.History...),
+		Transcript:  append([]byte(nil), snapshot.Transcript...),
+		Checkpoints: append([]byte(nil), snapshot.Checkpoints...),
+		Preview:     snapshot.Preview,
+		Title:       snapshot.Title,
 	}
 	if err := db.Create(&session).Error; err != nil {
 		return ConversationSession{}, err
@@ -103,11 +106,12 @@ func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSna
 	result := db.Model(&ConversationSession{}).
 		Where("id = ? AND lease_token = ? AND lease_expires_at > ?", id, leaseToken, now).
 		Updates(map[string]any{
-			"history":    append([]byte(nil), snapshot.History...),
-			"transcript": append([]byte(nil), snapshot.Transcript...),
-			"preview":    snapshot.Preview,
-			"title":      snapshot.Title,
-			"version":    ConversationSessionVersion,
+			"history":     append([]byte(nil), snapshot.History...),
+			"transcript":  append([]byte(nil), snapshot.Transcript...),
+			"checkpoints": append([]byte(nil), snapshot.Checkpoints...),
+			"preview":     snapshot.Preview,
+			"title":       snapshot.Title,
+			"version":     ConversationSessionVersion,
 		})
 	if result.Error != nil {
 		return result.Error
