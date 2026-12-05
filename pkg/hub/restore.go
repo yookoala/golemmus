@@ -149,16 +149,16 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 		return err
 	}
 	conversation := handoff.Session()
-	var adopted, outgoingCoordinator *coordinator
-	if rt.Database != nil {
-		adopted, err = rt.adoptCoordinator(conversation, handoff.LeaseToken())
-		if err != nil {
-			return err
-		}
-	}
 	restoredTimeline, err := session.DecodeTimeline(conversation.Checkpoints)
 	if err != nil {
 		return err
+	}
+	var adopted, outgoingCoordinator *coordinator
+	if rt.Database != nil {
+		adopted, err = rt.adoptCoordinator(conversation, handoff.LeaseToken(), restoredTimeline)
+		if err != nil {
+			return err
+		}
 	}
 	rt.projMu.Lock()
 	rt.Projector = restored

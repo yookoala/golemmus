@@ -256,7 +256,7 @@ func (m RewindPickerModel) View() string {
 		if r.isCurrent && !strings.Contains(r.label, "current") {
 			suffix = "  ← current"
 		}
-		maxLabel := max(8, innerWidth-len(prefix)-len(suffix))
+		maxLabel := max(8, innerWidth-ansi.StringWidth(prefix)-ansi.StringWidth(suffix))
 		text := prefix + ansi.Truncate(r.label, maxLabel, "…") + suffix
 		pad := max(0, innerWidth-ansi.StringWidth(text))
 		padded := text + strings.Repeat(" ", pad)

@@ -439,12 +439,13 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
+	var isHumanPrompt bool
+	var preHistory, preTranscript []byte
 	if params.Request.Kind != agent.RequestKindCommand && params.Request.Content != "" {
 		if _, err := runtime.ensureCoordinator(); err != nil {
 			return nil, fmt.Sprintf("hub persistence: %v", err)
 		}
-		isHumanPrompt := params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
-		var preHistory, preTranscript []byte
+		isHumanPrompt = params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
 		if isHumanPrompt {
 			runtime.Agent.InitializeHistory()
 			preHistory, _ = runtime.Agent.EncodeHistory()
@@ -463,12 +464,14 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 			runtime.Projector.PendingUserMessage(params.Request.Content, model.ModelID, model.ProviderName)
 		}
 		runtime.projMu.Unlock()
-		if isHumanPrompt && runtime.timeline != nil {
-			runtime.timeline.RecordPrompt(params.Request.TurnID, params.Request.Content, preHistory, preTranscript)
-		}
 	}
 	if err := runtime.Agent.Send(&params.Request); err != nil {
 		return nil, err.Error()
+	}
+	if isHumanPrompt {
+		if tl := runtime.currentTimeline(); tl != nil {
+			tl.RecordPrompt(params.Request.TurnID, params.Request.Content, preHistory, preTranscript)
+		}
 	}
 	return map[string]bool{"accepted": true}, ""
 }
@@ -849,7 +852,7 @@ func (rt *Runtime) projectEventLocked(event *agent.Event) {
 		if err := rt.Projector.Apply(event); err != nil {
 			rt.Projector.AppendErrorForTurn(event.TurnID, err)
 		}
-		if event.Phase == agent.TurnPhaseCompacted && rt.timeline != nil {
+		if event.Phase == agent.TurnPhaseCompacted && event.Content == "[Conversation compacted]" && rt.timeline != nil {
 			rt.timeline.RecordCompaction()
 		}
 	}
