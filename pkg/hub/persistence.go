@@ -150,7 +150,11 @@ func (rt *Runtime) coordinatorSnapshot() (db.SessionSnapshot, error) {
 	if err != nil {
 		return db.SessionSnapshot{}, fmt.Errorf("encode transcript: %w", err)
 	}
-	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Preview: sessionPreview(snapshot)}, nil
+	var checkpointsData []byte
+	if rt.timeline != nil {
+		checkpointsData, _ = rt.timeline.EncodePersisted()
+	}
+	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Checkpoints: checkpointsData, Preview: sessionPreview(snapshot)}, nil
 }
 
 // ensureCoordinator creates this runtime's conversation session row if it does
@@ -288,9 +292,42 @@ func (s *coordinator) saveLocked() error {
 		s.recordSaveErrorLocked(s.historyErr)
 		return s.historyErr
 	}
+	if s.projector.runtime != nil && s.projector.runtime.timeline != nil {
+		if encoded, err := s.projector.runtime.timeline.EncodePersisted(); err == nil {
+			s.snapshot.Checkpoints = encoded
+		}
+	}
 	err := s.database.SaveConversationSession(s.sessionID, s.leaseToken, s.snapshot)
 	s.recordSaveErrorLocked(err)
 	return err
+}
+
+// RebindTranscript detaches the transcript subscription from the previous
+// projector and subscribes to the runtime's newly swapped projector after a rewind.
+func (s *coordinator) RebindTranscript() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.paused || !s.observing {
+		s.mu.Unlock()
+		return
+	}
+	oldCancel := s.cancelTranscript
+	s.cancelTranscript = nil
+	s.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	newCancel := s.projector.SubscribeTranscript(s.receiveTranscript)
+	s.mu.Lock()
+	if s.closed || s.paused {
+		s.mu.Unlock()
+		newCancel()
+		return
+	}
+	s.cancelTranscript = newCancel
+	s.mu.Unlock()
 }
 
 func (s *coordinator) recordSaveErrorLocked(err error) {

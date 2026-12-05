@@ -118,6 +118,10 @@ type Runtime struct {
 	// cancel and wait boundedly without leaking started containers.
 	sandboxInitMu sync.Mutex
 	sandboxInit   *sandboxInitState
+
+	// timeline tracks rewind prompt checkpoints, compaction boundaries, and
+	// the uncommitted in-memory /fast-forward tail.
+	timeline *session.Timeline
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -127,6 +131,7 @@ func NewRuntime(a *agent.Agent) *Runtime {
 		Projector:     projector.New(),
 		Journal:       newJournal(DefaultJournalWindow),
 		heartbeatDone: make(chan struct{}),
+		timeline:      session.NewTimeline(),
 	}
 }
 
@@ -384,6 +389,12 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSubagentsState(c, request)
 	case wire.MethodSubagentInspect:
 		result, response.Error = h.handleSubagentInspect(c, request)
+	case wire.MethodRewindTimeline:
+		result, response.Error = h.handleRewindTimeline(c, request)
+	case wire.MethodRewindPreview:
+		result, response.Error = h.handleRewindPreview(c, request)
+	case wire.MethodRewindExecute:
+		result, response.Error = h.handleRewindExecute(c, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
@@ -432,6 +443,16 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 		if _, err := runtime.ensureCoordinator(); err != nil {
 			return nil, fmt.Sprintf("hub persistence: %v", err)
 		}
+		isHumanPrompt := params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
+		var preHistory, preTranscript []byte
+		if isHumanPrompt {
+			runtime.Agent.InitializeHistory()
+			preHistory, _ = runtime.Agent.EncodeHistory()
+			runtime.projMu.Lock()
+			preSnap := runtime.Projector.Snapshot()
+			runtime.projMu.Unlock()
+			preTranscript, _ = json.Marshal(preSnap)
+		}
 		model := runtime.Agent.ActiveModelState()
 		runtime.projMu.Lock()
 		if params.Request.TurnID != "" {
@@ -442,6 +463,9 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 			runtime.Projector.PendingUserMessage(params.Request.Content, model.ModelID, model.ProviderName)
 		}
 		runtime.projMu.Unlock()
+		if isHumanPrompt && runtime.timeline != nil {
+			runtime.timeline.RecordPrompt(params.Request.TurnID, params.Request.Content, preHistory, preTranscript)
+		}
 	}
 	if err := runtime.Agent.Send(&params.Request); err != nil {
 		return nil, err.Error()
@@ -540,7 +564,7 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 func requiresSessionController(method string) bool {
 	switch method {
 	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
-		wire.MethodRestoreCommit, wire.MethodRestoreReject:
+		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute:
 		return true
 	default:
 		return false
@@ -824,6 +848,9 @@ func (rt *Runtime) projectEventLocked(event *agent.Event) {
 	case (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.SubagentID == "":
 		if err := rt.Projector.Apply(event); err != nil {
 			rt.Projector.AppendErrorForTurn(event.TurnID, err)
+		}
+		if event.Phase == agent.TurnPhaseCompacted && rt.timeline != nil {
+			rt.timeline.RecordCompaction()
 		}
 	}
 }
