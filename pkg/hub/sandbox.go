@@ -45,6 +45,9 @@ func (rt *Runtime) cancelSandboxInit() bool {
 		return false
 	}
 	init.cancel()
+	if rt.hub != nil && rt.hub.sup != nil {
+		rt.hub.sup.reconcileRuntime(rt)
+	}
 	return true
 }
 
@@ -53,11 +56,15 @@ func (rt *Runtime) clearSandboxInitIf(target *sandboxInitState) bool {
 		return false
 	}
 	rt.sandboxInitMu.Lock()
-	defer rt.sandboxInitMu.Unlock()
 	if rt.sandboxInit != target {
+		rt.sandboxInitMu.Unlock()
 		return false
 	}
 	rt.sandboxInit = nil
+	rt.sandboxInitMu.Unlock()
+	if rt.hub != nil && rt.hub.sup != nil {
+		rt.hub.sup.reconcileRuntime(rt)
+	}
 	return true
 }
 
@@ -268,6 +275,9 @@ func (h *Hub) handleSandboxStart(c *conn, request wire.Request) (any, string) {
 	runtime.sandboxInitMu.Lock()
 	runtime.sandboxInit = initState
 	runtime.sandboxInitMu.Unlock()
+	if runtime.hub != nil && runtime.hub.sup != nil {
+		runtime.hub.sup.reconcileRuntime(runtime)
+	}
 
 	header := fmt.Sprintf("Starting sandbox %s (%s)...", profile.Label(), profile.SourceSummary())
 	runtime.Agent.EmitSandboxStatus(agent.SandboxStatusEvent{

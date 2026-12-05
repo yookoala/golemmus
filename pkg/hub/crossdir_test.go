@@ -68,8 +68,8 @@ func TestCrossDirectoryAttachAndResume(t *testing.T) {
 	if commitResult.Session.ID != rowB.ID {
 		t.Fatalf("restore_commit session = %s, want %s", commitResult.Session.ID, rowB.ID)
 	}
-	if info := sessionRuntimeInfo(t, client, "cd-list", rowB.ID); !info.Live || info.State != string(RuntimeStateLive) {
-		t.Fatalf("attached session state = %+v, want live", info)
+	if info := sessionRuntimeInfo(t, client, "cd-list", rowB.ID); !info.Live || info.State != wire.SessionStateAttached {
+		t.Fatalf("attached session state = %+v, want attached", info)
 	}
 
 	// Every RPC on this connection now runs on the attached runtime.
@@ -148,8 +148,8 @@ func TestTranscriptTailClosedSession(t *testing.T) {
 	waitFor(t, "the grace-expired runtime to leave the registry", func() bool {
 		return h.sup.runtimeFor(row.ID) == nil
 	})
-	if info := sessionRuntimeInfo(t, dialRawHub(t, h), "ct-list-closed", row.ID); info.Live || info.State != string(RuntimeStateClosed) {
-		t.Fatalf("closed session listing = %+v, want a closed row", info)
+	if info := sessionRuntimeInfo(t, dialRawHub(t, h), "ct-list-closed", row.ID); info.Live || info.State != wire.SessionStateIdle {
+		t.Fatalf("idle session listing = %+v, want an idle row", info)
 	}
 
 	// A connection with no attachment at all pages the closed row's stored
@@ -224,11 +224,11 @@ func TestResumeAfterGraceNoLeaseSkip(t *testing.T) {
 	}
 	leaseToken := stored.LeaseToken
 
-	// Detach: the runtime stays live-without-controller and keeps renewing.
+	// Detach: the runtime stays warm in cooldown without a controller and keeps renewing.
 	mustRPC(t, client, "rr-detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: row.ID})
-	waitFor(t, "the detached state", func() bool {
+	waitFor(t, "the idle state", func() bool {
 		runtime := h.sup.runtimeFor(row.ID)
-		return runtime != nil && runtime.currentState() == RuntimeStateDetached
+		return runtime != nil && h.sup.publicState(runtime) == wire.SessionStateIdle
 	})
 	// While grace runs, resume-over-socket correctly skips the leased row.
 	if newest := newestAvailable(t, h, dirB); newest.Available {
@@ -241,8 +241,8 @@ func TestResumeAfterGraceNoLeaseSkip(t *testing.T) {
 		t.Fatalf("grace re-attach = %+v, want a live join without a new handoff", rejoin)
 	}
 	runtime := h.sup.runtimeFor(row.ID)
-	if runtime == nil || runtime.currentState() != RuntimeStateLive {
-		t.Fatalf("runtime after re-attach = %v, want the same runtime live again", runtime)
+	if runtime == nil || h.sup.publicState(runtime) != wire.SessionStateAttached {
+		t.Fatalf("runtime after re-attach = %v, want the same runtime attached again", runtime)
 	}
 	rejoined, err := database.GetConversationSession(row.ID, "")
 	if err != nil {

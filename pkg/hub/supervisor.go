@@ -36,19 +36,6 @@ const (
 	DefaultAttachTailLimit = DefaultTailLimit
 )
 
-// runtimeState is one supervisor runtime lifecycle state (master §5.5):
-// closed (the DB row has no agent) → restoring (a two-phase handoff is
-// resolving) → live (one controller drives the agent, N viewers watch) →
-// detached (no controller; the grace timer keeps the agent alive) → closed.
-type runtimeState string
-
-const (
-	RuntimeStateClosed    runtimeState = "closed"
-	RuntimeStateRestoring runtimeState = "restoring"
-	RuntimeStateLive      runtimeState = "live"
-	RuntimeStateDetached  runtimeState = "detached"
-)
-
 // Attach and role wire values. RoleWireController/RoleWireViewer are the
 // session_attach/session_view role field values; sessionBusyReason and
 // maxSessionsReachedReason are the typed hub-side rejections a client can
@@ -79,7 +66,7 @@ func (r sessionRole) isController() bool {
 }
 
 // exitAgent stops one runtime's agent (and therefore its whole subagent tree)
-// exactly once, whether the runtime was grace-closed or closed with the hub.
+// exactly once, whether the runtime was cooldown-evicted or closed with the hub.
 func (rt *Runtime) exitAgent() error {
 	if rt == nil || rt.Agent == nil {
 		return nil
@@ -89,23 +76,33 @@ func (rt *Runtime) exitAgent() error {
 	return failure
 }
 
-// currentState reports one runtime's lifecycle state.
-func (rt *Runtime) currentState() runtimeState {
+// isRestoring reports whether the runtime is currently holding a cold-attach
+// restore handoff before restore_commit completes.
+func (rt *Runtime) isRestoring() bool {
+	if rt == nil {
+		return false
+	}
 	rt.stateMu.Lock()
 	defer rt.stateMu.Unlock()
-	return rt.state
+	return rt.restoring
 }
 
-// setState records one runtime's lifecycle state.
-func (rt *Runtime) setState(state runtimeState) {
+// setRestoring updates the internal restoring substate flag.
+func (rt *Runtime) setRestoring(restoring bool) {
+	if rt == nil {
+		return
+	}
 	rt.stateMu.Lock()
-	rt.state = state
+	rt.restoring = restoring
 	rt.stateMu.Unlock()
 }
 
 // markClosing marks the runtime as shutting down before its final save so no
-// concurrent attach, view, or grace transition can re-claim or re-arm it.
+// concurrent attach, view, or cooldown transition can re-claim or re-arm it.
 func (rt *Runtime) markClosing() {
+	if rt == nil {
+		return
+	}
 	rt.stateMu.Lock()
 	rt.closing = true
 	rt.stateMu.Unlock()
@@ -113,9 +110,54 @@ func (rt *Runtime) markClosing() {
 
 // isClosing reports whether the runtime has begun closing.
 func (rt *Runtime) isClosing() bool {
+	if rt == nil {
+		return false
+	}
 	rt.stateMu.Lock()
 	defer rt.stateMu.Unlock()
 	return rt.closing
+}
+
+// markClosed marks the runtime's final save and lease release as complete.
+func (rt *Runtime) markClosed() {
+	if rt == nil {
+		return
+	}
+	rt.stateMu.Lock()
+	rt.closed = true
+	rt.restoring = false
+	rt.stateMu.Unlock()
+}
+
+// isClosed reports whether the runtime has completed closing.
+func (rt *Runtime) isClosed() bool {
+	if rt == nil {
+		return true
+	}
+	rt.stateMu.Lock()
+	defer rt.stateMu.Unlock()
+	return rt.closed
+}
+
+// hasActiveWork reports whether the runtime is actively running a main turn,
+// has any active background subagents, or has an in-flight Light Sandbox startup.
+func (rt *Runtime) hasActiveWork() bool {
+	if rt == nil {
+		return false
+	}
+	rt.turnMu.Lock()
+	activeTurn := rt.activeTurnID != ""
+	rt.turnMu.Unlock()
+	if activeTurn {
+		return true
+	}
+	rt.sandboxInitMu.Lock()
+	sandboxStarting := rt.sandboxInit != nil
+	rt.sandboxInitMu.Unlock()
+	if sandboxStarting {
+		return true
+	}
+	return rt.Agent != nil && rt.Agent.HasActiveSubagents()
 }
 
 // supervisorConfig is what the supervisor needs to build session runtimes:
@@ -257,7 +299,7 @@ func (s *supervisor) createSession(directory string, params wire.AttachParams, c
 		return nil, wire.SessionSummary{}, errors.New("hub supervisor is closed")
 	}
 	runtime.controller = c
-	runtime.setState(RuntimeStateLive)
+	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 	s.mu.Unlock()
 	return runtime, summary, nil
 }
@@ -435,18 +477,20 @@ func (s *supervisor) database() *db.DB {
 	return s.cfg.DB
 }
 
-// listSessions tags stored conversation rows with the state of the runtime the
-// supervisor holds for them: a row nobody is driving reports closed.
+// listSessions tags stored conversation rows with the public state of the
+// runtime the supervisor holds for them: a row with no active runtime (or an
+// idle warm runtime) reports idle with Live=false.
 func (s *supervisor) listSessions(rows []db.ConversationSession) []wire.SessionRuntimeInfo {
 	infos := make([]wire.SessionRuntimeInfo, 0, len(rows))
 	for _, row := range rows {
 		info := wire.SessionRuntimeInfo{
 			SessionSummary: sessionSummaryOf(row),
-			State:          string(RuntimeStateClosed),
+			State:          wire.SessionStateIdle,
 		}
-		if runtime := s.runtimeFor(row.ID); runtime != nil {
-			info.Live = true
-			info.State = string(runtime.currentState())
+		if runtime := s.runtimeFor(row.ID); runtime != nil && !runtime.isClosing() && !runtime.isClosed() {
+			state := s.publicState(runtime)
+			info.State = state
+			info.Live = state != wire.SessionStateIdle
 		}
 		infos = append(infos, info)
 	}
@@ -472,7 +516,6 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 	runtime.titleRoute = s.titleRoute
 	runtime.titleModel = s.titleModel
 	runtime.titleSummarizeTimeout = s.cfg.TitleSummarizeTimeout
-	runtime.setState(RuntimeStateLive)
 	s.mu.Unlock()
 
 	events, unsubscribe := runtime.Agent.Subscribe()
@@ -575,6 +618,7 @@ func (s *supervisor) closeRuntimes() error {
 	runtimes := append([]*Runtime(nil), s.ordered...)
 	for _, runtime := range runtimes {
 		runtime.markClosing()
+		s.cancelCooldownLocked(runtime)
 	}
 	s.ordered = nil
 	s.runtimes = make(map[string]*Runtime)
@@ -591,13 +635,14 @@ func (s *supervisor) closeRuntimes() error {
 }
 
 // attachSession resolves one sessions_attach call. A session the supervisor
-// already runs is claimed for the connection: its pending detach grace is
-// cancelled and it returns to live (a restoring runtime keeps its state and
-// answers with a fresh cold-attach handshake). A stored closed row gets a new
-// directory-bound runtime in restoring. A session another connection already
-// controls (or that is mid-close) reports busy: the hub never takes a session
-// away from the client driving it or re-claims a closing runtime. The booleans
-// are (cold attach, busy).
+// already runs (active or warm in cooldown) is claimed for the connection: its
+// pending cooldown timer is cancelled and it reuses the warm runtime without a
+// cold DB restore (a restoring runtime keeps its internal restoring flag and
+// answers with a fresh cold-attach handshake). An evicted row gets a new
+// directory-bound runtime in internal restoring substate. A session another
+// connection already controls (or that is mid-close) reports busy: the hub
+// never takes a session away from the client driving it or re-claims a closing
+// runtime. The booleans are (cold attach, busy).
 func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c *conn) (*Runtime, bool, bool, error) {
 	if s.isClosed() {
 		return nil, false, false, errors.New("hub supervisor is closed")
@@ -605,7 +650,7 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 	s.mu.Lock()
 	runtime := s.runtimes[sessionID]
 	if runtime != nil {
-		if runtime.isClosing() || runtime.currentState() == RuntimeStateClosed {
+		if runtime.isClosing() || runtime.isClosed() {
 			s.mu.Unlock()
 			return runtime, false, true, nil
 		}
@@ -614,14 +659,9 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 			return runtime, false, true, nil
 		}
 		runtime.controller = c
-		if runtime.graceTimer != nil {
-			runtime.graceTimer.Stop()
-			runtime.graceTimer = nil
-		}
-		cold := runtime.currentState() == RuntimeStateRestoring
-		if !cold {
-			runtime.setState(RuntimeStateLive)
-		}
+		s.cancelCooldownLocked(runtime)
+		cold := runtime.isRestoring()
+		runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 		s.mu.Unlock()
 		return runtime, cold, false, nil
 	}
@@ -661,21 +701,23 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 		return runtime, false, true, nil
 	}
 	runtime.controller = c
-	runtime.setState(RuntimeStateRestoring)
+	runtime.setRestoring(true)
+	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 	s.mu.Unlock()
 	return runtime, true, false, nil
 }
 
 // viewSession resolves one sessions_view call: any registered runtime that is
-// not closing or closed can be watched, including a restoring one — a viewer
-// streams the baseline events that follow its commit.
+// not closing or closed can be watched, including a restoring or idle-cooldown
+// one — a viewer joining cancels any pending cooldown timer.
 func (s *supervisor) viewSession(sessionID string) (*Runtime, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	runtime := s.runtimes[sessionID]
-	if runtime == nil || runtime.isClosing() || runtime.currentState() == RuntimeStateClosed {
+	if runtime == nil || runtime.isClosing() || runtime.isClosed() {
 		return nil, false
 	}
+	s.cancelCooldownLocked(runtime)
 	return runtime, true
 }
 
@@ -685,163 +727,186 @@ func (s *supervisor) runtimeForSubscribe(sessionID string) (*Runtime, bool) {
 	return s.viewSession(sessionID)
 }
 
-// releaseClaim ends c's controller claim on one runtime and puts that runtime
-// under the detach grace. It returns true when the runtime detached.
+// cancelCooldownLocked stops any pending cooldown timer and clears idleSince.
+// Caller must hold s.mu.
+func (s *supervisor) cancelCooldownLocked(rt *Runtime) {
+	if rt == nil {
+		return
+	}
+	rt.cooldownGen++
+	if rt.cooldownTimer != nil {
+		rt.cooldownTimer.Stop()
+		rt.cooldownTimer = nil
+	}
+	rt.idleSince = time.Time{}
+}
+
+// computePublicState maps (activeWork, hasController) to one of the three
+// public wire session states.
+func computePublicState(activeWork, hasController bool) string {
+	switch {
+	case activeWork:
+		return wire.SessionStateRunning
+	case hasController:
+		return wire.SessionStateAttached
+	default:
+		return wire.SessionStateIdle
+	}
+}
+
+// publicState reports a runtime's current public state ("running", "attached",
+// or "idle").
+func (s *supervisor) publicState(rt *Runtime) string {
+	if rt == nil {
+		return wire.SessionStateIdle
+	}
+	if s == nil {
+		return computePublicState(rt.hasActiveWork(), false)
+	}
+	s.mu.Lock()
+	hasController := rt.controller != nil
+	closed := rt.isClosing() || rt.isClosed()
+	s.mu.Unlock()
+	if closed {
+		return wire.SessionStateIdle
+	}
+	return computePublicState(rt.hasActiveWork(), hasController)
+}
+
+// hasRunningRuntimes reports whether any non-closing runtime currently has
+// active work (active main turn, active subagents, or in-flight sandbox init).
+func (s *supervisor) hasRunningRuntimes() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rt := range s.ordered {
+		if rt != nil && !rt.isClosing() && !rt.isClosed() && rt.hasActiveWork() {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcileRuntime is the single driver for runtime public-state transitions,
+// cooldown timer arming/cancellation, and session_state notifications.
+//
+// Lock ordering: s.mu -> {rt.stateMu, rt.turnMu, rt.sandboxInitMu, s.hub.connMu -> c.runtimeMu}.
+// Notifications are emitted after releasing s.mu so rt.SessionID() (rt.coordinatorMu)
+// is never acquired under s.mu.
+func (s *supervisor) reconcileRuntime(rt *Runtime) {
+	if s == nil || rt == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || rt.isClosing() || rt.isClosed() {
+		s.mu.Unlock()
+		return
+	}
+	activeWork := rt.hasActiveWork()
+	hasController := rt.controller != nil
+	attachedConns := s.attachedConnCount(rt)
+	state := computePublicState(activeWork, hasController)
+
+	if activeWork || hasController || attachedConns > 0 {
+		s.cancelCooldownLocked(rt)
+	} else if rt.cooldownTimer == nil {
+		rt.cooldownGen++
+		gen := rt.cooldownGen
+		rt.idleSince = time.Now()
+		rt.cooldownTimer = time.AfterFunc(s.cfg.DetachGrace, func() { s.expireCooldown(rt, gen) })
+	}
+
+	changed := rt.lastPublicState != state
+	rt.lastPublicState = state
+	s.mu.Unlock()
+
+	if changed {
+		s.notifyRuntimeState(rt, "", "", state)
+	}
+}
+
+// expireCooldown evicts an idle, unattached runtime whose warm cooldown window
+// elapsed. If active work started or any connection attached in the meantime,
+// eviction is aborted.
+func (s *supervisor) expireCooldown(rt *Runtime, gen uint64) {
+	if s == nil || rt == nil || s.isClosed() {
+		return
+	}
+	s.mu.Lock()
+	if rt.cooldownGen != gen {
+		s.mu.Unlock()
+		return
+	}
+	rt.cooldownTimer = nil
+	if s.closed || rt.isClosing() || rt.isClosed() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+		s.mu.Unlock()
+		return
+	}
+	rt.markClosing()
+	s.mu.Unlock()
+
+	s.closeRuntimeNow(rt)
+}
+
+// releaseClaim ends c's controller claim on one runtime and reconciles its
+// public state and cooldown timer. It returns true when c's claim was released.
 func (s *supervisor) releaseClaim(runtime *Runtime, c *conn) bool {
 	s.mu.Lock()
-	if runtime == nil || runtime.controller != c {
+	if runtime == nil || s.closed || runtime.controller != c || runtime.isClosing() || runtime.isClosed() {
 		s.mu.Unlock()
 		return false
 	}
 	runtime.controller = nil
-	if runtime.isClosing() {
-		s.mu.Unlock()
-		return false
-	}
 	s.mu.Unlock()
-	return s.armGrace(runtime)
+	s.reconcileRuntime(runtime)
+	return true
 }
 
-// detachConnection ends one connection's control of a runtime through
-// sessions_detach: the recorded controller releases it into the detach grace;
-// a viewer's detach changes nothing about the runtime, only that connection's
-// role.
+// detachConnection ends one connection's attachment to a runtime through
+// sessions_detach: if it held controller, that claim is cleared; in either
+// case the runtime is reconciled (updating state and arming cooldown if idle
+// with zero remaining connections).
 func (s *supervisor) detachConnection(c *conn, runtime *Runtime, role sessionRole) bool {
 	if runtime == nil || s.isClosed() {
 		return false
 	}
 	s.mu.Lock()
-	if runtime.isClosing() {
+	if s.closed || runtime.isClosing() || runtime.isClosed() {
 		s.mu.Unlock()
 		return false
 	}
+	released := false
 	if runtime.controller == c {
 		runtime.controller = nil
-		s.mu.Unlock()
-		return s.armGrace(runtime)
+		released = true
 	}
 	s.mu.Unlock()
-	return false
+	s.reconcileRuntime(runtime)
+	return released
 }
 
 // connClosed reports a connection leaving the runtime it was attached to. A
-// controller claim is released into the detach grace; a departing viewer on an
-// uncontrolled runtime whose grace already expired (expireGrace skipped
-// closing while it was attached) re-arms grace so the runtime closes and frees
-// its slot; a grace still pending is left to fire once. It returns true when
-// the runtime detached.
+// controller claim is cleared and the runtime is reconciled so either it stays
+// running (active work), stays warm (other viewers remain), or arms cooldown.
 func (s *supervisor) connClosed(c *conn, runtime *Runtime, role sessionRole) bool {
 	if runtime == nil || s.isClosed() {
 		return false
 	}
 	s.mu.Lock()
-	if runtime.isClosing() {
+	if s.closed || runtime.isClosing() || runtime.isClosed() {
 		s.mu.Unlock()
 		return false
 	}
+	released := false
 	if runtime.controller == c {
 		runtime.controller = nil
-		s.mu.Unlock()
-		return s.armGrace(runtime)
+		released = true
 	}
-	claimed := runtime.controller != nil
-	pending := runtime.graceTimer != nil
 	s.mu.Unlock()
-	if claimed {
-		return false
-	}
-	if s.attachedConnCount(runtime) > 0 {
-		return false
-	}
-	if role == roleViewer && pending {
-		// The grace armed at the controller's departure is still running; it
-		// will find no attached connections when it fires. No second timer.
-		return false
-	}
-	return s.armGrace(runtime)
-}
-
-// armGrace moves one runtime to detached and schedules its grace-expiry close.
-func (s *supervisor) armGrace(runtime *Runtime) bool {
-	if runtime == nil {
-		return false
-	}
-	s.mu.Lock()
-	if s.closed || runtime.isClosing() || runtime.currentState() == RuntimeStateClosed {
-		s.mu.Unlock()
-		return false
-	}
-	runtime.setState(RuntimeStateDetached)
-	if runtime.graceTimer != nil {
-		runtime.graceTimer.Stop()
-	}
-	runtime.graceTimer = time.AfterFunc(s.cfg.DetachGrace, func() { s.expireGrace(runtime) })
-	s.mu.Unlock()
-	return true
-}
-
-// expireGrace closes one runtime whose detach grace ran out: its in-flight
-// turn gets GraceTurnDrain to finish, then the agent is terminated and the
-// runtime final-saves and releases its lease. A runtime someone is still
-// connected to, or that was re-claimed in the meantime, is left alone; its
-// timer is cleared, so a later departure of the last attached connection
-// re-arms the grace instead of leaking the runtime.
-func (s *supervisor) expireGrace(runtime *Runtime) {
-	if s.isClosed() {
-		return
-	}
-	s.mu.Lock()
-	runtime.graceTimer = nil
-	skip := runtime.controller != nil || runtime.isClosing()
-	s.mu.Unlock()
-	if skip {
-		return
-	}
-	if s.attachedConnCount(runtime) > 0 {
-		return
-	}
-
-	sessionID := runtime.SessionID()
-	s.drainInFlightTurn(runtime)
-	if runtime.Agent != nil {
-		runtime.Agent.Terminate()
-	}
-	// Re-check under s.mu before committing to close: if a client reclaimed
-	// the runtime while the turn drained, abort the close; otherwise mark
-	// closing atomically under s.mu so no concurrent attach/view/grace call
-	// can re-claim it during the final save.
-	s.mu.Lock()
-	if runtime.controller != nil || runtime.isClosing() {
-		s.mu.Unlock()
-		return
-	}
-	runtime.markClosing()
-	s.mu.Unlock()
-
-	// Close first, then notify: a connection that reacts to the closed
-	// session_state (resume, foreign attach) must find the row's final save
-	// done and its lease released, never refused busy mid-close.
-	s.closeRuntimeNow(runtime)
-	s.notifySessionState(runtime, sessionID, "", string(RuntimeStateClosed))
-}
-
-// drainInFlightTurn waits out the runtime's in-flight main turn, bounded by
-// GraceTurnDrain: grace expiry terminates-with-save rather than truncating a
-// reply the client may re-attach to read.
-func (s *supervisor) drainInFlightTurn(runtime *Runtime) {
-	deadline := time.Now().Add(GraceTurnDrain)
-	for {
-		runtime.turnMu.Lock()
-		active := runtime.activeTurnID
-		runtime.turnMu.Unlock()
-		if active == "" {
-			return
-		}
-		if time.Now().After(deadline) {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	s.reconcileRuntime(runtime)
+	return released
 }
 
 // closeRuntimeNow shuts one runtime down and drops it from the registry:
@@ -854,10 +919,7 @@ func (s *supervisor) closeRuntimeNow(runtime *Runtime) {
 	}
 	s.mu.Lock()
 	runtime.markClosing()
-	if runtime.graceTimer != nil {
-		runtime.graceTimer.Stop()
-		runtime.graceTimer = nil
-	}
+	s.cancelCooldownLocked(runtime)
 	s.mu.Unlock()
 	failure := runtime.close()
 	failure = errors.Join(failure, runtime.exitAgent())
@@ -943,16 +1005,18 @@ func (s *supervisor) clearClaim(runtime *Runtime, c *conn) {
 	s.mu.Unlock()
 }
 
-// finishRestore returns a cold-attach runtime to live once its restore handoff
-// commits: the restoring state exists only to hold the pending handoff.
+// finishRestore clears the internal restoring substate once a cold-attach
+// restore handoff commits and reports the runtime's current public state.
 func (s *supervisor) finishRestore(runtime *Runtime, c *conn) {
 	if runtime == nil {
 		return
 	}
 	s.mu.Lock()
-	if runtime.controller == c && runtime.currentState() == RuntimeStateRestoring && !runtime.isClosing() {
-		runtime.setState(RuntimeStateLive)
+	if runtime.controller == c && runtime.isRestoring() && !runtime.isClosing() {
+		runtime.setRestoring(false)
 	}
+	state := computePublicState(runtime.hasActiveWork(), runtime.controller != nil)
+	runtime.lastPublicState = state
 	s.mu.Unlock()
-	s.notifyRuntimeState(runtime, "", RoleWireController, string(runtime.currentState()))
+	s.notifyRuntimeState(runtime, "", RoleWireController, state)
 }
