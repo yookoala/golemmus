@@ -704,17 +704,18 @@ func (g *GlobalState) handleCommandEvent(command *agent.CommandEvent) {
 		g.TurnDetail = string(session.CompactionStagePriorContext)
 		g.LatestToken = ""
 	}
+	if command.Name == agent.CommandModel {
+		g.closeModelFetchNotice()
+		g.ensureConversation()
+		if g.Conversation.ApplyModelCommandNotice(command) {
+			return
+		}
+	}
 	switch command.Status {
 	case agent.CommandStatusRejected, agent.CommandStatusFailed:
-		if command.Name == agent.CommandModel {
-			g.closeModelFetchNotice()
-		}
 		g.ensureConversation()
 		g.Conversation.AppendError(errors.New(command.Message))
 	case agent.CommandStatusAccepted, agent.CommandStatusPending, agent.CommandStatusSucceeded, agent.CommandStatusCanceled, agent.CommandStatusSuperseded:
-		if command.Name == agent.CommandModel {
-			g.closeModelFetchNotice()
-		}
 		if command.SelectionAbandoned() {
 			return
 		}

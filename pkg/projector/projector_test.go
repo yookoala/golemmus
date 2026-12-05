@@ -233,3 +233,67 @@ func TestApplySandboxStatusEvents(t *testing.T) {
 		t.Fatalf("item[2] = %+v", snap.Items[2])
 	}
 }
+
+func TestAppendCommandNoticeMorphsModelSwitchAndDropsUserCancel(t *testing.T) {
+	p := New()
+
+	// Pending -> Accepted -> Succeeded morphs a single stateful notice.
+	for _, cmd := range []*agent.CommandEvent{
+		{RequestID: "req-1", Name: agent.CommandModel, Status: agent.CommandStatusPending, Message: "model change will apply after the current operation"},
+		{RequestID: "req-1", Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"},
+		{RequestID: "req-1", Name: agent.CommandModel, Status: agent.CommandStatusSucceeded, Message: "Model switched: a (P1) → b (P2)"},
+	} {
+		if err := p.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: cmd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := p.Snapshot()
+	if len(snap.Items) != 1 || !snap.Items[0].Stateful || snap.Items[0].State != transcript.StateSucceeded || snap.Items[0].Text != "Model switched: a (P1) → b (P2)" {
+		t.Fatalf("after succeeded switch, items = %+v", snap.Items)
+	}
+
+	// Accepted -> Failed morphs in-place to StateFailed.
+	for _, cmd := range []*agent.CommandEvent{
+		{RequestID: "req-2", Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"},
+		{RequestID: "req-2", Name: agent.CommandModel, Status: agent.CommandStatusFailed, Code: "switch_failed", Message: "provider not found"},
+	} {
+		if err := p.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: cmd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap = p.Snapshot()
+	if len(snap.Items) != 2 || !snap.Items[1].Stateful || snap.Items[1].State != transcript.StateFailed || snap.Items[1].Text != "provider not found" {
+		t.Fatalf("after failed switch, items = %+v", snap.Items)
+	}
+
+	// User-initiated cancel (Code == "") closes any open switch notice without leaving a record.
+	for _, cmd := range []*agent.CommandEvent{
+		{RequestID: "req-3", Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"},
+		{RequestID: "req-3", Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Message: "model selection canceled"},
+	} {
+		if err := p.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: cmd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap = p.Snapshot()
+	if len(snap.Items) != 2 {
+		t.Fatalf("user-canceled switch should leave no transcript item, got %+v", snap.Items)
+	}
+
+	// Unintended shutdown cancel (Code == "shutdown") remains recorded.
+	for _, cmd := range []*agent.CommandEvent{
+		{RequestID: "req-4", Name: agent.CommandModel, Status: agent.CommandStatusAccepted, Message: "model change started"},
+		{RequestID: "req-4", Name: agent.CommandModel, Status: agent.CommandStatusCanceled, Code: "shutdown", Message: "model switch canceled during shutdown"},
+	} {
+		if err := p.AppendCommandNotice(&agent.Event{Kind: agent.EventKindCommand, Command: cmd}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap = p.Snapshot()
+	if len(snap.Items) != 3 || !snap.Items[2].Stateful || snap.Items[2].State != transcript.StateCanceled || snap.Items[2].Text != "model switch canceled during shutdown" {
+		t.Fatalf("after shutdown cancel, items = %+v", snap.Items)
+	}
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snapshot invalid: %v", err)
+	}
+}

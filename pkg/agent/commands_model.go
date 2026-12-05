@@ -375,6 +375,7 @@ func (mc *modelCommand) queueModelSwitch(requestID string, model ModelInfo) {
 
 func (mc *modelCommand) applyModelSwitch(pending *pendingModelSwitch) {
 	a := mc.a
+	previous := a.ActiveModelState()
 	err := a.modelRegistry.switchActiveModel(pending.Model.ProviderKey, pending.Model.ID)
 	state := a.ActiveModelState()
 	a.emitStandaloneEvent(&Event{Kind: EventKindModelState, ModelState: &state})
@@ -382,5 +383,36 @@ func (mc *modelCommand) applyModelSwitch(pending *pendingModelSwitch) {
 		a.emitCommandEvent(&Request{ID: pending.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusFailed, "switch_failed", err.Error())
 		return
 	}
-	a.emitCommandEvent(&Request{ID: pending.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSucceeded, "", "model switched")
+	a.emitCommandEvent(&Request{ID: pending.RequestID, Command: &UserCommand{Name: CommandModel}}, CommandStatusSucceeded, "", formatModelSwitchMessage(previous, state))
+}
+
+func formatModelStateLabel(state ModelState) string {
+	provider := strings.TrimSpace(state.ProviderName)
+	if provider == "" {
+		provider = strings.TrimSpace(state.ProviderKey)
+	}
+	modelID := strings.TrimSpace(state.ModelID)
+	switch {
+	case modelID != "" && provider != "":
+		return fmt.Sprintf("%s (%s)", modelID, provider)
+	case modelID != "":
+		return modelID
+	case provider != "":
+		return provider
+	default:
+		return ""
+	}
+}
+
+func formatModelSwitchMessage(previous, next ModelState) string {
+	prevLabel := formatModelStateLabel(previous)
+	nextLabel := formatModelStateLabel(next)
+	switch {
+	case prevLabel != "" && nextLabel != "":
+		return fmt.Sprintf("Model switched: %s → %s", prevLabel, nextLabel)
+	case nextLabel != "":
+		return fmt.Sprintf("Model switched to %s", nextLabel)
+	default:
+		return "Model switched"
+	}
 }
