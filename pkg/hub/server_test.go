@@ -261,3 +261,49 @@ var errAuthRejected = &authRejectedError{}
 type authRejectedError struct{}
 
 func (*authRejectedError) Error() string { return "authentication failed" }
+
+func TestDaemonWatchIdleSkipsExitWhileSessionRunning(t *testing.T) {
+	server := slowStreamingMockServer(t, "daemon background work", 6, 120*time.Millisecond)
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	cfg := supervisorConfigFor(server.URL, database, dir)
+	cfg.DetachGrace = time.Minute
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	d := NewDaemon(h, "test-token", 200*time.Millisecond)
+	socketPath := filepath.Join(t.TempDir(), "hub.sock")
+	listener, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- d.ServeListener(ctx, listener) }()
+	defer func() { cancel(); d.Close() }()
+
+	client := dialHubDaemon(t, socketPath)
+	if err := client.send(authRequest("auth-1", "test-token")); err != nil {
+		t.Fatalf("auth send: %v", err)
+	}
+	if frame := awaitFrame(t, client, 5*time.Second); frame.Error != "" {
+		t.Fatalf("auth failed: %s", frame.Error)
+	}
+	created := decodeAttachResult(t, mustRPC(t, client, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+	mustRPC(t, client, "send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "keep daemon alive", TurnID: "daemon-bg-turn"},
+	})
+	waitFor(t, "session to enter running state", func() bool {
+		rt := h.sup.runtimeFor(created.SessionID)
+		return rt != nil && h.sup.publicState(rt) == wire.SessionStateRunning
+	})
+	// Disconnect all clients while session is still running; daemon must NOT exit during the run.
+	client.conn.Close()
+	select {
+	case err := <-serveErr:
+		t.Fatalf("daemon exited while background session was still running: %v", err)
+	case <-time.After(350 * time.Millisecond):
+	}
+}

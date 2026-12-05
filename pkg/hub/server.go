@@ -190,7 +190,8 @@ func (d *Daemon) writeFrame(conn net.Conn, response wire.Response) bool {
 }
 
 // watchIdle mirrors pkg/executor/daemon.go: a slow ticker over the idle
-// window that closes the daemon only while zero clients are connected.
+// window that closes the daemon only while zero clients are connected and no
+// session runtime is actively running in the background.
 func (d *Daemon) watchIdle() {
 	interval := d.idleTimeout / 4
 	if interval <= 0 || interval > 250*time.Millisecond {
@@ -203,8 +204,12 @@ func (d *Daemon) watchIdle() {
 		case <-d.done:
 			return
 		case <-ticker.C:
+			running := d.hub != nil && d.hub.sup != nil && d.hub.sup.hasRunningRuntimes()
 			d.mu.Lock()
-			idle := d.clients == 0 && time.Since(d.lastActive) >= d.idleTimeout
+			if running {
+				d.lastActive = time.Now()
+			}
+			idle := !running && d.clients == 0 && time.Since(d.lastActive) >= d.idleTimeout
 			d.mu.Unlock()
 			if idle {
 				d.Close()
