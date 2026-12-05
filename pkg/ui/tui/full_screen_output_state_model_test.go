@@ -581,3 +581,63 @@ func TestFullScreenOutputStateModelSyncsProviderLiveStatus(t *testing.T) {
 		t.Fatalf("full-screen LiveStatus after turn completion = %q, want empty", full.OutputBox.LiveStatus)
 	}
 }
+
+func TestFullScreenRewindPreviewCentersHighlightAndReturnsToPicker(t *testing.T) {
+	previewConv := component.NewConversationModel()
+	for i := 1; i <= 12; i++ {
+		turnID := "t" + string(rune('a'+i-1))
+		previewConv.AppendUserMessageForTurn("user:"+turnID, turnID, "Prompt number "+turnID, "", "")
+		previewConv.AppendEvent(&agent.Event{
+			TurnID:  turnID,
+			Type:    agent.EventTypeText,
+			Content: strings.Repeat("reply line\n", 4),
+		})
+	}
+
+	entries := []component.RewindPickerEntry{
+		{ID: "cp-1", Kind: "prompt", Prompt: "Prompt number ta", TurnID: "ta", ItemID: "user:ta"},
+		{ID: "cp-6", Kind: "prompt", Prompt: "Prompt number tf", TurnID: "tf", ItemID: "user:tf"},
+		{ID: "cp-12", Kind: "prompt", Prompt: "Prompt number tl", TurnID: "tl", ItemID: "user:tl"},
+	}
+	picker := component.NewRewindPickerModel(component.RewindModeRewind, entries, 3, false)
+	picker, _ = picker.Update(tea.KeyMsg{Type: tea.KeyUp}) // highlight cp-6
+
+	global := GlobalState{
+		Initialized:  true,
+		ViewWidth:    80,
+		ViewHeight:   20,
+		Conversation: component.NewConversationModel(),
+	}
+	full := NewRewindPreviewFullScreenModel(global, previewConv, "user:tf", picker)
+
+	view := ansi.Strip(full.View())
+	if !strings.Contains(view, "REWIND TARGET") {
+		t.Fatalf("preview view missing REWIND TARGET highlight:\n%s", view)
+	}
+	if !strings.Contains(view, "REWIND PREVIEW") {
+		t.Fatalf("preview status bar missing REWIND PREVIEW label:\n%s", view)
+	}
+	if full.OutputBox.Viewport.YOffset == 0 {
+		t.Fatal("preview viewport did not scroll to center middle prompt user:tf")
+	}
+
+	// Enter inside preview must NOT confirm or exit preview.
+	updated, cmd := full.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if _, stillFull := updated.(FullScreenOutputStateModel); !stillFull || cmd != nil {
+		t.Fatalf("Enter in rewind preview returned (%T, %v), want FullScreenOutputStateModel and nil cmd", updated, cmd)
+	}
+
+	// Esc exits preview back to BasicStateModel with RewindPicker still open on cp-6.
+	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	basic, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("Esc in rewind preview returned %T, want BasicStateModel", updated)
+	}
+	if !basic.RewindPickerVisible {
+		t.Fatal("Esc from rewind preview did not reopen RewindPicker")
+	}
+	hl, ok := basic.RewindPicker.HighlightedEntry()
+	if !ok || hl.ID != "cp-6" {
+		t.Fatalf("reopened picker highlight = %+v (ok=%t), want cp-6", hl, ok)
+	}
+}

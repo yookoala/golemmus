@@ -57,6 +57,7 @@ type transcriptRenderCacheKey struct {
 	error            string
 	width            int
 	selected         bool
+	highlighted      bool
 	expanded         bool
 	collapsed        bool
 	streamingSpinner bool
@@ -72,6 +73,7 @@ type transcriptRenderCacheEntry struct {
 type transcriptRenderOptions struct {
 	runner               string
 	liveStatus           string
+	highlightItemID      string
 	showStreamingSpinner bool
 	groupTools           bool
 }
@@ -143,7 +145,8 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
 		selected := itemID == selectedItemID
 		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
-		key := transcriptRenderCacheKeyFor(item, width, selected, expanded, collapsed, runner, streamingSpinner)
+		highlighted := opts.highlightItemID != "" && string(item.ID) == opts.highlightItemID
+		key := transcriptRenderCacheKeyFor(item, width, selected, highlighted, expanded, collapsed, runner, streamingSpinner)
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
@@ -153,7 +156,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			if visible {
 				var wrapped string
 				if item.Kind == transcript.KindUserMessage {
-					wrapped = renderUserMessageBlock(item, width)
+					wrapped = renderUserMessageBlock(item, width, highlighted)
 				} else {
 					edgeColor, edgeGlyph := transcriptEdge(item, selected)
 					hasEdge := edgeGlyph != "" && width >= 3
@@ -313,10 +316,10 @@ func renderLiveStatusBlock(status, runner string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expanded, collapsed bool, runner string, streamingSpinner bool) transcriptRenderCacheKey {
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
-		selected: selected, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
+		selected: selected, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
 	}
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
@@ -343,22 +346,31 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, expa
 	return key
 }
 
-func renderUserMessageBlock(item transcript.Item, width int) string {
+func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) string {
 	contentWidth, accentWidth, padding := inputHorizontalLayout(width)
 	text := sealANSILines(ansi.Wrap(safeTranscriptText(item.Text), contentWidth, " "))
 	textRows := strings.Split(text, "\n")
 	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(inputFooterText(item.Model, item.Provider, contentWidth))
-	rows := make([]string, 0, len(textRows)+4)
-	rows = append(rows, "")
+	rows := make([]string, 0, len(textRows)+5)
+	if highlighted {
+		banner := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B")).Render("▶ REWIND TARGET")
+		rows = append(rows, banner)
+	} else {
+		rows = append(rows, "")
+	}
 	rows = append(rows, textRows...)
 	rows = append(rows, "", footer, "")
+	accentColor := inputAccentFocused
+	if highlighted {
+		accentColor = "#F59E0B"
+	}
 	for index := range rows {
-		rows[index] = userMessageSurfaceRow(accentWidth, padding, contentWidth, rows[index])
+		rows[index] = userMessageSurfaceRow(accentWidth, padding, contentWidth, accentColor, rows[index])
 	}
 	return strings.Join(rows, "\n")
 }
 
-func userMessageSurfaceRow(accentWidth, padding, contentWidth int, content string) string {
+func userMessageSurfaceRow(accentWidth, padding, contentWidth int, accentColor, content string) string {
 	content = ansi.Truncate(content, contentWidth, "")
 	remaining := max(0, contentWidth-ansi.StringWidth(content))
 	var row strings.Builder
@@ -367,7 +379,7 @@ func userMessageSurfaceRow(accentWidth, padding, contentWidth int, content strin
 		if lipgloss.ColorProfile() == termenv.Ascii {
 			glyph = " "
 		}
-		edge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Background(lipgloss.Color(inputBackground)).Render(glyph)
+		edge := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground)).Render(glyph)
 		row.WriteString(edge)
 	}
 	if padding > 0 {
