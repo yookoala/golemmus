@@ -554,8 +554,19 @@ func createConversationRow(t *testing.T, database *db.DB, directory, preview str
 	if err != nil {
 		t.Fatalf("encode empty transcript: %v", err)
 	}
+	historyBytes, err := json.Marshal(map[string]any{
+		"version": 1,
+		"messages": []map[string]any{
+			{"role": "system", "parts": []map[string]any{{"type": "text", "text": "hub stub history"}}},
+			{"role": "human", "parts": []map[string]any{{"type": "text", "text": preview}}},
+		},
+		"last_user_index": 1,
+	})
+	if err != nil {
+		t.Fatalf("encode seed history: %v", err)
+	}
 	row, err := database.CreateConversationSession(directory, db.SessionSnapshot{
-		History:    []byte(`{"version":1,"messages":[{"role":"system","parts":[{"type":"text","text":"hub stub history"}]}],"last_user_index":-1}`),
+		History:    historyBytes,
 		Transcript: transcriptData,
 		Preview:    preview,
 		Title:      preview,

@@ -62,6 +62,7 @@ const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
 const tuiRewindCommand = agent.CommandName("rewind")
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
+const tuiRenameCommand = agent.CommandName("rename")
 
 type BasicStateFocus int
 
@@ -118,6 +119,11 @@ type promptHistoryLoadMsg struct {
 	prompts []db.PromptHistory
 	version uint64
 	err     error
+}
+
+type sessionRenamedMsg struct {
+	title string
+	err   error
 }
 
 type promptHistoryRecordMsg struct {
@@ -563,8 +569,25 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreCtrlPPaletteDraft(false)
 			return m.openRewindPicker(mode)
 		}
+		if trimmed == "/"+string(tuiRenameCommand) || strings.HasPrefix(trimmed, "/"+string(tuiRenameCommand)+" ") {
+			newTitle := strings.Join(strings.Fields(strings.TrimPrefix(trimmed, "/"+string(tuiRenameCommand))), " ")
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.renameCurrentSession(newTitle)
+		}
 	}
 	switch msg := msg.(type) {
+	case sessionRenamedMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(fmt.Errorf("rename session failed: %w", msg.err))
+			return m, nil
+		}
+		m.setSessionTitle(msg.title)
+		m.syncSessionTitle()
+		return m, nil
 	case rewindTimelineLoadedMsg:
 		return m.handleRewindTimelineLoaded(msg)
 	case component.RewindCancelMsg:
@@ -1351,8 +1374,31 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiExecutorsCommand, Description: "Switch or setup the tool execution environment"},
 		agent.CommandInfo{Name: tuiRewindCommand, Description: "Rewind conversation history to an earlier prompt"},
 		agent.CommandInfo{Name: tuiFastForwardCommand, Description: "Fast-forward conversation history after a rewind"},
+		agent.CommandInfo{Name: tuiRenameCommand, Description: "Rename the current conversation session"},
 	)
 	m.InputBox.SetCommands(commands)
+}
+
+func (m *BasicStateModel) renameCurrentSession(title string) (BasicStateModel, tea.Cmd) {
+	if m.SessionRole == "viewer" {
+		m.OutputBox.AppendError(errors.New("rename is only available to the session controller"))
+		return *m, nil
+	}
+	if title == "" {
+		m.OutputBox.AppendError(errors.New("usage: /rename <new title>"))
+		return *m, nil
+	}
+	if renamer, ok := m.Agent.(interface {
+		RenameSession(string) (wire.SessionsRenameResult, error)
+	}); ok {
+		return *m, func() tea.Msg {
+			res, err := renamer.RenameSession(title)
+			return sessionRenamedMsg{title: res.Title, err: err}
+		}
+	}
+	m.setSessionTitle(title)
+	m.syncSessionTitle()
+	return *m, nil
 }
 
 func dynamicInputBoxHeight(available, draftLines int) int {

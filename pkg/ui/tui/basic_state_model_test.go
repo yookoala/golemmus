@@ -161,6 +161,7 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 		agent.CommandInfo{Name: "executors", Description: "Switch or setup the tool execution environment"},
 		agent.CommandInfo{Name: "rewind", Description: "Rewind conversation history to an earlier prompt"},
 		agent.CommandInfo{Name: "fast-forward", Description: "Fast-forward conversation history after a rewind"},
+		agent.CommandInfo{Name: "rename", Description: "Rename the current conversation session"},
 	)
 	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
@@ -171,7 +172,7 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	if model.InputBox.PaletteRows() != 5 || !strings.Contains(model.View(), "/models") {
 		t.Fatalf("slash command palette did not open: rows=%d view=%q", model.InputBox.PaletteRows(), model.View())
 	}
-	if model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "rewind" || model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "fast-forward" {
+	if model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "fast-forward" || model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "rename" {
 		t.Fatalf("TUI commands are not last in palette listing in the expected order: %+v", model.InputBox.Commands)
 	}
 	baseHeight := dynamicInputBoxHeight(30, 1)

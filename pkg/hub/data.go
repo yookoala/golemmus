@@ -2,7 +2,9 @@ package hub
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/db"
@@ -96,6 +98,9 @@ func (h *Hub) handleSessionsNewestAvailable(request wire.Request) (any, string) 
 	}
 	now := time.Now()
 	for _, conversation := range listed {
+		if !sessionHasPrompt(conversation.History, conversation.Transcript) {
+			continue
+		}
 		if session.Validate(conversation, now) != nil {
 			continue
 		}
@@ -119,8 +124,9 @@ func (h *Hub) dataDatabase(request wire.Request) (*db.DB, string) {
 	return database, ""
 }
 
-// handleSessionsList reports the hub's conversation rows, each tagged with the
-// hub-side state of the runtime driving it: the session browser's listing.
+// handleSessionsList reports the hub's non-empty conversation rows, each tagged
+// with the hub-side state of the runtime driving it. Empty sessions (no user
+// prompt) are hidden, and idle unleased empty rows are automatically forgotten.
 func (h *Hub) handleSessionsList(request wire.Request) (any, string) {
 	database, failure := h.dataDatabase(request)
 	if database == nil {
@@ -134,19 +140,42 @@ func (h *Hub) handleSessionsList(request wire.Request) (any, string) {
 	if err != nil {
 		return nil, fmt.Sprintf("sessions_list: %v", err)
 	}
-	return h.sup.listSessions(listed), ""
+	now := time.Now()
+	visible := make([]db.ConversationSession, 0, len(listed))
+	for _, row := range listed {
+		if !sessionHasPrompt(row.History, row.Transcript) {
+			if h.sup.runtimeFor(row.ID) == nil && (row.LeaseExpiresAt == nil || !row.LeaseExpiresAt.After(now)) {
+				_ = database.DeleteConversationSession(row.ID, "")
+			}
+			continue
+		}
+		visible = append(visible, row)
+	}
+	return h.sup.listSessions(visible), ""
 }
 
-// handleSessionsDirectories reports every directory that holds conversation
-// sessions, newest first: the hub's directory-selector surface.
+// handleSessionsDirectories reports every directory that holds at least one
+// non-empty conversation session, newest first.
 func (h *Hub) handleSessionsDirectories(request wire.Request) (any, string) {
 	database, failure := h.dataDatabase(request)
 	if database == nil {
 		return nil, failure
 	}
-	directories, err := database.ListConversationSessionDirectories()
+	listed, err := database.ListConversationSessions("")
 	if err != nil {
 		return nil, fmt.Sprintf("sessions_directories: %v", err)
+	}
+	seen := make(map[string]struct{})
+	directories := make([]string, 0)
+	for _, row := range listed {
+		if !sessionHasPrompt(row.History, row.Transcript) {
+			continue
+		}
+		if _, ok := seen[row.Directory]; ok {
+			continue
+		}
+		seen[row.Directory] = struct{}{}
+		directories = append(directories, row.Directory)
 	}
 	return directories, ""
 }
@@ -175,6 +204,9 @@ func (h *Hub) handleSessionsDelete(request wire.Request) (any, string) {
 	}
 	sess, err := database.GetConversationSession(params.SessionID, "")
 	if err != nil {
+		if errors.Is(err, db.ErrSessionNotFound) {
+			return map[string]bool{"deleted": true}, ""
+		}
 		return nil, fmt.Sprintf("sessions_delete: %v", err)
 	}
 	if sess.LeaseToken != "" && sess.LeaseExpiresAt != nil && sess.LeaseExpiresAt.After(time.Now()) {
@@ -184,6 +216,38 @@ func (h *Hub) handleSessionsDelete(request wire.Request) (any, string) {
 		return nil, fmt.Sprintf("sessions_delete: %v", err)
 	}
 	return map[string]bool{"deleted": true}, ""
+}
+
+// handleSessionsRename updates the attached session's persisted title and
+// broadcasts the new title to all attached connections.
+func (h *Hub) handleSessionsRename(c *conn, request wire.Request) (any, string) {
+	runtime := c.attachedRuntime()
+	if runtime == nil {
+		return nil, "sessions_rename: no attached session"
+	}
+	var params wire.SessionsRenameParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	title := strings.Join(strings.Fields(params.Title), " ")
+	if title == "" {
+		return nil, "sessions_rename requires a non-empty title"
+	}
+	if runes := []rune(title); len(runes) > 120 {
+		title = strings.TrimSpace(string(runes[:120]))
+	}
+	if runtime.Database != nil && runtime.Directory != "" {
+		if _, err := runtime.ensureCoordinator(); err != nil {
+			return nil, fmt.Sprintf("sessions_rename: %v", err)
+		}
+	}
+	runtime.coordinatorMu.Lock()
+	coord := runtime.coordinator
+	runtime.coordinatorMu.Unlock()
+	if coord != nil {
+		coord.SetTitle(title)
+	}
+	return wire.SessionsRenameResult{Title: title}, ""
 }
 
 func promptRecordOf(prompt db.PromptHistory) wire.PromptRecord {

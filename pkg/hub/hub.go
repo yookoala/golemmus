@@ -359,6 +359,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsDetach(c, request)
 	case wire.MethodSessionsDelete:
 		result, response.Error = h.handleSessionsDelete(request)
+	case wire.MethodSessionsRename:
+		result, response.Error = h.handleSessionsRename(c, request)
 	case wire.MethodExecutorsList:
 		result, response.Error = h.handleExecutorsList(c, request)
 	case wire.MethodExecutorsConnect:
@@ -567,7 +569,8 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 func requiresSessionController(method string) bool {
 	switch method {
 	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
-		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute:
+		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute,
+		wire.MethodSessionsRename:
 		return true
 	default:
 		return false

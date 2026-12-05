@@ -286,6 +286,9 @@ func TestHubCoordinatorSnapshotRaceDuringFirstSend(t *testing.T) {
 	waitFor(t, "recorder to drain the command burst", func() bool {
 		return runtime.Journal.lastSeq() >= burst
 	})
+	runtime.projMu.Lock()
+	_ = runtime.Projector.AppendUserMessageForTurn("user:burst", "burst", "burst prompt", "", "")
+	runtime.projMu.Unlock()
 	sessionID := runtime.SessionID()
 	if sessionID != summary.ID {
 		t.Fatalf("runtime.SessionID() = %q, want %q", sessionID, summary.ID)

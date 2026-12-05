@@ -37,6 +37,7 @@ const (
 	MethodSessionsView            = "sessions_view"
 	MethodSessionsDetach          = "sessions_detach"
 	MethodSessionsDelete          = "sessions_delete"
+	MethodSessionsRename          = "sessions_rename"
 	MethodExecutorsList           = "executors_list"
 	MethodExecutorsConnect        = "executors_connect"
 	MethodExecutorsCreate         = "executors_create"
@@ -791,4 +792,14 @@ type RewindExecuteResult struct {
 type TranscriptResetParams struct {
 	SessionID string `json:"session_id"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+// SessionsRenameParams updates the title of the attached conversation session.
+type SessionsRenameParams struct {
+	Title string `json:"title"`
+}
+
+// SessionsRenameResult carries the persisted title after a session rename.
+type SessionsRenameResult struct {
+	Title string `json:"title"`
 }

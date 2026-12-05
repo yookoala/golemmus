@@ -674,6 +674,19 @@ func TestIdleViewerKeepsRuntimeWarmAndReportsIdle(t *testing.T) {
 	controller := dialRawHub(t, h)
 	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
 	sessionID := created.SessionID
+	mustRPC(t, controller, "sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
+	mustRPC(t, controller, "send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Kind: agent.RequestKindUser, TurnID: "t-view", Content: "viewer prompt"},
+	})
+	for {
+		frame := nextFrame(t, controller, 5*time.Second)
+		if frame.Method == wire.NotifyEvent {
+			var ev wire.EventFrame
+			if json.Unmarshal(frame.Params, &ev) == nil && ev.End {
+				break
+			}
+		}
+	}
 
 	viewer := dialRawHub(t, h)
 	mustRPC(t, viewer, "view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})

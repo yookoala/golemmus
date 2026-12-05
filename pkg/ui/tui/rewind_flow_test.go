@@ -241,3 +241,34 @@ func TestTUIViewerResyncsOnTranscriptResetNotification(t *testing.T) {
 		t.Fatalf("viewer items after resync = %+v, want [synced prompt]", items)
 	}
 }
+
+func (s *stubRewindClient) RenameSession(title string) (wire.SessionsRenameResult, error) {
+	return wire.SessionsRenameResult{Title: title}, nil
+}
+
+func TestTUIRenameCommandUpdatesTitleAndRejectsViewerOrBlank(t *testing.T) {
+	client := &stubRewindClient{}
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	updated, cmd := m.Update(component.InputSubmitMsg{Value: "/rename My New Session"})
+	m = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("/rename returned nil cmd")
+	}
+	updated, _ = m.Update(cmd())
+	m = updated.(BasicStateModel)
+	if m.SessionTitle != "My New Session" || m.OutputBox.Title != "My New Session" {
+		t.Fatalf("title after /rename = %q / %q, want %q", m.SessionTitle, m.OutputBox.Title, "My New Session")
+	}
+
+	// Viewer cannot rename.
+	m.SessionRole = "viewer"
+	updated, cmd = m.Update(component.InputSubmitMsg{Value: "/rename Blocked"})
+	m = updated.(BasicStateModel)
+	if cmd != nil || m.SessionTitle != "My New Session" {
+		t.Fatalf("viewer /rename should be rejected: cmd=%v title=%q", cmd, m.SessionTitle)
+	}
+}
