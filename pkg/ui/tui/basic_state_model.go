@@ -586,6 +586,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.attachBrowserRow(msg.Row, true)
 	case component.SessionBrowserDeleteMsg:
 		return m.deleteBrowserRow(msg.Row)
+	case component.SessionBrowserCreateMsg:
+		return m.createBrowserSession(msg.Directory)
+	case sessionBrowserCreateResultMsg:
+		return m.completeBrowserCreate(msg)
 	case component.SessionBrowserRowsMsg, component.SessionBrowserStatusMsg, component.SessionBrowserBusyMsg:
 		return m.routeSessionBrowserMsg(msg)
 	case sessionBrowserAttachResultMsg:

@@ -3567,6 +3567,8 @@ func TestHubSessionStatusWarningPlumbing(t *testing.T) {
 // with a baseline window and one older transcript page behind it.
 type browserFlowTestClient struct {
 	attachCalls  []string
+	createCalls  []string
+	createErr    error
 	tailCalls    []string
 	watchedFor   string
 	commits      []string
@@ -3592,6 +3594,18 @@ func (c *browserFlowTestClient) SessionDirectory() string {
 		return c.sessionDir
 	}
 	return "/work/a"
+}
+
+func (c *browserFlowTestClient) CreateSession(directory string) (wire.SessionsAttachResult, error) {
+	c.createCalls = append(c.createCalls, directory)
+	if c.createErr != nil {
+		return wire.SessionsAttachResult{}, c.createErr
+	}
+	summary := wire.SessionSummary{ID: "new-session", Directory: directory}
+	return wire.SessionsAttachResult{
+		SessionID: "new-session", Role: "controller", AttachSeq: 11,
+		Session: &summary,
+	}, nil
 }
 
 func (c *browserFlowTestClient) SessionsDirectories() ([]string, error) {
@@ -3830,7 +3844,7 @@ func TestSessionBrowserFlowSwitchesConversationView(t *testing.T) {
 	if selected < 0 {
 		t.Fatalf("all-scope listing omits the foreign row: %+v", m.SessionBrowser.Rows)
 	}
-	m.SessionBrowser.Selected = selected
+	m.SessionBrowser.Selected = selected + 1 // the create strip occupies row 0
 
 	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserAttachMsg -> attach RPC command
@@ -3885,6 +3899,129 @@ func TestSessionBrowserFlowSwitchesConversationView(t *testing.T) {
 	}
 	if ids := conversationItemIDs(m.Conversation); !reflect.DeepEqual(ids, baselineIDs) {
 		t.Fatalf("view after ] = %v, want the baseline %v", ids, baselineIDs)
+	}
+}
+
+// TestSessionBrowserCreateSwitchesConversationView drives the full create
+// path: the create key creates a fresh session in the folder being browsed,
+// the hub claims it as controller, and the conversation view swaps onto the
+// new, untitled session.
+func TestSessionBrowserCreateSwitchesConversationView(t *testing.T) {
+	client := &browserFlowTestClient{}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
+
+	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
+	m = feedBrowserListing(t, m, cmd)
+
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserCreateMsg -> create RPC
+	m, cmd = runBrowserModelCmd(t, m, cmd) // create result -> view swap
+
+	if m.SessionBrowserVisible {
+		t.Fatal("the browser stayed open after a create")
+	}
+	if len(client.createCalls) != 1 || client.createCalls[0] != "/work/a" {
+		t.Fatalf("create calls = %v, want the browsed folder", client.createCalls)
+	}
+	if client.watchedFor != "new-session" {
+		t.Fatalf("event watch = %q, want the new session", client.watchedFor)
+	}
+	if m.SessionRole != "controller" || m.SessionDirectory != "/work/a" {
+		t.Fatalf("view identity = %q/%q, want controller on /work/a", m.SessionRole, m.SessionDirectory)
+	}
+	if m.SessionTitle != "" {
+		t.Fatalf("view title = %q, want the fresh session untitled", m.SessionTitle)
+	}
+	if ids := conversationItemIDs(m.Conversation); len(ids) == 0 {
+		t.Fatalf("view after create = %+v, want the new session's baseline", ids)
+	}
+}
+
+// TestSessionBrowserCreateUsesBrowsedDirectory pins that the create targets
+// the folder the current scope lists, not just the attached session's.
+func TestSessionBrowserCreateUsesBrowsedDirectory(t *testing.T) {
+	client := &browserFlowTestClient{}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
+
+	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
+	m = feedBrowserListing(t, m, cmd)
+	for m.SessionBrowser.ScopeDirectory() != "/work/b" {
+		m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyTab})
+		m = feedBrowserListing(t, m, cmd)
+	}
+
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m, cmd = runBrowserModelCmd(t, m, cmd)
+	m, cmd = runBrowserModelCmd(t, m, cmd)
+
+	if len(client.createCalls) != 1 || client.createCalls[0] != "/work/b" {
+		t.Fatalf("create calls = %v, want the browsed /work/b", client.createCalls)
+	}
+}
+
+// TestSessionBrowserCreateRefusedWhileReceiving pins that a create is refused
+// with a status hint while the current turn is still streaming, leaving the
+// browser open and issuing no RPC.
+func TestSessionBrowserCreateRefusedWhileReceiving(t *testing.T) {
+	client := &browserFlowTestClient{}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
+	m.Receiving = true
+
+	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
+	m = feedBrowserListing(t, m, cmd)
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserCreateMsg -> createBrowserSession
+
+	if !m.SessionBrowserVisible {
+		t.Fatal("a refused create closed the browser")
+	}
+	if cmd != nil {
+		m, cmd = runBrowserModelCmd(t, m, cmd)
+	}
+	if len(client.createCalls) != 0 {
+		t.Fatalf("create calls = %v, want none while receiving", client.createCalls)
+	}
+	if !strings.Contains(m.SessionBrowser.Status, "finish or terminate") {
+		t.Fatalf("refusal status = %q, want the turn guard", m.SessionBrowser.Status)
+	}
+}
+
+// TestSessionBrowserCreateFailureReopensBrowser pins that a failed create
+// surfaces in the browser status and reopens the popup instead of swapping the
+// view onto a half-created session.
+func TestSessionBrowserCreateFailureReopensBrowser(t *testing.T) {
+	client := &browserFlowTestClient{createErr: errors.New("hub busy")}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.ViewWidth, m.ViewHeight = 120, 40
+
+	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
+	m = feedBrowserListing(t, m, cmd)
+	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserCreateMsg -> create RPC
+	m, cmd = runBrowserModelCmd(t, m, cmd) // create failure -> reopen
+
+	if !m.SessionBrowserVisible {
+		t.Fatal("create failure did not reopen the browser")
+	}
+	if m.Focus != FocusSessionBrowser {
+		t.Fatalf("focus after create failure = %v, want the browser", m.Focus)
+	}
+	if !strings.Contains(m.SessionBrowser.Status, "create failed") {
+		t.Fatalf("status after create failure = %q, want create failed", m.SessionBrowser.Status)
+	}
+	if len(client.createCalls) != 1 {
+		t.Fatalf("create calls = %v, want one attempt", client.createCalls)
 	}
 }
 
@@ -3946,7 +4083,7 @@ func TestSessionsCommandOpensBrowserAndDeletesClosedRow(t *testing.T) {
 	// Delete error surfaces in m.SessionBrowser.Status without closing the browser.
 	client.deleteErr = errors.New("session_busy: cannot delete")
 	m.SessionBrowser.Rows = []component.SessionBrowserRow{browserFlowRow("err-row", "/work/b", "err row", "closed", false)}
-	m.SessionBrowser.Selected = 0
+	m.SessionBrowser.Selected = 1 // the create strip occupies row 0
 	updated, cmd = m.Update(component.SessionBrowserDeleteMsg{Row: m.SessionBrowser.Rows[0]})
 	m = updated.(BasicStateModel)
 	m, _ = runBrowserModelCmd(t, m, cmd)

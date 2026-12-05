@@ -279,18 +279,124 @@ func TestSessionBrowserStaleListingIgnored(t *testing.T) {
 	}
 }
 
+// TestSessionBrowserCreateStrip drives the pinned create strip: it renders
+// above the sessions carrying the browsed folder, both the n key and Enter on
+// the strip dispatch a create for that folder, and navigation wraps through
+// the strip.
+func TestSessionBrowserCreateStrip(t *testing.T) {
+	dirA := "/work/a"
+	liveRow := browserRow("session-live", dirA, "live session", "live", true)
+	client := &browserTestClient{
+		rows:        map[string][]SessionBrowserRow{SessionBrowserScopeCurrent: {liveRow}},
+		directories: []string{dirA},
+	}
+	m := NewSessionBrowserModel(client, dirA)
+	m, _ = m.Update(runBrowserCmd(t, m.Init()))
+
+	view := m.View()
+	if !strings.Contains(view, "+ New session") {
+		t.Fatalf("create strip missing from view:\n%s", view)
+	}
+	if !strings.Contains(view, dirA) {
+		t.Fatalf("create strip omits the target folder:\n%s", view)
+	}
+
+	// n dispatches a create for the browsed folder from anywhere in the list.
+	_, cmd := sendBrowserKey(t, m, "n")
+	createMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserCreateMsg)
+	if !ok || createMsg.Directory != dirA {
+		t.Fatalf("n dispatch = %#v, want a create for %q", createMsg, dirA)
+	}
+
+	// Enter on the strip (row 0) dispatches the same create.
+	m.Selected = 0
+	_, cmd = sendBrowserKey(t, m, "enter")
+	createMsg, ok = runBrowserCmd(t, cmd).(SessionBrowserCreateMsg)
+	if !ok || createMsg.Directory != dirA {
+		t.Fatalf("enter-on-strip dispatch = %#v, want a create for %q", createMsg, dirA)
+	}
+
+	// Up from the first session lands on the strip; down wraps back to it.
+	selectBrowserRow(t, &m, liveRow.ID)
+	m, _ = sendBrowserKey(t, m, "up")
+	if !m.createSelected() {
+		t.Fatalf("up from the first session selected row %d, want the strip", m.Selected)
+	}
+	m, _ = sendBrowserKey(t, m, "down")
+	if row := m.selectedRow(); row == nil || row.ID != liveRow.ID {
+		t.Fatalf("down from the strip selected %+v, want the live row", m.selectedRow())
+	}
+
+	// The footer advertises the create action while the strip is selected and
+	// the attach action otherwise.
+	m.Selected = 0
+	if view := m.View(); !strings.Contains(view, "enter create") {
+		t.Fatalf("footer on the strip omits the create hint:\n%s", view)
+	}
+	m.Selected = 1
+	if view := m.View(); !strings.Contains(view, "enter attach") {
+		t.Fatalf("footer on a session row omits the attach hint:\n%s", view)
+	}
+}
+
+// TestSessionBrowserNavigationWrapAndScopeDirectory pins the navigation wrap
+// across the strip and the create directory per scope: a directory scope
+// creates in that directory, and the all scope falls back to the attached one.
+func TestSessionBrowserNavigationWrapAndScopeDirectory(t *testing.T) {
+	dirA, dirB := "/work/a", "/work/b"
+	rows := []SessionBrowserRow{
+		browserRow("row-a", dirA, "row a", "closed", false),
+		browserRow("row-b", dirB, "row b", "closed", false),
+	}
+	client := &browserTestClient{
+		rows:        map[string][]SessionBrowserRow{dirA: rows},
+		directories: []string{dirA, dirB},
+	}
+	m := NewSessionBrowserModel(client, dirA)
+	m, _ = m.Update(SessionBrowserRowsMsg{Request: 1, Directory: SessionBrowserScopeCurrent, Rows: rows, Directories: []string{dirA, dirB}})
+
+	// Scopes are now current, dirA, dirB, all.
+	if got := m.createDirectory(); got != dirA {
+		t.Fatalf("current scope create directory = %q, want %q", got, dirA)
+	}
+	m, _ = sendBrowserKey(t, m, "tab") // dirA
+	if got := m.createDirectory(); got != dirA {
+		t.Fatalf("dirA scope create directory = %q, want %q", got, dirA)
+	}
+	m, _ = sendBrowserKey(t, m, "tab") // dirB
+	if got := m.createDirectory(); got != dirB {
+		t.Fatalf("dirB scope create directory = %q, want %q", got, dirB)
+	}
+	m, _ = sendBrowserKey(t, m, "tab") // all
+	if got := m.createDirectory(); got != dirA {
+		t.Fatalf("all scope create directory = %q, want the attached %q", got, dirA)
+	}
+
+	// With two sessions, down from the last wraps back to the strip and up
+	// from the strip returns to the last row.
+	selectBrowserRow(t, &m, "row-b")
+	m, _ = sendBrowserKey(t, m, "down")
+	if !m.createSelected() {
+		t.Fatalf("down from the last session selected row %d, want the strip", m.Selected)
+	}
+	m, _ = sendBrowserKey(t, m, "up")
+	if row := m.selectedRow(); row == nil || row.ID != "row-b" {
+		t.Fatalf("up from the strip selected %+v, want the last row", m.selectedRow())
+	}
+}
+
 var errBrowserTest = browserTestError("listing failed")
 
 type browserTestError string
 
 func (e browserTestError) Error() string { return string(e) }
 
-// selectBrowserRow selects one listed row.
+// selectBrowserRow selects one listed row; the create strip occupies row 0.
 func selectBrowserRow(t *testing.T, m *SessionBrowserModel, id string) {
 	t.Helper()
 	for index := range m.Rows {
 		if m.Rows[index].ID == id {
-			m.Selected = index
+			m.Selected = index + 1
 			return
 		}
 	}

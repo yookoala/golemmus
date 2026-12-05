@@ -377,6 +377,10 @@ func (c *SimAgentClient) HasActiveSubagents() bool { return false }
 
 func (c *SimAgentClient) SessionDirectory() string { return "" }
 
+func (c *SimAgentClient) CreateSession(string) (wire.SessionsAttachResult, error) {
+	return wire.SessionsAttachResult{}, errors.New("session creation is unavailable in simulation mode")
+}
+
 func (c *SimAgentClient) AttachSession(string) (wire.SessionsAttachResult, error) {
 	return wire.SessionsAttachResult{}, errors.New("session browsing is unavailable in simulation mode")
 }
