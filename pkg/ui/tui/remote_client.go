@@ -49,11 +49,13 @@ type RemoteAgentClient struct {
 	attachParams wire.AttachParams
 	// sessionStates holds the latest session_state notification per session
 	// and an optional forwarder for the TUI's view layer.
-	sessionStateMu      sync.Mutex
-	sessionStates       map[string]wire.SessionStateParams
-	sessionStateHandler func(wire.SessionStateParams)
-	sessionDirMu        sync.Mutex
-	sessionDirectory    string
+	sessionStateMu         sync.Mutex
+	sessionStates          map[string]wire.SessionStateParams
+	sessionStateHandler    func(wire.SessionStateParams)
+	transcriptResetMu      sync.Mutex
+	transcriptResetHandler func(wire.TranscriptResetParams)
+	sessionDirMu           sync.Mutex
+	sessionDirectory       string
 }
 
 type remoteOutcome struct {
@@ -185,6 +187,17 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		c.sessionStateMu.Unlock()
 		if handler != nil {
 			handler(state)
+		}
+	case wire.NotifyTranscriptReset:
+		var reset wire.TranscriptResetParams
+		if err := json.Unmarshal(params, &reset); err != nil {
+			return
+		}
+		c.transcriptResetMu.Lock()
+		handler := c.transcriptResetHandler
+		c.transcriptResetMu.Unlock()
+		if handler != nil {
+			handler(reset)
 		}
 	}
 }
@@ -370,6 +383,38 @@ func (c *RemoteAgentClient) SetSessionStateHandler(handler func(wire.SessionStat
 	c.sessionStateMu.Lock()
 	c.sessionStateHandler = handler
 	c.sessionStateMu.Unlock()
+}
+
+// SetTranscriptResetHandler registers the callback for hub transcript_reset
+// notifications (e.g. when a controller rewinds a session while a viewer watches).
+func (c *RemoteAgentClient) SetTranscriptResetHandler(handler func(wire.TranscriptResetParams)) {
+	c.transcriptResetMu.Lock()
+	c.transcriptResetHandler = handler
+	c.transcriptResetMu.Unlock()
+}
+
+func (c *RemoteAgentClient) RewindTimeline() (wire.RewindTimelineResult, error) {
+	var result wire.RewindTimelineResult
+	if err := c.call(wire.MethodRewindTimeline, nil, &result); err != nil {
+		return wire.RewindTimelineResult{}, err
+	}
+	return result, nil
+}
+
+func (c *RemoteAgentClient) RewindPreview() (wire.RewindPreviewResult, error) {
+	var result wire.RewindPreviewResult
+	if err := c.call(wire.MethodRewindPreview, nil, &result); err != nil {
+		return wire.RewindPreviewResult{}, err
+	}
+	return result, nil
+}
+
+func (c *RemoteAgentClient) RewindExecute(targetID, mode string) (wire.RewindExecuteResult, error) {
+	var result wire.RewindExecuteResult
+	if err := c.call(wire.MethodRewindExecute, wire.RewindExecuteParams{TargetID: targetID, Mode: mode}, &result); err != nil {
+		return wire.RewindExecuteResult{}, err
+	}
+	return result, nil
 }
 
 // SessionState reports the latest session_state notification the hub sent for
