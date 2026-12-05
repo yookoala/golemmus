@@ -151,9 +151,11 @@ func (h *Hub) handleSessionsDirectories(request wire.Request) (any, string) {
 	return directories, ""
 }
 
-// handleSessionsDelete deletes one closed, unleased conversation session row.
-// Sessions backed by a live/non-closed runtime or holding an active lease are
-// rejected with session_busy.
+// handleSessionsDelete deletes one idle, unleased conversation session row.
+// If the session still has a warm idle-cooldown runtime in memory (no active
+// work, no controller, no viewers), that runtime is evicted first to release
+// its DB lease. Active ("running", "attached", or viewer-watched) sessions or
+// rows holding an external DB lease are rejected with session_busy.
 func (h *Hub) handleSessionsDelete(request wire.Request) (any, string) {
 	database, failure := h.dataDatabase(request)
 	if database == nil {

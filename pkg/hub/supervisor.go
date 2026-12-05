@@ -362,6 +362,10 @@ func (s *supervisor) newRuntime(row db.ConversationSession, params wire.AttachPa
 func (s *supervisor) ensureCapacity() error {
 	for {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return errors.New("hub supervisor is closed")
+		}
 		maximum := s.cfg.MaxLiveRuntimes
 		if len(s.ordered) < maximum {
 			s.mu.Unlock()
@@ -390,16 +394,18 @@ func (s *supervisor) ensureCapacity() error {
 	}
 }
 
-// evictIfIdle synchronously closes an idle, unattached runtime (releasing its
-// DB lease and unregistering it) and returns true. If the runtime is running,
-// controlled, viewer-watched, or already closing/closed, it leaves it alone
-// and returns false.
+// evictIfIdle synchronously closes an idle-cooldown, unattached runtime
+// (releasing its DB lease and unregistering it) and returns true. Checking
+// !rt.idleSince.IsZero() matches ensureCapacity's predicate and prevents a
+// TOCTOU race with a concurrent viewSession (which clears idleSince before
+// c.runtime is set) or cold attachSession (which indexes a new runtime before
+// claiming controller).
 func (s *supervisor) evictIfIdle(rt *Runtime) bool {
 	if s == nil || rt == nil {
 		return false
 	}
 	s.mu.Lock()
-	if s.closed || rt.isClosing() || rt.isClosed() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+	if s.closed || rt.isClosing() || rt.isClosed() || rt.idleSince.IsZero() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
 		s.mu.Unlock()
 		return false
 	}
