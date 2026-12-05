@@ -23,6 +23,7 @@ func (spawnSubagentTool) Info() llms.Tool {
 				"type": "object",
 				"properties": map[string]any{
 					"prompt":        map[string]any{"type": "string", "description": "Task instructions for the subagent"},
+					"description":   map[string]any{"type": "string", "description": "Short 3-8 word summary of the task for display"},
 					"agent":         map[string]any{"type": "string", "description": "Optional stock agent profile name"},
 					"system_prompt": map[string]any{"type": "string", "description": "Optional custom system prompt"},
 					"model":         map[string]any{"type": "string", "description": "Optional provider/model override"},
@@ -40,16 +41,38 @@ func (spawnSubagentTool) Info() llms.Tool {
 	}
 }
 
+const maxSubagentDescriptionRunes = 80
+
 func (spawnSubagentTool) Describe(_ context.Context, input string) string {
 	var params SpawnSubagentParams
 	if json.Unmarshal([]byte(input), &params) != nil || strings.TrimSpace(params.Prompt) == "" {
 		return "Spawn a subagent without a valid task prompt"
 	}
-	name := params.Agent
+	name := strings.TrimSpace(params.Agent)
 	if name == "" {
 		name = "default profile"
 	}
-	return fmt.Sprintf("Spawn a subagent for %q using %s", params.Prompt, name)
+	prefix := fmt.Sprintf("Spawn subagent (%s)", name)
+	if params.Background {
+		prefix = fmt.Sprintf("Spawn background subagent (%s)", name)
+	}
+	summary := summarizeSubagentDescription(params.Description)
+	if summary == "" {
+		return prefix
+	}
+	return fmt.Sprintf("%s: %s", prefix, summary)
+}
+
+func summarizeSubagentDescription(raw string) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	if collapsed == "" {
+		return ""
+	}
+	runes := []rune(collapsed)
+	if len(runes) <= maxSubagentDescriptionRunes {
+		return collapsed
+	}
+	return strings.TrimSpace(string(runes[:maxSubagentDescriptionRunes-1])) + "…"
 }
 
 func (t *spawnSubagentTool) Use(ctx context.Context, input string) (any, error) {
