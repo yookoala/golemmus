@@ -323,6 +323,12 @@ func (a *Agent) SetSystemPrompt(prompt string) {
 	a.spec.SetSystemPrompt(prompt)
 }
 
+// RefreshSystemPrompt re-applies the current live composed system prompt to
+// session messages[0] (used after history rewind so live runtime config stays intact).
+func (a *Agent) RefreshSystemPrompt() {
+	a.sess.SetSystemPrompt(a.spec.ComposedSystemPrompt())
+}
+
 // ApplyAgentProfile switches the prompt, model, and security rules.
 func (a *Agent) ApplyAgentProfile(profile *AgentProfile) error {
 	if profile == nil || strings.TrimSpace(profile.Name) == "" {
