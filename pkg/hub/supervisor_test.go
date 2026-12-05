@@ -841,7 +841,7 @@ func TestHubNoPromotedRuntimeState(t *testing.T) {
 	for _, name := range []string{
 		"rt", "Agent", "Projector", "Journal", "Database", "Directory",
 		"coordinator", "coordinatorMu", "projMu", "recorderCancel",
-		"heartbeatDone", "restores", "controller", "graceTimer",
+		"heartbeatDone", "restores", "controller", "cooldownTimer",
 		"activeTurnID", "agentExitOnce",
 	} {
 		if _, found := hubType.FieldByName(name); found {
@@ -1085,6 +1085,59 @@ func TestRuntimeClosingGuardPreventsReclaim(t *testing.T) {
 	}
 	if h.sup.releaseClaim(runtime, runtime.controller) {
 		t.Fatal("releaseClaim released claim on a closing runtime, want false")
+	}
+}
+
+func TestCapacityEvictsOldestIdleCooldownRuntime(t *testing.T) {
+	server := streamingMockServer(t, "capacity reply")
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	cfg := supervisorConfigFor(server.URL, database, dir)
+	cfg.MaxLiveRuntimes = 2
+	cfg.DetachGrace = time.Minute
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	// Create two sessions and detach both so s1 has an earlier idleSince than s2.
+	c1 := dialRawHub(t, h)
+	s1 := decodeAttachResult(t, mustRPC(t, c1, "c1", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir})).SessionID
+	mustRPC(t, c1, "d1", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: s1})
+
+	time.Sleep(15 * time.Millisecond)
+
+	c2 := dialRawHub(t, h)
+	s2 := decodeAttachResult(t, mustRPC(t, c2, "c2", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir})).SessionID
+	mustRPC(t, c2, "d2", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: s2})
+
+	// Hub is at cap (s1 older cooldown, s2 newer cooldown). Creating s3 must evict s1 (LRU).
+	c3 := dialRawHub(t, h)
+	s3 := decodeAttachResult(t, mustRPC(t, c3, "c3", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir})).SessionID
+	if h.sup.runtimeFor(s1) != nil {
+		t.Fatal("expected oldest idle-cooldown runtime s1 to be evicted first (LRU)")
+	}
+	if h.sup.runtimeFor(s2) == nil || h.sup.runtimeFor(s3) == nil {
+		t.Fatal("expected newer cooldown runtime s2 and active runtime s3 to remain registered")
+	}
+
+	// Hub is at cap (s2 in cooldown, s3 attached). Creating s4 must evict s2 and succeed.
+	c4 := dialRawHub(t, h)
+	s4 := decodeAttachResult(t, mustRPC(t, c4, "c4", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir})).SessionID
+	if h.sup.runtimeFor(s2) != nil {
+		t.Fatal("expected remaining idle-cooldown runtime s2 to be evicted for capacity")
+	}
+	if h.sup.runtimeFor(s3) == nil || h.sup.runtimeFor(s4) == nil {
+		t.Fatal("expected active runtimes s3 and s4 to remain registered")
+	}
+
+	// Now both slots are attached (s3, s4); creating s5 must fail with max_sessions_reached.
+	c5 := dialRawHub(t, h)
+	frame := rpcRoundTrip(t, c5, "c5", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir})
+	if !strings.Contains(frame.Error, maxSessionsReason) {
+		t.Fatalf("create at full active capacity error = %q, want %q", frame.Error, maxSessionsReason)
 	}
 }
 

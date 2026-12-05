@@ -26,10 +26,10 @@ const (
 	hubHealthCheckTimeout = 10 * time.Second
 	hubShutdownWait       = 5 * time.Second
 	hubDialRetryInterval  = 150 * time.Millisecond
-	// privateHubDetachGrace is the --detach-grace value autostart forwards to
-	// a private hub child (the hub default; Phase 5 flag parity). Autostart
-	// leaves --idle-timeout at the daemon default: a private hub dies with
-	// the TUI anyway.
+	// privateHubDetachGrace is the --detach-grace value (idle warm-cooldown
+	// duration before eviction) autostart forwards to a private hub child.
+	// Autostart leaves --idle-timeout at the daemon default: a private hub
+	// dies with the TUI anyway.
 	privateHubDetachGrace = hub.DefaultDetachGrace
 )
 

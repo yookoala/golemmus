@@ -167,7 +167,9 @@ func (h *Hub) handleSessionsDelete(request wire.Request) (any, string) {
 		return nil, "sessions_delete requires a session id"
 	}
 	if rt := h.sup.runtimeFor(params.SessionID); rt != nil && !rt.isClosed() {
-		return nil, fmt.Sprintf("%s: cannot delete live session %s", sessionBusyReason, params.SessionID)
+		if !h.sup.evictIfIdle(rt) {
+			return nil, fmt.Sprintf("%s: cannot delete active session %s", sessionBusyReason, params.SessionID)
+		}
 	}
 	sess, err := database.GetConversationSession(params.SessionID, "")
 	if err != nil {

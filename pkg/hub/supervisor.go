@@ -22,17 +22,14 @@ import (
 )
 
 // Lifecycle limits named by the master plan (§5.5) and the Phase 4 plan's
-// Global Constraints. DefaultDetachGrace is how long a runtime keeps its
-// agent — and therefore its whole subagent tree — alive after its controller
-// disconnects or detaches; MaxLiveRuntimes caps how many live and detached
-// runtimes one hub holds (over the cap is an explicit rejection, never a
-// silent eviction); GraceTurnDrain bounds how long a grace-expiring runtime
-// may finish its in-flight turn before the hub terminates it with a final
-// save; DefaultAttachTailLimit is the attach baseline transcript window.
+// Global Constraints. DefaultDetachGrace is how long an idle, unattached
+// session runtime stays warm in memory before eviction; MaxLiveRuntimes caps
+// how many active runtimes one hub holds (idle-cooldown runtimes are evicted
+// LRU before rejecting with max_sessions_reached); DefaultAttachTailLimit is
+// the attach baseline transcript window.
 const (
 	DefaultDetachGrace     = 60 * time.Second
 	MaxLiveRuntimes        = 16
-	GraceTurnDrain         = 10 * time.Second
 	DefaultAttachTailLimit = DefaultTailLimit
 )
 
@@ -271,7 +268,7 @@ func (s *supervisor) createSession(directory string, params wire.AttachParams, c
 	if err != nil {
 		return nil, wire.SessionSummary{}, fmt.Errorf("resolve session directory: %w", err)
 	}
-	if err := s.checkCapacity(); err != nil {
+	if err := s.ensureCapacity(); err != nil {
 		return nil, wire.SessionSummary{}, err
 	}
 	a, err := s.newAgent(canonical, params)
@@ -324,7 +321,7 @@ func (s *supervisor) openRuntime(sessionID string, params wire.AttachParams) (*R
 	if err != nil {
 		return nil, fmt.Errorf("resolve session %s: %w", sessionID, err)
 	}
-	if err := s.checkCapacity(); err != nil {
+	if err := s.ensureCapacity(); err != nil {
 		return nil, err
 	}
 	runtime, err := s.newRuntime(row, params)
@@ -358,18 +355,59 @@ func (s *supervisor) newRuntime(row db.ConversationSession, params wire.AttachPa
 	return runtime, nil
 }
 
-// checkCapacity reports ErrMaxSessionsReached when the hub already holds the
-// cap. Every registered runtime — live or detached — counts, because each one
-// holds a running agent.
-func (s *supervisor) checkCapacity() error {
-	s.mu.Lock()
-	count := len(s.ordered)
-	maximum := s.cfg.MaxLiveRuntimes
-	s.mu.Unlock()
-	if count >= maximum {
-		return fmt.Errorf("%w (%d sessions)", ErrMaxSessionsReached, maximum)
+// ensureCapacity guarantees a slot below MaxLiveRuntimes by evicting the
+// oldest idle-cooldown runtimes (earliest non-zero idleSince) first. It
+// returns ErrMaxSessionsReached only when every slot is occupied by a running,
+// attached, or viewer-watched runtime.
+func (s *supervisor) ensureCapacity() error {
+	for {
+		s.mu.Lock()
+		maximum := s.cfg.MaxLiveRuntimes
+		if len(s.ordered) < maximum {
+			s.mu.Unlock()
+			return nil
+		}
+		var victim *Runtime
+		for _, rt := range s.ordered {
+			if rt == nil || rt.isClosing() || rt.isClosed() || rt.idleSince.IsZero() {
+				continue
+			}
+			if rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+				continue
+			}
+			if victim == nil || rt.idleSince.Before(victim.idleSince) {
+				victim = rt
+			}
+		}
+		if victim == nil {
+			s.mu.Unlock()
+			return fmt.Errorf("%w (%d sessions)", ErrMaxSessionsReached, maximum)
+		}
+		victim.markClosing()
+		s.cancelCooldownLocked(victim)
+		s.mu.Unlock()
+		s.closeRuntimeNow(victim)
 	}
-	return nil
+}
+
+// evictIfIdle synchronously closes an idle, unattached runtime (releasing its
+// DB lease and unregistering it) and returns true. If the runtime is running,
+// controlled, viewer-watched, or already closing/closed, it leaves it alone
+// and returns false.
+func (s *supervisor) evictIfIdle(rt *Runtime) bool {
+	if s == nil || rt == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.closed || rt.isClosing() || rt.isClosed() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+		s.mu.Unlock()
+		return false
+	}
+	rt.markClosing()
+	s.cancelCooldownLocked(rt)
+	s.mu.Unlock()
+	s.closeRuntimeNow(rt)
+	return true
 }
 
 // newAgent constructs one session agent through the same options list the
@@ -675,7 +713,7 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 	if rowErr != nil {
 		return nil, false, false, fmt.Errorf("resolve session %s: %w", sessionID, rowErr)
 	}
-	if err := s.checkCapacity(); err != nil {
+	if err := s.ensureCapacity(); err != nil {
 		return nil, false, false, err
 	}
 	runtime, err := s.newRuntime(row, params)
@@ -841,6 +879,7 @@ func (s *supervisor) expireCooldown(rt *Runtime, gen uint64) {
 	}
 	rt.cooldownTimer = nil
 	if s.closed || rt.isClosing() || rt.isClosed() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+		rt.idleSince = time.Time{}
 		s.mu.Unlock()
 		return
 	}
