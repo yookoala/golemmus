@@ -14,6 +14,7 @@ type HubClient interface {
 	SessionDirectory() string
 
 	// Session lifecycle, listing, and transcript paging
+	CreateSession(directory string) (wire.SessionsAttachResult, error)
 	AttachSession(sessionID string) (wire.SessionsAttachResult, error)
 	ViewSession(sessionID string) (wire.SessionsAttachResult, error)
 	DetachSession(sessionID string) error

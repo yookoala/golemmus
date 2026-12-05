@@ -71,6 +71,11 @@ type SessionBrowserViewMsg struct{ Row SessionBrowserRow }
 // SessionBrowserDeleteMsg dispatches deletion of one confirmed closed row.
 type SessionBrowserDeleteMsg struct{ Row SessionBrowserRow }
 
+// SessionBrowserCreateMsg dispatches creation of a fresh session bound to
+// Directory: the owner creates the row, claims the controller role on it, and
+// swaps the view onto the new conversation.
+type SessionBrowserCreateMsg struct{ Directory string }
+
 // SessionBrowserBusyMsg reports that an attach was refused because another
 // connection controls that session: the browser then offers the viewer role.
 type SessionBrowserBusyMsg struct{ SessionID string }
@@ -91,9 +96,11 @@ type SessionBrowserModel struct {
 	CurrentDirectory string
 	// Scopes is the selector: the current scope, then each directory the hub
 	// holds sessions in, then the all scope.
-	Scopes   []string
-	Scope    int
-	Rows     []SessionBrowserRow
+	Scopes []string
+	Scope  int
+	Rows   []SessionBrowserRow
+	// Selected indexes the popup's selectable rows: 0 is the pinned "+ New
+	// session" strip, and 1..len(Rows) are the sessions listed below it.
 	Selected int
 	Status   string
 	// Busy is the session whose attach was refused; Enter now offers its
@@ -118,6 +125,7 @@ func NewSessionBrowserModel(client SessionBrowserClient, currentDirectory string
 		Client:           client,
 		CurrentDirectory: currentDirectory,
 		Scopes:           scopes,
+		Selected:         1, // first session; the create strip sits above it
 		Width:            68,
 		Height:           10,
 	}
@@ -155,7 +163,7 @@ func (m *SessionBrowserModel) cycleScope(delta int) {
 		m.Scopes = []string{SessionBrowserScopeCurrent}
 	}
 	m.Scope = (m.Scope + delta + len(m.Scopes)) % len(m.Scopes)
-	m.Selected = 0
+	m.Selected = 1 // first session of the new scope; clamped once it lists
 	m.Busy = nil
 	m.ConfirmDelete = nil
 }
@@ -234,7 +242,7 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 		if msg.Directories != nil {
 			m.setScopes(msg.Directories)
 		}
-		m.Selected = min(m.Selected, max(0, len(m.Rows)-1))
+		m.Selected = min(m.Selected, max(0, len(m.Rows)))
 		if m.Busy != nil {
 			m.Busy = matchingBrowserRow(m.Rows, m.Busy.ID)
 		}
@@ -256,7 +264,7 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 			return m, nil
 		}
 		m.Busy = row
-		m.Selected = browserRowIndex(m.Rows, row.ID)
+		m.Selected = browserRowIndex(m.Rows, row.ID) + 1
 		m.Status = "session busy — press enter to view"
 		return m, nil
 	case SessionBrowserStatusMsg:
@@ -280,17 +288,16 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 			}
 			return m, nil
 		}
+		count := m.selectableCount()
 		switch msg.String() {
 		case "esc", "ctrl+g":
 			return m, func() tea.Msg { return SessionBrowserCloseMsg{} }
 		case "up":
-			if len(m.Rows) > 0 {
-				m.Selected = (m.Selected - 1 + len(m.Rows)) % len(m.Rows)
-			}
+			m.Selected = (m.Selected - 1 + count) % count
 		case "down":
-			if len(m.Rows) > 0 {
-				m.Selected = (m.Selected + 1) % len(m.Rows)
-			}
+			m.Selected = (m.Selected + 1) % count
+		case "n":
+			return m, func() tea.Msg { return SessionBrowserCreateMsg{Directory: m.createDirectory()} }
 		case "tab", "shift+tab":
 			delta := 1
 			if msg.String() == "shift+tab" {
@@ -323,6 +330,9 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 			m.Status = fmt.Sprintf("delete %s? (y/enter confirm · n/esc cancel)", sessionBrowserRowLabel(*row))
 			return m, nil
 		case "enter":
+			if m.createSelected() {
+				return m, func() tea.Msg { return SessionBrowserCreateMsg{Directory: m.createDirectory()} }
+			}
 			row := m.selectedRow()
 			if row == nil {
 				return m, nil
@@ -336,12 +346,33 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 	return m, nil
 }
 
-// selectedRow returns the row Enter acts on.
+// selectableCount is the number of selectable rows: the pinned create strip
+// plus every listed session.
+func (m SessionBrowserModel) selectableCount() int { return len(m.Rows) + 1 }
+
+// createSelected reports whether the pinned "+ New session" strip is selected.
+func (m SessionBrowserModel) createSelected() bool { return m.Selected == 0 }
+
+// createDirectory is the folder a new session starts in: the directory the
+// current scope lists, falling back to the attached session's directory for
+// the current and all scopes.
+func (m SessionBrowserModel) createDirectory() string {
+	directory := m.ScopeDirectory()
+	switch directory {
+	case SessionBrowserScopeCurrent, SessionBrowserScopeAll:
+		return m.CurrentDirectory
+	default:
+		return directory
+	}
+}
+
+// selectedRow returns the session row Selected points at, or nil when the
+// create strip (or an index out of range) is selected.
 func (m SessionBrowserModel) selectedRow() *SessionBrowserRow {
-	if m.Selected < 0 || m.Selected >= len(m.Rows) {
+	if m.Selected < 1 || m.Selected > len(m.Rows) {
 		return nil
 	}
-	return &m.Rows[m.Selected]
+	return &m.Rows[m.Selected-1]
 }
 
 func matchingBrowserRow(rows []SessionBrowserRow, id string) *SessionBrowserRow {
@@ -362,8 +393,9 @@ func browserRowIndex(rows []SessionBrowserRow, id string) int {
 	return 0
 }
 
-// View renders the popup: a scope header, one row per session with its state
-// badge, updated_at, and title, and the key hints (plus any status line).
+// View renders the popup: a scope header, the pinned "+ New session" strip,
+// one row per session with its state badge, updated_at, and title, and the key
+// hints (plus any status line). The create strip is selectable row 0.
 func (m SessionBrowserModel) View() string {
 	width := m.Width
 	if width <= 0 {
@@ -373,16 +405,16 @@ func (m SessionBrowserModel) View() string {
 	if width >= sessionBrowserHorizontalPadding*2+1 {
 		inner = width - sessionBrowserHorizontalPadding*2
 	}
-	rows := len(m.Rows)
-	visible := rows
+	total := m.selectableCount()
+	visible := total
 	if m.Height > 0 {
-		visible = min(rows, max(1, m.Height-4))
+		visible = min(total, max(1, m.Height-4))
 	}
 	start := 0
-	if visible < rows {
-		start = min(max(0, m.Selected), max(0, rows-visible))
+	if visible < total {
+		start = min(max(0, m.Selected), max(0, total-visible))
 	}
-	end := min(rows, start+visible)
+	end := min(total, start+visible)
 
 	lines := make([]string, 0, visible+3)
 	header := fmt.Sprintf("Sessions — %s", m.ScopeLabel())
@@ -390,18 +422,51 @@ func (m SessionBrowserModel) View() string {
 		header += "  (loading…)"
 	}
 	lines = append(lines, browserStyledRow(header, width, browserHeaderStyle()))
-	for index, row := range m.Rows[start:end] {
-		lines = append(lines, browserStyledRow(renderSessionBrowserRow(row, inner), width, browserRowStyle(start+index == m.Selected)))
+	for index := start; index < end; index++ {
+		if index == 0 {
+			lines = append(lines, browserStyledRow(renderSessionBrowserCreateRow(m.createDirectory(), inner), width, browserStripStyle(m.createSelected())))
+			continue
+		}
+		lines = append(lines, browserStyledRow(renderSessionBrowserRow(m.Rows[index-1], inner), width, browserRowStyle(index == m.Selected)))
 	}
-	if rows == 0 {
+	if len(m.Rows) == 0 {
 		lines = append(lines, browserStyledRow("no sessions", width, browserRowStyle(false)))
 	}
-	footer := "enter attach · v view · d delete · tab scope · esc close"
+	footer := "n new · enter attach · v view · d delete · tab scope · esc close"
+	if m.createSelected() {
+		footer = "n new · enter create · v view · d delete · tab scope · esc close"
+	}
 	if m.Status != "" {
 		footer = m.Status
 	}
 	lines = append(lines, browserStyledRow(footer, width, browserFooterStyle()))
 	return strings.Join(lines, "\n")
+}
+
+// sessionBrowserStripKey is the shortcut hint rendered inside the create strip.
+const sessionBrowserStripKey = "[n]"
+
+// renderSessionBrowserCreateRow lays out the pinned create strip: the "+ New
+// session" label with its shortcut, then the folder a new session starts in.
+func renderSessionBrowserCreateRow(directory string, width int) string {
+	left := "+ New session  " + sessionBrowserStripKey
+	dir := directory
+	if dir == "" {
+		dir = "."
+	}
+	dir = ansi.Truncate(dir, max(1, width-ansi.StringWidth(left)-1), "")
+	gap := max(1, width-ansi.StringWidth(left)-ansi.StringWidth(dir))
+	return left + strings.Repeat(" ", gap) + dir
+}
+
+// browserStripStyle tints the create strip: a dark teal fill that brightens
+// while the strip is the selected row.
+func browserStripStyle(selected bool) lipgloss.Style {
+	background := lipgloss.Color("#0F3B33")
+	if selected {
+		background = lipgloss.Color("#1A5C4F")
+	}
+	return lipgloss.NewStyle().Background(background).Foreground(lipgloss.Color("#5EEAD4")).Bold(selected)
 }
 
 func sessionBrowserRowLabel(row SessionBrowserRow) string {

@@ -83,6 +83,17 @@ type sessionBrowserDeleteResultMsg struct {
 	Err error
 }
 
+// sessionBrowserCreateResultMsg is one browser create outcome: the fresh
+// session the hub created and claimed, plus the baseline window the
+// conversation view is rebuilt from.
+type sessionBrowserCreateResultMsg struct {
+	Directory string
+	Attach    wire.SessionsAttachResult
+	Window    wire.Window
+	HasMore   bool
+	Err       error
+}
+
 // transcriptPageMsg is one older transcript page fetched by `[`.
 type transcriptPageMsg struct {
 	SessionID string
@@ -258,6 +269,75 @@ func (m *BasicStateModel) completeBrowserDelete(msg sessionBrowserDeleteResultMs
 	m.SessionBrowser.Status = "session deleted"
 	m.SessionBrowser.Loading = true
 	return *m, m.SessionBrowser.Init()
+}
+
+// createBrowserSession dispatches the pinned strip's create: a fresh session
+// bound to directory. Like an attach, it is refused while the current turn is
+// still streaming — creating one claims the controller role and releases the
+// current runtime's claim — and the RPC runs in the returned command.
+func (m *BasicStateModel) createBrowserSession(directory string) (BasicStateModel, tea.Cmd) {
+	client, ok := m.hubClient()
+	if !ok {
+		m.SessionBrowser.Status = "session create needs a hub connection"
+		return *m, nil
+	}
+	if m.Receiving {
+		m.SessionBrowser.Status = "finish or terminate the current turn first"
+		return *m, nil
+	}
+	m.SessionBrowserVisible = false
+	m.Focus = FocusInputBox
+	return *m, func() tea.Msg { return runHubCreate(client, directory) }
+}
+
+// runHubCreate performs the RPC sequence of one create: sessions_create, the
+// transcript tail of the fresh session, and the subscription re-point.
+func runHubCreate(client HubClient, directory string) sessionBrowserCreateResultMsg {
+	msg := sessionBrowserCreateResultMsg{Directory: directory}
+	attach, err := client.CreateSession(directory)
+	msg.Attach = attach
+	if err != nil {
+		msg.Err = err
+		return msg
+	}
+	if attach.SessionID == "" {
+		// A create with no id would otherwise tail whatever runtime the
+		// connection already holds instead of the fresh one.
+		msg.Err = errors.New("session create returned no session id")
+		return msg
+	}
+	tail, tailErr := client.TranscriptWindow(attach.SessionID, tuiTailLimit, "")
+	if tailErr != nil {
+		msg.Err = tailErr
+		return msg
+	}
+	msg.Window = tail.Window
+	msg.HasMore = tail.HasMore
+	if watchErr := client.WatchSession(attach); watchErr != nil {
+		msg.Err = watchErr
+		return msg
+	}
+	return msg
+}
+
+// completeBrowserCreate applies a successful create as a view swap onto the
+// fresh session. It is untitled until the hub summarizes its first prompt, so
+// the title is cleared before the shared attach completion runs.
+func (m *BasicStateModel) completeBrowserCreate(msg sessionBrowserCreateResultMsg) (BasicStateModel, tea.Cmd) {
+	if msg.Err != nil {
+		m.SessionBrowserVisible = true
+		m.Focus = FocusSessionBrowser
+		m.SessionBrowser.Status = fmt.Sprintf("create failed: %v", msg.Err)
+		return *m, nil
+	}
+	m.SessionTitle = ""
+	attachMsg := sessionBrowserAttachResultMsg{
+		Row:     component.SessionBrowserRow{ID: msg.Attach.SessionID, Directory: msg.Directory},
+		Attach:  msg.Attach,
+		Window:  msg.Window,
+		HasMore: msg.HasMore,
+	}
+	return m.completeBrowserAttach(attachMsg)
 }
 
 // completeBrowserAttach applies a successful attach as a view swap: the
