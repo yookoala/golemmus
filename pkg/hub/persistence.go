@@ -32,6 +32,7 @@ type coordinator struct {
 	sessionID        string
 	agent            *agent.Agent
 	projector        projectorRef
+	timeline         *session.Timeline
 	lostLease        bool
 	closed           bool
 	paused           bool
@@ -80,12 +81,12 @@ func (r projectorRef) Snapshot() transcript.Snapshot {
 	return r.runtime.Projector.Snapshot()
 }
 
-func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseToken string, rt *Runtime, onStatus func(wire.SessionStatus)) *coordinator {
+func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseToken string, rt *Runtime, timeline *session.Timeline, onStatus func(wire.SessionStatus)) *coordinator {
 	return &coordinator{
 		database: database, directory: conversation.Directory, sessionID: conversation.ID, leaseToken: leaseToken,
-		agent: rt.Agent, projector: projectorRef{runtime: rt}, onStatus: onStatus,
+		agent: rt.Agent, projector: projectorRef{runtime: rt}, timeline: timeline, onStatus: onStatus,
 		defaultRoute: rt.titleRoute, defaultModel: rt.titleModel, titleTimeout: rt.titleSummarizeTimeout,
-		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Preview: conversation.Preview, Title: conversation.Title},
+		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Checkpoints: append([]byte(nil), conversation.Checkpoints...), Preview: conversation.Preview, Title: conversation.Title},
 	}
 }
 
@@ -104,7 +105,7 @@ func (rt *Runtime) startCoordinator() (*coordinator, db.ConversationSession, err
 	if err != nil {
 		return nil, db.ConversationSession{}, err
 	}
-	coordinator := newCoordinator(database, conversation, uuid.NewString(), rt, rt.notifySessionStatus)
+	coordinator := newCoordinator(database, conversation, uuid.NewString(), rt, rt.currentTimeline(), rt.notifySessionStatus)
 	if _, err := database.LeaseConversationSession(conversation.ID, conversation.Directory, coordinator.leaseToken, sessionLeaseTTL); err != nil {
 		return nil, db.ConversationSession{}, err
 	}
@@ -117,7 +118,7 @@ func (rt *Runtime) startCoordinator() (*coordinator, db.ConversationSession, err
 // seeds the coordinator but does not start observing yet: installRestore
 // observes only after the canonical projector has been swapped, so the
 // adopted row can never be written from the outgoing projector.
-func (rt *Runtime) adoptCoordinator(conversation db.ConversationSession, leaseToken string) (*coordinator, error) {
+func (rt *Runtime) adoptCoordinator(conversation db.ConversationSession, leaseToken string, timeline *session.Timeline) (*coordinator, error) {
 	if rt.Database == nil {
 		return nil, fmt.Errorf("hub persistence requires a database")
 	}
@@ -132,7 +133,7 @@ func (rt *Runtime) adoptCoordinator(conversation db.ConversationSession, leaseTo
 	if current.LeaseToken != leaseToken || current.LeaseExpiresAt == nil || !current.LeaseExpiresAt.After(time.Now()) {
 		return nil, db.ErrSessionOwnershipLost
 	}
-	coordinator := newCoordinator(rt.Database, current, leaseToken, rt, rt.notifySessionStatus)
+	coordinator := newCoordinator(rt.Database, current, leaseToken, rt, timeline, rt.notifySessionStatus)
 	return coordinator, nil
 }
 
@@ -151,8 +152,8 @@ func (rt *Runtime) coordinatorSnapshot() (db.SessionSnapshot, error) {
 		return db.SessionSnapshot{}, fmt.Errorf("encode transcript: %w", err)
 	}
 	var checkpointsData []byte
-	if rt.timeline != nil {
-		checkpointsData, _ = rt.timeline.EncodePersisted()
+	if tl := rt.currentTimeline(); tl != nil {
+		checkpointsData, _ = tl.EncodePersisted()
 	}
 	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Checkpoints: checkpointsData, Preview: sessionPreview(snapshot)}, nil
 }
@@ -292,8 +293,8 @@ func (s *coordinator) saveLocked() error {
 		s.recordSaveErrorLocked(s.historyErr)
 		return s.historyErr
 	}
-	if s.projector.runtime != nil && s.projector.runtime.timeline != nil {
-		if encoded, err := s.projector.runtime.timeline.EncodePersisted(); err == nil {
+	if s.timeline != nil {
+		if encoded, err := s.timeline.EncodePersisted(); err == nil {
 			s.snapshot.Checkpoints = encoded
 		}
 	}

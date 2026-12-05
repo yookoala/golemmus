@@ -118,6 +118,9 @@ func (m *BasicStateModel) handleRewindPreviewRequest(msg component.RewindPreview
 }
 
 func (m *BasicStateModel) handleRewindPreviewLoaded(msg rewindPreviewLoadedMsg) (tea.Model, tea.Cmd) {
+	if !m.RewindPickerVisible {
+		return *m, nil
+	}
 	if msg.err != nil {
 		m.OutputBox.AppendError(fmt.Errorf("rewind preview failed: %w", msg.err))
 		return *m, nil

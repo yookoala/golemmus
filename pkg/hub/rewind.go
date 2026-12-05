@@ -11,12 +11,18 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
+func (rt *Runtime) currentTimeline() *session.Timeline {
+	rt.projMu.Lock()
+	defer rt.projMu.Unlock()
+	return rt.timeline
+}
+
 func (h *Hub) handleRewindTimeline(c *conn, _ wire.Request) (any, string) {
 	runtime := c.attachedRuntime()
 	if runtime == nil {
 		return nil, "rewind_timeline: no attached session"
 	}
-	entries, pos, hasForward := runtime.timeline.Entries()
+	entries, pos, hasForward := runtime.currentTimeline().Entries()
 	out := make([]wire.RewindEntry, len(entries))
 	for i, e := range entries {
 		itemID := ""
@@ -50,7 +56,7 @@ func (h *Hub) handleRewindPreview(c *conn, _ wire.Request) (any, string) {
 	if err != nil {
 		return nil, fmt.Sprintf("rewind_preview: encode transcript: %v", err)
 	}
-	previewData := runtime.timeline.PreviewTranscript(currentData)
+	previewData := runtime.currentTimeline().PreviewTranscript(currentData)
 	return wire.RewindPreviewResult{Transcript: previewData}, ""
 }
 
@@ -63,13 +69,14 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
+	tl := runtime.currentTimeline()
 	switch params.Mode {
 	case "rewind":
-		if !runtime.timeline.CanRewindTo(params.TargetID) {
+		if !tl.CanRewindTo(params.TargetID) {
 			return nil, fmt.Sprintf("rewind target %q is not an earlier prompt", params.TargetID)
 		}
 	case "fast-forward":
-		if !runtime.timeline.CanFastForwardTo(params.TargetID) {
+		if !tl.CanFastForwardTo(params.TargetID) {
 			return nil, fmt.Sprintf("fast-forward target %q is not a later checkpoint", params.TargetID)
 		}
 	default:
@@ -99,14 +106,14 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	var prompt string
 	var isHead bool
 	if params.Mode == "rewind" {
-		entry, rewindErr := runtime.timeline.RewindTo(params.TargetID, headHistory, headTranscript)
+		entry, rewindErr := tl.RewindTo(params.TargetID, headHistory, headTranscript)
 		if rewindErr != nil {
 			return nil, rewindErr.Error()
 		}
 		targetHistory, targetTranscript, prompt = entry.History, entry.Transcript, entry.Prompt
 	} else {
 		var ffErr error
-		targetHistory, targetTranscript, prompt, isHead, ffErr = runtime.timeline.FastForwardTo(params.TargetID)
+		targetHistory, targetTranscript, prompt, isHead, ffErr = tl.FastForwardTo(params.TargetID)
 		if ffErr != nil {
 			return nil, ffErr.Error()
 		}

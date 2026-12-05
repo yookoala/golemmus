@@ -80,20 +80,22 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if key.Type == tea.KeyCtrlP {
-			m.TokenPeekVisible = !m.TokenPeekVisible
-			if data := m.dataClient(); data != nil {
-				return m, saveTUISetting(data, component.SettingKeyTokenPeek, strconv.FormatBool(m.TokenPeekVisible))
+		if m.rewindPreview == nil {
+			if key.Type == tea.KeyCtrlP {
+				m.TokenPeekVisible = !m.TokenPeekVisible
+				if data := m.dataClient(); data != nil {
+					return m, saveTUISetting(data, component.SettingKeyTokenPeek, strconv.FormatBool(m.TokenPeekVisible))
+				}
+				return m, nil
 			}
-			return m, nil
-		}
-		if key.String() == "ctrl+n" && m.CycleTab(1) {
-			m.bindActiveConversation()
-			return m, nil
-		}
-		if key.String() == "ctrl+b" && m.CycleTab(-1) {
-			m.bindActiveConversation()
-			return m, nil
+			if key.String() == "ctrl+n" && m.CycleTab(1) {
+				m.bindActiveConversation()
+				return m, nil
+			}
+			if key.String() == "ctrl+b" && m.CycleTab(-1) {
+				m.bindActiveConversation()
+				return m, nil
+			}
 		}
 	}
 	previousToken := m.LatestToken
@@ -131,6 +133,16 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.returnToBasic(sessionUpdate.Selection), sessionUpdate.Command
 		}
 		return m, sessionUpdate.Command
+	}
+
+	if mouse, ok := msg.(tea.MouseMsg); ok {
+		switch mouse.Button {
+		case tea.MouseButtonWheelUp:
+			m.scroll(-3)
+		case tea.MouseButtonWheelDown:
+			m.scroll(3)
+		}
+		return m, nil
 	}
 
 	key, ok := msg.(tea.KeyMsg)
