@@ -72,6 +72,7 @@ type SubagentEvent struct {
 // SpawnSubagentParams configures a child agent's task and inherited policy.
 type SpawnSubagentParams struct {
 	Prompt       string                `json:"prompt"`
+	Description  string                `json:"description,omitempty"`
 	Agent        string                `json:"agent,omitempty"`
 	SystemPrompt string                `json:"system_prompt,omitempty"`
 	Model        string                `json:"model,omitempty"`

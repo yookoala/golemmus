@@ -517,6 +517,94 @@ func TestSpawnSubagentToolExposesBackgroundOption(t *testing.T) {
 	}
 }
 
+func TestSpawnSubagentToolSchemaAndDescribe(t *testing.T) {
+	parameters, ok := spawnSubagentTool{}.Info().Function.Parameters.(map[string]any)
+	if !ok {
+		t.Fatalf("spawn_subagent parameters have type %T, want map", spawnSubagentTool{}.Info().Function.Parameters)
+	}
+	properties := parameters["properties"].(map[string]any)
+	desc, ok := properties["description"].(map[string]any)
+	if !ok || desc["type"] != "string" {
+		t.Fatalf("description schema = %#v, want string property", properties["description"])
+	}
+	required, ok := parameters["required"].([]string)
+	if !ok || len(required) != 1 || required[0] != "prompt" {
+		t.Fatalf("required = %#v, want [prompt]", parameters["required"])
+	}
+
+	tool := spawnSubagentTool{}
+	longDesc := strings.Repeat("word ", 25) // 125 chars -> truncated to 80 runes ending in …
+	cases := []struct {
+		name         string
+		input        string
+		want         string
+		mustNotHave  []string
+		maxRunes     int
+		mustEndEllip bool
+	}{
+		{
+			name:        "description with profile omits prompt",
+			input:       `{"prompt":"SECRET_LONG_PROMPT","description":"Review hub locking","agent":"worker"}`,
+			want:        "Spawn subagent (worker): Review hub locking",
+			mustNotHave: []string{"SECRET_LONG_PROMPT"},
+		},
+		{
+			name:        "background with description and default profile",
+			input:       `{"prompt":"run tests","description":"Run unit tests","background":true}`,
+			want:        "Spawn background subagent (default profile): Run unit tests",
+			mustNotHave: []string{"run tests"},
+		},
+		{
+			name:        "multiline whitespace in description is collapsed",
+			input:       `{"prompt":"p","description":"  Audit\n\tconcurrency   locks  ","agent":"reviewer"}`,
+			want:        "Spawn subagent (reviewer): Audit concurrency locks",
+		},
+		{
+			name:         "overlong description is truncated to 80 runes",
+			input:        `{"prompt":"p","description":"` + longDesc + `","agent":"worker"}`,
+			maxRunes:     len([]rune("Spawn subagent (worker): ")) + 80,
+			mustEndEllip: true,
+		},
+		{
+			name:        "fallback without description never embeds prompt or system_prompt",
+			input:       `{"prompt":"LONG_PROMPT_BODY","system_prompt":"LONG_SYSTEM_PROMPT","agent":"researcher"}`,
+			want:        "Spawn subagent (researcher)",
+			mustNotHave: []string{"LONG_PROMPT_BODY", "LONG_SYSTEM_PROMPT"},
+		},
+		{
+			name:        "fallback background without description or agent",
+			input:       `{"prompt":"LONG_PROMPT_BODY","background":true}`,
+			want:        "Spawn background subagent (default profile)",
+			mustNotHave: []string{"LONG_PROMPT_BODY"},
+		},
+		{
+			name:  "invalid or empty prompt",
+			input: `{"prompt":"   "}`,
+			want:  "Spawn a subagent without a valid task prompt",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tool.Describe(context.Background(), tc.input)
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("Describe() = %q, want %q", got, tc.want)
+			}
+			for _, forbidden := range tc.mustNotHave {
+				if strings.Contains(got, forbidden) {
+					t.Fatalf("Describe() = %q, must not contain %q", got, forbidden)
+				}
+			}
+			if tc.maxRunes > 0 && len([]rune(got)) > tc.maxRunes {
+				t.Fatalf("Describe() rune len = %d, want <= %d (%q)", len([]rune(got)), tc.maxRunes, got)
+			}
+			if tc.mustEndEllip && !strings.HasSuffix(got, "…") {
+				t.Fatalf("Describe() = %q, want trailing ellipsis", got)
+			}
+		})
+	}
+}
+
 func TestSubagentInspectionAndTerminationToolsAreRegistered(t *testing.T) {
 	agent := NewAgent()
 	for _, name := range []string{"spawn_subagent", "inspect_subagent", "terminate_subagent"} {
