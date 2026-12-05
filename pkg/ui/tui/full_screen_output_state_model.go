@@ -325,6 +325,8 @@ func fullScreenTurnIsActive(global GlobalState) bool {
 	}
 	switch global.TurnPhase {
 	case agent.TurnPhaseConnecting,
+		agent.TurnPhaseSendingRequest,
+		agent.TurnPhaseEvaluatingContext,
 		agent.TurnPhaseStreamingText,
 		agent.TurnPhaseStreamingReasoning,
 		agent.TurnPhaseStreamingToolCall,
@@ -385,6 +387,10 @@ func compactFullScreenTurnStatus(global GlobalState) string {
 	switch global.TurnPhase {
 	case agent.TurnPhaseConnecting:
 		return "Connect"
+	case agent.TurnPhaseSendingRequest:
+		return "Send"
+	case agent.TurnPhaseEvaluatingContext:
+		return "Eval"
 	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
 		return "Stream"
 	case agent.TurnPhaseStreamingToolCall, agent.TurnPhaseExecutingTool:
@@ -503,9 +509,22 @@ func fullScreenTurnStatus(global GlobalState) string {
 	switch global.TurnPhase {
 	case agent.TurnPhaseConnecting:
 		return "Connecting"
+	case agent.TurnPhaseSendingRequest:
+		if global.TurnDetail != "" {
+			return "Sending " + global.TurnDetail
+		}
+		return "Sending request"
+	case agent.TurnPhaseEvaluatingContext:
+		if global.TurnDetail != "" {
+			return "Evaluating context (" + global.TurnDetail + ")"
+		}
+		return "Evaluating context"
 	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
 		return "Streaming"
 	case agent.TurnPhaseStreamingToolCall:
+		if global.TurnDetail != "" {
+			return "Preparing " + global.TurnDetail
+		}
 		return "Receiving tool call"
 	case agent.TurnPhaseExecutingTool:
 		return "Running tool"

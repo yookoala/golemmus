@@ -306,6 +306,9 @@ type TurnState struct {
 
 	// ProviderReachableAt records when the latest provider reachability check succeeded.
 	ProviderReachableAt time.Time
+
+	// ToolCallBytes counts streamed argument bytes for the currently streaming tool call.
+	ToolCallBytes int
 }
 
 // PromptHistoryState stores editor history and its asynchronous load version.

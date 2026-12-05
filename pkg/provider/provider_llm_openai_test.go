@@ -103,3 +103,78 @@ func TestNewCustomOpenAILLMAttachesHeaders(t *testing.T) {
 		t.Errorf("Editor-Version = %q, want absent for a headerless client", got.Get("Editor-Version"))
 	}
 }
+
+func TestRequestProgressReportsSendingThenWaitingResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	type progressEvent struct {
+		stage RequestStage
+		bytes int64
+	}
+	var events []progressEvent
+	ctx := WithRequestProgress(context.Background(), func(stage RequestStage, contentBytes int64) {
+		events = append(events, progressEvent{stage: stage, bytes: contentBytes})
+	})
+
+	_, err := NewCustomOpenAILLM("dummy", server.URL, "test").GenerateContent(ctx, []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeHuman, "hello world"),
+	}, llms.WithStreamingFunc(func(context.Context, []byte) error { return nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("progress events = %+v, want 2 (Sending then WaitingResponse)", events)
+	}
+	if events[0].stage != RequestStageSending || events[0].bytes <= 0 {
+		t.Fatalf("first event = %+v, want Sending with positive bytes", events[0])
+	}
+	if events[1].stage != RequestStageWaitingResponse {
+		t.Fatalf("second event = %+v, want WaitingResponse", events[1])
+	}
+}
+
+func TestStreamEmitsToolNameBeforeArgumentsArrive(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		for _, chunk := range []string{
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":""}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		} {
+			fmt.Fprintf(writer, "data: %s\n\n", chunk)
+		}
+		fmt.Fprint(writer, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	type observed struct {
+		info  StreamToolCallInfo
+		chunk string
+	}
+	var got []observed
+	_, err := NewCustomOpenAILLM("dummy", server.URL, "test").GenerateContent(context.Background(), nil,
+		llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+			if ctx.Value(StreamContextKey) == StreamContentTypeToolCall {
+				got = append(got, observed{
+					info:  ctx.Value(StreamToolCallKey).(StreamToolCallInfo),
+					chunk: string(chunk),
+				})
+			}
+			return nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("observed tool-call stream frames = %+v, want 2", got)
+	}
+	if got[0].info.Name != "write_file" || got[0].chunk != "" {
+		t.Fatalf("first frame = %+v, want name=write_file with empty chunk", got[0])
+	}
+	if got[1].info.Name != "write_file" || got[1].chunk != `{"path":"a.txt"}` {
+		t.Fatalf("second frame = %+v, want name=write_file with args chunk", got[1])
+	}
+}

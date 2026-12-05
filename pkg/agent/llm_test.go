@@ -1017,3 +1017,45 @@ switchQueued:
 		}
 	}
 }
+
+func TestTurnEmitsSendingEvaluatingAndToolCallNamePhases(t *testing.T) {
+	stub := &recordingReadTool{}
+	var calls atomic.Int32
+	events, _, _ := runTestAgentTurn(t, func(writer http.ResponseWriter, request *http.Request) {
+		if calls.Add(1) == 1 {
+			writer.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}\n\n")
+			fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"filename\\\":\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			fmt.Fprint(writer, "data: [DONE]\n\n")
+			return
+		}
+		writeTestCompletion(writer, map[string]any{"content": "done"}, "stop")
+	}, stub, nil)
+
+	var sendingDetails, evalDetails, toolStreamDetails []string
+	for _, ev := range events {
+		switch ev.Phase {
+		case TurnPhaseSendingRequest:
+			sendingDetails = append(sendingDetails, ev.Detail)
+		case TurnPhaseEvaluatingContext:
+			evalDetails = append(evalDetails, ev.Detail)
+		case TurnPhaseStreamingToolCall:
+			toolStreamDetails = append(toolStreamDetails, ev.Detail)
+		}
+	}
+	if len(sendingDetails) != 2 {
+		t.Fatalf("TurnPhaseSendingRequest details = %v, want 2 (prompt then tool result)", sendingDetails)
+	}
+	if !strings.HasPrefix(sendingDetails[0], "prompt") {
+		t.Fatalf("first sending detail = %q, want prompt...", sendingDetails[0])
+	}
+	if !strings.HasPrefix(sendingDetails[1], "tool result") {
+		t.Fatalf("second sending detail = %q, want tool result...", sendingDetails[1])
+	}
+	if len(evalDetails) != 2 || !strings.HasSuffix(evalDetails[0], " tok") || !strings.HasSuffix(evalDetails[1], " tok") {
+		t.Fatalf("TurnPhaseEvaluatingContext details = %v, want 2 token counts", evalDetails)
+	}
+	if len(toolStreamDetails) < 2 || toolStreamDetails[0] != "read" || toolStreamDetails[1] != "read" {
+		t.Fatalf("TurnPhaseStreamingToolCall details = %v, want tool name 'read' on all deltas", toolStreamDetails)
+	}
+}

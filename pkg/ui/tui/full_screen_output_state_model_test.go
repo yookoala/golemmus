@@ -556,8 +556,8 @@ func TestFullScreenOutputStateModelSyncsProviderLiveStatus(t *testing.T) {
 	full := NewFullScreenOutputStateModel(global, component.NewOutputBoxModelWithConversation(global.Conversation))
 	updated, _ := full.Update(activityTickMsg(start.Add(6 * time.Second)))
 	full = updated.(FullScreenOutputStateModel)
-	if full.OutputBox.LiveStatus != "Waiting for provider...6s" {
-		t.Fatalf("full-screen LiveStatus = %q, want %q", full.OutputBox.LiveStatus, "Waiting for provider...6s")
+	if full.OutputBox.LiveStatus != "Connecting... 6s" {
+		t.Fatalf("full-screen LiveStatus = %q, want %q", full.OutputBox.LiveStatus, "Connecting... 6s")
 	}
 
 	updated, _ = full.Update(agentEventMsg{event: &agent.Event{
@@ -567,7 +567,8 @@ func TestFullScreenOutputStateModelSyncsProviderLiveStatus(t *testing.T) {
 		OccurredAt: time.Date(2026, 12, 5, 10, 30, 15, 0, time.Local),
 	}})
 	full = updated.(FullScreenOutputStateModel)
-	if full.OutputBox.LiveStatus != "Waiting for provider (reachable at 10:30)..." {
+	full.syncLiveStatus(start.Add(15 * time.Second))
+	if full.OutputBox.LiveStatus != "⚠ Waiting for provider (reachable at 10:30)... 15s" {
 		t.Fatalf("full-screen LiveStatus when reachable = %q", full.OutputBox.LiveStatus)
 	}
 
