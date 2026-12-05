@@ -156,8 +156,13 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 			return err
 		}
 	}
+	restoredTimeline, err := session.DecodeTimeline(conversation.Checkpoints)
+	if err != nil {
+		return err
+	}
 	rt.projMu.Lock()
 	rt.Projector = restored
+	rt.timeline = restoredTimeline
 	rt.projMu.Unlock()
 	rt.coordinatorMu.Lock()
 	outgoingCoordinator = rt.coordinator

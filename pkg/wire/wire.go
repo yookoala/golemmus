@@ -52,14 +52,18 @@ const (
 	MethodSandboxCancel           = "sandbox_cancel"
 	MethodSubagentsState          = "subagents_state"
 	MethodSubagentInspect         = "subagent_inspect"
+	MethodRewindTimeline          = "rewind_timeline"
+	MethodRewindPreview           = "rewind_preview"
+	MethodRewindExecute           = "rewind_execute"
 )
 
 // Notification method names (hub → client, no request id).
 const (
-	NotifyEvent         = "event"
-	NotifyEventGap      = "event_gap"
-	NotifySessionStatus = "session_status"
-	NotifySessionState  = "session_state"
+	NotifyEvent           = "event"
+	NotifyEventGap        = "event_gap"
+	NotifySessionStatus   = "session_status"
+	NotifySessionState    = "session_state"
+	NotifyTranscriptReset = "transcript_reset"
 )
 
 type Request struct {
@@ -740,4 +744,51 @@ type SubagentInspectResult struct {
 	OldestItemID string `json:"oldest_item_id,omitempty"`
 	HasMore      bool   `json:"has_more"`
 	TotalItems   int    `json:"total_items"`
+}
+
+// RewindEntry describes one chronological marker in a session's rewind timeline.
+type RewindEntry struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Prompt string `json:"prompt,omitempty"`
+	TurnID string `json:"turn_id,omitempty"`
+	ItemID string `json:"item_id,omitempty"`
+}
+
+// RewindTimelineResult lists the session's chronological rewind/fast-forward
+// entries and the current timeline cursor.
+type RewindTimelineResult struct {
+	Entries    []RewindEntry `json:"entries"`
+	Position   int           `json:"position"`
+	HasForward bool          `json:"has_forward"`
+}
+
+// RewindPreviewResult returns the full timeline transcript snapshot (including
+// turns after the current rewound position) for full-screen context preview.
+type RewindPreviewResult struct {
+	Transcript json.RawMessage `json:"transcript"`
+}
+
+// RewindExecuteParams requests rolling the attached session backward or forward
+// to TargetID ("cp-N" or "head").
+type RewindExecuteParams struct {
+	TargetID string `json:"target_id"`
+	Mode     string `json:"mode"`
+}
+
+// RewindExecuteResult returns the restored prompt text (empty when fast-forwarding
+// to head) and the new baseline transcript window.
+type RewindExecuteResult struct {
+	Prompt     string `json:"prompt,omitempty"`
+	IsHead     bool   `json:"is_head,omitempty"`
+	Window     Window `json:"window"`
+	TotalItems int    `json:"total_items"`
+	AttachSeq  uint64 `json:"attach_seq"`
+}
+
+// TranscriptResetParams notifies attached viewers that the session's canonical
+// transcript was replaced (e.g. after /rewind or /fast-forward) and should be reloaded.
+type TranscriptResetParams struct {
+	SessionID string `json:"session_id"`
+	Reason    string `json:"reason,omitempty"`
 }
