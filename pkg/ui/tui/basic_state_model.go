@@ -60,6 +60,8 @@ const stopConfirmationWindow = 2 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
+const tuiRewindCommand = agent.CommandName("rewind")
+const tuiFastForwardCommand = agent.CommandName("fast-forward")
 
 type BasicStateFocus int
 
@@ -477,6 +479,13 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			p.Send(hubSessionStateMsg(state))
 		})
 	}
+	if resetSetter, ok := client.(interface {
+		SetTranscriptResetHandler(func(wire.TranscriptResetParams))
+	}); ok {
+		resetSetter.SetTranscriptResetHandler(func(reset wire.TranscriptResetParams) {
+			p.Send(hubTranscriptResetMsg(reset))
+		})
+	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	var err error
@@ -540,7 +549,38 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		updated, cmd := m.openSessionBrowser()
 		return updated, cmd
 	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok {
+		trimmed := strings.TrimSpace(submit.Value)
+		if trimmed == "/"+string(tuiRewindCommand) || trimmed == "/"+string(tuiFastForwardCommand) {
+			mode := component.RewindModeRewind
+			if trimmed == "/"+string(tuiFastForwardCommand) {
+				mode = component.RewindModeFastForward
+			}
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.openRewindPicker(mode)
+		}
+	}
 	switch msg := msg.(type) {
+	case rewindTimelineLoadedMsg:
+		return m.handleRewindTimelineLoaded(msg)
+	case component.RewindCancelMsg:
+		return m.closeRewindPicker()
+	case component.RewindPreviewRequestMsg:
+		return m.handleRewindPreviewRequest(msg)
+	case rewindPreviewLoadedMsg:
+		return m.handleRewindPreviewLoaded(msg)
+	case component.RewindConfirmMsg:
+		return m.handleRewindConfirm(msg)
+	case rewindExecutedMsg:
+		return m.handleRewindExecuted(msg)
+	case hubTranscriptResetMsg:
+		return m.handleTranscriptReset(msg)
+	case viewerTranscriptResyncedMsg:
+		return m.handleViewerTranscriptResynced(msg)
 	case component.ExecutorsPopupCloseMsg:
 		return m.closeExecutorsPopup()
 	case component.ExecutorsPopupSelectLocalMsg:
@@ -693,7 +733,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
 	case tea.MouseMsg:
-		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || msg.Action != tea.MouseActionPress {
+		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.RewindPickerVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
 		tabBarVisible := len(m.VisibleSubagents()) > 0
@@ -745,6 +785,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.SessionBrowserVisible {
 			var cmd tea.Cmd
 			m.SessionBrowser, cmd = m.SessionBrowser.Update(msg)
+			return m, cmd
+		}
+		if m.RewindPickerVisible {
+			var cmd tea.Cmd
+			m.RewindPicker, cmd = m.RewindPicker.Update(msg)
 			return m, cmd
 		}
 		if msg.String() == "ctrl+b" && m.Receiving {
@@ -1290,6 +1335,9 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
 	m.ExecutorsPopup.Width = min(64, width)
 	m.ExecutorsPopup.Height = min(18, height)
+	if m.RewindPickerVisible {
+		m.RewindPicker.SetSize(width, height)
+	}
 }
 
 func (m *BasicStateModel) syncAgentCommands() {
@@ -1301,6 +1349,8 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiSessionsCommand, Description: "List, resume, view, or delete conversation sessions"},
 		agent.CommandInfo{Name: tuiSettingsCommand, Description: "Open the settings popup"},
 		agent.CommandInfo{Name: tuiExecutorsCommand, Description: "Switch or setup the tool execution environment"},
+		agent.CommandInfo{Name: tuiRewindCommand, Description: "Rewind conversation history to an earlier prompt"},
+		agent.CommandInfo{Name: tuiFastForwardCommand, Description: "Fast-forward conversation history after a rewind"},
 	)
 	m.InputBox.SetCommands(commands)
 }
@@ -1373,6 +1423,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.SessionBrowserVisible {
 		view = overlayModal(view, m.SessionBrowser.View(), m.ViewWidth, m.ViewHeight)
+	}
+	if m.RewindPickerVisible {
+		view = overlayModal(view, m.RewindPicker.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
 }
