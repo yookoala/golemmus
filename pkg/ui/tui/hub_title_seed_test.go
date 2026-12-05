@@ -108,7 +108,7 @@ func TestViewerAttachSeedsSubagentTabs(t *testing.T) {
 	model.CommandsLoaded = true
 	model.ViewWidth, model.ViewHeight = 120, 40
 
-	row := browserFlowRow("foreign-row", "/work/b", "foreign row", "closed", false)
+	row := browserFlowRow("foreign-row", "/work/b", "foreign row", "idle", false)
 	attached, attachCmd := model.attachBrowserRow(row, false)
 	model = attached
 	if attachCmd == nil {

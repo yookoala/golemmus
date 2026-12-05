@@ -700,7 +700,7 @@ func TestPhase5SessionParityHubSmoke(t *testing.T) {
 	}
 	resumeTurn := startSmokeTurn(t, resumer, "p5 foreign resume turn")
 	awaitSmokeTurnEnd(t, resumerEvents, resumeTurn)
-	row := waitForSmokeSessionState(t, resumer, foreignRow.ID, "live")
+	row := waitForSmokeSessionState(t, resumer, foreignRow.ID, "attached")
 	if row.Directory != directoryB {
 		t.Fatalf("resumed foreign row = %+v, want directory %s", row, directoryB)
 	}

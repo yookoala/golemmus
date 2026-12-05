@@ -52,17 +52,6 @@ func (noHubListing) SessionsDirectories() ([]string, error) { return nil, nil }
 // model (the client's notification handler sends it, like hubSessionStatusMsg).
 type hubSessionStateMsg wire.SessionStateParams
 
-// Hub runtime lifecycle states the session_state notification reports, and
-// the view-level warnings detached and closed sessions produce.
-const (
-	hubSessionStateLive     = "live"
-	hubSessionStateDetached = "detached"
-	hubSessionStateClosed   = "closed"
-
-	sessionDetachedWarning = "Hub session detached; grace window running"
-	sessionClosedWarning   = "Hub session closed"
-)
-
 // sessionBrowserAttachResultMsg is one browser attach outcome: the claimed
 // attach, the baseline window the conversation view is rebuilt from (a cold
 // attach's committed restore baseline, a live join's transcript tail), and
@@ -161,8 +150,8 @@ func (m *BasicStateModel) refreshBrowserRowFromSessionState(state wire.SessionSt
 			continue
 		}
 		m.SessionBrowser.Rows[index].State = state.State
-		m.SessionBrowser.Rows[index].Live = state.State != hubSessionStateClosed
-		if state.State == hubSessionStateClosed && m.SessionBrowser.Busy != nil && m.SessionBrowser.Busy.ID == state.SessionID {
+		m.SessionBrowser.Rows[index].Live = state.State != wire.SessionStateIdle
+		if state.State == wire.SessionStateIdle && m.SessionBrowser.Busy != nil && m.SessionBrowser.Busy.ID == state.SessionID {
 			m.SessionBrowser.Busy = nil
 		}
 		return
@@ -376,7 +365,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 		m.SessionDirectory = msg.Row.Directory
 	}
 	m.SessionRole = msg.Attach.Role
-	m.SessionState = "live"
+	m.SessionState = wire.SessionStateAttached
 	m.tailPaging = &tailPagingState{
 		sessionID: msg.Attach.SessionID,
 		pages:     []wire.Window{msg.Window},

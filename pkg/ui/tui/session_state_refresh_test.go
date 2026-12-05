@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // listingCountingBrowserClient counts sessions_list calls on top of the
@@ -52,27 +53,36 @@ func TestBrowserRowsRefreshFromSessionState(t *testing.T) {
 		t.Fatalf("browser rows = %+v after %d list calls, want the listed row from one request",
 			model.SessionBrowser.Rows, client.listCalls)
 	}
-	if row := browserRefreshRow(t, model, "row-a"); !row.Live || row.State != "live" {
-		t.Fatalf("listed row-a = %+v, want live", row)
+	if row := browserRefreshRow(t, model, "row-a"); !row.Live || row.State != wire.SessionStateAttached {
+		t.Fatalf("listed row-a = %+v, want attached", row)
 	}
 
-	// The hub runtime behind row-a went detached: the open row follows it.
-	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", Role: "controller", State: "detached"})
+	// The hub runtime behind row-a starts running: the open row follows it.
+	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", Role: "controller", State: wire.SessionStateRunning})
 	model = updated.(BasicStateModel)
-	if row := browserRefreshRow(t, model, "row-a"); row.State != "detached" || !row.Live {
-		t.Fatalf("row-a after detach = %+v, want state=detached live=true", row)
+	if row := browserRefreshRow(t, model, "row-a"); row.State != wire.SessionStateRunning || !row.Live {
+		t.Fatalf("row-a after running = %+v, want state=running live=true", row)
 	}
 
-	// A closed runtime flips its row to the closed badge.
-	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", State: "closed"})
+	// Set a stale Busy offer on row-a, then transition to idle: the open row
+	// flips to idle (Live=false), clears Busy, and does NOT set a detached warning.
+	busyRow := browserRefreshRow(t, model, "row-a")
+	model.SessionBrowser.Busy = &busyRow
+	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", State: wire.SessionStateIdle})
 	model = updated.(BasicStateModel)
-	if row := browserRefreshRow(t, model, "row-a"); row.State != "closed" || row.Live {
-		t.Fatalf("row-a after close = %+v, want state=closed live=false", row)
+	if row := browserRefreshRow(t, model, "row-a"); row.State != wire.SessionStateIdle || row.Live {
+		t.Fatalf("row-a after idle = %+v, want state=idle live=false", row)
+	}
+	if model.SessionBrowser.Busy != nil {
+		t.Fatalf("stale Busy offer not cleared on idle: %+v", model.SessionBrowser.Busy)
+	}
+	if model.SessionError != "" {
+		t.Fatalf("SessionError = %q after idle state notification, want empty (no detached warning)", model.SessionError)
 	}
 
 	// A notification for a session the browser does not list stays harmless,
 	// and none of the refreshes re-ran the listing.
-	updated, _ = model.Update(hubSessionStateMsg{SessionID: "unlisted-session", State: "live"})
+	updated, _ = model.Update(hubSessionStateMsg{SessionID: "unlisted-session", State: wire.SessionStateAttached})
 	model = updated.(BasicStateModel)
 	if client.listCalls != 1 {
 		t.Fatalf("sessions_list calls = %d after live refreshes, want exactly the one initial request", client.listCalls)
@@ -83,8 +93,8 @@ func TestBrowserRowsRefreshFromSessionState(t *testing.T) {
 
 	// A browser-hidden model ignores the refresh entirely.
 	hidden, _ := model.closeSessionBrowser()
-	refreshed, _ := hidden.Update(hubSessionStateMsg{SessionID: "row-a", State: "live"})
-	if row := browserRefreshRow(t, refreshed.(BasicStateModel), "row-a"); row.State != "closed" {
+	refreshed, _ := hidden.Update(hubSessionStateMsg{SessionID: "row-a", State: wire.SessionStateAttached})
+	if row := browserRefreshRow(t, refreshed.(BasicStateModel), "row-a"); row.State != wire.SessionStateIdle {
 		t.Fatalf("hidden browser row-a = %+v, want no refresh while the browser is closed", row)
 	}
 }
@@ -104,7 +114,7 @@ func TestSessionStateRefreshIgnoresUnmatchedNotifications(t *testing.T) {
 	model = updated.(BasicStateModel)
 	before := model.SessionBrowser.Rows
 
-	updated, _ = model.Update(hubSessionStateMsg{State: "detached"})
+	updated, _ = model.Update(hubSessionStateMsg{State: wire.SessionStateIdle})
 	model = updated.(BasicStateModel)
 	after := model.SessionBrowser.Rows
 	if len(before) != len(after) {

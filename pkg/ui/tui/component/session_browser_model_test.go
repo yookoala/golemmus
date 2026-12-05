@@ -67,15 +67,15 @@ func runBrowserCmd(t *testing.T, cmd tea.Cmd) tea.Msg {
 func TestSessionBrowserFlow(t *testing.T) {
 	dirA := "/work/a"
 	dirB := "/work/b"
-	liveRow := browserRow("session-live", dirA, "live session", "live", true)
-	detachedRow := browserRow("session-detached", dirB, "detached session", "detached", true)
-	closedRow := browserRow("session-closed", dirB, "closed session", "closed", false)
+	attachedRow := browserRow("session-attached", dirA, "attached work", "attached", true)
+	runningRow := browserRow("session-running", dirB, "running work", "running", true)
+	idleRow := browserRow("session-idle", dirB, "idle work", "idle", false)
 	client := &browserTestClient{
 		rows: map[string][]SessionBrowserRow{
-			SessionBrowserScopeCurrent: {liveRow},
-			dirA:                       {liveRow},
-			dirB:                       {detachedRow, closedRow},
-			SessionBrowserScopeAll:     {liveRow, detachedRow, closedRow},
+			SessionBrowserScopeCurrent: {attachedRow},
+			dirA:                       {attachedRow},
+			dirB:                       {runningRow, idleRow},
+			SessionBrowserScopeAll:     {attachedRow, runningRow, idleRow},
 		},
 		directories: []string{dirA, dirB},
 	}
@@ -98,10 +98,10 @@ func TestSessionBrowserFlow(t *testing.T) {
 	}
 	m, _ = m.Update(rowsMsg)
 	view := m.View()
-	if !strings.Contains(view, "[live]") || !strings.Contains(view, "live session") {
-		t.Fatalf("browser view omits the live session row:\n%s", view)
+	if !strings.Contains(view, "[attached]") || !strings.Contains(view, "attached work") {
+		t.Fatalf("browser view omits the attached session row:\n%s", view)
 	}
-	if strings.Contains(view, "closed session") {
+	if strings.Contains(view, "idle work") {
 		t.Fatalf("the current-scope listing leaked another directory's rows:\n%s", view)
 	}
 
@@ -113,9 +113,9 @@ func TestSessionBrowserFlow(t *testing.T) {
 	}
 	steps := []scopeStep{
 		{dirA, 2, ""},
-		{dirB, 3, "[detached]"},
-		{SessionBrowserScopeAll, 4, "[closed]"},
-		{SessionBrowserScopeCurrent, 5, "[live]"},
+		{dirB, 3, "[running]"},
+		{SessionBrowserScopeAll, 4, "[idle]"},
+		{SessionBrowserScopeCurrent, 5, "[attached]"},
 	}
 	for index, step := range steps {
 		m, cmd = sendBrowserKey(t, m, "tab")
@@ -151,33 +151,33 @@ func TestSessionBrowserFlow(t *testing.T) {
 		m, _ = m.Update(rowsMsg)
 	}
 
-	// Enter on a closed row dispatches the closed-row (restore) attach.
-	selectBrowserRow(t, &m, closedRow.ID)
+	// Enter on an idle row dispatches the idle-row attach.
+	selectBrowserRow(t, &m, idleRow.ID)
 	m, cmd = sendBrowserKey(t, m, "enter")
 	attachMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserAttachMsg)
 	if !ok {
-		t.Fatal("enter on a closed row did not dispatch an attach")
+		t.Fatal("enter on an idle row did not dispatch an attach")
 	}
-	if attachMsg.Row.ID != closedRow.ID || attachMsg.Row.Live {
-		t.Fatalf("closed-row attach dispatch = %+v, want the closed row", attachMsg.Row)
+	if attachMsg.Row.ID != idleRow.ID || attachMsg.Row.Live {
+		t.Fatalf("idle-row attach dispatch = %+v, want the idle row", attachMsg.Row)
 	}
 
-	// Enter on a live row dispatches the same attach message shape; the caller
+	// Enter on an attached row dispatches the same attach message shape; the caller
 	// resolves live joins, and a refused one comes back as busy.
-	selectBrowserRow(t, &m, liveRow.ID)
+	selectBrowserRow(t, &m, attachedRow.ID)
 	m, cmd = sendBrowserKey(t, m, "enter")
 	attachMsg, ok = runBrowserCmd(t, cmd).(SessionBrowserAttachMsg)
-	if !ok || attachMsg.Row.ID != liveRow.ID || !attachMsg.Row.Live {
-		t.Fatalf("live-row attach dispatch = %+v, want the live row", attachMsg.Row)
+	if !ok || attachMsg.Row.ID != attachedRow.ID || !attachMsg.Row.Live {
+		t.Fatalf("attached-row attach dispatch = %+v, want the attached row", attachMsg.Row)
 	}
-	m, _ = m.Update(SessionBrowserBusyMsg{SessionID: liveRow.ID})
+	m, _ = m.Update(SessionBrowserBusyMsg{SessionID: attachedRow.ID})
 	view = m.View()
 	if !strings.Contains(view, "busy") || !strings.Contains(view, "view") {
 		t.Fatalf("busy attach did not offer the viewer role:\n%s", view)
 	}
 	m, cmd = sendBrowserKey(t, m, "enter")
 	viewMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserViewMsg)
-	if !ok || viewMsg.Row.ID != liveRow.ID {
+	if !ok || viewMsg.Row.ID != attachedRow.ID {
 		t.Fatalf("busy attach follow-up = %+v, want the viewer offer", viewMsg)
 	}
 
@@ -190,39 +190,42 @@ func TestSessionBrowserFlow(t *testing.T) {
 
 func TestSessionBrowserDeleteConfirmation(t *testing.T) {
 	dirA := "/work/a"
-	liveRow := browserRow("session-live", dirA, "live work", "live", true)
-	closedRow := browserRow("session-closed", dirA, "old work", "closed", false)
+	runningRow := browserRow("session-running", dirA, "running work", "running", true)
+	attachedRow := browserRow("session-attached", dirA, "attached work", "attached", true)
+	idleRow := browserRow("session-idle", dirA, "old work", "idle", false)
 	client := &browserTestClient{
 		rows: map[string][]SessionBrowserRow{
-			SessionBrowserScopeCurrent: {liveRow, closedRow},
+			SessionBrowserScopeCurrent: {runningRow, attachedRow, idleRow},
 		},
 		directories: []string{dirA},
 	}
 	m := NewSessionBrowserModel(client, dirA)
 	m, _ = m.Update(runBrowserCmd(t, m.Init()))
 
-	// Pressing d on a live row refuses to delete and does not enter confirmation.
-	selectBrowserRow(t, &m, liveRow.ID)
+	// Pressing d on a running or attached row refuses to delete and does not enter confirmation.
 	var cmd tea.Cmd
-	m, cmd = sendBrowserKey(t, m, "d")
-	if cmd != nil {
-		t.Fatalf("deleting a live row emitted a command: %v", cmd)
-	}
-	if m.ConfirmDelete != nil {
-		t.Fatalf("live row entered ConfirmDelete: %+v", m.ConfirmDelete)
-	}
-	if !strings.Contains(m.Status, "cannot delete a live session") {
-		t.Fatalf("live delete status = %q, want refusal message", m.Status)
+	for _, active := range []SessionBrowserRow{runningRow, attachedRow} {
+		selectBrowserRow(t, &m, active.ID)
+		m, cmd = sendBrowserKey(t, m, "d")
+		if cmd != nil {
+			t.Fatalf("deleting an active row (%s) emitted a command: %v", active.State, cmd)
+		}
+		if m.ConfirmDelete != nil {
+			t.Fatalf("active row (%s) entered ConfirmDelete: %+v", active.State, m.ConfirmDelete)
+		}
+		if m.Status != "cannot delete an active session" {
+			t.Fatalf("active delete status (%s) = %q, want %q", active.State, m.Status, "cannot delete an active session")
+		}
 	}
 
-	// Pressing d on a closed row opens inline confirmation; n/esc cancels.
-	selectBrowserRow(t, &m, closedRow.ID)
+	// Pressing d on an idle row opens inline confirmation; n/esc cancels.
+	selectBrowserRow(t, &m, idleRow.ID)
 	m, cmd = sendBrowserKey(t, m, "d")
 	if cmd != nil {
 		t.Fatalf("opening delete confirmation emitted a command: %v", cmd)
 	}
-	if m.ConfirmDelete == nil || m.ConfirmDelete.ID != closedRow.ID {
-		t.Fatalf("ConfirmDelete = %+v, want %s", m.ConfirmDelete, closedRow.ID)
+	if m.ConfirmDelete == nil || m.ConfirmDelete.ID != idleRow.ID {
+		t.Fatalf("ConfirmDelete = %+v, want %s", m.ConfirmDelete, idleRow.ID)
 	}
 	if !strings.Contains(m.View(), "confirm") {
 		t.Fatalf("confirmation prompt missing from view:\n%s", m.View())
@@ -234,13 +237,13 @@ func TestSessionBrowserDeleteConfirmation(t *testing.T) {
 
 	// Confirming with y emits SessionBrowserDeleteMsg for that row.
 	m, _ = sendBrowserKey(t, m, "backspace")
-	if m.ConfirmDelete == nil || m.ConfirmDelete.ID != closedRow.ID {
+	if m.ConfirmDelete == nil || m.ConfirmDelete.ID != idleRow.ID {
 		t.Fatalf("backspace did not open ConfirmDelete: %+v", m.ConfirmDelete)
 	}
 	m, cmd = sendBrowserKey(t, m, "y")
 	deleteMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserDeleteMsg)
-	if !ok || deleteMsg.Row.ID != closedRow.ID {
-		t.Fatalf("confirm delete msg = %#v, want SessionBrowserDeleteMsg for %s", deleteMsg, closedRow.ID)
+	if !ok || deleteMsg.Row.ID != idleRow.ID {
+		t.Fatalf("confirm delete msg = %#v, want SessionBrowserDeleteMsg for %s", deleteMsg, idleRow.ID)
 	}
 	if m.ConfirmDelete != nil {
 		t.Fatalf("ConfirmDelete was not cleared after confirmation: %+v", m.ConfirmDelete)
@@ -253,8 +256,8 @@ func TestSessionBrowserStaleListingIgnored(t *testing.T) {
 	dirA := "/work/a"
 	client := &browserTestClient{
 		rows: map[string][]SessionBrowserRow{
-			SessionBrowserScopeCurrent: {browserRow("session-live", dirA, "live session", "live", true)},
-			SessionBrowserScopeAll:     {browserRow("session-other", "/work/z", "other session", "closed", false)},
+			SessionBrowserScopeCurrent: {browserRow("session-attached", dirA, "attached session", "attached", true)},
+			SessionBrowserScopeAll:     {browserRow("session-other", "/work/z", "other session", "idle", false)},
 		},
 		directories: []string{dirA, "/work/z"},
 	}
@@ -285,9 +288,9 @@ func TestSessionBrowserStaleListingIgnored(t *testing.T) {
 // the strip.
 func TestSessionBrowserCreateStrip(t *testing.T) {
 	dirA := "/work/a"
-	liveRow := browserRow("session-live", dirA, "live session", "live", true)
+	attachedRow := browserRow("session-attached", dirA, "attached session", "attached", true)
 	client := &browserTestClient{
-		rows:        map[string][]SessionBrowserRow{SessionBrowserScopeCurrent: {liveRow}},
+		rows:        map[string][]SessionBrowserRow{SessionBrowserScopeCurrent: {attachedRow}},
 		directories: []string{dirA},
 	}
 	m := NewSessionBrowserModel(client, dirA)
@@ -317,14 +320,14 @@ func TestSessionBrowserCreateStrip(t *testing.T) {
 	}
 
 	// Up from the first session lands on the strip; down wraps back to it.
-	selectBrowserRow(t, &m, liveRow.ID)
+	selectBrowserRow(t, &m, attachedRow.ID)
 	m, _ = sendBrowserKey(t, m, "up")
 	if !m.createSelected() {
 		t.Fatalf("up from the first session selected row %d, want the strip", m.Selected)
 	}
 	m, _ = sendBrowserKey(t, m, "down")
-	if row := m.selectedRow(); row == nil || row.ID != liveRow.ID {
-		t.Fatalf("down from the strip selected %+v, want the live row", m.selectedRow())
+	if row := m.selectedRow(); row == nil || row.ID != attachedRow.ID {
+		t.Fatalf("down from the strip selected %+v, want the attached row", m.selectedRow())
 	}
 
 	// The footer advertises the create action while the strip is selected and
@@ -345,8 +348,8 @@ func TestSessionBrowserCreateStrip(t *testing.T) {
 func TestSessionBrowserNavigationWrapAndScopeDirectory(t *testing.T) {
 	dirA, dirB := "/work/a", "/work/b"
 	rows := []SessionBrowserRow{
-		browserRow("row-a", dirA, "row a", "closed", false),
-		browserRow("row-b", dirB, "row b", "closed", false),
+		browserRow("row-a", dirA, "row a", "idle", false),
+		browserRow("row-b", dirB, "row b", "idle", false),
 	}
 	client := &browserTestClient{
 		rows:        map[string][]SessionBrowserRow{dirA: rows},
