@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sort"
+	"sync/atomic"
 
 	sasha "github.com/sashabaranov/go-openai"
 	"github.com/tmc/langchaingo/llms"
@@ -142,23 +144,56 @@ func NewCustomOpenAILLM(apiKey, baseURL, model string, headers ...map[string]str
 			merged[k] = v
 		}
 	}
-	if len(merged) > 0 {
-		config.HTTPClient = &http.Client{Transport: headerRoundTripper{base: http.DefaultTransport, headers: merged}}
-	}
+	config.HTTPClient = &http.Client{Transport: inferenceRoundTripper{base: http.DefaultTransport, headers: merged}}
 	return &CustomOpenAILLM{
 		client: sasha.NewClientWithConfig(config),
 		model:  model,
 	}
 }
 
-// headerRoundTripper injects fixed headers into every request it carries.
-type headerRoundTripper struct {
+// RequestStage identifies HTTP lifecycle milestones during one LLM inference call.
+type RequestStage int
+
+const (
+	// RequestStageSending fires when the HTTP request begins writing to the provider.
+	RequestStageSending RequestStage = iota
+	// RequestStageWaitingResponse fires after the HTTP request body has been written
+	// and the client is waiting for the provider to evaluate context and respond.
+	RequestStageWaitingResponse
+)
+
+// RequestProgressFunc receives HTTP request lifecycle milestones.
+type RequestProgressFunc func(stage RequestStage, contentBytes int64)
+
+// WithRequestProgress attaches a per-call HTTP progress observer to ctx.
+func WithRequestProgress(ctx context.Context, fn RequestProgressFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, requestProgressKey, fn)
+}
+
+// inferenceRoundTripper injects optional headers and reports HTTP request
+// progress when a RequestProgressFunc is attached to the request context.
+type inferenceRoundTripper struct {
 	base    http.RoundTripper
 	headers map[string]string
 }
 
-func (h headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
+func (h inferenceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	if progress, ok := ctx.Value(requestProgressKey).(RequestProgressFunc); ok && progress != nil {
+		progress(RequestStageSending, req.ContentLength)
+		var wroteFired atomic.Bool
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil && wroteFired.CompareAndSwap(false, true) {
+					progress(RequestStageWaitingResponse, req.ContentLength)
+				}
+			},
+		})
+	}
+	clone := req.Clone(ctx)
 	for k, v := range h.headers {
 		clone.Header.Set(k, v)
 	}
@@ -194,6 +229,7 @@ type contextKeyType int
 const (
 	StreamContextKey contextKeyType = iota
 	StreamToolCallKey
+	requestProgressKey
 )
 
 type StreamToolCallInfo struct {
@@ -337,12 +373,16 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 				if tc.Type != "" {
 					toolCalls[idx].Type = tc.Type
 				}
-				if tc.Function.Arguments != "" {
-					toolCalls[idx].Function.Arguments += tc.Function.Arguments
+				if tc.Function.Arguments != "" || tc.Function.Name != "" {
+					var argBytes []byte
+					if tc.Function.Arguments != "" {
+						toolCalls[idx].Function.Arguments += tc.Function.Arguments
+						argBytes = []byte(tc.Function.Arguments)
+					}
 					// Inject tool call type into the context before calling the streaming function
 					ctxWithMeta := context.WithValue(ctx, StreamContextKey, StreamContentTypeToolCall)
 					ctxWithMeta = context.WithValue(ctxWithMeta, StreamToolCallKey, StreamToolCallInfo{Index: idx, ID: toolCalls[idx].ID, Name: toolCalls[idx].Function.Name})
-					if err := opts.StreamingFunc(ctxWithMeta, []byte(tc.Function.Arguments)); err != nil {
+					if err := opts.StreamingFunc(ctxWithMeta, argBytes); err != nil {
 						return nil, err
 					}
 				}

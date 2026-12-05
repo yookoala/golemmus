@@ -1035,10 +1035,29 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	switch state.TurnPhase {
 	case agent.TurnPhaseConnecting:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Connecting", "Active · "+elapsed.String()
+	case agent.TurnPhaseSendingRequest:
+		if state.TurnDetail != "" {
+			m.Sidebar.Status = "Sending " + state.TurnDetail
+		} else {
+			m.Sidebar.Status = "Sending request"
+		}
+		m.Sidebar.APIStatus = "Active · " + elapsed.String()
+	case agent.TurnPhaseEvaluatingContext:
+		m.Sidebar.Status = "Evaluating context"
+		if state.TurnDetail != "" {
+			m.Sidebar.APIStatus = state.TurnDetail + " · " + elapsed.String()
+		} else {
+			m.Sidebar.APIStatus = "Active · " + elapsed.String()
+		}
 	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Streaming", "Active · "+elapsed.String()
 	case agent.TurnPhaseStreamingToolCall:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Receiving tool call", "Active · "+elapsed.String()
+		if state.TurnDetail != "" {
+			m.Sidebar.Status = "Preparing " + state.TurnDetail
+		} else {
+			m.Sidebar.Status = "Receiving tool call"
+		}
+		m.Sidebar.APIStatus = "Active · " + elapsed.String()
 	case agent.TurnPhaseExecutingTool:
 		toolDetail := state.TurnDetail
 		if toolDetail == "" {
@@ -1050,11 +1069,11 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	case agent.TurnPhaseWaitingForSubagent:
 		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for subagent", "Active · "+elapsed.String()
 	case agent.TurnPhaseCheckingProvider:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Checking provider"
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Checking provider · "+elapsed.String()
 	case agent.TurnPhaseProviderReachable:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider reachable"
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider reachable · "+elapsed.String()
 	case agent.TurnPhaseProviderUnavailable:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable"
+		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable · "+elapsed.String()
 	case agent.TurnPhaseCompacting:
 		if state.TurnDetail == string(session.CompactionStagePriorContext) {
 			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting prior context", "Active · "+elapsed.String()
@@ -1095,10 +1114,10 @@ func (g GlobalState) viewedState() GlobalState {
 	return state
 }
 
-// outputLiveStatus returns the ephemeral provider-waiting status line shown at
-// the bottom of the output box while waiting on the model provider. Non-waiting
-// phases (including reasoning, text streaming, tool execution, and completed
-// turns) return "" so the temporary widget disappears.
+// outputLiveStatus returns the ephemeral live status line shown at the bottom
+// of the output box whenever no visible assistant text or reasoning is actively
+// printing. Visible text/reasoning streaming and completed turns return "" so
+// the temporary widget disappears.
 func outputLiveStatus(state GlobalState, now time.Time) string {
 	if !state.Receiving || state.CancelRequested {
 		return ""
@@ -1108,30 +1127,75 @@ func outputLiveStatus(state GlobalState, now time.Time) string {
 		elapsed = now.Sub(state.LastActivity).Round(time.Second)
 	}
 	switch state.TurnPhase {
-	case "", agent.TurnPhaseConnecting, agent.TurnPhaseWaitingForModel:
+	case "", agent.TurnPhaseConnecting:
 		if elapsed >= 5*time.Second {
-			return "Waiting for provider..." + elapsed.String()
+			return "Connecting... " + elapsed.String()
 		}
-		return "Waiting for provider..."
-	case agent.TurnPhaseNoRecentActivity:
-		if elapsed > 0 {
-			return "Waiting for provider..." + elapsed.String()
-		}
+		return "Connecting..."
+	case agent.TurnPhaseSendingRequest:
 		if state.TurnDetail != "" {
-			return "Waiting for provider..." + state.TurnDetail
+			return "↑ Sending " + state.TurnDetail + "..."
 		}
-		return "Waiting for provider..."
+		return "↑ Sending request..."
+	case agent.TurnPhaseEvaluatingContext:
+		if state.TurnDetail != "" {
+			return fmt.Sprintf("◌ Evaluating context (%s)... %s", state.TurnDetail, elapsed.String())
+		}
+		return "◌ Evaluating context... " + elapsed.String()
+	case agent.TurnPhaseWaitingForModel:
+		if elapsed >= 5*time.Second {
+			return "↑ Sending tool results... " + elapsed.String()
+		}
+		return "↑ Sending tool results..."
+	case agent.TurnPhaseStreamingToolCall:
+		name := state.TurnDetail
+		if name == "" {
+			name = "tool call"
+		}
+		if state.ToolCallBytes > 0 {
+			return fmt.Sprintf("↓ Preparing %s... %s", name, formatLiveByteSize(state.ToolCallBytes))
+		}
+		return fmt.Sprintf("↓ Preparing %s...", name)
+	case agent.TurnPhaseExecutingTool:
+		name := state.TurnDetail
+		if name == "" {
+			name = "tool"
+		}
+		if elapsed > 0 {
+			return fmt.Sprintf("⚙ Running %s... %s", name, elapsed.String())
+		}
+		return fmt.Sprintf("⚙ Running %s...", name)
+	case agent.TurnPhaseNoRecentActivity:
+		dur := elapsed.String()
+		if elapsed == 0 && state.TurnDetail != "" {
+			dur = state.TurnDetail
+		}
+		return "⚠ Waiting for provider... " + dur
 	case agent.TurnPhaseCheckingProvider:
-		return "Waiting for provider (checking reachability)..."
+		return "⚠ Waiting for provider (checking reachability)... " + elapsed.String()
 	case agent.TurnPhaseProviderReachable:
 		if !state.ProviderReachableAt.IsZero() {
-			return fmt.Sprintf("Waiting for provider (reachable at %s)...", state.ProviderReachableAt.Local().Format("15:04"))
+			return fmt.Sprintf("⚠ Waiting for provider (reachable at %s)... %s", state.ProviderReachableAt.Local().Format("15:04"), elapsed.String())
 		}
-		return "Waiting for provider (reachable)..."
+		return "⚠ Waiting for provider (reachable)... " + elapsed.String()
 	case agent.TurnPhaseProviderUnavailable:
-		return "Waiting for provider (unavailable)..."
+		return "⚠ Waiting for provider (unavailable)... " + elapsed.String()
 	default:
 		return ""
+	}
+}
+
+func formatLiveByteSize(n int) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		if n >= 10*1024 {
+			return fmt.Sprintf("%d KB", (n+512)/1024)
+		}
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
 	}
 }
 

@@ -178,6 +178,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 	toolFailureAttempts := 0
 	toolGenerations := 0
 	consecutiveSignatures := make(map[string]int)
+	pendingToolResults := 0
 	for {
 		var fullResponse string
 		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
@@ -241,8 +242,28 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		}()
 
 		history, _, _ = r.sess.Snapshot()
-		completion, err := llm.GenerateContent(ctx, history,
-			llms.WithTools(r.tools.InfoForContext(ctx)),
+		toolsInfo := r.tools.InfoForContext(ctx)
+		contextTokens := r.tokenEstimator(history, toolsInfo)
+		roundToolResults := pendingToolResults
+		reqProgressCtx := provider.WithRequestProgress(ctx, func(stage provider.RequestStage, contentBytes int64) {
+			activity.touch()
+			switch stage {
+			case provider.RequestStageSending:
+				r.events.Emit(&Event{
+					Type:   EventTypeOperation,
+					Phase:  TurnPhaseSendingRequest,
+					Detail: formatSendingDetail(roundToolResults, contentBytes),
+				})
+			case provider.RequestStageWaitingResponse:
+				r.events.Emit(&Event{
+					Type:   EventTypeOperation,
+					Phase:  TurnPhaseEvaluatingContext,
+					Detail: formatTokenCount(contextTokens),
+				})
+			}
+		})
+		completion, err := llm.GenerateContent(reqProgressCtx, history,
+			llms.WithTools(toolsInfo),
 			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 				text := string(chunk)
 				contentType, _ := ctx.Value(provider.StreamContextKey).(provider.StreamContentType)
@@ -251,16 +272,20 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				}
 				eventType := EventTypeText
 				phase := TurnPhaseStreamingText
+				detail := ""
 				switch contentType {
 				case provider.StreamContentTypeToolCall:
 					eventType = EventTypeToolCallRequest
 					phase = TurnPhaseStreamingToolCall
+					if info, ok := ctx.Value(provider.StreamToolCallKey).(provider.StreamToolCallInfo); ok {
+						detail = info.Name
+					}
 				case provider.StreamContentTypeReasoning:
 					eventType = EventTypeReasoning
 					phase = TurnPhaseStreamingReasoning
 				}
 				activity.touch()
-				r.events.Emit(&Event{Type: eventType, Content: text, Phase: phase})
+				r.events.Emit(&Event{Type: eventType, Content: text, Phase: phase, Detail: detail})
 				return nil
 			}),
 		)
@@ -437,7 +462,46 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 			return outcome
 		}
+		pendingToolResults = len(choice.ToolCalls)
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseWaitingForModel})
+	}
+}
+
+func formatSendingDetail(toolResults int, contentBytes int64) string {
+	label := "prompt"
+	if toolResults == 1 {
+		label = "tool result"
+	} else if toolResults > 1 {
+		label = fmt.Sprintf("%d tool results", toolResults)
+	}
+	if contentBytes <= 0 {
+		return label
+	}
+	return fmt.Sprintf("%s (%s)", label, formatByteSize(contentBytes))
+}
+
+func formatByteSize(n int64) string {
+	switch {
+	case n >= 1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	case n >= 1024:
+		if n >= 10*1024 {
+			return fmt.Sprintf("%d KB", (n+512)/1024)
+		}
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func formatTokenCount(tokens int) string {
+	switch {
+	case tokens >= 10000:
+		return fmt.Sprintf("%dk tok", (tokens+500)/1000)
+	case tokens >= 1000:
+		return fmt.Sprintf("%.1fk tok", float64(tokens)/1000)
+	default:
+		return fmt.Sprintf("%d tok", tokens)
 	}
 }
 

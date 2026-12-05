@@ -49,6 +49,8 @@ type TurnPhase string
 
 const (
 	TurnPhaseConnecting          TurnPhase = "connecting"
+	TurnPhaseSendingRequest      TurnPhase = "sending_request"
+	TurnPhaseEvaluatingContext   TurnPhase = "evaluating_context"
 	TurnPhaseStreamingText       TurnPhase = "streaming_text"
 	TurnPhaseStreamingReasoning  TurnPhase = "streaming_reasoning"
 	TurnPhaseStreamingToolCall   TurnPhase = "streaming_tool_call"

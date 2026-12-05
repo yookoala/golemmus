@@ -315,8 +315,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		if msg.event.SubagentID != "" {
 			tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
-			tab.TurnPhase = msg.event.Phase
-			tab.TurnDetail = msg.event.Detail
+			applyTurnPhaseProgress(&tab.TurnState, msg.event)
 			streamingToken := (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != ""
 			if streamingToken {
 				tab.LatestToken = msg.event.Content
@@ -339,6 +338,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			case agent.TurnPhaseCompleted, agent.TurnPhaseFailed, agent.TurnPhaseCanceled:
 				tab.Receiving = false
 				tab.ProviderReachableAt = time.Time{}
+				tab.ToolCallBytes = 0
 			default:
 				tab.Receiving = true
 			}
@@ -434,8 +434,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		g.ensureConversation()
 		activeEvent := g.ActiveTurnID == "" || msg.event.TurnID == "" || msg.event.TurnID == g.ActiveTurnID
 		if activeEvent {
-			g.TurnPhase = msg.event.Phase
-			g.TurnDetail = msg.event.Detail
+			applyTurnPhaseProgress(&g.TurnState, msg.event)
 			if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
 				g.LatestToken = msg.event.Content
 				effect.TokenPeek = msg.event.Content
@@ -458,6 +457,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				g.Receiving = false
 				g.CancelRequested = false
 				g.ProviderReachableAt = time.Time{}
+				g.ToolCallBytes = 0
 				g.clearSessionErrorIfRecoverable()
 			}
 		}
@@ -559,6 +559,7 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	g.TurnPhase = agent.TurnPhaseConnecting
 	g.LastActivity = time.Now()
 	g.ProviderReachableAt = time.Time{}
+	g.ToolCallBytes = 0
 	g.clearSessionErrorIfRecoverable()
 	g.LatestToken = ""
 	if clearPromptDraft {
@@ -763,6 +764,32 @@ func (g *GlobalState) mergePromptHistory(prompts []db.PromptHistory) {
 type tuiSettingsLoadMsg struct {
 	settings map[string]string
 	err      error
+}
+
+func applyTurnPhaseProgress(state *TurnState, event *agent.Event) {
+	if state == nil || event == nil {
+		return
+	}
+	prevPhase := state.TurnPhase
+	prevDetail := state.TurnDetail
+	state.TurnPhase = event.Phase
+	if event.Phase == agent.TurnPhaseStreamingToolCall {
+		if prevPhase != agent.TurnPhaseStreamingToolCall {
+			state.ToolCallBytes = 0
+		}
+		if event.Detail != "" {
+			if prevPhase == agent.TurnPhaseStreamingToolCall && prevDetail != "" && !strings.HasPrefix(event.Detail, prevDetail) {
+				state.ToolCallBytes = 0
+			}
+			state.TurnDetail = event.Detail
+		} else if prevPhase != agent.TurnPhaseStreamingToolCall {
+			state.TurnDetail = ""
+		}
+		state.ToolCallBytes += len(event.Content)
+		return
+	}
+	state.TurnDetail = event.Detail
+	state.ToolCallBytes = 0
 }
 
 type tuiSettingSaveMsg struct {
