@@ -172,16 +172,6 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.SessionRole = state.Role
 		}
 		g.SessionState = state.State
-		switch state.State {
-		case hubSessionStateDetached:
-			g.SessionError = sessionDetachedWarning
-		case hubSessionStateClosed:
-			g.SessionError = sessionClosedWarning
-		case hubSessionStateLive:
-			if g.SessionError == sessionDetachedWarning || g.SessionError == sessionClosedWarning {
-				g.SessionError = ""
-			}
-		}
 	case initialPromptMsg:
 		effect.Handled = true
 		runtime := g.ensureRuntime()

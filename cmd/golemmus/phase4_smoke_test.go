@@ -329,8 +329,8 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 		t.Fatalf("close controller transport: %v", err)
 	}
 	awaitSmokeTurnEnd(t, viewerEvents, turnB)
-	if row := smokeSessionRow(t, viewer, liveRow.ID); !row.Live {
-		t.Fatalf("session after the controller left with a viewer on it = %+v, want the agent still running", row)
+	if row := smokeSessionRow(t, viewer, liveRow.ID); row.State != "idle" || row.Live {
+		t.Fatalf("session after the controller left and turn finished with a viewer on it = %+v, want state=idle live=false (warm in memory)", row)
 	}
 
 	rejoin := dialSmokeClient(t, transport)
@@ -343,8 +343,8 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	}
 	rejoinEvents, cancelRejoinEvents := rejoin.Subscribe()
 	defer cancelRejoinEvents()
-	if row := smokeSessionRow(t, rejoin, liveRow.ID); row.State != "live" {
-		t.Fatalf("session state after re-attach = %q, want live", row.State)
+	if row := smokeSessionRow(t, rejoin, liveRow.ID); row.State != "attached" {
+		t.Fatalf("session state after re-attach = %q, want attached", row.State)
 	}
 	turnC := startSmokeTurn(t, rejoin, "reattach continuation charlie")
 	awaitSmokeTurnEnd(t, rejoinEvents, turnC)
@@ -360,7 +360,7 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	_ = rejoin.Close()
 	_ = viewer.Close()
 	outsider := dialSmokeClient(t, transport)
-	waitForSmokeSessionState(t, outsider, liveRow.ID, "detached")
+	waitForSmokeSessionState(t, outsider, liveRow.ID, "idle")
 	reattach, err := outsider.AttachSession(liveRow.ID)
 	if err != nil || reattach.AttachID != "" || reattach.Role != "controller" {
 		t.Fatalf("post-detach re-attach = %+v (%v), want a live controller join", reattach, err)
@@ -404,7 +404,7 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	}
 	turnD := startSmokeTurn(t, cross, "cross directory prompt delta")
 	awaitSmokeTurnEnd(t, crossEvents, turnD)
-	if row := waitForSmokeSessionState(t, cross, foreignRow.ID, "live"); row.Directory != directoryB {
+	if row := waitForSmokeSessionState(t, cross, foreignRow.ID, "attached"); row.Directory != directoryB {
 		t.Fatalf("attached foreign row = %+v, want directory %s", row, directoryB)
 	}
 	page, err := cross.TranscriptWindow(foreignRow.ID, 100, "")

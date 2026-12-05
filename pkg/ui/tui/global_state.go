@@ -73,9 +73,10 @@ type GlobalState struct {
 
 	// SessionRole reports the hub role ("controller" or "viewer") this
 	// connection holds on the session it currently views; SessionState is
-	// the lifecycle state ("live", "detached", …) the hub's session_state
-	// notification most recently reported for it; SessionDirectory is the
-	// working directory of the currently attached conversation session.
+	// the public session state ("running", "attached", or "idle") the hub's
+	// session_state notification most recently reported for it;
+	// SessionDirectory is the working directory of the currently attached
+	// conversation session.
 	SessionRole      string
 	SessionState     string
 	SessionDirectory string

@@ -23,8 +23,9 @@ const (
 const sessionBrowserHorizontalPadding = 2
 
 // SessionBrowserRow is one conversation session as the hub's sessions_list
-// reports it: where it lives, what it is, and whether a runtime is driving it
-// (State is "closed", "restoring", "live", or "detached").
+// reports it: where it lives, what it is, and its public activity state
+// (State is "running", "attached", or "idle"; Live is true for "running" and
+// "attached", and false for "idle").
 type SessionBrowserRow struct {
 	ID        string
 	Directory string
@@ -320,8 +321,8 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 			if row == nil {
 				return m, nil
 			}
-			if row.Live || (row.State != "" && row.State != "closed") {
-				m.Status = "cannot delete a live session"
+			if row.Live || (row.State != "" && row.State != "idle") {
+				m.Status = "cannot delete an active session"
 				return m, nil
 			}
 			copyRow := *row
@@ -486,10 +487,11 @@ const browserPreviewWidth = 20
 // renderSessionBrowserRow lays out one session row: state badge and updated_at
 // up front, the title in the space left after a fixed preview column.
 func renderSessionBrowserRow(row SessionBrowserRow, width int) string {
-	badge := "[closed]"
-	if row.Live {
-		badge = "[" + row.State + "]"
+	state := row.State
+	if state == "" {
+		state = "idle"
 	}
+	badge := "[" + state + "]"
 	left := badge
 	if !row.UpdatedAt.IsZero() {
 		left += " " + row.UpdatedAt.Format("2006-01-02 15:04")

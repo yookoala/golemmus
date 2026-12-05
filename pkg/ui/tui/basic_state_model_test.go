@@ -3620,8 +3620,8 @@ func browserFlowRow(id, directory, title, state string, live bool) component.Ses
 }
 
 func (c *browserFlowTestClient) SessionsList(directory string) ([]component.SessionBrowserRow, error) {
-	home := browserFlowRow("row-a", "/work/a", "home row", "live", true)
-	foreign := browserFlowRow("foreign-row", "/work/b", "foreign row", "closed", false)
+	home := browserFlowRow("row-a", "/work/a", "home row", "attached", true)
+	foreign := browserFlowRow("foreign-row", "/work/b", "foreign row", "idle", false)
 	filter := func(rows ...component.SessionBrowserRow) []component.SessionBrowserRow {
 		out := make([]component.SessionBrowserRow, 0, len(rows))
 		for _, row := range rows {
@@ -4082,7 +4082,7 @@ func TestSessionsCommandOpensBrowserAndDeletesClosedRow(t *testing.T) {
 
 	// Delete error surfaces in m.SessionBrowser.Status without closing the browser.
 	client.deleteErr = errors.New("session_busy: cannot delete")
-	m.SessionBrowser.Rows = []component.SessionBrowserRow{browserFlowRow("err-row", "/work/b", "err row", "closed", false)}
+	m.SessionBrowser.Rows = []component.SessionBrowserRow{browserFlowRow("err-row", "/work/b", "err row", "idle", false)}
 	m.SessionBrowser.Selected = 1 // the create strip occupies row 0
 	updated, cmd = m.Update(component.SessionBrowserDeleteMsg{Row: m.SessionBrowser.Rows[0]})
 	m = updated.(BasicStateModel)
