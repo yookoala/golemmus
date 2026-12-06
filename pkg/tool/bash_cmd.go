@@ -5,9 +5,12 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/tmc/langchaingo/llms"
 )
+
+const maxBashDescriptionRunes = 80
 
 // BashCmd executes a bash shell command.
 type BashCmd struct{}
@@ -34,6 +37,14 @@ func (t *BashCmd) Info() llms.Tool {
 						"type":        "string",
 						"description": "The bash command block to execute",
 					},
+					"description": map[string]any{
+						"type":        "string",
+						"description": "Short 3-8 word summary of what this command does for display",
+					},
+					"background": map[string]any{
+						"type":        "boolean",
+						"description": "Run in background and return immediately (default false waits for completion)",
+					},
 				},
 				"required": []string{"command"},
 			},
@@ -41,14 +52,37 @@ func (t *BashCmd) Info() llms.Tool {
 	}
 }
 
+// SummarizeBashDescription collapses whitespace and truncates a bash description to 80 runes.
+func SummarizeBashDescription(raw string) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	if collapsed == "" {
+		return ""
+	}
+	runes := []rune(collapsed)
+	if len(runes) <= maxBashDescriptionRunes {
+		return collapsed
+	}
+	return strings.TrimSpace(string(runes[:maxBashDescriptionRunes-1])) + "…"
+}
+
 // Describe describes the intended bash call.
 func (t *BashCmd) Describe(ctx context.Context, input string) string {
 	_ = ctx
-	command, ok := describeString(describeArgs(input), "command")
+	args := describeArgs(input)
+	_, ok := describeString(args, "command")
 	if !ok {
 		return "Run bash command without command"
 	}
-	return fmt.Sprintf("Run bash command %q", command)
+	prefix := "Run bash command"
+	if background, _ := args["background"].(bool); background {
+		prefix = "Run background bash command"
+	}
+	rawDesc, _ := args["description"].(string)
+	summary := SummarizeBashDescription(rawDesc)
+	if summary == "" {
+		return prefix
+	}
+	return fmt.Sprintf("%s: %s", prefix, summary)
 }
 
 // Use executes the bash tool.
@@ -67,6 +101,7 @@ func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 	cmd.Dir = effectiveWorkDir(ctx)
+	configureBashProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
