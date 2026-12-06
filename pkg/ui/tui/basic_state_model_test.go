@@ -4493,7 +4493,7 @@ func TestBasicStateModelProviderWaitingStatusMorphsAndDisappears(t *testing.T) {
 	if !m.ProviderReachableAt.IsZero() {
 		t.Fatalf("ProviderReachableAt should reset once streaming resumes, got %v", m.ProviderReachableAt)
 	}
-	if visible := ansi.Strip(m.OutputBox.Content); strings.Contains(visible, "Waiting for provider") || !strings.Contains(visible, "Thinking:") {
+	if visible := ansi.Strip(m.OutputBox.Content); strings.Contains(visible, "Waiting for provider") || !strings.Contains(visible, "Thinking...") {
 		t.Fatalf("output should show Thinking widget without Waiting for provider: %q", visible)
 	}
 }
