@@ -331,3 +331,33 @@ func TestApplyPreservesStampedTurnIDAcrossGenerationAndTools(t *testing.T) {
 		t.Fatalf("items = %+v, want reasoning + merged assistant text + succeeded tool item", snap.Items)
 	}
 }
+
+func TestProjectorEnsureSubagentSetupIdempotent(t *testing.T) {
+	p := New()
+	setup := &agent.SubagentSetup{
+		ProfileName:  "reviewer",
+		ModelID:      "gpt-5",
+		ProviderName: "OpenAI",
+		Prompt:       "Review changes",
+		AllowedTools: []string{"read"},
+	}
+	p.EnsureSubagentSetup(setup)
+	p.EnsureSubagentSetup(setup)
+
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if len(snap.Items) != 1 || snap.Items[0].Kind != transcript.KindSubagentSetup {
+		t.Fatalf("items = %+v, want single KindSubagentSetup item", snap.Items)
+	}
+
+	restored, err := Restore(snap)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	restored.EnsureSubagentSetup(setup)
+	if len(restored.Snapshot().Items) != 1 {
+		t.Fatalf("restored projector duplicated setup item: %+v", restored.Snapshot().Items)
+	}
+}

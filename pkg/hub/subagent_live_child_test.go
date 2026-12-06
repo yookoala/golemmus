@@ -107,17 +107,28 @@ func TestSubagentInspectLiveChildTranscript(t *testing.T) {
 		t.Fatalf("inspect id = %q, want the live child %q", result.SubagentID, childID)
 	}
 	text := ""
+	sawSetup := false
 	for _, item := range result.Window.Items {
 		text += item.Text + "\n"
 		if strings.Contains(item.Text, "[Error") {
 			t.Fatalf("live child transcript carries an error item: %+v", result.Window.Items)
 		}
+		if item.Kind == "subagent_setup" {
+			sawSetup = true
+			if item.SubagentSetup == nil || item.SubagentSetup.Prompt == "" {
+				t.Fatalf("live child subagent_setup missing setup details: %+v", item)
+			}
+			continue
+		}
 		if item.Kind != "assistant_text" {
-			t.Fatalf("live child transcript item kind = %v, want assistant_text: %+v", item.Kind, item)
+			t.Fatalf("live child transcript item kind = %v, want assistant_text or subagent_setup: %+v", item.Kind, item)
 		}
 		if item.GenerationID == "" {
 			t.Fatalf("live child transcript item has no child generation id: %+v", item)
 		}
+	}
+	if !sawSetup {
+		t.Fatalf("live child transcript missing initial subagent_setup item: %+v", result.Window.Items)
 	}
 	if !strings.Contains(text, "probe child answer") {
 		t.Fatalf("live child transcript = %q, want the child's streamed answer", text)

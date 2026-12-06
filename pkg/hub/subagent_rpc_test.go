@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -208,5 +209,58 @@ func TestSubagentInspectWindowed(t *testing.T) {
 	state := decodeSubagentsState(t, mustRPC(t, client, "insp-state", wire.MethodSubagentsState, wire.SubagentsStateParams{}))
 	if len(state.Subagents) != 0 {
 		t.Fatalf("subagents_state without children = %+v, want empty", state.Subagents)
+	}
+}
+
+func TestHubSubagentInspectIncludesSetup(t *testing.T) {
+	server := streamingMockServer(t, "setup child answer")
+	defer server.Close()
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	rt := NewRuntime(a)
+	h, err := New(rt)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	defer func() {
+		h.Close()
+		_ = a.Exit()
+	}()
+
+	rt.projMu.Lock()
+	rt.projectEventLocked(&agent.Event{
+		Kind:       agent.EventKindSubagent,
+		SubagentID: "child-setup-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "child-setup-1",
+			Name:       "researcher",
+			Status:     agent.SubagentStatusRunning,
+			Background: true,
+			Setup: &agent.SubagentSetup{
+				ProfileName:  "researcher",
+				ModelID:      "gpt-5",
+				ProviderName: "OpenAI",
+				ContextSize:  128000,
+				Prompt:       "Inspect workspace",
+				AllowedTools: []string{"glob", "read"},
+				Background:   true,
+				ExecutorID:   "local",
+			},
+		},
+	})
+	rt.projMu.Unlock()
+
+	if len(rt.Projector.Snapshot().Items) != 0 {
+		t.Fatalf("main transcript should not receive subagent setup: %+v", rt.Projector.Snapshot().Items)
+	}
+
+	client := dialRawHub(t, h)
+	mustRPC(t, client, "attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rt.SessionID()})
+	res := decodeSubagentInspect(t, mustRPC(t, client, "inspect", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: "child-setup-1"}))
+	if len(res.Window.Items) != 1 || res.Window.Items[0].Kind != transcript.KindSubagentSetup {
+		t.Fatalf("subagent_inspect items = %+v, want single KindSubagentSetup", res.Window.Items)
+	}
+	if res.Window.Items[0].SubagentSetup == nil || res.Window.Items[0].SubagentSetup.Prompt != "Inspect workspace" {
+		t.Fatalf("subagent_inspect setup = %+v", res.Window.Items[0].SubagentSetup)
 	}
 }

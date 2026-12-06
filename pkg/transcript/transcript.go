@@ -20,6 +20,7 @@ const (
 	KindReasoning      Kind = "reasoning"
 	KindToolInvocation Kind = "tool_invocation"
 	KindNotice         Kind = "notice"
+	KindSubagentSetup  Kind = "subagent_setup"
 )
 
 type State string
@@ -36,16 +37,32 @@ const (
 const SnapshotVersion = 1
 
 type Item struct {
-	ID           ItemID          `json:"id"`
-	TurnID       TurnID          `json:"turn_id"`
-	GenerationID GenerationID    `json:"generation_id,omitempty"`
-	Kind         Kind            `json:"kind"`
-	State        State           `json:"state"`
-	Stateful     bool            `json:"stateful,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	Model        string          `json:"model,omitempty"`
-	Provider     string          `json:"provider,omitempty"`
-	Tool         *ToolInvocation `json:"tool,omitempty"`
+	ID            ItemID             `json:"id"`
+	TurnID        TurnID             `json:"turn_id"`
+	GenerationID  GenerationID       `json:"generation_id,omitempty"`
+	Kind          Kind               `json:"kind"`
+	State         State              `json:"state"`
+	Stateful      bool               `json:"stateful,omitempty"`
+	Text          string             `json:"text,omitempty"`
+	Model         string             `json:"model,omitempty"`
+	Provider      string             `json:"provider,omitempty"`
+	Tool          *ToolInvocation    `json:"tool,omitempty"`
+	SubagentSetup *SubagentSetupInfo `json:"subagent_setup,omitempty"`
+}
+
+type SubagentSetupInfo struct {
+	ProfileName        string   `json:"profile_name,omitempty"`
+	ProfileDescription string   `json:"profile_description,omitempty"`
+	TaskDescription    string   `json:"task_description,omitempty"`
+	Prompt             string   `json:"prompt,omitempty"`
+	ProviderKey        string   `json:"provider_key,omitempty"`
+	ProviderName       string   `json:"provider_name,omitempty"`
+	ModelID            string   `json:"model_id,omitempty"`
+	ContextSize        int      `json:"context_size,omitempty"`
+	AllowedTools       []string `json:"allowed_tools,omitempty"`
+	Permissions        []string `json:"permissions,omitempty"`
+	Background         bool     `json:"background,omitempty"`
+	ExecutorID         string   `json:"executor_id,omitempty"`
 }
 
 type OutputStream string
@@ -193,6 +210,32 @@ func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text, model, p
 	}
 	return t.mutate(func() error {
 		t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider})
+		return nil
+	})
+}
+
+func (t *Transcript) AddSubagentSetup(itemID ItemID, turnID TurnID, setup SubagentSetupInfo) error {
+	return t.mutate(func() error {
+		if turnID == "" {
+			return errors.New("turn ID cannot be empty")
+		}
+		if itemID == "" {
+			return errors.New("item ID cannot be empty")
+		}
+		if _, exists := t.itemIndex[itemID]; exists {
+			return fmt.Errorf("item ID %q already exists", itemID)
+		}
+		if _, exists := t.turns[turnID]; !exists {
+			t.turns[turnID] = Turn{ID: turnID, State: StateSucceeded}
+		}
+		copied := cloneSubagentSetupInfo(&setup)
+		t.appendItem(Item{
+			ID:            itemID,
+			TurnID:        turnID,
+			Kind:          KindSubagentSetup,
+			State:         StateSucceeded,
+			SubagentSetup: copied,
+		})
 		return nil
 	})
 }
@@ -640,19 +683,23 @@ func (s Snapshot) Validate() error {
 		}
 		switch item.Kind {
 		case KindUserMessage:
-			if item.GenerationID != "" || item.Tool != nil || item.State != StateSucceeded {
+			if item.GenerationID != "" || item.Tool != nil || item.SubagentSetup != nil || item.State != StateSucceeded {
+				return fmt.Errorf("invalid %q item %q", item.Kind, item.ID)
+			}
+		case KindSubagentSetup:
+			if item.GenerationID != "" || item.Tool != nil || item.SubagentSetup == nil || item.State != StateSucceeded {
 				return fmt.Errorf("invalid %q item %q", item.Kind, item.ID)
 			}
 		case KindNotice:
-			if item.GenerationID != "" || item.Tool != nil || item.State == StateStreaming || (item.State == StateRunning && !item.Stateful) {
+			if item.GenerationID != "" || item.Tool != nil || item.SubagentSetup != nil || item.State == StateStreaming || (item.State == StateRunning && !item.Stateful) {
 				return fmt.Errorf("invalid notice item %q", item.ID)
 			}
 		case KindAssistantText, KindReasoning:
-			if item.GenerationID == "" || item.Tool != nil || item.State == StateRunning {
+			if item.GenerationID == "" || item.Tool != nil || item.SubagentSetup != nil || item.State == StateRunning {
 				return fmt.Errorf("invalid text item %q", item.ID)
 			}
 		case KindToolInvocation:
-			if item.GenerationID == "" || item.Tool == nil || item.Tool.CallID == "" || item.Tool.Name == "" || item.State == StateStreaming {
+			if item.GenerationID == "" || item.Tool == nil || item.SubagentSetup != nil || item.Tool.CallID == "" || item.Tool.Name == "" || item.State == StateStreaming {
 				return fmt.Errorf("invalid tool item %q", item.ID)
 			}
 			key := toolCallKey{turnID: item.TurnID, generationID: item.GenerationID, callID: item.Tool.CallID}
@@ -792,7 +839,24 @@ func cloneItem(item Item) Item {
 		}
 		item.Tool = &tool
 	}
+	if item.SubagentSetup != nil {
+		item.SubagentSetup = cloneSubagentSetupInfo(item.SubagentSetup)
+	}
 	return item
+}
+
+func cloneSubagentSetupInfo(info *SubagentSetupInfo) *SubagentSetupInfo {
+	if info == nil {
+		return nil
+	}
+	copied := *info
+	if len(info.AllowedTools) > 0 {
+		copied.AllowedTools = append([]string(nil), info.AllowedTools...)
+	}
+	if len(info.Permissions) > 0 {
+		copied.Permissions = append([]string(nil), info.Permissions...)
+	}
+	return &copied
 }
 
 func isTerminalState(state State) bool {

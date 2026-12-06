@@ -20,6 +20,37 @@ const subagentUnavailableReason = "subagent_unavailable"
 // matching agent.SubagentSnapshotLimit's oldest-first truncation.
 const maxSubagentProjectors = agent.SubagentSnapshotLimit
 
+func (rt *Runtime) ensureSubagentProjectorLocked(subagentID string) *projector.Projector {
+	if subagentID == "" {
+		return nil
+	}
+	if rt.subagentProjectors == nil {
+		rt.subagentProjectors = make(map[string]*projector.Projector)
+	}
+	target := rt.subagentProjectors[subagentID]
+	if target == nil {
+		if len(rt.subagentProjectors) >= maxSubagentProjectors && len(rt.subagentProjectorOrder) > 0 {
+			oldest := rt.subagentProjectorOrder[0]
+			rt.subagentProjectorOrder = rt.subagentProjectorOrder[1:]
+			delete(rt.subagentProjectors, oldest)
+		}
+		target = projector.New()
+		rt.subagentProjectors[subagentID] = target
+		rt.subagentProjectorOrder = append(rt.subagentProjectorOrder, subagentID)
+	}
+	return target
+}
+
+func (rt *Runtime) projectSubagentSetupLocked(subagentID string, setup *agent.SubagentSetup) {
+	if subagentID == "" || setup == nil {
+		return
+	}
+	target := rt.ensureSubagentProjectorLocked(subagentID)
+	if target != nil {
+		target.EnsureSubagentSetup(setup)
+	}
+}
+
 // projectSubagentEventLocked accumulates one stamped child event into the
 // transcript this runtime owns for that subagent id. Child events arrive on the
 // parent bus already stamped by subagentEventPublisher, and a child agent keeps
@@ -30,19 +61,9 @@ func (rt *Runtime) projectSubagentEventLocked(event *agent.Event) {
 	if event.Kind != "" && event.Kind != agent.EventKindTurn && event.Kind != agent.EventKindCommand {
 		return
 	}
-	if rt.subagentProjectors == nil {
-		rt.subagentProjectors = make(map[string]*projector.Projector)
-	}
-	target := rt.subagentProjectors[event.SubagentID]
+	target := rt.ensureSubagentProjectorLocked(event.SubagentID)
 	if target == nil {
-		if len(rt.subagentProjectors) >= maxSubagentProjectors && len(rt.subagentProjectorOrder) > 0 {
-			oldest := rt.subagentProjectorOrder[0]
-			rt.subagentProjectorOrder = rt.subagentProjectorOrder[1:]
-			delete(rt.subagentProjectors, oldest)
-		}
-		target = projector.New()
-		rt.subagentProjectors[event.SubagentID] = target
-		rt.subagentProjectorOrder = append(rt.subagentProjectorOrder, event.SubagentID)
+		return
 	}
 	if event.Kind == agent.EventKindCommand {
 		if event.Command == nil {

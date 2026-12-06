@@ -636,3 +636,63 @@ func TestRemoveNoticeDropsItemAndKeepsRestIndexed(t *testing.T) {
 		t.Fatalf("final items = %+v, want user, first, fourth", final.Items)
 	}
 }
+
+func TestTranscriptSubagentSetup(t *testing.T) {
+	model := New()
+	setup := SubagentSetupInfo{
+		ProfileName:        "researcher",
+		ProfileDescription: "Read-only explorer",
+		TaskDescription:    "Inspect hub",
+		Prompt:             "Summarize pkg/hub",
+		ProviderKey:        "openai",
+		ProviderName:       "OpenAI",
+		ModelID:            "gpt-5",
+		ContextSize:        128000,
+		AllowedTools:       []string{"glob", "grep", "read"},
+		Permissions:        []string{"allow read(pkg/**)"},
+		Background:         true,
+		ExecutorID:         "local",
+	}
+	if err := model.AddSubagentSetup("subagent-setup", "subagent-setup", setup); err != nil {
+		t.Fatalf("AddSubagentSetup: %v", err)
+	}
+	// Mutating original slices must not affect stored snapshot.
+	setup.AllowedTools[0] = "mutated"
+	setup.Permissions[0] = "mutated"
+
+	snap := model.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("Snapshot.Validate: %v", err)
+	}
+	if len(snap.Items) != 1 || snap.Items[0].Kind != KindSubagentSetup || snap.Items[0].SubagentSetup == nil {
+		t.Fatalf("items = %+v, want single KindSubagentSetup", snap.Items)
+	}
+	if snap.Items[0].SubagentSetup.AllowedTools[0] != "glob" || snap.Items[0].SubagentSetup.Permissions[0] != "allow read(pkg/**)" {
+		t.Fatalf("subagent setup slices not cloned: %+v", snap.Items[0].SubagentSetup)
+	}
+
+	// JSON round-trip and Restore.
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded Snapshot
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := Restore(decoded); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	// Validation rejects nil SubagentSetup or non-succeeded state.
+	invalid := cloneSnapshot(snap)
+	invalid.Items[0].SubagentSetup = nil
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("expected Validate error for nil SubagentSetup")
+	}
+	invalidState := cloneSnapshot(snap)
+	invalidState.Items[0].State = StateFailed
+	if err := invalidState.Validate(); err == nil {
+		t.Fatal("expected Validate error for non-succeeded KindSubagentSetup")
+	}
+}

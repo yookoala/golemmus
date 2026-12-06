@@ -302,7 +302,7 @@ func (m *OutputBoxCompModel) selectableItemIDs() []string {
 			}
 			continue
 		}
-		if block.Item.Kind == transcript.KindReasoning || block.Item.Kind == transcript.KindToolInvocation {
+		if block.Item.Kind == transcript.KindReasoning || block.Item.Kind == transcript.KindToolInvocation || block.Item.Kind == transcript.KindSubagentSetup {
 			selectable = append(selectable, string(block.Item.ID))
 		}
 	}
@@ -353,6 +353,11 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 			case 'k':
 				m.moveSelection(-1)
 				return *m, nil
+			case ' ':
+				if m.SelectedItemID != "" {
+					cmd := m.toggleSelectedItem()
+					return *m, cmd
+				}
 			}
 		}
 		switch key.Type {
@@ -365,6 +370,11 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 		case tea.KeyEnter:
 			cmd := m.toggleSelectedItem()
 			return *m, cmd
+		case tea.KeySpace:
+			if m.SelectedItemID != "" {
+				cmd := m.toggleSelectedItem()
+				return *m, cmd
+			}
 		}
 	}
 	var cmd tea.Cmd
@@ -446,6 +456,8 @@ func (m *OutputBoxCompModel) toggleSelectedItem() tea.Cmd {
 			} else {
 				m.CollapsedItems[m.SelectedItemID] = nextCollapsed
 			}
+		case transcript.KindSubagentSetup:
+			m.CollapsedItems[m.SelectedItemID] = !m.CollapsedItems[m.SelectedItemID]
 		case transcript.KindToolInvocation:
 			if item.Tool != nil && item.Tool.Name == "bash" {
 				jobID := item.Tool.BashJobID

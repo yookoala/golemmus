@@ -57,6 +57,7 @@ type transcriptRenderCacheKey struct {
 	error            string
 	bashState        string
 	bashBackground   bool
+	subagentSetup    string
 	width            int
 	selected         bool
 	highlighted      bool
@@ -283,6 +284,8 @@ func transcriptItemVisible(item transcript.Item) bool {
 		return item.Tool != nil
 	case transcript.KindNotice:
 		return strings.TrimSpace(safeTranscriptText(item.Text)) != ""
+	case transcript.KindSubagentSetup:
+		return item.SubagentSetup != nil
 	default:
 		return false
 	}
@@ -370,6 +373,9 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, high
 		if item.State == transcript.StateRunning || (bashStatus != nil && bashStatus.State == "running") {
 			key.runner = runner
 		}
+	}
+	if item.SubagentSetup != nil {
+		key.subagentSetup = subagentSetupCacheKey(item.SubagentSetup)
 	}
 	return key
 }
@@ -477,9 +483,153 @@ func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool
 			return renderStatefulNotice(text, item.State, runner), true
 		}
 		return renderPlainNotice(text, item.State), true
+	case transcript.KindSubagentSetup:
+		if item.SubagentSetup == nil {
+			return "", false
+		}
+		return renderSubagentSetupItem(item.SubagentSetup, collapsed), true
 	default:
 		return "", false
 	}
+}
+
+func subagentSetupCacheKey(info *transcript.SubagentSetupInfo) string {
+	if info == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%t\x00%s",
+		info.ProfileName,
+		info.ProfileDescription,
+		info.TaskDescription,
+		info.Prompt,
+		info.ProviderKey,
+		info.ProviderName,
+		info.ModelID,
+		info.ContextSize,
+		strings.Join(info.AllowedTools, ","),
+		strings.Join(info.Permissions, ","),
+		info.Background,
+		info.ExecutorID,
+	)
+}
+
+func formatContextSize(tokens int) string {
+	if tokens <= 0 {
+		return ""
+	}
+	if tokens >= 1000000 && tokens%1000000 == 0 {
+		return fmt.Sprintf("%dM", tokens/1000000)
+	}
+	if tokens >= 1000 && tokens%1000 == 0 {
+		return fmt.Sprintf("%dk", tokens/1000)
+	}
+	if tokens >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(tokens)/1000.0)
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool) string {
+	if info == nil {
+		return ""
+	}
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#38BDF8"))
+	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	valueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+
+	name := strings.TrimSpace(safeTranscriptText(info.ProfileName))
+	if name == "" {
+		name = "subagent"
+	}
+	provider := strings.TrimSpace(safeTranscriptText(info.ProviderName))
+	if provider == "" {
+		provider = strings.TrimSpace(safeTranscriptText(info.ProviderKey))
+	}
+	modelID := strings.TrimSpace(safeTranscriptText(info.ModelID))
+
+	if collapsed {
+		parts := []string{"▸ Subagent Setup", name}
+		if modelID != "" {
+			if provider != "" {
+				parts = append(parts, fmt.Sprintf("%s (%s)", modelID, provider))
+			} else {
+				parts = append(parts, modelID)
+			}
+		} else if provider != "" {
+			parts = append(parts, provider)
+		}
+		if len(info.AllowedTools) > 0 {
+			parts = append(parts, fmt.Sprintf("%d tools", len(info.AllowedTools)))
+		}
+		return headerStyle.Render(strings.Join(parts, " · "))
+	}
+
+	lines := []string{headerStyle.Render("▾ Subagent Setup")}
+
+	profileDesc := strings.TrimSpace(safeTranscriptText(info.ProfileDescription))
+	if profileDesc != "" {
+		lines = append(lines, labelStyle.Render("Profile: ")+valueStyle.Render(name+" — "+profileDesc))
+	} else {
+		lines = append(lines, labelStyle.Render("Profile: ")+valueStyle.Render(name))
+	}
+	if taskDesc := strings.TrimSpace(safeTranscriptText(info.TaskDescription)); taskDesc != "" {
+		lines = append(lines, labelStyle.Render("Task: ")+valueStyle.Render(taskDesc))
+	}
+
+	var modelParts []string
+	if modelID != "" {
+		modelParts = append(modelParts, modelID)
+	}
+	if provider != "" {
+		modelParts = append(modelParts, provider)
+	}
+	if ctxLabel := formatContextSize(info.ContextSize); ctxLabel != "" {
+		modelParts = append(modelParts, ctxLabel+" ctx")
+	}
+	if len(modelParts) > 0 {
+		lines = append(lines, labelStyle.Render("Model: ")+valueStyle.Render(strings.Join(modelParts, " · ")))
+	}
+
+	mode := "foreground"
+	if info.Background {
+		mode = "background"
+	}
+	modeValue := mode
+	if execID := strings.TrimSpace(safeTranscriptText(info.ExecutorID)); execID != "" {
+		modeValue += " · Executor: " + execID
+	}
+	lines = append(lines, labelStyle.Render("Mode: ")+valueStyle.Render(modeValue))
+
+	if len(info.AllowedTools) > 0 {
+		tools := make([]string, 0, len(info.AllowedTools))
+		for _, t := range info.AllowedTools {
+			if cleaned := strings.TrimSpace(safeTranscriptText(t)); cleaned != "" {
+				tools = append(tools, cleaned)
+			}
+		}
+		if len(tools) > 0 {
+			lines = append(lines, labelStyle.Render(fmt.Sprintf("Tools (%d): ", len(tools)))+valueStyle.Render(strings.Join(tools, ", ")))
+		}
+	}
+
+	if len(info.Permissions) > 0 {
+		perms := make([]string, 0, len(info.Permissions))
+		for _, p := range info.Permissions {
+			if cleaned := strings.TrimSpace(safeTranscriptText(p)); cleaned != "" {
+				perms = append(perms, cleaned)
+			}
+		}
+		if len(perms) > 0 {
+			lines = append(lines, labelStyle.Render("Permissions: ")+valueStyle.Render(strings.Join(perms, ", ")))
+		}
+	}
+
+	if prompt := strings.TrimSpace(safeTranscriptText(info.Prompt)); prompt != "" {
+		lines = append(lines, labelStyle.Render("Prompt:"))
+		lines = append(lines, valueStyle.Render(prompt))
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus) string {
@@ -544,6 +694,8 @@ func transcriptEdgeWithBash(item transcript.Item, selected bool, bashStatus *Bas
 	switch item.Kind {
 	case transcript.KindReasoning:
 		color = inputBackground
+	case transcript.KindSubagentSetup:
+		color = "#0284C7"
 	case transcript.KindToolInvocation:
 		switch item.State {
 		case transcript.StateRunning:
