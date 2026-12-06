@@ -1024,3 +1024,163 @@ func TestListConversationSessionDirectories(t *testing.T) {
 		t.Fatalf("empty database directories = %#v, want empty", empty)
 	}
 }
+
+func TestImportConversationSessionPoliciesAndValidation(t *testing.T) {
+	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	canonicalA, err := CanonicalDirectory(dirA)
+	if err != nil {
+		t.Fatalf("canonicalize dirA: %v", err)
+	}
+	canonicalB, err := CanonicalDirectory(dirB)
+	if err != nil {
+		t.Fatalf("canonicalize dirB: %v", err)
+	}
+
+	createdAt := time.Date(2025, 11, 1, 10, 0, 0, 0, time.UTC)
+	updatedAt := time.Date(2025, 11, 2, 12, 30, 0, 0, time.UTC)
+	futureLease := time.Now().Add(time.Hour)
+
+	baseRow := ConversationSession{
+		ID:             "550e8400-e29b-41d4-a716-446655440001",
+		Directory:      dirA,
+		CreatedAt:      createdAt,
+		UpdatedAt:      updatedAt,
+		Version:        ConversationSessionVersion,
+		History:        []byte(`{"version":1}`),
+		Transcript:     []byte(`{"version":1}`),
+		Checkpoints:    []byte(`{"version":1}`),
+		Preview:        "first prompt",
+		Title:          "initial title",
+		LeaseToken:     "stale-lease",
+		LeaseExpiresAt: &futureLease,
+	}
+
+	// 1. Fresh insert preserves timestamps and clears lease fields.
+	got, outcome, err := database.ImportConversationSession(baseRow, ImportConflictNewID)
+	if err != nil {
+		t.Fatalf("import created: %v", err)
+	}
+	if outcome != ImportOutcomeCreated {
+		t.Fatalf("outcome = %q, want %q", outcome, ImportOutcomeCreated)
+	}
+	if got.ID != baseRow.ID || got.Directory != canonicalA {
+		t.Fatalf("imported row = %+v, want id=%q dir=%q", got, baseRow.ID, canonicalA)
+	}
+	if got.LeaseToken != "" || got.LeaseExpiresAt != nil {
+		t.Fatalf("expected cleared lease fields, got token=%q expires=%v", got.LeaseToken, got.LeaseExpiresAt)
+	}
+	stored, err := database.GetConversationSession(baseRow.ID, "")
+	if err != nil {
+		t.Fatalf("get stored session: %v", err)
+	}
+	if !stored.CreatedAt.UTC().Equal(createdAt) || !stored.UpdatedAt.UTC().Equal(updatedAt) {
+		t.Fatalf("timestamps = (%v, %v), want (%v, %v)", stored.CreatedAt.UTC(), stored.UpdatedAt.UTC(), createdAt, updatedAt)
+	}
+
+	// 2. Skip returns existing row without modifying it.
+	modifiedRow := baseRow
+	modifiedRow.Directory = dirB
+	modifiedRow.Title = "modified title"
+	modifiedRow.UpdatedAt = updatedAt.Add(2 * time.Hour)
+	gotSkip, outcome, err := database.ImportConversationSession(modifiedRow, ImportConflictSkip)
+	if err != nil {
+		t.Fatalf("import skip: %v", err)
+	}
+	if outcome != ImportOutcomeSkipped {
+		t.Fatalf("outcome = %q, want %q", outcome, ImportOutcomeSkipped)
+	}
+	if gotSkip.Title != "initial title" || gotSkip.Directory != canonicalA {
+		t.Fatalf("skip returned %+v, want original row", gotSkip)
+	}
+
+	// 3. New-ID mints a fresh UUID and preserves timestamps.
+	gotNew, outcome, err := database.ImportConversationSession(modifiedRow, ImportConflictNewID)
+	if err != nil {
+		t.Fatalf("import new-id: %v", err)
+	}
+	if outcome != ImportOutcomeCreatedNew {
+		t.Fatalf("outcome = %q, want %q", outcome, ImportOutcomeCreatedNew)
+	}
+	if gotNew.ID == "" || gotNew.ID == baseRow.ID {
+		t.Fatalf("new-id returned %q, want distinct non-empty ID", gotNew.ID)
+	}
+	storedNew, err := database.GetConversationSession(gotNew.ID, "")
+	if err != nil {
+		t.Fatalf("get new-id session: %v", err)
+	}
+	if storedNew.Directory != canonicalB || storedNew.Title != "modified title" || !storedNew.UpdatedAt.UTC().Equal(modifiedRow.UpdatedAt) {
+		t.Fatalf("new-id stored row = %+v", storedNew)
+	}
+
+	// 4. Overwrite on unleased row updates all columns and preserves UpdatedAt.
+	overwriteRow := baseRow
+	overwriteRow.Directory = dirB
+	overwriteRow.Title = "overwritten title"
+	overwriteRow.Preview = "overwritten preview"
+	overwriteRow.CreatedAt = createdAt.Add(-time.Hour)
+	overwriteRow.UpdatedAt = updatedAt.Add(-30 * time.Minute)
+	gotOver, outcome, err := database.ImportConversationSession(overwriteRow, ImportConflictOverwrite)
+	if err != nil {
+		t.Fatalf("import overwrite: %v", err)
+	}
+	if outcome != ImportOutcomeOverwritten {
+		t.Fatalf("outcome = %q, want %q", outcome, ImportOutcomeOverwritten)
+	}
+	if gotOver.ID != baseRow.ID || gotOver.Directory != canonicalB {
+		t.Fatalf("overwrite returned %+v", gotOver)
+	}
+	storedOver, err := database.GetConversationSession(baseRow.ID, "")
+	if err != nil {
+		t.Fatalf("get overwritten session: %v", err)
+	}
+	if storedOver.Title != "overwritten title" || storedOver.Preview != "overwritten preview" || storedOver.Directory != canonicalB {
+		t.Fatalf("overwritten stored row = %+v", storedOver)
+	}
+	if !storedOver.CreatedAt.UTC().Equal(overwriteRow.CreatedAt) || !storedOver.UpdatedAt.UTC().Equal(overwriteRow.UpdatedAt) {
+		t.Fatalf("overwritten timestamps = (%v, %v), want (%v, %v)", storedOver.CreatedAt.UTC(), storedOver.UpdatedAt.UTC(), overwriteRow.CreatedAt, overwriteRow.UpdatedAt)
+	}
+
+	// 5. Overwrite on actively leased row fails with ErrSessionLeased.
+	if _, err := database.LeaseConversationSession(baseRow.ID, "", "active-lease", time.Minute); err != nil {
+		t.Fatalf("lease session: %v", err)
+	}
+	overwriteRow.Title = "should not apply"
+	if _, _, err := database.ImportConversationSession(overwriteRow, ImportConflictOverwrite); !errors.Is(err, ErrSessionLeased) {
+		t.Fatalf("overwrite leased err = %v, want ErrSessionLeased", err)
+	}
+	stillStored, err := database.GetConversationSession(baseRow.ID, "")
+	if err != nil {
+		t.Fatalf("get leased session: %v", err)
+	}
+	if stillStored.Title != "overwritten title" {
+		t.Fatalf("leased row was mutated: title = %q", stillStored.Title)
+	}
+
+	// 6. Validation errors.
+	badVersion := baseRow
+	badVersion.Version = 99
+	if _, _, err := database.ImportConversationSession(badVersion, ImportConflictNewID); err == nil {
+		t.Fatalf("expected error for unsupported version")
+	}
+
+	badSnapshot := baseRow
+	badSnapshot.Transcript = nil
+	if _, _, err := database.ImportConversationSession(badSnapshot, ImportConflictNewID); err == nil {
+		t.Fatalf("expected error for empty transcript")
+	}
+
+	badDir := baseRow
+	badDir.Directory = filepath.Join(t.TempDir(), "does-not-exist")
+	if _, _, err := database.ImportConversationSession(badDir, ImportConflictNewID); err == nil {
+		t.Fatalf("expected error for nonexistent directory")
+	}
+
+	if _, _, err := database.ImportConversationSession(baseRow, ImportConflictPolicy("invalid")); err == nil {
+		t.Fatalf("expected error for invalid conflict policy")
+	}
+}
