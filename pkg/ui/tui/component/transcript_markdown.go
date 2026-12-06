@@ -159,8 +159,10 @@ func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Sty
 }
 
 // ExtractMarkdownTable parses markdown text and returns the tableIndex-th GFM
-// table, skipping fenced code blocks.
+// table, skipping fenced code blocks. Input is sanitized via safeTranscriptText
+// so table indexing and cell content match transcript rendering.
 func ExtractMarkdownTable(text string, tableIndex int) (MarkdownTable, bool) {
+	text = safeTranscriptText(text)
 	if tableIndex < 0 || text == "" {
 		return MarkdownTable{}, false
 	}
@@ -196,6 +198,7 @@ func ExtractMarkdownTable(text string, tableIndex int) (MarkdownTable, bool) {
 // CountMarkdownTables returns the number of GFM pipe tables in text (outside
 // fenced code blocks).
 func CountMarkdownTables(text string) int {
+	text = safeTranscriptText(text)
 	if text == "" {
 		return 0
 	}
