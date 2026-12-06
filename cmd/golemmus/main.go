@@ -338,7 +338,7 @@ func newSessionCommand() *cobra.Command {
 	list.Flags().StringVar(&listDirectory, "directory", "", "Restrict listing to this directory")
 	list.Flags().BoolVar(&listAll, "all", false, "List sessions from every directory")
 	session := &cobra.Command{Use: "session", Short: "Manage conversation sessions", Args: cobra.NoArgs}
-	session.AddCommand(prune, migrate, list)
+	session.AddCommand(prune, migrate, list, newSessionExportCommand(), newSessionImportCommand())
 	return session
 }
 
