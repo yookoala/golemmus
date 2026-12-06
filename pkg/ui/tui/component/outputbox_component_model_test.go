@@ -875,30 +875,30 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 		t.Fatalf("step 3 SelectedItemID = %q, want %q", model.SelectedItemID, aTableID)
 	}
 
-	// 2. Pressing Enter on focused assistant table emits OpenTableModalMsg.
+	// 2. Pressing Enter on focused assistant table toggles inline table selection (no popup).
 	var cmd tea.Cmd
+	model.SelectedItemID = ""
+	model.FocusItem(aTableID)
 	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if cmd == nil {
-		t.Fatal("expected OpenTableModalMsg cmd on Enter")
+	if cmd != nil {
+		t.Fatalf("expected inline table selection (no modal cmd), got %T", cmd())
 	}
-	msg, ok := cmd().(OpenTableModalMsg)
-	if !ok || msg.ItemID != "text-1" || msg.TableIndex != 0 || msg.Reasoning {
-		t.Fatalf("Enter emitted %#v, want OpenTableModalMsg{ItemID:text-1, TableIndex:0, Reasoning:false}", msg)
+	if model.SelectedItemID != aTableID {
+		t.Fatalf("Enter did not select table %q, got %q", aTableID, model.SelectedItemID)
+	}
+	if !strings.Contains(ansi.Strip(model.Content), "[◀]") || !strings.Contains(ansi.Strip(model.Content), "[▶]") {
+		t.Fatalf("selected inline table missing pan controls:\n%s", ansi.Strip(model.Content))
 	}
 
-	// 3. Clicking a row inside the reasoning table targets the table (narrowest span), not reason-1.
+	// 3. Clicking a row inside the reasoning table selects the table inline (no popup).
 	rTableSpan := model.ItemRows[rTableID]
 	model.Viewport.SetYOffset(0)
 	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
+	if cmd != nil {
+		t.Fatalf("expected inline table selection without modal cmd, got %T", cmd())
+	}
 	if model.SelectedItemID != rTableID {
 		t.Fatalf("click on reasoning table selected %q, want %q", model.SelectedItemID, rTableID)
-	}
-	if cmd == nil {
-		t.Fatal("click on reasoning table should emit OpenTableModalMsg")
-	}
-	rMsg, ok := cmd().(OpenTableModalMsg)
-	if !ok || rMsg.ItemID != "reason-1" || rMsg.TableIndex != 0 || !rMsg.Reasoning {
-		t.Fatalf("click emitted %#v, want OpenTableModalMsg{ItemID:reason-1, TableIndex:0, Reasoning:true}", rMsg)
 	}
 
 	// 4. Clicking expanded reasoning title row collapses it and hides nested table.

@@ -242,6 +242,22 @@ func (g *GlobalState) visibleBackgroundBashJobs() []*BashJobViewState {
 	return jobs
 }
 
+func (g *GlobalState) bashLiveDataMap(canTerminate bool) map[string]component.BashModalData {
+	if len(g.BashJobs) == 0 {
+		return nil
+	}
+	out := make(map[string]component.BashModalData, len(g.BashJobs))
+	for _, job := range g.BashJobs {
+		if job == nil || job.CallID == "" {
+			continue
+		}
+		if data := g.bashModalDataFor(job.JobID, job.CallID, canTerminate); data != nil {
+			out[job.CallID] = *data
+		}
+	}
+	return out
+}
+
 func (g *GlobalState) bashModalDataFor(jobID, callID string, canTerminate bool) *component.BashModalData {
 	var job *BashJobViewState
 	if jobID != "" && g.BashJobs != nil {

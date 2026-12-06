@@ -436,6 +436,7 @@ func (m *BasicStateModel) applyBashJobsSeed(msg bashJobsSeedMsg) (BasicStateMode
 		})
 	}
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 	m.updateTurnStatus(time.Now())
 	return *m, m.ensureActivityTick()
 }

@@ -74,9 +74,15 @@ func markdownToANSI(text string, wrapWidth int, baseStyle lipgloss.Style) string
 // is wrapped to wrapWidth and sealed so returned table RowSpans match the final
 // wrapped line indices exactly.
 func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, selectedTableIndex int, preWrap bool) (string, []MarkdownTableSpan) {
+	rendered, spans, _ := renderMarkdownWithTablesAndState(text, wrapWidth, baseStyle, reasoning, "", selectedTableIndex, nil, preWrap)
+	return rendered, spans
+}
+
+func renderMarkdownWithTablesAndState(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, itemID string, selectedTableIndex int, tableStates map[string]*InlineTableState, preWrap bool) (string, []MarkdownTableSpan, []MouseHitRegion) {
 	lines := strings.Split(text, "\n")
 	output := make([]string, 0, len(lines))
 	var tableSpans []MarkdownTableSpan
+	var hitRegions []MouseHitRegion
 	tableIndex := 0
 
 	appendWrapped := func(line string) {
@@ -122,13 +128,37 @@ func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Sty
 		}
 		if table, consumed, ok := parseMarkdownTableAt(lines, index); ok {
 			startRow := len(output)
-			tableRows := RenderMarkdownTableLines(table, baseStyle, reasoning, tableIndex == selectedTableIndex, wrapWidth)
+			tableID := TableSubwidgetID(itemID, tableIndex)
+			var st *InlineTableState
+			if tableStates != nil && itemID != "" {
+				st = tableStates[tableID]
+			}
+			scrollX, scrollY := 0, 0
+			if st != nil {
+				scrollX, scrollY = st.ScrollX, st.ScrollY
+			}
+			tableRows, tableHits, maxX, maxY := RenderMarkdownTableLinesWithPan(table, baseStyle, reasoning, tableIndex == selectedTableIndex, wrapWidth, scrollX, scrollY)
+			if st != nil {
+				st.MaxScrollX = maxX
+				st.MaxScrollY = maxY
+				if st.ScrollX > maxX {
+					st.ScrollX = maxX
+				}
+				if st.ScrollY > maxY {
+					st.ScrollY = maxY
+				}
+			}
 			for _, row := range tableRows {
 				if preWrap {
 					output = append(output, sealANSILines(row))
 				} else {
 					output = append(output, row)
 				}
+			}
+			for _, h := range tableHits {
+				h.Row += startRow
+				h.ItemID = tableID
+				hitRegions = append(hitRegions, h)
 			}
 			endRow := len(output)
 			tableSpans = append(tableSpans, MarkdownTableSpan{
@@ -155,7 +185,7 @@ func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Sty
 		}
 		appendWrapped(markdownInlineLine(line, baseStyle))
 	}
-	return strings.Join(output, "\n"), tableSpans
+	return strings.Join(output, "\n"), tableSpans, hitRegions
 }
 
 // ExtractMarkdownTable parses markdown text and returns the tableIndex-th GFM
@@ -421,9 +451,16 @@ func parseTableDelimiterRow(line string) ([]TableAlignment, bool) {
 // always <= wrapWidth. When wrapWidth <= 0, the full unclipped table is
 // returned (used by TableModalModel).
 func RenderMarkdownTableLines(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, selected bool, wrapWidth int) []string {
+	lines, _, _, _ := RenderMarkdownTableLinesWithPan(table, baseStyle, reasoning, selected, wrapWidth, 0, 0)
+	return lines
+}
+
+// RenderMarkdownTableLinesWithPan renders a MarkdownTable with optional 2D
+// inline panning and clickable pan controls when selected.
+func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, selected bool, wrapWidth int, scrollX, scrollY int) ([]string, []MouseHitRegion, int, int) {
 	colCount := len(table.Headers)
 	if colCount == 0 {
-		return nil
+		return nil, nil, 0, 0
 	}
 	headerStyle := lipgloss.NewStyle().Bold(true)
 	if reasoning {
@@ -521,58 +558,161 @@ func RenderMarkdownTableLines(table MarkdownTable, baseStyle lipgloss.Style, rea
 		return b.String()
 	}
 
-	lines := make([]string, 0, len(renderedRows)+5)
+	maxScrollY := 0
+	visibleRows := renderedRows
+	if wrapWidth > 0 && len(renderedRows) > inlineTableMaxRows {
+		maxScrollY = len(renderedRows) - inlineTableMaxRows
+		scrollY = min(max(0, scrollY), maxScrollY)
+		visibleRows = renderedRows[scrollY : scrollY+inlineTableMaxRows]
+	} else {
+		scrollY = 0
+	}
+
+	lines := make([]string, 0, len(visibleRows)+5)
 	lines = append(lines, buildRule(tl, tm, tr))
 	lines = append(lines, buildDataRow(renderedHeaders))
 	lines = append(lines, buildRule(ml, mm, mr))
-	for _, row := range renderedRows {
+	for _, row := range visibleRows {
 		lines = append(lines, buildDataRow(row))
 	}
 	lines = append(lines, buildRule(bl, bm, br))
 
+	maxScrollX := 0
+	var hits []MouseHitRegion
 	if wrapWidth > 0 {
 		naturalWidth := 1
 		for _, w := range colWidths {
 			naturalWidth += w + 3
 		}
 		if naturalWidth > wrapWidth {
+			maxScrollX = naturalWidth - wrapWidth
+			scrollX = min(max(0, scrollX), maxScrollX)
 			cueGlyph := "…"
 			if ascii {
 				cueGlyph = ">"
 			}
+			leftCueGlyph := "…"
+			if ascii {
+				leftCueGlyph = "<"
+			}
 			cue := cueGlyph
+			leftCue := leftCueGlyph
 			if !ascii {
 				cueColor := transcriptTableClipCueUnselected
 				if selected {
 					cueColor = transcriptTableClipCueSelected
 				}
-				cue = lipgloss.NewStyle().Foreground(lipgloss.Color(cueColor)).Render(cueGlyph)
+				cueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(cueColor))
+				cue = cueStyle.Render(cueGlyph)
+				leftCue = cueStyle.Render(leftCueGlyph)
 			}
+			hasLeft := scrollX > 0
+			hasRight := scrollX < maxScrollX
 			for i, row := range lines {
 				if wrapWidth == 1 {
 					lines[i] = cue
 					continue
 				}
-				cut := ansi.Truncate(row, wrapWidth-1, "")
-				pad := max(0, (wrapWidth-1)-ansi.StringWidth(cut))
-				lines[i] = cut + strings.Repeat(" ", pad) + cue
+				if wrapWidth == 2 && hasLeft && hasRight {
+					lines[i] = leftCue + cue
+					continue
+				}
+				innerW := wrapWidth
+				prefix := ""
+				suffix := ""
+				if hasLeft {
+					innerW--
+					prefix = leftCue
+				}
+				if hasRight {
+					innerW--
+					suffix = cue
+				}
+				cut := ansi.Cut(row, scrollX, scrollX+innerW)
+				pad := max(0, innerW-ansi.StringWidth(cut))
+				lines[i] = prefix + cut + strings.Repeat(" ", pad) + suffix
 			}
+		} else {
+			scrollX = 0
 		}
 		if selected {
-			hintText := "↳ Enter / click again to open table viewer"
-			if ascii {
-				hintText = "> Enter / click again to open table viewer"
+			ctrlRow := len(lines)
+			ctrlLine, ctrlHits := renderInlineTableControls(wrapWidth, scrollX, scrollY, maxScrollX, maxScrollY, ascii)
+			for i := range ctrlHits {
+				ctrlHits[i].Row = ctrlRow
 			}
-			hintText = ansi.Truncate(hintText, wrapWidth, "")
-			if ascii {
-				lines = append(lines, hintText)
-			} else {
-				lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptTableSelectedBorderColor)).Render(hintText))
-			}
+			lines = append(lines, ctrlLine)
+			hits = append(hits, ctrlHits...)
 		}
 	}
 
-	return lines
+	return lines, hits, maxScrollX, maxScrollY
+}
+
+func renderInlineTableControls(wrapWidth, scrollX, scrollY, maxScrollX, maxScrollY int, ascii bool) (string, []MouseHitRegion) {
+	chipStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptTableSelectedBorderColor))
+	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	chips := []struct {
+		label  string
+		action string
+	}{
+		{label: "[◀]", action: "table_left"},
+		{label: "[▶]", action: "table_right"},
+		{label: "[▲]", action: "table_up"},
+		{label: "[▼]", action: "table_down"},
+	}
+	if ascii {
+		chips[0].label = "[<]"
+		chips[1].label = "[>]"
+		chips[2].label = "[^]"
+		chips[3].label = "[v]"
+	}
+	var b strings.Builder
+	var hits []MouseHitRegion
+	col := 0
+	for i, c := range chips {
+		w := ansi.StringWidth(c.label)
+		sep := 0
+		if i > 0 {
+			sep = 1
+		}
+		if col+sep+w > wrapWidth {
+			break
+		}
+		if sep > 0 {
+			b.WriteByte(' ')
+			col++
+		}
+		startX := col
+		if ascii {
+			b.WriteString(c.label)
+		} else {
+			b.WriteString(chipStyle.Render(c.label))
+		}
+		col += w
+		hits = append(hits, MouseHitRegion{
+			StartX: startX,
+			EndX:   col,
+			Action: c.action,
+		})
+	}
+	var statusParts []string
+	if maxScrollX > 0 {
+		statusParts = append(statusParts, fmt.Sprintf("col %d/%d", scrollX, maxScrollX))
+	}
+	if maxScrollY > 0 {
+		statusParts = append(statusParts, fmt.Sprintf("row %d/%d", scrollY, maxScrollY))
+	}
+	if len(statusParts) > 0 && col+2 < wrapWidth {
+		info := " " + strings.Join(statusParts, " · ")
+		info = truncateSingleLine(info, wrapWidth-col)
+		if ascii {
+			b.WriteString(info)
+		} else {
+			b.WriteString(dimStyle.Render(info))
+		}
+	}
+	return b.String(), hits
 }
 
 func isMarkdownFence(line string) bool {

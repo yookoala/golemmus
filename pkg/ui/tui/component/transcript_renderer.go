@@ -62,6 +62,7 @@ type transcriptGroupRenderCacheEntry struct {
 	headerRows int
 	isExpanded bool
 	childSpans []groupChildSpan
+	hitRegions []MouseHitRegion
 }
 
 type groupChildSpan struct {
@@ -97,6 +98,8 @@ type transcriptRenderCacheKey struct {
 	expanded            bool
 	collapsed           bool
 	streamingSpinner    bool
+	inlineBashKey       string
+	inlineTableKey      string
 }
 
 type transcriptRenderCacheEntry struct {
@@ -112,6 +115,7 @@ type transcriptRenderCacheEntry struct {
 	useStreamSpin   bool
 	spinnerText     string
 	tableSpans      []MarkdownTableSpan
+	hitRegions      []MouseHitRegion
 }
 
 type transcriptRenderOptions struct {
@@ -121,6 +125,10 @@ type transcriptRenderOptions struct {
 	showStreamingSpinner bool
 	groupTools           bool
 	bashStates           map[string]BashWidgetStatus
+	liveBashData         map[string]BashModalData
+	inlineBash           map[string]*InlineBashState
+	inlineTables         map[string]*InlineTableState
+	canTerminateBash     bool
 	now                  time.Time
 	focusedRow           int
 	showFocus            bool
@@ -178,7 +186,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	}
 	for _, block := range blocks {
 		if block.Group != nil {
-			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner, opts.bashStates)
+			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner, opts)
 			currExpanded := entry.isExpanded || entry.rowCount > 1
 			if visibleItemCount > 0 {
 				if prevExpanded || currExpanded {
@@ -199,6 +207,16 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				focusedLocal = opts.focusedRow - start
 			}
 			content.WriteString(applyBlockGutter(entry.lines, width, widgetColorTool, true, false, "", focusedLocal))
+			gutterOffset := 0
+			if width >= 3 {
+				gutterOffset = 2
+			}
+			for _, h := range entry.hitRegions {
+				h.Row += start
+				h.StartX += gutterOffset
+				h.EndX += gutterOffset
+				hitRegions = append(hitRegions, h)
+			}
 			for i := 0; i < entry.rowCount; i++ {
 				owner := block.Group.ID
 				for _, child := range entry.childSpans {
@@ -231,7 +249,24 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
 		highlighted := opts.highlightItemID != "" && string(item.ID) == opts.highlightItemID
 		bashStatus := effectiveBashStatus(item, opts.bashStates)
+		var liveBash *BashModalData
+		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" && opts.liveBashData != nil {
+			if data, ok := opts.liveBashData[item.Tool.CallID]; ok {
+				copyData := data
+				liveBash = &copyData
+			}
+		}
+		var bashState *InlineBashState
+		if opts.inlineBash != nil {
+			bashState = opts.inlineBash[itemID]
+		}
 		key := transcriptRenderCacheKeyFor(item, width, selected, selectedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus, now)
+		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" && expanded {
+			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
+		}
+		if item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning {
+			key.inlineTableKey = inlineTableCacheFragment(itemID, opts.inlineTables)
+		}
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
@@ -247,6 +282,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				wrapWidth := max(1, width-gutterWidth)
 				var lines []string
 				var tableSpans []MarkdownTableSpan
+				var itemHits []MouseHitRegion
 				isUserSurface := false
 				userAccentWidth := 0
 				isExpanded := false
@@ -273,9 +309,10 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						lines = []string{truncateSingleLine(firstNonEmptyLine(text), wrapWidth)}
 						isExpanded = false
 					} else {
-						wrapped, spans := renderMarkdownWithTables(text, wrapWidth, lipgloss.NewStyle(), false, selectedTableIndex, true)
+						wrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, lipgloss.NewStyle(), false, itemID, selectedTableIndex, opts.inlineTables, true)
 						lines = strings.Split(wrapped, "\n")
 						tableSpans = spans
+						itemHits = hits
 						isExpanded = true
 					}
 					if streamingSpinner {
@@ -293,13 +330,17 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					} else {
 						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 						prefixWrapped := sealANSILines(ansi.Wrap(title, wrapWidth, " "))
-						bodyWrapped, spans := renderMarkdownWithTables(text, wrapWidth, baseStyle, true, selectedTableIndex, true)
+						bodyWrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, baseStyle, true, itemID, selectedTableIndex, opts.inlineTables, true)
 						prefixRows := strings.Count(prefixWrapped, "\n") + 1
 						for i := range spans {
 							spans[i].Span.Start += prefixRows + 1
 							spans[i].Span.End += prefixRows + 1
 						}
+						for i := range hits {
+							hits[i].Row += prefixRows + 1
+						}
 						tableSpans = spans
+						itemHits = hits
 						lines = strings.Split(prefixWrapped+"\n\n"+bodyWrapped, "\n")
 						isExpanded = true
 					}
@@ -307,6 +348,9 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					if !expanded {
 						lines = []string{truncateSingleLine(text, wrapWidth)}
 						isExpanded = false
+					} else if item.Tool != nil && item.Tool.Name == "bash" {
+						lines, itemHits = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth, selected)
+						isExpanded = true
 					} else {
 						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 						lines = strings.Split(wrapped, "\n")
@@ -349,6 +393,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					useStreamSpin:   useStreamSpin,
 					spinnerText:     spinnerText,
 					tableSpans:      tableSpans,
+					hitRegions:      itemHits,
 				}
 			} else {
 				entry = transcriptRenderCacheEntry{key: key}
@@ -386,6 +431,16 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			content.WriteString(applyUserMessageGutter(entry.lines, entry.userAccentWidth, entry.edgeColor, focusedLocal))
 		} else {
 			content.WriteString(applyBlockGutter(entry.lines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal))
+		}
+		gutterOffset := 0
+		if width >= 3 {
+			gutterOffset = 2
+		}
+		for _, h := range entry.hitRegions {
+			h.Row += start
+			h.StartX += gutterOffset
+			h.EndX += gutterOffset
+			hitRegions = append(hitRegions, h)
 		}
 		for i := 0; i < entry.rowCount; i++ {
 			owner := itemID

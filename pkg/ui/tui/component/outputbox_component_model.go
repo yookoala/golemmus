@@ -54,6 +54,10 @@ type OutputBoxCompModel struct {
 	ReasoningCollapsed bool
 	LiveStatus         string
 	BashStates         map[string]BashWidgetStatus
+	BashLiveData       map[string]BashModalData
+	CanTerminateBash   bool
+	InlineBash         map[string]*InlineBashState
+	InlineTables       map[string]*InlineTableState
 	renderCache        transcriptRenderCache
 	toolSpinner        spinner.Model
 }
@@ -82,6 +86,8 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 		TitleRows:      make(map[string]int),
 		ExpandedItems:  make(map[string]bool),
 		CollapsedItems: make(map[string]bool),
+		InlineBash:     make(map[string]*InlineBashState),
+		InlineTables:   make(map[string]*InlineTableState),
 		toolSpinner:    spinner.New(spinner.WithSpinner(spinner.Dot)),
 	}
 }
@@ -110,6 +116,76 @@ func (m *OutputBoxCompModel) AdvanceToolSpinner() {
 func (m *OutputBoxCompModel) SetBashStates(states map[string]BashWidgetStatus) {
 	m.BashStates = states
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// SetBashLiveData updates the live bash output/metadata map (keyed by CallID)
+// used by expanded inline bash widgets.
+func (m *OutputBoxCompModel) SetBashLiveData(data map[string]BashModalData, canTerminate bool) {
+	m.BashLiveData = data
+	m.CanTerminateBash = canTerminate
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// FindBashItemID returns the transcript item ID of a bash tool invocation matching
+// callID or jobID in the active transcript, or "" if not present.
+func (m *OutputBoxCompModel) FindBashItemID(jobID, callID string) string {
+	if m.Transcript == nil {
+		return ""
+	}
+	for _, item := range m.Transcript.Snapshot().Items {
+		if item.Kind != transcript.KindToolInvocation || item.Tool == nil || item.Tool.Name != "bash" {
+			continue
+		}
+		if callID != "" && item.Tool.CallID == callID {
+			return string(item.ID)
+		}
+		if jobID != "" && item.Tool.BashJobID == jobID {
+			return string(item.ID)
+		}
+		if st, ok := m.BashStates[item.Tool.CallID]; ok && jobID != "" && st.JobID == jobID {
+			return string(item.ID)
+		}
+	}
+	return ""
+}
+
+// ExpandAndSelectItem expands (including any enclosing collapsed tool group),
+// selects, focuses, and scrolls itemID into view.
+func (m *OutputBoxCompModel) ExpandAndSelectItem(itemID string) bool {
+	if itemID == "" || m.Transcript == nil {
+		return false
+	}
+	found := false
+	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
+		if block.Group != nil {
+			for _, child := range block.Group.Items {
+				if string(child.ID) == itemID {
+					m.ExpandedItems[block.Group.ID] = true
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		} else if block.Item != nil && string(block.Item.ID) == itemID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	m.setWidgetExpanded(itemID, true)
+	m.ensureInlineBashState(itemID)
+	m.SelectedItemID = itemID
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	if titleRow, ok := m.TitleRows[itemID]; ok {
+		m.FocusedRow = titleRow
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	}
+	m.ensureSelectedItemVisible()
+	return true
 }
 
 // SelectLastWidget selects the most recent selectable widget if none is selected yet.
@@ -294,6 +370,10 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		showStreamingSpinner: true,
 		groupTools:           true,
 		bashStates:           m.BashStates,
+		liveBashData:         m.BashLiveData,
+		inlineBash:           m.InlineBash,
+		inlineTables:         m.InlineTables,
+		canTerminateBash:     m.CanTerminateBash,
 		focusedRow:           m.FocusedRow,
 		showFocus:            m.showFocusLine(),
 	})
@@ -434,11 +514,22 @@ func (m *OutputBoxCompModel) restoreScrollAnchor(anchor scrollAnchor) {
 }
 
 func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
-	if mouse, ok := msg.(tea.MouseMsg); ok && mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
-		cmd := m.selectItemAtRow(m.Viewport.YOffset + mouse.Y)
-		return *m, cmd
+	if mouse, ok := msg.(tea.MouseMsg); ok {
+		if mouse.Action == tea.MouseActionMotion {
+			m.HoverAtRow(m.Viewport.YOffset + mouse.Y)
+			return *m, nil
+		}
+		if mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
+			cmd := m.ClickAt(mouse.X, m.Viewport.YOffset+mouse.Y)
+			return *m, cmd
+		}
 	}
 	if key, ok := msg.(tea.KeyMsg); ok {
+		if m.SelectedItemID != "" {
+			if handled, cmd := m.handleSelectedWidgetKey(key); handled {
+				return *m, cmd
+			}
+		}
 		if key.Type == tea.KeyRunes && len(key.Runes) == 1 {
 			switch key.Runes[0] {
 			case 'j':
@@ -488,6 +579,336 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 	var cmd tea.Cmd
 	m.Viewport, cmd = m.Viewport.Update(msg)
 	return *m, cmd
+}
+
+func (m *OutputBoxCompModel) findItem(itemID string) (transcript.Item, bool) {
+	if m.Transcript == nil || itemID == "" {
+		return transcript.Item{}, false
+	}
+	for _, item := range m.Transcript.Snapshot().Items {
+		if string(item.ID) == itemID {
+			return item, true
+		}
+	}
+	return transcript.Item{}, false
+}
+
+func (m *OutputBoxCompModel) isBashItem(itemID string) (transcript.Item, bool) {
+	item, ok := m.findItem(itemID)
+	if !ok || item.Kind != transcript.KindToolInvocation || item.Tool == nil || item.Tool.Name != "bash" {
+		return transcript.Item{}, false
+	}
+	return item, true
+}
+
+func (m *OutputBoxCompModel) ensureInlineBashState(itemID string) *InlineBashState {
+	if m.InlineBash == nil {
+		m.InlineBash = make(map[string]*InlineBashState)
+	}
+	if st, ok := m.InlineBash[itemID]; ok && st != nil {
+		return st
+	}
+	running := false
+	if item, ok := m.isBashItem(itemID); ok {
+		if bs := effectiveBashStatus(item, m.BashStates); bs != nil {
+			running = bs.State == "running"
+		} else {
+			running = item.State == transcript.StateRunning
+		}
+	}
+	st := defaultInlineBashState(running)
+	m.InlineBash[itemID] = st
+	return st
+}
+
+func (m *OutputBoxCompModel) ensureInlineTableState(tableID string) *InlineTableState {
+	if m.InlineTables == nil {
+		m.InlineTables = make(map[string]*InlineTableState)
+	}
+	if st, ok := m.InlineTables[tableID]; ok && st != nil {
+		return st
+	}
+	st := &InlineTableState{}
+	m.InlineTables[tableID] = st
+	return st
+}
+
+func (m *OutputBoxCompModel) handleSelectedWidgetKey(key tea.KeyMsg) (bool, tea.Cmd) {
+	// 1. Selected inline markdown table panning.
+	if _, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable {
+		tableID := m.SelectedItemID
+		st := m.ensureInlineTableState(tableID)
+		switch key.String() {
+		case "left", "h":
+			st.ScrollX = max(0, st.ScrollX-4)
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "right", "l":
+			st.ScrollX = min(st.MaxScrollX, st.ScrollX+4)
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "up", "k":
+			st.ScrollY = max(0, st.ScrollY-1)
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "down", "j":
+			st.ScrollY = min(st.MaxScrollY, st.ScrollY+1)
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "0", "home":
+			st.ScrollX = 0
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "esc", "enter":
+			m.ClearSelection()
+			return true, nil
+		}
+		return false, nil
+	}
+
+	// 2. Selected expanded inline bash widget.
+	if item, ok := m.isBashItem(m.SelectedItemID); ok && m.ExpandedItems[m.SelectedItemID] {
+		itemID := m.SelectedItemID
+		st := m.ensureInlineBashState(itemID)
+		var live *BashModalData
+		if m.BashLiveData != nil {
+			if data, exists := m.BashLiveData[item.Tool.CallID]; exists {
+				copyData := data
+				live = &copyData
+			}
+		}
+		data := ParseBashModalDataFromItem(item, live, m.CanTerminateBash)
+		if st.ConfirmTerminate && data.State == "running" && data.CanTerminate {
+			switch key.String() {
+			case "y", "Y", "enter":
+				st.ConfirmTerminate = false
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+				jobID, callID := data.JobID, data.CallID
+				return true, func() tea.Msg {
+					return BashModalTerminateMsg{JobID: jobID, CallID: callID}
+				}
+			case "n", "N", "esc":
+				st.ConfirmTerminate = false
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+				return true, nil
+			}
+			return true, nil
+		}
+		switch key.String() {
+		case "m":
+			st.Filter = BashStreamFilterMixed
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "1", "o":
+			st.Filter = BashStreamFilterStdout
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "2", "e":
+			st.Filter = BashStreamFilterStderr
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "f":
+			st.AutoFollow = !st.AutoFollow
+			if st.AutoFollow {
+				st.ScrollY = max(0, st.TotalOutputLines-st.ViewportRows)
+			}
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "c":
+			st.ScriptExpanded = !st.ScriptExpanded
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "x":
+			if data.State == "running" && data.CanTerminate {
+				st.ConfirmTerminate = true
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			}
+			return true, nil
+		case "up", "k":
+			st.AutoFollow = false
+			st.ScrollY = max(0, st.ScrollY-1)
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "down", "j":
+			maxScroll := max(0, st.TotalOutputLines-st.ViewportRows)
+			st.ScrollY = min(maxScroll, st.ScrollY+1)
+			if st.ScrollY >= maxScroll {
+				st.AutoFollow = true
+			}
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "pgup":
+			st.AutoFollow = false
+			st.ScrollY = max(0, st.ScrollY-max(1, st.ViewportRows/2))
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "pgdown":
+			maxScroll := max(0, st.TotalOutputLines-st.ViewportRows)
+			st.ScrollY = min(maxScroll, st.ScrollY+max(1, st.ViewportRows/2))
+			if st.ScrollY >= maxScroll {
+				st.AutoFollow = true
+			}
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			return true, nil
+		case "esc":
+			m.ClearSelection()
+			return true, nil
+		case "/":
+			m.ToggleFocusedWidgetExpansion()
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// HandleInlineAction dispatches a clickable inline widget control action.
+func (m *OutputBoxCompModel) HandleInlineAction(itemID, action string) tea.Cmd {
+	if _, _, isTable := ParseTableSubwidgetID(itemID); isTable {
+		st := m.ensureInlineTableState(itemID)
+		switch action {
+		case "table_left":
+			st.ScrollX = max(0, st.ScrollX-4)
+		case "table_right":
+			st.ScrollX = min(st.MaxScrollX, st.ScrollX+4)
+		case "table_up":
+			st.ScrollY = max(0, st.ScrollY-1)
+		case "table_down":
+			st.ScrollY = min(st.MaxScrollY, st.ScrollY+1)
+		}
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		return nil
+	}
+	if item, ok := m.isBashItem(itemID); ok {
+		st := m.ensureInlineBashState(itemID)
+		var live *BashModalData
+		if m.BashLiveData != nil {
+			if data, exists := m.BashLiveData[item.Tool.CallID]; exists {
+				copyData := data
+				live = &copyData
+			}
+		}
+		data := ParseBashModalDataFromItem(item, live, m.CanTerminateBash)
+		switch action {
+		case "bash_filter_mixed":
+			st.Filter = BashStreamFilterMixed
+		case "bash_filter_stdout":
+			st.Filter = BashStreamFilterStdout
+		case "bash_filter_stderr":
+			st.Filter = BashStreamFilterStderr
+		case "bash_toggle_follow":
+			st.AutoFollow = !st.AutoFollow
+			if st.AutoFollow {
+				st.ScrollY = max(0, st.TotalOutputLines-st.ViewportRows)
+			}
+		case "bash_toggle_cmd":
+			st.ScriptExpanded = !st.ScriptExpanded
+		case "bash_scroll_up":
+			st.AutoFollow = false
+			st.ScrollY = max(0, st.ScrollY-1)
+		case "bash_scroll_down":
+			maxScroll := max(0, st.TotalOutputLines-st.ViewportRows)
+			st.ScrollY = min(maxScroll, st.ScrollY+1)
+			if st.ScrollY >= maxScroll {
+				st.AutoFollow = true
+			}
+		case "bash_request_stop":
+			if data.State == "running" && data.CanTerminate {
+				st.ConfirmTerminate = true
+			}
+		case "bash_confirm_stop":
+			st.ConfirmTerminate = false
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			jobID, callID := data.JobID, data.CallID
+			return func() tea.Msg {
+				return BashModalTerminateMsg{JobID: jobID, CallID: callID}
+			}
+		case "bash_cancel_stop":
+			st.ConfirmTerminate = false
+		}
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		return nil
+	}
+	return nil
+}
+
+// HoverAtRow focuses the hovered transcript row (when non-gap) in Mouse Mode.
+func (m *OutputBoxCompModel) HoverAtRow(row int) {
+	if row < 0 || row >= len(m.RowOwners) {
+		return
+	}
+	if m.RowOwners[row] == "" {
+		return
+	}
+	if m.FocusedRow == row && m.Hovered {
+		return
+	}
+	m.Hovered = true
+	m.FocusedRow = row
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// ClickAt handles left-click at transcript coordinates (x, row):
+// - If clicking an interactive control hit region of the currently selected widget: invokes it.
+// - If clicking empty gap space: deselects without collapsing.
+// - If clicking a collapsed widget: expands AND selects it.
+// - If clicking an already-expanded widget: collapses & unselects it.
+func (m *OutputBoxCompModel) ClickAt(x, row int) tea.Cmd {
+	if m.SelectedItemID != "" {
+		for _, h := range m.HitRegions {
+			if h.Row == row && h.ItemID == m.SelectedItemID && x >= h.StartX && x < h.EndX {
+				m.FocusedRow = row
+				return m.HandleInlineAction(h.ItemID, h.Action)
+			}
+		}
+	}
+	return m.selectItemAtRow(row)
+}
+
+// SelectedWidgetHints returns the context-sensitive action hints for the
+// currently selected widget (used by Focus Mode's bottom bar).
+func (m *OutputBoxCompModel) SelectedWidgetHints() []ActionHint {
+	if m.SelectedItemID == "" {
+		return nil
+	}
+	if _, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable {
+		return []ActionHint{
+			{Key: "←→", Label: "Pan H", Action: "table_right"},
+			{Key: "↑↓", Label: "Pan V", Action: "table_down"},
+			{Key: "Esc", Label: "Done", Action: "deselect"},
+		}
+	}
+	if item, ok := m.isBashItem(m.SelectedItemID); ok && m.ExpandedItems[m.SelectedItemID] {
+		st := m.ensureInlineBashState(m.SelectedItemID)
+		var live *BashModalData
+		if m.BashLiveData != nil {
+			if data, exists := m.BashLiveData[item.Tool.CallID]; exists {
+				copyData := data
+				live = &copyData
+			}
+		}
+		data := ParseBashModalDataFromItem(item, live, m.CanTerminateBash)
+		if st.ConfirmTerminate && data.State == "running" && data.CanTerminate {
+			return []ActionHint{
+				{Key: "y", Label: "Confirm Stop", Action: "bash_confirm_stop"},
+				{Key: "n", Label: "Cancel", Action: "bash_cancel_stop"},
+			}
+		}
+		hints := []ActionHint{
+			{Key: "m/1/2", Label: "Stream", Action: "bash_filter_mixed"},
+			{Key: "f", Label: "Follow", Action: "bash_toggle_follow"},
+			{Key: "c", Label: "Cmd", Action: "bash_toggle_cmd"},
+			{Key: "↑↓", Label: "Scroll", Action: "bash_scroll_down"},
+		}
+		if data.State == "running" && data.CanTerminate {
+			hints = append(hints, ActionHint{Key: "x", Label: "Stop", Action: "bash_request_stop"})
+		}
+		hints = append(hints, ActionHint{Key: "Esc", Label: "Deselect", Action: "deselect"})
+		return hints
+	}
+	return []ActionHint{
+		{Key: "/", Label: "Collapse", Action: "toggle_expand"},
+		{Key: "Esc", Label: "Deselect", Action: "deselect"},
+	}
 }
 
 // MoveFocusRow moves line-based focus by delta rows, skipping blank gap rows,
@@ -684,39 +1105,21 @@ func (m *OutputBoxCompModel) ActivateFocusedWidget() tea.Cmd {
 	if targetID == "" {
 		return nil
 	}
-	if parentID, tableIdx, isTable := ParseTableSubwidgetID(targetID); isTable {
-		m.SelectedItemID = targetID
-		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		for _, item := range m.Transcript.Snapshot().Items {
-			if string(item.ID) == parentID && (item.Kind == transcript.KindAssistantText || (item.Kind == transcript.KindReasoning && !m.isReasoningCollapsed(parentID))) {
-				msg := OpenTableModalMsg{
-					ItemID:     parentID,
-					TableIndex: tableIdx,
-					Reasoning:  item.Kind == transcript.KindReasoning,
-				}
-				return func() tea.Msg { return msg }
-			}
-		}
-		return nil
-	}
-	for _, item := range m.Transcript.Snapshot().Items {
-		if string(item.ID) == targetID && item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" {
+	if _, _, isTable := ParseTableSubwidgetID(targetID); isTable {
+		if m.SelectedItemID == targetID {
+			m.SelectedItemID = ""
+		} else {
 			m.SelectedItemID = targetID
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			jobID := item.Tool.BashJobID
-			if st, ok := m.BashStates[item.Tool.CallID]; ok && st.JobID != "" {
-				jobID = st.JobID
-			}
-			msg := OpenBashModalMsg{
-				ItemID: string(item.ID),
-				CallID: item.Tool.CallID,
-				JobID:  jobID,
-			}
-			return func() tea.Msg { return msg }
+			m.ensureInlineTableState(targetID)
 		}
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		return nil
 	}
 	if m.isWidgetCollapsed(targetID) {
 		m.setWidgetExpanded(targetID, true)
+		if _, isBash := m.isBashItem(targetID); isBash {
+			m.ensureInlineBashState(targetID)
+		}
 		m.SelectedItemID = targetID
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		if titleRow, ok := m.TitleRows[targetID]; ok && (m.FocusedRow < 0 || m.FocusedItemID() != targetID) {

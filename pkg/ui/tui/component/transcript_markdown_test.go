@@ -263,8 +263,8 @@ func TestMarkdownTablesClippingSelectedBorderAndASCII(t *testing.T) {
 	if len(spans) != 1 || spans[0].Span.End != len(selLines) {
 		t.Fatalf("selected table span %+v should include hint row (total lines %d)", spans, len(selLines))
 	}
-	if !strings.Contains(ansi.Strip(selLines[len(selLines)-1]), "Enter") {
-		t.Errorf("selected table missing open hint line: %q", ansi.Strip(selLines[len(selLines)-1]))
+	if !strings.Contains(ansi.Strip(selLines[len(selLines)-1]), "[◀]") || !strings.Contains(ansi.Strip(selLines[len(selLines)-1]), "[▶]") {
+		t.Errorf("selected table missing inline pan controls: %q", ansi.Strip(selLines[len(selLines)-1]))
 	}
 	for i, row := range selLines {
 		if w := ansi.StringWidth(row); w > wrapW {

@@ -461,6 +461,15 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (B
 		}
 		return *m, nil
 	case bgDrawerBash:
+		if itemID := m.OutputBox.FindBashItemID(item.JobID, item.CallID); itemID != "" {
+			m.Focus = FocusOutputBox
+			m.OutputBox.Focused = true
+			m.InputBox.Blur()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
+			m.OutputBox.ExpandAndSelectItem(itemID)
+			return *m, nil
+		}
 		m.Focus = FocusInputBox
 		m.resize(m.ViewWidth, m.ViewHeight)
 		return m.openBashModal(component.OpenBashModalMsg{JobID: item.JobID, CallID: item.CallID})
