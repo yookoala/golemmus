@@ -135,8 +135,17 @@ func (m *BashModalModel) SetSize(termWidth, termHeight int) {
 	m.rebuildOutput(m.AutoFollow)
 }
 
+const (
+	bashModalBg       = lipgloss.Color("#14161B")
+	bashModalScriptBg = lipgloss.Color("#1E222B")
+	bashModalPadX     = 2
+)
+
 func (m *BashModalModel) innerWidth() int {
-	return max(10, m.Width-4)
+	if m.Width >= bashModalPadX*2+1 {
+		return m.Width - bashModalPadX*2
+	}
+	return max(1, m.Width)
 }
 
 func (m *BashModalModel) scriptLines() ([]string, int) {
@@ -164,7 +173,7 @@ func (m *BashModalModel) syncViewportSize() {
 	if hidden > 0 {
 		scriptSectionHeight++
 	}
-	// Outer border (2) + header (1) + description (0..1) + script section + filter bar (1) + footer (1)
+	// Top/bottom padding (2) + header (1) + description (0..1) + script section + filter bar (1) + footer (1)
 	overhead := 2 + 1 + scriptSectionHeight + 1 + 1
 	if strings.TrimSpace(m.Data.Description) != "" {
 		overhead++
@@ -198,8 +207,8 @@ func (m *BashModalModel) rebuildOutput(scrollToBottom bool) {
 
 func (m *BashModalModel) formatFilteredOutput(wrapW int) string {
 	var b strings.Builder
-	stderrStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B"))
-	stdoutStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
+	stderrStyle := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("#F59E0B"))
+	stdoutStyle := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("#E2E8F0"))
 
 	hasAny := false
 	for _, chunk := range m.Data.Chunks {
@@ -258,7 +267,7 @@ func (m *BashModalModel) formatFilteredOutput(wrapW int) string {
 		if m.Data.Error != "" && m.Filter != BashStreamFilterStdout {
 			return stderrStyle.Render(safeTranscriptText(m.Data.Error))
 		}
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Render(placeholder)
+		return lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("245")).Render(placeholder)
 	}
 	return sealANSILines(ansi.Wrap(strings.TrimRight(b.String(), "\n"), wrapW, " "))
 }
@@ -358,90 +367,150 @@ func (m *BashModalModel) setFilter(f BashStreamFilter) {
 	m.rebuildOutput(m.AutoFollow)
 }
 
-// View renders the visibly separated Bash Monitor / Review modal.
+func bashModalBgPrefix(bg lipgloss.Color) string {
+	styled := lipgloss.NewStyle().Background(bg).Render(" ")
+	start := strings.Index(styled, "\x1b[")
+	if start < 0 {
+		return ""
+	}
+	end := strings.IndexByte(styled[start:], 'm')
+	if end < 0 {
+		return ""
+	}
+	return styled[start : start+end+1]
+}
+
+func bashModalRestoreBg(text string, bg lipgloss.Color) string {
+	prefix := bashModalBgPrefix(bg)
+	if prefix == "" {
+		return text
+	}
+	text = strings.ReplaceAll(text, "\x1b[0m", "\x1b[0m"+prefix)
+	text = strings.ReplaceAll(text, "\x1b[m", "\x1b[m"+prefix)
+	return prefix + text + "\x1b[0m"
+}
+
+func bashModalBlankRow(width int, bg lipgloss.Color) string {
+	return lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", max(0, width)))
+}
+
+func bashModalRenderRow(content string, width, innerWidth int, rowBg lipgloss.Color) string {
+	pad := 0
+	if width >= bashModalPadX*2+1 {
+		pad = bashModalPadX
+	}
+	text := ""
+	if innerWidth > 0 {
+		text = ansi.Truncate(content, innerWidth, "")
+	}
+	visW := ansi.StringWidth(text)
+	fill := strings.Repeat(" ", max(0, innerWidth-visW))
+	rowBgStyle := lipgloss.NewStyle().Background(rowBg)
+	outerBgStyle := lipgloss.NewStyle().Background(bashModalBg)
+	painted := bashModalRestoreBg(text, rowBg) + rowBgStyle.Render(fill)
+	if pad == 0 {
+		return painted
+	}
+	padStr := outerBgStyle.Render(strings.Repeat(" ", pad))
+	return padStr + painted + padStr
+}
+
+// View renders the borderless, solid-background Bash Monitor / Review modal.
 func (m BashModalModel) View() string {
+	width := max(1, m.Width)
 	innerW := m.innerWidth()
-	bg := lipgloss.Color("#14161B")
-	scriptBg := lipgloss.Color("#1E222B")
-	dividerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#334155"))
-	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	dividerStyle := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("#334155"))
+	dimStyle := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("245"))
+	spacerStyle := lipgloss.NewStyle().Background(bashModalBg)
+
+	rows := make([]string, 0, m.Height)
+	// Top solid padding row.
+	rows = append(rows, bashModalBlankRow(width, bashModalBg))
 
 	// 1. Header bar
 	modeTitle := "Bash Review"
 	if m.Mode == BashModalModeMonitor {
 		modeTitle = "Bash Monitor"
 	}
-	titleStyled := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F8FAFC")).Render(modeTitle)
+	titleStyled := lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#F8FAFC")).Render(modeTitle)
 	badge := m.statusBadge()
 	elapsed := m.elapsedLabel()
-	headerLeft := titleStyled + "  " + badge
+	headerLeft := titleStyled + spacerStyle.Render("  ") + badge
 	if elapsed != "" {
-		headerLeft += "  " + dimStyle.Render(elapsed)
+		headerLeft += spacerStyle.Render("  ") + dimStyle.Render(elapsed)
 	}
-	rows := []string{ansi.Truncate(headerLeft, innerW, "…")}
+	rows = append(rows, bashModalRenderRow(ansi.Truncate(headerLeft, innerW, "…"), width, innerW, bashModalBg))
 
 	if desc := strings.TrimSpace(safeTranscriptText(m.Data.Description)); desc != "" {
-		rows = append(rows, dimStyle.Render(ansi.Truncate(desc, innerW, "…")))
+		rows = append(rows, bashModalRenderRow(dimStyle.Render(ansi.Truncate(desc, innerW, "…")), width, innerW, bashModalBg))
 	}
 
 	// 2. Script pane (visibly separated tinted block)
-	scriptHeader := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#93C5FD")).Render("Script")
-	rows = append(rows, scriptHeader)
+	scriptHeader := lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#93C5FD")).Render("Script")
+	rows = append(rows, bashModalRenderRow(scriptHeader, width, innerW, bashModalBg))
 	scriptLines, hidden := m.scriptLines()
-	scriptRowStyle := lipgloss.NewStyle().Background(scriptBg).Foreground(lipgloss.Color("#E2E8F0")).Width(innerW).Padding(0, 1)
+	scriptTextStyle := lipgloss.NewStyle().Background(bashModalScriptBg).Foreground(lipgloss.Color("#E2E8F0"))
+	scriptHintStyle := lipgloss.NewStyle().Background(bashModalScriptBg).Foreground(lipgloss.Color("245"))
+	scriptContentW := max(1, innerW-2)
 	for _, line := range scriptLines {
-		rows = append(rows, scriptRowStyle.Render(line))
+		padded := " " + ansi.Truncate(line, scriptContentW, "…") + " "
+		rows = append(rows, bashModalRenderRow(scriptTextStyle.Render(padded), width, innerW, bashModalScriptBg))
 	}
 	if hidden > 0 {
 		hint := fmt.Sprintf("... (+%d more lines, press s to toggle)", hidden)
-		rows = append(rows, lipgloss.NewStyle().Background(scriptBg).Foreground(lipgloss.Color("245")).Width(innerW).Padding(0, 1).Render(hint))
+		padded := " " + ansi.Truncate(hint, scriptContentW, "…") + " "
+		rows = append(rows, bashModalRenderRow(scriptHintStyle.Render(padded), width, innerW, bashModalScriptBg))
 	}
 
 	// 3. Stream filter bar (visual divider between Script and Output)
-	filterBar := m.renderFilterBar(innerW)
-	rows = append(rows, dividerStyle.Render(strings.Repeat("─", innerW)))
-	rows = append(rows, filterBar)
+	rows = append(rows, bashModalRenderRow(dividerStyle.Render(strings.Repeat("─", innerW)), width, innerW, bashModalBg))
+	rows = append(rows, bashModalRenderRow(m.renderFilterBar(innerW), width, innerW, bashModalBg))
 
-	// 4. Output viewport
-	rows = append(rows, m.Viewport.View())
+	// 4. Output viewport (paint every line including empty lines with solid popup background)
+	vpLines := strings.Split(m.Viewport.View(), "\n")
+	vpHeight := max(1, m.Viewport.Height)
+	for len(vpLines) < vpHeight {
+		vpLines = append(vpLines, "")
+	}
+	if len(vpLines) > vpHeight {
+		vpLines = vpLines[:vpHeight]
+	}
+	for _, line := range vpLines {
+		rows = append(rows, bashModalRenderRow(line, width, innerW, bashModalBg))
+	}
 
 	// 5. Footer bar
-	rows = append(rows, m.renderFooter(innerW))
+	rows = append(rows, bashModalRenderRow(m.renderFooter(innerW), width, innerW, bashModalBg))
 
-	body := strings.Join(rows, "\n")
-	box := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color("#475569")).
-		Background(bg).
-		Padding(0, 1).
-		Width(m.Width - 2).
-		Render(body)
-	return box
+	// Bottom solid padding row.
+	rows = append(rows, bashModalBlankRow(width, bashModalBg))
+
+	return strings.Join(rows, "\n")
 }
 
 func (m BashModalModel) statusBadge() string {
 	switch m.Data.State {
 	case "running":
 		if m.Data.Background {
-			return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B")).Render("● Background")
+			return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#F59E0B")).Render("● Background")
 		}
-		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B")).Render("● Running")
+		return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#F59E0B")).Render("● Running")
 	case "succeeded":
-		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#22C55E")).Render("✅ Succeeded")
+		return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#22C55E")).Render("✅ Succeeded")
 	case "failed":
 		label := "❌ Failed"
 		if m.Data.ExitCode != nil {
 			label = fmt.Sprintf("❌ Failed (exit %d)", *m.Data.ExitCode)
 		}
-		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#EF4444")).Render(label)
+		return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#EF4444")).Render(label)
 	case "terminated":
-		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#EF4444")).Render("⏹ Terminated")
+		return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#EF4444")).Render("⏹ Terminated")
 	case "canceled":
-		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B")).Render("⏹ Canceled")
+		return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#F59E0B")).Render("⏹ Canceled")
 	case "incomplete":
-		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B")).Render("⚠ Incomplete")
+		return lipgloss.NewStyle().Bold(true).Background(bashModalBg).Foreground(lipgloss.Color("#F59E0B")).Render("⚠ Incomplete")
 	default:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Render(m.Data.State)
+		return lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("245")).Render(m.Data.State)
 	}
 }
 
@@ -465,7 +534,9 @@ func (m BashModalModel) elapsedLabel() string {
 
 func (m BashModalModel) renderFilterBar(width int) string {
 	active := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#38BDF8")).Padding(0, 1)
-	inactive := lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8")).Padding(0, 1)
+	inactive := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("#94A3B8")).Padding(0, 1)
+	labelStyle := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("#E2E8F0"))
+	spaceStyle := lipgloss.NewStyle().Background(bashModalBg)
 
 	tab := func(f BashStreamFilter, label string) string {
 		if m.Filter == f {
@@ -473,12 +544,12 @@ func (m BashModalModel) renderFilterBar(width int) string {
 		}
 		return inactive.Render(label)
 	}
-	bar := "Output  " +
-		tab(BashStreamFilterMixed, "1: Mixed") + " " +
-		tab(BashStreamFilterStdout, "2: STDOUT") + " " +
+	bar := labelStyle.Render("Output  ") +
+		tab(BashStreamFilterMixed, "1: Mixed") + spaceStyle.Render(" ") +
+		tab(BashStreamFilterStdout, "2: STDOUT") + spaceStyle.Render(" ") +
 		tab(BashStreamFilterStderr, "3: STDERR")
 	if m.Data.Truncated {
-		bar += "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Render("[truncated]")
+		bar += spaceStyle.Render("  ") + lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("#F59E0B")).Render("[truncated]")
 	}
 	return ansi.Truncate(bar, width, "…")
 }
@@ -488,7 +559,7 @@ func (m BashModalModel) renderFooter(width int) string {
 		warn := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FEF08A")).Background(lipgloss.Color("#7F1D1D")).Padding(0, 1)
 		return ansi.Truncate(warn.Render("Terminate running bash? [y/N]"), width, "…")
 	}
-	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	dim := lipgloss.NewStyle().Background(bashModalBg).Foreground(lipgloss.Color("245"))
 	if m.Mode == BashModalModeMonitor {
 		if m.Data.CanTerminate {
 			return dim.Render(ansi.Truncate("↑/↓ scroll • 1/2/3/Tab stream • s script • x terminate • Esc/q close", width, "…"))
