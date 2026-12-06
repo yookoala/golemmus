@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 )
 
 type ItemID string
@@ -48,6 +49,8 @@ type Item struct {
 	Provider      string             `json:"provider,omitempty"`
 	Tool          *ToolInvocation    `json:"tool,omitempty"`
 	SubagentSetup *SubagentSetupInfo `json:"subagent_setup,omitempty"`
+	StartedAt     *time.Time         `json:"started_at,omitempty"`
+	FinishedAt    *time.Time         `json:"finished_at,omitempty"`
 }
 
 type SubagentSetupInfo struct {
@@ -292,10 +295,17 @@ func (t *Transcript) startGenerationLocked(turnID TurnID, generationID Generatio
 }
 
 func (t *Transcript) StartTextRun(itemID ItemID, turnID TurnID, generationID GenerationID, kind Kind) error {
-	return t.mutate(func() error { return t.startTextRunLocked(itemID, turnID, generationID, kind) })
+	return t.StartTextRunAt(itemID, turnID, generationID, kind, time.Now())
 }
 
-func (t *Transcript) startTextRunLocked(itemID ItemID, turnID TurnID, generationID GenerationID, kind Kind) error {
+func (t *Transcript) StartTextRunAt(itemID ItemID, turnID TurnID, generationID GenerationID, kind Kind, at time.Time) error {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return t.mutate(func() error { return t.startTextRunLocked(itemID, turnID, generationID, kind, at) })
+}
+
+func (t *Transcript) startTextRunLocked(itemID ItemID, turnID TurnID, generationID GenerationID, kind Kind, at time.Time) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
@@ -305,7 +315,42 @@ func (t *Transcript) startTextRunLocked(itemID ItemID, turnID TurnID, generation
 	if err := t.validateGeneration(turnID, generationID, true); err != nil {
 		return err
 	}
-	t.appendItem(Item{ID: itemID, TurnID: turnID, GenerationID: generationID, Kind: kind, State: StateStreaming})
+	item := Item{ID: itemID, TurnID: turnID, GenerationID: generationID, Kind: kind, State: StateStreaming}
+	if kind == KindReasoning {
+		started := at
+		item.StartedAt = &started
+	}
+	t.appendItem(item)
+	return nil
+}
+
+// FinishReasoningAt idempotently records when a reasoning item stopped streaming
+// without altering its item state (preserving active-generation validation invariants).
+func (t *Transcript) FinishReasoningAt(itemID ItemID, at time.Time) error {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	changed := false
+	t.stateMu.Lock()
+	index, ok := t.itemIndex[itemID]
+	if !ok {
+		t.stateMu.Unlock()
+		return fmt.Errorf("item %q does not exist", itemID)
+	}
+	item := &t.items[index]
+	if item.Kind != KindReasoning {
+		t.stateMu.Unlock()
+		return fmt.Errorf("item %q is not a reasoning item", itemID)
+	}
+	if item.FinishedAt == nil {
+		finished := at
+		item.FinishedAt = &finished
+		changed = true
+	}
+	t.stateMu.Unlock()
+	if changed {
+		t.publishMutation()
+	}
 	return nil
 }
 
@@ -538,10 +583,17 @@ func (t *Transcript) finishGenerationLocked(turnID TurnID, generationID Generati
 	}
 	generation.State = outcome
 	t.generations[generationID] = generation
+	now := time.Now()
 	for index := range t.items {
 		item := &t.items[index]
-		if item.TurnID == turnID && item.GenerationID == generationID && item.State == StateStreaming {
-			item.State = outcome
+		if item.TurnID == turnID && item.GenerationID == generationID {
+			if item.State == StateStreaming {
+				item.State = outcome
+			}
+			if item.Kind == KindReasoning && item.FinishedAt == nil {
+				finished := now
+				item.FinishedAt = &finished
+			}
 		}
 	}
 	return nil
@@ -567,6 +619,7 @@ func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 			t.generations[id] = generation
 		}
 	}
+	now := time.Now()
 	for index := range t.items {
 		item := &t.items[index]
 		if item.TurnID != turnID {
@@ -579,6 +632,10 @@ func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 			if outcome == StateSucceeded {
 				item.State = StateIncomplete
 			}
+		}
+		if item.Kind == KindReasoning && item.FinishedAt == nil {
+			finished := now
+			item.FinishedAt = &finished
 		}
 	}
 	return nil
@@ -841,6 +898,14 @@ func cloneItem(item Item) Item {
 	}
 	if item.SubagentSetup != nil {
 		item.SubagentSetup = cloneSubagentSetupInfo(item.SubagentSetup)
+	}
+	if item.StartedAt != nil {
+		started := *item.StartedAt
+		item.StartedAt = &started
+	}
+	if item.FinishedAt != nil {
+		finished := *item.FinishedAt
+		item.FinishedAt = &finished
 	}
 	return item
 }

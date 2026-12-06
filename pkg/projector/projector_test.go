@@ -2,6 +2,7 @@ package projector
 
 import (
 	"testing"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -359,5 +360,54 @@ func TestProjectorEnsureSubagentSetupIdempotent(t *testing.T) {
 	restored.EnsureSubagentSetup(setup)
 	if len(restored.Snapshot().Items) != 1 {
 		t.Fatalf("restored projector duplicated setup item: %+v", restored.Snapshot().Items)
+	}
+}
+
+func TestProjectorReasoningTimestampsAndEarlyFinish(t *testing.T) {
+	t0 := time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)
+	t1 := t0.Add(5 * time.Second)
+	t2 := t0.Add(9 * time.Second)
+
+	// Case 1: reasoning -> assistant text in same generation closes reasoning at assistant text start.
+	p := New()
+	for _, ev := range []*agent.Event{
+		{Kind: agent.EventKindTurn, TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted, OccurredAt: t0},
+		{Kind: agent.EventKindTurn, TurnID: "t1", GenerationID: "g1", Phase: agent.TurnPhaseStreamingReasoning, Type: agent.EventTypeReasoning, Content: "analyzing", OccurredAt: t0},
+		{Kind: agent.EventKindTurn, TurnID: "t1", GenerationID: "g1", Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "answer", OccurredAt: t1},
+	} {
+		if err := p.Apply(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := p.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if snap.Items[0].StartedAt == nil || !snap.Items[0].StartedAt.Equal(t0) {
+		t.Fatalf("StartedAt = %v, want %v", snap.Items[0].StartedAt, t0)
+	}
+	if snap.Items[0].FinishedAt == nil || !snap.Items[0].FinishedAt.Equal(t1) {
+		t.Fatalf("FinishedAt = %v, want %v (closed on assistant text)", snap.Items[0].FinishedAt, t1)
+	}
+
+	// Case 2: reasoning -> tool call in same generation closes reasoning at tool call start.
+	p2 := New()
+	for _, ev := range []*agent.Event{
+		{Kind: agent.EventKindTurn, TurnID: "t2", GenerationID: "g2", GenerationState: agent.GenerationStateStarted, OccurredAt: t0},
+		{Kind: agent.EventKindTurn, TurnID: "t2", GenerationID: "g2", Phase: agent.TurnPhaseStreamingReasoning, Type: agent.EventTypeReasoning, Content: "planning tool", OccurredAt: t0},
+		{Kind: agent.EventKindTurn, TurnID: "t2", GenerationID: "g2", Type: agent.EventTypeToolCallRequest, OccurredAt: t2, ToolCall: &agent.ToolCallEvent{
+			CallID: "c1", Name: "read", Arguments: `{"path":"a.go"}`, State: agent.ToolCallStateStarted,
+		}},
+	} {
+		if err := p2.Apply(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap2 := p2.Snapshot()
+	if err := snap2.Validate(); err != nil {
+		t.Fatalf("Validate tool case: %v", err)
+	}
+	if snap2.Items[0].FinishedAt == nil || !snap2.Items[0].FinishedAt.Equal(t2) {
+		t.Fatalf("FinishedAt on tool start = %v, want %v", snap2.Items[0].FinishedAt, t2)
 	}
 }

@@ -696,3 +696,76 @@ func TestTranscriptSubagentSetup(t *testing.T) {
 		t.Fatal("expected Validate error for non-succeeded KindSubagentSetup")
 	}
 }
+
+func TestTranscriptReasoningTimestampsLifecycle(t *testing.T) {
+	model := New()
+	if err := model.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(7 * time.Second)
+	t2 := t0.Add(12 * time.Second)
+
+	if err := model.StartTextRunAt("reason-1", "turn-1", "gen-1", KindReasoning, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AppendText("reason-1", "considering options"); err != nil {
+		t.Fatal(err)
+	}
+	// FinishReasoningAt stamps FinishedAt while keeping StateStreaming (valid for active generation).
+	if err := model.FinishReasoningAt("reason-1", t1); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent: second call does not overwrite FinishedAt.
+	if err := model.FinishReasoningAt("reason-1", t2); err != nil {
+		t.Fatal(err)
+	}
+	snap := model.Snapshot()
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("Validate while active generation: %v", err)
+	}
+	if snap.Items[0].StartedAt == nil || !snap.Items[0].StartedAt.Equal(t0) {
+		t.Fatalf("StartedAt = %v, want %v", snap.Items[0].StartedAt, t0)
+	}
+	if snap.Items[0].FinishedAt == nil || !snap.Items[0].FinishedAt.Equal(t1) {
+		t.Fatalf("FinishedAt = %v, want %v", snap.Items[0].FinishedAt, t1)
+	}
+
+	// Clone independence.
+	mutated := t0.Add(time.Hour)
+	*snap.Items[0].StartedAt = mutated
+	if fresh := model.Snapshot(); !fresh.Items[0].StartedAt.Equal(t0) {
+		t.Fatalf("StartedAt was not cloned: got %v, want %v", fresh.Items[0].StartedAt, t0)
+	}
+
+	// JSON round-trip preserves timestamps.
+	encoded, err := json.Marshal(model.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Snapshot
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Items[0].StartedAt == nil || !decoded.Items[0].StartedAt.Equal(t0) || decoded.Items[0].FinishedAt == nil || !decoded.Items[0].FinishedAt.Equal(t1) {
+		t.Fatalf("JSON round-trip timestamps mismatch: %+v", decoded.Items[0])
+	}
+
+	// FinishGeneration stamps FinishedAt on any reasoning item still lacking it.
+	if err := model.StartTextRunAt("reason-2", "turn-1", "gen-1", KindReasoning, t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.FinishGeneration("turn-1", "gen-1", StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	final := model.Snapshot()
+	if final.Items[0].FinishedAt == nil || !final.Items[0].FinishedAt.Equal(t1) {
+		t.Fatalf("FinishGeneration overwrote existing FinishedAt: %v", final.Items[0].FinishedAt)
+	}
+	if final.Items[1].FinishedAt == nil {
+		t.Fatal("FinishGeneration did not stamp FinishedAt on unclosed reasoning item")
+	}
+}
