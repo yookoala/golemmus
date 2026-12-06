@@ -765,3 +765,127 @@ func TestUnifiedFocusModeSubagentControlsAndWidgetHints(t *testing.T) {
 		t.Fatalf("second Esc should exit Focus Mode to BasicStateModel, got %T", updated)
 	}
 }
+
+func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
+	prevProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prevProfile) })
+
+	client := &subagentControlTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = updated.(BasicStateModel)
+	m.MouseMode = true
+	m.Sidebar.MouseMode = true
+
+	m.OutputBox.AppendUserMessage("hello", "gpt-5", "openai")
+	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-bash-mouse", Name: "bash", Arguments: `{"command":"echo out && echo err >&2"}`, Intent: "Run mouse test",
+			State: agent.ToolCallStateStarted,
+		},
+	})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-bash-mouse", Name: "bash", Arguments: `{"command":"echo out && echo err >&2"}`, Intent: "Run mouse test",
+			Result: `{"status":"success","stdout":"out\n","stderr":"err\n"}`, State: agent.ToolCallStateSucceeded,
+		},
+	})
+	bashItemID := m.OutputBox.FindBashItemID("", "c-bash-mouse")
+	if bashItemID == "" {
+		t.Fatal("missing bash item in transcript")
+	}
+
+	// 1. Default Primary View: no ▌ while InputBox is focused and not hovered.
+	if strings.Contains(ansi.Strip(m.OutputBox.Content), "▌") {
+		t.Fatalf("unfocused & unhovered Default Primary View should not render ▌")
+	}
+
+	// Hovering over the bash row focuses it and renders ▌ while keeping FocusInputBox.
+	titleRows := 0
+	if m.OutputBox.Title != "" {
+		titleRows = 1
+	}
+	bashRow := m.OutputBox.ItemRows[bashItemID].Start
+	hoverY := titleRows + (bashRow - m.OutputBox.Viewport.YOffset)
+	updated, _ = m.Update(tea.MouseMsg{X: 4, Y: hoverY, Action: tea.MouseActionMotion})
+	m = updated.(BasicStateModel)
+	if !m.OutputBox.Hovered || m.OutputBox.FocusedRow != bashRow || m.Focus != FocusInputBox {
+		t.Fatalf("hover state = hovered:%v row:%d wantRow:%d focus:%v", m.OutputBox.Hovered, m.OutputBox.FocusedRow, bashRow, m.Focus)
+	}
+	if !strings.Contains(ansi.Strip(m.OutputBox.Content), "▌") {
+		t.Fatalf("hovered OutputBox row should render ▌")
+	}
+
+	// Moving mouse outside OutputBox clears Hovered and hides ▌.
+	updated, _ = m.Update(tea.MouseMsg{X: m.ViewWidth - 2, Y: 2, Action: tea.MouseActionMotion})
+	m = updated.(BasicStateModel)
+	if m.OutputBox.Hovered || strings.Contains(ansi.Strip(m.OutputBox.Content), "▌") {
+		t.Fatalf("leaving OutputBox should clear Hovered and hide ▌")
+	}
+
+	// 2. Enter Focus Mode and test hover, click-to-expand+select, inline [Stderr] hit click, gap deselect, and bottom-bar click.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := updated.(FullScreenOutputStateModel)
+	fs.MouseMode = true
+
+	// Hover over user message row 1.
+	updated, _ = fs.Update(tea.MouseMsg{X: 3, Y: 1, Action: tea.MouseActionMotion})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.FocusedRow != 1 {
+		t.Fatalf("Focus Mode hover row = %d, want 1", fs.OutputBox.FocusedRow)
+	}
+
+	// Click collapsed bash row -> expands AND selects it.
+	bashRow = fs.OutputBox.ItemRows[bashItemID].Start
+	updated, _ = fs.Update(tea.MouseMsg{X: 5, Y: bashRow - fs.OutputBox.Viewport.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.SelectedItemID != bashItemID || !fs.OutputBox.ExpandedItems[bashItemID] {
+		t.Fatalf("clicking collapsed bash did not expand & select: selected=%q expanded=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.ExpandedItems[bashItemID])
+	}
+
+	// Click [Stderr] inline control inside the expanded selected bash widget -> filters stderr without collapsing!
+	var stderrHit component.MouseHitRegion
+	for _, h := range fs.OutputBox.HitRegions {
+		if h.ItemID == bashItemID && h.Action == "bash_filter_stderr" {
+			stderrHit = h
+			break
+		}
+	}
+	if stderrHit.Action == "" {
+		t.Fatalf("missing bash_filter_stderr hit region in Focus Mode")
+	}
+	updated, _ = fs.Update(tea.MouseMsg{X: stderrHit.StartX, Y: stderrHit.Row - fs.OutputBox.Viewport.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.SelectedItemID != bashItemID || fs.OutputBox.InlineBash[bashItemID].Filter != component.BashStreamFilterStderr {
+		t.Fatalf("clicking [Stderr] failed: selected=%q filter=%q", fs.OutputBox.SelectedItemID, fs.OutputBox.InlineBash[bashItemID].Filter)
+	}
+
+	// Click [Esc] Deselect chip on Focus Mode bottom bar -> deselects without collapsing!
+	barText := ansi.Strip(fs.statusBar())
+	deselectIdx := strings.Index(barText, "[Esc] Deselect")
+	if deselectIdx < 0 {
+		t.Fatalf("missing [Esc] Deselect in Focus Mode bar: %q", barText)
+	}
+	updated, _ = fs.Update(tea.MouseMsg{X: ansi.StringWidth(barText[:deselectIdx]) + 1, Y: fs.contentHeight(), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.SelectedItemID != "" || !fs.OutputBox.ExpandedItems[bashItemID] {
+		t.Fatalf("clicking [Esc] Deselect chip failed: selected=%q expanded=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.ExpandedItems[bashItemID])
+	}
+
+	// Click Help [F1] chip on Primary Focus Mode bottom bar -> opens help modal!
+	primaryBar := ansi.Strip(fs.statusBar())
+	helpIdx := strings.Index(primaryBar, "Help [F1]")
+	if helpIdx < 0 {
+		t.Fatalf("missing Help [F1] in primary Focus Mode bar: %q", primaryBar)
+	}
+	updated, _ = fs.Update(tea.MouseMsg{X: ansi.StringWidth(primaryBar[:helpIdx]) + 1, Y: fs.contentHeight(), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if !fs.HelpVisible {
+		t.Fatal("clicking Help [F1] chip did not open help overlay")
+	}
+}
