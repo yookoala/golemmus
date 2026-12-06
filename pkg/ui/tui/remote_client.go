@@ -702,6 +702,20 @@ func (c *RemoteAgentClient) SubagentInspect(subagentID string, limit int, before
 	return result, nil
 }
 
+// TerminateSubagent cancels one specific subagent (controller only).
+func (c *RemoteAgentClient) TerminateSubagent(subagentID, reason string) error {
+	return c.call(wire.MethodTerminateSubagent, wire.TerminateSubagentParams{SubagentID: subagentID, Reason: reason}, nil)
+}
+
+// BackgroundSubagent detaches one specific active foreground subagent (controller only).
+func (c *RemoteAgentClient) BackgroundSubagent(subagentID string) (bool, error) {
+	var result wire.BackgroundSubagentResult
+	if err := c.call(wire.MethodBackgroundSubagent, wire.BackgroundSubagentParams{SubagentID: subagentID}, &result); err != nil {
+		return false, err
+	}
+	return result.Backgrounded, nil
+}
+
 // BashJobsState reports the hub-side snapshot of one session's bash jobs.
 func (c *RemoteAgentClient) BashJobsState(sessionID string) (wire.BashJobsStateResult, error) {
 	var result wire.BashJobsStateResult

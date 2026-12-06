@@ -55,6 +55,8 @@ const (
 	MethodSandboxCancel           = "sandbox_cancel"
 	MethodSubagentsState          = "subagents_state"
 	MethodSubagentInspect         = "subagent_inspect"
+	MethodTerminateSubagent       = "terminate_subagent"
+	MethodBackgroundSubagent      = "background_subagent"
 	MethodBashJobsState           = "bash_jobs_state"
 	MethodBashJobInspect          = "bash_job_inspect"
 	MethodBashJobTerminate        = "bash_job_terminate"
@@ -745,15 +747,16 @@ type SubagentsStateParams struct {
 // agent, shaped like the lifecycle events the same child emits on the parent
 // bus: a viewer that attaches mid-turn seeds its subagent tabs from it.
 type SubagentSummary struct {
-	ID             string  `json:"id"`
-	ParentID       string  `json:"parent_id,omitempty"`
-	Description    string  `json:"description,omitempty"`
-	ProviderName   string  `json:"provider_name,omitempty"`
-	ModelLabel     string  `json:"model_label,omitempty"`
-	State          string  `json:"state"`
-	ExecutorID     string  `json:"executor_id,omitempty"`
-	ElapsedSeconds float64 `json:"elapsed_seconds"`
-	Background     bool    `json:"background,omitempty"`
+	ID             string               `json:"id"`
+	ParentID       string               `json:"parent_id,omitempty"`
+	Description    string               `json:"description,omitempty"`
+	ProviderName   string               `json:"provider_name,omitempty"`
+	ModelLabel     string               `json:"model_label,omitempty"`
+	State          string               `json:"state"`
+	ExecutorID     string               `json:"executor_id,omitempty"`
+	ElapsedSeconds float64              `json:"elapsed_seconds"`
+	Background     bool                 `json:"background,omitempty"`
+	Setup          *agent.SubagentSetup `json:"setup,omitempty"`
 }
 
 // SubagentsStateResult is the bounded depth-first snapshot of one runtime's
@@ -781,6 +784,30 @@ type SubagentInspectResult struct {
 	OldestItemID string `json:"oldest_item_id,omitempty"`
 	HasMore      bool   `json:"has_more"`
 	TotalItems   int    `json:"total_items"`
+}
+
+// TerminateSubagentParams requests cancelling one specific subagent (and its
+// active descendants) on the attached session.
+type TerminateSubagentParams struct {
+	SubagentID string `json:"subagent_id"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// TerminateSubagentResult carries the terminated subagent's final outcome.
+type TerminateSubagentResult struct {
+	Result agent.SubagentResult `json:"result"`
+}
+
+// BackgroundSubagentParams requests detaching one specific active foreground
+// subagent so its parent spawn_subagent call returns immediately.
+type BackgroundSubagentParams struct {
+	SubagentID string `json:"subagent_id"`
+}
+
+// BackgroundSubagentResult reports whether the targeted subagent transitioned
+// from foreground to background.
+type BackgroundSubagentResult struct {
+	Backgrounded bool `json:"backgrounded"`
 }
 
 // RewindEntry describes one chronological marker in a session's rewind timeline.

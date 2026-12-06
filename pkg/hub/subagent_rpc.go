@@ -115,6 +115,7 @@ func (h *Hub) handleSubagentsState(c *conn, request wire.Request) (any, string) 
 			ExecutorID:     entry.ExecutorID,
 			ElapsedSeconds: entry.ElapsedSeconds,
 			Background:     entry.Background,
+			Setup:          entry.Setup,
 		})
 	}
 	return wire.SubagentsStateResult{Subagents: summaries}, ""
@@ -149,4 +150,42 @@ func (h *Hub) handleSubagentInspect(c *conn, request wire.Request) (any, string)
 		HasMore:      page.HasMore,
 		TotalItems:   page.TotalItems,
 	}, ""
+}
+
+// handleTerminateSubagent cancels one specific subagent (and its active
+// descendants) on the attached session. Controller-only.
+func (h *Hub) handleTerminateSubagent(c *conn, request wire.Request) (any, string) {
+	var params wire.TerminateSubagentParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SubagentID == "" {
+		return nil, fmt.Sprintf("%s: subagent_id is required", request.Method)
+	}
+	runtime := c.attachedRuntime()
+	if runtime == nil {
+		return nil, fmt.Sprintf("%s: no attached session", request.Method)
+	}
+	result, err := runtime.Agent.TerminateSubagent(params.SubagentID, params.Reason)
+	if err != nil {
+		return nil, fmt.Sprintf("%s: %v", request.Method, err)
+	}
+	return wire.TerminateSubagentResult{Result: result}, ""
+}
+
+// handleBackgroundSubagent detaches one specific active foreground subagent on
+// the attached session. Controller-only.
+func (h *Hub) handleBackgroundSubagent(c *conn, request wire.Request) (any, string) {
+	var params wire.BackgroundSubagentParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SubagentID == "" {
+		return nil, fmt.Sprintf("%s: subagent_id is required", request.Method)
+	}
+	runtime := c.attachedRuntime()
+	if runtime == nil {
+		return nil, fmt.Sprintf("%s: no attached session", request.Method)
+	}
+	return wire.BackgroundSubagentResult{Backgrounded: runtime.Agent.BackgroundSubagent(params.SubagentID)}, ""
 }

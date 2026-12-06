@@ -651,6 +651,23 @@ func (a *Agent) BackgroundSubagents() bool {
 	return a.subagents.BackgroundActive()
 }
 
+// TerminateSubagent cancels a specific subagent and any active descendants it owns.
+func (a *Agent) TerminateSubagent(subagentID, reason string) (SubagentResult, error) {
+	if a == nil || a.subagents == nil {
+		return SubagentResult{}, fmt.Errorf("subagent manager is not configured")
+	}
+	return a.subagents.Terminate(subagentID, reason)
+}
+
+// BackgroundSubagent detaches a specific active foreground subagent so its
+// waiting spawn_subagent tool call returns immediately while it keeps running.
+func (a *Agent) BackgroundSubagent(subagentID string) bool {
+	if a == nil || a.subagents == nil {
+		return false
+	}
+	return a.subagents.Background(subagentID)
+}
+
 // BashJobs returns the agent's bash job manager.
 func (a *Agent) BashJobs() *BashJobManager {
 	if a == nil {

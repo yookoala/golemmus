@@ -415,6 +415,14 @@ func (c *SimAgentClient) SubagentsState(string) (wire.SubagentsStateResult, erro
 	return wire.SubagentsStateResult{}, nil
 }
 
+func (c *SimAgentClient) TerminateSubagent(string, string) error {
+	return nil
+}
+
+func (c *SimAgentClient) BackgroundSubagent(string) (bool, error) {
+	return false, nil
+}
+
 func (c *SimAgentClient) BashJobsState(string) (wire.BashJobsStateResult, error) {
 	return wire.BashJobsStateResult{}, nil
 }

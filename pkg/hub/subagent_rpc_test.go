@@ -264,3 +264,109 @@ func TestHubSubagentInspectIncludesSetup(t *testing.T) {
 		t.Fatalf("subagent_inspect setup = %+v", res.Window.Items[0].SubagentSetup)
 	}
 }
+
+func TestHubTargetedSubagentControlRPCs(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var parentSpawns sync.Map
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, message := range payload.Messages {
+			if message.Role == "user" {
+				latestUser = message.Content
+			}
+		}
+		switch {
+		case latestUser == "spawn foreground child":
+			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
+				writeExecutorCompletion(writer, map[string]any{
+					"tool_calls": []any{executorTestCall("fg-spawn", "spawn_subagent", `{"prompt":"FG_CHILD_TASK","description":"fg task","background":false}`)},
+				}, "tool_calls")
+				return
+			}
+			writeExecutorCompletion(writer, map[string]any{"content": "parent resumed"}, "stop")
+		case latestUser == "FG_CHILD_TASK":
+			select {
+			case <-release:
+			case <-request.Context().Done():
+				return
+			}
+			writeExecutorCompletion(writer, map[string]any{"content": "child finished"}, "stop")
+		default:
+			writeExecutorCompletion(writer, map[string]any{"content": "default"}, "stop")
+		}
+	}))
+	defer server.Close()
+	defer releaseAll()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "ctrl-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	rt := h.sup.runtimeFor(created.SessionID)
+
+	mustRPC(t, controller, "ctrl-send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "spawn foreground child", TurnID: "fg-turn"}})
+	if !waitForActiveSubagents(t, rt, 10*time.Second) {
+		t.Fatal("foreground subagent never became active")
+	}
+	snap := rt.Agent.SubagentSnapshot()
+	if len(snap) == 0 {
+		t.Fatal("SubagentSnapshot empty")
+	}
+	childID := snap[0].ID
+
+	viewer := dialRawHub(t, h)
+	mustRPC(t, viewer, "view-attach", wire.MethodSessionsView, wire.SessionsAttachParams{SessionID: created.SessionID})
+
+	// Viewer must be refused for both targeted control RPCs.
+	if frame := rpcRoundTrip(t, viewer, "view-bg", wire.MethodBackgroundSubagent, wire.BackgroundSubagentParams{SubagentID: childID}); frame.Error == "" {
+		t.Fatalf("viewer background_subagent succeeded unexpectedly: %+v", frame)
+	}
+	if frame := rpcRoundTrip(t, viewer, "view-term", wire.MethodTerminateSubagent, wire.TerminateSubagentParams{SubagentID: childID, Reason: "no"}); frame.Error == "" {
+		t.Fatalf("viewer terminate_subagent succeeded unexpectedly: %+v", frame)
+	}
+
+	// Controller can background the targeted subagent.
+	bgFrame := mustRPC(t, controller, "ctrl-bg", wire.MethodBackgroundSubagent, wire.BackgroundSubagentParams{SubagentID: childID})
+	var bgRes wire.BackgroundSubagentResult
+	if err := json.Unmarshal(bgFrame.Result, &bgRes); err != nil {
+		t.Fatalf("decode background_subagent result: %v", err)
+	}
+	if !bgRes.Backgrounded {
+		t.Fatalf("background_subagent result = %+v, want Backgrounded=true", bgRes)
+	}
+
+	// subagents_state reflects Background=true and non-nil Setup.
+	state := decodeSubagentsState(t, mustRPC(t, controller, "ctrl-state", wire.MethodSubagentsState, wire.SubagentsStateParams{}))
+	if len(state.Subagents) != 1 || !state.Subagents[0].Background || state.Subagents[0].Setup == nil || state.Subagents[0].Setup.Prompt != "FG_CHILD_TASK" {
+		t.Fatalf("subagents_state after background = %+v", state.Subagents)
+	}
+
+	// Controller can terminate the targeted subagent.
+	termFrame := mustRPC(t, controller, "ctrl-term", wire.MethodTerminateSubagent, wire.TerminateSubagentParams{SubagentID: childID, Reason: "terminated by controller"})
+	var termRes wire.TerminateSubagentResult
+	if err := json.Unmarshal(termFrame.Result, &termRes); err != nil {
+		t.Fatalf("decode terminate_subagent result: %v", err)
+	}
+	if termRes.Result.SubagentID != childID || termRes.Result.FailureCode != "canceled" {
+		t.Fatalf("terminate_subagent result = %+v", termRes)
+	}
+}
