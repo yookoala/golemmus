@@ -41,6 +41,7 @@ type BasicStateModel struct {
 	SessionBrowser         component.SessionBrowserModel
 	RewindPicker           component.RewindPickerModel
 	BashModal              component.BashModalModel
+	TableModal             component.TableModalModel
 	StopConfirmationUntil     time.Time
 	SubagentStopConfirmID     string
 	SubagentStopConfirmUntil  time.Time
@@ -55,6 +56,8 @@ type BasicStateModel struct {
 	RewindPickerVisible    bool
 	BashModalVisible       bool
 	bashModalPrevFocus     BasicStateFocus
+	TableModalVisible      bool
+	tableModalPrevFocus    BasicStateFocus
 	executorFlow           *executorFlowState
 	sessionSandbox         *wire.SandboxSessionStateInfo
 	CommandsLoaded         bool
@@ -86,6 +89,7 @@ const (
 	FocusSessionBrowser
 	FocusRewindPicker
 	FocusBashModal
+	FocusTableModal
 	FocusBackgroundDrawer
 )
 
@@ -703,6 +707,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.closeBashModal()
 	case component.BashModalTerminateMsg:
 		return m.terminateBashFromModal(msg)
+	case component.OpenTableModalMsg:
+		return m.openTableModal(msg)
+	case component.TableModalCloseMsg:
+		return m.closeTableModal()
 	case bashTerminateResultMsg:
 		if msg.err != nil {
 			m.SessionError = "Failed to terminate bash job: " + msg.err.Error()
@@ -771,6 +779,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
 			m.bindActiveConversation(true)
+			m.syncTableModalLive()
 		}
 		if subagentTabsChanged || m.backgroundBarHeight() != previousBgBarHeight {
 			m.resize(m.ViewWidth, m.ViewHeight)
@@ -841,6 +850,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
 	case tea.MouseMsg:
+		if m.TableModalVisible {
+			if m.MouseMode && msg.Action == tea.MouseActionPress && tea.MouseEvent(msg).IsWheel() {
+				var cmd tea.Cmd
+				m.TableModal, cmd = m.TableModal.Update(msg)
+				return m, cmd
+			}
+			return m, nil
+		}
 		if m.BashModalVisible {
 			if m.MouseMode && msg.Action == tea.MouseActionPress && tea.MouseEvent(msg).IsWheel() {
 				var cmd tea.Cmd
@@ -914,6 +931,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.OutputBox, cmd = m.OutputBox.Update(msg)
 		return m, cmd
 	case tea.KeyMsg:
+		if m.TableModalVisible {
+			var cmd tea.Cmd
+			m.TableModal, cmd = m.TableModal.Update(msg)
+			return m, cmd
+		}
 		if m.BashModalVisible {
 			var cmd tea.Cmd
 			m.BashModal, cmd = m.BashModal.Update(msg)
@@ -1553,6 +1575,9 @@ func (m *BasicStateModel) resize(width, height int) {
 	if m.BashModalVisible {
 		m.BashModal.SetSize(width, height)
 	}
+	if m.TableModalVisible {
+		m.TableModal.SetSize(width, height)
+	}
 }
 
 func (m *BasicStateModel) syncAgentCommands() {
@@ -1681,6 +1706,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.BashModalVisible {
 		view = overlayModal(view, m.BashModal.View(), m.ViewWidth, m.ViewHeight)
+	}
+	if m.TableModalVisible {
+		view = overlayModal(view, m.TableModal.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
 }

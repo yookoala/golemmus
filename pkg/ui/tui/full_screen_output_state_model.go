@@ -16,12 +16,14 @@ import (
 // FullScreenOutputStateModel presents the transcript without the prompt and sidebar.
 type FullScreenOutputStateModel struct {
 	GlobalState
-	OutputBox      component.OutputBoxCompModel
-	HelpVisible    bool
-	peekActive     bool
-	peekFrame      int
-	peekColorIndex int
-	rewindPreview  *rewindPreviewState
+	OutputBox         component.OutputBoxCompModel
+	TableModal        component.TableModalModel
+	TableModalVisible bool
+	HelpVisible       bool
+	peekActive        bool
+	peekFrame         int
+	peekColorIndex    int
+	rewindPreview     *rewindPreviewState
 }
 
 type rewindPreviewState struct {
@@ -69,6 +71,35 @@ func NewRewindPreviewFullScreenModel(global GlobalState, previewConv *component.
 func (m FullScreenOutputStateModel) Init() tea.Cmd { return nil }
 
 func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case component.OpenTableModalMsg:
+		if m.rewindPreview != nil {
+			return m, nil
+		}
+		if data, ok := extractTableModalData(m.OutputBox.Transcript, msg); ok {
+			m.TableModal = component.NewTableModalModel(data, m.ViewWidth, m.ViewHeight)
+			m.TableModalVisible = true
+		}
+		return m, nil
+	case component.TableModalCloseMsg:
+		m.TableModalVisible = false
+		return m, nil
+	}
+	if m.TableModalVisible {
+		if _, ok := msg.(tea.KeyMsg); ok {
+			var cmd tea.Cmd
+			m.TableModal, cmd = m.TableModal.Update(msg)
+			return m, cmd
+		}
+		if mouse, ok := msg.(tea.MouseMsg); ok {
+			if m.MouseMode && mouse.Action == tea.MouseActionPress && tea.MouseEvent(mouse).IsWheel() {
+				var cmd tea.Cmd
+				m.TableModal, cmd = m.TableModal.Update(mouse)
+				return m, cmd
+			}
+			return m, nil
+		}
+	}
 	if key, ok := msg.(tea.KeyMsg); ok {
 		if m.HelpVisible {
 			switch key.String() {
@@ -118,6 +149,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.RefreshConversation && m.rewindPreview == nil {
 			m.bindActiveConversation()
+			m.syncTableModalLive()
 		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
@@ -139,6 +171,13 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	if mouse, ok := msg.(tea.MouseMsg); ok {
+		if m.rewindPreview == nil && !m.HelpVisible && mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
+			if mouse.Y >= 0 && mouse.Y < m.contentHeight() {
+				cmd := m.OutputBox.SelectItemAtRow(m.OutputBox.Viewport.YOffset + mouse.Y)
+				return m, cmd
+			}
+			return m, nil
+		}
 		switch mouse.Button {
 		case tea.MouseButtonWheelUp:
 			m.scroll(-3)
@@ -172,6 +211,18 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.OutputBox.Viewport.SetYOffset(0)
 	case "end":
 		m.OutputBox.Viewport.GotoBottom()
+	case "tab":
+		if m.rewindPreview == nil {
+			m.OutputBox.MoveSelection(1)
+		}
+	case "shift+tab":
+		if m.rewindPreview == nil {
+			m.OutputBox.MoveSelection(-1)
+		}
+	case "enter", " ":
+		if m.rewindPreview == nil && m.OutputBox.SelectedItemID != "" {
+			return m, m.OutputBox.ToggleSelectedItem()
+		}
 	}
 	return m, nil
 }
@@ -195,6 +246,9 @@ func (m FullScreenOutputStateModel) View() string {
 		visible = append(visible, "")
 	}
 	view := strings.Join(append(visible, m.statusBar()), "\n")
+	if m.TableModalVisible {
+		return overlayModal(view, m.TableModal.View(), m.ViewWidth, m.ViewHeight)
+	}
 	if m.HelpVisible {
 		return m.overlayHelp(view)
 	}
@@ -206,6 +260,23 @@ func (m *FullScreenOutputStateModel) resize(width, height int) {
 		return
 	}
 	m.OutputBox.SetSize(width, height)
+	if m.TableModalVisible {
+		m.TableModal.SetSize(width, height)
+	}
+}
+
+func (m *FullScreenOutputStateModel) syncTableModalLive() {
+	if !m.TableModalVisible || m.OutputBox.Transcript == nil {
+		return
+	}
+	data, ok := extractTableModalData(m.OutputBox.Transcript, component.OpenTableModalMsg{
+		ItemID:     m.TableModal.Data.ItemID,
+		TableIndex: m.TableModal.Data.TableIndex,
+		Reasoning:  m.TableModal.Data.Reasoning,
+	})
+	if ok {
+		m.TableModal.ApplyUpdate(data.Table)
+	}
 }
 
 func (m *FullScreenOutputStateModel) bindActiveConversation() {
