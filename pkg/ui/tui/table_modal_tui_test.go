@@ -77,15 +77,14 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 	model = updated.(BasicStateModel)
 	model.OutputBox.Refresh()
 
-	// Switch to OutputBox focus, select the table subwidget, and press Enter.
+	// Switch to OutputBox focus, focus the table subwidget, and press Enter.
 	model.Focus = FocusOutputBox
 	model.OutputBox.Focused = true
 	model.InputBox.Blur()
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
-	model = updated.(BasicStateModel)
 	wantTableID := component.TableSubwidgetID(textItemID, 0)
-	if model.OutputBox.SelectedItemID != wantTableID {
-		t.Fatalf("SelectedItemID = %q, want %q", model.OutputBox.SelectedItemID, wantTableID)
+	model.OutputBox.FocusItem(wantTableID)
+	if model.OutputBox.FocusedItemID() != wantTableID {
+		t.Fatalf("FocusedItemID = %q, want %q", model.OutputBox.FocusedItemID(), wantTableID)
 	}
 
 	var cmd tea.Cmd
@@ -170,17 +169,11 @@ func TestFullScreenOutputStateModel_TableModalClickKeyboardAndRewindGuard(t *tes
 
 	m, cmd := fs.Update(clickMsg)
 	fs = m.(FullScreenOutputStateModel)
-	if cmd != nil {
-		t.Fatalf("first click should select without opening, got cmd %v", cmd)
-	}
 	if fs.OutputBox.SelectedItemID != tableID {
-		t.Fatalf("first click selected %q, want %q", fs.OutputBox.SelectedItemID, tableID)
+		t.Fatalf("click selected %q, want %q", fs.OutputBox.SelectedItemID, tableID)
 	}
-
-	m, cmd = fs.Update(clickMsg)
-	fs = m.(FullScreenOutputStateModel)
 	if cmd == nil {
-		t.Fatal("second click should emit OpenTableModalMsg")
+		t.Fatal("click should emit OpenTableModalMsg")
 	}
 	m, _ = fs.Update(cmd())
 	fs = m.(FullScreenOutputStateModel)

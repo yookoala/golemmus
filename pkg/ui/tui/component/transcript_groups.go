@@ -7,9 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -166,17 +164,6 @@ func toolGroupFailureCountWithBash(items []transcript.Item, bashStates map[strin
 
 func toolGroupFailureCount(items []transcript.Item) int {
 	return toolGroupFailureCountWithBash(items, nil)
-}
-
-func toolGroupEdgeColor(state transcript.State) string {
-	switch state {
-	case transcript.StateRunning:
-		return "#854D0E"
-	case transcript.StateSucceeded:
-		return "#166534"
-	default:
-		return "#7F1D1D"
-	}
 }
 
 func toolGroupIsExpandedWithBash(group toolGroupBlock, expandedItems map[string]bool, bashStates map[string]BashWidgetStatus) bool {
@@ -338,19 +325,16 @@ func toolGroupSummaryWithBash(group toolGroupBlock, runner string, expanded bool
 	if running {
 		text += "..."
 	}
-	chevron := "▸"
-	if expanded {
-		chevron = "▾"
-	}
-	summary := text + " " + chevron
 
 	switch state {
 	case transcript.StateRunning:
-		return "\x1b[93m" + runner + "  " + summary + "\x1b[0m"
+		return renderSpinnerPrefix(runner) + " " + text
 	case transcript.StateSucceeded:
-		return "\x1b[32m✅  " + summary + "\x1b[0m"
+		return renderStatusCircle(statusColorSuccess) + " " + text
+	case transcript.StateCanceled:
+		return renderStatusCircle(statusColorWarning) + " " + text
 	default:
-		return "\x1b[31m❌  " + summary + "\x1b[0m"
+		return renderStatusCircle(statusColorFailure) + " " + text
 	}
 }
 
@@ -406,27 +390,6 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 	return b.String()
 }
 
-func renderEdgedBlockLines(text string, width int, edgeColor, edgeGlyph string) []string {
-	hasEdge := edgeGlyph != "" && width >= 3
-	wrapWidth := width
-	if hasEdge {
-		wrapWidth = width - 2
-	}
-	wrapped := sealANSILines(ansi.Wrap(text, max(1, wrapWidth), " "))
-	lines := strings.Split(wrapped, "\n")
-	if !hasEdge {
-		return lines
-	}
-	edgeCell := " "
-	if lipgloss.ColorProfile() != termenv.Ascii {
-		edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
-	}
-	for index := range lines {
-		lines[index] = edgeCell + " " + lines[index]
-	}
-	return lines
-}
-
 func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID string, expandedItems map[string]bool, cache *transcriptRenderCache, runner string, bashStates map[string]BashWidgetStatus) transcriptGroupRenderCacheEntry {
 	expanded := toolGroupIsExpandedWithBash(group, expandedItems, bashStates)
 	key := toolGroupCacheKey(group, width, selectedItemID, expanded, expandedItems, runner, bashStates)
@@ -436,13 +399,18 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 		}
 	}
 
-	groupState := toolGroupStateWithBash(group.Items, bashStates)
-	groupEdgeColor := toolGroupEdgeColor(groupState)
-	headerEdgeColor, headerEdgeGlyph := groupEdgeColor, "▎"
-	if selectedItemID == group.ID {
-		headerEdgeColor, headerEdgeGlyph = inputAccentFocused, "▌"
+	gutterWidth := 0
+	if width >= 3 {
+		gutterWidth = 2
 	}
-	headerLines := renderEdgedBlockLines(toolGroupSummaryWithBash(group, runner, expanded, bashStates), width, headerEdgeColor, headerEdgeGlyph)
+	wrapWidth := max(1, width-gutterWidth)
+	summary := toolGroupSummaryWithBash(group, runner, expanded, bashStates)
+	var headerLines []string
+	if !expanded {
+		headerLines = []string{truncateSingleLine(summary, wrapWidth)}
+	} else {
+		headerLines = strings.Split(sealANSILines(ansi.Wrap(summary, wrapWidth, " ")), "\n")
+	}
 
 	allLines := make([]string, 0, len(headerLines)+len(group.Items))
 	allLines = append(allLines, headerLines...)
@@ -450,14 +418,10 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 
 	if expanded {
 		childSpans = make([]groupChildSpan, 0, len(group.Items))
-		childWrapWidth := width
-		hasEdge := width >= 3
 		hasIndent := width >= 5
-		if hasEdge {
-			childWrapWidth -= 2
-		}
+		childWrapWidth := wrapWidth
 		if hasIndent {
-			childWrapWidth -= 2
+			childWrapWidth = max(1, wrapWidth-2)
 		}
 		for _, child := range group.Items {
 			childID := string(child.ID)
@@ -467,25 +431,17 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 			if !visible {
 				continue
 			}
-			wrappedChild := sealANSILines(ansi.Wrap(childText, max(1, childWrapWidth), " "))
-			childLines := strings.Split(wrappedChild, "\n")
-			edgeColor, edgeGlyph := groupEdgeColor, "▎"
-			if selectedItemID == childID {
-				edgeColor, edgeGlyph = inputAccentFocused, "▌"
+			var childLines []string
+			if !childExpanded {
+				childLines = []string{truncateSingleLine(childText, childWrapWidth)}
+			} else {
+				wrappedChild := sealANSILines(ansi.Wrap(childText, childWrapWidth, " "))
+				childLines = strings.Split(wrappedChild, "\n")
 			}
-			edgeCell := " "
-			if hasEdge && lipgloss.ColorProfile() != termenv.Ascii {
-				edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
-			}
-			for index := range childLines {
-				prefix := ""
-				if hasEdge {
-					prefix += edgeCell + " "
+			if hasIndent {
+				for index := range childLines {
+					childLines[index] = "  " + childLines[index]
 				}
-				if hasIndent {
-					prefix += "  "
-				}
-				childLines[index] = prefix + childLines[index]
 			}
 			childStart := len(allLines)
 			allLines = append(allLines, childLines...)
@@ -499,9 +455,10 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 
 	entry := transcriptGroupRenderCacheEntry{
 		key:        key,
-		wrapped:    strings.Join(allLines, "\n"),
+		lines:      allLines,
 		rowCount:   len(allLines),
 		headerRows: len(headerLines),
+		isExpanded: expanded,
 		childSpans: childSpans,
 	}
 	if cache != nil {

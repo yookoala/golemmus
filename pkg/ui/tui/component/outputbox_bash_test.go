@@ -56,13 +56,19 @@ func TestOutputBox_BashWidgetOpensModalAndSupportsArrowNavigation(t *testing.T) 
 		t.Fatalf("raw bash command must not leak inline into transcript:\n%s", rendered)
 	}
 
-	// Arrow Down selects the widget.
-	box, cmd := box.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if cmd != nil {
-		t.Fatalf("expected nil cmd on selection move")
+	// Focus the bash widget via Arrow Down (line-by-line from user message to bash widget).
+	var cmd tea.Cmd
+	for i := 0; i < 12; i++ {
+		box, cmd = box.Update(tea.KeyMsg{Type: tea.KeyDown})
+		if cmd != nil {
+			t.Fatalf("expected nil cmd on focus move")
+		}
+		if strings.Contains(box.FocusedItemID(), "tool") {
+			break
+		}
 	}
-	if box.SelectedItemID == "" {
-		t.Fatalf("expected bash widget to be selected after KeyDown")
+	if !strings.Contains(box.FocusedItemID(), "tool") {
+		t.Fatalf("expected bash widget to be focused after KeyDown, got %q", box.FocusedItemID())
 	}
 
 	// Enter emits OpenBashModalMsg and does NOT expand raw JSON inline.

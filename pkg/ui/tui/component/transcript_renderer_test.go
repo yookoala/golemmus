@@ -48,8 +48,8 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 		if !strings.Contains(line, "48;2;38;38;38") {
 			t.Errorf("block row %d lacks #262626 background: %q", index, line)
 		}
-		if !strings.Contains(line, "38;2;94;234;211") || !strings.Contains(ansi.Strip(line), "▌") {
-			t.Errorf("block row %d lacks teal block edge: %q", index, line)
+		if !strings.Contains(line, "38;2;94;234;211") || !strings.Contains(ansi.Strip(line), "▎") {
+			t.Errorf("block row %d lacks teal bar edge: %q", index, line)
 		}
 	}
 	if !strings.Contains(strings.Join(block, "\n"), "38;2;226;232;240") {
@@ -101,7 +101,8 @@ func TestRenderTranscriptUserMessageBlockFallbackAndNarrowASCII(t *testing.T) {
 
 func isBlankUserBlockRow(row string) bool {
 	plain := ansi.Strip(row)
-	return strings.HasPrefix(plain, "▌") && strings.TrimSpace(strings.TrimPrefix(plain, "▌")) == ""
+	return (strings.HasPrefix(plain, "▎") && strings.TrimSpace(strings.TrimPrefix(plain, "▎")) == "") ||
+		(strings.HasPrefix(plain, "▌") && strings.TrimSpace(strings.TrimPrefix(plain, "▌")) == "")
 }
 
 func TestRenderTranscriptEmptyHasNoTopMargin(t *testing.T) {
@@ -180,15 +181,15 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	if !strings.HasPrefix(visible, "\n▌") || !strings.Contains(visible, "\n▌  question") || !strings.Contains(visible, "\n▌  - · -") {
+	if !strings.HasPrefix(visible, "\n▎") || !strings.Contains(visible, "\n▎  question") || !strings.Contains(visible, "\n▎  - · -") {
 		t.Fatalf("user input-box block missing: %q", visible)
 	}
-	for _, expected := range []string{"▎ Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "answer", "▎ ✅  Read file \"a\"", "▎ ✓  Conversation compacted"} {
+	for _, expected := range []string{"▎ ● Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "  answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("rendered transcript missing %q in %q", expected, visible)
 		}
 	}
-	if !strings.Contains(rendered.Content, "Thought\x1b[0m\x1b[38;5;245m") || !strings.Contains(rendered.Content, "\x1b[32m✅  ") {
+	if !strings.Contains(rendered.Content, "Thought\x1b[0m\x1b[38;5;245m") || !strings.Contains(rendered.Content, "38;2;34;197;94m●") {
 		t.Fatalf("renderer-owned styles missing: %q", rendered.Content)
 	}
 	if strings.Contains(rendered.Content, "file contents") {
@@ -217,7 +218,7 @@ func TestRenderTranscriptRendersAssistantMarkdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	for _, expected := range []string{"plain bold italic code", strings.Repeat("─", 40), "┌─ go", "│ x := 1", "└"} {
+	for _, expected := range []string{"plain bold italic code", strings.Repeat("─", 38), "┌─ go", "│ x := 1", "└"} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("rendered markdown missing %q in %q", expected, visible)
 		}
@@ -231,19 +232,29 @@ func TestRenderTranscriptRendersAssistantMarkdown(t *testing.T) {
 
 func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndUsesSelectedEdge(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
-	reasoning := renderMarkdownTranscriptItem(t, transcript.KindReasoning, "plain **bold** tail", 80, true, false)
+	reasoningSnap := markdownTranscriptSnapshot(transcript.KindReasoning, "plain **bold** tail")
+	reasoning, err := renderTranscriptWithOptions(reasoningSnap, 80, "", nil, nil, nil, transcriptRenderOptions{
+		runner:     "⠋",
+		focusedRow: 1,
+		showFocus:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	visible := ansi.Strip(reasoning.Content)
-	if !strings.Contains(visible, "▌ Thinking... (~5 tokens)\n▌ \n▌ plain bold tail") {
-		t.Fatalf("selected reasoning = %q", visible)
+	if !strings.Contains(visible, "▌ ⠋ Thinking... (~5 tokens)\n▎ \n▎ plain bold tail") {
+		t.Fatalf("focused reasoning = %q", visible)
 	}
-	selectedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▌") + " "
-	for row, line := range strings.Split(strings.TrimPrefix(reasoning.Content, "\n"), "\n") {
-		if !strings.HasPrefix(line, selectedEdge) {
-			t.Errorf("selected reasoning row %d lacks teal block edge: %q", row, line)
+	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▌") + " "
+	unfocusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
+	rLines := strings.Split(strings.TrimPrefix(reasoning.Content, "\n"), "\n")
+	if !strings.HasPrefix(rLines[0], focusedEdge) {
+		t.Errorf("focused reasoning row 0 lacks slate focused bar: %q", rLines[0])
+	}
+	for row := 1; row < len(rLines); row++ {
+		if !strings.HasPrefix(rLines[row], unfocusedEdge) {
+			t.Errorf("unfocused reasoning row %d lacks slate unfocused bar: %q", row, rLines[row])
 		}
-	}
-	if strings.Contains(visible, "* ") {
-		t.Fatalf("selection prefix remains in reasoning output: %q", visible)
 	}
 	if !strings.Contains(reasoning.Content, "\x1b[38;5;245mplain ") || !strings.Contains(reasoning.Content, "\x1b[38;5;245m tail\x1b[0m") {
 		t.Fatalf("unstyled reasoning text lost dim grey around bold segment: %q", reasoning.Content)
@@ -252,9 +263,17 @@ func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndUsesSelectedEdge(t *t
 		t.Fatalf("reasoning bold segment missing bold orange style: %q", reasoning.Content)
 	}
 
-	selected := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "*italic*", 80, true, false)
-	if got := ansi.Strip(selected.Content); !strings.Contains(got, "▌ italic") || strings.Contains(got, "* ") {
-		t.Fatalf("selected assistant did not use only its edge: %q", got)
+	assistantSnap := markdownTranscriptSnapshot(transcript.KindAssistantText, "*italic*")
+	focusedAssistant, err := renderTranscriptWithOptions(assistantSnap, 80, "", nil, nil, nil, transcriptRenderOptions{
+		runner:     "⠋",
+		focusedRow: 1,
+		showFocus:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ansi.Strip(focusedAssistant.Content); !strings.Contains(got, "▌ italic") || strings.Contains(got, "* ") {
+		t.Fatalf("focused assistant did not use only its edge: %q", got)
 	}
 
 	collapsed := renderMarkdownTranscriptItem(t, transcript.KindReasoning, "**hidden**", 80, false, true)
@@ -265,41 +284,56 @@ func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndUsesSelectedEdge(t *t
 
 func TestRenderTranscriptSelectedAssistantKeepsMarkdownBlocksIntact(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
-	rendered := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\nx := 1\n```\n---", 32, true, false)
-	selectedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▌") + " "
+	snap := markdownTranscriptSnapshot(transcript.KindAssistantText, "```go\nx := 1\n```\n---")
+	rendered, err := renderTranscriptWithOptions(snap, 32, "", nil, nil, nil, transcriptRenderOptions{
+		runner:     "⠋",
+		focusedRow: 2,
+		showFocus:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▌") + " "
 	lines := strings.Split(rendered.Content, "\n")
 	lines = lines[1:]
 	if len(lines) != 4 {
-		t.Fatalf("selected assistant has %d rows, want box + ruler: %q", len(lines), rendered.Content)
+		t.Fatalf("assistant has %d rows, want box + ruler: %q", len(lines), rendered.Content)
 	}
 	for row, line := range lines {
-		if !strings.HasPrefix(line, selectedEdge) {
-			t.Errorf("selected assistant row %d lacks teal block edge: %q", row, line)
+		if row == 1 {
+			if !strings.HasPrefix(line, focusedEdge) {
+				t.Errorf("focused assistant row %d lacks teal block edge: %q", row, line)
+			}
+		} else {
+			if !strings.HasPrefix(line, "  ") {
+				t.Errorf("unfocused assistant row %d lacks blank 2-cell gutter: %q", row, line)
+			}
 		}
 		if width := ansi.StringWidth(line); width != 32 {
-			t.Errorf("selected assistant row %d width = %d, want 32: %q", row, width, line)
-		}
-		if strings.Contains(ansi.Strip(line), "* ") {
-			t.Errorf("selected assistant row %d retains prefix: %q", row, line)
+			t.Errorf("assistant row %d width = %d, want 32: %q", row, width, line)
 		}
 	}
 	if !strings.HasSuffix(ansi.Strip(lines[0]), "┐") || !strings.Contains(ansi.Strip(lines[3]), strings.Repeat("─", 30)) {
-		t.Fatalf("selected edge damaged box or ruler: %q", rendered.Content)
+		t.Fatalf("gutter damaged box or ruler: %q", rendered.Content)
 	}
 }
 
 func TestRenderTranscriptSelectedToolUsesTealBlockEdge(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
-	rendered, err := renderTranscriptWithState(toolTranscriptSnapshot(transcript.StateSucceeded), 80, "tool", nil, nil)
+	rendered, err := renderTranscriptWithOptions(toolTranscriptSnapshot(transcript.StateSucceeded), 80, "", nil, nil, nil, transcriptRenderOptions{
+		runner:     "⠋",
+		focusedRow: 1,
+		showFocus:  true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▌") + " "
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▌") + " "
 	if !strings.HasPrefix(strings.TrimPrefix(rendered.Content, "\n"), wantEdge) {
-		t.Fatalf("selected tool edge = %q, want teal block prefix %q", rendered.Content, wantEdge)
+		t.Fatalf("focused tool edge = %q, want blue block prefix %q", rendered.Content, wantEdge)
 	}
 	if strings.Contains(ansi.Strip(rendered.Content), "* ") {
-		t.Fatalf("selected tool retained selection prefix: %q", ansi.Strip(rendered.Content))
+		t.Fatalf("focused tool retained selection prefix: %q", ansi.Strip(rendered.Content))
 	}
 }
 
@@ -314,26 +348,26 @@ func TestRenderTranscriptReasoningLabelPrecedesBlockAndRulerRows(t *testing.T) {
 		{name: "ruler-start", text: "---", body: strings.Repeat("─", 14)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			rendered := renderMarkdownTranscriptItem(t, transcript.KindReasoning, test.text, 30, false, false)
+			rendered := renderMarkdownTranscriptItem(t, transcript.KindReasoning, test.text, 40, false, false)
 			lines := strings.Split(ansi.Strip(rendered.Content), "\n")
 			lines = lines[1:]
-			if len(lines) < 3 || !strings.HasPrefix(lines[0], "▎ Thinking...") || lines[1] != "▎ " {
+			if len(lines) < 3 || !strings.Contains(lines[0], "Thinking...") || lines[1] != "▎ " {
 				t.Fatalf("reasoning label + blank bar row = %q, want title + blank bar row", lines)
 			}
 			wantBody := test.body
 			if test.name == "ruler-start" {
-				wantBody = strings.Repeat("─", 28)
+				wantBody = strings.Repeat("─", 38)
 			}
 			if !strings.HasPrefix(lines[2], "▎ "+wantBody) {
 				t.Fatalf("markdown did not start intact below the label + blank row: %q", lines)
 			}
 			for row, line := range strings.Split(rendered.Content, "\n") {
-				if width := ansi.StringWidth(line); width > 30 {
-					t.Errorf("reasoning row %d width = %d, want <=30: %q", row, width, line)
+				if width := ansi.StringWidth(line); width > 40 {
+					t.Errorf("reasoning row %d width = %d, want <=40: %q", row, width, line)
 				}
 			}
-			if width := ansi.StringWidth(lines[2]); width != 30 {
-				t.Errorf("first markdown row width = %d, want 30: %q", width, lines[2])
+			if width := ansi.StringWidth(lines[2]); width != 40 {
+				t.Errorf("first markdown row width = %d, want 40: %q", width, lines[2])
 			}
 			if test.name == "fence-start" && !strings.HasSuffix(lines[2], "┐") {
 				t.Errorf("top border did not remain on one intact row: %q", lines[2])
@@ -346,7 +380,7 @@ func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	for _, kind := range []transcript.Kind{transcript.KindAssistantText, transcript.KindReasoning} {
 		t.Run(string(kind), func(t *testing.T) {
-			rendered := renderMarkdownTranscriptItem(t, kind, "okay\n```go\nx := 1\n```\n---", 30, false, false)
+			rendered := renderMarkdownTranscriptItem(t, kind, "okay\n```go\nx := 1\n```\n---", 40, false, false)
 			span := rendered.ItemRows["markdown"]
 			lines := strings.Split(rendered.Content, "\n")
 			wantRows := 5
@@ -356,20 +390,20 @@ func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
 			if span.End-span.Start != wantRows {
 				t.Fatalf("markdown rows = %+v, want %d rows (prose + box + ruler + label + blank)", span, wantRows)
 			}
-			edge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render("▎") + " "
+			edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
 			if kind == transcript.KindAssistantText {
-				edge = ""
+				edge = "  "
 			}
 			for row := span.Start; row < span.End; row++ {
-				if edge != "" && !strings.HasPrefix(lines[row], edge) {
-					t.Errorf("row %d lacks reasoning edge: %q", row-span.Start, lines[row])
+				if !strings.HasPrefix(lines[row], edge) {
+					t.Errorf("row %d lacks expected gutter: %q", row-span.Start, lines[row])
 				}
 			}
 		})
 	}
 
 	setTranscriptTestColorProfile(t, termenv.Ascii)
-	ascii := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\nx := 1\n```\n---", 12, false, false)
+	ascii := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\nx := 1\n```\n---", 14, false, false)
 	if got := ansi.Strip(ascii.Content); !strings.Contains(got, "+- go") || !strings.Contains(got, "| x := 1") || !strings.Contains(got, strings.Repeat("-", 12)) {
 		t.Fatalf("ASCII markdown fallback = %q", got)
 	}
@@ -378,8 +412,8 @@ func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
 	}
 
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
-	narrow := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```\nabcdef\n```", 3, false, false)
-	if got := strings.TrimPrefix(ansi.Strip(narrow.Content), "\n"); got != "abc\ndef" {
+	narrow := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```\nabcdef\n```", 2, false, false)
+	if got := strings.TrimPrefix(ansi.Strip(narrow.Content), "\n"); got != "ab\ncd\nef" {
 		t.Fatalf("narrow code block = %q, want wrapped plain code", got)
 	}
 }
@@ -387,14 +421,14 @@ func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
 func TestRenderTranscriptMarkdownUnclosedMarkersAndFences(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	inline := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "unclosed **bold *italic `code", 80, false, false)
-	if got := strings.TrimPrefix(ansi.Strip(inline.Content), "\n"); got != "unclosed **bold *italic `code" {
+	if got := strings.TrimPrefix(ansi.Strip(inline.Content), "\n"); got != "  unclosed **bold *italic `code" {
 		t.Fatalf("unclosed inline markers changed: %q", got)
 	}
 	if strings.Contains(inline.Content, "\x1b[") {
 		t.Fatalf("unclosed inline markers were styled: %q", inline.Content)
 	}
 
-	block := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\n**not markdown**", 20, false, false)
+	block := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\n**not markdown**", 22, false, false)
 	visible := ansi.Strip(block.Content)
 	for _, expected := range []string{"┌─ go", "│ **not markdown** │", "└"} {
 		if !strings.Contains(visible, expected) {
@@ -512,7 +546,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	want := "\n▌       \n▌  abc  \n▌       \n▌  " + inputFooterText("", "", 3) + "  \n▌       \n\n12345678\n9"
+	want := "\n▎       \n▎  abc  \n▎       \n▎  " + inputFooterText("", "", 3) + "  \n▎       \n\n  123456\n  789"
 	if got := ansi.Strip(rendered.Content); got != want {
 		t.Fatalf("wrapped output = %q", got)
 	}
@@ -533,7 +567,7 @@ func TestRenderTranscriptWrapsWideUnicodeAndMultilineText(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	if got := strings.Join(strings.Fields(strings.ReplaceAll(ansi.Strip(rendered.Content), "▌", "")), ""); !strings.Contains(got, "界界界xy") {
+	if got := strings.Join(strings.Fields(strings.ReplaceAll(ansi.Strip(rendered.Content), "▎", "")), ""); !strings.Contains(got, "界界界xy") {
 		t.Fatalf("wide/multiline content = %q", got)
 	}
 	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 9}); got != want {
@@ -625,7 +659,7 @@ func TestRenderTranscriptSanitizesFailedToolMetadataAndControlBytes(t *testing.T
 			t.Errorf("untrusted terminal sequence %q survived rendering: %q", forbidden, rendered.Content)
 		}
 	}
-	if !strings.Contains(ansi.Strip(rendered.Content), "❌  Read file: failure") {
+	if !strings.Contains(ansi.Strip(rendered.Content), "● Read file: failure") {
 		t.Fatalf("safe failed-tool details were lost: %q", rendered.Content)
 	}
 }
@@ -685,14 +719,14 @@ func TestRenderTranscriptDecoratesWrappedUserRowsAndKeepsSelection(t *testing.T)
 	block := lines[span.Start:span.End]
 	var text strings.Builder
 	for row, line := range block {
-		if !strings.HasPrefix(ansi.Strip(line), "▌") || strings.Contains(ansi.Strip(line), "▎") {
-			t.Fatalf("user row %d lacks only its own block edge: %q", row, line)
+		if !strings.HasPrefix(ansi.Strip(line), "▎") || strings.Contains(ansi.Strip(line), "▌") {
+			t.Fatalf("user row %d lacks unfocused bar edge: %q", row, line)
 		}
 		if got := ansi.StringWidth(line); got != 10 {
 			t.Fatalf("user row %d width = %d, want 10: %q", row, got, line)
 		}
 		if row >= 1 && row <= 4 {
-			text.WriteString(strings.TrimSpace(strings.TrimPrefix(ansi.Strip(line), "▌")))
+			text.WriteString(strings.TrimSpace(strings.TrimPrefix(ansi.Strip(line), "▎")))
 		}
 	}
 	if got, want := text.String(), "12345678abcdefgh"; got != want {
@@ -749,14 +783,14 @@ func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing
 		t.Fatal(err)
 	}
 	lines := strings.Split(rendered.Content, "\n")
-	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render("▎") + " "
+	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
 	userLine := lines[rendered.ItemRows["prompt"].Start]
 	reasoningLine := lines[rendered.ItemRows["reasoning"].Start]
-	if !strings.HasPrefix(ansi.Strip(userLine), "▌") || strings.Contains(userLine, "▎") {
-		t.Fatalf("user block lacks its own focused-input edge: %q", userLine)
+	if !strings.HasPrefix(ansi.Strip(userLine), "▎") || strings.Contains(userLine, "▌") {
+		t.Fatalf("user block lacks unfocused bar edge: %q", userLine)
 	}
 	if !strings.HasPrefix(reasoningLine, reasoningEdge) || !strings.Contains(ansi.Strip(reasoningLine), "Thinking...") {
-		t.Fatalf("collapsed reasoning line lacks dark edge or label: %q", reasoningLine)
+		t.Fatalf("collapsed reasoning line lacks slate edge or label: %q", reasoningLine)
 	}
 	if span := rendered.ItemRows["reasoning"]; span.End-span.Start != 1 {
 		t.Fatalf("collapsed reasoning span = %+v, want single title row", span)
@@ -768,14 +802,14 @@ func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing
 		}
 	}
 	noticeLine := lines[rendered.ItemRows["notice"].Start]
-	noticeEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#475569")).Render("▎") + " "
-	if !strings.HasPrefix(noticeLine, noticeEdge) || !strings.Contains(ansi.Strip(noticeLine), "•  a notice") {
-		t.Fatalf("info notice line lacks slate edge or icon: %q", noticeLine)
+	noticeEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorNotice)).Render("▎") + " "
+	if !strings.HasPrefix(noticeLine, noticeEdge) || !strings.Contains(ansi.Strip(noticeLine), "● a notice") {
+		t.Fatalf("info notice line lacks slate edge or circle: %q", noticeLine)
 	}
 	toolLine := lines[rendered.ItemRows["tool"].Start]
-	toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
+	toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
 	if !strings.HasPrefix(toolLine, toolEdge) {
-		t.Fatalf("succeeded tool line lacks green edge: %q", toolLine)
+		t.Fatalf("succeeded tool line lacks blue tool edge: %q", toolLine)
 	}
 	if !strings.HasSuffix(reasoningLine, "\x1b[0m") {
 		t.Fatalf("reasoning ANSI state is not sealed before following content: %q", reasoningLine)
@@ -827,14 +861,11 @@ func TestRenderTranscriptUsesPlainTextForNarrowEdgedItems(t *testing.T) {
 			t.Fatal(err)
 		}
 		for row, line := range strings.Split(rendered.Content, "\n") {
-			if strings.Contains(line, "▎") {
-				t.Errorf("width %d row %d has an edge glyph: %q", width, row, line)
-			}
 			if got := ansi.StringWidth(line); got > width {
 				t.Errorf("width %d row %d is over-wide (%d cells): %q", width, row, got, line)
 			}
 		}
-		visible := strings.ReplaceAll(strings.ReplaceAll(ansi.Strip(rendered.Content), "\n", ""), "▌", "")
+		visible := strings.ReplaceAll(strings.ReplaceAll(ansi.Strip(rendered.Content), "\n", ""), "▎", "")
 		if !strings.Contains(visible, "abc") || !strings.Contains(visible, "Thinking...") || !strings.Contains(visible, "xyz") {
 			t.Fatalf("width %d lost narrow user/reasoning content: %q", width, visible)
 		}
@@ -873,26 +904,31 @@ func TestRenderTranscriptShowsExplicitToolLifecycleStates(t *testing.T) {
 			{ID: "legacy", TurnID: "turn-1", GenerationID: "generation-1", Kind: transcript.KindToolInvocation, State: transcript.StateSucceeded, Tool: &transcript.ToolInvocation{CallID: "call-legacy", Name: "read_file"}},
 		},
 	}
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	rendered, err := RenderTranscript(snapshot, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
 	for _, expected := range []string{
-		`[runner]  Read file "running.txt"`,
-		`✅  Read file "done.txt"`,
-		`❌  Read file "private.txt": permission denied`,
-		`❌  Read file "cancel.txt" (canceled)`,
-		`❌  Read file "partial.txt" (incomplete)`,
+		`[runner] Read file "running.txt"`,
+		`● Read file "done.txt"`,
+		`● Read file "private.txt": permission denied`,
+		`● Read file "cancel.txt" (canceled)`,
+		`● Read file "partial.txt" (incomplete)`,
 		"Use tool read_file",
 	} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("render missing tool state %q: %q", expected, visible)
 		}
 	}
-	for _, style := range []string{"\x1b[93m[runner]", "\x1b[32m✅", "\x1b[31m❌"} {
+	for _, style := range []string{
+		renderStatusCircle(statusColorSuccess),
+		renderStatusCircle(statusColorFailure),
+		renderStatusCircle(statusColorWarning),
+	} {
 		if !strings.Contains(rendered.Content, style) {
-			t.Errorf("render missing state style %q: %q", style, rendered.Content)
+			t.Errorf("render missing status circle style %q: %q", style, rendered.Content)
 		}
 	}
 }
@@ -903,14 +939,14 @@ func TestRenderTranscriptUsesStateColorsForToolEdges(t *testing.T) {
 	cases := []struct {
 		name  string
 		state transcript.State
-		color string
 	}{
-		{name: "running", state: transcript.StateRunning, color: "#854D0E"},
-		{name: "succeeded", state: transcript.StateSucceeded, color: "#166534"},
-		{name: "failed", state: transcript.StateFailed, color: "#7F1D1D"},
-		{name: "canceled", state: transcript.StateCanceled, color: "#7F1D1D"},
-		{name: "incomplete", state: transcript.StateIncomplete, color: "#7F1D1D"},
+		{name: "running", state: transcript.StateRunning},
+		{name: "succeeded", state: transcript.StateSucceeded},
+		{name: "failed", state: transcript.StateFailed},
+		{name: "canceled", state: transcript.StateCanceled},
+		{name: "incomplete", state: transcript.StateIncomplete},
 	}
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot := toolTranscriptSnapshot(tc.state)
@@ -919,9 +955,8 @@ func TestRenderTranscriptUsesStateColorsForToolEdges(t *testing.T) {
 				t.Fatal(err)
 			}
 			line := rendered.Content
-			wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(tc.color)).Render("▎") + " "
 			if !strings.HasPrefix(strings.TrimPrefix(line, "\n"), wantEdge) {
-				t.Fatalf("%s tool edge = %q, want prefix %q", tc.state, line, wantEdge)
+				t.Fatalf("%s tool edge = %q, want blue prefix %q", tc.state, line, wantEdge)
 			}
 		})
 	}
@@ -942,10 +977,10 @@ func TestRenderTranscriptEdgesEveryLineOfExpandedToolBlock(t *testing.T) {
 		t.Fatalf("expanded tool block has %d rows, want multiple summary/argument/result/error rows: %+v", span.End-span.Start, span)
 	}
 	lines := strings.Split(rendered.Content, "\n")
-	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F1D1D")).Render("▎") + " "
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
 	for row := span.Start; row < span.End; row++ {
 		if !strings.HasPrefix(lines[row], wantEdge) {
-			t.Errorf("expanded tool row %d lacks red edge %q: %q", row-span.Start, wantEdge, lines[row])
+			t.Errorf("expanded tool row %d lacks tool blue edge %q: %q", row-span.Start, wantEdge, lines[row])
 		}
 	}
 }
@@ -963,16 +998,15 @@ func TestRenderTranscriptCacheRefreshesToolEdgeWhenStateChanges(t *testing.T) {
 		return rendered.Content
 	}
 	running := render()
-	runningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#854D0E")).Render("▎") + " "
-	if !strings.HasPrefix(strings.TrimPrefix(running, "\n"), runningEdge) {
-		t.Fatalf("running edge = %q, want prefix %q", running, runningEdge)
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
+	if !strings.HasPrefix(strings.TrimPrefix(running, "\n"), wantEdge) {
+		t.Fatalf("running edge = %q, want prefix %q", running, wantEdge)
 	}
 
 	snapshot.Items[0].State = transcript.StateSucceeded
 	succeeded := render()
-	succeededEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
-	if !strings.HasPrefix(strings.TrimPrefix(succeeded, "\n"), succeededEdge) {
-		t.Fatalf("succeeded edge after state update = %q, want prefix %q", succeeded, succeededEdge)
+	if !strings.Contains(succeeded, renderStatusCircle(statusColorSuccess)) {
+		t.Fatalf("succeeded status circle after state update missing: %q", succeeded)
 	}
 	if succeeded == running {
 		t.Fatal("cached tool output did not change after its state changed")
@@ -1175,11 +1209,11 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	if reasoningSpan.End-reasoningSpan.Start < 5 {
 		t.Fatalf("expected reasoning to span at least 5 rows, got %+v", reasoningSpan)
 	}
-	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render("▎") + " "
+	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
 	for row := reasoningSpan.Start; row < reasoningSpan.End; row++ {
 		line := lines[row]
 		if !strings.HasPrefix(line, reasoningEdge) {
-			t.Fatalf("reasoning row %d lacks dark edge and gap %q: %q", row, reasoningEdge, line)
+			t.Fatalf("reasoning row %d lacks slate edge and gap %q: %q", row, reasoningEdge, line)
 		}
 		if strings.Contains(ansi.Strip(line), "Thought") {
 			if !strings.Contains(line, "\x1b[38;2;226;232;240m") || !strings.HasSuffix(line, "\x1b[0m") {
@@ -1196,22 +1230,19 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	}
 
 	toolSpan := rendered.ItemRows["tool"]
-	if toolSpan.End-toolSpan.Start < 2 {
-		t.Fatalf("expected tool summary to wrap across multiple rows, got %+v", toolSpan)
+	if toolSpan.End-toolSpan.Start != 1 {
+		t.Fatalf("expected collapsed tool summary to stay strictly 1 row, got %+v", toolSpan)
 	}
-	for row := toolSpan.Start; row < toolSpan.End; row++ {
-		line := lines[row]
-		toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
-		if !strings.HasPrefix(line, toolEdge) || !strings.Contains(line, "\x1b[32m") || !strings.HasSuffix(line, "\x1b[0m") {
-			t.Fatalf("tool row %d lacks self-contained green SGR formatting: %q", row, line)
-		}
+	toolEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
+	if !strings.HasPrefix(lines[toolSpan.Start], toolEdge) || !strings.Contains(lines[toolSpan.Start], renderStatusCircle(statusColorSuccess)) {
+		t.Fatalf("tool row lacks blue edge or green status circle: %q", lines[toolSpan.Start])
 	}
 
 	errorSpan := rendered.ItemRows["error"]
 	if errorSpan.End-errorSpan.Start < 2 {
 		t.Fatalf("expected error notice to wrap across multiple rows, got %+v", errorSpan)
 	}
-	errorEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F1D1D")).Render("▎") + " "
+	errorEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorNotice)).Render("▎") + " "
 	for row := errorSpan.Start; row < errorSpan.End; row++ {
 		line := lines[row]
 		if !strings.HasPrefix(line, errorEdge) || !strings.Contains(line, "\x1b[31m") || !strings.HasSuffix(line, "\x1b[0m") {
@@ -1225,8 +1256,11 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	}
 	narrowLines := strings.Split(narrow.Content, "\n")
 	narrowReasoning := narrow.ItemRows["reasoning"]
-	if !strings.Contains(narrowLines[narrowReasoning.Start], "\x1b[38;2;226;232;240m") || !strings.HasSuffix(narrowLines[narrowReasoning.Start], "\x1b[0m") {
-		t.Fatalf("expected narrow wrapped Thought prefix row to seal title SGR: %q", narrowLines[narrowReasoning.Start])
+	if !strings.HasSuffix(narrowLines[narrowReasoning.Start], "\x1b[0m") {
+		t.Fatalf("expected narrow wrapped Thought prefix row to seal SGR: %q", narrowLines[narrowReasoning.Start])
+	}
+	if !strings.Contains(narrowLines[narrowReasoning.Start+1], "\x1b[38;2;226;232;240m") || !strings.HasSuffix(narrowLines[narrowReasoning.Start+1], "\x1b[0m") {
+		t.Fatalf("expected narrow wrapped Thought title row to seal title SGR: %q", narrowLines[narrowReasoning.Start+1])
 	}
 	if !strings.Contains(narrowLines[narrowReasoning.End-1], "\x1b[38;5;245m") || !strings.HasSuffix(narrowLines[narrowReasoning.End-1], "\x1b[0m") {
 		t.Fatalf("expected narrow wrapped reasoning body row to seal \\x1b[38;5;245m: %q", narrowLines[narrowReasoning.End-1])
@@ -1251,11 +1285,9 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 		t.Fatalf("RestoreConversationModel(interrupted): %v", err)
 	}
 
-	runningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#854D0E")).Render("▎") + " "
-	succeededEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#166534")).Render("▎") + " "
-	failedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#7F1D1D")).Render("▎") + " "
+	noticeEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorNotice)).Render("▎") + " "
 
-	// 1. Running stateful notice renders [runner] + #854D0E edge, and invalidates cache when runner or text changes.
+	// 1. Running stateful notice renders spinner + notice slate edge, and invalidates cache when runner or text changes.
 	var cache transcriptRenderCache
 	rendered, err := renderTranscriptWithCache(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache)
 	if err != nil {
@@ -1263,8 +1295,8 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 	}
 	span := rendered.ItemRows[string(noticeID)]
 	rows := strings.Split(rendered.Content, "\n")
-	if !strings.HasPrefix(rows[span.Start], runningEdge) {
-		t.Fatalf("running stateful notice row lacks #854D0E edge %q: %q", runningEdge, rows[span.Start])
+	if !strings.HasPrefix(rows[span.Start], noticeEdge) {
+		t.Fatalf("running stateful notice row lacks notice edge %q: %q", noticeEdge, rows[span.Start])
 	}
 	if stripped := ansi.Strip(rows[span.Start]); !strings.Contains(stripped, "[runner] Starting sandbox: Go Dev...") {
 		t.Fatalf("running stateful notice header = %q, want [runner] prefix", stripped)
@@ -1274,7 +1306,7 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render running stateful notice frame 2: %v", err)
 	}
-	if stripped := ansi.Strip(renderedFrame2.Content); !strings.Contains(stripped, "[⠋] Starting sandbox: Go Dev...") {
+	if stripped := ansi.Strip(renderedFrame2.Content); !strings.Contains(stripped, "⠋ Starting sandbox: Go Dev...") {
 		t.Fatalf("spinner frame change did not invalidate cache: %q", stripped)
 	}
 
@@ -1283,11 +1315,11 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render running stateful notice after text update: %v", err)
 	}
-	if stripped := ansi.Strip(renderedTextUpdate.Content); !strings.Contains(stripped, "[⠋] Pulling image golang:1.26...") {
+	if stripped := ansi.Strip(renderedTextUpdate.Content); !strings.Contains(stripped, "⠋ Pulling image golang:1.26...") {
 		t.Fatalf("text update on same spinner frame did not invalidate cache: %q", stripped)
 	}
 
-	// 2. Settling to StateSucceeded renders [✓] + #166534 edge and closes synthetic notice turn cleanly.
+	// 2. Settling to StateSucceeded renders green ● + notice slate edge and closes synthetic notice turn cleanly.
 	conv.UpdateStatefulNotice(noticeID, "Sandbox ready: Go Dev\nWARN: layer cached", transcript.StateSucceeded)
 	renderedSucceeded, err := renderTranscriptWithCache(conv.Transcript.Snapshot(), 80, "", nil, nil, &cache)
 	if err != nil {
@@ -1295,11 +1327,11 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 	}
 	span = renderedSucceeded.ItemRows[string(noticeID)]
 	rows = strings.Split(renderedSucceeded.Content, "\n")
-	if !strings.HasPrefix(rows[span.Start], succeededEdge) {
-		t.Fatalf("succeeded stateful notice row lacks #166534 edge %q: %q", succeededEdge, rows[span.Start])
+	if !strings.HasPrefix(rows[span.Start], noticeEdge) {
+		t.Fatalf("succeeded stateful notice row lacks notice edge %q: %q", noticeEdge, rows[span.Start])
 	}
-	if stripped := ansi.Strip(rows[span.Start]); !strings.Contains(stripped, "[✓] Sandbox ready: Go Dev") {
-		t.Fatalf("succeeded stateful notice header = %q, want [✓] prefix", stripped)
+	if !strings.Contains(rows[span.Start], renderStatusCircle(statusColorSuccess)) || !strings.Contains(ansi.Strip(rows[span.Start]), "● Sandbox ready: Go Dev") {
+		t.Fatalf("succeeded stateful notice header = %q, want green ● prefix", rows[span.Start])
 	}
 	for _, turn := range conv.Transcript.Snapshot().Turns {
 		if turn.State == transcript.StateRunning {
@@ -1307,10 +1339,10 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 		}
 	}
 
-	// 3. Settling to StateFailed renders [✗] + #7F1D1D edge.
+	// 3. Settling to StateFailed renders red ● + notice slate edge.
 	failedID := conv.StartStatefulNotice("Starting broken sandbox...")
 	conv.UpdateStatefulNotice(failedID, "Sandbox failed: image not found", transcript.StateFailed)
-	// 4. Plain AddNotice (Stateful == false) renders with info edge and bullet icon (no stateful [✓]/[✗] prefix).
+	// 4. Plain AddNotice (Stateful == false) renders with notice slate edge and grey ●.
 	if err := conv.BeginTurn("turn-plain"); err != nil {
 		t.Fatal(err)
 	}
@@ -1327,21 +1359,20 @@ func TestRenderStatefulNoticeVsPlainNotice(t *testing.T) {
 	}
 	rows = strings.Split(renderedMixed.Content, "\n")
 	failSpan := renderedMixed.ItemRows[string(failedID)]
-	if !strings.HasPrefix(rows[failSpan.Start], failedEdge) {
-		t.Fatalf("failed stateful notice row lacks #7F1D1D edge %q: %q", failedEdge, rows[failSpan.Start])
+	if !strings.HasPrefix(rows[failSpan.Start], noticeEdge) {
+		t.Fatalf("failed stateful notice row lacks notice edge %q: %q", noticeEdge, rows[failSpan.Start])
 	}
-	if stripped := ansi.Strip(rows[failSpan.Start]); !strings.Contains(stripped, "[✗] Sandbox failed: image not found") {
-		t.Fatalf("failed stateful notice = %q, want [✗] prefix", stripped)
+	if !strings.Contains(rows[failSpan.Start], renderStatusCircle(statusColorFailure)) || !strings.Contains(ansi.Strip(rows[failSpan.Start]), "● Sandbox failed: image not found") {
+		t.Fatalf("failed stateful notice = %q, want red ● prefix", rows[failSpan.Start])
 	}
 
 	plainSpan := renderedMixed.ItemRows["plain-id"]
 	plainRow := rows[plainSpan.Start]
-	infoEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#475569")).Render("▎") + " "
-	if !strings.HasPrefix(plainRow, infoEdge) || strings.Contains(plainRow, "[✓]") || strings.Contains(plainRow, "[✗]") {
-		t.Fatalf("plain AddNotice should render info edge without stateful bracketed prefix: %q", plainRow)
+	if !strings.HasPrefix(plainRow, noticeEdge) || strings.Contains(plainRow, "[✓]") || strings.Contains(plainRow, "[✗]") {
+		t.Fatalf("plain AddNotice should render notice edge without stateful bracketed prefix: %q", plainRow)
 	}
-	if ansi.Strip(plainRow) != "▎ •  Executor switched to local" {
-		t.Fatalf("plain AddNotice text = %q, want %q", ansi.Strip(plainRow), "▎ •  Executor switched to local")
+	if ansi.Strip(plainRow) != "▎ ● Executor switched to local" {
+		t.Fatalf("plain AddNotice text = %q, want %q", ansi.Strip(plainRow), "▎ ● Executor switched to local")
 	}
 }
 
@@ -1352,20 +1383,20 @@ func TestRenderTranscriptPlainNoticeOptionATones(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		id        transcript.ItemID
-		text      string
-		state     transcript.State
-		edgeColor string
-		ansiColor string
-		wantStrip string
+		id          transcript.ItemID
+		text        string
+		state       transcript.State
+		statusColor string
+		ansiColor   string
+		wantStrip   string
 	}{
-		{"n-unavail", "[Provider unavailable: connection refused]", transcript.StateSucceeded, "#7F1D1D", "\x1b[31m", "▎ ✗  Provider unavailable: connection refused"},
-		{"n-unavail-ipv6", "[Provider unavailable: dial tcp [::1]:8080: connection refused]", transcript.StateSucceeded, "#7F1D1D", "\x1b[31m", "▎ ✗  Provider unavailable: dial tcp [::1]:8080: connection refused"},
-		{"n-failed", "[Turn failed: deadline exceeded]", transcript.StateFailed, "#7F1D1D", "\x1b[31m", "▎ ✗  Turn failed: deadline exceeded"},
-		{"n-cancel", "[Turn canceled]", transcript.StateCanceled, "#854D0E", "\x1b[93m", "▎ ⊘  Turn canceled"},
-		{"n-warn", "[Auto-compaction skipped: unknown window]", transcript.StateSucceeded, "#854D0E", "\x1b[93m", "▎ !  Auto-compaction skipped: unknown window"},
-		{"n-compact", "[Conversation compacted]", transcript.StateSucceeded, "#166534", "\x1b[32m", "▎ ✓  Conversation compacted"},
-		{"n-info", "[Subagent researcher completed (succeeded)]", transcript.StateSucceeded, "#475569", "\x1b[38;5;245m", "▎ •  Subagent researcher completed (succeeded)"},
+		{"n-unavail", "[Provider unavailable: connection refused]", transcript.StateSucceeded, statusColorFailure, "\x1b[31m", "▎ ● Provider unavailable: connection refused"},
+		{"n-unavail-ipv6", "[Provider unavailable: dial tcp [::1]:8080: connection refused]", transcript.StateSucceeded, statusColorFailure, "\x1b[31m", "▎ ● Provider unavailable: dial tcp [::1]:8080: connection refused"},
+		{"n-failed", "[Turn failed: deadline exceeded]", transcript.StateFailed, statusColorFailure, "\x1b[31m", "▎ ● Turn failed: deadline exceeded"},
+		{"n-cancel", "[Turn canceled]", transcript.StateCanceled, statusColorWarning, "\x1b[93m", "▎ ● Turn canceled"},
+		{"n-warn", "[Auto-compaction skipped: unknown window]", transcript.StateSucceeded, statusColorWarning, "\x1b[93m", "▎ ● Auto-compaction skipped: unknown window"},
+		{"n-compact", "[Conversation compacted]", transcript.StateSucceeded, statusColorSuccess, "\x1b[32m", "▎ ● Conversation compacted"},
+		{"n-info", "[Subagent researcher completed (succeeded)]", transcript.StateSucceeded, statusColorNeutral, "\x1b[38;5;245m", "▎ ● Subagent researcher completed (succeeded)"},
 	}
 	for _, tc := range cases {
 		if err := tr.AddNoticeWithState(tc.id, "turn-1", tc.text, tc.state); err != nil {
@@ -1378,12 +1409,15 @@ func TestRenderTranscriptPlainNoticeOptionATones(t *testing.T) {
 		t.Fatalf("RenderTranscript failed: %v", err)
 	}
 	rows := strings.Split(rendered.Content, "\n")
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorNotice)).Render("▎") + " "
 	for _, tc := range cases {
 		span := rendered.ItemRows[string(tc.id)]
 		row := rows[span.Start]
-		wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(tc.edgeColor)).Render("▎") + " "
 		if !strings.HasPrefix(row, wantEdge) {
 			t.Errorf("%s edge mismatch: got %q, want prefix %q", tc.id, row, wantEdge)
+		}
+		if !strings.Contains(row, renderStatusCircle(tc.statusColor)) {
+			t.Errorf("%s missing status circle %q in %q", tc.id, tc.statusColor, row)
 		}
 		if !strings.Contains(row, tc.ansiColor) {
 			t.Errorf("%s missing color %q in %q", tc.id, tc.ansiColor, row)
@@ -1416,7 +1450,7 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 
 	var cache transcriptRenderCache
-	// 1. Streaming reasoning gets top-left spinner on row 0, blank ▎ row 1, and ▎ on body rows.
+	// 1. Streaming reasoning gets spinner after vertical bar on row 0, blank ▎ row 1, and ▎ on body rows.
 	rendered, err := renderTranscriptWithOptions(tr.Snapshot(), 40, "", nil, nil, &cache, transcriptRenderOptions{
 		runner:               "⠋",
 		showStreamingSpinner: true,
@@ -1426,8 +1460,8 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 	rows := strings.Split(ansi.Strip(rendered.Content), "\n")
 	span := rendered.ItemRows["reason-1"]
-	if !strings.HasPrefix(rows[span.Start], "⠋ Thinking... (") {
-		t.Fatalf("streaming reasoning row 0 = %q, want prefix %q", rows[span.Start], "⠋ Thinking... (")
+	if !strings.HasPrefix(rows[span.Start], "▎ ⠋ Thinking... (") {
+		t.Fatalf("streaming reasoning row 0 = %q, want prefix %q", rows[span.Start], "▎ ⠋ Thinking... (")
 	}
 	if rows[span.Start+1] != "▎ " || rows[span.Start+2] != "▎ line one" {
 		t.Fatalf("streaming reasoning blank/body rows = %q", rows[span.Start+1:span.Start+3])
@@ -1438,7 +1472,7 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 		}
 	}
 
-	// 2. Collapsed streaming reasoning shows single title row with top-left spinner.
+	// 2. Collapsed streaming reasoning shows single title row with spinner after vertical bar.
 	renderedCollapsed, err := renderTranscriptWithOptions(tr.Snapshot(), 40, "", nil, map[string]bool{"reason-1": true}, nil, transcriptRenderOptions{
 		runner:               "⠙",
 		showStreamingSpinner: true,
@@ -1448,7 +1482,7 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 	collapsedRows := strings.Split(ansi.Strip(renderedCollapsed.Content), "\n")
 	cSpan := renderedCollapsed.ItemRows["reason-1"]
-	if cSpan.End-cSpan.Start != 1 || !strings.HasPrefix(collapsedRows[cSpan.Start], "⠙ Thinking... (") {
+	if cSpan.End-cSpan.Start != 1 || !strings.HasPrefix(collapsedRows[cSpan.Start], "▎ ⠙ Thinking... (") {
 		t.Fatalf("collapsed streaming reasoning = %q", collapsedRows[cSpan.Start:cSpan.End])
 	}
 
@@ -1467,11 +1501,7 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 		t.Fatalf("render streaming assistant text: %v", err)
 	}
 	rows = strings.Split(ansi.Strip(renderedText.Content), "\n")
-	rSpan := renderedText.ItemRows["reason-1"]
 	tSpan := renderedText.ItemRows["text-1"]
-	if !strings.HasPrefix(rows[rSpan.Start], "▎ Thinking... (") {
-		t.Fatalf("reasoning should stop spinning once assistant text starts: %q", rows[rSpan.Start])
-	}
 	if rows[tSpan.Start] != "⠹ hello world" || rows[tSpan.Start+1] != "  second line" {
 		t.Fatalf("streaming assistant text = %q", rows[tSpan.Start:tSpan.End])
 	}
@@ -1487,14 +1517,14 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 	stalledRows := strings.Split(ansi.Strip(renderedStalled.Content), "\n")
 	tSpan = renderedStalled.ItemRows["text-1"]
-	if stalledRows[tSpan.Start] != "hello world" {
+	if stalledRows[tSpan.Start] != "  hello world" {
 		t.Fatalf("stalled assistant text should not double-spin: %q", stalledRows[tSpan.Start])
 	}
 	if !strings.Contains(stalledRows[len(stalledRows)-1], "⠸ Waiting for provider...10s") {
 		t.Fatalf("expected ephemeral status spinner at bottom: %q", stalledRows[len(stalledRows)-1])
 	}
 
-	// 5. Finishing the generation removes the spinner from assistant text.
+	// 5. Finishing the generation removes the spinner from assistant text (retaining 2-cell blank gutter).
 	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
 		t.Fatal(err)
 	}
@@ -1507,8 +1537,8 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 	doneRows := strings.Split(ansi.Strip(renderedDone.Content), "\n")
 	tSpan = renderedDone.ItemRows["text-1"]
-	if doneRows[tSpan.Start] != "hello world" || doneRows[tSpan.Start+1] != "second line" {
-		t.Fatalf("finished assistant text should not have spinner or indent: %q", doneRows[tSpan.Start:tSpan.End])
+	if doneRows[tSpan.Start] != "  hello world" || doneRows[tSpan.Start+1] != "  second line" {
+		t.Fatalf("finished assistant text should keep 2-cell blank gutter: %q", doneRows[tSpan.Start:tSpan.End])
 	}
 
 	// 6. Narrow width (< 3) does not panic or overflow.
@@ -1660,8 +1690,8 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 	}
 	lines1 := strings.Split(ansi.Strip(r1.Content), "\n")
 	span1 := r1.ItemRows["reason-1"]
-	if lines1[span1.Start] != "⠋ Thinking... (3s, ~1.2k tokens)" {
-		t.Fatalf("active row 0 = %q, want %q", lines1[span1.Start], "⠋ Thinking... (3s, ~1.2k tokens)")
+	if lines1[span1.Start] != "▎ ⠋ Thinking... (3s, ~1.2k tokens)" {
+		t.Fatalf("active row 0 = %q, want %q", lines1[span1.Start], "▎ ⠋ Thinking... (3s, ~1.2k tokens)")
 	}
 	if lines1[span1.Start+1] != "▎ " {
 		t.Fatalf("active blank bar row 1 = %q, want %q", lines1[span1.Start+1], "▎ ")
@@ -1680,11 +1710,11 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines2 := strings.Split(ansi.Strip(r2.Content), "\n")
-	if lines2[r2.ItemRows["reason-1"].Start] != "⠋ Thinking... (4s, ~1.2k tokens)" {
+	if lines2[r2.ItemRows["reason-1"].Start] != "▎ ⠋ Thinking... (4s, ~1.2k tokens)" {
 		t.Fatalf("live tick row 0 = %q, want 4s", lines2[r2.ItemRows["reason-1"].Start])
 	}
 
-	// FinishReasoningAt flips to "Thought (12s, ~1.2k tokens)" and stops spinner.
+	// FinishReasoningAt flips to "● Thought (12s, ~1.2k tokens)" and stops spinner.
 	if err := tr.FinishReasoningAt("reason-1", t0.Add(12*time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -1697,8 +1727,8 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	linesDone := strings.Split(ansi.Strip(rDone.Content), "\n")
-	if linesDone[rDone.ItemRows["reason-1"].Start] != "▎ Thought (12s, ~1.2k tokens)" {
-		t.Fatalf("finished row 0 = %q, want %q", linesDone[rDone.ItemRows["reason-1"].Start], "▎ Thought (12s, ~1.2k tokens)")
+	if linesDone[rDone.ItemRows["reason-1"].Start] != "▎ ● Thought (12s, ~1.2k tokens)" {
+		t.Fatalf("finished row 0 = %q, want %q", linesDone[rDone.ItemRows["reason-1"].Start], "▎ ● Thought (12s, ~1.2k tokens)")
 	}
 
 	// Collapsed finished reasoning shows only single title line (no colon, no chevron, no [collapsed]).
@@ -1710,11 +1740,11 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 	}
 	cSpan := rCollapsed.ItemRows["reason-1"]
 	cLines := strings.Split(ansi.Strip(rCollapsed.Content), "\n")
-	if cSpan.End-cSpan.Start != 1 || cLines[cSpan.Start] != "▎ Thought (12s, ~1.2k tokens)" {
+	if cSpan.End-cSpan.Start != 1 || cLines[cSpan.Start] != "▎ ● Thought (12s, ~1.2k tokens)" {
 		t.Fatalf("collapsed finished reasoning = %q", cLines[cSpan.Start:cSpan.End])
 	}
 
-	// Canceled reasoning shows "Thought (canceled · 12s, ~1.2k tokens)".
+	// Canceled reasoning shows yellow ● + "Thought (canceled · 12s, ~1.2k tokens)".
 	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateCanceled); err != nil {
 		t.Fatal(err)
 	}
@@ -1723,7 +1753,7 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	canceledLines := strings.Split(ansi.Strip(rCanceled.Content), "\n")
-	if canceledLines[rCanceled.ItemRows["reason-1"].Start] != "▎ Thought (canceled · 12s, ~1.2k tokens)" {
+	if canceledLines[rCanceled.ItemRows["reason-1"].Start] != "▎ ● Thought (canceled · 12s, ~1.2k tokens)" {
 		t.Fatalf("canceled row 0 = %q", canceledLines[rCanceled.ItemRows["reason-1"].Start])
 	}
 
@@ -1742,7 +1772,79 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacyLines := strings.Split(ansi.Strip(rLegacy.Content), "\n")
-	if legacyLines[rLegacy.ItemRows["reason-old"].Start] != "▎ Thought (~4 tokens)" {
-		t.Fatalf("legacy row 0 = %q, want %q", legacyLines[rLegacy.ItemRows["reason-old"].Start], "▎ Thought (~4 tokens)")
+	if legacyLines[rLegacy.ItemRows["reason-old"].Start] != "▎ ● Thought (~4 tokens)" {
+		t.Fatalf("legacy row 0 = %q, want %q", legacyLines[rLegacy.ItemRows["reason-old"].Start], "▎ ● Thought (~4 tokens)")
+	}
+}
+
+func TestRenderTranscriptStandardizedBarsCirclesGapsAndLineFocus(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	tr := transcript.New()
+	_ = tr.AddUserMessage("u1", "turn-1", "hello", "gpt-5", "openai")
+	_ = tr.StartGeneration("turn-1", "gen-1")
+	_ = tr.StartTool("t1", "turn-1", "gen-1", "c1", "read_file", `{"path":"a.go"}`, "Read a very long file name that must truncate to one line when collapsed")
+	_ = tr.FinishTool("t1", "ok", "", transcript.StateSucceeded)
+	_ = tr.StartTool("t2", "turn-1", "gen-1", "c2", "write_file", `{"path":"b.go"}`, "Write b.go")
+	_ = tr.FinishTool("t2", "", "denied", transcript.StateFailed)
+	_ = tr.StartTextRun("a1", "turn-1", "gen-1", transcript.KindAssistantText)
+	_ = tr.AppendText("a1", "line one\nline two")
+	_ = tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded)
+	_ = tr.AddNotice("n1", "turn-1", "Done")
+
+	rendered, err := renderTranscriptWithOptions(tr.Snapshot(), 36, "", nil, nil, nil, transcriptRenderOptions{
+		runner:     "⠋",
+		focusedRow: 9, // t2 or a1
+		showFocus:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(rendered.Content, "\n")
+	// 1. Collapsed tools t1 and t2 are strictly 1 line each with 0 blank rows between them.
+	t1Span := rendered.ItemRows["t1"]
+	t2Span := rendered.ItemRows["t2"]
+	if t1Span.End-t1Span.Start != 1 || t2Span.End-t2Span.Start != 1 {
+		t.Fatalf("collapsed tools must be strictly 1 line: t1=%+v t2=%+v", t1Span, t2Span)
+	}
+	if t2Span.Start != t1Span.End {
+		t.Fatalf("expected 0 blank rows between consecutive collapsed tools: t1=%+v t2=%+v", t1Span, t2Span)
+	}
+	// 2. Expanded user message u1 has 1 blank row after it (no vertical bar) before t1.
+	u1Span := rendered.ItemRows["u1"]
+	if t1Span.Start != u1Span.End+1 || lines[u1Span.End] != "" {
+		t.Fatalf("expected 1 blank gap row between expanded u1 and collapsed t1: u1=%+v t1=%+v gap=%q", u1Span, t1Span, lines[u1Span.End])
+	}
+	// 3. Expanded assistant text a1 has 1 blank row before it and 1 blank row after it.
+	a1Span := rendered.ItemRows["a1"]
+	n1Span := rendered.ItemRows["n1"]
+	if a1Span.Start != t2Span.End+1 || lines[t2Span.End] != "" {
+		t.Fatalf("expected 1 blank gap row before expanded a1: t2=%+v a1=%+v", t2Span, a1Span)
+	}
+	if n1Span.Start != a1Span.End+1 || lines[a1Span.End] != "" {
+		t.Fatalf("expected 1 blank gap row after expanded a1: a1=%+v n1=%+v", a1Span, n1Span)
+	}
+	// 4. RowOwners length matches rendered lines and marks gap rows as "".
+	if len(rendered.RowOwners) != len(lines) {
+		t.Fatalf("RowOwners len %d != lines len %d", len(rendered.RowOwners), len(lines))
+	}
+	if rendered.RowOwners[u1Span.End] != "" || rendered.RowOwners[t2Span.End] != "" || rendered.RowOwners[a1Span.End] != "" {
+		t.Fatalf("gap rows must have empty owner")
+	}
+	// 5. Focusing a line of KindAssistantText renders teal ▌ only on that line.
+	focusedRender, err := renderTranscriptWithOptions(tr.Snapshot(), 36, "", nil, nil, nil, transcriptRenderOptions{
+		runner:     "⠋",
+		focusedRow: a1Span.Start + 1,
+		showFocus:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fLines := strings.Split(focusedRender.Content, "\n")
+	if !strings.HasPrefix(fLines[a1Span.Start], "  ") {
+		t.Fatalf("unfocused assistant line 0 should have 2-cell blank gutter: %q", fLines[a1Span.Start])
+	}
+	wantFocusBar := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▌") + " "
+	if !strings.HasPrefix(fLines[a1Span.Start+1], wantFocusBar) {
+		t.Fatalf("focused assistant line 1 lacks teal ▌: %q", fLines[a1Span.Start+1])
 	}
 }
