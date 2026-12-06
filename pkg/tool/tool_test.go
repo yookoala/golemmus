@@ -355,7 +355,7 @@ func TestToolDescriptions(t *testing.T) {
 		{"find command", tool.NewFindCmd(), `{"args":[".","-name","*.go"]}`, `Run find command "find . -name *.go"`, `{}`, "Run find command without arguments"},
 		{"grep command", tool.NewGrepCmd(), `{"args":["TODO","notes.txt"]}`, `Run grep command "grep TODO notes.txt"`, `{}`, "Run grep command without arguments"},
 		{"glob search", tool.NewGlobSearch(), `{"pattern":"*.go"}`, `Search files matching "*.go"`, `{}`, "Search files without pattern"},
-		{"bash command", tool.NewBashCmd(), `{"command":"pwd"}`, `Run bash command "pwd"`, `{}`, "Run bash command without command"},
+		{"bash command", tool.NewBashCmd(), `{"command":"pwd"}`, `Run bash command`, `{}`, "Run bash command without command"},
 		{"list skills", tool.NewListSkills(), `{}`, "List available skills", `{`, "List available skills"},
 		{"skill", tool.NewSkill(), `{"name":"testing"}`, `Use skill "testing"`, `{}`, "Use skill without name"},
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/yookoala/golemmus/pkg/tool"
 )
@@ -78,5 +80,92 @@ func TestBashCmd_Errors(t *testing.T) {
 				t.Errorf("expected error for args %s", tt.args)
 			}
 		})
+	}
+}
+
+func TestBashCmd_SchemaAndDescribe(t *testing.T) {
+	bc := tool.NewBashCmd()
+	info := bc.Info()
+	params, ok := info.Function.Parameters.(map[string]any)
+	if !ok {
+		t.Fatalf("parameters type = %T, want map[string]any", info.Function.Parameters)
+	}
+	props, ok := params["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("properties type = %T, want map[string]any", params["properties"])
+	}
+	for _, key := range []string{"command", "description", "background"} {
+		if _, exists := props[key]; !exists {
+			t.Errorf("expected property %q in bash schema", key)
+		}
+	}
+
+	ctx := context.Background()
+	longDesc := strings.Repeat("a", 100)
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "default foreground",
+			input: `{"command":"echo secret && ls -la"}`,
+			want:  "Run bash command",
+		},
+		{
+			name:  "default background",
+			input: `{"command":"sleep 10","background":true}`,
+			want:  "Run background bash command",
+		},
+		{
+			name:  "foreground with description",
+			input: `{"command":"go test ./...","description":"  Run   unit\n tests  "}`,
+			want:  "Run bash command: Run unit tests",
+		},
+		{
+			name:  "background with description",
+			input: `{"command":"npm run dev","description":"Start dev server","background":true}`,
+			want:  "Run background bash command: Start dev server",
+		},
+		{
+			name:  "missing command",
+			input: `{"description":"No command"}`,
+			want:  "Run bash command without command",
+		},
+		{
+			name:  "truncated description",
+			input: `{"command":"echo hi","description":"` + longDesc + `"}`,
+			want:  "Run bash command: " + strings.Repeat("a", 79) + "…",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := bc.Describe(ctx, tc.input)
+			if got != tc.want {
+				t.Errorf("Describe(%s) = %q, want %q", tc.input, got, tc.want)
+			}
+			if tc.name == "truncated description" {
+				summary := strings.TrimPrefix(got, "Run bash command: ")
+				if utf8.RuneCountInString(summary) != 80 {
+					t.Errorf("summary rune count = %d, want 80", utf8.RuneCountInString(summary))
+				}
+			}
+		})
+	}
+}
+
+func TestBashCmd_CancelKillsProcessGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	bc := tool.NewBashCmd()
+	start := time.Now()
+	_, err := bc.Use(ctx, `{"command":"sleep 30 & wait"}`)
+	if err == nil {
+		t.Fatal("expected error when canceled")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("bash cancellation took too long (%v); child process may have leaked", time.Since(start))
 	}
 }
