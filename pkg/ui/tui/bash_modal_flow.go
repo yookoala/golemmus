@@ -70,11 +70,10 @@ func (m *BasicStateModel) syncBashModalLive(updatedJobID string) {
 	if !m.BashModalVisible {
 		return
 	}
-	if m.BashModal.Data.JobID != "" && m.BashModal.Data.JobID != updatedJobID {
-		// Also check CallID mapping in case the modal opened before JobID was set.
-		if mapped := m.BashJobByCallID[m.BashModal.Data.CallID]; mapped != updatedJobID {
-			return
-		}
+	matchesJob := m.BashModal.Data.JobID != "" && m.BashModal.Data.JobID == updatedJobID
+	matchesCall := m.BashModal.Data.CallID != "" && m.BashJobByCallID[m.BashModal.Data.CallID] == updatedJobID
+	if !matchesJob && !matchesCall {
+		return
 	}
 	if data := m.bashModalDataFor(updatedJobID, m.BashModal.Data.CallID, m.canTerminateBash()); data != nil {
 		m.BashModal.ApplyUpdate(*data)

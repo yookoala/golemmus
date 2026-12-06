@@ -201,3 +201,113 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 		t.Fatalf("expected Esc in FocusOutputBox to return to FocusInputBox, got %v", model.Focus)
 	}
 }
+
+func TestBasicStateModel_HistoricalReviewModalNotHijackedByUnrelatedLiveBash(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth, model.ViewHeight = 120, 36
+	model.resize(120, 36)
+
+	// Historical bash item with no BashJobID (pre-feature session).
+	model.OutputBox.AppendUserMessage("old turn", "model-a", "provider-a")
+	_ = model.OutputBox.AppendEvent(&agent.Event{
+		TurnID:          "turn-1",
+		GenerationID:    "gen-1",
+		GenerationState: agent.GenerationStateStarted,
+	})
+	_ = model.OutputBox.AppendEvent(&agent.Event{
+		TurnID:       "turn-1",
+		GenerationID: "gen-1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID:    "call-hist-1",
+			Name:      "bash",
+			Arguments: `{"command":"echo HISTORICAL_CMD","description":"Historical run"}`,
+			Intent:    "Run bash command: Historical run",
+			State:     agent.ToolCallStateStarted,
+		},
+	})
+	_ = model.OutputBox.AppendEvent(&agent.Event{
+		TurnID:       "turn-1",
+		GenerationID: "gen-1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID:    "call-hist-1",
+			Name:      "bash",
+			Arguments: `{"command":"echo HISTORICAL_CMD","description":"Historical run"}`,
+			Intent:    "Run bash command: Historical run",
+			Result:    `{"status":"success","stdout":"HISTORICAL_OUT\n"}`,
+			State:     agent.ToolCallStateSucceeded,
+		},
+	})
+
+	// Open historical item in Review mode.
+	updated, _ := model.Update(component.OpenBashModalMsg{CallID: "call-hist-1"})
+	model = updated.(BasicStateModel)
+	if !model.BashModalVisible || model.BashModal.Mode != component.BashModalModeReview {
+		t.Fatalf("expected historical Review modal open, got visible=%v mode=%q", model.BashModalVisible, model.BashModal.Mode)
+	}
+
+	// Deliver an unrelated live EventKindBash for another job.
+	evCh := make(chan *agent.Event, 2)
+	updated, _ = model.Update(agentEventMsg{
+		events: evCh,
+		event: &agent.Event{
+			Kind: agent.EventKindBash,
+			Bash: &agent.BashEvent{
+				JobID:       "bash-other-2",
+				CallID:      "call-other-2",
+				Command:     "echo OTHER_LIVE_CMD",
+				Description: "Unrelated live job",
+				Background:  true,
+				State:       "running",
+				StartedAt:   time.Now(),
+				Reset:       true,
+				Chunks:      []agent.BashEventChunk{{Seq: 0, Stream: "stdout", Data: "OTHER_LIVE_OUT\n"}},
+			},
+		},
+	})
+	model = updated.(BasicStateModel)
+
+	if model.BashModal.Mode != component.BashModalModeReview {
+		t.Fatalf("historical Review modal was hijacked into mode %q", model.BashModal.Mode)
+	}
+	if model.BashModal.Data.Command != "echo HISTORICAL_CMD" {
+		t.Fatalf("historical modal command was overwritten with %q", model.BashModal.Data.Command)
+	}
+	view := ansi.Strip(model.BashModal.View())
+	if !strings.Contains(view, "HISTORICAL_OUT") || strings.Contains(view, "OTHER_LIVE_OUT") {
+		t.Fatalf("historical modal output was hijacked:\n%s", view)
+	}
+}
+
+func TestBasicStateModel_SubagentBashEventIgnoredOnPrimaryBashJobs(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth, model.ViewHeight = 120, 36
+	model.resize(120, 36)
+
+	evCh := make(chan *agent.Event, 2)
+	updated, _ := model.Update(agentEventMsg{
+		events: evCh,
+		event: &agent.Event{
+			Kind:       agent.EventKindBash,
+			SubagentID: "sub-1",
+			Bash: &agent.BashEvent{
+				JobID:      "bash-sub-1",
+				CallID:     "call-sub-1",
+				Command:    "echo from-subagent",
+				Background: true,
+				State:      "running",
+				StartedAt:  time.Now(),
+				Reset:      true,
+			},
+		},
+	})
+	model = updated.(BasicStateModel)
+
+	if len(model.BashJobs) != 0 {
+		t.Fatalf("expected subagent EventKindBash to be ignored on primary BashJobs, got %+v", model.BashJobs)
+	}
+	if model.Sidebar.BgBashCount != 0 {
+		t.Fatalf("expected Sidebar.BgBashCount=0 for subagent bash event, got %d", model.Sidebar.BgBashCount)
+	}
+}
