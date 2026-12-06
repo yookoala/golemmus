@@ -385,6 +385,14 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	m.RowOwners = rendered.RowOwners
 	m.TitleRows = rendered.TitleRows
 	m.HitRegions = rendered.HitRegions
+	if m.SelectedItemID != "" {
+		if _, exists := rendered.ItemRows[m.SelectedItemID]; !exists {
+			m.SelectedItemID = ""
+		}
+	}
+	if m.FocusedRow >= len(rendered.RowOwners) {
+		m.FocusedRow = len(rendered.RowOwners) - 1
+	}
 	m.setViewportContent()
 	if wasAtBottom {
 		m.Viewport.GotoBottom()

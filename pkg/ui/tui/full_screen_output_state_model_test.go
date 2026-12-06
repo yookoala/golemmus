@@ -11,6 +11,7 @@ import (
 	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 func TestFullScreenCtrlPPersistsTokenPeekSetting(t *testing.T) {
@@ -887,5 +888,138 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 	fs = updated.(FullScreenOutputStateModel)
 	if !fs.HelpVisible {
 		t.Fatal("clicking Help [F1] chip did not open help overlay")
+	}
+}
+
+func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = updated.(BasicStateModel)
+
+	m.OutputBox.AppendUserMessage("primary prompt", "gpt-5", "openai")
+	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-bash-tab", Name: "bash", Arguments: `{"command":"echo hi"}`, Intent: "Run echo",
+			State: agent.ToolCallStateStarted,
+		},
+	})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-bash-tab", Name: "bash", Arguments: `{"command":"echo hi"}`, Intent: "Run echo",
+			Result: `{"status":"success","stdout":"hi\n"}`, State: agent.ToolCallStateSucceeded,
+		},
+	})
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-tab-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-tab-1", Name: "researcher", Status: agent.SubagentStatusRunning,
+			Setup: &agent.SubagentSetup{ProfileName: "researcher", Prompt: "Check tabs"},
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Enter Focus Mode on Primary and select the bash widget.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := updated.(FullScreenOutputStateModel)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.SelectedItemID == "" {
+		t.Fatal("expected bash widget selected before Ctrl+N")
+	}
+	if !strings.Contains(ansi.Strip(fs.statusBar()), "[m/1/2] Stream") {
+		t.Fatalf("expected widget hints before Ctrl+N, got %q", ansi.Strip(fs.statusBar()))
+	}
+
+	// Ctrl+N switches to sub-tab-1: must clear SelectedItemID, focus last row of sub-tab-1, and restore subagent session hints.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-tab-1" {
+		t.Fatalf("ActiveTabID = %q, want sub-tab-1", fs.ActiveTabID)
+	}
+	if fs.OutputBox.SelectedItemID != "" {
+		t.Fatalf("Ctrl+N retained stale SelectedItemID=%q", fs.OutputBox.SelectedItemID)
+	}
+	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
+		t.Fatalf("Ctrl+N did not focus last row of subagent tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
+	}
+	if bar := ansi.Strip(fs.statusBar()); !strings.Contains(bar, "[x] Stop") || !strings.Contains(bar, "[Esc] Back") {
+		t.Fatalf("Ctrl+N did not restore subagent session hints: %q", bar)
+	}
+
+	// Select a widget on sub-tab-1 (or collapse/expand) and Ctrl+B back to Primary.
+	fs.OutputBox.SelectedItemID = "subagent-setup"
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "" {
+		t.Fatalf("ActiveTabID after Ctrl+B = %q, want primary", fs.ActiveTabID)
+	}
+	if fs.OutputBox.SelectedItemID != "" {
+		t.Fatalf("Ctrl+B retained stale SelectedItemID=%q", fs.OutputBox.SelectedItemID)
+	}
+	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
+		t.Fatalf("Ctrl+B did not focus last row of primary tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
+	}
+	if bar := ansi.Strip(fs.statusBar()); !strings.Contains(bar, "Help [F1]") {
+		t.Fatalf("Ctrl+B did not restore primary session bar: %q", bar)
+	}
+}
+
+func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	m.OutputBox.AppendUserMessage("old session prompt", "gpt-5", "openai")
+	m.OutputBox.SelectedItemID = "old-item"
+	m.OutputBox.FocusedRow = 42
+	m.OutputBox.Hovered = true
+	m.OutputBox.InlineBash["old-bash"] = &component.InlineBashState{Filter: component.BashStreamFilterStderr}
+	m.OutputBox.InlineTables["table:old:0"] = &component.InlineTableState{ScrollX: 8}
+	m.OutputBox.SetBashLiveData(map[string]component.BashModalData{
+		"old-call": {JobID: "old-job", CallID: "old-call", State: "running"},
+	}, true)
+
+	// Switch to a new session via sessionBrowserAttachResultMsg.
+	updated, _ = m.Update(sessionBrowserAttachResultMsg{
+		Row: component.SessionBrowserRow{ID: "sess-new", Title: "New Session"},
+		Attach: wire.SessionsAttachResult{
+			SessionID: "sess-new",
+			Role:      "viewer",
+		},
+		Window: wire.Window{},
+	})
+	m = updated.(BasicStateModel)
+
+	if m.OutputBox.SelectedItemID != "" {
+		t.Fatalf("session switch retained SelectedItemID=%q", m.OutputBox.SelectedItemID)
+	}
+	if m.OutputBox.FocusedRow != -1 {
+		t.Fatalf("session switch retained FocusedRow=%d, want -1", m.OutputBox.FocusedRow)
+	}
+	if m.OutputBox.Hovered {
+		t.Fatal("session switch retained Hovered=true")
+	}
+	if len(m.OutputBox.BashLiveData) != 0 {
+		t.Fatalf("session switch retained BashLiveData=%+v", m.OutputBox.BashLiveData)
+	}
+	if m.OutputBox.CanTerminateBash {
+		t.Fatal("session switch to viewer role retained CanTerminateBash=true")
+	}
+	if len(m.OutputBox.InlineBash) != 0 || len(m.OutputBox.InlineTables) != 0 {
+		t.Fatalf("session switch retained inline states: bash=%+v tables=%+v", m.OutputBox.InlineBash, m.OutputBox.InlineTables)
+	}
+
+	// Verify refreshTranscript also defensively prunes stale SelectedItemID and out-of-range FocusedRow.
+	m.OutputBox.SelectedItemID = "nonexistent-id"
+	m.OutputBox.FocusedRow = 999
+	m.OutputBox.Refresh()
+	if m.OutputBox.SelectedItemID != "" {
+		t.Fatalf("refreshTranscript did not prune stale SelectedItemID=%q", m.OutputBox.SelectedItemID)
+	}
+	if m.OutputBox.FocusedRow >= len(m.OutputBox.RowOwners) {
+		t.Fatalf("refreshTranscript did not clamp FocusedRow=%d (len=%d)", m.OutputBox.FocusedRow, len(m.OutputBox.RowOwners))
 	}
 }

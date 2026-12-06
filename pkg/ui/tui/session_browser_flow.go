@@ -360,6 +360,11 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	m.SubagentStopConfirmID = ""
 	m.SubagentStopConfirmUntil = time.Time{}
 	m.OutputBox.Focused = false
+	m.OutputBox.Hovered = false
+	m.OutputBox.SelectedItemID = ""
+	m.OutputBox.FocusedRow = -1
+	m.OutputBox.InlineBash = make(map[string]*component.InlineBashState)
+	m.OutputBox.InlineTables = make(map[string]*component.InlineTableState)
 	m.BashJobs = nil
 	m.BashJobByCallID = nil
 	m.OutputBox.SetBashStates(nil)
@@ -376,6 +381,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 		m.SessionDirectory = msg.Row.Directory
 	}
 	m.SessionRole = msg.Attach.Role
+	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())
 	m.SessionState = wire.SessionStateAttached
 	m.tailPaging = &tailPagingState{
 		sessionID: msg.Attach.SessionID,
