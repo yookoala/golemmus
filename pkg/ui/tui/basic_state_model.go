@@ -209,7 +209,6 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, global.ExecutorID, nil),
 		PromptHistoryIndex: -1,
 	}
-	model.OutputBox.Title = global.SessionTitle
 	model.syncPromptIdentity()
 	if model.EnterKeyMode == "" {
 		model.EnterKeyMode = configuredDefaultEnterKeyMode()
@@ -217,9 +216,30 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	model.InputBox.SetEnterKeyMode(model.EnterKeyMode)
 	model.OutputBox.SetReasoningCollapsed(model.ReasoningCollapsed)
 	model.bindActiveConversation(true)
+	if model.ActiveSubagentTab() != nil {
+		model.Focus = FocusOutputBox
+		model.InputBox.Blur()
+		model.OutputBox.Focused = true
+		model.OutputBox.SelectLastWidget()
+	} else {
+		model.Focus = FocusInputBox
+		model.OutputBox.Focused = false
+	}
+	model.syncSessionTitle()
 	model.syncViewedTab(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
+}
+
+func activeOutputTitle(g GlobalState) string {
+	if tab := g.ActiveSubagentTab(); tab != nil {
+		name := strings.TrimSpace(tab.Name)
+		if name == "" {
+			name = "subagent"
+		}
+		return fmt.Sprintf("Subagent: %s [%s]", name, tab.Status)
+	}
+	return g.SessionTitle
 }
 
 func (m *BasicStateModel) SetInput(text string) {
@@ -230,16 +250,7 @@ func (m *BasicStateModel) SetInput(text string) {
 }
 
 func (m *BasicStateModel) syncSessionTitle() {
-	if tab := m.ActiveSubagentTab(); tab != nil {
-		name := strings.TrimSpace(tab.Name)
-		if name == "" {
-			name = "subagent"
-		}
-		m.OutputBox.Title = fmt.Sprintf("Subagent: %s [%s]", name, tab.Status)
-		m.OutputBox.SyncViewportHeight()
-		return
-	}
-	m.OutputBox.Title = m.SessionTitle
+	m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 	m.OutputBox.SyncViewportHeight()
 }
 
@@ -706,6 +717,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case subagentControlResultMsg:
 		if msg.err != nil {
 			m.SessionError = msg.err.Error()
+			for _, tab := range m.Subagents {
+				if tab != nil && tab.ID == msg.subagentID {
+					tab.Error = msg.err.Error()
+					break
+				}
+			}
 		} else if msg.action == "background" && msg.backgrounded {
 			for _, tab := range m.Subagents {
 				if tab != nil && tab.ID == msg.subagentID {

@@ -4884,3 +4884,151 @@ func TestSubagentViewInputlessShortcutsAndControls(t *testing.T) {
 		t.Fatalf("viewer subagent view should hide Stop/Background shortcuts:\n%s", viewerView)
 	}
 }
+
+func TestSubagentFullScreenRoundTripPreservesFocusAndTitle(t *testing.T) {
+	m := NewBasicStateModel()
+	m.SessionTitle = "Primary Session"
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = updated.(BasicStateModel)
+
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-fs",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-fs", Name: "researcher", Status: agent.SubagentStatusRunning,
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	m.SelectTab("sub-fs")
+	m.activateCurrentTab()
+
+	// Ctrl+F enters FullScreenOutputStateModel keeping subagent title.
+	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs, ok := fsModel.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Ctrl+F returned %T, want FullScreenOutputStateModel", fsModel)
+	}
+	if fs.OutputBox.Title != "Subagent: researcher [running]" {
+		t.Fatalf("full-screen subagent title = %q, want Subagent: researcher [running]", fs.OutputBox.Title)
+	}
+	// Tick in full-screen must not overwrite subagent title with SessionTitle.
+	fsUpdated, _ := fs.Update(activityTickMsg(time.Now()))
+	fs = fsUpdated.(FullScreenOutputStateModel)
+	if fs.OutputBox.Title != "Subagent: researcher [running]" {
+		t.Fatalf("full-screen title after tick = %q, want Subagent: researcher [running]", fs.OutputBox.Title)
+	}
+
+	// Esc returns to BasicStateModel still focused on OutputBox with subagent title.
+	backModel, _ := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	back, ok := backModel.(BasicStateModel)
+	if !ok {
+		t.Fatalf("Esc from full-screen returned %T, want BasicStateModel", backModel)
+	}
+	if back.ActiveTabID != "sub-fs" || back.Focus != FocusOutputBox || !back.OutputBox.Focused || back.OutputBox.Title != "Subagent: researcher [running]" {
+		t.Fatalf("round-trip subagent state = tab:%q focus:%v outFocused:%t title:%q", back.ActiveTabID, back.Focus, back.OutputBox.Focused, back.OutputBox.Title)
+	}
+
+	// Re-enter full-screen, cycle to Primary with Ctrl+N, then Esc back to BasicStateModel.
+	fsModel, _ = back.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs = fsModel.(FullScreenOutputStateModel)
+	fsUpdated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs = fsUpdated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "" || fs.OutputBox.Title != "Primary Session" {
+		t.Fatalf("full-screen cycle to primary = tab:%q title:%q", fs.ActiveTabID, fs.OutputBox.Title)
+	}
+	backModel, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	back = backModel.(BasicStateModel)
+	if back.ActiveTabID != "" || back.Focus != FocusInputBox || back.OutputBox.Focused || back.OutputBox.Title != "Primary Session" {
+		t.Fatalf("round-trip primary state = tab:%q focus:%v outFocused:%t title:%q", back.ActiveTabID, back.Focus, back.OutputBox.Focused, back.OutputBox.Title)
+	}
+}
+
+func TestBackgroundDrawerAndActionBarNarrowTruncationFitsWidth(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 24})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-narrow",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-narrow", Name: "very-long-subagent-profile-name", Status: agent.SubagentStatusRunning,
+			Setup: &agent.SubagentSetup{TaskDescription: "An extraordinarily verbose task description for truncation testing"},
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	const narrow = 24
+	for name, rendered := range map[string]string{
+		"statusBar": m.backgroundStatusBarView(narrow),
+		"drawer":    m.backgroundDrawerView(narrow),
+	} {
+		for _, line := range strings.Split(rendered, "\n") {
+			if w := ansi.StringWidth(line); w > narrow {
+				t.Fatalf("%s line width = %d > %d: %q", name, w, narrow, ansi.Strip(line))
+			}
+		}
+	}
+
+	m.SelectTab("sub-narrow")
+	m.activateCurrentTab()
+	if w := ansi.StringWidth(m.subagentActionBarView(narrow)); w > narrow {
+		t.Fatalf("actionBar width = %d > %d", w, narrow)
+	}
+	m.SubagentStopConfirmID = "sub-narrow"
+	m.SubagentStopConfirmUntil = time.Now().Add(time.Minute)
+	if w := ansi.StringWidth(m.subagentActionBarView(narrow)); w > narrow {
+		t.Fatalf("confirmBar width = %d > %d", w, narrow)
+	}
+}
+
+func TestCompleteBrowserAttachResetsDrawerAndSubagentTransientState(t *testing.T) {
+	m := NewBasicStateModel()
+	m.Agent = &browserFlowTestClient{}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	m.BackgroundDrawerOpen = true
+	m.BackgroundDrawerIndex = 2
+	m.SubagentStopConfirmID = "sub-old"
+	m.SubagentStopConfirmUntil = time.Now().Add(time.Minute)
+	m.OutputBox.Focused = true
+	m.Focus = FocusBackgroundDrawer
+
+	m, _ = m.completeBrowserAttach(sessionBrowserAttachResultMsg{
+		Row:    component.SessionBrowserRow{ID: "sess-new", Title: "Fresh Session"},
+		Attach: wire.SessionsAttachResult{SessionID: "sess-new", Role: "controller"},
+		Window: wire.Window{},
+	})
+	if m.BackgroundDrawerOpen || m.BackgroundDrawerIndex != 0 || m.SubagentStopConfirmID != "" || !m.SubagentStopConfirmUntil.IsZero() || m.OutputBox.Focused || m.Focus != FocusInputBox {
+		t.Fatalf("session switch leaked transient state: open=%t idx=%d confirmID=%q confirmUntil=%v outFocused=%t focus=%v",
+			m.BackgroundDrawerOpen, m.BackgroundDrawerIndex, m.SubagentStopConfirmID, m.SubagentStopConfirmUntil, m.OutputBox.Focused, m.Focus)
+	}
+}
+
+func TestSubagentControlErrorSurfacesOnActiveSubagentTab(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = updated.(BasicStateModel)
+
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-err",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-err", Name: "researcher", Status: agent.SubagentStatusRunning,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	m.SelectTab("sub-err")
+	m.activateCurrentTab()
+
+	updated, _ = m.Update(subagentControlResultMsg{
+		subagentID: "sub-err",
+		action:     "terminate",
+		err:        errors.New("permission denied"),
+	})
+	m = updated.(BasicStateModel)
+	if m.Subagents[0].Error != "permission denied" {
+		t.Fatalf("tab.Error = %q, want permission denied", m.Subagents[0].Error)
+	}
+	if m.Sidebar.Status != "Failed" {
+		t.Fatalf("Sidebar.Status = %q, want Failed when subagent control error is set", m.Sidebar.Status)
+	}
+}

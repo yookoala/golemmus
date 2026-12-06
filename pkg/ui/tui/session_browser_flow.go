@@ -353,6 +353,14 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	m.Conversation = conversation
 	m.Subagents = nil
 	m.ActiveTabID = ""
+	m.BackgroundDrawerOpen = false
+	m.BackgroundDrawerIndex = 0
+	m.SubagentStopConfirmID = ""
+	m.SubagentStopConfirmUntil = time.Time{}
+	m.OutputBox.Focused = false
+	m.BashJobs = nil
+	m.BashJobByCallID = nil
+	m.OutputBox.SetBashStates(nil)
 	title := msg.Row.Title
 	if msg.Attach.Session != nil && msg.Attach.Session.Title != "" {
 		title = msg.Attach.Session.Title
@@ -373,7 +381,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 		hasMore:   msg.HasMore,
 	}
 	m.bindActiveConversation(true)
-	m.OutputBox.Title = m.SessionTitle
+	m.syncSessionTitle()
 	m.resize(m.ViewWidth, m.ViewHeight)
 	// The browser stole key routing and blurred the prompt bar; a completed
 	// attach must hand both back or typed turns land nowhere.
@@ -381,9 +389,6 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	// A session whose children started before this connection joined has no
 	// lifecycle events in the journal the connection replayed; ask the hub for
 	// its subagent snapshot so the tabs are there from the first frame.
-	m.BashJobs = nil
-	m.BashJobByCallID = nil
-	m.OutputBox.SetBashStates(nil)
 	return *m, tea.Batch(m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID))
 }
 
