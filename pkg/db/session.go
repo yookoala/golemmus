@@ -22,6 +22,23 @@ var (
 
 const ConversationSessionVersion = 1
 
+type ImportConflictPolicy string
+
+const (
+	ImportConflictNewID     ImportConflictPolicy = "new-id"
+	ImportConflictSkip      ImportConflictPolicy = "skip"
+	ImportConflictOverwrite ImportConflictPolicy = "overwrite"
+)
+
+type ImportSessionOutcome string
+
+const (
+	ImportOutcomeCreated     ImportSessionOutcome = "created"
+	ImportOutcomeCreatedNew  ImportSessionOutcome = "created_new_id"
+	ImportOutcomeSkipped     ImportSessionOutcome = "skipped"
+	ImportOutcomeOverwritten ImportSessionOutcome = "overwritten"
+)
+
 const (
 	sessionWriteAttempts   = 6
 	sessionWriteRetryDelay = 10 * time.Millisecond
@@ -93,6 +110,121 @@ func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapsh
 		return ConversationSession{}, err
 	}
 	return session, nil
+}
+
+func (db *DB) ImportConversationSession(row ConversationSession, policy ImportConflictPolicy) (ConversationSession, ImportSessionOutcome, error) {
+	if policy == "" {
+		policy = ImportConflictNewID
+	}
+	switch policy {
+	case ImportConflictNewID, ImportConflictSkip, ImportConflictOverwrite:
+	default:
+		return ConversationSession{}, "", fmt.Errorf("unsupported import conflict policy %q", policy)
+	}
+	if row.Version != ConversationSessionVersion {
+		return ConversationSession{}, "", fmt.Errorf("unsupported conversation session version %d", row.Version)
+	}
+	if err := validateSessionSnapshot(SessionSnapshot{
+		History:     row.History,
+		Transcript:  row.Transcript,
+		Checkpoints: row.Checkpoints,
+		Preview:     row.Preview,
+		Title:       row.Title,
+	}); err != nil {
+		return ConversationSession{}, "", err
+	}
+	canonical, err := CanonicalDirectory(row.Directory)
+	if err != nil {
+		return ConversationSession{}, "", err
+	}
+
+	var resultRow ConversationSession
+	var outcome ImportSessionOutcome
+	err = db.sessionWriteTransaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		candidate := ConversationSession{
+			ID:             row.ID,
+			Directory:      canonical,
+			CreatedAt:      row.CreatedAt,
+			UpdatedAt:      row.UpdatedAt,
+			Version:        row.Version,
+			History:        append([]byte(nil), row.History...),
+			Transcript:     append([]byte(nil), row.Transcript...),
+			Checkpoints:    append([]byte(nil), row.Checkpoints...),
+			Preview:        row.Preview,
+			Title:          row.Title,
+			LeaseToken:     "",
+			LeaseExpiresAt: nil,
+		}
+		if candidate.ID == "" {
+			candidate.ID = uuid.NewString()
+		}
+		if candidate.CreatedAt.IsZero() {
+			candidate.CreatedAt = now
+		}
+		if candidate.UpdatedAt.IsZero() {
+			candidate.UpdatedAt = candidate.CreatedAt
+		}
+
+		var existing ConversationSession
+		findErr := tx.Where("id = ?", candidate.ID).First(&existing).Error
+		if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			if err := tx.Create(&candidate).Error; err != nil {
+				return err
+			}
+			resultRow = candidate
+			outcome = ImportOutcomeCreated
+			return nil
+		}
+		if findErr != nil {
+			return findErr
+		}
+
+		switch policy {
+		case ImportConflictSkip:
+			resultRow = existing
+			outcome = ImportOutcomeSkipped
+			return nil
+		case ImportConflictNewID:
+			candidate.ID = uuid.NewString()
+			if err := tx.Create(&candidate).Error; err != nil {
+				return err
+			}
+			resultRow = candidate
+			outcome = ImportOutcomeCreatedNew
+			return nil
+		case ImportConflictOverwrite:
+			if existing.LeaseToken != "" && existing.LeaseExpiresAt != nil && existing.LeaseExpiresAt.After(now) {
+				return ErrSessionLeased
+			}
+			if err := tx.Model(&ConversationSession{}).
+				Where("id = ?", existing.ID).
+				UpdateColumns(map[string]any{
+					"directory":        candidate.Directory,
+					"created_at":       candidate.CreatedAt,
+					"updated_at":       candidate.UpdatedAt,
+					"version":          candidate.Version,
+					"history":          candidate.History,
+					"transcript":       candidate.Transcript,
+					"checkpoints":      candidate.Checkpoints,
+					"preview":          candidate.Preview,
+					"title":            candidate.Title,
+					"lease_token":      "",
+					"lease_expires_at": nil,
+				}).Error; err != nil {
+				return err
+			}
+			resultRow = candidate
+			outcome = ImportOutcomeOverwritten
+			return nil
+		default:
+			return fmt.Errorf("unsupported import conflict policy %q", policy)
+		}
+	})
+	if err != nil {
+		return ConversationSession{}, "", err
+	}
+	return resultRow, outcome, nil
 }
 
 func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSnapshot) error {
