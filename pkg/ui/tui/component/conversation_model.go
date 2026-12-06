@@ -47,3 +47,11 @@ func (m *ConversationModel) UpdateStatefulNotice(itemID transcript.ItemID, text 
 func (m *ConversationModel) CloseStatefulNotice(itemID transcript.ItemID) {
 	m.Projector.CloseStatefulNotice(itemID)
 }
+
+// EnsureSubagentSetup delegates to projector.Projector.EnsureSubagentSetup.
+func (m *ConversationModel) EnsureSubagentSetup(setup *agent.SubagentSetup) {
+	if m == nil || m.Projector == nil {
+		return
+	}
+	m.Projector.EnsureSubagentSetup(setup)
+}

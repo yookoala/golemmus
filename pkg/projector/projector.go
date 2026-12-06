@@ -35,8 +35,9 @@ type Projector struct {
 	// receiving and clientTurnID mirror the driving client's turn-receiving
 	// state so command notices pick the same End flag the TUI applies today
 	// (session_update.go handleCommandEvent).
-	receiving    bool
-	clientTurnID string
+	receiving             bool
+	clientTurnID          string
+	subagentSetupRecorded bool
 }
 
 type pendingUserMessage struct {
@@ -103,6 +104,9 @@ func Restore(snapshot transcript.Snapshot) (*Projector, error) {
 	}
 	for _, item := range snapshot.Items {
 		model.advanceID(string(item.ID))
+		if item.Kind == transcript.KindSubagentSetup {
+			model.subagentSetupRecorded = true
+		}
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil {
 			model.toolItems[toolKey{turnID: string(item.TurnID), generationID: string(item.GenerationID), callID: item.Tool.CallID}] = item.ID
 			if item.Tool.CallID != "" {
@@ -135,6 +139,33 @@ func (p *Projector) Snapshot() transcript.Snapshot {
 // child's canonical turn once before applying its events.
 func (p *Projector) HasTurn(turnID string) bool {
 	return p.turns[turnID]
+}
+
+// EnsureSubagentSetup idempotently records a subagent's initial configuration
+// block at the start of its transcript.
+func (p *Projector) EnsureSubagentSetup(setup *agent.SubagentSetup) {
+	if p == nil || setup == nil || p.subagentSetupRecorded {
+		return
+	}
+	info := transcript.SubagentSetupInfo{
+		ProfileName:        setup.ProfileName,
+		ProfileDescription: setup.ProfileDescription,
+		TaskDescription:    setup.TaskDescription,
+		Prompt:             setup.Prompt,
+		ProviderKey:        setup.ProviderKey,
+		ProviderName:       setup.ProviderName,
+		ModelID:            setup.ModelID,
+		ContextSize:        setup.ContextSize,
+		AllowedTools:       append([]string(nil), setup.AllowedTools...),
+		Permissions:        append([]string(nil), setup.Permissions...),
+		Background:         setup.Background,
+		ExecutorID:         setup.ExecutorID,
+	}
+	if err := p.transcript.AddSubagentSetup(transcript.ItemID("subagent-setup"), transcript.TurnID("subagent-setup"), info); err != nil {
+		return
+	}
+	p.subagentSetupRecorded = true
+	p.turns["subagent-setup"] = true
 }
 
 func (p *Projector) advanceID(value string) {

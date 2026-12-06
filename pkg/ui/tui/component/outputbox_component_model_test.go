@@ -748,3 +748,61 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		t.Fatalf("spinner advanced after grouped tools completed")
 	}
 }
+
+func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
+	model := NewOutputBoxModel()
+	model.SetSize(80, 24)
+	model.Conversation.EnsureSubagentSetup(&agent.SubagentSetup{
+		ProfileName:        "researcher",
+		ProfileDescription: "Read-only codebase explorer",
+		TaskDescription:    "Analyze subagent flow",
+		Prompt:             "Find all subagent RPC handlers",
+		ProviderName:       "OpenAI",
+		ModelID:            "gpt-5",
+		ContextSize:        128000,
+		AllowedTools:       []string{"glob", "grep", "read"},
+		Permissions:        []string{"allow read(pkg/**)"},
+		Background:         false,
+		ExecutorID:         "local",
+	})
+	model.Refresh()
+
+	expanded := ansi.Strip(model.Content)
+	for _, want := range []string{
+		"▾ Subagent Setup",
+		"researcher",
+		"Analyze subagent flow",
+		"gpt-5",
+		"OpenAI",
+		"128k ctx",
+		"foreground",
+		"glob, grep, read",
+		"allow read(pkg/**)",
+		"Find all subagent RPC handlers",
+	} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expanded setup missing %q:\n%s", want, expanded)
+		}
+	}
+
+	// Select the setup block and collapse with Enter.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if model.SelectedItemID != "subagent-setup" {
+		t.Fatalf("SelectedItemID = %q, want subagent-setup", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	collapsed := ansi.Strip(model.Content)
+	if !strings.Contains(collapsed, "▸ Subagent Setup · researcher · gpt-5 (OpenAI) · 3 tools") {
+		t.Fatalf("collapsed setup header mismatch:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "Find all subagent RPC handlers") {
+		t.Fatalf("collapsed setup should hide prompt:\n%s", collapsed)
+	}
+
+	// Toggle back open with Space.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
+	reexpanded := ansi.Strip(model.Content)
+	if !strings.Contains(reexpanded, "▾ Subagent Setup") || !strings.Contains(reexpanded, "Find all subagent RPC handlers") {
+		t.Fatalf("Space did not re-expand setup block:\n%s", reexpanded)
+	}
+}

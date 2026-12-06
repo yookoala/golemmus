@@ -155,3 +155,83 @@ func TestSubagentSnapshotDepthFirstNested(t *testing.T) {
 		t.Fatalf("grandchild parent = %q, want the child agent %q", snapshot[grandIndex].ParentID, childAgentID)
 	}
 }
+
+func TestSubagentSetupCapture(t *testing.T) {
+	server := snapshotTestServer(t)
+	defer server.Close()
+	parent := snapshotTestParent(t, server.URL)
+
+	events, unsubscribe := parent.Subscribe()
+	defer unsubscribe()
+
+	raw, err := parent.subagents.Spawn(context.Background(), SpawnSubagentParams{
+		Prompt:      "audit pkg/agent for issues",
+		Description: "Audit agent package",
+		Model:       "test/model",
+		Background:  true,
+		Permissions: []tool.PermissionRule{
+			{Action: "read", Resource: "pkg/**", Effect: tool.EffectAllow},
+			{Action: "bash", Resource: "*", Effect: tool.EffectDeny},
+		},
+	})
+	if err != nil {
+		t.Fatalf("spawn subagent: %v", err)
+	}
+	resp, ok := raw.(SpawnSubagentResponse)
+	if !ok {
+		t.Fatalf("spawn returned %T, want SpawnSubagentResponse", raw)
+	}
+
+	var spawnEvent *SubagentEvent
+	deadline := time.After(2 * time.Second)
+	for spawnEvent == nil {
+		select {
+		case ev := <-events:
+			if ev != nil && ev.Kind == EventKindSubagent && ev.Subagent != nil && ev.Subagent.SubagentID == resp.SubagentID && ev.Subagent.Setup != nil {
+				spawnEvent = ev.Subagent
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for initial SubagentEvent with Setup")
+		}
+	}
+
+	if !spawnEvent.Background {
+		t.Fatalf("spawnEvent.Background = false, want true")
+	}
+	setup := spawnEvent.Setup
+	if setup.Prompt != "audit pkg/agent for issues" || setup.TaskDescription != "Audit agent package" {
+		t.Fatalf("setup prompt/task = %+v", setup)
+	}
+	if setup.ModelID != "model" || setup.ProviderKey != "test" {
+		t.Fatalf("setup model/provider = %+v", setup)
+	}
+	if !setup.Background {
+		t.Fatalf("setup.Background = false, want true")
+	}
+	if len(setup.AllowedTools) == 0 {
+		t.Fatalf("setup.AllowedTools is empty, want registered child tools")
+	}
+	for i := 1; i < len(setup.AllowedTools); i++ {
+		if setup.AllowedTools[i-1] > setup.AllowedTools[i] {
+			t.Fatalf("setup.AllowedTools not sorted: %v", setup.AllowedTools)
+		}
+	}
+	if len(setup.Permissions) != 2 || setup.Permissions[0] != "allow read(pkg/**)" || setup.Permissions[1] != "deny bash(*)" {
+		t.Fatalf("setup.Permissions = %v, want formatted allow/deny rules", setup.Permissions)
+	}
+
+	snapshot := parent.SubagentSnapshot()
+	var found *SubagentSnapshotEntry
+	for i := range snapshot {
+		if snapshot[i].ID == resp.SubagentID {
+			found = &snapshot[i]
+			break
+		}
+	}
+	if found == nil || found.Setup == nil {
+		t.Fatalf("snapshot missing setup for %s: %+v", resp.SubagentID, snapshot)
+	}
+	if found.Setup.Prompt != setup.Prompt || found.Setup.TaskDescription != setup.TaskDescription || !found.Background {
+		t.Fatalf("snapshot entry setup mismatch: %+v", found)
+	}
+}

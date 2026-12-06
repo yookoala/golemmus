@@ -57,6 +57,37 @@ type SubagentHealth struct {
 	Result                  *SubagentResult `json:"result,omitempty"`
 }
 
+// SubagentSetup captures the initial configuration and prompt used to spawn a
+// child agent.
+type SubagentSetup struct {
+	ProfileName        string   `json:"profile_name,omitempty"`
+	ProfileDescription string   `json:"profile_description,omitempty"`
+	TaskDescription    string   `json:"task_description,omitempty"`
+	Prompt             string   `json:"prompt,omitempty"`
+	ProviderKey        string   `json:"provider_key,omitempty"`
+	ProviderName       string   `json:"provider_name,omitempty"`
+	ModelID            string   `json:"model_id,omitempty"`
+	ContextSize        int      `json:"context_size,omitempty"`
+	AllowedTools       []string `json:"allowed_tools,omitempty"`
+	Permissions        []string `json:"permissions,omitempty"`
+	Background         bool     `json:"background,omitempty"`
+	ExecutorID         string   `json:"executor_id,omitempty"`
+}
+
+func cloneSubagentSetup(setup *SubagentSetup) *SubagentSetup {
+	if setup == nil {
+		return nil
+	}
+	copied := *setup
+	if len(setup.AllowedTools) > 0 {
+		copied.AllowedTools = append([]string(nil), setup.AllowedTools...)
+	}
+	if len(setup.Permissions) > 0 {
+		copied.Permissions = append([]string(nil), setup.Permissions...)
+	}
+	return &copied
+}
+
 // SubagentEvent reports a child agent's lifecycle to its parent event stream.
 type SubagentEvent struct {
 	SubagentID   string          `json:"subagent_id"`
@@ -66,6 +97,8 @@ type SubagentEvent struct {
 	ProviderName string          `json:"provider_name,omitempty"`
 	ModelID      string          `json:"model_id,omitempty"`
 	Status       SubagentStatus  `json:"status"`
+	Background   bool            `json:"background,omitempty"`
+	Setup        *SubagentSetup  `json:"setup,omitempty"`
 	Result       *SubagentResult `json:"result,omitempty"`
 }
 
@@ -93,6 +126,7 @@ type subagentRecord struct {
 	executorID   string
 	name         string
 	model        ModelState
+	setup        *SubagentSetup
 	status       SubagentStatus
 	result       *SubagentResult
 	agent        *Agent
@@ -164,6 +198,7 @@ type SubagentSnapshotEntry struct {
 	ExecutorID     string         `json:"executor_id,omitempty"`
 	Status         SubagentStatus `json:"status"`
 	Background     bool           `json:"background,omitempty"`
+	Setup          *SubagentSetup `json:"setup,omitempty"`
 	ElapsedSeconds float64        `json:"elapsed_seconds"`
 }
 
@@ -214,6 +249,7 @@ func (m *SubagentManager) collectSnapshot(entries *[]SubagentSnapshotEntry) {
 		owner.mu.RLock()
 		status, background, spawnedAt := record.status, record.background, record.spawnedAt
 		name, model := record.name, record.model
+		setup := cloneSubagentSetup(record.setup)
 		owner.mu.RUnlock()
 		*entries = append(*entries, SubagentSnapshotEntry{
 			ID:             record.id,
@@ -224,6 +260,7 @@ func (m *SubagentManager) collectSnapshot(entries *[]SubagentSnapshotEntry) {
 			ExecutorID:     record.executorID,
 			Status:         status,
 			Background:     background,
+			Setup:          setup,
 			ElapsedSeconds: time.Since(spawnedAt).Seconds(),
 		})
 		if record.agent != nil {
@@ -369,8 +406,48 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	registerSubagentTool(child.tools, child.subagents)
 	child.runner.SetTools(child.tools)
 
+	contextSize := 0
+	if child.modelRegistry != nil {
+		contextSize = child.modelRegistry.ResolveContextSize(1)
+	}
+	var allowedTools []string
+	if child.tools != nil {
+		for _, registered := range child.tools.Tools() {
+			if registered == nil {
+				continue
+			}
+			info := registered.Info()
+			if info.Function == nil {
+				continue
+			}
+			if toolName := strings.TrimSpace(info.Function.Name); toolName != "" {
+				allowedTools = append(allowedTools, toolName)
+			}
+		}
+		sort.Strings(allowedTools)
+	}
+	var profilePermissions []tool.PermissionRule
+	if profile != nil {
+		profilePermissions = profile.Permissions
+	}
+	permissions := formatSubagentPermissions(profilePermissions, params.Permissions)
+	setup := &SubagentSetup{
+		ProfileName:        profileName,
+		ProfileDescription: profileDescription,
+		TaskDescription:    strings.TrimSpace(params.Description),
+		Prompt:             params.Prompt,
+		ProviderKey:        state.ProviderKey,
+		ProviderName:       state.ProviderName,
+		ModelID:            state.ModelID,
+		ContextSize:        contextSize,
+		AllowedTools:       allowedTools,
+		Permissions:        permissions,
+		Background:         params.Background,
+		ExecutorID:         parentExecState.ID,
+	}
+
 	record := &subagentRecord{
-		id: id, name: name, model: state, status: SubagentStatusRunning,
+		id: id, name: name, model: state, setup: setup, status: SubagentStatusRunning,
 		executorID: parentExecState.ID,
 		agent:      child, cancel: cancel, done: make(chan struct{}),
 		backgrounded: make(chan struct{}), background: params.Background,
@@ -390,7 +467,7 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	m.records[id] = record
 	m.notifyChangedLocked()
 	m.mu.Unlock()
-	m.emit(record, SubagentStatusRunning, nil)
+	m.emitWithSetup(record, SubagentStatusRunning, nil, true)
 
 	go child.Run()
 	go m.watchSubagent(record)
@@ -969,13 +1046,48 @@ func (m *SubagentManager) complete(record *subagentRecord, outcome TurnOutcome) 
 	}
 }
 
+func formatSubagentPermissions(ruleSets ...[]tool.PermissionRule) []string {
+	var formatted []string
+	for _, rules := range ruleSets {
+		for _, rule := range rules {
+			action := strings.TrimSpace(rule.Action)
+			resource := strings.TrimSpace(rule.Resource)
+			effect := strings.TrimSpace(string(rule.Effect))
+			if effect == "" {
+				effect = string(tool.EffectAllow)
+			}
+			if action == "" && resource == "" {
+				continue
+			}
+			if resource != "" {
+				formatted = append(formatted, fmt.Sprintf("%s %s(%s)", effect, action, resource))
+			} else {
+				formatted = append(formatted, fmt.Sprintf("%s %s", effect, action))
+			}
+		}
+	}
+	return formatted
+}
+
 func (m *SubagentManager) emit(record *subagentRecord, status SubagentStatus, result *SubagentResult) {
+	m.emitWithSetup(record, status, result, false)
+}
+
+func (m *SubagentManager) emitWithSetup(record *subagentRecord, status SubagentStatus, result *SubagentResult, includeSetup bool) {
 	if m == nil || record == nil || m.parent == nil || m.parent.events == nil {
 		return
 	}
+	m.mu.RLock()
+	background := record.background
+	var setup *SubagentSetup
+	if includeSetup {
+		setup = cloneSubagentSetup(record.setup)
+	}
+	m.mu.RUnlock()
 	event := &SubagentEvent{
 		SubagentID: record.id, ParentID: m.parent.spec.ID().String(), ExecutorID: record.executorID, Name: record.name,
-		ProviderName: record.model.ProviderName, ModelID: record.model.ModelID, Status: status, Result: result,
+		ProviderName: record.model.ProviderName, ModelID: record.model.ModelID, Status: status,
+		Background: background, Setup: setup, Result: result,
 	}
 	m.parent.events.EmitStandalone(&Event{Kind: EventKindSubagent, SubagentID: record.id, ParentActorID: m.parent.spec.ID(), Subagent: event})
 }

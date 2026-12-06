@@ -847,6 +847,10 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 
 func (rt *Runtime) projectEventLocked(event *agent.Event) {
 	switch {
+	case event.Kind == agent.EventKindSubagent && event.Subagent != nil:
+		if event.Subagent.Setup != nil {
+			rt.projectSubagentSetupLocked(event.Subagent.SubagentID, event.Subagent.Setup)
+		}
 	case event.SubagentID != "":
 		// Stamped child events belong to their own transcript: the runtime
 		// accumulates a per-subagent projector (subagent_rpc.go) and the
