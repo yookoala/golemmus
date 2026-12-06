@@ -1020,17 +1020,25 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.Focus == FocusOutputBox {
 				m.Focus = FocusInputBox
 				m.OutputBox.Focused = false
+				m.OutputBox.Refresh()
 				return m, m.InputBox.Focus()
 			}
 			m.Focus = FocusOutputBox
 			m.InputBox.Blur()
 			m.OutputBox.Focused = true
-			m.OutputBox.SelectLastWidget()
+			m.OutputBox.FocusLastRow()
+			m.OutputBox.Refresh()
 			return m, nil
 		}
 		if msg.Type == tea.KeyEsc && m.Focus == FocusOutputBox && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
+			if m.OutputBox.SelectedItemID != "" {
+				var cmd tea.Cmd
+				m.OutputBox, cmd = m.OutputBox.Update(msg)
+				return m, cmd
+			}
 			m.Focus = FocusInputBox
 			m.OutputBox.Focused = false
+			m.OutputBox.Refresh()
 			return m, m.InputBox.Focus()
 		}
 		if msg.Type == tea.KeyCtrlP {
@@ -1177,6 +1185,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.SubagentSummary = m.SubagentSummary()
 	m.Sidebar.BgBashCount = m.runningBackgroundBashCount()
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 	m.Sidebar.SetTokenPeek(state.LatestToken)
 	m.Sidebar.Active = state.Receiving || m.GlobalState.isSandboxInitiating()
 	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))

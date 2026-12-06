@@ -115,32 +115,30 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 	}
 	model.Receiving = false
 
-	// Ctrl+O toggles focus to FocusOutputBox and selects the last widget.
+	// Ctrl+O toggles focus to FocusOutputBox and focuses the last row (bash widget).
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
 	model = updated.(BasicStateModel)
 	if model.Focus != FocusOutputBox {
 		t.Fatalf("Focus after Ctrl+O = %v, want FocusOutputBox", model.Focus)
 	}
-	if model.OutputBox.SelectedItemID == "" {
-		t.Fatal("expected last widget to be selected when entering FocusOutputBox")
+	if model.OutputBox.FocusedItemID() == "" {
+		t.Fatal("expected last row to be focused when entering FocusOutputBox")
 	}
 
-	// Press Enter in FocusOutputBox -> emits OpenBashModalMsg -> opens BashModal in Monitor mode.
+	// Press Enter in FocusOutputBox -> expands & selects inline bash widget (no popup).
 	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
-	if cmd == nil {
-		t.Fatal("expected OpenBashModalMsg cmd on Enter")
+	if cmd != nil {
+		t.Fatalf("expected inline bash expansion (no modal cmd), got %T", cmd())
 	}
-	updated, _ = model.Update(cmd())
-	model = updated.(BasicStateModel)
-	if !model.BashModalVisible || model.Focus != FocusBashModal {
-		t.Fatalf("expected BashModalVisible=true and FocusBashModal, got visible=%v focus=%v", model.BashModalVisible, model.Focus)
+	if model.BashModalVisible {
+		t.Fatal("expected inline bash expansion, not BashModalVisible popup")
 	}
-	if model.BashModal.Mode != component.BashModalModeMonitor {
-		t.Fatalf("BashModal.Mode = %q, want monitor", model.BashModal.Mode)
+	if model.OutputBox.SelectedItemID == "" {
+		t.Fatal("expected inline bash widget to be selected")
 	}
 	if !strings.Contains(ansi.Strip(model.View()), "live-out") {
-		t.Fatalf("expected modal overlay to render live-out")
+		t.Fatalf("expected inline bash widget to render live-out")
 	}
 
 	// Press x then y as controller -> calls BashJobTerminate.
@@ -161,7 +159,7 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 		t.Fatalf("terminatedJobID = %q, want bash-99", client.terminatedJobID)
 	}
 
-	// Deliver terminal EventKindBash -> modal transitions in-place to Review mode.
+	// Deliver terminal EventKindBash -> inline bash widget updates in-place to succeeded state.
 	exitCode := 0
 	finished := time.Now()
 	updated, _ = model.Update(agentEventMsg{
@@ -178,27 +176,20 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 		},
 	})
 	model = updated.(BasicStateModel)
-	if model.BashModal.Mode != component.BashModalModeReview {
-		t.Fatalf("BashModal.Mode after finish = %q, want review", model.BashModal.Mode)
-	}
 	if model.Sidebar.BgBashCount != 0 {
 		t.Fatalf("Sidebar.BgBashCount after finish = %d, want 0", model.Sidebar.BgBashCount)
 	}
 
-	// Esc closes BashModal back to FocusOutputBox, then Esc returns to FocusInputBox.
-	updated, closeCmd := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	// First Esc deselects inline bash widget (staying in FocusOutputBox), second Esc returns to FocusInputBox.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
-	if closeCmd != nil {
-		updated, _ = model.Update(closeCmd())
-		model = updated.(BasicStateModel)
-	}
-	if model.BashModalVisible || model.Focus != FocusOutputBox {
-		t.Fatalf("expected modal closed and FocusOutputBox restored, got visible=%v focus=%v", model.BashModalVisible, model.Focus)
+	if model.OutputBox.SelectedItemID != "" || model.Focus != FocusOutputBox {
+		t.Fatalf("expected first Esc to deselect inline bash in FocusOutputBox, got selected=%q focus=%v", model.OutputBox.SelectedItemID, model.Focus)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
 	if model.Focus != FocusInputBox {
-		t.Fatalf("expected Esc in FocusOutputBox to return to FocusInputBox, got %v", model.Focus)
+		t.Fatalf("expected second Esc in FocusOutputBox to return to FocusInputBox, got %v", model.Focus)
 	}
 }
 

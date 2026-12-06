@@ -87,33 +87,28 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 		t.Fatalf("FocusedItemID = %q, want %q", model.OutputBox.FocusedItemID(), wantTableID)
 	}
 
+	// Press Enter -> selects inline table (no popup modal).
 	var cmd tea.Cmd
 	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
-	if cmd == nil {
-		t.Fatal("expected OpenTableModalMsg cmd on Enter")
+	if cmd != nil {
+		t.Fatalf("expected inline table selection (no modal cmd), got %T", cmd())
 	}
-	updated, _ = model.Update(cmd())
-	model = updated.(BasicStateModel)
-	if !model.TableModalVisible || model.Focus != FocusTableModal {
-		t.Fatalf("expected TableModalVisible=true FocusTableModal, got visible=%v focus=%v", model.TableModalVisible, model.Focus)
+	if model.TableModalVisible {
+		t.Fatal("expected inline table interaction, not TableModalVisible popup")
 	}
-	if !strings.Contains(ansi.Strip(model.View()), "Table Viewer") {
-		t.Fatalf("BasicStateModel.View() missing Table Viewer overlay:\n%s", ansi.Strip(model.View()))
+	if model.OutputBox.SelectedItemID != wantTableID {
+		t.Fatalf("SelectedItemID = %q, want %q", model.OutputBox.SelectedItemID, wantTableID)
 	}
-
-	// Pan right with $ and verify horizontal offset changed.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'$'}})
-	model = updated.(BasicStateModel)
-	if model.TableModal.ScrollX == 0 {
-		t.Fatal("expected TableModal.ScrollX > 0 after panning right")
+	if view := ansi.Strip(model.View()); !strings.Contains(view, "[◀]") && !strings.Contains(view, "[<]") {
+		t.Fatalf("BasicStateModel.View() missing inline table pan controls:\n%s", view)
 	}
 
-	// Resize while modal is open.
-	updated, _ = model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	// Pan right with → and verify horizontal offset changed.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
 	model = updated.(BasicStateModel)
-	if model.TableModal.Width != 94 {
-		t.Fatalf("TableModal.Width after resize = %d, want 94", model.TableModal.Width)
+	if st := model.OutputBox.InlineTables[wantTableID]; st == nil || st.ScrollX == 0 {
+		t.Fatalf("expected InlineTables[%q].ScrollX > 0 after panning right, got %+v", wantTableID, st)
 	}
 
 	// Live streaming update appends a 4th data row to the active generation.
@@ -127,20 +122,15 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 	}
 	updated, _ = model.Update(agentEventMsg{event: ev})
 	model = updated.(BasicStateModel)
-	if len(model.TableModal.Data.Table.Rows) != 4 {
-		t.Fatalf("live sync row count = %d, want 4", len(model.TableModal.Data.Table.Rows))
+	if !strings.Contains(ansi.Strip(model.OutputBox.Content), "ap-east-1") {
+		t.Fatalf("live streamed table row missing from inline table:\n%s", ansi.Strip(model.OutputBox.Content))
 	}
 
-	// Esc closes TableModal and restores FocusOutputBox.
-	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	// Esc deselects inline table (keeping FocusOutputBox).
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
-	if cmd == nil {
-		t.Fatal("expected TableModalCloseMsg cmd on Esc")
-	}
-	updated, _ = model.Update(cmd())
-	model = updated.(BasicStateModel)
-	if model.TableModalVisible || model.Focus != FocusOutputBox {
-		t.Fatalf("expected modal closed and FocusOutputBox restored, got visible=%v focus=%v", model.TableModalVisible, model.Focus)
+	if model.OutputBox.SelectedItemID != "" || model.Focus != FocusOutputBox {
+		t.Fatalf("expected Esc to deselect inline table and keep FocusOutputBox, got selected=%q focus=%v", model.OutputBox.SelectedItemID, model.Focus)
 	}
 }
 
@@ -172,46 +162,32 @@ func TestFullScreenOutputStateModel_TableModalClickKeyboardAndRewindGuard(t *tes
 	if fs.OutputBox.SelectedItemID != tableID {
 		t.Fatalf("click selected %q, want %q", fs.OutputBox.SelectedItemID, tableID)
 	}
-	if cmd == nil {
-		t.Fatal("click should emit OpenTableModalMsg")
+	if cmd != nil {
+		t.Fatalf("expected inline table selection (no modal cmd), got %T", cmd())
 	}
-	m, _ = fs.Update(cmd())
-	fs = m.(FullScreenOutputStateModel)
-	if !fs.TableModalVisible {
-		t.Fatal("expected TableModalVisible=true in full-screen view")
-	}
-	if !strings.Contains(ansi.Strip(fs.View()), "Table Viewer") {
-		t.Fatalf("full-screen View() missing Table Viewer overlay:\n%s", ansi.Strip(fs.View()))
-	}
-
-	// Close with q.
-	m, cmd = fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
-	fs = m.(FullScreenOutputStateModel)
-	if cmd == nil {
-		t.Fatal("expected TableModalCloseMsg on q")
-	}
-	m, _ = fs.Update(cmd())
-	fs = m.(FullScreenOutputStateModel)
 	if fs.TableModalVisible {
-		t.Fatal("expected TableModalVisible=false after closing")
+		t.Fatal("expected inline table selection without TableModalVisible popup")
+	}
+	if view := ansi.Strip(fs.View()); !strings.Contains(view, "[◀]") && !strings.Contains(view, "[<]") {
+		t.Fatalf("full-screen View() missing inline table pan controls:\n%s", view)
 	}
 
-	// 2. Keyboard Tab + Enter opens TableModal cleanly.
+	// Second click on table deselects it cleanly.
+	m, _ = fs.Update(clickMsg)
+	fs = m.(FullScreenOutputStateModel)
+	if fs.OutputBox.SelectedItemID != "" {
+		t.Fatalf("expected second click to deselect inline table, got %q", fs.OutputBox.SelectedItemID)
+	}
+
+	// 2. Keyboard Tab selects the inline table cleanly (no modal popup).
 	fs.OutputBox.SelectedItemID = ""
 	m, _ = fs.Update(tea.KeyMsg{Type: tea.KeyTab})
 	fs = m.(FullScreenOutputStateModel)
 	if fs.OutputBox.SelectedItemID != tableID {
 		t.Fatalf("Tab selected %q, want %q", fs.OutputBox.SelectedItemID, tableID)
 	}
-	m, cmd = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	fs = m.(FullScreenOutputStateModel)
-	if cmd == nil {
-		t.Fatal("Enter on selected table in full-screen should emit OpenTableModalMsg")
-	}
-	m, _ = fs.Update(cmd())
-	fs = m.(FullScreenOutputStateModel)
-	if !fs.TableModalVisible {
-		t.Fatal("expected TableModalVisible=true after Tab+Enter")
+	if fs.TableModalVisible {
+		t.Fatal("expected inline table interaction without TableModalVisible popup")
 	}
 
 	// 3. Rewind preview guard disables table selection/modal opening.

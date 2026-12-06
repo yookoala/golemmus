@@ -67,6 +67,7 @@ func (m *BasicStateModel) closeBashModal() (BasicStateModel, tea.Cmd) {
 
 func (m *BasicStateModel) syncBashModalLive(updatedJobID string) {
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 	if !m.BashModalVisible {
 		return
 	}
