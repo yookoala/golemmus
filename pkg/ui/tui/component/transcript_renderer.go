@@ -55,6 +55,8 @@ type transcriptRenderCacheKey struct {
 	intent           string
 	result           string
 	error            string
+	bashState        string
+	bashBackground   bool
 	width            int
 	selected         bool
 	highlighted      bool
@@ -76,6 +78,7 @@ type transcriptRenderOptions struct {
 	highlightItemID      string
 	showStreamingSpinner bool
 	groupTools           bool
+	bashStates           map[string]BashWidgetStatus
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
@@ -122,7 +125,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	}
 	for _, block := range blocks {
 		if block.Group != nil {
-			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner)
+			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner, opts.bashStates)
 			if visibleItemCount > 0 {
 				content.WriteString("\n\n")
 				row++
@@ -146,19 +149,20 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		selected := itemID == selectedItemID
 		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
 		highlighted := opts.highlightItemID != "" && string(item.ID) == opts.highlightItemID
-		key := transcriptRenderCacheKeyFor(item, width, selected, highlighted, expanded, collapsed, runner, streamingSpinner)
+		bashStatus := effectiveBashStatus(item, opts.bashStates)
+		key := transcriptRenderCacheKeyFor(item, width, selected, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus)
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
 		}
 		if !cached || entry.key != key {
-			text, visible := renderTranscriptItem(item, expanded, collapsed, runner)
+			text, visible := renderTranscriptItemWithBash(item, expanded, collapsed, runner, bashStatus)
 			if visible {
 				var wrapped string
 				if item.Kind == transcript.KindUserMessage {
 					wrapped = renderUserMessageBlock(item, width, highlighted)
 				} else {
-					edgeColor, edgeGlyph := transcriptEdge(item, selected)
+					edgeColor, edgeGlyph := transcriptEdgeWithBash(item, selected, bashStatus)
 					hasEdge := edgeGlyph != "" && width >= 3
 					spinnerText, spinnerWidth := normalizedSpinnerText(runner)
 					useStreamingSpinner := streamingSpinner && width >= spinnerWidth+2
@@ -316,7 +320,27 @@ func renderLiveStatusBlock(status, runner string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool) transcriptRenderCacheKey {
+func effectiveBashStatus(item transcript.Item, bashStates map[string]BashWidgetStatus) *BashWidgetStatus {
+	if item.Kind != transcript.KindToolInvocation || item.Tool == nil || item.Tool.Name != "bash" {
+		return nil
+	}
+	if bashStates != nil {
+		if st, ok := bashStates[item.Tool.CallID]; ok {
+			copySt := st
+			return &copySt
+		}
+	}
+	if item.Tool.BashState != "" {
+		return &BashWidgetStatus{
+			JobID:    item.Tool.BashJobID,
+			State:    item.Tool.BashState,
+			ExitCode: item.Tool.BashExitCode,
+		}
+	}
+	return nil
+}
+
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
 		selected: selected, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
@@ -339,7 +363,11 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, high
 		key.intent = item.Tool.Intent
 		key.result = item.Tool.Result
 		key.error = item.Tool.Error
-		if item.State == transcript.StateRunning {
+		if bashStatus != nil {
+			key.bashState = bashStatus.State
+			key.bashBackground = bashStatus.Background
+		}
+		if item.State == transcript.StateRunning || (bashStatus != nil && bashStatus.State == "running") {
 			key.runner = runner
 		}
 	}
@@ -394,6 +422,10 @@ func userMessageSurfaceRow(accentWidth, padding, contentWidth int, accentColor, 
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {
+	return renderTranscriptItemWithBash(item, expanded, collapsed, runner, nil)
+}
+
+func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool, runner string, bashStatus *BashWidgetStatus) (string, bool) {
 	switch item.Kind {
 	case transcript.KindUserMessage:
 		text := safeTranscriptText(item.Text)
@@ -413,6 +445,9 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 	case transcript.KindToolInvocation:
 		if item.Tool == nil {
 			return "", false
+		}
+		if item.Tool.Name == "bash" {
+			return renderCompactBashItem(item, runner, bashStatus), true
 		}
 		summary := toolSummary(item, runner)
 		if expanded {
@@ -447,9 +482,63 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 	}
 }
 
+func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus) string {
+	intent := safeTranscriptText(item.Tool.Intent)
+	if strings.TrimSpace(intent) == "" {
+		intent = "Run bash command"
+	}
+	if bashStatus != nil {
+		switch bashStatus.State {
+		case "running":
+			badge := ""
+			if bashStatus.Background {
+				badge = " [bg running]"
+			}
+			return "\x1b[93m" + runner + "  " + intent + badge + "\x1b[0m"
+		case "succeeded":
+			return "\x1b[32m✅  " + intent + "\x1b[0m"
+		case "terminated":
+			return "\x1b[31m⏹  " + intent + " (terminated)\x1b[0m"
+		case "canceled":
+			return "\x1b[31m⏹  " + intent + " (canceled)\x1b[0m"
+		case "incomplete":
+			return "\x1b[31m⚠  " + intent + " (incomplete)\x1b[0m"
+		case "failed":
+			suffix := ""
+			if bashStatus.ExitCode != nil {
+				suffix = fmt.Sprintf(" (exit %d)", *bashStatus.ExitCode)
+			}
+			return "\x1b[31m❌  " + intent + suffix + "\x1b[0m"
+		}
+	}
+	summary := toolSummary(item, runner)
+	switch item.State {
+	case transcript.StateRunning:
+		return "\x1b[93m" + summary + "\x1b[0m"
+	case transcript.StateSucceeded:
+		return "\x1b[32m" + summary + "\x1b[0m"
+	default:
+		return "\x1b[31m" + summary + "\x1b[0m"
+	}
+}
+
 func transcriptEdge(item transcript.Item, selected bool) (string, string) {
+	return transcriptEdgeWithBash(item, selected, nil)
+}
+
+func transcriptEdgeWithBash(item transcript.Item, selected bool, bashStatus *BashWidgetStatus) (string, string) {
 	if selected {
 		return inputAccentFocused, "▌"
+	}
+	if bashStatus != nil && item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" {
+		switch bashStatus.State {
+		case "running":
+			return "#854D0E", "▎"
+		case "succeeded":
+			return "#166534", "▎"
+		case "failed", "terminated", "canceled", "incomplete":
+			return "#7F1D1D", "▎"
+		}
 	}
 	color := ""
 	switch item.Kind {

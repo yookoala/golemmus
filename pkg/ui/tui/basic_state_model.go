@@ -40,12 +40,15 @@ type BasicStateModel struct {
 	ExecutorsPopup         component.ExecutorsPopupModel
 	SessionBrowser         component.SessionBrowserModel
 	RewindPicker           component.RewindPickerModel
+	BashModal              component.BashModalModel
 	StopConfirmationUntil  time.Time
 	ModelSelectorVisible   bool
 	SettingsPaletteVisible bool
 	ExecutorsPopupVisible  bool
 	SessionBrowserVisible  bool
 	RewindPickerVisible    bool
+	BashModalVisible       bool
+	bashModalPrevFocus     BasicStateFocus
 	executorFlow           *executorFlowState
 	sessionSandbox         *wire.SandboxSessionStateInfo
 	CommandsLoaded         bool
@@ -76,6 +79,7 @@ const (
 	FocusExecutorsPopup
 	FocusSessionBrowser
 	FocusRewindPicker
+	FocusBashModal
 )
 
 var (
@@ -664,6 +668,20 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.completeBrowserDelete(msg)
 	case subagentSeedMsg:
 		return m.applySubagentSeed(msg)
+	case bashJobsSeedMsg:
+		return m.applyBashJobsSeed(msg)
+	case component.OpenBashModalMsg:
+		return m.openBashModal(msg)
+	case component.BashModalCloseMsg:
+		return m.closeBashModal()
+	case component.BashModalTerminateMsg:
+		return m.terminateBashFromModal(msg)
+	case bashTerminateResultMsg:
+		if msg.err != nil {
+			m.SessionError = "Failed to terminate bash job: " + msg.err.Error()
+			m.updateTurnStatus(time.Now())
+		}
+		return m, nil
 	case transcriptPageMsg:
 		return m.applyTranscriptPage(msg)
 	case hubSessionStateMsg:
@@ -724,6 +742,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.TokenPeek != "" {
 			m.Sidebar.SetTokenPeek(sessionUpdate.TokenPeek)
 		}
+		if sessionUpdate.BashUpdated != "" {
+			m.syncBashModalLive(sessionUpdate.BashUpdated)
+		}
 		if sessionUpdate.Selection != nil {
 			m.openModelSelector(sessionUpdate.Selection)
 		}
@@ -756,6 +777,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
 	case tea.MouseMsg:
+		if m.BashModalVisible {
+			if m.MouseMode && msg.Action == tea.MouseActionPress && tea.MouseEvent(msg).IsWheel() {
+				var cmd tea.Cmd
+				m.BashModal, cmd = m.BashModal.Update(msg)
+				return m, cmd
+			}
+			return m, nil
+		}
 		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.RewindPickerVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
@@ -796,6 +825,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.OutputBox, cmd = m.OutputBox.Update(msg)
 		return m, cmd
 	case tea.KeyMsg:
+		if m.BashModalVisible {
+			var cmd tea.Cmd
+			m.BashModal, cmd = m.BashModal.Update(msg)
+			return m, cmd
+		}
 		if msg.String() == "ctrl+g" {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
@@ -818,6 +852,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+b" && m.Receiving {
 			if bg, ok := m.Agent.(interface{ BackgroundSubagents() bool }); ok {
 				if bg.BackgroundSubagents() {
+					return m, nil
+				}
+			}
+			if bgBash, ok := m.Agent.(interface{ BackgroundBash() bool }); ok {
+				if bgBash.BackgroundBash() {
 					return m, nil
 				}
 			}
@@ -852,6 +891,23 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
 			return m, cmd
+		}
+		if msg.String() == "ctrl+o" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
+			if m.Focus == FocusOutputBox {
+				m.Focus = FocusInputBox
+				m.OutputBox.Focused = false
+				return m, m.InputBox.Focus()
+			}
+			m.Focus = FocusOutputBox
+			m.InputBox.Blur()
+			m.OutputBox.Focused = true
+			m.OutputBox.SelectLastWidget()
+			return m, nil
+		}
+		if msg.Type == tea.KeyEsc && m.Focus == FocusOutputBox && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
+			m.Focus = FocusInputBox
+			m.OutputBox.Focused = false
+			return m, m.InputBox.Focus()
 		}
 		if msg.Type == tea.KeyCtrlP {
 			if m.SettingsPaletteVisible {
@@ -994,6 +1050,8 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.Provider = state.ProviderName
 	m.Sidebar.Model = state.ModelID
 	m.Sidebar.SubagentSummary = m.SubagentSummary()
+	m.Sidebar.BgBashCount = m.runningBackgroundBashCount()
+	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
 	m.Sidebar.SetTokenPeek(state.LatestToken)
 	m.Sidebar.Active = state.Receiving || m.GlobalState.isSandboxInitiating()
 	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))
@@ -1425,6 +1483,9 @@ func (m *BasicStateModel) resize(width, height int) {
 	if m.RewindPickerVisible {
 		m.RewindPicker.SetSize(width, height)
 	}
+	if m.BashModalVisible {
+		m.BashModal.SetSize(width, height)
+	}
 }
 
 func (m *BasicStateModel) syncAgentCommands() {
@@ -1536,6 +1597,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.RewindPickerVisible {
 		view = overlayModal(view, m.RewindPicker.View(), m.ViewWidth, m.ViewHeight)
+	}
+	if m.BashModalVisible {
+		view = overlayModal(view, m.BashModal.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
 }

@@ -1,6 +1,7 @@
 package component
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -35,6 +36,7 @@ type SidebarCompModel struct {
 	Model            string
 	APIStatus        string
 	SubagentSummary  string
+	BgBashCount      int
 	Active           bool
 	MouseMode        bool
 	TokenPeekVisible bool
@@ -155,6 +157,13 @@ func (m SidebarCompModel) contentLines(innerWidth int) []sidebarContentLine {
 		{},
 		sidebarLine("SUBAGENTS", "#94A3B8", true),
 		sidebarLine(m.SubagentSummary, "#E2E8F0", false),
+	}
+	if m.BgBashCount > 0 {
+		lines = append(lines,
+			sidebarContentLine{},
+			sidebarLine("BG BASH", "#94A3B8", true),
+			sidebarLine(fmt.Sprintf("%d running", m.BgBashCount), "#F59E0B", false),
+		)
 	}
 	return lines
 }

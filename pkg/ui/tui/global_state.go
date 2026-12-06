@@ -109,8 +109,157 @@ type GlobalState struct {
 	// ActiveTabID is empty for the primary conversation and otherwise identifies a subagent tab.
 	ActiveTabID string
 
+	// BashJobs tracks live and recently finished bash jobs keyed by JobID.
+	BashJobs        map[string]*BashJobViewState
+	BashJobByCallID map[string]string
+
 	// runtime tracks session-only subscriptions and one-time command scheduling.
 	runtime *sessionRuntime
+}
+
+// BashJobViewState tracks a bash job's live status and streamed output chunks for TUI rendering.
+type BashJobViewState struct {
+	JobID       string
+	CallID      string
+	Command     string
+	Description string
+	Background  bool
+	State       string
+	ExitCode    *int
+	Error       string
+	StartedAt   time.Time
+	FinishedAt  *time.Time
+	Truncated   bool
+	Chunks      []component.BashModalChunk
+}
+
+func (g *GlobalState) applyBashEvent(ev *agent.BashEvent) {
+	if ev == nil || ev.JobID == "" {
+		return
+	}
+	if g.BashJobs == nil {
+		g.BashJobs = make(map[string]*BashJobViewState)
+	}
+	if g.BashJobByCallID == nil {
+		g.BashJobByCallID = make(map[string]string)
+	}
+	job := g.BashJobs[ev.JobID]
+	if job == nil {
+		job = &BashJobViewState{JobID: ev.JobID}
+		g.BashJobs[ev.JobID] = job
+	}
+	if ev.CallID != "" {
+		job.CallID = ev.CallID
+		g.BashJobByCallID[ev.CallID] = ev.JobID
+	}
+	if ev.Command != "" {
+		job.Command = ev.Command
+	}
+	if ev.Description != "" {
+		job.Description = ev.Description
+	}
+	if ev.Background {
+		job.Background = true
+	}
+	if ev.State != "" {
+		job.State = ev.State
+	}
+	if ev.ExitCode != nil {
+		code := *ev.ExitCode
+		job.ExitCode = &code
+	}
+	if ev.Error != "" {
+		job.Error = ev.Error
+	}
+	if !ev.StartedAt.IsZero() {
+		job.StartedAt = ev.StartedAt
+	}
+	if ev.FinishedAt != nil {
+		ft := *ev.FinishedAt
+		job.FinishedAt = &ft
+	}
+	if ev.Truncated {
+		job.Truncated = true
+	}
+	if ev.Reset {
+		job.Chunks = nil
+	}
+	for _, c := range ev.Chunks {
+		job.Chunks = append(job.Chunks, component.BashModalChunk{Stream: c.Stream, Data: c.Data})
+	}
+}
+
+func (g *GlobalState) bashWidgetStatuses() map[string]component.BashWidgetStatus {
+	if len(g.BashJobs) == 0 {
+		return nil
+	}
+	out := make(map[string]component.BashWidgetStatus, len(g.BashJobs))
+	for _, job := range g.BashJobs {
+		if job == nil || job.CallID == "" {
+			continue
+		}
+		st := component.BashWidgetStatus{
+			JobID:      job.JobID,
+			State:      job.State,
+			Background: job.Background,
+		}
+		if job.ExitCode != nil {
+			code := *job.ExitCode
+			st.ExitCode = &code
+		}
+		out[job.CallID] = st
+	}
+	return out
+}
+
+func (g *GlobalState) runningBackgroundBashCount() int {
+	count := 0
+	for _, job := range g.BashJobs {
+		if job != nil && job.Background && job.State == "running" {
+			count++
+		}
+	}
+	return count
+}
+
+func (g *GlobalState) bashModalDataFor(jobID, callID string, canTerminate bool) *component.BashModalData {
+	var job *BashJobViewState
+	if jobID != "" && g.BashJobs != nil {
+		job = g.BashJobs[jobID]
+	}
+	if job == nil && callID != "" && g.BashJobByCallID != nil && g.BashJobs != nil {
+		if mapped := g.BashJobByCallID[callID]; mapped != "" {
+			job = g.BashJobs[mapped]
+		}
+	}
+	if job == nil {
+		return nil
+	}
+	data := &component.BashModalData{
+		JobID:        job.JobID,
+		CallID:       job.CallID,
+		Command:      job.Command,
+		Description:  job.Description,
+		State:        job.State,
+		Background:   job.Background,
+		Error:        job.Error,
+		StartedAt:    job.StartedAt,
+		Truncated:    job.Truncated,
+		CanTerminate: canTerminate,
+	}
+	if job.ExitCode != nil {
+		code := *job.ExitCode
+		data.ExitCode = &code
+	}
+	if job.FinishedAt != nil {
+		ft := *job.FinishedAt
+		data.FinishedAt = &ft
+	}
+	if len(job.Chunks) > 0 {
+		data.Chunks = make([]component.BashModalChunk, len(job.Chunks))
+		copy(data.Chunks, job.Chunks)
+	}
+	return data
 }
 
 // SubagentTabState stores a child agent's transcript and turn activity separately

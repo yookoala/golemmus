@@ -9,6 +9,21 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
+// BashWidgetStatus carries live bash job state for a tool invocation widget.
+type BashWidgetStatus struct {
+	JobID      string
+	State      string
+	Background bool
+	ExitCode   *int
+}
+
+// OpenBashModalMsg requests opening the Bash Monitor / Review modal for a bash tool invocation.
+type OpenBashModalMsg struct {
+	ItemID string
+	CallID string
+	JobID  string
+}
+
 type OutputBoxCompModel struct {
 	Content            string
 	Title              string
@@ -25,6 +40,7 @@ type OutputBoxCompModel struct {
 	CollapsedItems     map[string]bool
 	ReasoningCollapsed bool
 	LiveStatus         string
+	BashStates         map[string]BashWidgetStatus
 	renderCache        transcriptRenderCache
 	toolSpinner        spinner.Model
 }
@@ -74,9 +90,35 @@ func (m *OutputBoxCompModel) AdvanceToolSpinner() {
 	}
 }
 
+// SetBashStates updates the live bash status map (keyed by CallID) used to render
+// compact bash tool widgets with running/terminal indicators.
+func (m *OutputBoxCompModel) SetBashStates(states map[string]BashWidgetStatus) {
+	m.BashStates = states
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// SelectLastWidget selects the most recent selectable widget if none is selected yet.
+func (m *OutputBoxCompModel) SelectLastWidget() {
+	if m.SelectedItemID != "" {
+		return
+	}
+	selectable := m.selectableItemIDs()
+	if len(selectable) == 0 {
+		return
+	}
+	m.SelectedItemID = selectable[len(selectable)-1]
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	m.ensureSelectedItemVisible()
+}
+
 func (m *OutputBoxCompModel) hasActiveSpinner() bool {
 	if m.LiveStatus != "" {
 		return true
+	}
+	for _, st := range m.BashStates {
+		if st.State == "running" {
+			return true
+		}
 	}
 	items := m.Transcript.Snapshot().Items
 	if latestVisibleStreamingItemID(items) != "" {
@@ -183,6 +225,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		highlightItemID:      m.HighlightItemID,
 		showStreamingSpinner: true,
 		groupTools:           true,
+		bashStates:           m.BashStates,
 	})
 	if err != nil {
 		return
@@ -298,8 +341,8 @@ func (m *OutputBoxCompModel) restoreScrollAnchor(anchor scrollAnchor) {
 
 func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 	if mouse, ok := msg.(tea.MouseMsg); ok && mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
-		m.selectItemAtRow(m.Viewport.YOffset + mouse.Y)
-		return *m, nil
+		cmd := m.selectItemAtRow(m.Viewport.YOffset + mouse.Y)
+		return *m, cmd
 	}
 	if key, ok := msg.(tea.KeyMsg); ok {
 		if key.Type == tea.KeyRunes && len(key.Runes) == 1 {
@@ -312,9 +355,16 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 				return *m, nil
 			}
 		}
-		if key.Type == tea.KeyEnter {
-			m.toggleSelectedItem()
+		switch key.Type {
+		case tea.KeyDown:
+			m.moveSelection(1)
 			return *m, nil
+		case tea.KeyUp:
+			m.moveSelection(-1)
+			return *m, nil
+		case tea.KeyEnter:
+			cmd := m.toggleSelectedItem()
+			return *m, cmd
 		}
 	}
 	var cmd tea.Cmd
@@ -322,21 +372,21 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 	return *m, cmd
 }
 
-func (m *OutputBoxCompModel) selectItemAtRow(row int) {
+func (m *OutputBoxCompModel) selectItemAtRow(row int) tea.Cmd {
 	for _, itemID := range m.selectableItemIDs() {
 		span, exists := m.ItemRows[itemID]
 		if !exists || row < span.Start || row >= span.End {
 			continue
 		}
 		if m.SelectedItemID == itemID {
-			m.toggleSelectedItem()
-			return
+			return m.toggleSelectedItem()
 		}
 		m.SelectedItemID = itemID
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		m.ensureSelectedItemVisible()
-		return
+		return nil
 	}
+	return nil
 }
 
 func (m *OutputBoxCompModel) moveSelection(direction int) {
@@ -368,16 +418,16 @@ func (m *OutputBoxCompModel) moveSelection(direction int) {
 	}
 }
 
-func (m *OutputBoxCompModel) toggleSelectedItem() {
+func (m *OutputBoxCompModel) toggleSelectedItem() tea.Cmd {
 	if m.SelectedItemID == "" {
-		return
+		return nil
 	}
 	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
 		if block.Group != nil && block.Group.ID == m.SelectedItemID {
 			m.ExpandedItems[block.Group.ID] = !toolGroupIsExpanded(*block.Group, m.ExpandedItems)
 			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 			m.ensureSelectedItemVisible()
-			return
+			return nil
 		}
 	}
 	for _, item := range m.Transcript.Snapshot().Items {
@@ -397,14 +447,27 @@ func (m *OutputBoxCompModel) toggleSelectedItem() {
 				m.CollapsedItems[m.SelectedItemID] = nextCollapsed
 			}
 		case transcript.KindToolInvocation:
+			if item.Tool != nil && item.Tool.Name == "bash" {
+				jobID := item.Tool.BashJobID
+				if st, ok := m.BashStates[item.Tool.CallID]; ok && st.JobID != "" {
+					jobID = st.JobID
+				}
+				msg := OpenBashModalMsg{
+					ItemID: string(item.ID),
+					CallID: item.Tool.CallID,
+					JobID:  jobID,
+				}
+				return func() tea.Msg { return msg }
+			}
 			m.ExpandedItems[m.SelectedItemID] = !m.ExpandedItems[m.SelectedItemID]
 		default:
-			return
+			return nil
 		}
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		m.ensureSelectedItemVisible()
-		return
+		return nil
 	}
+	return nil
 }
 
 func (m *OutputBoxCompModel) ensureSelectedItemVisible() {

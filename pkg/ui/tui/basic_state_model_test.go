@@ -3784,6 +3784,22 @@ func (c *browserFlowTestClient) SubagentsState(string) (wire.SubagentsStateResul
 	return wire.SubagentsStateResult{}, nil
 }
 
+func (c *browserFlowTestClient) BashJobsState(string) (wire.BashJobsStateResult, error) {
+	return wire.BashJobsStateResult{}, nil
+}
+
+func (c *browserFlowTestClient) BashJobInspect(string, string) (wire.BashJobInspectResult, error) {
+	return wire.BashJobInspectResult{}, nil
+}
+
+func (c *browserFlowTestClient) BashJobTerminate(string, string) error {
+	return nil
+}
+
+func (c *browserFlowTestClient) BackgroundBash() bool {
+	return false
+}
+
 var _ HubClient = (*browserFlowTestClient)(nil)
 
 // browserFlowWindow builds one two-item transcript window for the paging test.
