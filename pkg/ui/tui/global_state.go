@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -222,6 +223,25 @@ func (g *GlobalState) runningBackgroundBashCount() int {
 	return count
 }
 
+func (g *GlobalState) visibleBackgroundBashJobs() []*BashJobViewState {
+	if len(g.BashJobs) == 0 {
+		return nil
+	}
+	jobs := make([]*BashJobViewState, 0, len(g.BashJobs))
+	for _, job := range g.BashJobs {
+		if job != nil && job.Background {
+			jobs = append(jobs, job)
+		}
+	}
+	sort.Slice(jobs, func(i, j int) bool {
+		if !jobs[i].StartedAt.Equal(jobs[j].StartedAt) {
+			return jobs[i].StartedAt.Before(jobs[j].StartedAt)
+		}
+		return jobs[i].JobID < jobs[j].JobID
+	})
+	return jobs
+}
+
 func (g *GlobalState) bashModalDataFor(jobID, callID string, canTerminate bool) *component.BashModalData {
 	var job *BashJobViewState
 	if jobID != "" && g.BashJobs != nil {
@@ -272,6 +292,9 @@ type SubagentTabState struct {
 	ProviderName string
 	ModelID      string
 	Status       agent.SubagentStatus
+	Background   bool
+	Setup        *agent.SubagentSetup
+	Dismissed    bool
 	Error        string
 	LatestToken  string
 	Conversation *component.ConversationModel
@@ -378,17 +401,45 @@ func (g *GlobalState) SubagentSummary() string {
 	return strings.Join(parts, " · ")
 }
 
-// VisibleSubagents returns child tabs belonging to the active executor. Tabs
-// with no executor ID remain visible for compatibility with older event data.
+// VisibleSubagents returns child tabs belonging to the active executor that
+// have not been dismissed. Tabs with no executor ID remain visible for
+// compatibility with older event data.
 func (g *GlobalState) VisibleSubagents() []*SubagentTabState {
 	executorID := g.effectiveExecutorID()
 	visible := make([]*SubagentTabState, 0, len(g.Subagents))
 	for _, tab := range g.Subagents {
-		if tab != nil && (tab.ExecutorID == "" || tab.ExecutorID == executorID) {
+		if tab != nil && !tab.Dismissed && (tab.ExecutorID == "" || tab.ExecutorID == executorID) {
 			visible = append(visible, tab)
 		}
 	}
 	return visible
+}
+
+// DismissSubagent hides a finished subagent tab from the UI. If the dismissed
+// tab was currently active, ActiveTabID returns to Primary ("").
+func (g *GlobalState) DismissSubagent(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, tab := range g.Subagents {
+		if tab == nil || tab.ID != id {
+			continue
+		}
+		if tab.Dismissed {
+			return false
+		}
+		switch tab.Status {
+		case agent.SubagentStatusSucceeded, agent.SubagentStatusFailed, agent.SubagentStatusCanceled:
+			tab.Dismissed = true
+			if g.ActiveTabID == id {
+				g.ActiveTabID = ""
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // HasRunningSubagents reports whether any child tab is running or waiting for

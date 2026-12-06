@@ -41,8 +41,12 @@ type BasicStateModel struct {
 	SessionBrowser         component.SessionBrowserModel
 	RewindPicker           component.RewindPickerModel
 	BashModal              component.BashModalModel
-	StopConfirmationUntil  time.Time
-	ModelSelectorVisible   bool
+	StopConfirmationUntil    time.Time
+	SubagentStopConfirmID    string
+	SubagentStopConfirmUntil time.Time
+	BackgroundDrawerOpen     bool
+	BackgroundDrawerIndex    int
+	ModelSelectorVisible     bool
 	SettingsPaletteVisible bool
 	ExecutorsPopupVisible  bool
 	SessionBrowserVisible  bool
@@ -80,6 +84,7 @@ const (
 	FocusSessionBrowser
 	FocusRewindPicker
 	FocusBashModal
+	FocusBackgroundDrawer
 )
 
 var (
@@ -225,6 +230,15 @@ func (m *BasicStateModel) SetInput(text string) {
 }
 
 func (m *BasicStateModel) syncSessionTitle() {
+	if tab := m.ActiveSubagentTab(); tab != nil {
+		name := strings.TrimSpace(tab.Name)
+		if name == "" {
+			name = "subagent"
+		}
+		m.OutputBox.Title = fmt.Sprintf("Subagent: %s [%s]", name, tab.Status)
+		m.OutputBox.SyncViewportHeight()
+		return
+	}
 	m.OutputBox.Title = m.SessionTitle
 	m.OutputBox.SyncViewportHeight()
 }
@@ -689,6 +703,20 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// its session; the global handler below still applies the view-level
 		// role/state effects.
 		m.refreshBrowserRowFromSessionState(wire.SessionStateParams(msg))
+	case subagentControlResultMsg:
+		if msg.err != nil {
+			m.SessionError = msg.err.Error()
+		} else if msg.action == "background" && msg.backgrounded {
+			for _, tab := range m.Subagents {
+				if tab != nil && tab.ID == msg.subagentID {
+					tab.Background = true
+					break
+				}
+			}
+		}
+		m.syncSessionTitle()
+		m.updateTurnStatus(time.Now())
+		return m, nil
 	}
 	if m.ExecutorsPopupVisible {
 		if _, ok := msg.(tea.KeyMsg); ok {
@@ -699,16 +727,29 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	previousSubagentCount := len(m.Subagents)
 	previousVisibleSubagentCount := len(m.VisibleSubagents())
+	previousBgBarHeight := m.backgroundBarHeight()
 	previousGlobalState := m.GlobalState
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.syncSessionTitle()
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
 		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount
+		if m.BackgroundDrawerOpen {
+			items := m.backgroundDrawerItems()
+			if len(items) == 0 {
+				m.BackgroundDrawerOpen = false
+				if m.Focus == FocusBackgroundDrawer {
+					m.Focus = FocusInputBox
+					m.InputBox.Focus()
+				}
+			} else if m.BackgroundDrawerIndex >= len(items) {
+				m.BackgroundDrawerIndex = len(items) - 1
+			}
+		}
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
 			m.bindActiveConversation(true)
 		}
-		if subagentTabsChanged {
+		if subagentTabsChanged || m.backgroundBarHeight() != previousBgBarHeight {
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		if _, ok := msg.(component.InputSubmitMsg); ok {
@@ -788,26 +829,38 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.RewindPickerVisible || msg.Action != tea.MouseActionPress {
 			return m, nil
 		}
-		tabBarVisible := len(m.VisibleSubagents()) > 0
 		mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-		if tabBarVisible && msg.Y == 0 && msg.Button == tea.MouseButtonLeft {
-			if tabID, ok := m.tabAtX(msg.X); ok && m.SelectTab(tabID) {
-				m.activateCurrentTab()
+		if m.ActiveSubagentTab() == nil {
+			if bgBarHeight := m.backgroundBarHeight(); bgBarHeight > 0 {
+				bgBarStartY := m.ViewHeight - bgBarHeight
+				if msg.Button == tea.MouseButtonLeft && msg.X >= 0 && msg.X < mainWidth && msg.Y >= bgBarStartY && msg.Y < m.ViewHeight {
+					items := m.backgroundDrawerItems()
+					if !m.BackgroundDrawerOpen {
+						m.BackgroundDrawerOpen = true
+						m.BackgroundDrawerIndex = 0
+						m.Focus = FocusBackgroundDrawer
+						m.InputBox.Blur()
+						m.resize(m.ViewWidth, m.ViewHeight)
+						return m, nil
+					}
+					rowIdx := msg.Y - bgBarStartY
+					start, end := m.backgroundDrawerWindow(len(items))
+					if rowIdx >= 0 && start+rowIdx < end {
+						m.BackgroundDrawerIndex = start + rowIdx
+						return m.openBackgroundDrawerItem(items[start+rowIdx])
+					}
+					return m.closeBackgroundDrawer()
+				}
 			}
-			return m, nil
-		}
-		tabBarOffset := 0
-		if tabBarVisible {
-			tabBarOffset = 1
 		}
 		titleRows := 0
 		if m.OutputBox.Title != "" {
 			titleRows = 1
 		}
-		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < tabBarOffset || msg.Y >= tabBarOffset+titleRows+m.OutputBox.Viewport.Height {
+		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= titleRows+m.OutputBox.Viewport.Height {
 			return m, nil
 		}
-		viewportOriginX, viewportOriginY := 1, tabBarOffset+titleRows
+		viewportOriginX, viewportOriginY := 1, titleRows
 		isWheel := tea.MouseEvent(msg).IsWheel()
 		if msg.Button != tea.MouseButtonLeft && !isWheel {
 			return m, nil
@@ -892,6 +945,19 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
 			return m, cmd
 		}
+		if m.ActiveSubagentTab() != nil && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible {
+			if msg.String() == "ctrl+f" {
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			}
+			return m.handleSubagentViewKey(msg)
+		}
+		if m.Focus == FocusBackgroundDrawer && m.BackgroundDrawerOpen && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible {
+			if msg.String() == "ctrl+f" {
+				m.BackgroundDrawerOpen = false
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			}
+			return m.handleBackgroundDrawerKey(msg)
+		}
 		if msg.String() == "ctrl+o" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
 			if m.Focus == FocusOutputBox {
 				m.Focus = FocusInputBox
@@ -967,6 +1033,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.PromptDraft = m.InputBox.Value()
 				return m, cmd
 			}
+			if msg.String() == "down" && m.PromptHistoryIndex == -1 && m.InputBox.TextArea.Line() == m.InputBox.TextArea.LineCount()-1 && len(m.backgroundDrawerItems()) > 0 {
+				m.BackgroundDrawerOpen = true
+				m.BackgroundDrawerIndex = 0
+				m.Focus = FocusBackgroundDrawer
+				m.InputBox.Blur()
+				m.resize(m.ViewWidth, m.ViewHeight)
+				return m, nil
+			}
 			if msg.String() == "up" && m.InputBox.CursorAtInputStart() {
 				m.navigatePromptHistory(msg.String())
 				m.restoreCtrlPPaletteDraft(false)
@@ -999,11 +1073,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	if m.Focus == FocusInputBox {
 		if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, m.InputBox.TextArea.KeyMap.InsertNewline) && m.ViewWidth > 0 && m.ViewHeight > 0 {
-			tabBarHeight := 0
-			if len(m.VisibleSubagents()) > 0 {
-				tabBarHeight = 1
-			}
-			available := m.ViewHeight - tabBarHeight
+			bgBarHeight := m.backgroundBarHeight()
+			available := m.ViewHeight - bgBarHeight
 			if available >= 10 {
 				mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
 				draftLines := m.InputBox.VisualLineCount(mainWidth) + 1
@@ -1288,61 +1359,24 @@ func (m *BasicStateModel) bindActiveConversation(refresh bool) {
 }
 
 func (m *BasicStateModel) activateCurrentTab() {
+	m.SubagentStopConfirmID = ""
+	m.SubagentStopConfirmUntil = time.Time{}
 	m.bindActiveConversation(true)
+	if m.ActiveSubagentTab() != nil {
+		m.BackgroundDrawerOpen = false
+		m.Focus = FocusOutputBox
+		m.InputBox.Blur()
+		m.OutputBox.Focused = true
+		m.OutputBox.SelectedItemID = ""
+		m.OutputBox.SelectLastWidget()
+	} else {
+		m.Focus = FocusInputBox
+		m.OutputBox.Focused = false
+		m.InputBox.Focus()
+	}
+	m.syncSessionTitle()
 	m.syncViewedTab(time.Now())
 	m.resize(m.ViewWidth, m.ViewHeight)
-}
-
-type tabBarEntry struct {
-	id     string
-	label  string
-	active bool
-}
-
-func (m BasicStateModel) tabBarEntries() []tabBarEntry {
-	entries := []tabBarEntry{{id: "", label: "[Primary]", active: m.ActiveTabID == ""}}
-	for index, tab := range m.VisibleSubagents() {
-		name := tab.Name
-		if name == "" {
-			name = "subagent"
-		}
-		name = ansi.Truncate(name, 16, "…")
-		entries = append(entries, tabBarEntry{
-			id: tab.ID, label: "[#" + strconv.Itoa(index+1) + " " + name + " " + subagentStatusIcon(tab.Status) + "]",
-			active: m.ActiveTabID == tab.ID,
-		})
-	}
-	return entries
-}
-
-func (m BasicStateModel) tabBarView() string {
-	entries := m.tabBarEntries()
-	parts := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		style := inactiveTabStyle
-		if entry.active {
-			style = activeTabStyle
-		}
-		parts = append(parts, style.Render(entry.label))
-	}
-	width, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-	width = max(1, width)
-	return ansi.Truncate(strings.Join(parts, " "), width, "")
-}
-
-func (m BasicStateModel) tabAtX(x int) (string, bool) {
-	width, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-	if x < 0 || x >= width {
-		return "", false
-	}
-	for _, entry := range m.tabBarEntries() {
-		width := lipgloss.Width(entry.label)
-		if x < width {
-			return entry.id, true
-		}
-		x -= width + 1 // one separating space
-	}
-	return "", false
 }
 
 func subagentStatusIcon(status agent.SubagentStatus) string {
@@ -1361,9 +1395,6 @@ func subagentStatusIcon(status agent.SubagentStatus) string {
 		return "○"
 	}
 }
-
-var activeTabStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
-var inactiveTabStyle = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#CBD5E1"})
 
 func (m BasicStateModel) stopConfirmationActive(now time.Time) bool {
 	return !m.StopConfirmationUntil.IsZero() && now.Before(m.StopConfirmationUntil)
@@ -1447,34 +1478,38 @@ func (m *BasicStateModel) resize(width, height int) {
 
 	mainWidth, sidebarWidth, _ := basicPaneWidths(width, m.SidebarVisible)
 
-	tabBarHeight := 0
-	if len(m.VisibleSubagents()) > 0 {
-		tabBarHeight = 1
-	}
-	available := height - tabBarHeight
-	inputHeight := 0
-	paletteRows := 0
-	if available >= 10 {
-		draftLines := m.InputBox.VisualLineCount(mainWidth)
-		inputHeight = dynamicInputBoxHeight(available, draftLines)
-		paletteRows = min(m.InputBox.PaletteMatchCount(), 5, available-1-inputHeight)
-		if paletteRows < 0 {
-			paletteRows = 0
-		}
-	} else {
-		inputHeight = min(height-1, max(5, height/4))
-		if height == 1 {
-			inputHeight = 1
-		}
-	}
-	m.InputBox.SetPaletteRows(paletteRows)
-	outputHeight := max(0, height-inputHeight-paletteRows-tabBarHeight)
-
 	m.Sidebar.SetSize(sidebarWidth, height)
-	m.InputBox.SetSize(mainWidth, max(1, inputHeight+paletteRows))
-	m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
-	// Basic mode reclaims the two rows formerly used by the output border.
-	m.OutputBox.SyncViewportHeight()
+	if m.ActiveSubagentTab() != nil {
+		actionBarHeight := 1
+		outputHeight := max(0, height-actionBarHeight)
+		m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
+		m.OutputBox.SyncViewportHeight()
+	} else {
+		bgBarHeight := m.backgroundBarHeight()
+		available := height - bgBarHeight
+		inputHeight := 0
+		paletteRows := 0
+		if available >= 10 {
+			draftLines := m.InputBox.VisualLineCount(mainWidth)
+			inputHeight = dynamicInputBoxHeight(available, draftLines)
+			paletteRows = min(m.InputBox.PaletteMatchCount(), 5, available-1-inputHeight)
+			if paletteRows < 0 {
+				paletteRows = 0
+			}
+		} else {
+			inputHeight = min(height-1, max(5, height/4))
+			if height == 1 {
+				inputHeight = 1
+			}
+		}
+		m.InputBox.SetPaletteRows(paletteRows)
+		outputHeight := max(0, height-inputHeight-paletteRows-bgBarHeight)
+
+		m.InputBox.SetSize(mainWidth, max(1, inputHeight+paletteRows))
+		m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
+		// Basic mode reclaims the two rows formerly used by the output border.
+		m.OutputBox.SyncViewportHeight()
+	}
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
@@ -1562,20 +1597,34 @@ func (m BasicStateModel) View() string {
 		return ""
 	}
 
-	output := m.OutputBox.View()
-	tabBarHeight := 0
-	if len(m.VisibleSubagents()) > 0 {
-		tabBarHeight = 1
-		output = lipgloss.JoinVertical(lipgloss.Left, m.tabBarView(), output)
-	}
-	outputHeight := m.GlobalState.ViewHeight - m.InputBox.Height - tabBarHeight
-	main := ""
-	if basicOutputMargin(outputHeight) == 1 {
-		main = lipgloss.JoinVertical(lipgloss.Left, output, " ", m.InputBox.View())
-	} else {
-		main = lipgloss.JoinVertical(lipgloss.Left, output, m.InputBox.View())
-	}
 	mainWidth, sidebarWidth, gutterWidth := basicPaneWidths(m.GlobalState.ViewWidth, m.SidebarVisible)
+	output := m.OutputBox.View()
+	main := ""
+	if m.ActiveSubagentTab() != nil {
+		actionBar := m.subagentActionBarView(mainWidth)
+		outputHeight := m.GlobalState.ViewHeight - 1
+		if basicOutputMargin(outputHeight) == 1 {
+			main = lipgloss.JoinVertical(lipgloss.Left, output, " ", actionBar)
+		} else {
+			main = lipgloss.JoinVertical(lipgloss.Left, output, actionBar)
+		}
+	} else {
+		bgBarHeight := m.backgroundBarHeight()
+		outputHeight := m.GlobalState.ViewHeight - m.InputBox.Height - bgBarHeight
+		parts := []string{output}
+		if basicOutputMargin(outputHeight) == 1 {
+			parts = append(parts, " ")
+		}
+		parts = append(parts, m.InputBox.View())
+		if bgBarHeight > 0 {
+			if m.BackgroundDrawerOpen {
+				parts = append(parts, m.backgroundDrawerView(mainWidth))
+			} else {
+				parts = append(parts, m.backgroundStatusBarView(mainWidth))
+			}
+		}
+		main = lipgloss.JoinVertical(lipgloss.Left, parts...)
+	}
 	main = truncateLayoutWidth(main, mainWidth)
 	view := main
 	if sidebarWidth > 0 && gutterWidth > 0 {
