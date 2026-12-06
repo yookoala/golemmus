@@ -237,25 +237,31 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 		err := fmt.Errorf("agent is not permitted to use tool %q", name)
 		return formatErrorResponse(err), err
 	}
-	if executor := r.Executor(); executor != nil && IsWorkspaceTool(name) {
-		result, err := executor.ExecuteWorkspaceTool(ctx, name, input)
-		if err != nil {
-			return formatErrorResponse(err), err
+	bypassExecutor := false
+	if aware, ok := t.(interface{ HandlesExecutor() bool }); ok && aware.HandlesExecutor() {
+		bypassExecutor = true
+	}
+	if !bypassExecutor {
+		if executor := r.Executor(); executor != nil && IsWorkspaceTool(name) {
+			result, err := executor.ExecuteWorkspaceTool(ctx, name, input)
+			if err != nil {
+				return formatErrorResponse(err), err
+			}
+			if result.Status == "error" {
+				response := ErrorResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr}
+				encoded, _ := json.Marshal(response)
+				return string(encoded), response
+			}
+			if name == "read" || name == "glob_search" || name == "delete_file" {
+				return result.Raw, nil
+			}
+			encoded, err := json.Marshal(SuccessResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr})
+			if err != nil {
+				err = fmt.Errorf("encode output of tool %q as JSON: %w", name, err)
+				return formatErrorResponse(err), err
+			}
+			return string(encoded), nil
 		}
-		if result.Status == "error" {
-			response := ErrorResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr}
-			encoded, _ := json.Marshal(response)
-			return string(encoded), response
-		}
-		if name == "read" || name == "glob_search" || name == "delete_file" {
-			return result.Raw, nil
-		}
-		encoded, err := json.Marshal(SuccessResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr})
-		if err != nil {
-			err = fmt.Errorf("encode output of tool %q as JSON: %w", name, err)
-			return formatErrorResponse(err), err
-		}
-		return string(encoded), nil
 	}
 	output, err := t.Use(ctx, input)
 	if err != nil {

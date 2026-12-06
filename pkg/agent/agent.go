@@ -38,6 +38,7 @@ type Agent struct {
 	runner                  *turnRunner
 	chRequests              chan *Request
 	subagents               *SubagentManager
+	bashJobs                *BashJobManager
 	subagentDepth           int
 	subagentMaxDepth        int
 	subagentWatchdogOptions *SubagentWatchdogOptions
@@ -193,6 +194,7 @@ type Event struct {
 	SubagentID      string
 	ParentActorID   uuid.UUID
 	Subagent        *SubagentEvent
+	Bash            *BashEvent
 
 	Content    string
 	Type       EventType
@@ -223,13 +225,17 @@ const (
 )
 
 type ToolCallEvent struct {
-	CallID    string
-	Name      string
-	Arguments string
-	Intent    string
-	Result    string
-	Error     string
-	State     ToolCallState
+	CallID       string
+	Name         string
+	Arguments    string
+	Intent       string
+	Result       string
+	Error        string
+	State        ToolCallState
+	BashJobID    string           `json:"bash_job_id,omitempty"`
+	BashState    string           `json:"bash_state,omitempty"`
+	BashExitCode *int             `json:"bash_exit_code,omitempty"`
+	OutputChunks []BashEventChunk `json:"output_chunks,omitempty"`
 }
 
 // NewAgent creates a new Agent instance with the provided context, configuration,
@@ -311,10 +317,12 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 		maxDepth = defaultSubagentMaxDepth
 	}
 	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth, a.subagentWatchdogOptions)
+	a.bashJobs = newBashJobManager(a)
 	a.commands.SetEvents(a.events)
 	a.runner.SetEvents(&subagentWaitPublisher{parent: a.events, manager: a.subagents})
 	registerGolemmusTools(a.tools, a)
 	registerSubagentTool(a.tools, a.subagents)
+	registerBashTools(a.tools, a.bashJobs)
 	a.runner.SetTools(a.tools)
 	return
 }
@@ -613,6 +621,9 @@ func (a *Agent) Exit() error {
 	if a.subagents != nil {
 		a.subagents.TerminateAll()
 	}
+	if a.bashJobs != nil {
+		_ = a.bashJobs.Close()
+	}
 	if a.spec.ActorType() != ActorTypeSubAgent {
 		if active := a.spec.ActiveExecutor(); isRuntimeOwnedExecutor(active) {
 			_ = active.Close()
@@ -637,6 +648,23 @@ func (a *Agent) BackgroundSubagents() bool {
 		return false
 	}
 	return a.subagents.BackgroundActive()
+}
+
+// BashJobs returns the agent's bash job manager.
+func (a *Agent) BashJobs() *BashJobManager {
+	if a == nil {
+		return nil
+	}
+	return a.bashJobs
+}
+
+// BackgroundBash detaches the active foreground bash command so its tool call
+// returns immediately while the command continues running in the background.
+func (a *Agent) BackgroundBash() bool {
+	if a == nil || a.bashJobs == nil {
+		return false
+	}
+	return a.bashJobs.BackgroundForeground()
 }
 
 // Peek returns the last generated message, or an error if there's no history.

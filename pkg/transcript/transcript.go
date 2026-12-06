@@ -48,13 +48,31 @@ type Item struct {
 	Tool         *ToolInvocation `json:"tool,omitempty"`
 }
 
+type OutputStream string
+
+const (
+	OutputStreamStdout OutputStream = "stdout"
+	OutputStreamStderr OutputStream = "stderr"
+)
+
+type OutputChunk struct {
+	Stream OutputStream `json:"stream"`
+	Data   string       `json:"data"`
+}
+
+const maxPersistedBashOutputBytes = 256 * 1024
+
 type ToolInvocation struct {
-	CallID    string `json:"call_id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
-	Intent    string `json:"intent,omitempty"`
-	Result    string `json:"result,omitempty"`
-	Error     string `json:"error,omitempty"`
+	CallID       string        `json:"call_id"`
+	Name         string        `json:"name"`
+	Arguments    string        `json:"arguments"`
+	Intent       string        `json:"intent,omitempty"`
+	Result       string        `json:"result,omitempty"`
+	Error        string        `json:"error,omitempty"`
+	BashJobID    string        `json:"bash_job_id,omitempty"`
+	BashState    string        `json:"bash_state,omitempty"`
+	BashExitCode *int          `json:"bash_exit_code,omitempty"`
+	OutputChunks []OutputChunk `json:"output_chunks,omitempty"`
 }
 
 type Turn struct {
@@ -327,6 +345,58 @@ func (t *Transcript) finishToolLocked(itemID ItemID, result, toolError string, o
 	item.Tool.Error = toolError
 	item.State = outcome
 	return nil
+}
+
+// UpdateToolBashOutcome persists bash job metadata and chronologically ordered
+// output chunks (capped at 256 KB) on an existing tool invocation item.
+func (t *Transcript) UpdateToolBashOutcome(id ItemID, jobID, bashState string, exitCode *int, chunks []OutputChunk) error {
+	return t.mutate(func() error {
+		index, ok := t.itemIndex[id]
+		if !ok {
+			return fmt.Errorf("item %q does not exist", id)
+		}
+		item := &t.items[index]
+		if item.Kind != KindToolInvocation || item.Tool == nil {
+			return fmt.Errorf("item %q is not a tool invocation", id)
+		}
+		if jobID != "" {
+			item.Tool.BashJobID = jobID
+		}
+		if bashState != "" {
+			item.Tool.BashState = bashState
+		}
+		if exitCode != nil {
+			code := *exitCode
+			item.Tool.BashExitCode = &code
+		}
+		if chunks != nil {
+			item.Tool.OutputChunks = capOutputChunks(chunks, maxPersistedBashOutputBytes)
+		}
+		return nil
+	})
+}
+
+func capOutputChunks(chunks []OutputChunk, maxBytes int) []OutputChunk {
+	if len(chunks) == 0 {
+		return nil
+	}
+	out := make([]OutputChunk, 0, len(chunks))
+	total := 0
+	for _, c := range chunks {
+		if c.Data == "" {
+			continue
+		}
+		if maxBytes > 0 && total >= maxBytes {
+			break
+		}
+		data := c.Data
+		if maxBytes > 0 && total+len(data) > maxBytes {
+			data = data[:maxBytes-total]
+		}
+		total += len(data)
+		out = append(out, OutputChunk{Stream: c.Stream, Data: data})
+	}
+	return out
 }
 
 func (t *Transcript) AddNotice(itemID ItemID, turnID TurnID, text string) error {
@@ -637,6 +707,9 @@ func NormalizeInterrupted(snapshot Snapshot) (Snapshot, error) {
 		if item.State == StateRunning || item.State == StateStreaming {
 			item.State = StateIncomplete
 		}
+		if item.Tool != nil && item.Tool.BashState == "running" {
+			item.Tool.BashState = "incomplete"
+		}
 	}
 	if interrupted {
 		itemID := ItemID("session-interrupted")
@@ -709,6 +782,14 @@ func (t *Transcript) appendItem(item Item) {
 func cloneItem(item Item) Item {
 	if item.Tool != nil {
 		tool := *item.Tool
+		if item.Tool.BashExitCode != nil {
+			code := *item.Tool.BashExitCode
+			tool.BashExitCode = &code
+		}
+		if len(item.Tool.OutputChunks) > 0 {
+			tool.OutputChunks = make([]OutputChunk, len(item.Tool.OutputChunks))
+			copy(tool.OutputChunks, item.Tool.OutputChunks)
+		}
 		item.Tool = &tool
 	}
 	return item

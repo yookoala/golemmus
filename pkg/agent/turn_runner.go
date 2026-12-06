@@ -399,9 +399,11 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
 			r.events.Emit(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
 			var toolResult string
+			meta := &toolOutcomeMeta{}
 			toolErr := ctx.Err()
 			if toolErr == nil {
-				toolResult, toolErr = r.tools.UseWithDiagnostics(ctx, toolName, call.FunctionCall.Arguments)
+				toolCtx := WithToolOutcomeMeta(WithToolCallID(ctx, call.ID), meta)
+				toolResult, toolErr = r.tools.UseWithDiagnostics(toolCtx, toolName, call.FunctionCall.Arguments)
 			} else {
 				encoded, _ := json.Marshal(map[string]string{"status": "error", "error": "tool skipped: " + toolErr.Error()})
 				toolResult = string(encoded)
@@ -416,11 +418,13 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				}
 				toolOutcome.Result = toolResult
 				toolOutcome.Error = toolErr.Error()
+				meta.applyTo(&toolOutcome)
 				r.events.Emit(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &toolOutcome})
 			} else {
 				toolOutcome := *callEvent
 				toolOutcome.State = ToolCallStateSucceeded
 				toolOutcome.Result = toolResult
+				meta.applyTo(&toolOutcome)
 				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &toolOutcome})
 			}
 			if toolName != "spawn_subagent" || toolErr != nil {
