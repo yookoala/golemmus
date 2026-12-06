@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
@@ -380,7 +381,56 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	// A session whose children started before this connection joined has no
 	// lifecycle events in the journal the connection replayed; ask the hub for
 	// its subagent snapshot so the tabs are there from the first frame.
-	return *m, tea.Batch(m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID))
+	m.BashJobs = nil
+	m.BashJobByCallID = nil
+	m.OutputBox.SetBashStates(nil)
+	return *m, tea.Batch(m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID))
+}
+
+// bashJobsSeedMsg carries one hub bash_jobs_state response back to the model.
+type bashJobsSeedMsg struct {
+	SessionID string
+	Jobs      []wire.BashJobState
+}
+
+func (m *BasicStateModel) seedBashJobs(sessionID string) tea.Cmd {
+	client, ok := m.hubClient()
+	if !ok || sessionID == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		state, err := client.BashJobsState(sessionID)
+		if err != nil || len(state.Jobs) == 0 {
+			return nil
+		}
+		return bashJobsSeedMsg{SessionID: sessionID, Jobs: state.Jobs}
+	}
+}
+
+func (m *BasicStateModel) applyBashJobsSeed(msg bashJobsSeedMsg) (BasicStateModel, tea.Cmd) {
+	if paging := m.tailPaging; paging != nil && msg.SessionID != "" && paging.sessionID != msg.SessionID {
+		return *m, nil
+	}
+	for _, job := range msg.Jobs {
+		m.applyBashEvent(&agent.BashEvent{
+			JobID:       job.JobID,
+			CallID:      job.CallID,
+			Command:     job.Command,
+			Description: job.Description,
+			Background:  job.Background,
+			State:       job.State,
+			ExitCode:    job.ExitCode,
+			Error:       job.Error,
+			StartedAt:   job.StartedAt,
+			FinishedAt:  job.FinishedAt,
+			Truncated:   job.Truncated,
+			Reset:       true,
+			Chunks:      job.Chunks,
+		})
+	}
+	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+	m.updateTurnStatus(time.Now())
+	return *m, m.ensureActivityTick()
 }
 
 // subagentSeedMsg carries one hub subagents_state response back to the model.

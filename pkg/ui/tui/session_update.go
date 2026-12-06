@@ -54,6 +54,7 @@ type SessionUpdate struct {
 	ClearPromptDraft    bool
 	Selection           *agent.SelectionRequest
 	TokenPeek           string
+	BashUpdated         string
 	TUISettingsChanged  bool
 }
 
@@ -278,6 +279,15 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		if msg.event == nil {
 			effect.Command = g.waitForNextEvent(msg.events)
+			return effect
+		}
+		if msg.event.Kind == agent.EventKindBash && msg.event.Bash != nil {
+			g.applyBashEvent(msg.event.Bash)
+			g.ensureConversation()
+			_ = g.Conversation.AppendEvent(msg.event)
+			effect.BashUpdated = msg.event.Bash.JobID
+			effect.RefreshConversation = true
+			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
 			return effect
 		}
 		if msg.event.Kind == agent.EventKindSubagent && msg.event.Subagent != nil {
@@ -664,7 +674,7 @@ func (g *GlobalState) ensureSpinnerTick() tea.Cmd {
 }
 
 func (g *GlobalState) hasReceivingActivity() bool {
-	if g.Receiving || g.isSandboxInitiating() {
+	if g.Receiving || g.isSandboxInitiating() || g.runningBackgroundBashCount() > 0 {
 		return true
 	}
 	for _, tab := range g.Subagents {
