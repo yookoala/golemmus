@@ -34,6 +34,7 @@ type daemonSession struct {
 	passwordHash  [sha256.Size]byte
 	calls         map[string]*daemonCall
 	pendingCancel map[string]time.Time
+	bashRunner    *LocalBashRunner
 }
 
 type daemonCall struct {
@@ -97,7 +98,11 @@ func (d *Daemon) Close() error {
 					call.cancel()
 				}
 			}
+			runner := session.bashRunner
 			session.mu.Unlock()
+			if runner != nil {
+				_ = runner.Close()
+			}
 		}
 		d.mu.Lock()
 		connections := make([]io.ReadWriteCloser, 0, len(d.connections))
@@ -259,6 +264,24 @@ func (d *Daemon) handleRequest(request rpcRequest) (any, error) {
 			return nil, err
 		}
 		return d.cancelCall(params)
+	case "start_bash":
+		var params startBashParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return d.startBash(params)
+	case "read_bash":
+		var params readBashParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return d.readBash(params)
+	case "terminate_bash":
+		var params terminateBashParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return nil, d.terminateBash(params)
 	default:
 		return nil, fmt.Errorf("unknown RPC method %q", request.Method)
 	}
@@ -305,6 +328,7 @@ func (d *Daemon) createSession(params createSessionParams) (SessionSummary, erro
 		passwordHash:  hashPassword(salt, params.Password),
 		calls:         make(map[string]*daemonCall),
 		pendingCancel: make(map[string]time.Time),
+		bashRunner:    NewLocalBashRunner(workDir),
 	}
 	d.mu.Lock()
 	d.sessions[session.summary.SessionID] = session
@@ -379,7 +403,11 @@ func (d *Daemon) closeSession(credentials sessionCredentials) error {
 			call.cancel()
 		}
 	}
+	runner := session.bashRunner
 	session.mu.Unlock()
+	if runner != nil {
+		_ = runner.Close()
+	}
 	return nil
 }
 
@@ -513,6 +541,43 @@ func (d *Daemon) cancelCall(params cancelCallParams) (bool, error) {
 	}
 	session.mu.Unlock()
 	return true, nil
+}
+
+func (d *Daemon) startBash(params startBashParams) (startBashResult, error) {
+	session, err := d.authenticatedSession(params.sessionCredentials)
+	if err != nil {
+		return startBashResult{}, err
+	}
+	workDir := session.sessionSummary().WorkDir
+	if params.WorkDir != "" {
+		workDir = params.WorkDir
+	}
+	jobID, err := session.bashRunner.StartBash(d.ctx, BashStartRequest{
+		Command:  params.Command,
+		WorkDir:  workDir,
+		Security: params.Security,
+	})
+	if err != nil {
+		return startBashResult{}, err
+	}
+	return startBashResult{JobID: jobID}, nil
+}
+
+func (d *Daemon) readBash(params readBashParams) (BashJobSnapshot, error) {
+	session, err := d.authenticatedSession(params.sessionCredentials)
+	if err != nil {
+		return BashJobSnapshot{}, err
+	}
+	wait := time.Duration(params.WaitMS) * time.Millisecond
+	return session.bashRunner.ReadBash(d.ctx, params.JobID, params.FromSeq, wait)
+}
+
+func (d *Daemon) terminateBash(params terminateBashParams) error {
+	session, err := d.authenticatedSession(params.sessionCredentials)
+	if err != nil {
+		return err
+	}
+	return session.bashRunner.TerminateBash(d.ctx, params.JobID)
 }
 
 func (d *Daemon) touch() {

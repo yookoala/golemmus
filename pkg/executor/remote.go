@@ -226,6 +226,24 @@ func (c *RemoteClient) cancelCall(ctx context.Context, params cancelCallParams) 
 	return c.call(ctx, "cancel_call", params, &canceled)
 }
 
+func (c *RemoteClient) startBash(ctx context.Context, params startBashParams) (string, error) {
+	var result startBashResult
+	if err := c.call(ctx, "start_bash", params, &result); err != nil {
+		return "", err
+	}
+	return result.JobID, nil
+}
+
+func (c *RemoteClient) readBash(ctx context.Context, params readBashParams) (BashJobSnapshot, error) {
+	var result BashJobSnapshot
+	err := c.call(ctx, "read_bash", params, &result)
+	return result, err
+}
+
+func (c *RemoteClient) terminateBash(ctx context.Context, params terminateBashParams) error {
+	return c.call(ctx, "terminate_bash", params, nil)
+}
+
 // StreamDialer creates a fresh transport stream, normally an SSH stdio bridge.
 type StreamDialer func(ctx context.Context) (io.ReadWriteCloser, error)
 
@@ -401,6 +419,108 @@ func (e *RemoteExecutor) MakeDirectory(ctx context.Context, path string) error {
 		return err
 	}
 	return client.MakeDirectory(ctx, path)
+}
+
+func (e *RemoteExecutor) sessionCreds() sessionCredentials {
+	e.mu.RLock()
+	session := e.session
+	e.mu.RUnlock()
+	return sessionCredentials{
+		SessionID: session.SessionID,
+		AgentID:   session.AgentID,
+		Password:  e.password,
+	}
+}
+
+func (e *RemoteExecutor) StartBash(ctx context.Context, req BashStartRequest) (string, error) {
+	params := startBashParams{
+		sessionCredentials: e.sessionCreds(),
+		Command:            req.Command,
+		WorkDir:            req.WorkDir,
+		Security:           req.Security,
+	}
+	if params.Security == nil {
+		params.Security = SecuritySnapshotFromContext(ctx)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		client, err := e.currentClient(ctx)
+		if err != nil {
+			return "", err
+		}
+		jobID, err := client.startBash(ctx, params)
+		if err == nil {
+			return jobID, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var remoteErr *rpcError
+		if errors.As(err, &remoteErr) || attempt == 1 || e.dialer == nil {
+			return "", err
+		}
+		if recErr := e.reconnectIfCurrent(ctx, client); recErr != nil {
+			return "", errors.Join(err, recErr)
+		}
+	}
+	return "", errors.New("remote start_bash failed")
+}
+
+func (e *RemoteExecutor) ReadBash(ctx context.Context, jobID string, fromSeq int64, wait time.Duration) (BashJobSnapshot, error) {
+	params := readBashParams{
+		sessionCredentials: e.sessionCreds(),
+		JobID:              jobID,
+		FromSeq:            fromSeq,
+		WaitMS:             wait.Milliseconds(),
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		client, err := e.currentClient(ctx)
+		if err != nil {
+			return BashJobSnapshot{}, err
+		}
+		snap, err := client.readBash(ctx, params)
+		if err == nil {
+			return snap, nil
+		}
+		if ctx.Err() != nil {
+			return BashJobSnapshot{}, ctx.Err()
+		}
+		var remoteErr *rpcError
+		if errors.As(err, &remoteErr) || attempt == 1 || e.dialer == nil {
+			return BashJobSnapshot{}, err
+		}
+		if recErr := e.reconnectIfCurrent(ctx, client); recErr != nil {
+			return BashJobSnapshot{}, errors.Join(err, recErr)
+		}
+	}
+	return BashJobSnapshot{}, errors.New("remote read_bash failed")
+}
+
+func (e *RemoteExecutor) TerminateBash(ctx context.Context, jobID string) error {
+	params := terminateBashParams{
+		sessionCredentials: e.sessionCreds(),
+		JobID:              jobID,
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		client, err := e.currentClient(ctx)
+		if err != nil {
+			return err
+		}
+		err = client.terminateBash(ctx, params)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var remoteErr *rpcError
+		if errors.As(err, &remoteErr) || attempt == 1 || e.dialer == nil {
+			return err
+		}
+		if recErr := e.reconnectIfCurrent(ctx, client); recErr != nil {
+			return errors.Join(err, recErr)
+		}
+	}
+	return errors.New("remote terminate_bash failed")
 }
 
 func (e *RemoteExecutor) Close() error {

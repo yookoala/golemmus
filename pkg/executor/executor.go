@@ -103,8 +103,9 @@ type Executor interface {
 // LocalExecutor executes workspace tools in this process without changing
 // process-wide state.
 type LocalExecutor struct {
-	identity Identity
-	workDir  string
+	identity   Identity
+	workDir    string
+	bashRunner *LocalBashRunner
 }
 
 func NewLocalExecutor(workDir string) *LocalExecutor {
@@ -115,8 +116,9 @@ func NewLocalExecutor(workDir string) *LocalExecutor {
 		workDir = absolute
 	}
 	return &LocalExecutor{
-		identity: Identity{ID: "local", Label: "local", Kind: KindLocal, WorkDir: workDir},
-		workDir:  workDir,
+		identity:   Identity{ID: "local", Label: "local", Kind: KindLocal, WorkDir: workDir},
+		workDir:    workDir,
+		bashRunner: NewLocalBashRunner(workDir),
 	}
 }
 
@@ -168,7 +170,33 @@ func (e *LocalExecutor) MakeDirectory(ctx context.Context, path string) error {
 	return os.MkdirAll(expanded, 0755)
 }
 
-func (e *LocalExecutor) Close() error { return nil }
+func (e *LocalExecutor) Close() error {
+	if e.bashRunner != nil {
+		return e.bashRunner.Close()
+	}
+	return nil
+}
+
+func (e *LocalExecutor) StartBash(ctx context.Context, req BashStartRequest) (string, error) {
+	if e.bashRunner == nil {
+		e.bashRunner = NewLocalBashRunner(e.workDir)
+	}
+	return e.bashRunner.StartBash(ctx, req)
+}
+
+func (e *LocalExecutor) ReadBash(ctx context.Context, jobID string, fromSeq int64, wait time.Duration) (BashJobSnapshot, error) {
+	if e.bashRunner == nil {
+		return BashJobSnapshot{}, fmt.Errorf("bash job %q not found", jobID)
+	}
+	return e.bashRunner.ReadBash(ctx, jobID, fromSeq, wait)
+}
+
+func (e *LocalExecutor) TerminateBash(ctx context.Context, jobID string) error {
+	if e.bashRunner == nil {
+		return fmt.Errorf("bash job %q not found", jobID)
+	}
+	return e.bashRunner.TerminateBash(ctx, jobID)
+}
 
 func executeLocalWorkspaceTool(ctx context.Context, name, input string) (ToolResult, error) {
 	registry := tool.NewRegistry(tool.AllTools()...)

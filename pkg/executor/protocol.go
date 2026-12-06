@@ -60,3 +60,26 @@ type cancelCallParams struct {
 	sessionCredentials
 	CallID string `json:"call_id"`
 }
+
+type startBashParams struct {
+	sessionCredentials
+	Command  string            `json:"command"`
+	WorkDir  string            `json:"work_dir,omitempty"`
+	Security *SecuritySnapshot `json:"security,omitempty"`
+}
+
+type startBashResult struct {
+	JobID string `json:"job_id"`
+}
+
+type readBashParams struct {
+	sessionCredentials
+	JobID   string `json:"job_id"`
+	FromSeq int64  `json:"from_seq"`
+	WaitMS  int64  `json:"wait_ms,omitempty"`
+}
+
+type terminateBashParams struct {
+	sessionCredentials
+	JobID string `json:"job_id"`
+}
