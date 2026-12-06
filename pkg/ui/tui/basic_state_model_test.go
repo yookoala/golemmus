@@ -1292,38 +1292,40 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 		t.Fatalf("child turn changed primary state: turn=%+v token=%q", model.TurnState, model.LatestToken)
 	}
 
+	// Ctrl+N on Primary enters unified Focus Mode viewing the subagent (hiding InputBox & Sidebar).
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
-	model = updated.(BasicStateModel)
-	if model.ActiveTabID != child.ID || model.OutputBox.Conversation != child.Conversation {
-		t.Fatalf("next tab = %q, conversation bound to child: %t", model.ActiveTabID, model.OutputBox.Conversation == child.Conversation)
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Ctrl+N to subagent returned %T, want FullScreenOutputStateModel (Focus Mode)", updated)
 	}
-	view := model.View()
-	if !strings.Contains(view, "Subagent: researcher [running]") || !strings.Contains(view, "SUBAGENTS") || !strings.Contains(view, "1 running") {
-		t.Fatalf("subagent title/sidebar summary missing from view: %q", view)
+	if fs.ActiveTabID != child.ID || fs.OutputBox.Conversation != child.Conversation {
+		t.Fatalf("next tab = %q, conversation bound to child: %t", fs.ActiveTabID, fs.OutputBox.Conversation == child.Conversation)
 	}
-	if model.Sidebar.AgentName != "researcher" || model.Sidebar.Provider != "provider-child" || model.Sidebar.Model != "model-child" {
-		t.Fatalf("sidebar does not describe selected subagent: %+v", model.Sidebar)
+	view := ansi.Strip(fs.View())
+	if !strings.Contains(view, "Subagent: researcher [running") || strings.Contains(view, "STATUS / API") {
+		t.Fatalf("subagent Focus Mode bar missing or sidebar leaked: %q", view)
 	}
 
-	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+	updated, _ = fs.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn",
 		Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: " continued",
 	}})
-	model = updated.(BasicStateModel)
-	if !strings.Contains(model.OutputBox.Content, "child response") || !strings.Contains(model.OutputBox.Content, "continued") {
-		t.Fatalf("active subagent transcript not refreshed: %q", model.OutputBox.Content)
+	fs = updated.(FullScreenOutputStateModel)
+	if !strings.Contains(fs.OutputBox.Content, "child response") || !strings.Contains(fs.OutputBox.Content, "continued") {
+		t.Fatalf("active subagent transcript not refreshed: %q", fs.OutputBox.Content)
 	}
 
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	// Esc exits Focus Mode back to Primary BasicStateModel.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
 	if model.ActiveTabID != "" || model.OutputBox.Conversation != primary {
-		t.Fatalf("previous tab did not return to primary: active=%q primary-bound=%t", model.ActiveTabID, model.OutputBox.Conversation == primary)
+		t.Fatalf("Esc from subagent Focus Mode did not return to primary: active=%q primary-bound=%t", model.ActiveTabID, model.OutputBox.Conversation == primary)
 	}
 	if strings.Contains(model.OutputBox.Content, "child response") || !strings.Contains(model.OutputBox.Content, "primary transcript") {
 		t.Fatalf("primary output mixed in child transcript: %q", model.OutputBox.Content)
 	}
 	model.MouseMode = true
-	// Click bottom background status bar to open drawer, then click first row to open subagent view.
+	// Click bottom background status bar to open drawer, then click first row to open subagent in Focus Mode.
 	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: model.ViewHeight - 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if !model.BackgroundDrawerOpen {
@@ -1332,10 +1334,15 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	drawerTop := model.ViewHeight - model.backgroundBarHeight()
 	// Row 0 of drawer is the tab header; row 1 is the first subagent entry.
 	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: drawerTop + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.ActiveTabID != child.ID || model.OutputBox.Conversation != child.Conversation {
-		t.Fatalf("drawer row click did not select subagent: active=%q", model.ActiveTabID)
+	fs, ok = updated.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("drawer row click returned %T, want FullScreenOutputStateModel (Focus Mode)", updated)
 	}
+	if fs.ActiveTabID != child.ID || fs.OutputBox.Conversation != child.Conversation {
+		t.Fatalf("drawer row click did not select subagent: active=%q", fs.ActiveTabID)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindSubagent,
 		Subagent: &agent.SubagentEvent{
@@ -1343,8 +1350,8 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 		},
 	}})
 	model = updated.(BasicStateModel)
-	if !child.Receiving || child.TurnPhase != agent.TurnPhaseWaitingForSubagent || model.Sidebar.Status != "Waiting for subagent" {
-		t.Fatalf("waiting subagent state = receiving:%t phase:%q sidebar:%q", child.Receiving, child.TurnPhase, model.Sidebar.Status)
+	if !child.Receiving || child.TurnPhase != agent.TurnPhaseWaitingForSubagent {
+		t.Fatalf("waiting subagent state = receiving:%t phase:%q", child.Receiving, child.TurnPhase)
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindSubagent,
@@ -4776,11 +4783,14 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 		t.Fatalf("d in drawer did not dismiss finished subagent: visible=%+v", m.VisibleSubagents())
 	}
 
-	// Open subagent view with Enter on index 0 (sub-1).
+	// Open subagent view with Enter on index 0 (sub-1) -> enters unified Focus Mode (hiding InputBox & Sidebar).
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = updated.(BasicStateModel)
-	if m.ActiveTabID != "sub-1" || m.Focus != FocusOutputBox || !m.OutputBox.Focused {
-		t.Fatalf("Enter on subagent did not open inputless subagent view: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Enter on subagent returned %T, want FullScreenOutputStateModel (Focus Mode)", updated)
+	}
+	if fs.ActiveTabID != "sub-1" || !fs.OutputBox.ShowFocusIndicator {
+		t.Fatalf("Enter on subagent did not open Focus Mode: active=%q showFocus=%t", fs.ActiveTabID, fs.OutputBox.ShowFocusIndicator)
 	}
 }
 
@@ -5016,19 +5026,24 @@ func TestSubagentFullScreenRoundTripPreservesFocusAndTitle(t *testing.T) {
 		t.Fatalf("full-screen title after tick = %q, want Subagent: researcher [running]", fs.OutputBox.Title)
 	}
 
-	// Esc returns to BasicStateModel still focused on OutputBox with subagent title.
+	// Esc from subagent Focus Mode returns to Primary BasicStateModel with InputBox focused.
 	backModel, _ := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	back, ok := backModel.(BasicStateModel)
 	if !ok {
 		t.Fatalf("Esc from full-screen returned %T, want BasicStateModel", backModel)
 	}
-	if back.ActiveTabID != "sub-fs" || back.Focus != FocusOutputBox || !back.OutputBox.Focused || back.OutputBox.Title != "Subagent: researcher [running]" {
-		t.Fatalf("round-trip subagent state = tab:%q focus:%v outFocused:%t title:%q", back.ActiveTabID, back.Focus, back.OutputBox.Focused, back.OutputBox.Title)
+	if back.ActiveTabID != "" || back.Focus != FocusInputBox || back.OutputBox.Focused || back.OutputBox.Title != "Primary Session" {
+		t.Fatalf("round-trip primary state = tab:%q focus:%v outFocused:%t title:%q", back.ActiveTabID, back.Focus, back.OutputBox.Focused, back.OutputBox.Title)
 	}
 
-	// Re-enter full-screen, cycle to Primary with Ctrl+N, then Esc back to BasicStateModel.
+	// Re-enter Focus Mode from primary, cycle to subagent and back to primary with Ctrl+N, then Esc back to BasicStateModel.
 	fsModel, _ = back.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
 	fs = fsModel.(FullScreenOutputStateModel)
+	fsUpdated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs = fsUpdated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-fs" || fs.OutputBox.Title != "Subagent: researcher [running]" {
+		t.Fatalf("full-screen cycle to subagent = tab:%q title:%q", fs.ActiveTabID, fs.OutputBox.Title)
+	}
 	fsUpdated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
 	fs = fsUpdated.(FullScreenOutputStateModel)
 	if fs.ActiveTabID != "" || fs.OutputBox.Title != "Primary Session" {

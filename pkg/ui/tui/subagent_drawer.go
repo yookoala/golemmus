@@ -117,27 +117,27 @@ func (m *BasicStateModel) subagentStopConfirmActive(subagentID string, now time.
 	return subagentID != "" && m.SubagentStopConfirmID == subagentID && !m.SubagentStopConfirmUntil.IsZero() && now.Before(m.SubagentStopConfirmUntil)
 }
 
-func (m *BasicStateModel) cycleSubagentOnly(delta int) bool {
-	visible := m.VisibleSubagents()
+func (g *GlobalState) cycleSubagentOnly(delta int) bool {
+	visible := g.VisibleSubagents()
 	if len(visible) <= 1 || delta == 0 {
 		return false
 	}
 	current := -1
 	for index, tab := range visible {
-		if tab != nil && tab.ID == m.ActiveTabID {
+		if tab != nil && tab.ID == g.ActiveTabID {
 			current = index
 			break
 		}
 	}
 	if current < 0 {
-		return m.SelectTab(visible[0].ID)
+		return g.SelectTab(visible[0].ID)
 	}
 	next := (current + delta%len(visible) + len(visible)) % len(visible)
-	return m.SelectTab(visible[next].ID)
+	return g.SelectTab(visible[next].ID)
 }
 
-func (m *BasicStateModel) terminateSubagentCmd(subagentID, reason string) tea.Cmd {
-	client, ok := m.hubClient()
+func (g *GlobalState) terminateSubagentCmd(subagentID, reason string) tea.Cmd {
+	client, ok := g.hubClient()
 	if !ok {
 		return func() tea.Msg {
 			return subagentControlResultMsg{subagentID: subagentID, action: "terminate", err: fmt.Errorf("hub client unavailable")}
@@ -149,8 +149,8 @@ func (m *BasicStateModel) terminateSubagentCmd(subagentID, reason string) tea.Cm
 	}
 }
 
-func (m *BasicStateModel) backgroundSubagentCmd(subagentID string) tea.Cmd {
-	client, ok := m.hubClient()
+func (g *GlobalState) backgroundSubagentCmd(subagentID string) tea.Cmd {
+	client, ok := g.hubClient()
 	if !ok {
 		return func() tea.Msg {
 			return subagentControlResultMsg{subagentID: subagentID, action: "background", err: fmt.Errorf("hub client unavailable")}
@@ -448,18 +448,18 @@ func (m *BasicStateModel) closeBackgroundDrawer() (BasicStateModel, tea.Cmd) {
 	return *m, m.InputBox.Focus()
 }
 
-func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (BasicStateModel, tea.Cmd) {
+func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (tea.Model, tea.Cmd) {
 	m.BackgroundDrawerOpen = false
 	switch item.Kind {
 	case bgDrawerSubagent:
 		if m.SelectTab(item.SubagentID) {
-			m.activateCurrentTab()
-		} else {
-			m.Focus = FocusInputBox
-			m.resize(m.ViewWidth, m.ViewHeight)
-			return *m, m.InputBox.Focus()
+			m.OutputBox.SelectedItemID = ""
+			m.OutputBox.FocusedRow = -1
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}
-		return *m, nil
+		m.Focus = FocusInputBox
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, m.InputBox.Focus()
 	case bgDrawerBash:
 		if itemID := m.OutputBox.FindBashItemID(item.JobID, item.CallID); itemID != "" {
 			m.Focus = FocusOutputBox
@@ -478,7 +478,7 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (B
 	}
 }
 
-func (m *BasicStateModel) handleBackgroundDrawerKey(msg tea.KeyMsg) (BasicStateModel, tea.Cmd) {
+func (m *BasicStateModel) handleBackgroundDrawerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	items := m.backgroundDrawerItems()
 	if m.BackgroundDrawerIndex < 0 {
 		m.BackgroundDrawerIndex = 0
