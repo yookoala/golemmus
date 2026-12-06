@@ -702,6 +702,39 @@ func (c *RemoteAgentClient) SubagentInspect(subagentID string, limit int, before
 	return result, nil
 }
 
+// BashJobsState reports the hub-side snapshot of one session's bash jobs.
+func (c *RemoteAgentClient) BashJobsState(sessionID string) (wire.BashJobsStateResult, error) {
+	var result wire.BashJobsStateResult
+	if err := c.call(wire.MethodBashJobsState, wire.BashJobsStateParams{SessionID: sessionID}, &result); err != nil {
+		return wire.BashJobsStateResult{}, err
+	}
+	return result, nil
+}
+
+// BashJobInspect reads full metadata and output chunks for one bash job.
+func (c *RemoteAgentClient) BashJobInspect(jobID, callID string) (wire.BashJobInspectResult, error) {
+	var result wire.BashJobInspectResult
+	params := wire.BashJobInspectParams{JobID: jobID, CallID: callID}
+	if err := c.call(wire.MethodBashJobInspect, params, &result); err != nil {
+		return wire.BashJobInspectResult{}, err
+	}
+	return result, nil
+}
+
+// BashJobTerminate terminates a running bash job on the attached session (controller only).
+func (c *RemoteAgentClient) BashJobTerminate(jobID, callID string) error {
+	return c.call(wire.MethodBashJobTerminate, wire.BashJobTerminateParams{JobID: jobID, CallID: callID}, nil)
+}
+
+// BackgroundBash detaches the active foreground bash command on the attached session.
+func (c *RemoteAgentClient) BackgroundBash() bool {
+	var result wire.BackgroundBashResult
+	if err := c.call(wire.MethodBackgroundBash, struct{}{}, &result); err != nil {
+		return false
+	}
+	return result.Backgrounded
+}
+
 // Authenticate sends the mandatory auth first frame on a hub daemon
 // connection; every other RPC requires it.
 func (c *RemoteAgentClient) Authenticate(token string) error {

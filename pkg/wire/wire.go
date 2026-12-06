@@ -55,6 +55,10 @@ const (
 	MethodSandboxCancel           = "sandbox_cancel"
 	MethodSubagentsState          = "subagents_state"
 	MethodSubagentInspect         = "subagent_inspect"
+	MethodBashJobsState           = "bash_jobs_state"
+	MethodBashJobInspect          = "bash_job_inspect"
+	MethodBashJobTerminate        = "bash_job_terminate"
+	MethodBackgroundBash          = "background_bash"
 	MethodRewindTimeline          = "rewind_timeline"
 	MethodRewindPreview           = "rewind_preview"
 	MethodRewindExecute           = "rewind_execute"
@@ -89,13 +93,17 @@ type Notification struct {
 
 // ToolCallFrame mirrors agent.ToolCallEvent with explicit JSON tags.
 type ToolCallFrame struct {
-	CallID    string              `json:"call_id"`
-	Name      string              `json:"name"`
-	Arguments string              `json:"arguments"`
-	Intent    string              `json:"intent,omitempty"`
-	Result    string              `json:"result,omitempty"`
-	Error     string              `json:"error,omitempty"`
-	State     agent.ToolCallState `json:"state"`
+	CallID       string                 `json:"call_id"`
+	Name         string                 `json:"name"`
+	Arguments    string                 `json:"arguments"`
+	Intent       string                 `json:"intent,omitempty"`
+	Result       string                 `json:"result,omitempty"`
+	Error        string                 `json:"error,omitempty"`
+	State        agent.ToolCallState    `json:"state"`
+	BashJobID    string                 `json:"bash_job_id,omitempty"`
+	BashState    string                 `json:"bash_state,omitempty"`
+	BashExitCode *int                   `json:"bash_exit_code,omitempty"`
+	OutputChunks []agent.BashEventChunk `json:"output_chunks,omitempty"`
 }
 
 // EventFrame is an agent.Event flattened for the wire.
@@ -117,6 +125,7 @@ type EventFrame struct {
 	SubagentID      string                    `json:"subagent_id,omitempty"`
 	ParentActorID   string                    `json:"parent_actor_id,omitempty"`
 	Subagent        *agent.SubagentEvent      `json:"subagent,omitempty"`
+	Bash            *agent.BashEvent          `json:"bash,omitempty"`
 	Content         string                    `json:"content,omitempty"`
 	Type            agent.EventType           `json:"type"`
 	End             bool                      `json:"end"`
@@ -157,11 +166,19 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		OccurredAt:      event.OccurredAt,
 	}
 	if event.ToolCall != nil {
-		frame.ToolCall = &ToolCallFrame{
+		tc := &ToolCallFrame{
 			CallID: event.ToolCall.CallID, Name: event.ToolCall.Name, Arguments: event.ToolCall.Arguments,
 			Intent: event.ToolCall.Intent, Result: event.ToolCall.Result, Error: event.ToolCall.Error,
-			State: event.ToolCall.State,
+			State: event.ToolCall.State, BashJobID: event.ToolCall.BashJobID, BashState: event.ToolCall.BashState,
 		}
+		if event.ToolCall.BashExitCode != nil {
+			code := *event.ToolCall.BashExitCode
+			tc.BashExitCode = &code
+		}
+		if len(event.ToolCall.OutputChunks) > 0 {
+			tc.OutputChunks = append([]agent.BashEventChunk(nil), event.ToolCall.OutputChunks...)
+		}
+		frame.ToolCall = tc
 	}
 	if event.Command != nil {
 		command := *event.Command
@@ -197,6 +214,21 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		}
 		frame.Subagent = &subagent
 	}
+	if event.Bash != nil {
+		bash := *event.Bash
+		if event.Bash.ExitCode != nil {
+			code := *event.Bash.ExitCode
+			bash.ExitCode = &code
+		}
+		if event.Bash.FinishedAt != nil {
+			ft := *event.Bash.FinishedAt
+			bash.FinishedAt = &ft
+		}
+		if len(event.Bash.Chunks) > 0 {
+			bash.Chunks = append([]agent.BashEventChunk(nil), event.Bash.Chunks...)
+		}
+		frame.Bash = &bash
+	}
 	return frame
 }
 
@@ -217,6 +249,7 @@ func EventOf(frame EventFrame) *agent.Event {
 		AgentState:      frame.AgentState,
 		SubagentID:      frame.SubagentID,
 		Subagent:        frame.Subagent,
+		Bash:            frame.Bash,
 		Content:         frame.Content,
 		Type:            frame.Type,
 		End:             frame.End,
@@ -228,7 +261,8 @@ func EventOf(frame EventFrame) *agent.Event {
 		event.ToolCall = &agent.ToolCallEvent{
 			CallID: frame.ToolCall.CallID, Name: frame.ToolCall.Name, Arguments: frame.ToolCall.Arguments,
 			Intent: frame.ToolCall.Intent, Result: frame.ToolCall.Result, Error: frame.ToolCall.Error,
-			State: frame.ToolCall.State,
+			State: frame.ToolCall.State, BashJobID: frame.ToolCall.BashJobID, BashState: frame.ToolCall.BashState,
+			BashExitCode: frame.ToolCall.BashExitCode, OutputChunks: frame.ToolCall.OutputChunks,
 		}
 	}
 	if actorID, err := uuid.Parse(frame.ActorID); err == nil {
@@ -847,4 +881,57 @@ type ImportedSessionRecord struct {
 type SessionsImportResult struct {
 	Sessions []ImportedSessionRecord `json:"sessions"`
 	DryRun   bool                    `json:"dry_run,omitempty"`
+}
+
+// BashJobsStateParams requests the current bash jobs snapshot for a session.
+type BashJobsStateParams struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// BashJobState summarizes a managed bash job and its buffered chunks for attach seeding.
+type BashJobState struct {
+	JobID       string                 `json:"job_id"`
+	CallID      string                 `json:"call_id,omitempty"`
+	Command     string                 `json:"command"`
+	Description string                 `json:"description,omitempty"`
+	Background  bool                   `json:"background"`
+	State       string                 `json:"state"`
+	ExitCode    *int                   `json:"exit_code,omitempty"`
+	Error       string                 `json:"error,omitempty"`
+	StartedAt   time.Time              `json:"started_at"`
+	FinishedAt  *time.Time             `json:"finished_at,omitempty"`
+	Truncated   bool                   `json:"truncated,omitempty"`
+	Chunks      []agent.BashEventChunk `json:"chunks,omitempty"`
+}
+
+// BashJobsStateResult returns all tracked bash jobs on the target runtime.
+type BashJobsStateResult struct {
+	Jobs []BashJobState `json:"jobs"`
+}
+
+// BashJobInspectParams requests full detail for one bash job by JobID or CallID.
+type BashJobInspectParams struct {
+	SessionID string `json:"session_id,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+}
+
+// BashJobDetail carries full metadata and output chunks for one bash job.
+type BashJobDetail = BashJobState
+
+// BashJobInspectResult returns the requested bash job detail.
+type BashJobInspectResult struct {
+	Job BashJobDetail `json:"job"`
+}
+
+// BashJobTerminateParams requests terminating a running bash job (controller only).
+type BashJobTerminateParams struct {
+	SessionID string `json:"session_id,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+	CallID    string `json:"call_id,omitempty"`
+}
+
+// BackgroundBashResult reports whether a foreground bash command was backgrounded.
+type BackgroundBashResult struct {
+	Backgrounded bool `json:"backgrounded"`
 }

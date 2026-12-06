@@ -43,6 +43,12 @@ type HubClient interface {
 
 	// Subagent inspection
 	SubagentsState(sessionID string) (wire.SubagentsStateResult, error)
+
+	// Bash job monitoring and control
+	BashJobsState(sessionID string) (wire.BashJobsStateResult, error)
+	BashJobInspect(jobID, callID string) (wire.BashJobInspectResult, error)
+	BashJobTerminate(jobID, callID string) error
+	BackgroundBash() bool
 }
 
 var (
