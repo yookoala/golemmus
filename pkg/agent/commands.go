@@ -118,6 +118,7 @@ const (
 	EventKindSandboxStatus EventKind = "sandbox_status"
 	EventKindAgentState    EventKind = "agent_state"
 	EventKindSubagent      EventKind = "subagent"
+	EventKindBash          EventKind = "bash"
 )
 
 type SandboxStatusState string

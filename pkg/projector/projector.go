@@ -25,6 +25,8 @@ type Projector struct {
 	textRuns             map[runKey]transcript.ItemID
 	lastRunKind          map[runGroup]transcript.Kind
 	toolItems            map[toolKey]transcript.ItemID
+	toolItemsByCallID    map[string]transcript.ItemID
+	bashChunks           map[string][]transcript.OutputChunk
 	legacyGenerations    map[string]string
 	statefulNoticeTurns  map[transcript.ItemID]string
 	sandboxStatusNotices map[string]transcript.ItemID
@@ -73,6 +75,8 @@ func New() *Projector {
 		textRuns:             make(map[runKey]transcript.ItemID),
 		lastRunKind:          make(map[runGroup]transcript.Kind),
 		toolItems:            make(map[toolKey]transcript.ItemID),
+		toolItemsByCallID:    make(map[string]transcript.ItemID),
+		bashChunks:           make(map[string][]transcript.OutputChunk),
 		legacyGenerations:    make(map[string]string),
 		statefulNoticeTurns:  make(map[transcript.ItemID]string),
 		sandboxStatusNotices: make(map[string]transcript.ItemID),
@@ -101,6 +105,9 @@ func Restore(snapshot transcript.Snapshot) (*Projector, error) {
 		model.advanceID(string(item.ID))
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil {
 			model.toolItems[toolKey{turnID: string(item.TurnID), generationID: string(item.GenerationID), callID: item.Tool.CallID}] = item.ID
+			if item.Tool.CallID != "" {
+				model.toolItemsByCallID[item.Tool.CallID] = item.ID
+			}
 		}
 		if item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning {
 			group := runGroup{turnID: string(item.TurnID), generationID: string(item.GenerationID)}
@@ -195,6 +202,9 @@ func (p *Projector) Apply(event *agent.Event) error {
 	}
 	if event.Kind == agent.EventKindSandboxStatus {
 		return p.applySandboxStatus(event.SandboxStatus)
+	}
+	if event.Kind == agent.EventKindBash {
+		return p.applyBashEvent(event.Bash)
 	}
 	if event.Kind == agent.EventKindExecutorState {
 		if event.Content == "" {
@@ -557,6 +567,9 @@ func (p *Projector) applyToolEvent(turnID, generationID string, call *agent.Tool
 				return err
 			}
 			p.toolItems[key] = itemID
+			if call.CallID != "" {
+				p.toolItemsByCallID[call.CallID] = itemID
+			}
 			return nil
 		}
 		return fmt.Errorf("duplicate tool start for call %q", call.CallID)
@@ -564,7 +577,61 @@ func (p *Projector) applyToolEvent(turnID, generationID string, call *agent.Tool
 	if !exists {
 		return fmt.Errorf("tool outcome for unknown call %q", call.CallID)
 	}
-	return p.transcript.FinishTool(itemID, call.Result, call.Error, transcriptStateForTool(call.State))
+	if err := p.transcript.FinishTool(itemID, call.Result, call.Error, transcriptStateForTool(call.State)); err != nil {
+		return err
+	}
+	if call.BashJobID != "" || call.BashState != "" || call.BashExitCode != nil || len(call.OutputChunks) > 0 {
+		return p.transcript.UpdateToolBashOutcome(itemID, call.BashJobID, call.BashState, call.BashExitCode, convertBashEventChunks(call.OutputChunks))
+	}
+	return nil
+}
+
+func (p *Projector) applyBashEvent(ev *agent.BashEvent) error {
+	if ev == nil || ev.JobID == "" {
+		return nil
+	}
+	if p.bashChunks == nil {
+		p.bashChunks = make(map[string][]transcript.OutputChunk)
+	}
+	if ev.Reset {
+		p.bashChunks[ev.JobID] = nil
+	}
+	if len(ev.Chunks) > 0 {
+		p.bashChunks[ev.JobID] = append(p.bashChunks[ev.JobID], convertBashEventChunks(ev.Chunks)...)
+	}
+	if ev.CallID == "" {
+		return nil
+	}
+	itemID, exists := p.toolItemsByCallID[ev.CallID]
+	if !exists {
+		return nil
+	}
+	switch ev.State {
+	case "succeeded", "failed", "terminated", "canceled":
+		chunks := p.bashChunks[ev.JobID]
+		delete(p.bashChunks, ev.JobID)
+		return p.transcript.UpdateToolBashOutcome(itemID, ev.JobID, ev.State, ev.ExitCode, chunks)
+	case "running":
+		if ev.Reset {
+			return p.transcript.UpdateToolBashOutcome(itemID, ev.JobID, ev.State, nil, nil)
+		}
+	}
+	return nil
+}
+
+func convertBashEventChunks(chunks []agent.BashEventChunk) []transcript.OutputChunk {
+	if len(chunks) == 0 {
+		return nil
+	}
+	out := make([]transcript.OutputChunk, len(chunks))
+	for i, c := range chunks {
+		stream := transcript.OutputStreamStdout
+		if c.Stream == string(transcript.OutputStreamStderr) {
+			stream = transcript.OutputStreamStderr
+		}
+		out[i] = transcript.OutputChunk{Stream: stream, Data: c.Data}
+	}
+	return out
 }
 
 func (p *Projector) applyVisibleEvent(turnID, generationID string, event *agent.Event) error {
