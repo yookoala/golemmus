@@ -225,7 +225,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		effect.TUISettingsChanged = true
 		if previousMouseMode != g.MouseMode {
 			if g.MouseMode {
-				effect.Command = tea.EnableMouseCellMotion
+				effect.Command = tea.EnableMouseAllMotion
 			} else {
 				effect.Command = tea.DisableMouse
 			}
@@ -496,7 +496,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Handled = true
 			effect.TUISettingsChanged = true
 			if g.MouseMode {
-				effect.Command = tea.EnableMouseCellMotion
+				effect.Command = tea.EnableMouseAllMotion
 			} else {
 				effect.Command = tea.DisableMouse
 			}

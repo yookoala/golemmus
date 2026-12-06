@@ -400,7 +400,7 @@ func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
 		m.MouseMode = !m.MouseMode
 		m.Sidebar.MouseMode = m.MouseMode
 		if m.MouseMode {
-			command = tea.EnableMouseCellMotion
+			command = tea.EnableMouseAllMotion
 		} else {
 			command = tea.DisableMouse
 		}
@@ -866,11 +866,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.RewindPickerVisible || msg.Action != tea.MouseActionPress {
+		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.RewindPickerVisible || (msg.Action != tea.MouseActionPress && msg.Action != tea.MouseActionMotion) {
 			return m, nil
 		}
 		mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-		if m.ActiveSubagentTab() == nil {
+		if msg.Action == tea.MouseActionPress && m.ActiveSubagentTab() == nil {
 			if bgBarHeight := m.backgroundBarHeight(); bgBarHeight > 0 {
 				bgBarStartY := m.ViewHeight - bgBarHeight
 				if msg.Button == tea.MouseButtonLeft && msg.X >= 0 && msg.X < mainWidth && msg.Y >= bgBarStartY && msg.Y < m.ViewHeight {
@@ -910,16 +910,24 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.OutputBox.Title != "" {
 			titleRows = 1
 		}
+		viewportOriginX, viewportOriginY := 1, titleRows
+		inViewport := msg.X >= viewportOriginX && msg.X < min(mainWidth, m.OutputBox.Width+2) &&
+			msg.X < viewportOriginX+m.OutputBox.Viewport.Width &&
+			msg.Y >= viewportOriginY && msg.Y < viewportOriginY+m.OutputBox.Viewport.Height
+		if msg.Action == tea.MouseActionMotion {
+			if inViewport {
+				m.OutputBox.HoverAtRow(m.OutputBox.Viewport.YOffset + (msg.Y - viewportOriginY))
+			} else if m.OutputBox.Hovered {
+				m.OutputBox.Hovered = false
+				m.OutputBox.Refresh()
+			}
+			return m, nil
+		}
 		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= titleRows+m.OutputBox.Viewport.Height {
 			return m, nil
 		}
-		viewportOriginX, viewportOriginY := 1, titleRows
 		isWheel := tea.MouseEvent(msg).IsWheel()
 		if msg.Button != tea.MouseButtonLeft && !isWheel {
-			return m, nil
-		}
-		inViewport := msg.Y >= viewportOriginY && msg.Y < viewportOriginY+m.OutputBox.Viewport.Height && msg.X >= viewportOriginX && msg.X < viewportOriginX+m.OutputBox.Viewport.Width
-		if isWheel && !inViewport {
 			return m, nil
 		}
 		if !inViewport {

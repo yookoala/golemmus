@@ -209,10 +209,19 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	if mouse, ok := msg.(tea.MouseMsg); ok {
+		if m.MouseMode && m.rewindPreview == nil && !m.HelpVisible && mouse.Action == tea.MouseActionMotion {
+			if mouse.Y >= 0 && mouse.Y < m.contentHeight() {
+				m.OutputBox.HoverAtRow(m.OutputBox.Viewport.YOffset + mouse.Y)
+			}
+			return m, nil
+		}
 		if m.rewindPreview == nil && !m.HelpVisible && mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
 			if mouse.Y >= 0 && mouse.Y < m.contentHeight() {
-				cmd := m.OutputBox.SelectItemAtRow(m.OutputBox.Viewport.YOffset + mouse.Y)
+				cmd := m.OutputBox.ClickAt(mouse.X, m.OutputBox.Viewport.YOffset+mouse.Y)
 				return m, cmd
+			}
+			if mouse.Y == m.contentHeight() {
+				return m.handleBottomBarClick(mouse.X)
 			}
 			return m, nil
 		}
@@ -482,15 +491,115 @@ func (m FullScreenOutputStateModel) renderSubagentFocusBar(tab *SubagentTabState
 }
 
 func (m FullScreenOutputStateModel) renderActionHintBar(hints []component.ActionHint, prefix string) string {
-	parts := make([]string, 0, len(hints)+1)
+	text, _ := buildActionHintBar(hints, prefix)
+	return fullScreenStatusColumn(m.ViewWidth, lipgloss.Left, text)
+}
+
+func buildActionHintBar(hints []component.ActionHint, prefix string) (string, []component.MouseHitRegion) {
+	var b strings.Builder
+	var hits []component.MouseHitRegion
+	col := 0
 	if prefix != "" {
-		parts = append(parts, prefix)
+		b.WriteString(prefix)
+		col += ansi.StringWidth(prefix)
 	}
 	for _, h := range hints {
-		parts = append(parts, fmt.Sprintf("[%s] %s", h.Key, h.Label))
+		if col > 0 {
+			b.WriteString(" · ")
+			col += 3
+		}
+		chip := fmt.Sprintf("[%s] %s", h.Key, h.Label)
+		startX := col
+		b.WriteString(chip)
+		col += ansi.StringWidth(chip)
+		if h.Action != "" {
+			hits = append(hits, component.MouseHitRegion{
+				StartX: startX,
+				EndX:   col,
+				Action: h.Action,
+			})
+		}
 	}
-	text := strings.Join(parts, " · ")
-	return fullScreenStatusColumn(m.ViewWidth, lipgloss.Left, text)
+	return b.String(), hits
+}
+
+func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.Cmd) {
+	if m.rewindPreview != nil {
+		return m, nil
+	}
+	// 1. Selected widget action bar.
+	if m.OutputBox.SelectedItemID != "" {
+		_, hits := buildActionHintBar(m.OutputBox.SelectedWidgetHints(), "")
+		for _, h := range hits {
+			if x >= h.StartX && x < h.EndX {
+				switch h.Action {
+				case "deselect":
+					m.OutputBox.ClearSelection()
+					return m, nil
+				case "toggle_expand":
+					m.OutputBox.ToggleFocusedWidgetExpansion()
+					return m, nil
+				default:
+					return m, m.OutputBox.HandleInlineAction(m.OutputBox.SelectedItemID, h.Action)
+				}
+			}
+		}
+		return m, nil
+	}
+	// 2. Subagent session action bar.
+	if tab := m.ActiveSubagentTab(); tab != nil {
+		profile := strings.TrimSpace(tab.Name)
+		if profile == "" {
+			profile = tab.ID
+		}
+		mode := "fg"
+		if tab.Background {
+			mode = "bg"
+		}
+		prefix := fmt.Sprintf("Subagent: %s [%s %s]", profile, tab.Status, mode)
+		_, hits := buildActionHintBar(m.subagentSessionHints(tab), prefix)
+		for _, h := range hits {
+			if x >= h.StartX && x < h.EndX {
+				switch h.Action {
+				case "subagent_stop":
+					return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+				case "subagent_bg":
+					return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+				case "subagent_dismiss":
+					return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+				case "subagent_next":
+					return m.Update(tea.KeyMsg{Type: tea.KeyRight})
+				case "exit_focus":
+					return m.returnToBasic(nil), nil
+				}
+			}
+		}
+		return m, nil
+	}
+	// 3. Primary Focus Mode right-aligned Help [F1] / Peek chips.
+	leftW, centerW, rightW := fullScreenStatusColumnWidths(m.ViewWidth)
+	rightStart := leftW + centerW
+	if x >= rightStart && x < rightStart+rightW {
+		rightText := ansi.Strip(m.mouseHelpSegment(rightW))
+		padLeft := max(0, rightW-ansi.StringWidth(rightText))
+		relX := x - rightStart - padLeft
+		if idx := strings.Index(rightText, "Help [F1]"); idx >= 0 {
+			start := ansi.StringWidth(rightText[:idx])
+			end := start + ansi.StringWidth("Help [F1]")
+			if relX >= start && relX < end {
+				m.HelpVisible = !m.HelpVisible
+				return m, nil
+			}
+		}
+		if idx := strings.Index(rightText, "Peek"); idx >= 0 {
+			start := ansi.StringWidth(rightText[:idx])
+			end := start + ansi.StringWidth("Peek")
+			if relX >= start && relX < end {
+				return m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+			}
+		}
+	}
+	return m, nil
 }
 
 var fullScreenStatusBarStyle = lipgloss.NewStyle().
