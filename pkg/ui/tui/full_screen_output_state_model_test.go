@@ -642,3 +642,126 @@ func TestFullScreenRewindPreviewCentersHighlightAndReturnsToPicker(t *testing.T)
 		t.Fatalf("reopened picker highlight = %+v (ok=%t), want cp-6", hl, ok)
 	}
 }
+
+func TestUnifiedFocusModeSubagentControlsAndWidgetHints(t *testing.T) {
+	client := &subagentControlTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = updated.(BasicStateModel)
+
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-1", Name: "researcher", Status: agent.SubagentStatusRunning, Background: false,
+			Setup: &agent.SubagentSetup{
+				ProfileName: "researcher", ModelID: "gpt-5", ProviderName: "OpenAI",
+				Prompt: "Inspect focus mode", AllowedTools: []string{"read"},
+			},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-2",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-2", Name: "reviewer", Status: agent.SubagentStatusSucceeded, Background: true,
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Open sub-1 via Ctrl+N -> enters unified Focus Mode (hides InputBox & Sidebar).
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Ctrl+N to subagent returned %T, want FullScreenOutputStateModel", updated)
+	}
+	view := ansi.Strip(fs.View())
+	for _, want := range []string{"Subagent: researcher [running fg]", "[x] Stop", "[b] Background", "[←/→] Switch", "[Esc] Back"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("subagent Focus Mode missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "STATUS / API") {
+		t.Fatalf("Focus Mode should hide Sidebar:\n%s", view)
+	}
+
+	// 'b' backgrounds foreground running subagent.
+	updated, bgCmd := fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	fs = updated.(FullScreenOutputStateModel)
+	if bgCmd == nil {
+		t.Fatal("expected backgroundSubagentCmd on 'b'")
+	}
+	updated, _ = fs.Update(bgCmd())
+	fs = updated.(FullScreenOutputStateModel)
+	if client.backgroundedID != "sub-1" {
+		t.Fatalf("backgroundedID = %q, want sub-1", client.backgroundedID)
+	}
+
+	// 'x' twice terminates subagent.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	fs = updated.(FullScreenOutputStateModel)
+	if !strings.Contains(ansi.Strip(fs.statusBar()), "Press [x] again to stop researcher") {
+		t.Fatalf("missing stop confirm bar: %q", ansi.Strip(fs.statusBar()))
+	}
+	updated, stopCmd := fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	fs = updated.(FullScreenOutputStateModel)
+	if stopCmd == nil {
+		t.Fatal("expected terminateSubagentCmd on second 'x'")
+	}
+	updated, _ = fs.Update(stopCmd())
+	fs = updated.(FullScreenOutputStateModel)
+	if client.terminatedID != "sub-1" {
+		t.Fatalf("terminatedID = %q, want sub-1", client.terminatedID)
+	}
+
+	// Right arrow switches to finished sub-2, showing [d] Dismiss; 'd' dismisses it.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-2" || !strings.Contains(ansi.Strip(fs.statusBar()), "[d] Dismiss") {
+		t.Fatalf("expected sub-2 with [d] Dismiss, got tab=%q bar=%q", fs.ActiveTabID, ansi.Strip(fs.statusBar()))
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("dismissing active sub-2 should return to Primary BasicStateModel, got %T", updated)
+	}
+
+	// Selecting an inline bash widget in Focus Mode switches bottom bar to widget-specific hints; Esc deselects without exiting.
+	basic := updated.(BasicStateModel)
+	basic.OutputBox.AppendUserMessage("run cmd", "gpt-5", "openai")
+	_ = basic.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+	_ = basic.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-bash", Name: "bash", Arguments: `{"command":"echo hi"}`, Intent: "Run echo",
+			State: agent.ToolCallStateStarted,
+		},
+	})
+	_ = basic.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-bash", Name: "bash", Arguments: `{"command":"echo hi"}`, Intent: "Run echo",
+			Result: `{"status":"success","stdout":"hi\n"}`, State: agent.ToolCallStateSucceeded,
+		},
+	})
+	updated, _ = basic.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs = updated.(FullScreenOutputStateModel)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.SelectedItemID == "" {
+		t.Fatal("expected bash widget to be selected on Enter in Focus Mode")
+	}
+	bar := ansi.Strip(fs.statusBar())
+	if !strings.Contains(bar, "[m/1/2] Stream") || !strings.Contains(bar, "[Esc] Deselect") {
+		t.Fatalf("expected selected bash widget hints in Focus Mode bar, got: %q", bar)
+	}
+	// First Esc deselects without exiting Focus Mode; second Esc returns to BasicStateModel.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs, ok = updated.(FullScreenOutputStateModel)
+	if !ok || fs.OutputBox.SelectedItemID != "" {
+		t.Fatalf("first Esc should deselect within Focus Mode, got (%T, selected=%q)", updated, fs.OutputBox.SelectedItemID)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("second Esc should exit Focus Mode to BasicStateModel, got %T", updated)
+	}
+}

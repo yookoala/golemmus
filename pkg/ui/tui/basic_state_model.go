@@ -973,10 +973,20 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if msg.String() == "ctrl+n" && m.CycleTab(1) {
+			if m.ActiveSubagentTab() != nil {
+				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.FocusedRow = -1
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			}
 			m.activateCurrentTab()
 			return m, nil
 		}
 		if msg.String() == "ctrl+b" && m.CycleTab(-1) {
+			if m.ActiveSubagentTab() != nil {
+				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.FocusedRow = -1
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			}
 			m.activateCurrentTab()
 			return m, nil
 		}

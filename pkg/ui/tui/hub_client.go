@@ -58,8 +58,8 @@ var (
 	_ HubClient = (*SimAgentClient)(nil)
 )
 
-// hubClient resolves the unified HubClient capability from m.Agent.
-func (m *BasicStateModel) hubClient() (HubClient, bool) {
-	client, ok := m.Agent.(HubClient)
+// hubClient resolves the unified HubClient capability from g.Agent.
+func (g *GlobalState) hubClient() (HubClient, bool) {
+	client, ok := g.Agent.(HubClient)
 	return client, ok
 }

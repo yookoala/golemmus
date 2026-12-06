@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -16,14 +17,20 @@ import (
 // FullScreenOutputStateModel presents the transcript without the prompt and sidebar.
 type FullScreenOutputStateModel struct {
 	GlobalState
-	OutputBox         component.OutputBoxCompModel
-	TableModal        component.TableModalModel
-	TableModalVisible bool
-	HelpVisible       bool
-	peekActive        bool
-	peekFrame         int
-	peekColorIndex    int
-	rewindPreview     *rewindPreviewState
+	OutputBox                component.OutputBoxCompModel
+	TableModal               component.TableModalModel
+	TableModalVisible        bool
+	HelpVisible              bool
+	SubagentStopConfirmID    string
+	SubagentStopConfirmUntil time.Time
+	peekActive               bool
+	peekFrame                int
+	peekColorIndex           int
+	rewindPreview            *rewindPreviewState
+}
+
+func (m FullScreenOutputStateModel) subagentStopConfirmActive(id string, now time.Time) bool {
+	return id != "" && m.SubagentStopConfirmID == id && now.Before(m.SubagentStopConfirmUntil)
 }
 
 type rewindPreviewState struct {
@@ -32,6 +39,9 @@ type rewindPreviewState struct {
 }
 
 func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBoxCompModel) FullScreenOutputStateModel {
+	output.ShowFocusIndicator = true
+	output.SetBashStates(global.bashWidgetStatuses())
+	output.SetBashLiveData(global.bashLiveDataMap(global.canTerminateBash()), global.canTerminateBash())
 	if conversation := global.ActiveConversation(); conversation != nil {
 		output.Conversation = conversation
 		output.Transcript = conversation.Transcript
@@ -45,6 +55,7 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 	model.OutputBox.Title = activeOutputTitle(model.GlobalState)
 	model.syncLiveStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
+	model.OutputBox.FocusLastRow()
 	return model
 }
 
@@ -72,6 +83,28 @@ func (m FullScreenOutputStateModel) Init() tea.Cmd { return nil }
 
 func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case component.BashModalTerminateMsg:
+		if m.rewindPreview != nil {
+			return m, nil
+		}
+		return m, m.terminateBashCmd(msg)
+	case bashTerminateResultMsg:
+		if msg.err != nil {
+			m.SessionError = fmt.Sprintf("terminate bash %s: %v", msg.jobID, msg.err)
+		}
+		return m, nil
+	case subagentControlResultMsg:
+		if msg.err != nil {
+			m.SessionError = fmt.Sprintf("subagent %s %s: %v", msg.action, msg.subagentID, msg.err)
+		} else if msg.action == "background" && msg.backgrounded {
+			for _, tab := range m.Subagents {
+				if tab != nil && tab.ID == msg.subagentID {
+					tab.Background = true
+					break
+				}
+			}
+		}
+		return m, nil
 	case component.OpenTableModalMsg:
 		if m.rewindPreview != nil {
 			return m, nil
@@ -148,8 +181,13 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.peekActive = false
 		}
 		if sessionUpdate.RefreshConversation && m.rewindPreview == nil {
+			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 			m.bindActiveConversation()
 			m.syncTableModalLive()
+		} else if sessionUpdate.BashUpdated != "" && m.rewindPreview == nil {
+			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
@@ -191,18 +229,103 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	switch key.String() {
-	case "esc", "q", "ctrl+c":
-		return m.returnToBasic(nil), nil
-	case "f1":
+	if key.String() == "f1" {
 		m.HelpVisible = !m.HelpVisible
 		return m, nil
 	}
+	if m.rewindPreview != nil {
+		switch key.String() {
+		case "esc", "q", "ctrl+c":
+			return m.returnToBasic(nil), nil
+		case "up", "k":
+			m.scroll(-1)
+		case "down", "j":
+			m.scroll(1)
+		case "pgup":
+			m.scroll(-m.contentHeight())
+		case "pgdown":
+			m.scroll(m.contentHeight())
+		case "home":
+			m.OutputBox.Viewport.SetYOffset(0)
+		case "end":
+			m.OutputBox.Viewport.GotoBottom()
+		}
+		return m, nil
+	}
+
+	// Selected widget receives widget-specific interactions first.
+	if m.OutputBox.SelectedItemID != "" {
+		if key.String() == "ctrl+c" {
+			return m.returnToBasic(nil), nil
+		}
+		var cmd tea.Cmd
+		m.OutputBox, cmd = m.OutputBox.Update(key)
+		return m, cmd
+	}
+
+	// Unselected: session-level interactions (Subagent or Primary Focus Mode).
+	if tab := m.ActiveSubagentTab(); tab != nil {
+		switch key.String() {
+		case "left":
+			if m.cycleSubagentOnly(-1) {
+				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.FocusedRow = -1
+				m.bindActiveConversation()
+				m.OutputBox.FocusLastRow()
+			}
+			return m, nil
+		case "right":
+			if m.cycleSubagentOnly(1) {
+				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.FocusedRow = -1
+				m.bindActiveConversation()
+				m.OutputBox.FocusLastRow()
+			}
+			return m, nil
+		case "x":
+			if isSubagentActive(tab.Status) && m.SessionRole != "viewer" {
+				now := time.Now()
+				if m.subagentStopConfirmActive(tab.ID, now) {
+					m.SubagentStopConfirmID = ""
+					m.SubagentStopConfirmUntil = time.Time{}
+					return m, m.terminateSubagentCmd(tab.ID, "terminated by user")
+				}
+				m.SubagentStopConfirmID = tab.ID
+				m.SubagentStopConfirmUntil = now.Add(stopConfirmationWindow)
+			}
+			return m, nil
+		case "b":
+			if isSubagentActive(tab.Status) && !tab.Background && m.SessionRole != "viewer" {
+				return m, m.backgroundSubagentCmd(tab.ID)
+			}
+			return m, nil
+		case "d":
+			if isSubagentFinished(tab.Status) {
+				if m.DismissSubagent(tab.ID) {
+					if m.ActiveSubagentTab() == nil {
+						return m.returnToBasic(nil), nil
+					}
+					m.OutputBox.SelectedItemID = ""
+					m.OutputBox.FocusedRow = -1
+					m.bindActiveConversation()
+					m.OutputBox.FocusLastRow()
+				}
+			}
+			return m, nil
+		}
+	}
+
 	switch key.String() {
+	case "esc", "q", "ctrl+c":
+		return m.returnToBasic(nil), nil
 	case "up", "k":
-		m.scroll(-1)
+		m.OutputBox.MoveFocusRow(-1)
 	case "down", "j":
-		m.scroll(1)
+		m.OutputBox.MoveFocusRow(1)
+	case "/":
+		m.OutputBox.ToggleFocusedWidgetExpansion()
+	case "enter", " ":
+		return m, m.OutputBox.ActivateFocusedWidget()
 	case "pgup":
 		m.scroll(-m.contentHeight())
 	case "pgdown":
@@ -212,17 +335,9 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "end":
 		m.OutputBox.Viewport.GotoBottom()
 	case "tab":
-		if m.rewindPreview == nil {
-			m.OutputBox.MoveSelection(1)
-		}
+		m.OutputBox.MoveSelection(1)
 	case "shift+tab":
-		if m.rewindPreview == nil {
-			m.OutputBox.MoveSelection(-1)
-		}
-	case "enter", " ":
-		if m.rewindPreview == nil && m.OutputBox.SelectedItemID != "" {
-			return m, m.OutputBox.ToggleSelectedItem()
-		}
+		m.OutputBox.MoveSelection(-1)
 	}
 	return m, nil
 }
@@ -302,16 +417,80 @@ func (m FullScreenOutputStateModel) contentHeight() int {
 }
 
 func (m FullScreenOutputStateModel) statusBar() string {
+	if m.rewindPreview != nil {
+		leftWidth, centerWidth, rightWidth := fullScreenStatusColumnWidths(m.ViewWidth)
+		left := ansi.Truncate("REWIND PREVIEW · Esc/q return to picker", leftWidth, "…")
+		right := ansi.Truncate("↑/↓ scroll · Enter disabled", rightWidth, "")
+		return fullScreenStatusColumn(leftWidth, lipgloss.Left, left) +
+			fullScreenStatusColumn(centerWidth, lipgloss.Center, ansi.Truncate(m.scrollPercent(), centerWidth, "")) +
+			fullScreenStatusColumn(rightWidth, lipgloss.Right, right)
+	}
+	if m.OutputBox.SelectedItemID != "" {
+		return m.renderActionHintBar(m.OutputBox.SelectedWidgetHints(), "")
+	}
+	if tab := m.ActiveSubagentTab(); tab != nil {
+		return m.renderSubagentFocusBar(tab)
+	}
 	leftWidth, centerWidth, rightWidth := fullScreenStatusColumnWidths(m.ViewWidth)
 	left := m.statusSegment(leftWidth)
 	right := m.mouseHelpSegment(rightWidth)
-	if m.rewindPreview != nil {
-		left = ansi.Truncate("REWIND PREVIEW · Esc/q return to picker", leftWidth, "…")
-		right = ansi.Truncate("↑/↓ scroll · Enter disabled", rightWidth, "")
-	}
 	return fullScreenStatusColumn(leftWidth, lipgloss.Left, left) +
 		fullScreenStatusColumn(centerWidth, lipgloss.Center, ansi.Truncate(m.scrollPercent(), centerWidth, "")) +
 		fullScreenStatusColumn(rightWidth, lipgloss.Right, right)
+}
+
+func (m FullScreenOutputStateModel) subagentSessionHints(tab *SubagentTabState) []component.ActionHint {
+	if tab == nil {
+		return nil
+	}
+	var hints []component.ActionHint
+	if isSubagentActive(tab.Status) && m.SessionRole != "viewer" {
+		hints = append(hints, component.ActionHint{Key: "x", Label: "Stop", Action: "subagent_stop"})
+		if !tab.Background {
+			hints = append(hints, component.ActionHint{Key: "b", Label: "Background", Action: "subagent_bg"})
+		}
+	}
+	if isSubagentFinished(tab.Status) {
+		hints = append(hints, component.ActionHint{Key: "d", Label: "Dismiss", Action: "subagent_dismiss"})
+	}
+	if len(m.VisibleSubagents()) > 1 {
+		hints = append(hints, component.ActionHint{Key: "←/→", Label: "Switch", Action: "subagent_next"})
+	}
+	hints = append(hints, component.ActionHint{Key: "Esc", Label: "Back", Action: "exit_focus"})
+	return hints
+}
+
+func (m FullScreenOutputStateModel) renderSubagentFocusBar(tab *SubagentTabState) string {
+	if m.subagentStopConfirmActive(tab.ID, time.Now()) {
+		profile := strings.TrimSpace(tab.Name)
+		if profile == "" {
+			profile = tab.ID
+		}
+		text := fmt.Sprintf("Press [x] again to stop %s · [Esc] Back", profile)
+		return subagentConfirmBarStyle.Width(max(1, m.ViewWidth)).Render(ansi.Truncate(text, max(1, m.ViewWidth-2), "…"))
+	}
+	profile := strings.TrimSpace(tab.Name)
+	if profile == "" {
+		profile = tab.ID
+	}
+	mode := "fg"
+	if tab.Background {
+		mode = "bg"
+	}
+	prefix := fmt.Sprintf("Subagent: %s [%s %s]", profile, tab.Status, mode)
+	return m.renderActionHintBar(m.subagentSessionHints(tab), prefix)
+}
+
+func (m FullScreenOutputStateModel) renderActionHintBar(hints []component.ActionHint, prefix string) string {
+	parts := make([]string, 0, len(hints)+1)
+	if prefix != "" {
+		parts = append(parts, prefix)
+	}
+	for _, h := range hints {
+		parts = append(parts, fmt.Sprintf("[%s] %s", h.Key, h.Label))
+	}
+	text := strings.Join(parts, " · ")
+	return fullScreenStatusColumn(m.ViewWidth, lipgloss.Left, text)
 }
 
 var fullScreenStatusBarStyle = lipgloss.NewStyle().
@@ -548,6 +727,10 @@ func (m FullScreenOutputStateModel) scrollPercent() string {
 }
 
 func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequest) BasicStateModel {
+	wasSubagent := m.rewindPreview == nil && m.ActiveSubagentTab() != nil
+	if wasSubagent {
+		m.SelectTab("")
+	}
 	model := NewBasicStateModelFromGlobalState(m.GlobalState)
 	if m.rewindPreview != nil {
 		model.RewindPicker = m.rewindPreview.picker
@@ -559,16 +742,20 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 		return model
 	}
 	model.OutputBox = m.OutputBox
-	if model.ActiveSubagentTab() != nil {
-		model.Focus = FocusOutputBox
-		model.InputBox.Blur()
-		model.OutputBox.Focused = true
-		model.OutputBox.SelectLastWidget()
-	} else {
-		model.Focus = FocusInputBox
-		model.OutputBox.Focused = false
-		model.InputBox.Focus()
+	model.OutputBox.ShowFocusIndicator = false
+	model.OutputBox.Hovered = false
+	if wasSubagent {
+		model.OutputBox.SelectedItemID = ""
+		model.OutputBox.FocusedRow = -1
 	}
+	if conv := model.ActiveConversation(); conv != nil {
+		model.OutputBox.Conversation = conv
+		model.OutputBox.Transcript = conv.Transcript
+		model.OutputBox.Refresh()
+	}
+	model.Focus = FocusInputBox
+	model.OutputBox.Focused = false
+	model.InputBox.Focus()
 	model.syncSessionTitle()
 	model.resize(model.ViewWidth, model.ViewHeight)
 	if selection == nil {

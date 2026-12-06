@@ -13,8 +13,24 @@ type bashTerminateResultMsg struct {
 	err   error
 }
 
-func (m *BasicStateModel) canTerminateBash() bool {
-	return m.SessionRole != "viewer"
+func (g *GlobalState) canTerminateBash() bool {
+	return g.SessionRole != "viewer"
+}
+
+func (g *GlobalState) terminateBashCmd(msg component.BashModalTerminateMsg) tea.Cmd {
+	if !g.canTerminateBash() {
+		return nil
+	}
+	client, ok := g.hubClient()
+	if !ok {
+		return func() tea.Msg {
+			return bashTerminateResultMsg{jobID: msg.JobID, err: fmt.Errorf("hub client unavailable")}
+		}
+	}
+	return func() tea.Msg {
+		err := client.BashJobTerminate(msg.JobID, msg.CallID)
+		return bashTerminateResultMsg{jobID: msg.JobID, err: err}
+	}
 }
 
 func (m *BasicStateModel) openBashModal(msg component.OpenBashModalMsg) (BasicStateModel, tea.Cmd) {
@@ -82,17 +98,5 @@ func (m *BasicStateModel) syncBashModalLive(updatedJobID string) {
 }
 
 func (m *BasicStateModel) terminateBashFromModal(msg component.BashModalTerminateMsg) (BasicStateModel, tea.Cmd) {
-	if !m.canTerminateBash() {
-		return *m, nil
-	}
-	client, ok := m.hubClient()
-	if !ok {
-		return *m, func() tea.Msg {
-			return bashTerminateResultMsg{jobID: msg.JobID, err: fmt.Errorf("hub client unavailable")}
-		}
-	}
-	return *m, func() tea.Msg {
-		err := client.BashJobTerminate(msg.JobID, msg.CallID)
-		return bashTerminateResultMsg{jobID: msg.JobID, err: err}
-	}
+	return *m, m.terminateBashCmd(msg)
 }
