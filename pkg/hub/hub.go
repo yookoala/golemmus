@@ -361,6 +361,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsDelete(request)
 	case wire.MethodSessionsRename:
 		result, response.Error = h.handleSessionsRename(c, request)
+	case wire.MethodSessionsExport:
+		result, response.Error = h.handleSessionsExport(request)
+	case wire.MethodSessionsImport:
+		result, response.Error = h.handleSessionsImport(request)
 	case wire.MethodExecutorsList:
 		result, response.Error = h.handleExecutorsList(c, request)
 	case wire.MethodExecutorsConnect:

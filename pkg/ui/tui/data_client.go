@@ -96,3 +96,23 @@ func (c *RemoteAgentClient) NewestAvailableSession(directory string) (wire.Sessi
 	}
 	return result.Session, result.Available, nil
 }
+
+// SessionsExport exports one or more conversation sessions from the hub as a
+// .tar.gz archive.
+func (c *RemoteAgentClient) SessionsExport(params wire.SessionsExportParams) (wire.SessionsExportResult, error) {
+	var result wire.SessionsExportResult
+	if err := c.call(wire.MethodSessionsExport, params, &result); err != nil {
+		return wire.SessionsExportResult{}, err
+	}
+	return result, nil
+}
+
+// SessionsImport imports one or more conversation sessions from an archive
+// into the hub's database.
+func (c *RemoteAgentClient) SessionsImport(params wire.SessionsImportParams) (wire.SessionsImportResult, error) {
+	var result wire.SessionsImportResult
+	if err := c.call(wire.MethodSessionsImport, params, &result); err != nil {
+		return wire.SessionsImportResult{}, err
+	}
+	return result, nil
+}
