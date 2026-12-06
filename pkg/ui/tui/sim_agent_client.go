@@ -415,6 +415,22 @@ func (c *SimAgentClient) SubagentsState(string) (wire.SubagentsStateResult, erro
 	return wire.SubagentsStateResult{}, nil
 }
 
+func (c *SimAgentClient) BashJobsState(string) (wire.BashJobsStateResult, error) {
+	return wire.BashJobsStateResult{}, nil
+}
+
+func (c *SimAgentClient) BashJobInspect(string, string) (wire.BashJobInspectResult, error) {
+	return wire.BashJobInspectResult{}, nil
+}
+
+func (c *SimAgentClient) BashJobTerminate(string, string) error {
+	return nil
+}
+
+func (c *SimAgentClient) BackgroundBash() bool {
+	return false
+}
+
 func simExecutorLabel(nickname, user, host string) string {
 	target := host
 	if user != "" {

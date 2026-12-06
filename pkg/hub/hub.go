@@ -395,6 +395,14 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSubagentsState(c, request)
 	case wire.MethodSubagentInspect:
 		result, response.Error = h.handleSubagentInspect(c, request)
+	case wire.MethodBashJobsState:
+		result, response.Error = h.handleBashJobsState(c, request)
+	case wire.MethodBashJobInspect:
+		result, response.Error = h.handleBashJobInspect(c, request)
+	case wire.MethodBashJobTerminate:
+		result, response.Error = h.handleBashJobTerminate(c, request)
+	case wire.MethodBackgroundBash:
+		result, response.Error = h.handleBackgroundBash(c, request)
 	case wire.MethodRewindTimeline:
 		result, response.Error = h.handleRewindTimeline(c, request)
 	case wire.MethodRewindPreview:
@@ -573,6 +581,7 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 func requiresSessionController(method string) bool {
 	switch method {
 	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
+		wire.MethodBashJobTerminate, wire.MethodBackgroundBash,
 		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute,
 		wire.MethodSessionsRename:
 		return true
@@ -848,6 +857,10 @@ func (rt *Runtime) projectEventLocked(event *agent.Event) {
 		// canonical transcript must exclude them too.
 		rt.Projector.AppendCommandNotice(event)
 	case event.Kind == agent.EventKindSandboxStatus && event.SandboxStatus != nil && event.SubagentID == "":
+		if err := rt.Projector.Apply(event); err != nil {
+			rt.Projector.AppendError(err)
+		}
+	case event.Kind == agent.EventKindBash && event.Bash != nil && event.SubagentID == "":
 		if err := rt.Projector.Apply(event); err != nil {
 			rt.Projector.AppendError(err)
 		}
