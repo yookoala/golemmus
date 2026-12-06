@@ -216,8 +216,8 @@ func (m BasicStateModel) backgroundStatusBarView(width int) string {
 		}
 	}
 	line := "↓ " + strings.Join(parts, " · ") + "  [↓ browse]"
-	width = max(1, width)
-	return bgStatusBarStyle.Render(ansi.Truncate(line, width, "…"))
+	innerWidth := max(1, width-bgStatusBarStyle.GetHorizontalFrameSize())
+	return bgStatusBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
 }
 
 func (m BasicStateModel) backgroundDrawerView(width int) string {
@@ -257,13 +257,15 @@ func (m BasicStateModel) backgroundDrawerView(width int) string {
 			detail := strings.ReplaceAll(item.Detail, "\n", " ")
 			line += " — " + detail
 		}
-		rows = append(rows, style.Render(ansi.Truncate(line, width, "…")))
+		rowInnerWidth := max(1, width-style.GetHorizontalFrameSize())
+		rows = append(rows, style.Render(ansi.Truncate(line, rowInnerWidth, "…")))
 	}
 	hint := "↑/↓ select · Enter open · Esc close"
 	if items[selectedIdx].Kind == bgDrawerSubagent && items[selectedIdx].Finished {
 		hint = "↑/↓ select · Enter open · d dismiss · Esc close"
 	}
-	rows = append(rows, bgDrawerHintStyle.Render(ansi.Truncate(hint, width, "…")))
+	hintInnerWidth := max(1, width-bgDrawerHintStyle.GetHorizontalFrameSize())
+	rows = append(rows, bgDrawerHintStyle.Render(ansi.Truncate(hint, hintInnerWidth, "…")))
 	return strings.Join(rows, "\n")
 }
 
@@ -291,7 +293,8 @@ func (m BasicStateModel) subagentActionBarView(width int) string {
 	now := time.Now()
 	if m.subagentStopConfirmActive(tab.ID, now) {
 		msg := "⚠ Press x again to stop subagent · Esc back to Primary"
-		return subagentConfirmBarStyle.Render(ansi.Truncate(msg, width, "…"))
+		innerWidth := max(1, width-subagentConfirmBarStyle.GetHorizontalFrameSize())
+		return subagentConfirmBarStyle.Render(ansi.Truncate(msg, innerWidth, "…"))
 	}
 
 	mode := "fg"
@@ -315,7 +318,8 @@ func (m BasicStateModel) subagentActionBarView(width int) string {
 	}
 	shortcuts = append(shortcuts, "[Enter] Toggle", "[Ctrl+F] Full")
 
-	return subagentActionBarStyle.Render(ansi.Truncate(strings.Join(shortcuts, " · "), width, "…"))
+	innerWidth := max(1, width-subagentActionBarStyle.GetHorizontalFrameSize())
+	return subagentActionBarStyle.Render(ansi.Truncate(strings.Join(shortcuts, " · "), innerWidth, "…"))
 }
 
 func (m *BasicStateModel) closeBackgroundDrawer() (BasicStateModel, tea.Cmd) {

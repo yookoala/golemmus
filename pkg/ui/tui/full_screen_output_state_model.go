@@ -40,6 +40,7 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 		OutputBox:   output,
 		peekActive:  global.LatestToken != "",
 	}
+	model.OutputBox.Title = activeOutputTitle(model.GlobalState)
 	model.syncLiveStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
 	return model
@@ -90,17 +91,19 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if key.String() == "ctrl+n" && m.CycleTab(1) {
 				m.bindActiveConversation()
+				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 				return m, nil
 			}
 			if key.String() == "ctrl+b" && m.CycleTab(-1) {
 				m.bindActiveConversation()
+				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 				return m, nil
 			}
 		}
 	}
 	previousToken := m.LatestToken
 	sessionUpdate := (&m.GlobalState).Update(msg)
-	m.OutputBox.Title = m.SessionTitle
+	m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
 		if sessionUpdate.ActivityTick {
@@ -485,6 +488,17 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 		return model
 	}
 	model.OutputBox = m.OutputBox
+	if model.ActiveSubagentTab() != nil {
+		model.Focus = FocusOutputBox
+		model.InputBox.Blur()
+		model.OutputBox.Focused = true
+		model.OutputBox.SelectLastWidget()
+	} else {
+		model.Focus = FocusInputBox
+		model.OutputBox.Focused = false
+		model.InputBox.Focus()
+	}
+	model.syncSessionTitle()
 	model.resize(model.ViewWidth, model.ViewHeight)
 	if selection == nil {
 		return model
