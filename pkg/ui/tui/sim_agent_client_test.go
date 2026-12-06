@@ -431,35 +431,50 @@ func TestSimAgentClientListParagraphs(t *testing.T) {
 
 func TestSimAgentClientAnswerShapeIsProseOptionalRulerOptionalCodeThenList(t *testing.T) {
 	sawCodeBlock := false
+	sawTable := false
+	sawHeading := false
 	sawProseOnlyList := false
-	for seed := int64(1); seed <= 12; seed++ {
-		answerParagraphs := collectSimAnswerParagraphs(runSimTurn(t, seed, 6))
-		if len(answerParagraphs) < 2 || len(answerParagraphs) > 4 {
-			t.Fatalf("seed %d answer has %d paragraphs, want 2..4", seed, len(answerParagraphs))
+	for seed := int64(1); seed <= 24; seed++ {
+		answerParagraphs := collectSimAnswerParagraphs(runSimTurn(t, seed, 8))
+		if len(answerParagraphs) < 2 || len(answerParagraphs) > 6 {
+			t.Fatalf("seed %d answer has %d paragraphs, want 2..6", seed, len(answerParagraphs))
 		}
-		prose, list := answerParagraphs[0], answerParagraphs[len(answerParagraphs)-1]
+		index := 0
+		if strings.HasPrefix(answerParagraphs[index], "#") {
+			sawHeading = true
+			index++
+		}
+		prose, list := answerParagraphs[index], answerParagraphs[len(answerParagraphs)-1]
 		if !strings.Contains(prose, "*") {
 			t.Errorf("seed %d answer prose lacks a bold/italic section: %q", seed, prose)
 		}
 		if !strings.Contains(list, "1. ") && !strings.Contains(list, "- ") {
 			t.Errorf("seed %d answer list is missing: %q", seed, list)
 		}
-		middleIndex := 1
+		middleIndex := index + 1
 		if len(answerParagraphs) > middleIndex && answerParagraphs[middleIndex] == "---\n\n" {
 			middleIndex++
+			if len(answerParagraphs) > middleIndex && strings.HasPrefix(answerParagraphs[middleIndex], "#") {
+				sawHeading = true
+				middleIndex++
+			}
 		}
 		if middleIndex < len(answerParagraphs)-1 {
-			code := answerParagraphs[middleIndex]
-			if !strings.HasPrefix(code, "```") || !strings.Contains(code, "```\n\n") || middleIndex != len(answerParagraphs)-2 {
-				t.Errorf("seed %d optional code paragraph is misplaced or malformed: %q", seed, answerParagraphs)
+			middle := answerParagraphs[middleIndex]
+			switch {
+			case strings.HasPrefix(middle, "```") && strings.Contains(middle, "```\n\n") && middleIndex == len(answerParagraphs)-2:
+				sawCodeBlock = true
+			case strings.HasPrefix(middle, "|") && middleIndex == len(answerParagraphs)-2:
+				sawTable = true
+			default:
+				t.Errorf("seed %d optional middle paragraph is misplaced or malformed: %q", seed, answerParagraphs)
 			}
-			sawCodeBlock = true
 		} else {
 			sawProseOnlyList = true
 		}
 	}
-	if !sawCodeBlock || !sawProseOnlyList {
-		t.Fatalf("answer shapes did not vary across seeds: codeBlock=%t proseList=%t", sawCodeBlock, sawProseOnlyList)
+	if !sawCodeBlock || !sawTable || !sawHeading || !sawProseOnlyList {
+		t.Fatalf("answer shapes did not vary across seeds: heading=%t codeBlock=%t table=%t proseList=%t", sawHeading, sawCodeBlock, sawTable, sawProseOnlyList)
 	}
 }
 
@@ -467,21 +482,21 @@ func TestSimAgentClientEmitsStandaloneHorizontalRuleAtMostOnce(t *testing.T) {
 	sawRule := false
 	sawTurnWithoutRule := false
 	for seed := int64(1); seed <= 32; seed++ {
-		events := runSimTurn(t, seed, 6)
+		events := runSimTurn(t, seed, 8)
 		paragraphs := collectSimAnswerParagraphs(events)
 		ruleCount := 0
 		ruleChunks := 0
 		for _, event := range events {
 			if event.Content == "---\n\n" {
 				ruleChunks++
-			} else if strings.Contains(event.Content, "---") {
+			} else if strings.Contains(event.Content, "---") && !strings.Contains(event.Content, "|") {
 				t.Errorf("seed %d streamed a horizontal rule as part of another chunk: %q", seed, event.Content)
 			}
 		}
 		for _, paragraph := range paragraphs {
 			if paragraph == "---\n\n" {
 				ruleCount++
-			} else if strings.Contains(paragraph, "---") {
+			} else if strings.Contains(paragraph, "---") && !strings.HasPrefix(paragraph, "|") {
 				t.Errorf("seed %d embedded a horizontal rule in another paragraph: %q", seed, paragraph)
 			}
 		}
@@ -493,17 +508,15 @@ func TestSimAgentClientEmitsStandaloneHorizontalRuleAtMostOnce(t *testing.T) {
 				t.Errorf("seed %d horizontal rule used %d chunks, want one", seed, ruleChunks)
 			}
 			sawRule = true
-			if len(paragraphs) < 3 || paragraphs[1] != "---\n\n" {
+			ruleIdx := slices.Index(paragraphs, "---\n\n")
+			if ruleIdx < 1 || ruleIdx > 2 {
 				t.Errorf("seed %d horizontal rule was not a standalone paragraph after opening prose: %q", seed, paragraphs)
 			}
 			continue
 		}
 		sawTurnWithoutRule = true
-		if len(paragraphs) < 2 || len(paragraphs) > 3 {
-			t.Errorf("seed %d without a ruler has %d answer paragraphs, want old 2..3 shape", seed, len(paragraphs))
-		}
-		if len(paragraphs) > 0 && !strings.Contains(paragraphs[0], "*") {
-			t.Errorf("seed %d opening answer paragraph changed without ruler: %q", seed, paragraphs[0])
+		if len(paragraphs) < 2 || len(paragraphs) > 4 {
+			t.Errorf("seed %d without a ruler has %d answer paragraphs, want 2..4", seed, len(paragraphs))
 		}
 		if len(paragraphs) > 1 && !strings.Contains(paragraphs[len(paragraphs)-1], "1. ") && !strings.Contains(paragraphs[len(paragraphs)-1], "- ") {
 			t.Errorf("seed %d final answer paragraph is not the existing list: %q", seed, paragraphs)
@@ -511,6 +524,78 @@ func TestSimAgentClientEmitsStandaloneHorizontalRuleAtMostOnce(t *testing.T) {
 	}
 	if !sawRule || !sawTurnWithoutRule {
 		t.Fatalf("seeded turns did not cover both ruler outcomes: emitted=%t absent=%t", sawRule, sawTurnWithoutRule)
+	}
+}
+
+func TestSimAgentClientHeadingPlacementAndTableRowInvariants(t *testing.T) {
+	sawOpeningHeading := false
+	sawCompactTable := false
+	sawWideTable := false
+	levelsSeen := make(map[int]bool)
+
+	for seed := int64(1); seed <= 60; seed++ {
+		for _, paraCount := range []int{1, 3, 6, 10} {
+			client := NewSimAgentClient(SimAgentConfig{Seed: seed})
+			styles, thinkingCount := client.planTurnStyles(paraCount)
+
+			// Thinking section: never ends with a heading.
+			if thinkingCount > 0 {
+				if styles[thinkingCount-1] == simStyleHeading {
+					t.Fatalf("seed %d (n=%d): thinking section ended with heading: %v", seed, paraCount, styles[:thinkingCount])
+				}
+				if styles[0] == simStyleHeading {
+					sawOpeningHeading = true
+				}
+			}
+			// Answer section: never ends with a heading.
+			answerStyles := styles[thinkingCount:]
+			if len(answerStyles) > 0 {
+				if answerStyles[len(answerStyles)-1] == simStyleHeading {
+					t.Fatalf("seed %d (n=%d): answer section ended with heading: %v", seed, paraCount, answerStyles)
+				}
+				if answerStyles[0] == simStyleHeading {
+					sawOpeningHeading = true
+				}
+			}
+		}
+
+		// Verify generated heading levels and non-empty titles.
+		client := NewSimAgentClient(SimAgentConfig{Seed: seed})
+		headingPara := collectSimParagraphFrom(client, simStyleHeading)
+		trimmedHeading := strings.TrimSpace(headingPara)
+		hashes := 0
+		for hashes < len(trimmedHeading) && trimmedHeading[hashes] == '#' {
+			hashes++
+		}
+		if hashes < 1 || hashes > 4 || len(trimmedHeading) <= hashes+1 || trimmedHeading[hashes] != ' ' {
+			t.Fatalf("seed %d malformed sim heading: %q", seed, headingPara)
+		}
+		levelsSeen[hashes] = true
+
+		// Verify generated tables always have >= 3 data rows and cover both compact and wide tables.
+		tablePara := collectSimParagraphFrom(client, simStyleTable)
+		tbl, ok := component.ExtractMarkdownTable(strings.TrimSpace(tablePara), 0)
+		if !ok {
+			t.Fatalf("seed %d generated invalid markdown table:\n%s", seed, tablePara)
+		}
+		if len(tbl.Rows) < 3 {
+			t.Fatalf("seed %d table has %d data rows, want >= 3:\n%s", seed, len(tbl.Rows), tablePara)
+		}
+		if len(tbl.Headers) <= 4 {
+			sawCompactTable = true
+		} else {
+			sawWideTable = true
+		}
+	}
+
+	if !sawOpeningHeading {
+		t.Fatal("expected headings to appear at the start of blocks across seeds")
+	}
+	if len(levelsSeen) < 3 {
+		t.Fatalf("expected mixed heading levels (#..####), saw only %v", levelsSeen)
+	}
+	if !sawCompactTable || !sawWideTable {
+		t.Fatalf("expected mix of compact and wide tables, got compact=%t wide=%t", sawCompactTable, sawWideTable)
 	}
 }
 
@@ -869,11 +954,14 @@ func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	start := receiveSimEvent(t, events)
 	updated, _ = model.Update(agentEventMsg{event: start, events: events})
 	model = updated.(BasicStateModel)
-	for range 6 {
+	for range 60 {
 		ticks <- time.Time{}
 		event := receiveSimEvent(t, events)
 		updated, _ = model.Update(agentEventMsg{event: event, events: events})
 		model = updated.(BasicStateModel)
+		if model.LatestToken != "" && strings.Contains(ansi.Strip(model.View()), "wide界") {
+			break
+		}
 	}
 	if model.LatestToken == "" || !strings.Contains(ansi.Strip(model.View()), "wide界") {
 		t.Fatalf("basic view did not render simulation chunks: token=%q view=%q", model.LatestToken, model.View())
