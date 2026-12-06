@@ -73,6 +73,9 @@ func TestHubBashRPC_StreamInspectRoleGateTerminateAndBackground(t *testing.T) {
 
 	// 1. Start a background bash job via controller send.
 	mustRPC(t, controller, "send-bg", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "run bg bash", TurnID: "turn-bg"}})
+	waitForEventFrame(t, controller, 5*time.Second, "turn-bg end", func(f wire.EventFrame) bool {
+		return f.TurnID == "turn-bg" && f.End
+	})
 
 	// Wait for live EventKindBash with chunk output on viewer stream.
 	ev := waitForEventFrame(t, viewer, 5*time.Second, "viewer bash output chunk", func(f wire.EventFrame) bool {
@@ -121,9 +124,9 @@ func TestHubBashRPC_StreamInspectRoleGateTerminateAndBackground(t *testing.T) {
 		return f.Kind == agent.EventKindBash && f.Bash != nil && f.Bash.JobID == bgJobID && f.Bash.State == "terminated"
 	})
 
-	// Wait for first turn to finish before starting second turn.
-	waitForEventFrame(t, controller, 5*time.Second, "turn-bg end", func(f wire.EventFrame) bool {
-		return f.TurnID == "turn-bg" && f.End
+	// Wait for the wake-up turn triggered by termination to finish before starting the next turn.
+	waitForEventFrame(t, controller, 5*time.Second, "wake turn end", func(f wire.EventFrame) bool {
+		return f.Kind == agent.EventKindTurn && f.TurnID != "turn-bg" && f.End
 	})
 
 	// 5. Foreground bash detached via controller background_bash RPC.
@@ -149,4 +152,95 @@ func TestHubBashRPC_StreamInspectRoleGateTerminateAndBackground(t *testing.T) {
 
 	// Cleanup detached job.
 	mustRPC(t, controller, "ctrl-term-fg", wire.MethodBashJobTerminate, wire.BashJobTerminateParams{JobID: fgJobID})
+}
+
+func TestHubBashRPC_ActiveWorkTracksBackgroundBash(t *testing.T) {
+	var sent atomicBoolOnce
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, m := range payload.Messages {
+			if m.Role == "user" {
+				latestUser = m.Content
+			}
+		}
+		if latestUser == "start bg work" && sent.first() {
+			writeExecutorCompletion(writer, map[string]any{
+				"tool_calls": []any{executorTestCall("call-work-1", "bash", `{"command":"printf 'working\\n'; sleep 30","description":"Active bg work","background":true}`)},
+			}, "tool_calls")
+			return
+		}
+		writeExecutorCompletion(writer, map[string]any{"content": "done"}, "stop")
+	}))
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	mustRPC(t, controller, "sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{SessionID: created.SessionID})
+
+	runtime := h.sup.runtimeFor(created.SessionID)
+	if runtime == nil {
+		t.Fatal("expected active runtime")
+	}
+
+	mustRPC(t, controller, "send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "start bg work", TurnID: "turn-work"}})
+
+	// Wait for the initial turn to pause/end while background bash is still running.
+	ev := waitForEventFrame(t, controller, 5*time.Second, "bg bash running", func(f wire.EventFrame) bool {
+		return f.Kind == agent.EventKindBash && f.Bash != nil && f.Bash.CallID == "call-work-1" && f.Bash.State == "running"
+	})
+	waitForEventFrame(t, controller, 5*time.Second, "turn-work end", func(f wire.EventFrame) bool {
+		return f.TurnID == "turn-work" && f.End
+	})
+
+	// Even though the turn ended, runtime.hasActiveWork() MUST be true while background bash is running.
+	if !runtime.hasActiveWork() {
+		t.Fatal("expected runtime.hasActiveWork() == true while background bash job is running")
+	}
+
+	// Terminate the background bash job and wait for completion + wake turn to finish.
+	mustRPC(t, controller, "term", wire.MethodBashJobTerminate, wire.BashJobTerminateParams{JobID: ev.Bash.JobID})
+	waitForEventFrame(t, controller, 5*time.Second, "bg bash terminated", func(f wire.EventFrame) bool {
+		return f.Kind == agent.EventKindBash && f.Bash != nil && f.Bash.JobID == ev.Bash.JobID && f.Bash.State == "terminated"
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && runtime.hasActiveWork() {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if runtime.hasActiveWork() {
+		t.Fatal("expected runtime.hasActiveWork() == false after background bash finished and wake turn completed")
+	}
+}
+
+type atomicBoolOnce struct {
+	mu   sync.Mutex
+	done bool
+}
+
+func (a *atomicBoolOnce) first() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.done {
+		return false
+	}
+	a.done = true
+	return true
 }

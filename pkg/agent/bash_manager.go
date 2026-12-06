@@ -342,7 +342,7 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 	meta := toolOutcomeMetaFrom(ctx)
 	if background {
 		meta.setBash(job.id, string(executor.BashJobStateRunning), nil, nil)
-		msg := fmt.Sprintf("Started background bash command %s. Use inspect_bash to check output or terminate_bash to stop it.", job.id)
+		msg := fmt.Sprintf("Started background bash command %s; you will be notified automatically when it completes. Use inspect_bash to check output or terminate_bash to stop it.", job.id)
 		return bashBackgroundResponse{
 			Status:     "success",
 			JobID:      job.id,
@@ -386,7 +386,7 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 			JobID:      job.id,
 			State:      state,
 			Background: true,
-			Message:    fmt.Sprintf("Bash command %s moved to background. Use inspect_bash to check output or terminate_bash to stop it.", job.id),
+			Message:    fmt.Sprintf("Bash command %s moved to background; you will be notified automatically when it completes. Use inspect_bash to check output or terminate_bash to stop it.", job.id),
 		}, nil
 
 	case <-ctx.Done():
@@ -447,7 +447,7 @@ func (m *BashJobManager) watchJob(job *managedBashJob, runner executor.BashRunne
 				Chunks:      pendingChunks,
 			})
 			if bg {
-				m.enqueueCompletionNotice(job)
+				m.notifyCompletion(job)
 			}
 			return
 		}
@@ -509,7 +509,7 @@ func (m *BashJobManager) watchJob(job *managedBashJob, runner executor.BashRunne
 				Chunks:      pendingChunks,
 			})
 			if bg {
-				m.enqueueCompletionNotice(job)
+				m.notifyCompletion(job)
 			}
 			return
 		}
@@ -547,8 +547,14 @@ func (m *BashJobManager) emitBashEvent(ev *BashEvent) {
 	})
 }
 
-func (m *BashJobManager) enqueueCompletionNotice(job *managedBashJob) {
-	if m.agent == nil {
+func (m *BashJobManager) notifyCompletion(job *managedBashJob) {
+	if m == nil || m.agent == nil {
+		return
+	}
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed || (m.agent.gate != nil && m.agent.gate.IsShuttingDown()) {
 		return
 	}
 	snap := job.snapshot(true)
@@ -565,7 +571,31 @@ func (m *BashJobManager) enqueueCompletionNotice(job *managedBashJob) {
 	if tail != "" {
 		notice += "\nOutput tail:\n" + tail
 	}
-	m.agent.EnqueueSystemNotice(notice)
+	target := m.agent
+	go func() {
+		_ = target.Send(&Request{Kind: RequestKindBashEvent, Content: notice})
+	}()
+}
+
+// HasActiveBashJobs reports whether any managed bash job is currently running.
+func (m *BashJobManager) HasActiveBashJobs() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, job := range m.jobs {
+		if job == nil {
+			continue
+		}
+		job.mu.Lock()
+		running := job.state == string(executor.BashJobStateRunning)
+		job.mu.Unlock()
+		if running {
+			return true
+		}
+	}
+	return false
 }
 
 // BackgroundForeground detaches any active foreground bash job so it continues
