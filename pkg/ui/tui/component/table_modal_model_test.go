@@ -142,3 +142,27 @@ func TestTableModalModelResizeApplyUpdateAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestTableModalModelSanitizesUntrustedControlSequences(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	raw := "| Col\x1b[2J | Value |\n|---|---|\n| \x1b]52;c;YWJj\x07safe\r\tcell | ok |\n"
+	tbl, ok := ExtractMarkdownTable(raw, 0)
+	if !ok {
+		t.Fatal("expected ExtractMarkdownTable to parse sanitized table")
+	}
+	modal := NewTableModalModel(TableModalData{
+		ItemID:     "text-1",
+		TableIndex: 0,
+		Table:      tbl,
+	}, 60, 16)
+	view := modal.View()
+	for _, forbidden := range []string{"\x1b[2J", "\x1b]52;", "\x07", "\r", "\t"} {
+		if strings.Contains(view, forbidden) {
+			t.Fatalf("TableModalModel.View() leaked unsanitized sequence %q: %q", forbidden, view)
+		}
+	}
+	visible := ansi.Strip(view)
+	if !strings.Contains(visible, "Col") || !strings.Contains(visible, "safe") || !strings.Contains(visible, "cell") {
+		t.Fatalf("TableModalModel.View() lost expected sanitized text:\n%s", visible)
+	}
+}

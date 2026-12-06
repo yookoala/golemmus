@@ -599,6 +599,54 @@ func TestSimAgentClientHeadingPlacementAndTableRowInvariants(t *testing.T) {
 	}
 }
 
+func TestSimAgentClientNoDanglingHeadingBeforeToolCall(t *testing.T) {
+	isATXHeading := func(line string) bool {
+		trimmed := strings.TrimSpace(line)
+		hashes := 0
+		for hashes < len(trimmed) && trimmed[hashes] == '#' {
+			hashes++
+		}
+		return hashes >= 1 && hashes <= 6 && len(trimmed) > hashes && trimmed[hashes] == ' '
+	}
+
+	sawTool := false
+	for seed := int64(1); seed <= 40; seed++ {
+		events := runSimTurn(t, seed, 8)
+		conv := component.NewConversationModel()
+		if err := conv.AppendUserMessageForTurn("user-1", "section-turn", "check headings", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range events {
+			if err := conv.AppendEvent(ev); err != nil {
+				t.Fatalf("seed %d append event: %v", seed, err)
+			}
+		}
+		for _, item := range conv.Transcript.Snapshot().Items {
+			if item.Kind == transcript.KindToolInvocation {
+				sawTool = true
+				continue
+			}
+			if item.Kind != transcript.KindReasoning && item.Kind != transcript.KindAssistantText {
+				continue
+			}
+			lines := strings.Split(strings.TrimRight(item.Text, "\n"), "\n")
+			lastLine := ""
+			for i := len(lines) - 1; i >= 0; i-- {
+				if strings.TrimSpace(lines[i]) != "" {
+					lastLine = lines[i]
+					break
+				}
+			}
+			if isATXHeading(lastLine) {
+				t.Fatalf("seed %d %s block %q ended with dangling heading %q", seed, item.Kind, item.ID, lastLine)
+			}
+		}
+	}
+	if !sawTool {
+		t.Fatal("expected seeded runs to emit tool calls")
+	}
+}
+
 func TestSimAgentClientCodeBlockParagraphs(t *testing.T) {
 	plan, chunks := collectSimParagraph(t, simStyleCodeBlock)
 	if plan.style != simStyleCodeBlock {

@@ -1015,7 +1015,7 @@ func (c *SimAgentClient) stream(ctx context.Context, turnID, generationID string
 					reasoningParagraphs--
 				}
 				paragraphsRemaining--
-				if paragraphsRemaining > 0 && c.shouldEmitSimTool() {
+				if paragraphsRemaining > 0 && style != simStyleHeading && c.shouldEmitSimTool() {
 					toolCallNumber++
 					toolCall = c.nextSimToolCall(toolCallNumber)
 					toolStage = 1
