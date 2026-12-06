@@ -1,6 +1,8 @@
 package component
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -8,11 +10,84 @@ import (
 	"github.com/muesli/termenv"
 )
 
-const transcriptMarkdownBorderColor = "#334155"
+const (
+	transcriptMarkdownBorderColor        = "#334155"
+	transcriptTableSelectedBorderColor   = "#5EEAD4"
+	transcriptTableClipCueUnselected     = "#64748B"
+	transcriptTableClipCueSelected       = "#5EEAD4"
+	tableSubwidgetPrefix                 = "table:"
+)
+
+// TableAlignment represents the horizontal alignment of a GFM table column.
+type TableAlignment int
+
+const (
+	TableAlignLeft TableAlignment = iota
+	TableAlignCenter
+	TableAlignRight
+)
+
+// MarkdownTable holds a parsed GFM pipe table.
+type MarkdownTable struct {
+	Headers    []string
+	Alignments []TableAlignment
+	Rows       [][]string
+}
+
+// MarkdownTableSpan records the row span of a rendered table relative to its
+// containing markdown output (after wrapping).
+type MarkdownTableSpan struct {
+	Index int
+	Span  RowSpan
+}
+
+// TableSubwidgetID returns the deterministic subwidget ID for the tableIndex-th
+// table inside itemID.
+func TableSubwidgetID(itemID string, tableIndex int) string {
+	return fmt.Sprintf("%s%s:%d", tableSubwidgetPrefix, itemID, tableIndex)
+}
+
+// ParseTableSubwidgetID parses a subwidget ID created by TableSubwidgetID.
+func ParseTableSubwidgetID(id string) (itemID string, tableIndex int, ok bool) {
+	if !strings.HasPrefix(id, tableSubwidgetPrefix) {
+		return "", 0, false
+	}
+	rest := strings.TrimPrefix(id, tableSubwidgetPrefix)
+	sep := strings.LastIndexByte(rest, ':')
+	if sep <= 0 || sep == len(rest)-1 {
+		return "", 0, false
+	}
+	idx, err := strconv.Atoi(rest[sep+1:])
+	if err != nil || idx < 0 {
+		return "", 0, false
+	}
+	return rest[:sep], idx, true
+}
 
 func markdownToANSI(text string, wrapWidth int, baseStyle lipgloss.Style) string {
+	rendered, _ := renderMarkdownWithTables(text, wrapWidth, baseStyle, false, -1, false)
+	return rendered
+}
+
+// renderMarkdownWithTables renders markdown to ANSI and returns the rendered
+// text along with table row spans. When preWrap is true, every non-table line
+// is wrapped to wrapWidth and sealed so returned table RowSpans match the final
+// wrapped line indices exactly.
+func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, selectedTableIndex int, preWrap bool) (string, []MarkdownTableSpan) {
 	lines := strings.Split(text, "\n")
 	output := make([]string, 0, len(lines))
+	var tableSpans []MarkdownTableSpan
+	tableIndex := 0
+
+	appendWrapped := func(line string) {
+		if preWrap && wrapWidth > 0 {
+			wrapped := sealANSILines(ansi.Wrap(line, wrapWidth, " "))
+			output = append(output, strings.Split(wrapped, "\n")...)
+			return
+		}
+		output = append(output, line)
+	}
+
 	for index := 0; index < len(lines); index++ {
 		line := lines[index]
 		if isMarkdownFence(line) {
@@ -31,14 +106,37 @@ func markdownToANSI(text string, wrapWidth int, baseStyle lipgloss.Style) string
 				index = len(lines) - 1
 			}
 			if wrapWidth < 4 {
-				output = append(output, codeLines...)
+				for _, cl := range codeLines {
+					appendWrapped(cl)
+				}
 				continue
 			}
-			output = append(output, markdownCodeTopBorder(lang, wrapWidth))
+			appendWrapped(markdownCodeTopBorder(lang, wrapWidth))
 			for _, codeLine := range codeLines {
-				output = append(output, markdownCodeRows(codeLine, wrapWidth)...)
+				for _, row := range markdownCodeRows(codeLine, wrapWidth) {
+					appendWrapped(row)
+				}
 			}
-			output = append(output, markdownCodeBottomBorder(wrapWidth))
+			appendWrapped(markdownCodeBottomBorder(wrapWidth))
+			continue
+		}
+		if table, consumed, ok := parseMarkdownTableAt(lines, index); ok {
+			startRow := len(output)
+			tableRows := RenderMarkdownTableLines(table, baseStyle, reasoning, tableIndex == selectedTableIndex, wrapWidth)
+			for _, row := range tableRows {
+				if preWrap {
+					output = append(output, sealANSILines(row))
+				} else {
+					output = append(output, row)
+				}
+			}
+			endRow := len(output)
+			tableSpans = append(tableSpans, MarkdownTableSpan{
+				Index: tableIndex,
+				Span:  RowSpan{Start: startRow, End: endRow},
+			})
+			tableIndex++
+			index += consumed - 1
 			continue
 		}
 		if isMarkdownRule(line) {
@@ -46,12 +144,432 @@ func markdownToANSI(text string, wrapWidth int, baseStyle lipgloss.Style) string
 			if lipgloss.ColorProfile() == termenv.Ascii {
 				character = "-"
 			}
-			output = append(output, lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptMarkdownBorderColor)).Render(strings.Repeat(character, wrapWidth)))
+			appendWrapped(lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptMarkdownBorderColor)).Render(strings.Repeat(character, wrapWidth)))
 			continue
 		}
-		output = append(output, markdownInlineLine(line, baseStyle))
+		if level, headingText, ok := parseMarkdownHeading(line); ok {
+			hStyle := markdownHeadingStyle(level, reasoning)
+			prefix := hStyle.Render(strings.Repeat("#", level) + " ")
+			appendWrapped(prefix + markdownInlineLine(headingText, hStyle))
+			continue
+		}
+		appendWrapped(markdownInlineLine(line, baseStyle))
 	}
-	return strings.Join(output, "\n")
+	return strings.Join(output, "\n"), tableSpans
+}
+
+// ExtractMarkdownTable parses markdown text and returns the tableIndex-th GFM
+// table, skipping fenced code blocks.
+func ExtractMarkdownTable(text string, tableIndex int) (MarkdownTable, bool) {
+	if tableIndex < 0 || text == "" {
+		return MarkdownTable{}, false
+	}
+	lines := strings.Split(text, "\n")
+	current := 0
+	for index := 0; index < len(lines); index++ {
+		line := lines[index]
+		if isMarkdownFence(line) {
+			closed := false
+			for next := index + 1; next < len(lines); next++ {
+				if lines[next] == "```" {
+					index = next
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				break
+			}
+			continue
+		}
+		if table, consumed, ok := parseMarkdownTableAt(lines, index); ok {
+			if current == tableIndex {
+				return table, true
+			}
+			current++
+			index += consumed - 1
+		}
+	}
+	return MarkdownTable{}, false
+}
+
+// CountMarkdownTables returns the number of GFM pipe tables in text (outside
+// fenced code blocks).
+func CountMarkdownTables(text string) int {
+	if text == "" {
+		return 0
+	}
+	lines := strings.Split(text, "\n")
+	count := 0
+	for index := 0; index < len(lines); index++ {
+		line := lines[index]
+		if isMarkdownFence(line) {
+			closed := false
+			for next := index + 1; next < len(lines); next++ {
+				if lines[next] == "```" {
+					index = next
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				break
+			}
+			continue
+		}
+		if _, consumed, ok := parseMarkdownTableAt(lines, index); ok {
+			count++
+			index += consumed - 1
+		}
+	}
+	return count
+}
+
+func parseMarkdownHeading(line string) (level int, text string, ok bool) {
+	// Allow 0-3 leading spaces per CommonMark ATX heading rules.
+	spaces := 0
+	for spaces < len(line) && line[spaces] == ' ' && spaces < 4 {
+		spaces++
+	}
+	if spaces >= 4 || spaces >= len(line) || line[spaces] != '#' {
+		return 0, "", false
+	}
+	rest := line[spaces:]
+	hashes := 0
+	for hashes < len(rest) && rest[hashes] == '#' {
+		hashes++
+	}
+	if hashes < 1 || hashes > 6 {
+		return 0, "", false
+	}
+	if hashes >= len(rest) || (rest[hashes] != ' ' && rest[hashes] != '\t') {
+		return 0, "", false
+	}
+	content := strings.TrimSpace(rest[hashes:])
+	// Trim optional closing # sequence (preceded by space or entire content is #).
+	if strings.HasSuffix(content, "#") {
+		trimmedHashes := strings.TrimRight(content, "#")
+		if trimmedHashes == "" {
+			content = ""
+		} else if strings.HasSuffix(trimmedHashes, " ") || strings.HasSuffix(trimmedHashes, "\t") {
+			content = strings.TrimSpace(trimmedHashes)
+		}
+	}
+	if content == "" {
+		return 0, "", false
+	}
+	return hashes, content, true
+}
+
+func markdownHeadingStyle(level int, reasoning bool) lipgloss.Style {
+	if reasoning {
+		// Option T2: stepped grey bold over 256-color 245 reasoning body.
+		switch level {
+		case 1:
+			return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("253"))
+		case 2:
+			return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("251"))
+		case 3:
+			return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("249"))
+		default:
+			return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("247"))
+		}
+	}
+	// Option A palette for assistant response text.
+	switch level {
+	case 1:
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#5EEAD4"))
+	case 2:
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#38BDF8"))
+	case 3:
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#93C5FD"))
+	case 4:
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#CBD5E1"))
+	case 5:
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#94A3B8"))
+	default:
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#64748B"))
+	}
+}
+
+func parseMarkdownTableAt(lines []string, start int) (MarkdownTable, int, bool) {
+	if start+1 >= len(lines) {
+		return MarkdownTable{}, 0, false
+	}
+	headers, okH := parseTableRow(lines[start])
+	if !okH || len(headers) == 0 {
+		return MarkdownTable{}, 0, false
+	}
+	aligns, okD := parseTableDelimiterRow(lines[start+1])
+	if !okD || len(aligns) != len(headers) {
+		return MarkdownTable{}, 0, false
+	}
+	colCount := len(headers)
+	rows := make([][]string, 0)
+	consumed := 2
+	for j := start + 2; j < len(lines); j++ {
+		raw := lines[j]
+		if strings.TrimSpace(raw) == "" || isMarkdownFence(raw) || isMarkdownRule(raw) {
+			break
+		}
+		if _, _, isHeading := parseMarkdownHeading(raw); isHeading {
+			break
+		}
+		cells, ok := parseTableRow(raw)
+		if !ok {
+			break
+		}
+		normalized := make([]string, colCount)
+		for c := 0; c < colCount && c < len(cells); c++ {
+			normalized[c] = cells[c]
+		}
+		rows = append(rows, normalized)
+		consumed++
+	}
+	return MarkdownTable{
+		Headers:    headers,
+		Alignments: aligns,
+		Rows:       rows,
+	}, consumed, true
+}
+
+func parseTableRow(line string) ([]string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || trimmed == "|" {
+		return nil, false
+	}
+	var cells []string
+	var cur strings.Builder
+	hasPipe := false
+	leadingPipe := false
+	trailingPipe := false
+
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '\\' && i+1 < len(trimmed) && trimmed[i+1] == '|' {
+			cur.WriteByte('|')
+			i++
+			continue
+		}
+		if trimmed[i] == '|' {
+			hasPipe = true
+			if i == 0 {
+				leadingPipe = true
+				continue
+			}
+			if i == len(trimmed)-1 {
+				trailingPipe = true
+				continue
+			}
+			cells = append(cells, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(trimmed[i])
+	}
+	if !hasPipe {
+		return nil, false
+	}
+	if !(leadingPipe && trailingPipe && len(cells) == 0 && cur.Len() == 0) {
+		cells = append(cells, strings.TrimSpace(cur.String()))
+	}
+	if len(cells) == 0 {
+		return nil, false
+	}
+	return cells, true
+}
+
+func parseTableDelimiterRow(line string) ([]TableAlignment, bool) {
+	cells, ok := parseTableRow(line)
+	if !ok || len(cells) == 0 {
+		return nil, false
+	}
+	aligns := make([]TableAlignment, len(cells))
+	for i, cell := range cells {
+		if len(cell) == 0 {
+			return nil, false
+		}
+		leftColon := cell[0] == ':'
+		rightColon := cell[len(cell)-1] == ':'
+		inner := cell
+		if leftColon {
+			inner = inner[1:]
+		}
+		if rightColon && len(inner) > 0 {
+			inner = inner[:len(inner)-1]
+		}
+		if len(inner) == 0 || strings.Trim(inner, "-") != "" {
+			return nil, false
+		}
+		switch {
+		case leftColon && rightColon:
+			aligns[i] = TableAlignCenter
+		case rightColon:
+			aligns[i] = TableAlignRight
+		default:
+			aligns[i] = TableAlignLeft
+		}
+	}
+	return aligns, true
+}
+
+// RenderMarkdownTableLines renders a MarkdownTable into box-drawn lines.
+// When wrapWidth > 0 and the table's natural width exceeds wrapWidth, each row
+// is clipped to wrapWidth with a right-edge ellipsis cue so visible width is
+// always <= wrapWidth. When wrapWidth <= 0, the full unclipped table is
+// returned (used by TableModalModel).
+func RenderMarkdownTableLines(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, selected bool, wrapWidth int) []string {
+	colCount := len(table.Headers)
+	if colCount == 0 {
+		return nil
+	}
+	headerStyle := lipgloss.NewStyle().Bold(true)
+	if reasoning {
+		headerStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("251"))
+	}
+
+	renderedHeaders := make([]string, colCount)
+	colWidths := make([]int, colCount)
+	for c := 0; c < colCount; c++ {
+		renderedHeaders[c] = markdownInlineLine(table.Headers[c], headerStyle)
+		colWidths[c] = max(1, ansi.StringWidth(renderedHeaders[c]))
+	}
+	renderedRows := make([][]string, len(table.Rows))
+	for r, row := range table.Rows {
+		renderedRow := make([]string, colCount)
+		for c := 0; c < colCount; c++ {
+			cellText := ""
+			if c < len(row) {
+				cellText = row[c]
+			}
+			renderedRow[c] = markdownInlineLine(cellText, baseStyle)
+			if w := ansi.StringWidth(renderedRow[c]); w > colWidths[c] {
+				colWidths[c] = w
+			}
+		}
+		renderedRows[r] = renderedRow
+	}
+
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	tl, tm, tr := "┌", "┬", "┐"
+	ml, mm, mr := "├", "┼", "┤"
+	bl, bm, br := "└", "┴", "┘"
+	horiz, vert := "─", "│"
+	if ascii {
+		tl, tm, tr = "+", "+", "+"
+		ml, mm, mr = "+", "+", "+"
+		bl, bm, br = "+", "+", "+"
+		horiz, vert = "-", "|"
+	}
+
+	borderColor := transcriptMarkdownBorderColor
+	if selected {
+		borderColor = transcriptTableSelectedBorderColor
+	}
+	borderStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(borderColor))
+	renderBorder := func(s string) string {
+		if ascii {
+			return s
+		}
+		return borderStyle.Render(s)
+	}
+	styledVert := renderBorder(vert)
+
+	buildRule := func(left, mid, right string) string {
+		var b strings.Builder
+		b.WriteString(left)
+		for c, w := range colWidths {
+			if c > 0 {
+				b.WriteString(mid)
+			}
+			b.WriteString(strings.Repeat(horiz, w+2))
+		}
+		b.WriteString(right)
+		return renderBorder(b.String())
+	}
+
+	alignCell := func(rendered string, col int) string {
+		w := ansi.StringWidth(rendered)
+		pad := max(0, colWidths[col]-w)
+		align := TableAlignLeft
+		if col < len(table.Alignments) {
+			align = table.Alignments[col]
+		}
+		switch align {
+		case TableAlignRight:
+			return strings.Repeat(" ", pad) + rendered
+		case TableAlignCenter:
+			left := pad / 2
+			right := pad - left
+			return strings.Repeat(" ", left) + rendered + strings.Repeat(" ", right)
+		default:
+			return rendered + strings.Repeat(" ", pad)
+		}
+	}
+
+	buildDataRow := func(cells []string) string {
+		var b strings.Builder
+		b.WriteString(styledVert)
+		for c := 0; c < colCount; c++ {
+			b.WriteByte(' ')
+			b.WriteString(alignCell(cells[c], c))
+			b.WriteByte(' ')
+			b.WriteString(styledVert)
+		}
+		return b.String()
+	}
+
+	lines := make([]string, 0, len(renderedRows)+5)
+	lines = append(lines, buildRule(tl, tm, tr))
+	lines = append(lines, buildDataRow(renderedHeaders))
+	lines = append(lines, buildRule(ml, mm, mr))
+	for _, row := range renderedRows {
+		lines = append(lines, buildDataRow(row))
+	}
+	lines = append(lines, buildRule(bl, bm, br))
+
+	if wrapWidth > 0 {
+		naturalWidth := 1
+		for _, w := range colWidths {
+			naturalWidth += w + 3
+		}
+		if naturalWidth > wrapWidth {
+			cueGlyph := "…"
+			if ascii {
+				cueGlyph = ">"
+			}
+			cue := cueGlyph
+			if !ascii {
+				cueColor := transcriptTableClipCueUnselected
+				if selected {
+					cueColor = transcriptTableClipCueSelected
+				}
+				cue = lipgloss.NewStyle().Foreground(lipgloss.Color(cueColor)).Render(cueGlyph)
+			}
+			for i, row := range lines {
+				if wrapWidth == 1 {
+					lines[i] = cue
+					continue
+				}
+				cut := ansi.Truncate(row, wrapWidth-1, "")
+				pad := max(0, (wrapWidth-1)-ansi.StringWidth(cut))
+				lines[i] = cut + strings.Repeat(" ", pad) + cue
+			}
+		}
+		if selected {
+			hintText := "↳ Enter / click again to open table viewer"
+			if ascii {
+				hintText = "> Enter / click again to open table viewer"
+			}
+			hintText = ansi.Truncate(hintText, wrapWidth, "")
+			if ascii {
+				lines = append(lines, hintText)
+			} else {
+				lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptTableSelectedBorderColor)).Render(hintText))
+			}
+		}
+	}
+
+	return lines
 }
 
 func isMarkdownFence(line string) bool {
