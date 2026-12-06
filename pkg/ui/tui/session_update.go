@@ -281,7 +281,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
-		if msg.event.Kind == agent.EventKindBash && msg.event.Bash != nil {
+		if msg.event.Kind == agent.EventKindBash && msg.event.Bash != nil && msg.event.SubagentID == "" {
 			g.applyBashEvent(msg.event.Bash)
 			g.ensureConversation()
 			_ = g.Conversation.AppendEvent(msg.event)

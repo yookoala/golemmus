@@ -81,3 +81,60 @@ func TestOutputBox_BashWidgetOpensModalAndSupportsArrowNavigation(t *testing.T) 
 		t.Fatalf("raw bash command must never expand inline after Enter")
 	}
 }
+
+func TestOutputBox_GroupedBashCallsReflectLiveRunningAndFailedStates(t *testing.T) {
+	box := NewOutputBoxModel()
+	box.SetSize(80, 20)
+	box.AppendUserMessage("run two bash commands", "model-a", "provider-a")
+	_ = box.AppendEvent(&agent.Event{
+		TurnID:          "turn-1",
+		GenerationID:    "gen-1",
+		GenerationState: agent.GenerationStateStarted,
+	})
+	for _, callID := range []string{"call-g1", "call-g2"} {
+		_ = box.AppendEvent(&agent.Event{
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			ToolCall: &agent.ToolCallEvent{
+				CallID:    callID,
+				Name:      "bash",
+				Arguments: `{"command":"echo hi","background":true}`,
+				Intent:    "Run background bash command",
+				State:     agent.ToolCallStateStarted,
+			},
+		})
+		_ = box.AppendEvent(&agent.Event{
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			ToolCall: &agent.ToolCallEvent{
+				CallID:    callID,
+				Name:      "bash",
+				Arguments: `{"command":"echo hi","background":true}`,
+				Intent:    "Run background bash command",
+				Result:    `{"status":"success","state":"running","background":true}`,
+				State:     agent.ToolCallStateSucceeded,
+			},
+		})
+	}
+
+	// One background bash is still running -> group header should say "Running 2 commands".
+	box.SetBashStates(map[string]BashWidgetStatus{
+		"call-g1": {JobID: "bash-1", State: "succeeded", Background: true},
+		"call-g2": {JobID: "bash-2", State: "running", Background: true},
+	})
+	runningView := ansi.Strip(box.View())
+	if !strings.Contains(runningView, "Running 2 commands") {
+		t.Fatalf("expected grouped header 'Running 2 commands', got:\n%s", runningView)
+	}
+
+	// Background bash fails -> group header should say "Ran 2 commands (1 failed)".
+	exitCode := 2
+	box.SetBashStates(map[string]BashWidgetStatus{
+		"call-g1": {JobID: "bash-1", State: "succeeded", Background: true},
+		"call-g2": {JobID: "bash-2", State: "failed", Background: true, ExitCode: &exitCode},
+	})
+	failedView := ansi.Strip(box.View())
+	if !strings.Contains(failedView, "Ran 2 commands (1 failed)") {
+		t.Fatalf("expected grouped header 'Ran 2 commands (1 failed)', got:\n%s", failedView)
+	}
+}

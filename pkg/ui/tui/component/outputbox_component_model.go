@@ -277,7 +277,7 @@ func (m *OutputBoxCompModel) orderedRenderIDs() []string {
 	for _, block := range blocks {
 		if block.Group != nil {
 			ids = append(ids, block.Group.ID)
-			if toolGroupIsExpanded(*block.Group, m.ExpandedItems) {
+			if toolGroupIsExpandedWithBash(*block.Group, m.ExpandedItems, m.BashStates) {
 				for _, child := range block.Group.Items {
 					ids = append(ids, string(child.ID))
 				}
@@ -295,7 +295,7 @@ func (m *OutputBoxCompModel) selectableItemIDs() []string {
 	for _, block := range blocks {
 		if block.Group != nil {
 			selectable = append(selectable, block.Group.ID)
-			if toolGroupIsExpanded(*block.Group, m.ExpandedItems) {
+			if toolGroupIsExpandedWithBash(*block.Group, m.ExpandedItems, m.BashStates) {
 				for _, child := range block.Group.Items {
 					selectable = append(selectable, string(child.ID))
 				}
@@ -424,7 +424,7 @@ func (m *OutputBoxCompModel) toggleSelectedItem() tea.Cmd {
 	}
 	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
 		if block.Group != nil && block.Group.ID == m.SelectedItemID {
-			m.ExpandedItems[block.Group.ID] = !toolGroupIsExpanded(*block.Group, m.ExpandedItems)
+			m.ExpandedItems[block.Group.ID] = !toolGroupIsExpandedWithBash(*block.Group, m.ExpandedItems, m.BashStates)
 			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 			m.ensureSelectedItemVisible()
 			return nil

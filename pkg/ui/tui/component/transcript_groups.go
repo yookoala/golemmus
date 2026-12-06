@@ -146,15 +146,26 @@ func toolGroupState(items []transcript.Item) transcript.State {
 	return toolGroupStateWithBash(items, nil)
 }
 
-func toolGroupFailureCount(items []transcript.Item) int {
+func toolGroupFailureCountWithBash(items []transcript.Item, bashStates map[string]BashWidgetStatus) int {
 	count := 0
 	for _, item := range items {
+		if st := effectiveBashStatus(item, bashStates); st != nil {
+			switch st.State {
+			case "failed", "terminated", "canceled", "incomplete":
+				count++
+			}
+			continue
+		}
 		switch item.State {
 		case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
 			count++
 		}
 	}
 	return count
+}
+
+func toolGroupFailureCount(items []transcript.Item) int {
+	return toolGroupFailureCountWithBash(items, nil)
 }
 
 func toolGroupEdgeColor(state transcript.State) string {
@@ -168,13 +179,17 @@ func toolGroupEdgeColor(state transcript.State) string {
 	}
 }
 
-func toolGroupIsExpanded(group toolGroupBlock, expandedItems map[string]bool) bool {
+func toolGroupIsExpandedWithBash(group toolGroupBlock, expandedItems map[string]bool, bashStates map[string]BashWidgetStatus) bool {
 	if expandedItems != nil {
 		if expanded, hasOverride := expandedItems[group.ID]; hasOverride {
 			return expanded
 		}
 	}
-	return toolGroupFailureCount(group.Items) > 0
+	return toolGroupFailureCountWithBash(group.Items, bashStates) > 0
+}
+
+func toolGroupIsExpanded(group toolGroupBlock, expandedItems map[string]bool) bool {
+	return toolGroupIsExpandedWithBash(group, expandedItems, nil)
 }
 
 func extractToolTarget(arguments string) string {
@@ -235,9 +250,13 @@ func pluralize(count int, singular, plural string) string {
 }
 
 func toolGroupSummary(group toolGroupBlock, runner string, expanded bool) string {
-	state := toolGroupState(group.Items)
+	return toolGroupSummaryWithBash(group, runner, expanded, nil)
+}
+
+func toolGroupSummaryWithBash(group toolGroupBlock, runner string, expanded bool, bashStates map[string]BashWidgetStatus) string {
+	state := toolGroupStateWithBash(group.Items, bashStates)
 	running := state == transcript.StateRunning
-	failCount := toolGroupFailureCount(group.Items)
+	failCount := toolGroupFailureCountWithBash(group.Items, bashStates)
 	targets := collectGroupTargets(group.Items)
 
 	var text string
@@ -409,7 +428,7 @@ func renderEdgedBlockLines(text string, width int, edgeColor, edgeGlyph string) 
 }
 
 func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID string, expandedItems map[string]bool, cache *transcriptRenderCache, runner string, bashStates map[string]BashWidgetStatus) transcriptGroupRenderCacheEntry {
-	expanded := toolGroupIsExpanded(group, expandedItems)
+	expanded := toolGroupIsExpandedWithBash(group, expandedItems, bashStates)
 	key := toolGroupCacheKey(group, width, selectedItemID, expanded, expandedItems, runner, bashStates)
 	if cache != nil && cache.groups != nil {
 		if entry, ok := cache.groups[group.ID]; ok && entry.key == key {
@@ -423,7 +442,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 	if selectedItemID == group.ID {
 		headerEdgeColor, headerEdgeGlyph = inputAccentFocused, "▌"
 	}
-	headerLines := renderEdgedBlockLines(toolGroupSummary(group, runner, expanded), width, headerEdgeColor, headerEdgeGlyph)
+	headerLines := renderEdgedBlockLines(toolGroupSummaryWithBash(group, runner, expanded, bashStates), width, headerEdgeColor, headerEdgeGlyph)
 
 	allLines := make([]string, 0, len(headerLines)+len(group.Items))
 	allLines = append(allLines, headerLines...)
