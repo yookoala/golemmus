@@ -154,13 +154,19 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if key.String() == "ctrl+n" && m.CycleTab(1) {
+				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
+				m.OutputBox.FocusLastRow()
 				return m, nil
 			}
 			if key.String() == "ctrl+b" && m.CycleTab(-1) {
+				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
+				m.OutputBox.FocusLastRow()
 				return m, nil
 			}
 		}
