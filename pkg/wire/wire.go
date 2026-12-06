@@ -38,6 +38,8 @@ const (
 	MethodSessionsDetach          = "sessions_detach"
 	MethodSessionsDelete          = "sessions_delete"
 	MethodSessionsRename          = "sessions_rename"
+	MethodSessionsExport          = "sessions_export"
+	MethodSessionsImport          = "sessions_import"
 	MethodExecutorsList           = "executors_list"
 	MethodExecutorsConnect        = "executors_connect"
 	MethodExecutorsCreate         = "executors_create"
@@ -802,4 +804,47 @@ type SessionsRenameParams struct {
 // SessionsRenameResult carries the persisted title after a session rename.
 type SessionsRenameResult struct {
 	Title string `json:"title"`
+}
+
+// SessionsExportParams selects one or more conversation sessions for export as
+// a .tar.gz archive.
+type SessionsExportParams struct {
+	SessionIDs         []string `json:"session_ids,omitempty"`
+	Latest             bool     `json:"latest,omitempty"`
+	Directory          string   `json:"directory,omitempty"`
+	All                bool     `json:"all,omitempty"`
+	IncludeCheckpoints bool     `json:"include_checkpoints"`
+	Raw                bool     `json:"raw,omitempty"`
+}
+
+// SessionsExportResult carries the .tar.gz archive bytes and export summary.
+type SessionsExportResult struct {
+	Archive  []byte   `json:"archive"`
+	Count    int      `json:"count"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// SessionsImportParams imports one or more conversation sessions from a .tar.gz
+// or .tar archive into the hub's database.
+type SessionsImportParams struct {
+	Archive        []byte `json:"archive"`
+	Directory      string `json:"directory,omitempty"`
+	ConflictPolicy string `json:"conflict_policy,omitempty"`
+	DryRun         bool   `json:"dry_run,omitempty"`
+}
+
+// ImportedSessionRecord reports the outcome for one imported session.
+type ImportedSessionRecord struct {
+	OriginalID string `json:"original_id"`
+	FinalID    string `json:"final_id"`
+	Directory  string `json:"directory"`
+	Title      string `json:"title,omitempty"`
+	Preview    string `json:"preview"`
+	Outcome    string `json:"outcome"`
+}
+
+// SessionsImportResult reports the outcomes of a sessions_import RPC.
+type SessionsImportResult struct {
+	Sessions []ImportedSessionRecord `json:"sessions"`
+	DryRun   bool                    `json:"dry_run,omitempty"`
 }
