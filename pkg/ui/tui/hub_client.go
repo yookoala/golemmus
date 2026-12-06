@@ -41,8 +41,10 @@ type HubClient interface {
 	SandboxStart(params wire.SandboxStartParams) (wire.SandboxStartResult, error)
 	SandboxCancel() error
 
-	// Subagent inspection
+	// Subagent inspection and control
 	SubagentsState(sessionID string) (wire.SubagentsStateResult, error)
+	TerminateSubagent(subagentID, reason string) error
+	BackgroundSubagent(subagentID string) (bool, error)
 
 	// Bash job monitoring and control
 	BashJobsState(sessionID string) (wire.BashJobsStateResult, error)

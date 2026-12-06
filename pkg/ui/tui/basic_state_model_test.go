@@ -3796,6 +3796,14 @@ func (c *browserFlowTestClient) BashJobTerminate(string, string) error {
 	return nil
 }
 
+func (c *browserFlowTestClient) TerminateSubagent(string, string) error {
+	return nil
+}
+
+func (c *browserFlowTestClient) BackgroundSubagent(string) (bool, error) {
+	return false, nil
+}
+
 func (c *browserFlowTestClient) BackgroundBash() bool {
 	return false
 }

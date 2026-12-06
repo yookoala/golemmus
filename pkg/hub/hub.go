@@ -395,6 +395,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSubagentsState(c, request)
 	case wire.MethodSubagentInspect:
 		result, response.Error = h.handleSubagentInspect(c, request)
+	case wire.MethodTerminateSubagent:
+		result, response.Error = h.handleTerminateSubagent(c, request)
+	case wire.MethodBackgroundSubagent:
+		result, response.Error = h.handleBackgroundSubagent(c, request)
 	case wire.MethodBashJobsState:
 		result, response.Error = h.handleBashJobsState(c, request)
 	case wire.MethodBashJobInspect:
@@ -581,6 +585,7 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 func requiresSessionController(method string) bool {
 	switch method {
 	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
+		wire.MethodTerminateSubagent, wire.MethodBackgroundSubagent,
 		wire.MethodBashJobTerminate, wire.MethodBackgroundBash,
 		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute,
 		wire.MethodSessionsRename:

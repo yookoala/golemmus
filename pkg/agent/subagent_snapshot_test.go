@@ -235,3 +235,100 @@ func TestSubagentSetupCapture(t *testing.T) {
 		t.Fatalf("snapshot entry setup mismatch: %+v", found)
 	}
 }
+
+func TestSubagentTargetedBackgroundAndTerminate(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-request.Context().Done():
+			return
+		}
+		writeTestCompletion(writer, map[string]any{"content": "done"}, "stop")
+	}))
+	defer server.Close()
+	defer close(release)
+	parent := snapshotTestParent(t, server.URL)
+
+	events, unsubscribe := parent.Subscribe()
+	defer unsubscribe()
+
+	spawnDone := make(chan any, 1)
+	spawnErr := make(chan error, 1)
+	go func() {
+		raw, err := parent.subagents.Spawn(context.Background(), SpawnSubagentParams{
+			Prompt: "long foreground task", Model: "test/model", Background: false,
+		})
+		if err != nil {
+			spawnErr <- err
+			return
+		}
+		spawnDone <- raw
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subagent HTTP call")
+	}
+
+	var childID string
+	deadline := time.After(2 * time.Second)
+	for childID == "" {
+		if snap := parent.SubagentSnapshot(); len(snap) > 0 {
+			childID = snap[0].ID
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for subagent snapshot entry")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	if !parent.BackgroundSubagent(childID) {
+		t.Fatalf("BackgroundSubagent(%q) = false, want true", childID)
+	}
+	if parent.BackgroundSubagent(childID) {
+		t.Fatalf("second BackgroundSubagent(%q) = true, want false", childID)
+	}
+
+	select {
+	case err := <-spawnErr:
+		t.Fatalf("foreground Spawn returned error after backgrounding: %v", err)
+	case raw := <-spawnDone:
+		resp, ok := raw.(SpawnSubagentResponse)
+		if !ok || !resp.Background || resp.SubagentID != childID {
+			t.Fatalf("Spawn after background = %#v, want SpawnSubagentResponse{SubagentID:%q, Background:true}", raw, childID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for foreground Spawn to return after BackgroundSubagent")
+	}
+
+	// Verify a SubagentEvent with Background: true was emitted.
+	sawBgEvent := false
+	evDeadline := time.After(2 * time.Second)
+	for !sawBgEvent {
+		select {
+		case ev := <-events:
+			if ev != nil && ev.Kind == EventKindSubagent && ev.Subagent != nil && ev.Subagent.SubagentID == childID && ev.Subagent.Background {
+				sawBgEvent = true
+			}
+		case <-evDeadline:
+			t.Fatal("timed out waiting for SubagentEvent with Background=true")
+		}
+	}
+
+	res, err := parent.TerminateSubagent(childID, "stopped by user")
+	if err != nil {
+		t.Fatalf("TerminateSubagent: %v", err)
+	}
+	if res.SubagentID != childID || res.FailureCode != "canceled" || res.Error != "stopped by user" {
+		t.Fatalf("TerminateSubagent result = %+v", res)
+	}
+}

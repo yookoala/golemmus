@@ -922,6 +922,37 @@ func (m *SubagentManager) HasActiveSubagents() bool {
 	return false
 }
 
+// Background detaches a single active foreground subagent (owned by this
+// manager or any nested manager) so its waiting spawn_subagent call returns
+// immediately while the child continues running in the background.
+func (m *SubagentManager) Background(subagentID string) bool {
+	if m == nil || strings.TrimSpace(subagentID) == "" {
+		return false
+	}
+	record := m.findSubagent(subagentID)
+	if record == nil {
+		return false
+	}
+	owner := record.manager
+	if owner == nil {
+		owner = m
+	}
+	owner.mu.Lock()
+	if (record.status != SubagentStatusRunning && record.status != SubagentStatusWaitingForSubagent) || record.background {
+		owner.mu.Unlock()
+		return false
+	}
+	record.background = true
+	status := record.status
+	if record.backgrounded != nil {
+		close(record.backgrounded)
+	}
+	owner.notifyChangedLocked()
+	owner.mu.Unlock()
+	owner.emit(record, status, nil)
+	return true
+}
+
 // BackgroundActive detaches every active foreground child, including active
 // descendants, so their waiting spawn_subagent calls can return immediately.
 func (m *SubagentManager) BackgroundActive() bool {
