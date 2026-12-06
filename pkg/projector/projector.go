@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -352,6 +353,9 @@ func (p *Projector) apply(event *agent.Event) error {
 	}
 
 	if event.ToolCall != nil {
+		if event.ToolCall.State == agent.ToolCallStateStarted {
+			p.finishOpenReasoning(turnID, generationID, eventTimestamp(event))
+		}
 		if err := p.applyToolEvent(turnID, generationID, event.ToolCall); err != nil {
 			return err
 		}
@@ -681,11 +685,14 @@ func (p *Projector) applyVisibleEvent(turnID, generationID string, event *agent.
 			return err
 		}
 		group := runGroup{turnID: turnID, generationID: generationID}
+		if kind == transcript.KindAssistantText {
+			p.finishOpenReasoning(turnID, generationID, eventTimestamp(event))
+		}
 		run := runKey{group: group, kind: kind}
 		itemID, exists := p.textRuns[run]
 		if !exists || p.lastRunKind[group] != kind {
 			itemID = transcript.ItemID(p.newID("text"))
-			if err := p.transcript.StartTextRun(itemID, transcript.TurnID(turnID), transcript.GenerationID(generationID), kind); err != nil {
+			if err := p.transcript.StartTextRunAt(itemID, transcript.TurnID(turnID), transcript.GenerationID(generationID), kind, eventTimestamp(event)); err != nil {
 				return err
 			}
 			p.textRuns[run] = itemID
@@ -715,6 +722,23 @@ func (p *Projector) applyVisibleEvent(turnID, generationID string, event *agent.
 
 func isStreamingEvent(event *agent.Event) bool {
 	return event.Phase == agent.TurnPhaseStreamingText || event.Phase == agent.TurnPhaseStreamingReasoning || event.Type == agent.EventTypeReasoning
+}
+
+func eventTimestamp(event *agent.Event) time.Time {
+	if event != nil && !event.OccurredAt.IsZero() {
+		return event.OccurredAt
+	}
+	return time.Now()
+}
+
+func (p *Projector) finishOpenReasoning(turnID, generationID string, at time.Time) {
+	group := runGroup{turnID: turnID, generationID: generationID}
+	if p.lastRunKind[group] != transcript.KindReasoning {
+		return
+	}
+	if itemID, ok := p.textRuns[runKey{group: group, kind: transcript.KindReasoning}]; ok {
+		_ = p.transcript.FinishReasoningAt(itemID, at)
+	}
 }
 
 func (p *Projector) startGeneration(turnID, generationID string) error {
