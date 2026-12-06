@@ -974,7 +974,7 @@ func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			model := NewBasicStateModel()
 			if test.tabs {
-				model.Subagents = []*SubagentTabState{{ID: "subagent"}}
+				model.Subagents = []*SubagentTabState{{ID: "subagent", Status: agent.SubagentStatusRunning}}
 			}
 			model.InputBox.SetValue(strings.TrimSuffix(strings.Repeat("x\n", test.draftLines), "\n"))
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: test.height})
@@ -1330,7 +1330,8 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 		t.Fatalf("status bar click did not open background drawer")
 	}
 	drawerTop := model.ViewHeight - model.backgroundBarHeight()
-	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: drawerTop, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	// Row 0 of drawer is the tab header; row 1 is the first subagent entry.
+	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: drawerTop + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if model.ActiveTabID != child.ID || model.OutputBox.Conversation != child.Conversation {
 		t.Fatalf("drawer row click did not select subagent: active=%q", model.ActiveTabID)
@@ -4626,22 +4627,40 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 	m = updated.(BasicStateModel)
 
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "2 subagents (1 running) · 1 bash (1 running)") || !strings.Contains(view, "[↓ browse]") {
-		t.Fatalf("background status line missing expected counts:\n%s", view)
+	if !strings.Contains(view, "1 subagent running · 1 bash running") || !strings.Contains(view, "[↓ browse]") {
+		t.Fatalf("background status line missing expected active-only counts:\n%s", view)
 	}
-	if strings.Contains(view, "[#1 researcher") {
-		t.Fatalf("old top tab bar should not be rendered:\n%s", view)
+	if strings.Contains(view, "2 subagents") || strings.Contains(view, "[#1 researcher") {
+		t.Fatalf("status line should show only running counts and no top tab bar:\n%s", view)
 	}
 
-	// Pressing Down from empty input box opens the drawer.
+	// Pressing Down from empty input box opens the drawer on Subagents tab (active-only by default).
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = updated.(BasicStateModel)
-	if !m.BackgroundDrawerOpen || m.Focus != FocusBackgroundDrawer || m.BackgroundDrawerIndex != 0 {
-		t.Fatalf("Down from empty input did not open drawer: open=%t focus=%v idx=%d", m.BackgroundDrawerOpen, m.Focus, m.BackgroundDrawerIndex)
+	if !m.BackgroundDrawerOpen || m.Focus != FocusBackgroundDrawer || m.BackgroundDrawerIndex != 0 || m.BackgroundDrawerTab != bgDrawerTabSubagents || m.BackgroundDrawerShowEnded {
+		t.Fatalf("Down from empty input did not open drawer on Subagents tab: open=%t focus=%v idx=%d tab=%v showEnded=%t",
+			m.BackgroundDrawerOpen, m.Focus, m.BackgroundDrawerIndex, m.BackgroundDrawerTab, m.BackgroundDrawerShowEnded)
 	}
 	drawerView := ansi.Strip(m.View())
-	if !strings.Contains(drawerView, "[agent]") || !strings.Contains(drawerView, "researcher") || !strings.Contains(drawerView, "[bash]") || !strings.Contains(drawerView, "Long build") {
-		t.Fatalf("drawer view missing items:\n%s", drawerView)
+	if !strings.Contains(drawerView, "[Subagents (1)]") || !strings.Contains(drawerView, "Bash (1)") || !strings.Contains(drawerView, "researcher") || strings.Contains(drawerView, "reviewer") {
+		t.Fatalf("Subagents tab active-only drawer view mismatch:\n%s", drawerView)
+	}
+
+	// Ctrl+A appends ended subagents BELOW active ones without hiding active ones.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
+	m = updated.(BasicStateModel)
+	if !m.BackgroundDrawerShowEnded {
+		t.Fatal("Ctrl+A did not enable BackgroundDrawerShowEnded")
+	}
+	items := m.backgroundDrawerItems()
+	if len(items) != 2 || items[0].SubagentID != "sub-1" || items[1].SubagentID != "sub-2" {
+		t.Fatalf("Ctrl+A items = %+v, want active sub-1 first then ended sub-2 below", items)
+	}
+	// Ctrl+A again hides ended items.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerShowEnded || len(m.backgroundDrawerItems()) != 1 {
+		t.Fatalf("second Ctrl+A did not hide ended items: showEnded=%t len=%d", m.BackgroundDrawerShowEnded, len(m.backgroundDrawerItems()))
 	}
 
 	// Up from index 0 closes drawer and returns focus to InputBox.
@@ -4700,18 +4719,19 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 		t.Fatal("Down while slash palette open hijacked into background drawer")
 	}
 
-	// Navigate in drawer: Down -> Down (bash job) -> Enter opens BashModal.
+	// Open drawer, switch to Bash tab with Right arrow, press Enter to open BashModal.
 	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue("")
 	m.resize(m.ViewWidth, m.ViewHeight)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // open drawer (idx 0 = sub-1)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // open drawer (Subagents tab)
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // idx 1 = sub-2
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight}) // switch to Bash tab
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // idx 2 = bash-1
-	m = updated.(BasicStateModel)
-	if m.BackgroundDrawerIndex != 2 {
-		t.Fatalf("drawer index = %d, want 2", m.BackgroundDrawerIndex)
+	if m.BackgroundDrawerTab != bgDrawerTabBash {
+		t.Fatalf("Right arrow did not switch to Bash tab: tab=%v", m.BackgroundDrawerTab)
+	}
+	if bashView := ansi.Strip(m.View()); !strings.Contains(bashView, "[Bash (1)]") || !strings.Contains(bashView, "Long build") {
+		t.Fatalf("Bash tab view mismatch:\n%s", bashView)
 	}
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(BasicStateModel)
@@ -4729,8 +4749,10 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 		t.Fatal("Esc did not close BashModal")
 	}
 
-	// Reopen drawer and press 'd' on finished subagent (idx 1 = sub-2) to dismiss it.
+	// Reopen drawer, press Ctrl+A to show ended, select finished subagent (idx 1 = sub-2), press 'd' to dismiss it.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
 	m = updated.(BasicStateModel)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = updated.(BasicStateModel)
@@ -4741,12 +4763,74 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 	}
 
 	// Open subagent view with Enter on index 0 (sub-1).
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp}) // back to idx 0
-	m = updated.(BasicStateModel)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(BasicStateModel)
 	if m.ActiveTabID != "sub-1" || m.Focus != FocusOutputBox || !m.OutputBox.Focused {
 		t.Fatalf("Enter on subagent did not open inputless subagent view: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	}
+}
+
+func TestBackgroundDrawerZeroRunningHiddenStatusLineAndCtrlAEnded(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// Only ended subagent and ended background bash exist (0 running).
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-done",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-done", Name: "researcher", Status: agent.SubagentStatusSucceeded, Background: true,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindBash,
+		Bash: &agent.BashEvent{
+			JobID: "bash-done", CallID: "call-bash-done", Command: "echo ok",
+			Description: "Finished build", State: "succeeded", Background: true,
+			StartedAt: time.Now(),
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Collapsed status line must be hidden when 0 are running.
+	if m.backgroundBarHeight() != 0 || m.backgroundStatusBarView(80) != "" {
+		t.Fatalf("expected hidden status line when 0 running: height=%d view=%q", m.backgroundBarHeight(), m.backgroundStatusBarView(80))
+	}
+
+	// Pressing Down still opens the drawer showing empty-state + Ctrl+A hint.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	if !m.BackgroundDrawerOpen || m.Focus != FocusBackgroundDrawer {
+		t.Fatalf("Down with 0 running did not open drawer: open=%t focus=%v", m.BackgroundDrawerOpen, m.Focus)
+	}
+	emptyView := ansi.Strip(m.View())
+	if !strings.Contains(emptyView, "No active subagents — press Ctrl+A to show ended (1)") {
+		t.Fatalf("expected empty-state Ctrl+A hint:\n%s", emptyView)
+	}
+
+	// Up from empty active list closes drawer and returns focus to InputBox.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerOpen || m.Focus != FocusInputBox {
+		t.Fatalf("Up from empty active list did not return to InputBox: open=%t focus=%v", m.BackgroundDrawerOpen, m.Focus)
+	}
+
+	// Reopen, press Ctrl+A to reveal ended subagent, switch to Bash tab with Left to see ended bash.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
+	m = updated.(BasicStateModel)
+	if items := m.backgroundDrawerItems(); len(items) != 1 || items[0].SubagentID != "sub-done" {
+		t.Fatalf("Ctrl+A on Subagents tab items = %+v, want sub-done", items)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerTab != bgDrawerTabBash {
+		t.Fatalf("Left did not switch to Bash tab: tab=%v", m.BackgroundDrawerTab)
+	}
+	if items := m.backgroundDrawerItems(); len(items) != 1 || items[0].JobID != "bash-done" {
+		t.Fatalf("Bash tab with Ctrl+A items = %+v, want bash-done", items)
 	}
 }
 
@@ -4988,6 +5072,8 @@ func TestCompleteBrowserAttachResetsDrawerAndSubagentTransientState(t *testing.T
 
 	m.BackgroundDrawerOpen = true
 	m.BackgroundDrawerIndex = 2
+	m.BackgroundDrawerTab = bgDrawerTabBash
+	m.BackgroundDrawerShowEnded = true
 	m.SubagentStopConfirmID = "sub-old"
 	m.SubagentStopConfirmUntil = time.Now().Add(time.Minute)
 	m.OutputBox.Focused = true
@@ -4998,9 +5084,9 @@ func TestCompleteBrowserAttachResetsDrawerAndSubagentTransientState(t *testing.T
 		Attach: wire.SessionsAttachResult{SessionID: "sess-new", Role: "controller"},
 		Window: wire.Window{},
 	})
-	if m.BackgroundDrawerOpen || m.BackgroundDrawerIndex != 0 || m.SubagentStopConfirmID != "" || !m.SubagentStopConfirmUntil.IsZero() || m.OutputBox.Focused || m.Focus != FocusInputBox {
-		t.Fatalf("session switch leaked transient state: open=%t idx=%d confirmID=%q confirmUntil=%v outFocused=%t focus=%v",
-			m.BackgroundDrawerOpen, m.BackgroundDrawerIndex, m.SubagentStopConfirmID, m.SubagentStopConfirmUntil, m.OutputBox.Focused, m.Focus)
+	if m.BackgroundDrawerOpen || m.BackgroundDrawerIndex != 0 || m.BackgroundDrawerTab != bgDrawerTabSubagents || m.BackgroundDrawerShowEnded || m.SubagentStopConfirmID != "" || !m.SubagentStopConfirmUntil.IsZero() || m.OutputBox.Focused || m.Focus != FocusInputBox {
+		t.Fatalf("session switch leaked transient state: open=%t idx=%d tab=%v showEnded=%t confirmID=%q confirmUntil=%v outFocused=%t focus=%v",
+			m.BackgroundDrawerOpen, m.BackgroundDrawerIndex, m.BackgroundDrawerTab, m.BackgroundDrawerShowEnded, m.SubagentStopConfirmID, m.SubagentStopConfirmUntil, m.OutputBox.Focused, m.Focus)
 	}
 }
 
