@@ -150,12 +150,12 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"question", "Thought (", "thinking carefully", "answer", `✅  Read file "a.txt"`} {
+	for _, expected := range []string{"question", "● Thought (", "thinking carefully", "answer", `● Read file "a.txt"`} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
 	}
-	if !strings.Contains(visible, "Thought (<1s, ~5 tokens)\n  \n  thinking carefully") {
+	if !strings.Contains(visible, "● Thought (<1s, ~5 tokens)\n  \n  thinking carefully") {
 		t.Fatalf("reasoning blank bar line + body missing: %q", visible)
 	}
 	if strings.Contains(visible, "file contents") || strings.Contains(visible, `{"path":"a.txt"}`) {
@@ -270,45 +270,68 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	before := model.Transcript.Snapshot()
 	reasoningID := string(before.Items[1].ID)
 
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if model.SelectedItemID != reasoningID {
-		t.Fatalf("first selection = %q, want reasoning item %q", model.SelectedItemID, reasoningID)
+	model.FocusItem(reasoningID)
+	if model.FocusedItemID() != reasoningID {
+		t.Fatalf("first focus = %q, want reasoning item %q", model.FocusedItemID(), reasoningID)
 	}
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Thought (") || !strings.Contains(visible, "private reasoning") {
-		t.Fatalf("selected reasoning label/content rows are missing: %q", visible)
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Thought (") || !strings.Contains(visible, "private reasoning") {
+		t.Fatalf("focused reasoning label/content rows are missing: %q", visible)
 	}
 	if strings.Contains(ansi.Strip(model.Content), "* ") {
-		t.Fatalf("selected reasoning retained the old prefix: %q", ansi.Strip(model.Content))
+		t.Fatalf("focused reasoning retained the old prefix: %q", ansi.Strip(model.Content))
 	}
+	// Enter on already-expanded reasoning collapses it to 1 line.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if collapsed := ansi.Strip(model.Content); !strings.Contains(collapsed, "Thought (") || strings.Contains(collapsed, "private reasoning") || strings.Contains(collapsed, "[collapsed]") {
+	if collapsed := ansi.Strip(model.Content); !strings.Contains(collapsed, "● Thought (") || strings.Contains(collapsed, "private reasoning") || strings.Contains(collapsed, "[collapsed]") {
 		t.Fatalf("reasoning did not collapse to single title line: %q", collapsed)
 	}
+	// Moving down from 1-line collapsed reasoning moves directly to the collapsed tool (0 blank gap rows).
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	toolID := string(before.Items[2].ID)
-	if model.SelectedItemID != toolID {
-		t.Fatalf("second selection = %q, want tool item %q", model.SelectedItemID, toolID)
+	if model.FocusedItemID() != toolID {
+		t.Fatalf("second focus = %q, want tool item %q", model.FocusedItemID(), toolID)
 	}
 	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
 		t.Fatalf("tool details should be collapsed initially: %q", model.Content)
 	}
+	// Enter on collapsed tool expands AND selects it.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.SelectedItemID != toolID {
+		t.Fatalf("Enter on collapsed tool did not select %q: got %q", toolID, model.SelectedItemID)
+	}
 	visible := ansi.Strip(model.Content)
 	if !strings.Contains(visible, `{"path":"a.txt"}`) || !strings.Contains(visible, "file contents") {
 		t.Fatalf("expanded tool details missing: %q", visible)
 	}
+	// Esc deselects without collapsing.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.SelectedItemID != "" {
+		t.Fatalf("Esc did not clear selection: got %q", model.SelectedItemID)
+	}
+	if !strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("Esc should not collapse expanded tool")
+	}
+	// Enter on already-expanded tool collapses & unselects it.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
 		t.Fatalf("second Enter did not collapse tool details: %q", model.Content)
 	}
+	// '/' expands without selecting, and '/' again collapses.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if model.SelectedItemID != "" || !strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("'/' should expand without selecting: selected=%q", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("second '/' should collapse tool details")
+	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if model.SelectedItemID != toolID {
-		t.Fatalf("selection moved past last inspectable item: %q", model.SelectedItemID)
+	if model.FocusedItemID() != toolID {
+		t.Fatalf("focus moved past last row: %q", model.FocusedItemID())
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
-	if model.SelectedItemID != reasoningID {
-		t.Fatalf("selection moved before first inspectable item: %q", model.SelectedItemID)
+	if model.FocusedItemID() != reasoningID {
+		t.Fatalf("focus did not return to reasoning item: %q", model.FocusedItemID())
 	}
 	if got := model.Transcript.Snapshot(); !reflect.DeepEqual(got, before) {
 		t.Fatal("selection/expansion mutated transcript data")
@@ -321,7 +344,7 @@ func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
 	model.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long prompt ", 8), "", "")
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	model.MoveSelection(1)
 	selectedID := model.SelectedItemID
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: strings.Repeat("answer ", 20)})
 	model.SetSize(8, 5)
@@ -443,13 +466,13 @@ func TestOutputBoxSeparatesAndHighlightsFailures(t *testing.T) {
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Phase: agent.TurnPhaseFailed, Content: "truncated response"})
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "read_file (call_a): missing filename"})
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeError, Content: "requesting correction 1/2"})
-	for _, expected := range []string{"\x1b[31m✗  truncated response", "\x1b[31m✗  read_file (call_a): missing filename", "\x1b[31m✗  requesting correction 1/2"} {
+	for _, expected := range []string{"● \x1b[31mtruncated response", "● \x1b[31mread_file (call_a): missing filename", "● \x1b[31mrequesting correction 1/2"} {
 		if !strings.Contains(model.Content, expected) {
 			t.Errorf("missing visible failure %q: %q", expected, model.Content)
 		}
 	}
-	if strings.Count(model.Content, "\n\n") < 3 {
-		t.Errorf("expected failures to be separated into distinct blocks: %q", model.Content)
+	if strings.Count(model.Content, "\n") < 4 {
+		t.Errorf("expected failures to be rendered on separate lines: %q", model.Content)
 	}
 }
 
@@ -675,23 +698,23 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 	}
 
 	// Running 2-call explore group is collapsed by default and animates spinner.
-	initialFrame := ansi.Strip(model.toolSpinner.View())
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, initialFrame+"  Exploring 2 files (a.go, b.go)... ▸") {
+	initialFrame := strings.TrimSpace(ansi.Strip(model.toolSpinner.View()))
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, initialFrame+" Exploring 2 files (a.go, b.go)...") {
 		t.Fatalf("expected collapsed running explore group, got:\n%s", visible)
 	}
 	model.AdvanceToolSpinner()
-	nextFrame := ansi.Strip(model.toolSpinner.View())
-	if nextFrame == initialFrame || !strings.Contains(ansi.Strip(model.Content), nextFrame+"  Exploring 2 files") {
+	nextFrame := strings.TrimSpace(ansi.Strip(model.toolSpinner.View()))
+	if nextFrame == initialFrame || !strings.Contains(ansi.Strip(model.Content), nextFrame+" Exploring 2 files") {
 		t.Fatalf("expected running tool group spinner to advance from %q to %q", initialFrame, nextFrame)
 	}
 
-	// Finish call c2 and select the group via keyboard 'j'.
+	// Finish call c2 and focus the group.
 	model.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "gen-1",
 		Type:     agent.EventTypeToolCallResponse,
 		ToolCall: &agent.ToolCallEvent{CallID: "c2", Name: "read", Arguments: `{"filename":"b.go"}`, Intent: `Read file "b.go"`, Result: "package b", State: agent.ToolCallStateSucceeded},
 	})
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	model.MoveSelection(1)
 	if !strings.HasPrefix(model.SelectedItemID, "group:") {
 		t.Fatalf("SelectedItemID = %q, want group:*", model.SelectedItemID)
 	}
@@ -699,7 +722,7 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 
 	// Press Enter to expand the group.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Explored 2 files (a.go, b.go) ▾") || !strings.Contains(visible, `Read file "a.go"`) {
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 2 files (a.go, b.go)") || !strings.Contains(visible, `Read file "a.go"`) {
 		t.Fatalf("group did not expand on Enter:\n%s", visible)
 	}
 
@@ -717,29 +740,25 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 	if model.SelectedItemID != groupID {
 		t.Fatalf("SelectedItemID changed after group grew: got %q, want %q", model.SelectedItemID, groupID)
 	}
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Explored 3 files (a.go, b.go, c.go) ▾") {
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 3 files (a.go, b.go, c.go)") {
 		t.Fatalf("grown group did not stay expanded with 3 files:\n%s", visible)
 	}
 
 	// Press 'j' to step into the first child tool, then Enter to expand its Arguments/Result.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if strings.HasPrefix(model.SelectedItemID, "group:") || model.SelectedItemID == "" {
-		t.Fatalf("expected 'j' to step into child tool, got %q", model.SelectedItemID)
+	if strings.HasPrefix(model.FocusedItemID(), "group:") || model.FocusedItemID() == "" {
+		t.Fatalf("expected 'j' to step into child tool, got %q", model.FocusedItemID())
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Arguments:") || !strings.Contains(visible, "package a") {
 		t.Fatalf("expected expanded child tool details:\n%s", visible)
 	}
 
-	// Mouse click on the group header selects it, and second click collapses it.
+	// Mouse click on the expanded group header collapses it.
 	headerRow := model.ItemRows[groupID].Start - model.Viewport.YOffset
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
-	if model.SelectedItemID != groupID {
-		t.Fatalf("mouse click did not select group header %q: got %q", groupID, model.SelectedItemID)
-	}
-	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Explored 3 files (a.go, b.go, c.go) ▸") || strings.Contains(visible, "package a") {
-		t.Fatalf("second mouse click did not collapse group:\n%s", visible)
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 3 files (a.go, b.go, c.go)") || strings.Contains(visible, "package a") {
+		t.Fatalf("mouse click did not collapse expanded group:\n%s", visible)
 	}
 
 	// Completing the turn makes AdvanceToolSpinner a no-op.
@@ -771,7 +790,7 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 
 	expanded := ansi.Strip(model.Content)
 	for _, want := range []string{
-		"▾ Subagent Setup",
+		"● Subagent Setup",
 		"researcher",
 		"Analyze subagent flow",
 		"gpt-5",
@@ -787,25 +806,25 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 		}
 	}
 
-	// Select the setup block and collapse with Enter.
+	// Focus the setup block and collapse with Enter.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if model.SelectedItemID != "subagent-setup" {
-		t.Fatalf("SelectedItemID = %q, want subagent-setup", model.SelectedItemID)
+	if model.FocusedItemID() != "subagent-setup" {
+		t.Fatalf("FocusedItemID = %q, want subagent-setup", model.FocusedItemID())
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	collapsed := ansi.Strip(model.Content)
-	if !strings.Contains(collapsed, "▸ Subagent Setup · researcher · gpt-5 (OpenAI) · 3 tools") {
+	if !strings.Contains(collapsed, "● Subagent Setup · researcher · gpt-5 (OpenAI) · 3 tools") {
 		t.Fatalf("collapsed setup header mismatch:\n%s", collapsed)
 	}
 	if strings.Contains(collapsed, "Find all subagent RPC handlers") {
 		t.Fatalf("collapsed setup should hide prompt:\n%s", collapsed)
 	}
 
-	// Toggle back open with Space.
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace})
+	// Toggle back open with '/'.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	reexpanded := ansi.Strip(model.Content)
-	if !strings.Contains(reexpanded, "▾ Subagent Setup") || !strings.Contains(reexpanded, "Find all subagent RPC handlers") {
-		t.Fatalf("Space did not re-expand setup block:\n%s", reexpanded)
+	if !strings.Contains(reexpanded, "● Subagent Setup") || !strings.Contains(reexpanded, "Find all subagent RPC handlers") {
+		t.Fatalf("'/' did not re-expand setup block:\n%s", reexpanded)
 	}
 }
 
@@ -842,21 +861,21 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 	rTableID := TableSubwidgetID("reason-1", 0)
 	aTableID := TableSubwidgetID("text-1", 0)
 
-	// 1. Keyboard navigation visits reason-1 -> reason-1 table -> text-1 table in document order.
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	// 1. MoveSelection visits reason-1 -> reason-1 table -> text-1 table in document order.
+	model.MoveSelection(1)
 	if model.SelectedItemID != "reason-1" {
 		t.Fatalf("step 1 SelectedItemID = %q, want reason-1", model.SelectedItemID)
 	}
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model.MoveSelection(1)
 	if model.SelectedItemID != rTableID {
 		t.Fatalf("step 2 SelectedItemID = %q, want %q", model.SelectedItemID, rTableID)
 	}
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model.MoveSelection(1)
 	if model.SelectedItemID != aTableID {
 		t.Fatalf("step 3 SelectedItemID = %q, want %q", model.SelectedItemID, aTableID)
 	}
 
-	// 2. Pressing Enter on selected assistant table emits OpenTableModalMsg.
+	// 2. Pressing Enter on focused assistant table emits OpenTableModalMsg.
 	var cmd tea.Cmd
 	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd == nil {
@@ -867,36 +886,26 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 		t.Fatalf("Enter emitted %#v, want OpenTableModalMsg{ItemID:text-1, TableIndex:0, Reasoning:false}", msg)
 	}
 
-	// 3. Clicking a row inside the reasoning table selects the table (narrowest span), not reason-1.
+	// 3. Clicking a row inside the reasoning table targets the table (narrowest span), not reason-1.
 	rTableSpan := model.ItemRows[rTableID]
 	model.Viewport.SetYOffset(0)
 	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
-	if cmd != nil {
-		t.Fatalf("first click should select without opening, got cmd %v", cmd)
-	}
 	if model.SelectedItemID != rTableID {
 		t.Fatalf("click on reasoning table selected %q, want %q", model.SelectedItemID, rTableID)
 	}
-
-	// Second click on the same table opens it with Reasoning=true.
-	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
 	if cmd == nil {
-		t.Fatal("second click on reasoning table should emit OpenTableModalMsg")
+		t.Fatal("click on reasoning table should emit OpenTableModalMsg")
 	}
 	rMsg, ok := cmd().(OpenTableModalMsg)
 	if !ok || rMsg.ItemID != "reason-1" || rMsg.TableIndex != 0 || !rMsg.Reasoning {
-		t.Fatalf("second click emitted %#v, want OpenTableModalMsg{ItemID:reason-1, TableIndex:0, Reasoning:true}", rMsg)
+		t.Fatalf("click emitted %#v, want OpenTableModalMsg{ItemID:reason-1, TableIndex:0, Reasoning:true}", rMsg)
 	}
 
-	// 4. Clicking prose row of reasoning (outside table) selects reason-1, second click collapses it and hides nested table.
+	// 4. Clicking expanded reasoning title row collapses it and hides nested table.
 	rSpan := model.ItemRows["reason-1"]
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
-	if model.SelectedItemID != "reason-1" {
-		t.Fatalf("click on reasoning prose selected %q, want reason-1", model.SelectedItemID)
-	}
-	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
-	// After collapsing reason-1, moving down should jump straight to aTableID (skipping hidden rTableID).
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	// After collapsing reason-1, MoveSelection(1) should jump straight to aTableID (skipping hidden rTableID).
+	model.MoveSelection(1)
 	if model.SelectedItemID != aTableID {
 		t.Fatalf("after collapsing reasoning, next selectable = %q, want %q", model.SelectedItemID, aTableID)
 	}

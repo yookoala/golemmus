@@ -72,7 +72,7 @@ func TestToolGroupSummaryFormattingAndDeduplication(t *testing.T) {
 		},
 	}
 	got := ansi.Strip(toolGroupSummary(editGroup, "⠋", false))
-	want := "✅  Edited 4 files (6 edits) (a.go, b.go, c.go, +1 more) ▸"
+	want := "● Edited 4 files (6 edits) (a.go, b.go, c.go, +1 more)"
 	if got != want {
 		t.Fatalf("edit summary = %q, want %q", got, want)
 	}
@@ -88,7 +88,7 @@ func TestToolGroupSummaryFormattingAndDeduplication(t *testing.T) {
 		},
 	}
 	gotExplore := ansi.Strip(toolGroupSummary(exploreGroup, "⠋", true))
-	wantExplore := "✅  Explored 2 files, 1 search (x.go, y.go) ▾"
+	wantExplore := "● Explored 2 files, 1 search (x.go, y.go)"
 	if gotExplore != wantExplore {
 		t.Fatalf("explore summary = %q, want %q", gotExplore, wantExplore)
 	}
@@ -103,7 +103,7 @@ func TestToolGroupSummaryFormattingAndDeduplication(t *testing.T) {
 		},
 	}
 	gotCmd := ansi.Strip(toolGroupSummary(cmdGroup, "⠙", false))
-	wantCmd := "⠙  Running 2 commands... ▸"
+	wantCmd := "⠙ Running 2 commands..."
 	if gotCmd != wantCmd {
 		t.Fatalf("running command summary = %q, want %q", gotCmd, wantCmd)
 	}
@@ -132,11 +132,18 @@ func TestRenderTranscriptWithToolGroupsCollapseExpandCacheAndFailure(t *testing.
 		t.Fatalf("render grouped transcript: %v", err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	if !strings.Contains(visible, "▎ ✅  Explored 2 files (a.go, b.go) ▸") {
+	if !strings.Contains(visible, "▎ ● Explored 2 files (a.go, b.go)") {
 		t.Fatalf("missing collapsed explore group: %q", visible)
 	}
-	if !strings.Contains(visible, "▎ ⠋  Running 2 commands... ▸") {
+	if !strings.Contains(visible, "▎ ⠋ Running 2 commands...") {
 		t.Fatalf("missing running command group: %q", visible)
+	}
+	if strings.Contains(visible, "▸") || strings.Contains(visible, "▾") {
+		t.Fatalf("tool groups should not render chevrons: %q", visible)
+	}
+	// Two consecutive collapsed tool groups must have 0 blank rows between them.
+	if strings.Contains(visible, "Explored 2 files (a.go, b.go)\n\n") {
+		t.Fatalf("expected 0 blank rows between consecutive collapsed groups, got: %q", visible)
 	}
 	if _, ok := rendered.ItemRows["group:r1"]; !ok {
 		t.Fatalf("missing ItemRows span for group:r1: %+v", rendered.ItemRows)
@@ -161,24 +168,26 @@ func TestRenderTranscriptWithToolGroupsCollapseExpandCacheAndFailure(t *testing.
 	if cache.groups["group:cmd1"].key == cmdKeyBefore {
 		t.Fatalf("running group cache key did not invalidate on spinner tick")
 	}
-	if !strings.Contains(ansi.Strip(rendered2.Content), "▎ ⠙  Running 2 commands... ▸") {
+	if !strings.Contains(ansi.Strip(rendered2.Content), "▎ ⠙ Running 2 commands...") {
 		t.Fatalf("running group did not advance spinner frame: %q", ansi.Strip(rendered2.Content))
 	}
 
-	// Expanding group:r1 exposes children in ItemRows, and expanding child r1 shows Arguments/Result.
+	// Expanding group:r1 exposes children in ItemRows, and focusing child r1 renders ▌ on its focused row.
 	renderedExp, err := renderTranscriptWithOptions(snapshot, 80, "r1", map[string]bool{"group:r1": true, "r1": true}, nil, &cache, transcriptRenderOptions{
 		runner:     "⠙",
 		groupTools: true,
+		focusedRow: 2,
+		showFocus:  true,
 	})
 	if err != nil {
 		t.Fatalf("render expanded group: %v", err)
 	}
 	expVisible := ansi.Strip(renderedExp.Content)
-	if !strings.Contains(expVisible, "▎ ✅  Explored 2 files (a.go, b.go) ▾") {
-		t.Fatalf("missing expanded chevron on group:r1: %q", expVisible)
+	if !strings.Contains(expVisible, "▎ ● Explored 2 files (a.go, b.go)") {
+		t.Fatalf("missing expanded header on group:r1: %q", expVisible)
 	}
-	if !strings.Contains(expVisible, `▌   ✅  Read file "a.go"`) || !strings.Contains(expVisible, "Arguments:") || !strings.Contains(expVisible, "package a") {
-		t.Fatalf("expanded child r1 missing selection edge or details:\n%s", expVisible)
+	if !strings.Contains(expVisible, `▌   ● Read file "a.go"`) || !strings.Contains(expVisible, "Arguments:") || !strings.Contains(expVisible, "package a") {
+		t.Fatalf("expanded child r1 missing focus edge or details:\n%s", expVisible)
 	}
 	if _, ok := renderedExp.ItemRows["r1"]; !ok {
 		t.Fatalf("expected child r1 in ItemRows when group expanded: %+v", renderedExp.ItemRows)
@@ -198,7 +207,7 @@ func TestRenderTranscriptWithToolGroupsCollapseExpandCacheAndFailure(t *testing.
 		t.Fatalf("render failed group: %v", err)
 	}
 	failVisible := ansi.Strip(renderedFail.Content)
-	if !strings.Contains(failVisible, "▎ ❌  Explored 2 files (1 failed) (a.go, b.go) ▾") || !strings.Contains(failVisible, "permission denied") {
+	if !strings.Contains(failVisible, "▎ ● Explored 2 files (1 failed) (a.go, b.go)") || !strings.Contains(failVisible, "permission denied") {
 		t.Fatalf("failed group did not auto-expand with failure details:\n%s", failVisible)
 	}
 	renderedFailCollapsed, err := renderTranscriptWithOptions(snapshot, 80, "", map[string]bool{"group:r1": false}, nil, &cache, transcriptRenderOptions{

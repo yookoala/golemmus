@@ -12,14 +12,42 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
+const (
+	widgetColorPrompt        = "#5EEAD4"
+	widgetColorThinking      = "#94A3B8"
+	widgetColorTool          = "#60A5FA"
+	widgetColorSubagentSetup = "#A78BFA"
+	widgetColorNotice        = "#64748B"
+	widgetColorAssistant     = "#5EEAD4"
+	widgetColorRewindTarget  = "#F59E0B"
+
+	statusColorSuccess = "#22C55E"
+	statusColorFailure = "#EF4444"
+	statusColorWarning = "#F59E0B"
+	statusColorNeutral = "#94A3B8"
+)
+
 type RowSpan struct {
 	Start int
 	End   int
 }
 
+// MouseHitRegion maps a clickable horizontal span on a rendered transcript row
+// to an inline widget action.
+type MouseHitRegion struct {
+	Row    int
+	StartX int
+	EndX   int // exclusive
+	ItemID string
+	Action string
+}
+
 type RenderedTranscript struct {
-	Content  string
-	ItemRows map[string]RowSpan
+	Content    string
+	ItemRows   map[string]RowSpan
+	RowOwners  []string
+	TitleRows  map[string]int
+	HitRegions []MouseHitRegion
 }
 
 type transcriptRenderCache struct {
@@ -29,9 +57,10 @@ type transcriptRenderCache struct {
 
 type transcriptGroupRenderCacheEntry struct {
 	key        string
-	wrapped    string
+	lines      []string
 	rowCount   int
 	headerRows int
+	isExpanded bool
 	childSpans []groupChildSpan
 }
 
@@ -71,11 +100,18 @@ type transcriptRenderCacheKey struct {
 }
 
 type transcriptRenderCacheEntry struct {
-	key        transcriptRenderCacheKey
-	wrapped    string
-	visible    bool
-	rowCount   int
-	tableSpans []MarkdownTableSpan
+	key             transcriptRenderCacheKey
+	lines           []string
+	visible         bool
+	rowCount        int
+	isExpanded      bool
+	isUserSurface   bool
+	userAccentWidth int
+	edgeColor       string
+	hasUnfocusedBar bool
+	useStreamSpin   bool
+	spinnerText     string
+	tableSpans      []MarkdownTableSpan
 }
 
 type transcriptRenderOptions struct {
@@ -86,6 +122,8 @@ type transcriptRenderOptions struct {
 	groupTools           bool
 	bashStates           map[string]BashWidgetStatus
 	now                  time.Time
+	focusedRow           int
+	showFocus            bool
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
@@ -119,8 +157,12 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 
 	var content strings.Builder
 	itemRows := make(map[string]RowSpan)
+	titleRows := make(map[string]int)
+	var rowOwners []string
+	var hitRegions []MouseHitRegion
 	row := 0
 	visibleItemCount := 0
+	prevExpanded := false
 	var streamingItemID transcript.ItemID
 	if opts.showStreamingSpinner && strings.TrimSpace(opts.liveStatus) == "" {
 		streamingItemID = latestVisibleStreamingItemID(snapshot.Items)
@@ -137,21 +179,45 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	for _, block := range blocks {
 		if block.Group != nil {
 			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner, opts.bashStates)
+			currExpanded := entry.isExpanded || entry.rowCount > 1
 			if visibleItemCount > 0 {
-				content.WriteString("\n\n")
-				row++
+				if prevExpanded || currExpanded {
+					content.WriteString("\n\n")
+					rowOwners = append(rowOwners, "")
+					row++
+				} else {
+					content.WriteString("\n")
+				}
 			} else {
 				content.WriteString("\n")
+				rowOwners = append(rowOwners, "")
 				row++
 			}
 			start := row
-			content.WriteString(entry.wrapped)
+			focusedLocal := -1
+			if opts.showFocus && opts.focusedRow >= start && opts.focusedRow < start+entry.rowCount {
+				focusedLocal = opts.focusedRow - start
+			}
+			content.WriteString(applyBlockGutter(entry.lines, width, widgetColorTool, true, false, "", focusedLocal))
+			for i := 0; i < entry.rowCount; i++ {
+				owner := block.Group.ID
+				for _, child := range entry.childSpans {
+					if i >= child.start && i < child.end {
+						owner = child.itemID
+						break
+					}
+				}
+				rowOwners = append(rowOwners, owner)
+			}
 			row += entry.rowCount
 			itemRows[block.Group.ID] = RowSpan{Start: start, End: start + entry.headerRows}
+			titleRows[block.Group.ID] = start
 			for _, child := range entry.childSpans {
 				itemRows[child.itemID] = RowSpan{Start: start + child.start, End: start + child.end}
+				titleRows[child.itemID] = start + child.start
 			}
 			visibleItemCount++
+			prevExpanded = currExpanded
 			continue
 		}
 		item := *block.Item
@@ -173,74 +239,116 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		if !cached || entry.key != key {
 			text, visible := renderTranscriptItemWithBash(item, expanded, collapsed, runner, bashStatus)
 			if visible {
-				var wrapped string
-				var tableSpans []MarkdownTableSpan
-				if item.Kind == transcript.KindUserMessage {
-					wrapped = renderUserMessageBlock(item, width, highlighted)
-				} else {
-					edgeColor, edgeGlyph := transcriptEdgeWithBash(item, selected, bashStatus)
-					hasEdge := edgeGlyph != "" && width >= 3
-					spinnerText, spinnerWidth := normalizedSpinnerText(runner)
-					useStreamingSpinner := streamingSpinner && width >= spinnerWidth+2
-					gutterWidth := 0
-					if hasEdge {
-						gutterWidth = 2
-					}
-					if useStreamingSpinner && spinnerWidth+1 > gutterWidth {
-						gutterWidth = spinnerWidth + 1
-					}
-					wrapWidth := max(1, width-gutterWidth)
-					if item.Kind == transcript.KindAssistantText {
-						wrapped, tableSpans = renderMarkdownWithTables(text, wrapWidth, lipgloss.NewStyle(), false, selectedTableIndex, true)
-					} else if item.Kind == transcript.KindReasoning {
-						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-						title := renderReasoningTitle(item, text, now)
-						prefixWrapped := sealANSILines(ansi.Wrap(title, wrapWidth, " "))
-						if collapsed {
-							wrapped = prefixWrapped
-						} else {
-							bodyWrapped, spans := renderMarkdownWithTables(text, wrapWidth, baseStyle, true, selectedTableIndex, true)
-							prefixRows := strings.Count(prefixWrapped, "\n") + 1
-							for i := range spans {
-								spans[i].Span.Start += prefixRows + 1
-								spans[i].Span.End += prefixRows + 1
-							}
-							tableSpans = spans
-							wrapped = prefixWrapped + "\n\n" + bodyWrapped
-						}
-					} else {
-						wrapped = sealANSILines(ansi.Wrap(text, wrapWidth, " "))
-					}
-					if hasEdge || useStreamingSpinner {
-						edgeCell := " "
-						if hasEdge && lipgloss.ColorProfile() != termenv.Ascii {
-							edgeCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render(edgeGlyph)
-						}
-						spinnerCell := spinnerText
-						if useStreamingSpinner && lipgloss.ColorProfile() != termenv.Ascii {
-							spinnerCell = spinnerStyle.Render(spinnerText)
-						}
-						lines := strings.Split(wrapped, "\n")
-						for index := range lines {
-							if index == 0 && useStreamingSpinner {
-								pad := max(1, gutterWidth-spinnerWidth)
-								lines[index] = spinnerCell + strings.Repeat(" ", pad) + lines[index]
-							} else if hasEdge {
-								pad := max(1, gutterWidth-1)
-								lines[index] = edgeCell + strings.Repeat(" ", pad) + lines[index]
-							} else {
-								lines[index] = strings.Repeat(" ", gutterWidth) + lines[index]
-							}
-						}
-						wrapped = strings.Join(lines, "\n")
-					}
+				edgeColor, hasUnfocusedBar := widgetBarColor(item.Kind, highlighted)
+				gutterWidth := 0
+				if width >= 3 {
+					gutterWidth = 2
 				}
+				wrapWidth := max(1, width-gutterWidth)
+				var lines []string
+				var tableSpans []MarkdownTableSpan
+				isUserSurface := false
+				userAccentWidth := 0
+				isExpanded := false
+				useStreamSpin := false
+				spinnerText := ""
+
+				if item.Kind == transcript.KindUserMessage {
+					if collapsed {
+						firstLine := firstNonEmptyLine(text)
+						if highlighted {
+							firstLine = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(widgetColorRewindTarget)).Render("▶ REWIND TARGET") + " " + firstLine
+						}
+						lines = []string{truncateSingleLine(firstLine, wrapWidth)}
+						isExpanded = false
+					} else {
+						var accentW int
+						lines, accentW = renderUserMessageBodyRows(item, width, highlighted)
+						isUserSurface = true
+						userAccentWidth = accentW
+						isExpanded = true
+					}
+				} else if item.Kind == transcript.KindAssistantText {
+					if collapsed {
+						lines = []string{truncateSingleLine(firstNonEmptyLine(text), wrapWidth)}
+						isExpanded = false
+					} else {
+						wrapped, spans := renderMarkdownWithTables(text, wrapWidth, lipgloss.NewStyle(), false, selectedTableIndex, true)
+						lines = strings.Split(wrapped, "\n")
+						tableSpans = spans
+						isExpanded = true
+					}
+					if streamingSpinner {
+						st, sw := normalizedSpinnerText(runner)
+						if width >= sw+2 {
+							useStreamSpin = true
+							spinnerText = st
+						}
+					}
+				} else if item.Kind == transcript.KindReasoning {
+					title := renderReasoningTitle(item, text, runner, now)
+					if collapsed {
+						lines = []string{truncateSingleLine(title, wrapWidth)}
+						isExpanded = false
+					} else {
+						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+						prefixWrapped := sealANSILines(ansi.Wrap(title, wrapWidth, " "))
+						bodyWrapped, spans := renderMarkdownWithTables(text, wrapWidth, baseStyle, true, selectedTableIndex, true)
+						prefixRows := strings.Count(prefixWrapped, "\n") + 1
+						for i := range spans {
+							spans[i].Span.Start += prefixRows + 1
+							spans[i].Span.End += prefixRows + 1
+						}
+						tableSpans = spans
+						lines = strings.Split(prefixWrapped+"\n\n"+bodyWrapped, "\n")
+						isExpanded = true
+					}
+				} else if item.Kind == transcript.KindToolInvocation {
+					if !expanded {
+						lines = []string{truncateSingleLine(text, wrapWidth)}
+						isExpanded = false
+					} else {
+						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
+						lines = strings.Split(wrapped, "\n")
+						isExpanded = true
+					}
+				} else if item.Kind == transcript.KindSubagentSetup {
+					if collapsed {
+						lines = []string{truncateSingleLine(text, wrapWidth)}
+						isExpanded = false
+					} else {
+						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
+						lines = strings.Split(wrapped, "\n")
+						isExpanded = true
+					}
+				} else if item.Kind == transcript.KindNotice {
+					if collapsed {
+						lines = []string{truncateSingleLine(text, wrapWidth)}
+						isExpanded = false
+					} else {
+						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
+						lines = strings.Split(wrapped, "\n")
+						isExpanded = len(lines) > 1
+					}
+				} else {
+					wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
+					lines = strings.Split(wrapped, "\n")
+					isExpanded = len(lines) > 1
+				}
+
 				entry = transcriptRenderCacheEntry{
-					key:        key,
-					wrapped:    wrapped,
-					visible:    true,
-					rowCount:   strings.Count(wrapped, "\n") + 1,
-					tableSpans: tableSpans,
+					key:             key,
+					lines:           lines,
+					visible:         true,
+					rowCount:        len(lines),
+					isExpanded:      isExpanded,
+					isUserSurface:   isUserSurface,
+					userAccentWidth: userAccentWidth,
+					edgeColor:       edgeColor,
+					hasUnfocusedBar: hasUnfocusedBar,
+					useStreamSpin:   useStreamSpin,
+					spinnerText:     spinnerText,
+					tableSpans:      tableSpans,
 				}
 			} else {
 				entry = transcriptRenderCacheEntry{key: key}
@@ -255,34 +363,198 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		if !entry.visible {
 			continue
 		}
+		currExpanded := entry.isExpanded || entry.rowCount > 1
 		if visibleItemCount > 0 {
-			content.WriteString("\n\n")
-			row++
+			if prevExpanded || currExpanded {
+				content.WriteString("\n\n")
+				rowOwners = append(rowOwners, "")
+				row++
+			} else {
+				content.WriteString("\n")
+			}
 		} else {
 			content.WriteString("\n")
+			rowOwners = append(rowOwners, "")
 			row++
 		}
 		start := row
-		content.WriteString(entry.wrapped)
+		focusedLocal := -1
+		if opts.showFocus && opts.focusedRow >= start && opts.focusedRow < start+entry.rowCount {
+			focusedLocal = opts.focusedRow - start
+		}
+		if entry.isUserSurface {
+			content.WriteString(applyUserMessageGutter(entry.lines, entry.userAccentWidth, entry.edgeColor, focusedLocal))
+		} else {
+			content.WriteString(applyBlockGutter(entry.lines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal))
+		}
+		for i := 0; i < entry.rowCount; i++ {
+			owner := itemID
+			for _, ts := range entry.tableSpans {
+				if i >= ts.Span.Start && i < ts.Span.End {
+					owner = TableSubwidgetID(itemID, ts.Index)
+					break
+				}
+			}
+			rowOwners = append(rowOwners, owner)
+		}
 		row += entry.rowCount
-		itemRows[string(item.ID)] = RowSpan{Start: start, End: row}
+		itemRows[itemID] = RowSpan{Start: start, End: row}
+		titleRows[itemID] = start
 		for _, ts := range entry.tableSpans {
-			itemRows[TableSubwidgetID(itemID, ts.Index)] = RowSpan{
+			tableID := TableSubwidgetID(itemID, ts.Index)
+			itemRows[tableID] = RowSpan{
 				Start: start + ts.Span.Start,
 				End:   start + ts.Span.End,
 			}
+			titleRows[tableID] = start + ts.Span.Start
 		}
 		visibleItemCount++
+		prevExpanded = currExpanded
 	}
 	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, width); statusBlock != "" {
 		if visibleItemCount > 0 {
 			content.WriteString("\n\n")
+			rowOwners = append(rowOwners, "")
 		} else {
 			content.WriteString("\n")
+			rowOwners = append(rowOwners, "")
 		}
 		content.WriteString(statusBlock)
+		statusLines := strings.Count(statusBlock, "\n") + 1
+		for i := 0; i < statusLines; i++ {
+			rowOwners = append(rowOwners, "")
+		}
 	}
-	return RenderedTranscript{Content: content.String(), ItemRows: itemRows}, nil
+	return RenderedTranscript{
+		Content:    content.String(),
+		ItemRows:   itemRows,
+		RowOwners:  rowOwners,
+		TitleRows:  titleRows,
+		HitRegions: hitRegions,
+	}, nil
+}
+
+func renderStatusCircle(color string) string {
+	if lipgloss.ColorProfile() == termenv.Ascii {
+		return "●"
+	}
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render("●")
+}
+
+func renderSpinnerPrefix(runner string) string {
+	spinnerText, _ := normalizedSpinnerText(runner)
+	if lipgloss.ColorProfile() == termenv.Ascii {
+		return spinnerText
+	}
+	return spinnerStyle.Render(spinnerText)
+}
+
+func widgetBarColor(kind transcript.Kind, highlighted bool) (color string, hasUnfocusedBar bool) {
+	switch kind {
+	case transcript.KindUserMessage:
+		if highlighted {
+			return widgetColorRewindTarget, true
+		}
+		return widgetColorPrompt, true
+	case transcript.KindReasoning:
+		return widgetColorThinking, true
+	case transcript.KindToolInvocation:
+		return widgetColorTool, true
+	case transcript.KindSubagentSetup:
+		return widgetColorSubagentSetup, true
+	case transcript.KindNotice:
+		return widgetColorNotice, true
+	case transcript.KindAssistantText:
+		return widgetColorAssistant, false
+	default:
+		return "", false
+	}
+}
+
+func truncateSingleLine(s string, maxWidth int) string {
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[:idx]
+	}
+	if maxWidth <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(s) <= maxWidth {
+		return s
+	}
+	ellipsis := "…"
+	if lipgloss.ColorProfile() == termenv.Ascii {
+		ellipsis = "..."
+	}
+	if maxWidth <= ansi.StringWidth(ellipsis) {
+		return ansi.Truncate(s, maxWidth, "")
+	}
+	return ansi.Truncate(s, maxWidth, ellipsis)
+}
+
+func firstNonEmptyLine(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return strings.TrimSpace(text)
+}
+
+func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedBar, useStreamSpin bool, spinnerText string, focusedLocal int) string {
+	if width < 3 {
+		return strings.Join(lines, "\n")
+	}
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	unfocusedCell := " "
+	if hasUnfocusedBar && !ascii {
+		unfocusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▎")
+	}
+	focusedCell := " "
+	if !ascii && edgeColor != "" {
+		focusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▌")
+	}
+	spinCell := spinnerText
+	if useStreamSpin && !ascii {
+		spinCell = spinnerStyle.Render(spinnerText)
+	}
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		if i == focusedLocal {
+			out[i] = focusedCell + " " + line
+		} else if i == 0 && useStreamSpin {
+			pad := max(1, 2-ansi.StringWidth(spinnerText))
+			out[i] = spinCell + strings.Repeat(" ", pad) + line
+		} else if hasUnfocusedBar {
+			out[i] = unfocusedCell + " " + line
+		} else {
+			out[i] = "  " + line
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int) string {
+	if accentWidth <= 0 {
+		return strings.Join(bodyRows, "\n")
+	}
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	unfocusedGlyph := "▎"
+	focusedGlyph := "▌"
+	if ascii {
+		unfocusedGlyph = " "
+		focusedGlyph = " "
+	}
+	unfocusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground)).Render(unfocusedGlyph)
+	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground)).Render(focusedGlyph)
+	out := make([]string, len(bodyRows))
+	for i, body := range bodyRows {
+		if i == focusedLocal {
+			out[i] = focusedEdge + body
+		} else {
+			out[i] = unfocusedEdge + body
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func normalizedSpinnerText(runner string) (string, int) {
@@ -344,7 +616,7 @@ func reasoningDuration(item transcript.Item, now time.Time) (time.Duration, bool
 	return d, true
 }
 
-func renderReasoningTitle(item transcript.Item, rawText string, now time.Time) string {
+func renderReasoningTitle(item transcript.Item, rawText, runner string, now time.Time) string {
 	active := isReasoningStreaming(item)
 	label := "Thought"
 	if active {
@@ -376,12 +648,25 @@ func renderReasoningTitle(item transcript.Item, rawText string, now time.Time) s
 	} else if len(parts) > 0 {
 		meta = fmt.Sprintf(" (%s)", strings.Join(parts, ", "))
 	}
+	var indicator string
+	if active {
+		indicator = renderSpinnerPrefix(runner)
+	} else {
+		switch item.State {
+		case transcript.StateFailed, transcript.StateIncomplete:
+			indicator = renderStatusCircle(statusColorFailure)
+		case transcript.StateCanceled:
+			indicator = renderStatusCircle(statusColorWarning)
+		default:
+			indicator = renderStatusCircle(statusColorNeutral)
+		}
+	}
 	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
 	metaStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	if meta == "" {
-		return titleStyle.Render(label)
+		return indicator + " " + titleStyle.Render(label)
 	}
-	return titleStyle.Render(label) + metaStyle.Render(meta)
+	return indicator + " " + titleStyle.Render(label) + metaStyle.Render(meta)
 }
 
 func latestVisibleStreamingItemID(items []transcript.Item) transcript.ItemID {
@@ -479,6 +764,9 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool,
 	}
 	if item.Kind == transcript.KindReasoning {
 		key.reasoningFinished = !isReasoningStreaming(item)
+		if isReasoningStreaming(item) {
+			key.runner = runner
+		}
 		if d, ok := reasoningDuration(item, now); ok {
 			key.reasoningElapsedSec = int(d / time.Second)
 		}
@@ -515,42 +803,30 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool,
 	return key
 }
 
-func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) string {
+func renderUserMessageBodyRows(item transcript.Item, width int, highlighted bool) ([]string, int) {
 	contentWidth, accentWidth, padding := inputHorizontalLayout(width)
 	text := sealANSILines(ansi.Wrap(safeTranscriptText(item.Text), contentWidth, " "))
 	textRows := strings.Split(text, "\n")
 	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(inputFooterText(item.Model, item.Provider, contentWidth))
 	rows := make([]string, 0, len(textRows)+5)
 	if highlighted {
-		banner := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B")).Render("▶ REWIND TARGET")
+		banner := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(widgetColorRewindTarget)).Render("▶ REWIND TARGET")
 		rows = append(rows, banner)
 	} else {
 		rows = append(rows, "")
 	}
 	rows = append(rows, textRows...)
 	rows = append(rows, "", footer, "")
-	accentColor := inputAccentFocused
-	if highlighted {
-		accentColor = "#F59E0B"
-	}
 	for index := range rows {
-		rows[index] = userMessageSurfaceRow(accentWidth, padding, contentWidth, accentColor, rows[index])
+		rows[index] = userMessageSurfaceBody(padding, contentWidth, rows[index])
 	}
-	return strings.Join(rows, "\n")
+	return rows, accentWidth
 }
 
-func userMessageSurfaceRow(accentWidth, padding, contentWidth int, accentColor, content string) string {
+func userMessageSurfaceBody(padding, contentWidth int, content string) string {
 	content = ansi.Truncate(content, contentWidth, "")
 	remaining := max(0, contentWidth-ansi.StringWidth(content))
 	var row strings.Builder
-	if accentWidth > 0 {
-		glyph := "▌"
-		if lipgloss.ColorProfile() == termenv.Ascii {
-			glyph = " "
-		}
-		edge := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground)).Render(glyph)
-		row.WriteString(edge)
-	}
 	if padding > 0 {
 		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
 	}
@@ -560,6 +836,15 @@ func userMessageSurfaceRow(accentWidth, padding, contentWidth int, accentColor, 
 		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
 	}
 	return row.String()
+}
+
+func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) string {
+	rows, accentWidth := renderUserMessageBodyRows(item, width, highlighted)
+	accentColor := widgetColorPrompt
+	if highlighted {
+		accentColor = widgetColorRewindTarget
+	}
+	return applyUserMessageGutter(rows, accentWidth, accentColor, -1)
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {
@@ -598,14 +883,7 @@ func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool
 			}
 			return strings.Join(lines, "\n"), true
 		}
-		switch item.State {
-		case transcript.StateRunning:
-			return "\x1b[93m" + summary + "\x1b[0m", true
-		case transcript.StateSucceeded:
-			return "\x1b[32m" + summary + "\x1b[0m", true
-		default:
-			return "\x1b[31m" + summary + "\x1b[0m", true
-		}
+		return summary, true
 	case transcript.KindNotice:
 		text := safeTranscriptText(item.Text)
 		if strings.TrimSpace(text) == "" {
@@ -665,9 +943,10 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 	if info == nil {
 		return ""
 	}
-	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#38BDF8"))
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#A78BFA"))
 	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	valueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	indicator := renderStatusCircle(statusColorNeutral)
 
 	name := strings.TrimSpace(safeTranscriptText(info.ProfileName))
 	if name == "" {
@@ -680,7 +959,7 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 	modelID := strings.TrimSpace(safeTranscriptText(info.ModelID))
 
 	if collapsed {
-		parts := []string{"▸ Subagent Setup", name}
+		parts := []string{"Subagent Setup", name}
 		if modelID != "" {
 			if provider != "" {
 				parts = append(parts, fmt.Sprintf("%s (%s)", modelID, provider))
@@ -693,10 +972,10 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 		if len(info.AllowedTools) > 0 {
 			parts = append(parts, fmt.Sprintf("%d tools", len(info.AllowedTools)))
 		}
-		return headerStyle.Render(strings.Join(parts, " · "))
+		return indicator + " " + headerStyle.Render(strings.Join(parts, " · "))
 	}
 
-	lines := []string{headerStyle.Render("▾ Subagent Setup")}
+	lines := []string{indicator + " " + headerStyle.Render("Subagent Setup")}
 
 	profileDesc := strings.TrimSpace(safeTranscriptText(info.ProfileDescription))
 	if profileDesc != "" {
@@ -776,32 +1055,24 @@ func renderCompactBashItem(item transcript.Item, runner string, bashStatus *Bash
 			if bashStatus.Background {
 				badge = " [bg running]"
 			}
-			return "\x1b[93m" + runner + "  " + intent + badge + "\x1b[0m"
+			return renderSpinnerPrefix(runner) + " " + intent + badge
 		case "succeeded":
-			return "\x1b[32m✅  " + intent + "\x1b[0m"
+			return renderStatusCircle(statusColorSuccess) + " " + intent
 		case "terminated":
-			return "\x1b[31m⏹  " + intent + " (terminated)\x1b[0m"
+			return renderStatusCircle(statusColorWarning) + " " + intent + " (terminated)"
 		case "canceled":
-			return "\x1b[31m⏹  " + intent + " (canceled)\x1b[0m"
+			return renderStatusCircle(statusColorWarning) + " " + intent + " (canceled)"
 		case "incomplete":
-			return "\x1b[31m⚠  " + intent + " (incomplete)\x1b[0m"
+			return renderStatusCircle(statusColorFailure) + " " + intent + " (incomplete)"
 		case "failed":
 			suffix := ""
 			if bashStatus.ExitCode != nil {
 				suffix = fmt.Sprintf(" (exit %d)", *bashStatus.ExitCode)
 			}
-			return "\x1b[31m❌  " + intent + suffix + "\x1b[0m"
+			return renderStatusCircle(statusColorFailure) + " " + intent + suffix
 		}
 	}
-	summary := toolSummary(item, runner)
-	switch item.State {
-	case transcript.StateRunning:
-		return "\x1b[93m" + summary + "\x1b[0m"
-	case transcript.StateSucceeded:
-		return "\x1b[32m" + summary + "\x1b[0m"
-	default:
-		return "\x1b[31m" + summary + "\x1b[0m"
-	}
+	return toolSummary(item, runner)
 }
 
 func transcriptEdge(item transcript.Item, selected bool) (string, string) {
@@ -809,58 +1080,23 @@ func transcriptEdge(item transcript.Item, selected bool) (string, string) {
 }
 
 func transcriptEdgeWithBash(item transcript.Item, selected bool, bashStatus *BashWidgetStatus) (string, string) {
+	color, hasBar := widgetBarColor(item.Kind, false)
 	if selected {
-		return inputAccentFocused, "▌"
-	}
-	if bashStatus != nil && item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" {
-		switch bashStatus.State {
-		case "running":
-			return "#854D0E", "▎"
-		case "succeeded":
-			return "#166534", "▎"
-		case "failed", "terminated", "canceled", "incomplete":
-			return "#7F1D1D", "▎"
+		if color == "" {
+			color = widgetColorAssistant
 		}
+		return color, "▌"
 	}
-	color := ""
-	switch item.Kind {
-	case transcript.KindReasoning:
-		color = inputBackground
-	case transcript.KindSubagentSetup:
-		color = "#0284C7"
-	case transcript.KindToolInvocation:
-		switch item.State {
-		case transcript.StateRunning:
-			color = "#854D0E"
-		case transcript.StateSucceeded:
-			color = "#166534"
-		case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
-			color = "#7F1D1D"
-		}
-	case transcript.KindNotice:
-		if item.Stateful {
-			switch item.State {
-			case transcript.StateRunning:
-				color = "#854D0E"
-			case transcript.StateSucceeded:
-				color = "#166534"
-			case transcript.StateFailed, transcript.StateCanceled, transcript.StateIncomplete:
-				color = "#7F1D1D"
-			}
-		} else {
-			color = plainNoticeSpecFor(safeTranscriptText(item.Text), item.State).edgeColor
-		}
-	}
-	if color == "" {
+	if !hasBar || color == "" {
 		return "", ""
 	}
 	return color, "▎"
 }
 
 type plainNoticeSpec struct {
-	edgeColor string
-	icon      string
-	ansiColor string
+	edgeColor   string
+	statusColor string
+	ansiColor   string
 }
 
 func cleanNoticeText(text string) string {
@@ -899,63 +1135,57 @@ func plainNoticeSpecFor(text string, state transcript.State) plainNoticeSpec {
 	cleaned := strings.TrimSpace(cleanNoticeText(text))
 	switch {
 	case state == transcript.StateFailed || state == transcript.StateIncomplete:
-		return plainNoticeSpec{edgeColor: "#7F1D1D", icon: "✗", ansiColor: "\x1b[31m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorFailure, ansiColor: "\x1b[31m"}
 	case state == transcript.StateCanceled:
-		return plainNoticeSpec{edgeColor: "#854D0E", icon: "⊘", ansiColor: "\x1b[93m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorWarning, ansiColor: "\x1b[93m"}
 	case strings.HasPrefix(cleaned, "Provider unavailable:"),
 		strings.HasPrefix(cleaned, "Error:"),
 		strings.HasPrefix(cleaned, "Turn failed"),
 		strings.HasPrefix(cleaned, "Compaction failed"):
-		return plainNoticeSpec{edgeColor: "#7F1D1D", icon: "✗", ansiColor: "\x1b[31m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorFailure, ansiColor: "\x1b[31m"}
 	case strings.HasPrefix(cleaned, "Turn canceled"),
 		strings.HasPrefix(cleaned, "Compaction canceled"):
-		return plainNoticeSpec{edgeColor: "#854D0E", icon: "⊘", ansiColor: "\x1b[93m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorWarning, ansiColor: "\x1b[93m"}
 	case strings.HasPrefix(cleaned, "Auto-compaction skipped"),
 		strings.HasPrefix(cleaned, "Warning:"):
-		return plainNoticeSpec{edgeColor: "#854D0E", icon: "!", ansiColor: "\x1b[93m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorWarning, ansiColor: "\x1b[93m"}
 	case cleaned == "Conversation compacted":
-		return plainNoticeSpec{edgeColor: "#166534", icon: "✓", ansiColor: "\x1b[32m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorSuccess, ansiColor: "\x1b[32m"}
 	default:
-		return plainNoticeSpec{edgeColor: "#475569", icon: "•", ansiColor: "\x1b[38;5;245m"}
+		return plainNoticeSpec{edgeColor: widgetColorNotice, statusColor: statusColorNeutral, ansiColor: "\x1b[38;5;245m"}
 	}
 }
 
 func renderPlainNotice(text string, state transcript.State) string {
 	cleaned := cleanNoticeText(text)
 	spec := plainNoticeSpecFor(text, state)
-	body := spec.icon + "  " + cleaned
-	return spec.ansiColor + body + "\x1b[0m"
+	return renderStatusCircle(spec.statusColor) + " " + spec.ansiColor + cleaned + "\x1b[0m"
 }
 
 func renderStatefulNotice(text string, state transcript.State, runner string) string {
 	header, rest, hasRest := strings.Cut(text, "\n")
 	switch state {
 	case transcript.StateRunning:
-		out := "\x1b[93m" + statefulNoticeRunnerPrefix(runner) + " " + header + "\x1b[0m"
+		out := renderSpinnerPrefix(runner) + " " + header
 		if hasRest {
 			out += "\n" + rest
 		}
 		return out
 	case transcript.StateSucceeded:
-		out := "\x1b[32m[✓] " + header + "\x1b[0m"
+		out := renderStatusCircle(statusColorSuccess) + " " + header
+		if hasRest {
+			out += "\n" + rest
+		}
+		return out
+	case transcript.StateCanceled:
+		out := renderStatusCircle(statusColorWarning) + " " + header
 		if hasRest {
 			out += "\n" + rest
 		}
 		return out
 	default:
-		return "\x1b[31m[✗] " + text + "\x1b[0m"
+		return renderStatusCircle(statusColorFailure) + " " + text
 	}
-}
-
-func statefulNoticeRunnerPrefix(runner string) string {
-	trimmed := strings.TrimSpace(runner)
-	if trimmed == "" {
-		return "[runner]"
-	}
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-		return trimmed
-	}
-	return "[" + trimmed + "]"
 }
 
 func toolSummary(item transcript.Item, runner string) string {
@@ -970,21 +1200,21 @@ func toolSummary(item transcript.Item, runner string) string {
 	}
 	switch item.State {
 	case transcript.StateRunning:
-		return runner + "  " + intent
+		return renderSpinnerPrefix(runner) + " " + intent
 	case transcript.StateSucceeded:
-		return "✅  " + intent
+		return renderStatusCircle(statusColorSuccess) + " " + intent
 	case transcript.StateFailed:
-		message := "❌  " + intent
+		message := renderStatusCircle(statusColorFailure) + " " + intent
 		if item.Tool.Error != "" {
 			message += ": " + safeTranscriptText(item.Tool.Error)
 		}
 		return message
 	case transcript.StateCanceled:
-		return "❌  " + intent + " (canceled)"
+		return renderStatusCircle(statusColorWarning) + " " + intent + " (canceled)"
 	case transcript.StateIncomplete:
-		return "❌  " + intent + " (incomplete)"
+		return renderStatusCircle(statusColorFailure) + " " + intent + " (incomplete)"
 	default:
-		return intent
+		return renderStatusCircle(statusColorNeutral) + " " + intent
 	}
 }
 
