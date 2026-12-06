@@ -90,6 +90,8 @@ const (
 	simStyleUnorderedList
 	simStyleCodeBlock
 	simStyleHorizontalRule
+	simStyleHeading
+	simStyleTable
 )
 
 var simThinkingStyles = []simParagraphStyle{
@@ -100,6 +102,19 @@ var simThinkingStyles = []simParagraphStyle{
 	simStyleOrderedList,
 	simStyleUnorderedList,
 	simStyleCodeBlock,
+	simStyleHeading,
+	simStyleTable,
+}
+
+var simThinkingNonHeadingStyles = []simParagraphStyle{
+	simStylePlain,
+	simStyleBold,
+	simStyleItalic,
+	simStyleBoldItalic,
+	simStyleOrderedList,
+	simStyleUnorderedList,
+	simStyleCodeBlock,
+	simStyleTable,
 }
 
 // simAnswerProseStyles is the style pool for the opening answer paragraph.
@@ -127,6 +142,10 @@ func (s simParagraphStyle) String() string {
 		return "code-block"
 	case simStyleHorizontalRule:
 		return "horizontal-rule"
+	case simStyleHeading:
+		return "heading"
+	case simStyleTable:
+		return "table"
 	}
 	return "unknown"
 }
@@ -1135,6 +1154,14 @@ func (c *SimAgentClient) buildSimParagraph(style simParagraphStyle) {
 		c.buildSimCodeBlock(chinese)
 		return
 	}
+	if style == simStyleHeading {
+		c.buildSimHeading(chinese)
+		return
+	}
+	if style == simStyleTable {
+		c.buildSimTable(chinese)
+		return
+	}
 	totalWords := minimumSimParagraphWords + c.random.Intn(maximumSimParagraphWords-minimumSimParagraphWords+1)
 
 	var itemSizes []int
@@ -1263,6 +1290,133 @@ func (c *SimAgentClient) buildSimCodeBlock(chinese bool) {
 	c.simParagraphIndex = 0
 }
 
+var simHeadingTitlesEN = []string{
+	"Architecture Overview",
+	"Streaming Pipeline `nextChunk`",
+	"Latency & Throughput Summary",
+	"Configuration Notes",
+	"Verification Plan for **TUI**",
+	"Edge Cases and Fallbacks",
+	"Component Layout",
+	"Performance Breakdown",
+}
+
+var simHeadingTitlesZH = []string{
+	"系統架構總覽",
+	"串流處理流程 `nextChunk`",
+	"效能與延遲摘要",
+	"設定與邊界條件",
+	"元件排版與 **TUI** 驗證",
+	"測試結果與觀察",
+}
+
+func (c *SimAgentClient) buildSimHeading(chinese bool) {
+	level := 1 + c.random.Intn(4) // # .. ####
+	var title string
+	if chinese {
+		title = simHeadingTitlesZH[c.random.Intn(len(simHeadingTitlesZH))]
+	} else {
+		title = simHeadingTitlesEN[c.random.Intn(len(simHeadingTitlesEN))]
+	}
+	line := strings.Repeat("#", level) + " " + title
+	words := strings.Fields(line)
+	chunks := make([]string, 0, len(words))
+	for i, w := range words {
+		if i == len(words)-1 {
+			chunks = append(chunks, w+"\n\n")
+		} else {
+			chunks = append(chunks, w+" ")
+		}
+	}
+	c.simParagraph = simParagraphPlan{style: simStyleHeading, words: words, lines: []string{line}}
+	c.simParagraphChunks = chunks
+	c.simParagraphIndex = 0
+}
+
+type simTableTemplate struct {
+	headers    []string
+	alignments []string
+	rows       [][]string
+}
+
+var simTableTemplates = []simTableTemplate{
+	// Compact 3-column table
+	{
+		headers:    []string{"Component", "Status", "Latency"},
+		alignments: []string{":---", ":---:", "---:"},
+		rows: [][]string{
+			{"`renderer`", "**ready**", "4ms"},
+			{"`outputbox`", "**ready**", "6ms"},
+			{"`viewport`", "active", "2ms"},
+			{"`modal`", "**ready**", "3ms"},
+		},
+	},
+	// Compact 4-column table
+	{
+		headers:    []string{"Stage", "Owner", "Items", "Duration"},
+		alignments: []string{":---", ":---", "---:", "---:"},
+		rows: [][]string{
+			{"Parse markdown", "`transcript_markdown`", "12", "1.4ms"},
+			{"Wrap ANSI lines", "`transcript_renderer`", "48", "2.1ms"},
+			{"Hit-test spans", "`outputbox`", "8", "0.3ms"},
+			{"Render overlay", "`table_modal`", "1", "0.8ms"},
+		},
+	},
+	// Wide 6-column table (triggers right-edge clipping at typical 80-100 col widths)
+	{
+		headers:    []string{"Service", "Environment", "Region", "P50 Latency", "P99 Latency", "Notes"},
+		alignments: []string{":---", ":---:", ":---", "---:", "---:", ":---"},
+		rows: [][]string{
+			{"`api-gateway`", "**prod**", "us-east-1", "11ms", "74ms", "Primary ingress with TLS termination"},
+			{"`auth-service`", "**prod**", "us-west-2", "8ms", "42ms", "JWT verification and session cache"},
+			{"`billing-worker`", "staging", "eu-west-1", "24ms", "138ms", "Batch invoice reconciliation queue"},
+			{"`search-indexer`", "**prod**", "ap-east-1", "16ms", "95ms", "Incremental shard compaction active"},
+			{"`telemetry-sink`", "canary", "eu-central-1", "19ms", "112ms", "High-cardinality span ingestion"},
+		},
+	},
+	// Wide 5-column table with Traditional Chinese + code cells
+	{
+		headers:    []string{"模組名稱", "負責檔案", "狀態", "測試數", "備註說明"},
+		alignments: []string{":---", ":---", ":---:", "---:", ":---"},
+		rows: [][]string{
+			{"標題解析", "`transcript_markdown.go`", "**完成**", "14", "支援 ATX H1–H6 與行內樣式"},
+			{"表格排版", "`transcript_markdown.go`", "**完成**", "18", "支援對齊、截斷提示與選取高亮"},
+			{"視窗捲動", "`table_modal_model.go`", "**完成**", "12", "支援雙向捲動與固定標題列"},
+			{"模擬串流", "`sim_agent_client.go`", "進行中", "9", "固定種子測試與混合寬窄表格"},
+		},
+	},
+}
+
+func (c *SimAgentClient) buildSimTable(chinese bool) {
+	tmpl := simTableTemplates[c.random.Intn(len(simTableTemplates))]
+	// Always emit at least 3 data rows.
+	rowCount := 3
+	if len(tmpl.rows) > 3 {
+		rowCount = 3 + c.random.Intn(len(tmpl.rows)-3+1)
+	}
+	c.traditionalChineseParagraph = !chinese
+	formatRow := func(cells []string) string {
+		return "| " + strings.Join(cells, " | ") + " |"
+	}
+	lines := make([]string, 0, 2+rowCount)
+	lines = append(lines, formatRow(tmpl.headers))
+	lines = append(lines, formatRow(tmpl.alignments))
+	for i := 0; i < rowCount; i++ {
+		lines = append(lines, formatRow(tmpl.rows[i]))
+	}
+	chunks := make([]string, len(lines))
+	for i, line := range lines {
+		if i == len(lines)-1 {
+			chunks[i] = line + "\n\n"
+		} else {
+			chunks[i] = line + "\n"
+		}
+	}
+	c.simParagraph = simParagraphPlan{style: simStyleTable, lines: lines}
+	c.simParagraphChunks = chunks
+	c.simParagraphIndex = 0
+}
+
 func (c *SimAgentClient) isSimListItemEnd(plan simParagraphPlan, index int) bool {
 	if index < plan.proseWords {
 		return false
@@ -1332,8 +1486,9 @@ func (c *SimAgentClient) placeSimSection(sections []simSection, kind simSectionK
 }
 
 // planTurnStyles returns the per-paragraph styles for a turn and the count of
-// leading thinking paragraphs. The answer is planned first (prose, optional
-// code block, then a list), truncated to the turn, and thinking fills the rest.
+// leading thinking paragraphs. The answer is planned first, truncated to the
+// turn, and thinking fills the rest. Headings are weighted toward the start of
+// blocks and are never placed as the last paragraph of either section.
 func (c *SimAgentClient) planTurnStyles(paragraphCount int) ([]simParagraphStyle, int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1341,11 +1496,23 @@ func (c *SimAgentClient) planTurnStyles(paragraphCount int) ([]simParagraphStyle
 	if len(answerStyles) > paragraphCount {
 		answerStyles = answerStyles[:paragraphCount]
 	}
+	if len(answerStyles) > 0 && answerStyles[len(answerStyles)-1] == simStyleHeading {
+		answerStyles[len(answerStyles)-1] = simAnswerProseStyles[c.random.Intn(len(simAnswerProseStyles))]
+	}
 	thinkingParagraphs := paragraphCount - len(answerStyles)
 	styles := make([]simParagraphStyle, paragraphCount)
 	for index := range styles {
 		if index < thinkingParagraphs {
-			styles[index] = simThinkingStyles[c.random.Intn(len(simThinkingStyles))]
+			isLastThinking := index == thinkingParagraphs-1
+			prevHeading := index > 0 && styles[index-1] == simStyleHeading
+			switch {
+			case isLastThinking || prevHeading:
+				styles[index] = simThinkingNonHeadingStyles[c.random.Intn(len(simThinkingNonHeadingStyles))]
+			case index == 0 && c.random.Intn(2) == 0:
+				styles[index] = simStyleHeading
+			default:
+				styles[index] = simThinkingStyles[c.random.Intn(len(simThinkingStyles))]
+			}
 			continue
 		}
 		styles[index] = answerStyles[index-thinkingParagraphs]
@@ -1353,15 +1520,26 @@ func (c *SimAgentClient) planTurnStyles(paragraphCount int) ([]simParagraphStyle
 	return styles, thinkingParagraphs
 }
 
-// planAnswerStylesLocked plans opening prose, an optional ruler and code block,
-// then one list. Caller holds c.mu.
+// planAnswerStylesLocked plans an optional opening heading, opening prose,
+// optional ruler (optionally followed by a heading), optional code block or
+// table, then a closing list. Caller holds c.mu.
 func (c *SimAgentClient) planAnswerStylesLocked() []simParagraphStyle {
-	styles := []simParagraphStyle{simAnswerProseStyles[c.random.Intn(len(simAnswerProseStyles))]}
+	styles := make([]simParagraphStyle, 0, 5)
+	if c.random.Intn(5) < 3 {
+		styles = append(styles, simStyleHeading)
+	}
+	styles = append(styles, simAnswerProseStyles[c.random.Intn(len(simAnswerProseStyles))])
 	horizontalRule := c.random.Intn(4) == 0
 	if horizontalRule {
 		styles = append(styles, simStyleHorizontalRule)
+		if c.random.Intn(2) == 0 {
+			styles = append(styles, simStyleHeading)
+		}
 	}
-	if c.random.Intn(2) == 0 {
+	switch c.random.Intn(3) {
+	case 0:
+		styles = append(styles, simStyleTable)
+	case 1:
 		styles = append(styles, simStyleCodeBlock)
 	}
 	if c.random.Intn(2) == 0 {
