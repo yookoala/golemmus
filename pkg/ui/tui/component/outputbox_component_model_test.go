@@ -63,7 +63,7 @@ func TestOutputBoxRendersVisibleAgentEvents(t *testing.T) {
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeText, Content: "answer"})
 	model.AppendEvent(&agent.Event{Type: agent.EventTypeToolCallResponse, Content: "tool ran"})
 
-	for _, expected := range []string{"Thinking: ", "thinking", "answer", "tool ran"} {
+	for _, expected := range []string{"Thinking...", "thinking", "answer", "tool ran"} {
 		if !strings.Contains(model.Content, expected) {
 			t.Errorf("expected output to contain %q, got %q", expected, model.Content)
 		}
@@ -80,29 +80,31 @@ func TestOutputBoxGlobalReasoningCollapsedSetting(t *testing.T) {
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "detailed chain of thought"})
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "gen-1", GenerationState: agent.GenerationStateSucceeded})
 
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "detailed chain of thought") {
-		t.Fatalf("expected expanded reasoning by default, got %q", ansi.Strip(model.Content))
+	visible := ansi.Strip(model.Content)
+	if !strings.Contains(visible, "Thought (") || !strings.Contains(visible, "detailed chain of thought") {
+		t.Fatalf("expected expanded reasoning by default, got %q", visible)
 	}
 
 	model.SetReasoningCollapsed(true)
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {
-		t.Fatalf("expected collapsed reasoning after SetReasoningCollapsed(true), got %q", ansi.Strip(model.Content))
+	collapsed := ansi.Strip(model.Content)
+	if !strings.Contains(collapsed, "Thought (") || strings.Contains(collapsed, "detailed chain of thought") || strings.Contains(collapsed, "[collapsed]") {
+		t.Fatalf("expected single-line collapsed reasoning after SetReasoningCollapsed(true), got %q", collapsed)
 	}
 
 	model.SelectedItemID = string(model.Transcript.Snapshot().Items[0].ID)
 	model.toggleSelectedItem()
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "detailed chain of thought") {
-		t.Fatalf("expected selected reasoning to toggle open under global collapse, got %q", ansi.Strip(model.Content))
+	if toggled := ansi.Strip(model.Content); !strings.Contains(toggled, "Thought (") || !strings.Contains(toggled, "detailed chain of thought") {
+		t.Fatalf("expected selected reasoning to toggle open under global collapse, got %q", toggled)
 	}
 
 	model.SetReasoningCollapsed(true)
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {
-		t.Fatalf("expected global setting to clear per-item overrides, got %q", ansi.Strip(model.Content))
+	if recollapsed := ansi.Strip(model.Content); !strings.Contains(recollapsed, "Thought (") || strings.Contains(recollapsed, "detailed chain of thought") {
+		t.Fatalf("expected global setting to clear per-item overrides, got %q", recollapsed)
 	}
 
 	model.SetReasoningCollapsed(false)
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "detailed chain of thought") {
-		t.Fatalf("expected re-expanded reasoning after SetReasoningCollapsed(false), got %q", ansi.Strip(model.Content))
+	if reexpanded := ansi.Strip(model.Content); !strings.Contains(reexpanded, "Thought (") || !strings.Contains(reexpanded, "detailed chain of thought") {
+		t.Fatalf("expected re-expanded reasoning after SetReasoningCollapsed(false), got %q", reexpanded)
 	}
 }
 
@@ -148,13 +150,13 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"question", "Thinking:", "thinking carefully", "answer", `✅  Read file "a.txt"`} {
+	for _, expected := range []string{"question", "Thought (", "thinking carefully", "answer", `✅  Read file "a.txt"`} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
 	}
-	if !hasAdjacentOutputLines(visible, "Thinking:", "thinking carefully") {
-		t.Fatalf("reasoning label is not on its own row: %q", visible)
+	if !strings.Contains(visible, "Thought (<1s, ~5 tokens)\n  \n  thinking carefully") {
+		t.Fatalf("reasoning blank bar line + body missing: %q", visible)
 	}
 	if strings.Contains(visible, "file contents") || strings.Contains(visible, `{"path":"a.txt"}`) {
 		t.Fatalf("tool payload should remain structured and not be rendered as raw text: %q", visible)
@@ -272,15 +274,15 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if model.SelectedItemID != reasoningID {
 		t.Fatalf("first selection = %q, want reasoning item %q", model.SelectedItemID, reasoningID)
 	}
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "private reasoning") {
-		t.Fatalf("selected reasoning label/content rows are missing: %q", ansi.Strip(model.Content))
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Thought (") || !strings.Contains(visible, "private reasoning") {
+		t.Fatalf("selected reasoning label/content rows are missing: %q", visible)
 	}
 	if strings.Contains(ansi.Strip(model.Content), "* ") {
 		t.Fatalf("selected reasoning retained the old prefix: %q", ansi.Strip(model.Content))
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !hasAdjacentOutputLines(ansi.Strip(model.Content), "Thinking:", "[collapsed]") {
-		t.Fatalf("reasoning did not collapse: %q", ansi.Strip(model.Content))
+	if collapsed := ansi.Strip(model.Content); !strings.Contains(collapsed, "Thought (") || strings.Contains(collapsed, "private reasoning") || strings.Contains(collapsed, "[collapsed]") {
+		t.Fatalf("reasoning did not collapse to single title line: %q", collapsed)
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	toolID := string(before.Items[2].ID)
@@ -519,10 +521,10 @@ func TestOutputBoxPreservesReasoningANSIFormattingWhenScrolledPastBlockStart(t *
 		}
 	}
 	span := model.ItemRows[reasoningID]
-	model.Viewport.SetYOffset(span.Start + 2)
+	model.Viewport.SetYOffset(span.Start + 3)
 
 	viewportLines := strings.Split(model.Viewport.View(), "\n")
-	if strings.Contains(ansi.Strip(model.Viewport.View()), "Thinking:") {
+	if strings.Contains(ansi.Strip(model.Viewport.View()), "Thought") {
 		t.Fatalf("expected block start to be scrolled out of viewport, got %q", model.Viewport.View())
 	}
 	for index, line := range viewportLines {

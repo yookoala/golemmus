@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/projector"
@@ -162,13 +163,29 @@ type script struct {
 	run  func(t projectionTarget, errs *[]error)
 }
 
+func normalizeSnapshotTimestamps(snap transcript.Snapshot) transcript.Snapshot {
+	for i := range snap.Items {
+		if snap.Items[i].StartedAt != nil {
+			snap.Items[i].StartedAt = &zeroMarkerTime
+		}
+		if snap.Items[i].FinishedAt != nil {
+			snap.Items[i].FinishedAt = &zeroMarkerTime
+		}
+	}
+	return snap
+}
+
+var zeroMarkerTime = time.Unix(1, 0).UTC()
+
 func assertTargetsMatch(t *testing.T, name string, model modelTarget, proj projectorTarget, modelErrs, projErrs []error) {
 	t.Helper()
 	if !reflect.DeepEqual(modelErrs, projErrs) {
 		t.Errorf("script %q error streams differ:\nmodel:     %v\nprojector: %v", name, errorStrings(modelErrs), errorStrings(projErrs))
 	}
-	if !reflect.DeepEqual(model.Snapshot(), proj.Snapshot()) {
-		t.Errorf("script %q snapshots differ:\nmodel:     %#v\nprojector: %#v", name, model.Snapshot(), proj.Snapshot())
+	modelSnap := normalizeSnapshotTimestamps(model.Snapshot())
+	projSnap := normalizeSnapshotTimestamps(proj.Snapshot())
+	if !reflect.DeepEqual(modelSnap, projSnap) {
+		t.Errorf("script %q snapshots differ:\nmodel:     %#v\nprojector: %#v", name, modelSnap, projSnap)
 	}
 }
 

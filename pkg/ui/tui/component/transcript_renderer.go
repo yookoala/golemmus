@@ -3,6 +3,7 @@ package component
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
@@ -41,30 +42,32 @@ type groupChildSpan struct {
 }
 
 type transcriptRenderCacheKey struct {
-	kind               transcript.Kind
-	state              transcript.State
-	stateful           bool
-	text               string
-	runner             string
-	model              string
-	provider           string
-	tool               bool
-	callID             string
-	name               string
-	arguments          string
-	intent             string
-	result             string
-	error              string
-	bashState          string
-	bashBackground     bool
-	subagentSetup      string
-	width              int
-	selected           bool
-	selectedTableIndex int
-	highlighted        bool
-	expanded           bool
-	collapsed          bool
-	streamingSpinner   bool
+	kind                transcript.Kind
+	state               transcript.State
+	stateful            bool
+	text                string
+	runner              string
+	model               string
+	provider            string
+	tool                bool
+	callID              string
+	name                string
+	arguments           string
+	intent              string
+	result              string
+	error               string
+	bashState           string
+	bashBackground      bool
+	subagentSetup       string
+	reasoningElapsedSec int
+	reasoningFinished   bool
+	width               int
+	selected            bool
+	selectedTableIndex  int
+	highlighted         bool
+	expanded            bool
+	collapsed           bool
+	streamingSpinner    bool
 }
 
 type transcriptRenderCacheEntry struct {
@@ -82,6 +85,7 @@ type transcriptRenderOptions struct {
 	showStreamingSpinner bool
 	groupTools           bool
 	bashStates           map[string]BashWidgetStatus
+	now                  time.Time
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
@@ -102,6 +106,10 @@ func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int,
 
 func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, opts transcriptRenderOptions) (RenderedTranscript, error) {
 	runner := opts.runner
+	now := opts.now
+	if now.IsZero() {
+		now = time.Now()
+	}
 	if width <= 0 {
 		return RenderedTranscript{}, fmt.Errorf("render width must be positive")
 	}
@@ -157,7 +165,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
 		highlighted := opts.highlightItemID != "" && string(item.ID) == opts.highlightItemID
 		bashStatus := effectiveBashStatus(item, opts.bashStates)
-		key := transcriptRenderCacheKeyFor(item, width, selected, selectedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus)
+		key := transcriptRenderCacheKeyFor(item, width, selected, selectedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus, now)
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
@@ -186,18 +194,19 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						wrapped, tableSpans = renderMarkdownWithTables(text, wrapWidth, lipgloss.NewStyle(), false, selectedTableIndex, true)
 					} else if item.Kind == transcript.KindReasoning {
 						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-						prefixWrapped := sealANSILines(ansi.Wrap("\x1b[37mThinking: \x1b[0m", wrapWidth, " "))
+						title := renderReasoningTitle(item, text, now)
+						prefixWrapped := sealANSILines(ansi.Wrap(title, wrapWidth, " "))
 						if collapsed {
-							wrapped = prefixWrapped + "\n" + sealANSILines(ansi.Wrap(baseStyle.Render(text), wrapWidth, " "))
+							wrapped = prefixWrapped
 						} else {
 							bodyWrapped, spans := renderMarkdownWithTables(text, wrapWidth, baseStyle, true, selectedTableIndex, true)
 							prefixRows := strings.Count(prefixWrapped, "\n") + 1
 							for i := range spans {
-								spans[i].Span.Start += prefixRows
-								spans[i].Span.End += prefixRows
+								spans[i].Span.Start += prefixRows + 1
+								spans[i].Span.End += prefixRows + 1
 							}
 							tableSpans = spans
-							wrapped = prefixWrapped + "\n" + bodyWrapped
+							wrapped = prefixWrapped + "\n\n" + bodyWrapped
 						}
 					} else {
 						wrapped = sealANSILines(ansi.Wrap(text, wrapWidth, " "))
@@ -284,13 +293,110 @@ func normalizedSpinnerText(runner string) (string, int) {
 	return spinnerText, ansi.StringWidth(spinnerText)
 }
 
+func isReasoningStreaming(item transcript.Item) bool {
+	return item.Kind == transcript.KindReasoning && item.State == transcript.StateStreaming && item.FinishedAt == nil
+}
+
+// shortcut: UTF-8 byte/4 estimate; upgrade if providers emit per-chunk reasoning token usage
+func estimateReasoningTokens(text string) int {
+	if text == "" {
+		return 0
+	}
+	return max(1, (len(text)+3)/4)
+}
+
+func formatCompactTokenEstimate(tokens int) string {
+	if tokens <= 1 {
+		return "~1 token"
+	}
+	if tokens < 1000 {
+		return fmt.Sprintf("~%d tokens", tokens)
+	}
+	k := strings.TrimSuffix(fmt.Sprintf("%.1f", float64(tokens)/1000.0), ".0")
+	return fmt.Sprintf("~%sk tokens", k)
+}
+
+func formatReasoningDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Second {
+		return "<1s"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+	return fmt.Sprintf("%dm %ds", int(d/time.Minute), int((d%time.Minute)/time.Second))
+}
+
+func reasoningDuration(item transcript.Item, now time.Time) (time.Duration, bool) {
+	if item.StartedAt == nil {
+		return 0, false
+	}
+	end := now
+	if item.FinishedAt != nil {
+		end = *item.FinishedAt
+	}
+	d := end.Sub(*item.StartedAt)
+	if d < 0 {
+		d = 0
+	}
+	return d, true
+}
+
+func renderReasoningTitle(item transcript.Item, rawText string, now time.Time) string {
+	active := isReasoningStreaming(item)
+	label := "Thought"
+	if active {
+		label = "Thinking..."
+	}
+	var parts []string
+	if d, ok := reasoningDuration(item, now); ok {
+		parts = append(parts, formatReasoningDuration(d))
+	}
+	if tokens := estimateReasoningTokens(rawText); tokens > 0 {
+		parts = append(parts, formatCompactTokenEstimate(tokens))
+	}
+	statusPrefix := ""
+	if !active {
+		switch item.State {
+		case transcript.StateCanceled:
+			statusPrefix = "canceled"
+		case transcript.StateFailed:
+			statusPrefix = "failed"
+		case transcript.StateIncomplete:
+			statusPrefix = "incomplete"
+		}
+	}
+	meta := ""
+	if statusPrefix != "" && len(parts) > 0 {
+		meta = fmt.Sprintf(" (%s · %s)", statusPrefix, strings.Join(parts, ", "))
+	} else if statusPrefix != "" {
+		meta = fmt.Sprintf(" (%s)", statusPrefix)
+	} else if len(parts) > 0 {
+		meta = fmt.Sprintf(" (%s)", strings.Join(parts, ", "))
+	}
+	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
+	metaStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	if meta == "" {
+		return titleStyle.Render(label)
+	}
+	return titleStyle.Render(label) + metaStyle.Render(meta)
+}
+
 func latestVisibleStreamingItemID(items []transcript.Item) transcript.ItemID {
 	for index := len(items) - 1; index >= 0; index-- {
 		item := items[index]
 		if !transcriptItemVisible(item) {
 			continue
 		}
-		if (item.Kind == transcript.KindReasoning || item.Kind == transcript.KindAssistantText) && item.State == transcript.StateStreaming {
+		if item.Kind == transcript.KindReasoning {
+			if isReasoningStreaming(item) {
+				return item.ID
+			}
+			return ""
+		}
+		if item.Kind == transcript.KindAssistantText && item.State == transcript.StateStreaming {
 			return item.ID
 		}
 		return ""
@@ -365,10 +471,17 @@ func effectiveBashStatus(item transcript.Item, bashStates map[string]BashWidgetS
 	return nil
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool, selectedTableIndex int, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus) transcriptRenderCacheKey {
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool, selectedTableIndex int, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus, now time.Time) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
 		selected: selected, selectedTableIndex: selectedTableIndex, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
+		reasoningElapsedSec: -1,
+	}
+	if item.Kind == transcript.KindReasoning {
+		key.reasoningFinished = !isReasoningStreaming(item)
+		if d, ok := reasoningDuration(item, now); ok {
+			key.reasoningElapsedSec = int(d / time.Second)
+		}
 	}
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
@@ -465,9 +578,6 @@ func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool
 		text := safeTranscriptText(item.Text)
 		if text == "" {
 			return "", false
-		}
-		if collapsed {
-			return "[collapsed]", true
 		}
 		return text, true
 	case transcript.KindToolInvocation:

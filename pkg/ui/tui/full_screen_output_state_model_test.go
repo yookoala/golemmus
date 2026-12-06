@@ -461,7 +461,7 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 
 	model := NewBasicStateModel()
 	model.Initialized = true
-	model.ViewWidth = 24
+	model.ViewWidth = 40
 	model.ViewHeight = 4
 	model.OutputBox.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "generation-1",
@@ -471,15 +471,15 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 	model.resize(model.ViewWidth, model.ViewHeight)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 	gotLines := strings.Split(ansi.Strip(full.OutputBox.Content), "\n")
-	if len(gotLines) < 3 || !strings.HasSuffix(gotLines[1], " Thinking: ") || gotLines[2] != "▎ first thinking row" {
-		t.Fatalf("full-screen reasoning label is not on its own row: %q", ansi.Strip(full.OutputBox.Content))
+	if len(gotLines) < 4 || !strings.Contains(gotLines[1], "Thinking...") || gotLines[2] != "▎ " || gotLines[3] != "▎ first thinking row" {
+		t.Fatalf("full-screen reasoning label + blank bar line mismatch: %q", ansi.Strip(full.OutputBox.Content))
 	}
-	full.OutputBox.Viewport.SetYOffset(2)
+	full.OutputBox.Viewport.SetYOffset(3)
 
 	viewLines := strings.Split(full.View(), "\n")
 	contentLines := viewLines[:len(viewLines)-1]
-	if strings.Contains(ansi.Strip(strings.Join(contentLines, "\n")), "Thinking:") {
-		t.Fatalf("expected Thinking: prefix to be scrolled above view, got %q", contentLines)
+	if strings.Contains(ansi.Strip(strings.Join(contentLines, "\n")), "Thinking...") {
+		t.Fatalf("expected Thinking... prefix to be scrolled above view, got %q", contentLines)
 	}
 	for row, line := range contentLines {
 		if strings.TrimSpace(ansi.Strip(line)) == "" {
