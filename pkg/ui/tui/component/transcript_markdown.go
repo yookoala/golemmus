@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	transcriptMarkdownBorderColor        = "#334155"
-	transcriptTableSelectedBorderColor   = "#5EEAD4"
-	transcriptTableClipCueUnselected     = "#64748B"
-	transcriptTableClipCueSelected       = "#5EEAD4"
-	tableSubwidgetPrefix                 = "table:"
+	transcriptMarkdownBorderColor      = "#334155"
+	transcriptTableSelectedBorderColor = "#5EEAD4"
+	transcriptTableClipCueUnselected   = "#64748B"
+	transcriptTableClipCueSelected     = "#5EEAD4"
+	tableSubwidgetPrefix               = "table:"
 )
 
 // TableAlignment represents the horizontal alignment of a GFM table column.

@@ -31,17 +31,17 @@ type AgentClient interface {
 
 type BasicStateModel struct {
 	GlobalState
-	Focus                  BasicStateFocus
-	InputBox               component.InputBoxCompModel
-	OutputBox              component.OutputBoxCompModel
-	Sidebar                component.SidebarCompModel
-	ModelSelector          component.ModelSelectorModel
-	SettingsPalette        component.SettingsPaletteModel
-	ExecutorsPopup         component.ExecutorsPopupModel
-	SessionBrowser         component.SessionBrowserModel
-	RewindPicker           component.RewindPickerModel
-	BashModal              component.BashModalModel
-	TableModal             component.TableModalModel
+	Focus                     BasicStateFocus
+	InputBox                  component.InputBoxCompModel
+	OutputBox                 component.OutputBoxCompModel
+	Sidebar                   component.SidebarCompModel
+	ModelSelector             component.ModelSelectorModel
+	SettingsPalette           component.SettingsPaletteModel
+	ExecutorsPopup            component.ExecutorsPopupModel
+	SessionBrowser            component.SessionBrowserModel
+	RewindPicker              component.RewindPickerModel
+	BashModal                 component.BashModalModel
+	TableModal                component.TableModalModel
 	StopConfirmationUntil     time.Time
 	SubagentStopConfirmID     string
 	SubagentStopConfirmUntil  time.Time
@@ -50,22 +50,22 @@ type BasicStateModel struct {
 	BackgroundDrawerTab       backgroundDrawerTab
 	BackgroundDrawerShowEnded bool
 	ModelSelectorVisible      bool
-	SettingsPaletteVisible bool
-	ExecutorsPopupVisible  bool
-	SessionBrowserVisible  bool
-	RewindPickerVisible    bool
-	BashModalVisible       bool
-	bashModalPrevFocus     BasicStateFocus
-	TableModalVisible      bool
-	tableModalPrevFocus    BasicStateFocus
-	executorFlow           *executorFlowState
-	sessionSandbox         *wire.SandboxSessionStateInfo
-	CommandsLoaded         bool
-	Selection              *agent.SelectionRequest
-	PromptHistoryIndex     int
-	PromptHistoryDraft     string
-	paletteSavedDraft      string
-	paletteSaveActive      bool
+	SettingsPaletteVisible    bool
+	ExecutorsPopupVisible     bool
+	SessionBrowserVisible     bool
+	RewindPickerVisible       bool
+	BashModalVisible          bool
+	bashModalPrevFocus        BasicStateFocus
+	TableModalVisible         bool
+	tableModalPrevFocus       BasicStateFocus
+	executorFlow              *executorFlowState
+	sessionSandbox            *wire.SandboxSessionStateInfo
+	CommandsLoaded            bool
+	Selection                 *agent.SelectionRequest
+	PromptHistoryIndex        int
+	PromptHistoryDraft        string
+	paletteSavedDraft         string
+	paletteSaveActive         bool
 }
 
 const stopConfirmationWindow = 2 * time.Second
