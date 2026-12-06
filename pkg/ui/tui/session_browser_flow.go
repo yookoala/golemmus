@@ -481,8 +481,16 @@ func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateMode
 			tab.ExecutorID = m.effectiveExecutorID()
 		}
 		tab.Status = agent.SubagentStatus(summary.State)
+		tab.Background = summary.Background
+		if summary.Setup != nil {
+			tab.Setup = summary.Setup
+			if tab.Conversation != nil {
+				tab.Conversation.EnsureSubagentSetup(summary.Setup)
+			}
+		}
 		tab.Receiving = tab.Status == agent.SubagentStatusRunning || tab.Status == agent.SubagentStatusWaitingForSubagent
 	}
+	m.resize(m.ViewWidth, m.ViewHeight)
 	return *m, nil
 }
 

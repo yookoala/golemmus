@@ -1298,8 +1298,8 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 		t.Fatalf("next tab = %q, conversation bound to child: %t", model.ActiveTabID, model.OutputBox.Conversation == child.Conversation)
 	}
 	view := model.View()
-	if !strings.Contains(view, "[#1 researcher") || !strings.Contains(view, "SUBAGENTS") || !strings.Contains(view, "1 running") {
-		t.Fatalf("subagent tab/sidebar summary missing from view: %q", view)
+	if !strings.Contains(view, "Subagent: researcher [running]") || !strings.Contains(view, "SUBAGENTS") || !strings.Contains(view, "1 running") {
+		t.Fatalf("subagent title/sidebar summary missing from view: %q", view)
 	}
 	if model.Sidebar.AgentName != "researcher" || model.Sidebar.Provider != "provider-child" || model.Sidebar.Model != "model-child" {
 		t.Fatalf("sidebar does not describe selected subagent: %+v", model.Sidebar)
@@ -1323,10 +1323,17 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 		t.Fatalf("primary output mixed in child transcript: %q", model.OutputBox.Content)
 	}
 	model.MouseMode = true
-	updated, _ = model.Update(tea.MouseMsg{X: 10, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	// Click bottom background status bar to open drawer, then click first row to open subagent view.
+	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: model.ViewHeight - 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	model = updated.(BasicStateModel)
+	if !model.BackgroundDrawerOpen {
+		t.Fatalf("status bar click did not open background drawer")
+	}
+	drawerTop := model.ViewHeight - model.backgroundBarHeight()
+	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: drawerTop, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
 	if model.ActiveTabID != child.ID || model.OutputBox.Conversation != child.Conversation {
-		t.Fatalf("tab-bar click did not select subagent: active=%q", model.ActiveTabID)
+		t.Fatalf("drawer row click did not select subagent: active=%q", model.ActiveTabID)
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindSubagent,
@@ -1482,16 +1489,16 @@ func TestBasicStateModelExecutorSwitchDetachesAndReattachesIdleSubagentTabs(t *t
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(switchCmd())
 	model = updated.(BasicStateModel)
-	if model.ExecutorID != "local" || model.ActiveTabID != "" || len(model.tabBarEntries()) != 1 || model.SubagentSummary() != "-" {
-		t.Fatalf("subagent tab remained visible after switching away: executor=%q active=%q tabs=%+v summary=%q", model.ExecutorID, model.ActiveTabID, model.tabBarEntries(), model.SubagentSummary())
+	if model.ExecutorID != "local" || model.ActiveTabID != "" || len(model.VisibleSubagents()) != 0 || model.SubagentSummary() != "-" {
+		t.Fatalf("subagent tab remained visible after switching away: executor=%q active=%q visible=%d summary=%q", model.ExecutorID, model.ActiveTabID, len(model.VisibleSubagents()), model.SubagentSummary())
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Kind:          agent.EventKindExecutorState,
 		ExecutorState: &agent.ExecutorState{ID: "executor-a", Label: "alpha"},
 	}})
 	model = updated.(BasicStateModel)
-	if len(model.tabBarEntries()) != 2 || model.SubagentSummary() != "1 done" || model.SelectTab("child-a") != true {
-		t.Fatalf("subagent tab did not reattach after switching back: tabs=%+v summary=%q", model.tabBarEntries(), model.SubagentSummary())
+	if len(model.VisibleSubagents()) != 1 || model.SubagentSummary() != "1 done" || model.SelectTab("child-a") != true {
+		t.Fatalf("subagent tab did not reattach after switching back: visible=%d summary=%q", len(model.VisibleSubagents()), model.SubagentSummary())
 	}
 }
 
@@ -4556,5 +4563,324 @@ func TestBasicStateModelModelSwitchMorphsSingleWidgetAndDropsUserCancel(t *testi
 	m = updated.(BasicStateModel)
 	if items := m.OutputBox.Transcript.Snapshot().Items; len(items) != 1 {
 		t.Fatalf("user-canceled model switch should leave no extra transcript item, got %+v", items)
+	}
+}
+
+type subagentControlTestClient struct {
+	*browserFlowTestClient
+	terminatedID     string
+	terminatedReason string
+	backgroundedID   string
+}
+
+func (c *subagentControlTestClient) TerminateSubagent(subagentID, reason string) error {
+	c.terminatedID = subagentID
+	c.terminatedReason = reason
+	return nil
+}
+
+func (c *subagentControlTestClient) BackgroundSubagent(subagentID string) (bool, error) {
+	c.backgroundedID = subagentID
+	return true, nil
+}
+
+func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
+	client := &subagentControlTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = updated.(BasicStateModel)
+
+	// No subagents or background bash -> status bar hidden.
+	if m.backgroundBarHeight() != 0 {
+		t.Fatalf("backgroundBarHeight with no items = %d, want 0", m.backgroundBarHeight())
+	}
+
+	// Add 2 subagents (1 running, 1 done) and 1 background bash job (running).
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-1", Name: "researcher", Status: agent.SubagentStatusRunning, Background: false,
+			Setup: &agent.SubagentSetup{
+				ProfileName: "researcher", ModelID: "gpt-5", ProviderName: "OpenAI",
+				TaskDescription: "Inspect repo", Prompt: "Check pkg/hub", AllowedTools: []string{"read"},
+			},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-2",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-2", Name: "reviewer", Status: agent.SubagentStatusSucceeded, Background: true,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindBash,
+		Bash: &agent.BashEvent{
+			JobID: "bash-1", CallID: "call-bash-1", Command: "sleep 60",
+			Description: "Long build", State: "running", Background: true,
+			StartedAt: time.Now(),
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "2 subagents (1 running) · 1 bash (1 running)") || !strings.Contains(view, "[↓ browse]") {
+		t.Fatalf("background status line missing expected counts:\n%s", view)
+	}
+	if strings.Contains(view, "[#1 researcher") {
+		t.Fatalf("old top tab bar should not be rendered:\n%s", view)
+	}
+
+	// Pressing Down from empty input box opens the drawer.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	if !m.BackgroundDrawerOpen || m.Focus != FocusBackgroundDrawer || m.BackgroundDrawerIndex != 0 {
+		t.Fatalf("Down from empty input did not open drawer: open=%t focus=%v idx=%d", m.BackgroundDrawerOpen, m.Focus, m.BackgroundDrawerIndex)
+	}
+	drawerView := ansi.Strip(m.View())
+	if !strings.Contains(drawerView, "[agent]") || !strings.Contains(drawerView, "researcher") || !strings.Contains(drawerView, "[bash]") || !strings.Contains(drawerView, "Long build") {
+		t.Fatalf("drawer view missing items:\n%s", drawerView)
+	}
+
+	// Up from index 0 closes drawer and returns focus to InputBox.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerOpen || m.Focus != FocusInputBox {
+		t.Fatalf("Up at index 0 did not return to InputBox: open=%t focus=%v", m.BackgroundDrawerOpen, m.Focus)
+	}
+
+	// Multi-line unsent prompt: Down from line 0 moves to line 1 (does NOT open drawer yet);
+	// Down from last line opens drawer.
+	m.InputBox.SetValue("line one\nline two")
+	m.InputBox.CursorToInputStart()
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerOpen {
+		t.Fatal("Down from first line of multi-line prompt should move cursor, not open drawer")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	if !m.BackgroundDrawerOpen || m.Focus != FocusBackgroundDrawer {
+		t.Fatalf("Down from last line of multi-line prompt did not open drawer: open=%t focus=%v", m.BackgroundDrawerOpen, m.Focus)
+	}
+
+	// Esc closes drawer and returns to InputBox.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerOpen || m.Focus != FocusInputBox {
+		t.Fatalf("Esc did not close drawer: open=%t focus=%v", m.BackgroundDrawerOpen, m.Focus)
+	}
+
+	// Prompt history navigation (PromptHistoryIndex >= 0) must NOT be hijacked by drawer.
+	m.PromptHistory = []db.PromptHistory{{ID: 1, Content: "first prompt"}, {ID: 2, Content: "second prompt"}}
+	m.InputBox.SetValue("")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = updated.(BasicStateModel)
+	if m.PromptHistoryIndex < 0 {
+		t.Fatalf("Up did not enter prompt history: idx=%d", m.PromptHistoryIndex)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerOpen {
+		t.Fatal("Down while navigating prompt history hijacked into background drawer")
+	}
+
+	// Slash palette open must NOT be hijacked by drawer.
+	m.syncAgentCommands()
+	m.InputBox.SetValue("/")
+	m.resize(m.ViewWidth, m.ViewHeight)
+	if m.InputBox.PaletteRows() == 0 {
+		t.Fatal("expected slash palette to be open")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerOpen {
+		t.Fatal("Down while slash palette open hijacked into background drawer")
+	}
+
+	// Navigate in drawer: Down -> Down (bash job) -> Enter opens BashModal.
+	m.resetPromptHistoryNavigation()
+	m.InputBox.SetValue("")
+	m.resize(m.ViewWidth, m.ViewHeight)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // open drawer (idx 0 = sub-1)
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // idx 1 = sub-2
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}) // idx 2 = bash-1
+	m = updated.(BasicStateModel)
+	if m.BackgroundDrawerIndex != 2 {
+		t.Fatalf("drawer index = %d, want 2", m.BackgroundDrawerIndex)
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	if !m.BashModalVisible || m.BashModal.Data.JobID != "bash-1" {
+		t.Fatalf("Enter on bash item did not open BashModal: visible=%t job=%q", m.BashModalVisible, m.BashModal.Data.JobID)
+	}
+	// Close BashModal.
+	updated, closeCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(BasicStateModel)
+	if closeCmd != nil {
+		updated, _ = m.Update(closeCmd())
+		m = updated.(BasicStateModel)
+	}
+	if m.BashModalVisible {
+		t.Fatal("Esc did not close BashModal")
+	}
+
+	// Reopen drawer and press 'd' on finished subagent (idx 1 = sub-2) to dismiss it.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = updated.(BasicStateModel)
+	if len(m.VisibleSubagents()) != 1 || m.VisibleSubagents()[0].ID != "sub-1" {
+		t.Fatalf("d in drawer did not dismiss finished subagent: visible=%+v", m.VisibleSubagents())
+	}
+
+	// Open subagent view with Enter on index 0 (sub-1).
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp}) // back to idx 0
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	if m.ActiveTabID != "sub-1" || m.Focus != FocusOutputBox || !m.OutputBox.Focused {
+		t.Fatalf("Enter on subagent did not open inputless subagent view: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	}
+}
+
+func TestSubagentViewInputlessShortcutsAndControls(t *testing.T) {
+	client := &subagentControlTestClient{browserFlowTestClient: &browserFlowTestClient{}}
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = updated.(BasicStateModel)
+
+	// Spawn foreground running subagent with setup block, and a second finished subagent.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-run",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-run", Name: "researcher", Status: agent.SubagentStatusRunning, Background: false,
+			Setup: &agent.SubagentSetup{
+				ProfileName: "researcher", ModelID: "gpt-5", ProviderName: "OpenAI",
+				ContextSize: 128000, Prompt: "Audit pkg/hub", AllowedTools: []string{"glob", "read"},
+			},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-done",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-done", Name: "reviewer", Status: agent.SubagentStatusSucceeded, Background: true,
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Enter subagent view for sub-run.
+	m.SelectTab("sub-run")
+	m.activateCurrentTab()
+
+	if m.Focus != FocusOutputBox || !m.OutputBox.Focused {
+		t.Fatalf("subagent view did not auto-focus OutputBox: focus=%v outFocused=%t", m.Focus, m.OutputBox.Focused)
+	}
+	view := ansi.Strip(m.View())
+	for _, want := range []string{
+		"Subagent: researcher [running]",
+		"▾ Subagent Setup",
+		"Audit pkg/hub",
+		"[x] Stop",
+		"[b] Background",
+		"[Esc] Primary",
+		"[←/→] Switch",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("subagent view missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "Type a message") {
+		t.Fatalf("subagent view should hide InputBox:\n%s", view)
+	}
+
+	// Enter toggles the collapsible Subagent Setup block.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	if collapsed := ansi.Strip(m.OutputBox.Content); !strings.Contains(collapsed, "▸ Subagent Setup") {
+		t.Fatalf("Enter in subagent view did not collapse setup block:\n%s", collapsed)
+	}
+
+	// 'b' calls BackgroundSubagent.
+	updated, bgCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	m = updated.(BasicStateModel)
+	if bgCmd == nil {
+		t.Fatal("'b' on foreground running subagent returned nil cmd")
+	}
+	updated, _ = m.Update(bgCmd())
+	m = updated.(BasicStateModel)
+	if client.backgroundedID != "sub-run" {
+		t.Fatalf("BackgroundSubagent called with %q, want sub-run", client.backgroundedID)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "[b] Background") {
+		t.Fatalf("already-backgrounded subagent should hide [b] Background shortcut")
+	}
+
+	// First 'x' arms 2s confirmation; second 'x' invokes TerminateSubagent.
+	updated, stopCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = updated.(BasicStateModel)
+	if stopCmd != nil || client.terminatedID != "" {
+		t.Fatal("first 'x' should only arm confirmation, not terminate immediately")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "Press x again to stop subagent") {
+		t.Fatalf("confirmation prompt missing after first 'x':\n%s", ansi.Strip(m.View()))
+	}
+	updated, stopCmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = updated.(BasicStateModel)
+	if stopCmd == nil {
+		t.Fatal("second 'x' did not return terminate cmd")
+	}
+	updated, _ = m.Update(stopCmd())
+	m = updated.(BasicStateModel)
+	if client.terminatedID != "sub-run" {
+		t.Fatalf("TerminateSubagent called with %q, want sub-run", client.terminatedID)
+	}
+
+	// Right arrow switches to sub-done (finished subagent).
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = updated.(BasicStateModel)
+	if m.ActiveTabID != "sub-done" {
+		t.Fatalf("Right arrow did not switch to sub-done: active=%q", m.ActiveTabID)
+	}
+	doneView := ansi.Strip(m.View())
+	if !strings.Contains(doneView, "[d] Dismiss") || strings.Contains(doneView, "[x] Stop") {
+		t.Fatalf("finished subagent action bar mismatch:\n%s", doneView)
+	}
+
+	// 'd' dismisses finished subagent and returns to Primary with InputBox focused.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	m = updated.(BasicStateModel)
+	if m.ActiveTabID != "" || m.Focus != FocusInputBox || m.OutputBox.Focused {
+		t.Fatalf("d did not return to Primary with InputBox focus: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	}
+	if len(m.VisibleSubagents()) != 1 {
+		t.Fatalf("VisibleSubagents after dismiss = %d, want 1", len(m.VisibleSubagents()))
+	}
+
+	// Open sub-run again and press Esc -> returns to Primary and restores InputBox focus.
+	m.SelectTab("sub-run")
+	m.activateCurrentTab()
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(BasicStateModel)
+	if m.ActiveTabID != "" || m.Focus != FocusInputBox || m.OutputBox.Focused {
+		t.Fatalf("Esc did not return to Primary with InputBox focus: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	}
+
+	// Viewer role hides mutating [x] Stop and [b] Background shortcuts.
+	m.SessionRole = "viewer"
+	m.Subagents[0].Background = false
+	m.SelectTab("sub-run")
+	m.activateCurrentTab()
+	viewerView := ansi.Strip(m.View())
+	if strings.Contains(viewerView, "[x] Stop") || strings.Contains(viewerView, "[b] Background") {
+		t.Fatalf("viewer subagent view should hide Stop/Background shortcuts:\n%s", viewerView)
 	}
 }

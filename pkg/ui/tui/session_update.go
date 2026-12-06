@@ -305,6 +305,14 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				tab.ProviderName = subagent.ProviderName
 				tab.ModelID = subagent.ModelID
 				tab.Status = subagent.Status
+				tab.Background = subagent.Background
+				if subagent.Setup != nil {
+					tab.Setup = subagent.Setup
+					if tab.Conversation != nil {
+						tab.Conversation.EnsureSubagentSetup(subagent.Setup)
+					}
+					effect.RefreshConversation = true
+				}
 				tab.Receiving = subagent.Status == agent.SubagentStatusRunning || subagent.Status == agent.SubagentStatusWaitingForSubagent
 				switch subagent.Status {
 				case agent.SubagentStatusWaitingForSubagent:
