@@ -41,12 +41,14 @@ type BasicStateModel struct {
 	SessionBrowser         component.SessionBrowserModel
 	RewindPicker           component.RewindPickerModel
 	BashModal              component.BashModalModel
-	StopConfirmationUntil    time.Time
-	SubagentStopConfirmID    string
-	SubagentStopConfirmUntil time.Time
-	BackgroundDrawerOpen     bool
-	BackgroundDrawerIndex    int
-	ModelSelectorVisible     bool
+	StopConfirmationUntil     time.Time
+	SubagentStopConfirmID     string
+	SubagentStopConfirmUntil  time.Time
+	BackgroundDrawerOpen      bool
+	BackgroundDrawerIndex     int
+	BackgroundDrawerTab       backgroundDrawerTab
+	BackgroundDrawerShowEnded bool
+	ModelSelectorVisible      bool
 	SettingsPaletteVisible bool
 	ExecutorsPopupVisible  bool
 	SessionBrowserVisible  bool
@@ -752,15 +754,19 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		statusTime := time.Now()
 		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount
 		if m.BackgroundDrawerOpen {
-			items := m.backgroundDrawerItems()
-			if len(items) == 0 {
+			if !m.hasAnyBackgroundEntries() {
 				m.BackgroundDrawerOpen = false
 				if m.Focus == FocusBackgroundDrawer {
 					m.Focus = FocusInputBox
 					m.InputBox.Focus()
 				}
-			} else if m.BackgroundDrawerIndex >= len(items) {
-				m.BackgroundDrawerIndex = len(items) - 1
+			} else {
+				items := m.backgroundDrawerItems()
+				if len(items) == 0 {
+					m.BackgroundDrawerIndex = 0
+				} else if m.BackgroundDrawerIndex >= len(items) {
+					m.BackgroundDrawerIndex = len(items) - 1
+				}
 			}
 		}
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
@@ -851,20 +857,33 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if bgBarHeight := m.backgroundBarHeight(); bgBarHeight > 0 {
 				bgBarStartY := m.ViewHeight - bgBarHeight
 				if msg.Button == tea.MouseButtonLeft && msg.X >= 0 && msg.X < mainWidth && msg.Y >= bgBarStartY && msg.Y < m.ViewHeight {
-					items := m.backgroundDrawerItems()
 					if !m.BackgroundDrawerOpen {
-						m.BackgroundDrawerOpen = true
+						m.openBackgroundDrawer()
+						return m, nil
+					}
+					relY := msg.Y - bgBarStartY
+					if relY == 0 {
+						if m.BackgroundDrawerTab == bgDrawerTabSubagents {
+							m.BackgroundDrawerTab = bgDrawerTabBash
+						} else {
+							m.BackgroundDrawerTab = bgDrawerTabSubagents
+						}
 						m.BackgroundDrawerIndex = 0
-						m.Focus = FocusBackgroundDrawer
-						m.InputBox.Blur()
 						m.resize(m.ViewWidth, m.ViewHeight)
 						return m, nil
 					}
-					rowIdx := msg.Y - bgBarStartY
-					start, end := m.backgroundDrawerWindow(len(items))
-					if rowIdx >= 0 && start+rowIdx < end {
-						m.BackgroundDrawerIndex = start + rowIdx
-						return m.openBackgroundDrawerItem(items[start+rowIdx])
+					items := m.backgroundDrawerItems()
+					bodyRows := max(1, min(len(items), maxBackgroundDrawerRows))
+					if relY >= 1 && relY <= bodyRows {
+						if len(items) > 0 {
+							rowIdx := relY - 1
+							start, end := m.backgroundDrawerWindow(len(items))
+							if start+rowIdx < end {
+								m.BackgroundDrawerIndex = start + rowIdx
+								return m.openBackgroundDrawerItem(items[start+rowIdx])
+							}
+						}
+						return m, nil
 					}
 					return m.closeBackgroundDrawer()
 				}
@@ -1050,12 +1069,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.PromptDraft = m.InputBox.Value()
 				return m, cmd
 			}
-			if msg.String() == "down" && m.PromptHistoryIndex == -1 && m.InputBox.TextArea.Line() == m.InputBox.TextArea.LineCount()-1 && len(m.backgroundDrawerItems()) > 0 {
-				m.BackgroundDrawerOpen = true
-				m.BackgroundDrawerIndex = 0
-				m.Focus = FocusBackgroundDrawer
-				m.InputBox.Blur()
-				m.resize(m.ViewWidth, m.ViewHeight)
+			if msg.String() == "down" && m.PromptHistoryIndex == -1 && m.InputBox.TextArea.Line() == m.InputBox.TextArea.LineCount()-1 && m.hasAnyBackgroundEntries() {
+				m.openBackgroundDrawer()
 				return m, nil
 			}
 			if msg.String() == "up" && m.InputBox.CursorAtInputStart() {

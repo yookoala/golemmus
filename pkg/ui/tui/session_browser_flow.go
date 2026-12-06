@@ -355,6 +355,8 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	m.ActiveTabID = ""
 	m.BackgroundDrawerOpen = false
 	m.BackgroundDrawerIndex = 0
+	m.BackgroundDrawerTab = bgDrawerTabSubagents
+	m.BackgroundDrawerShowEnded = false
 	m.SubagentStopConfirmID = ""
 	m.SubagentStopConfirmUntil = time.Time{}
 	m.OutputBox.Focused = false

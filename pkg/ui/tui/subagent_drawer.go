@@ -21,6 +21,13 @@ type subagentControlResultMsg struct {
 	err          error
 }
 
+type backgroundDrawerTab int
+
+const (
+	bgDrawerTabSubagents backgroundDrawerTab = iota
+	bgDrawerTabBash
+)
+
 type backgroundDrawerItemKind int
 
 const (
@@ -47,6 +54,63 @@ func isSubagentActive(status agent.SubagentStatus) bool {
 
 func isSubagentFinished(status agent.SubagentStatus) bool {
 	return status == agent.SubagentStatusSucceeded || status == agent.SubagentStatusFailed || status == agent.SubagentStatusCanceled
+}
+
+func (m BasicStateModel) runningSubagentCount() int {
+	count := 0
+	for _, tab := range m.VisibleSubagents() {
+		if tab != nil && isSubagentActive(tab.Status) {
+			count++
+		}
+	}
+	return count
+}
+
+func (m BasicStateModel) endedSubagentCount() int {
+	count := 0
+	for _, tab := range m.VisibleSubagents() {
+		if tab != nil && isSubagentFinished(tab.Status) {
+			count++
+		}
+	}
+	return count
+}
+
+func (m BasicStateModel) endedBackgroundBashCount() int {
+	count := 0
+	for _, job := range m.visibleBackgroundBashJobs() {
+		if job != nil && job.State != "running" {
+			count++
+		}
+	}
+	return count
+}
+
+func (m BasicStateModel) hasAnyBackgroundEntries() bool {
+	return len(m.VisibleSubagents()) > 0 || len(m.visibleBackgroundBashJobs()) > 0
+}
+
+func (m BasicStateModel) defaultBackgroundDrawerTab() backgroundDrawerTab {
+	if m.runningSubagentCount() > 0 {
+		return bgDrawerTabSubagents
+	}
+	if m.runningBackgroundBashCount() > 0 {
+		return bgDrawerTabBash
+	}
+	if len(m.VisibleSubagents()) > 0 {
+		return bgDrawerTabSubagents
+	}
+	return bgDrawerTabBash
+}
+
+func (m *BasicStateModel) openBackgroundDrawer() {
+	m.BackgroundDrawerOpen = true
+	m.BackgroundDrawerTab = m.defaultBackgroundDrawerTab()
+	m.BackgroundDrawerIndex = 0
+	m.BackgroundDrawerShowEnded = false
+	m.Focus = FocusBackgroundDrawer
+	m.InputBox.Blur()
+	m.resize(m.ViewWidth, m.ViewHeight)
 }
 
 func (m *BasicStateModel) subagentStopConfirmActive(subagentID string, now time.Time) bool {
@@ -98,70 +162,93 @@ func (m *BasicStateModel) backgroundSubagentCmd(subagentID string) tea.Cmd {
 	}
 }
 
+func (m BasicStateModel) backgroundDrawerItemsForTab(tab backgroundDrawerTab, showEnded bool) []backgroundDrawerItem {
+	switch tab {
+	case bgDrawerTabBash:
+		bashJobs := m.visibleBackgroundBashJobs()
+		active := make([]backgroundDrawerItem, 0, len(bashJobs))
+		ended := make([]backgroundDrawerItem, 0, len(bashJobs))
+		for _, job := range bashJobs {
+			if job == nil {
+				continue
+			}
+			label := strings.TrimSpace(job.Description)
+			if label == "" {
+				label = strings.TrimSpace(job.Command)
+			}
+			if label == "" {
+				label = job.JobID
+			}
+			item := backgroundDrawerItem{
+				Kind:       bgDrawerBash,
+				JobID:      job.JobID,
+				CallID:     job.CallID,
+				Label:      label,
+				Status:     job.State,
+				Running:    job.State == "running",
+				Background: true,
+				Finished:   job.State != "running",
+			}
+			if item.Running {
+				active = append(active, item)
+			} else if showEnded {
+				ended = append(ended, item)
+			}
+		}
+		return append(active, ended...)
+	default:
+		subagents := m.VisibleSubagents()
+		active := make([]backgroundDrawerItem, 0, len(subagents))
+		ended := make([]backgroundDrawerItem, 0, len(subagents))
+		for _, sub := range subagents {
+			if sub == nil {
+				continue
+			}
+			label := strings.TrimSpace(sub.Name)
+			if label == "" {
+				label = "subagent"
+			}
+			detail := strings.TrimSpace(sub.ModelID)
+			if sub.Setup != nil && strings.TrimSpace(sub.Setup.TaskDescription) != "" {
+				detail = strings.TrimSpace(sub.Setup.TaskDescription)
+			}
+			item := backgroundDrawerItem{
+				Kind:       bgDrawerSubagent,
+				SubagentID: sub.ID,
+				Label:      label,
+				Detail:     detail,
+				Status:     string(sub.Status),
+				Running:    isSubagentActive(sub.Status),
+				Background: sub.Background,
+				Finished:   isSubagentFinished(sub.Status),
+			}
+			if item.Running {
+				active = append(active, item)
+			} else if showEnded {
+				ended = append(ended, item)
+			}
+		}
+		return append(active, ended...)
+	}
+}
+
 func (m BasicStateModel) backgroundDrawerItems() []backgroundDrawerItem {
-	subagents := m.VisibleSubagents()
-	bashJobs := m.visibleBackgroundBashJobs()
-	items := make([]backgroundDrawerItem, 0, len(subagents)+len(bashJobs))
-	for _, tab := range subagents {
-		if tab == nil {
-			continue
-		}
-		label := strings.TrimSpace(tab.Name)
-		if label == "" {
-			label = "subagent"
-		}
-		detail := strings.TrimSpace(tab.ModelID)
-		if tab.Setup != nil && strings.TrimSpace(tab.Setup.TaskDescription) != "" {
-			detail = strings.TrimSpace(tab.Setup.TaskDescription)
-		}
-		items = append(items, backgroundDrawerItem{
-			Kind:       bgDrawerSubagent,
-			SubagentID: tab.ID,
-			Label:      label,
-			Detail:     detail,
-			Status:     string(tab.Status),
-			Running:    isSubagentActive(tab.Status),
-			Background: tab.Background,
-			Finished:   isSubagentFinished(tab.Status),
-		})
-	}
-	for _, job := range bashJobs {
-		if job == nil {
-			continue
-		}
-		label := strings.TrimSpace(job.Description)
-		if label == "" {
-			label = strings.TrimSpace(job.Command)
-		}
-		if label == "" {
-			label = job.JobID
-		}
-		items = append(items, backgroundDrawerItem{
-			Kind:       bgDrawerBash,
-			JobID:      job.JobID,
-			CallID:     job.CallID,
-			Label:      label,
-			Status:     job.State,
-			Running:    job.State == "running",
-			Background: true,
-			Finished:   job.State != "running",
-		})
-	}
-	return items
+	return m.backgroundDrawerItemsForTab(m.BackgroundDrawerTab, m.BackgroundDrawerShowEnded)
 }
 
 func (m BasicStateModel) backgroundBarHeight() int {
 	if m.ActiveSubagentTab() != nil {
 		return 0
 	}
-	items := m.backgroundDrawerItems()
-	if len(items) == 0 {
+	if !m.BackgroundDrawerOpen {
+		if m.runningSubagentCount() > 0 || m.runningBackgroundBashCount() > 0 {
+			return 1
+		}
 		return 0
 	}
-	if !m.BackgroundDrawerOpen {
-		return 1
-	}
-	return 1 + min(len(items), maxBackgroundDrawerRows)
+	items := m.backgroundDrawerItems()
+	bodyRows := max(1, min(len(items), maxBackgroundDrawerRows))
+	return 1 + bodyRows + 1
 }
 
 func (m BasicStateModel) backgroundDrawerWindow(total int) (start, end int) {
@@ -179,41 +266,21 @@ func (m BasicStateModel) backgroundDrawerWindow(total int) (start, end int) {
 }
 
 func (m BasicStateModel) backgroundStatusBarView(width int) string {
-	subagents := m.VisibleSubagents()
-	bashJobs := m.visibleBackgroundBashJobs()
-	if len(subagents) == 0 && len(bashJobs) == 0 {
+	runningSubs := m.runningSubagentCount()
+	runningBash := m.runningBackgroundBashCount()
+	if runningSubs == 0 && runningBash == 0 {
 		return ""
 	}
 	var parts []string
-	if len(subagents) > 0 {
-		running := 0
-		for _, tab := range subagents {
-			if tab != nil && isSubagentActive(tab.Status) {
-				running++
-			}
-		}
+	if runningSubs > 0 {
 		noun := "subagents"
-		if len(subagents) == 1 {
+		if runningSubs == 1 {
 			noun = "subagent"
 		}
-		if running > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s (%d running)", len(subagents), noun, running))
-		} else {
-			parts = append(parts, fmt.Sprintf("%d %s", len(subagents), noun))
-		}
+		parts = append(parts, fmt.Sprintf("%d %s running", runningSubs, noun))
 	}
-	if len(bashJobs) > 0 {
-		running := 0
-		for _, job := range bashJobs {
-			if job != nil && job.State == "running" {
-				running++
-			}
-		}
-		if running > 0 {
-			parts = append(parts, fmt.Sprintf("%d bash (%d running)", len(bashJobs), running))
-		} else {
-			parts = append(parts, fmt.Sprintf("%d bash", len(bashJobs)))
-		}
+	if runningBash > 0 {
+		parts = append(parts, fmt.Sprintf("%d bash running", runningBash))
 	}
 	line := "↓ " + strings.Join(parts, " · ") + "  [↓ browse]"
 	innerWidth := max(1, width-bgStatusBarStyle.GetHorizontalFrameSize())
@@ -221,49 +288,100 @@ func (m BasicStateModel) backgroundStatusBarView(width int) string {
 }
 
 func (m BasicStateModel) backgroundDrawerView(width int) string {
-	items := m.backgroundDrawerItems()
-	if len(items) == 0 {
-		return ""
-	}
 	width = max(1, width)
-	selectedIdx := min(max(0, m.BackgroundDrawerIndex), len(items)-1)
-	start, end := m.backgroundDrawerWindow(len(items))
-	rows := make([]string, 0, (end-start)+1)
-	for i := start; i < end; i++ {
-		item := items[i]
-		prefix := "  "
-		style := bgDrawerRowStyle
-		if i == selectedIdx {
-			prefix = "▸ "
-			style = bgDrawerSelectedRowStyle
-		}
-		kindTag := "[agent]"
-		icon := subagentStatusIcon(agent.SubagentStatus(item.Status))
-		if item.Kind == bgDrawerBash {
-			kindTag = "[bash]"
-			icon = bashDrawerStatusIcon(item.Status)
-		}
-		modeBadge := ""
-		if item.Kind == bgDrawerSubagent {
-			if item.Background {
-				modeBadge = " · bg"
-			} else if item.Running {
-				modeBadge = " · fg"
+	items := m.backgroundDrawerItems()
+
+	subLabel := fmt.Sprintf("Subagents (%d)", m.runningSubagentCount())
+	bashLabel := fmt.Sprintf("Bash (%d)", m.runningBackgroundBashCount())
+	if m.BackgroundDrawerShowEnded {
+		subTotal := len(m.backgroundDrawerItemsForTab(bgDrawerTabSubagents, true))
+		bashTotal := len(m.backgroundDrawerItemsForTab(bgDrawerTabBash, true))
+		subLabel = fmt.Sprintf("Subagents (%d)", subTotal)
+		bashLabel = fmt.Sprintf("Bash (%d)", bashTotal)
+	}
+	var subTabStr, bashTabStr string
+	if m.BackgroundDrawerTab == bgDrawerTabSubagents {
+		subTabStr = bgDrawerActiveTabStyle.Render("[" + subLabel + "]")
+		bashTabStr = bgDrawerInactiveTabStyle.Render(bashLabel)
+	} else {
+		subTabStr = bgDrawerInactiveTabStyle.Render(subLabel)
+		bashTabStr = bgDrawerActiveTabStyle.Render("[" + bashLabel + "]")
+	}
+	headerInnerWidth := max(1, width-bgDrawerHeaderStyle.GetHorizontalFrameSize())
+	header := bgDrawerHeaderStyle.Render(ansi.Truncate(subTabStr+"  "+bashTabStr, headerInnerWidth, "…"))
+
+	rows := make([]string, 0, maxBackgroundDrawerRows+2)
+	rows = append(rows, header)
+
+	selectedIdx := 0
+	if len(items) == 0 {
+		emptyMsg := "  No subagents"
+		if m.BackgroundDrawerTab == bgDrawerTabSubagents {
+			if ended := m.endedSubagentCount(); ended > 0 && !m.BackgroundDrawerShowEnded {
+				emptyMsg = fmt.Sprintf("  No active subagents — press Ctrl+A to show ended (%d)", ended)
+			}
+		} else {
+			if ended := m.endedBackgroundBashCount(); ended > 0 && !m.BackgroundDrawerShowEnded {
+				emptyMsg = fmt.Sprintf("  No active bash jobs — press Ctrl+A to show ended (%d)", ended)
+			} else {
+				emptyMsg = "  No background bash jobs"
 			}
 		}
-		label := strings.ReplaceAll(item.Label, "\n", " ")
-		line := fmt.Sprintf("%s%s %s %s (%s%s)", prefix, kindTag, icon, label, item.Status, modeBadge)
-		if item.Detail != "" {
-			detail := strings.ReplaceAll(item.Detail, "\n", " ")
-			line += " — " + detail
+		emptyInnerWidth := max(1, width-bgDrawerEmptyStyle.GetHorizontalFrameSize())
+		rows = append(rows, bgDrawerEmptyStyle.Render(ansi.Truncate(emptyMsg, emptyInnerWidth, "…")))
+	} else {
+		selectedIdx = min(max(0, m.BackgroundDrawerIndex), len(items)-1)
+		start, end := m.backgroundDrawerWindow(len(items))
+		for i := start; i < end; i++ {
+			item := items[i]
+			prefix := "  "
+			style := bgDrawerRowStyle
+			if i == selectedIdx {
+				prefix = "▸ "
+				style = bgDrawerSelectedRowStyle
+			}
+			icon := subagentStatusIcon(agent.SubagentStatus(item.Status))
+			if item.Kind == bgDrawerBash {
+				icon = bashDrawerStatusIcon(item.Status)
+			}
+			modeBadge := ""
+			if item.Kind == bgDrawerSubagent {
+				if item.Background {
+					modeBadge = " · bg"
+				} else if item.Running {
+					modeBadge = " · fg"
+				}
+			}
+			label := strings.ReplaceAll(item.Label, "\n", " ")
+			line := fmt.Sprintf("%s%s %s (%s%s)", prefix, icon, label, item.Status, modeBadge)
+			if item.Detail != "" {
+				detail := strings.ReplaceAll(item.Detail, "\n", " ")
+				line += " — " + detail
+			}
+			rowInnerWidth := max(1, width-style.GetHorizontalFrameSize())
+			rows = append(rows, style.Render(ansi.Truncate(line, rowInnerWidth, "…")))
 		}
-		rowInnerWidth := max(1, width-style.GetHorizontalFrameSize())
-		rows = append(rows, style.Render(ansi.Truncate(line, rowInnerWidth, "…")))
 	}
-	hint := "↑/↓ select · Enter open · Esc close"
-	if items[selectedIdx].Kind == bgDrawerSubagent && items[selectedIdx].Finished {
-		hint = "↑/↓ select · Enter open · d dismiss · Esc close"
+
+	endedOnTab := m.endedSubagentCount()
+	if m.BackgroundDrawerTab == bgDrawerTabBash {
+		endedOnTab = m.endedBackgroundBashCount()
 	}
+	ctrlAHint := "Ctrl+A show ended"
+	if m.BackgroundDrawerShowEnded {
+		ctrlAHint = "Ctrl+A hide ended"
+	} else if endedOnTab > 0 {
+		ctrlAHint = fmt.Sprintf("Ctrl+A show ended (%d)", endedOnTab)
+	}
+	hintParts := []string{"↑/↓ select", "←/→ tab", ctrlAHint}
+	if len(items) > 0 {
+		hintParts = append(hintParts, "Enter open")
+		if items[selectedIdx].Kind == bgDrawerSubagent && items[selectedIdx].Finished {
+			hintParts = append(hintParts, "d dismiss")
+		}
+	}
+	hintParts = append(hintParts, "Esc close")
+	hint := strings.Join(hintParts, " · ")
 	hintInnerWidth := max(1, width-bgDrawerHintStyle.GetHorizontalFrameSize())
 	rows = append(rows, bgDrawerHintStyle.Render(ansi.Truncate(hint, hintInnerWidth, "…")))
 	return strings.Join(rows, "\n")
@@ -353,18 +471,37 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (B
 
 func (m *BasicStateModel) handleBackgroundDrawerKey(msg tea.KeyMsg) (BasicStateModel, tea.Cmd) {
 	items := m.backgroundDrawerItems()
-	if len(items) == 0 {
-		return m.closeBackgroundDrawer()
-	}
 	if m.BackgroundDrawerIndex < 0 {
 		m.BackgroundDrawerIndex = 0
 	}
-	if m.BackgroundDrawerIndex >= len(items) {
+	if len(items) == 0 {
+		m.BackgroundDrawerIndex = 0
+	} else if m.BackgroundDrawerIndex >= len(items) {
 		m.BackgroundDrawerIndex = len(items) - 1
 	}
+
 	switch msg.String() {
+	case "left", "right":
+		if m.BackgroundDrawerTab == bgDrawerTabSubagents {
+			m.BackgroundDrawerTab = bgDrawerTabBash
+		} else {
+			m.BackgroundDrawerTab = bgDrawerTabSubagents
+		}
+		m.BackgroundDrawerIndex = 0
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, nil
+	case "ctrl+a":
+		m.BackgroundDrawerShowEnded = !m.BackgroundDrawerShowEnded
+		updatedItems := m.backgroundDrawerItems()
+		if len(updatedItems) == 0 {
+			m.BackgroundDrawerIndex = 0
+		} else if m.BackgroundDrawerIndex >= len(updatedItems) {
+			m.BackgroundDrawerIndex = len(updatedItems) - 1
+		}
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, nil
 	case "up", "k":
-		if m.BackgroundDrawerIndex == 0 {
+		if len(items) == 0 || m.BackgroundDrawerIndex == 0 {
 			return m.closeBackgroundDrawer()
 		}
 		m.BackgroundDrawerIndex--
@@ -377,19 +514,26 @@ func (m *BasicStateModel) handleBackgroundDrawerKey(msg tea.KeyMsg) (BasicStateM
 	case "esc":
 		return m.closeBackgroundDrawer()
 	case "enter":
+		if len(items) == 0 {
+			return *m, nil
+		}
 		return m.openBackgroundDrawerItem(items[m.BackgroundDrawerIndex])
 	case "d":
-		item := items[m.BackgroundDrawerIndex]
-		if item.Kind == bgDrawerSubagent && item.Finished {
-			if m.DismissSubagent(item.SubagentID) {
-				remaining := m.backgroundDrawerItems()
-				if len(remaining) == 0 {
-					return m.closeBackgroundDrawer()
+		if len(items) > 0 {
+			item := items[m.BackgroundDrawerIndex]
+			if item.Kind == bgDrawerSubagent && item.Finished {
+				if m.DismissSubagent(item.SubagentID) {
+					if !m.hasAnyBackgroundEntries() {
+						return m.closeBackgroundDrawer()
+					}
+					remaining := m.backgroundDrawerItems()
+					if len(remaining) == 0 {
+						m.BackgroundDrawerIndex = 0
+					} else if m.BackgroundDrawerIndex >= len(remaining) {
+						m.BackgroundDrawerIndex = len(remaining) - 1
+					}
+					m.resize(m.ViewWidth, m.ViewHeight)
 				}
-				if m.BackgroundDrawerIndex >= len(remaining) {
-					m.BackgroundDrawerIndex = len(remaining) - 1
-				}
-				m.resize(m.ViewWidth, m.ViewHeight)
 			}
 		}
 		return *m, nil
@@ -452,6 +596,14 @@ var (
 	bgStatusBarStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#94A3B8"}).
 				Padding(0, 1)
+	bgDrawerHeaderStyle = lipgloss.NewStyle().
+				Padding(0, 1)
+	bgDrawerActiveTabStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("#0F172A")).
+				Background(lipgloss.Color("#5EEAD4"))
+	bgDrawerInactiveTabStyle = lipgloss.NewStyle().
+					Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"})
 	bgDrawerRowStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#334155", Dark: "#CBD5E1"}).
 				Padding(0, 1)
@@ -460,6 +612,9 @@ var (
 					Foreground(lipgloss.Color("#0F172A")).
 					Background(lipgloss.Color("#5EEAD4")).
 					Padding(0, 1)
+	bgDrawerEmptyStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"}).
+				Padding(0, 1)
 	bgDrawerHintStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"}).
 				Padding(0, 1)
