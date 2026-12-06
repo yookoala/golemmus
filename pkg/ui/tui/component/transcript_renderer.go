@@ -58,19 +58,21 @@ type transcriptRenderCacheKey struct {
 	bashState        string
 	bashBackground   bool
 	subagentSetup    string
-	width            int
-	selected         bool
-	highlighted      bool
-	expanded         bool
-	collapsed        bool
-	streamingSpinner bool
+	width              int
+	selected           bool
+	selectedTableIndex int
+	highlighted        bool
+	expanded           bool
+	collapsed          bool
+	streamingSpinner   bool
 }
 
 type transcriptRenderCacheEntry struct {
-	key      transcriptRenderCacheKey
-	wrapped  string
-	visible  bool
-	rowCount int
+	key        transcriptRenderCacheKey
+	wrapped    string
+	visible    bool
+	rowCount   int
+	tableSpans []MarkdownTableSpan
 }
 
 type transcriptRenderOptions struct {
@@ -148,10 +150,14 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		itemID := string(item.ID)
 		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
 		selected := itemID == selectedItemID
+		selectedTableIndex := -1
+		if selItemID, idx, ok := ParseTableSubwidgetID(selectedItemID); ok && selItemID == itemID {
+			selectedTableIndex = idx
+		}
 		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
 		highlighted := opts.highlightItemID != "" && string(item.ID) == opts.highlightItemID
 		bashStatus := effectiveBashStatus(item, opts.bashStates)
-		key := transcriptRenderCacheKeyFor(item, width, selected, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus)
+		key := transcriptRenderCacheKeyFor(item, width, selected, selectedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus)
 		entry, cached := transcriptRenderCacheEntry{}, false
 		if cache != nil {
 			entry, cached = cache.items[item.ID]
@@ -160,6 +166,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			text, visible := renderTranscriptItemWithBash(item, expanded, collapsed, runner, bashStatus)
 			if visible {
 				var wrapped string
+				var tableSpans []MarkdownTableSpan
 				if item.Kind == transcript.KindUserMessage {
 					wrapped = renderUserMessageBlock(item, width, highlighted)
 				} else {
@@ -174,19 +181,27 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					if useStreamingSpinner && spinnerWidth+1 > gutterWidth {
 						gutterWidth = spinnerWidth + 1
 					}
-					wrapWidth := width - gutterWidth
+					wrapWidth := max(1, width-gutterWidth)
 					if item.Kind == transcript.KindAssistantText {
-						text = markdownToANSI(text, wrapWidth, lipgloss.NewStyle())
+						wrapped, tableSpans = renderMarkdownWithTables(text, wrapWidth, lipgloss.NewStyle(), false, selectedTableIndex, true)
 					} else if item.Kind == transcript.KindReasoning {
 						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+						prefixWrapped := sealANSILines(ansi.Wrap("\x1b[37mThinking: \x1b[0m", wrapWidth, " "))
 						if collapsed {
-							text = baseStyle.Render(text)
+							wrapped = prefixWrapped + "\n" + sealANSILines(ansi.Wrap(baseStyle.Render(text), wrapWidth, " "))
 						} else {
-							text = markdownToANSI(text, wrapWidth, baseStyle)
+							bodyWrapped, spans := renderMarkdownWithTables(text, wrapWidth, baseStyle, true, selectedTableIndex, true)
+							prefixRows := strings.Count(prefixWrapped, "\n") + 1
+							for i := range spans {
+								spans[i].Span.Start += prefixRows
+								spans[i].Span.End += prefixRows
+							}
+							tableSpans = spans
+							wrapped = prefixWrapped + "\n" + bodyWrapped
 						}
-						text = "\x1b[37mThinking: \x1b[0m\n" + text
+					} else {
+						wrapped = sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 					}
-					wrapped = sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 					if hasEdge || useStreamingSpinner {
 						edgeCell := " "
 						if hasEdge && lipgloss.ColorProfile() != termenv.Ascii {
@@ -212,10 +227,11 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					}
 				}
 				entry = transcriptRenderCacheEntry{
-					key:      key,
-					wrapped:  wrapped,
-					visible:  true,
-					rowCount: strings.Count(wrapped, "\n") + 1,
+					key:        key,
+					wrapped:    wrapped,
+					visible:    true,
+					rowCount:   strings.Count(wrapped, "\n") + 1,
+					tableSpans: tableSpans,
 				}
 			} else {
 				entry = transcriptRenderCacheEntry{key: key}
@@ -241,6 +257,12 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		content.WriteString(entry.wrapped)
 		row += entry.rowCount
 		itemRows[string(item.ID)] = RowSpan{Start: start, End: row}
+		for _, ts := range entry.tableSpans {
+			itemRows[TableSubwidgetID(itemID, ts.Index)] = RowSpan{
+				Start: start + ts.Span.Start,
+				End:   start + ts.Span.End,
+			}
+		}
 		visibleItemCount++
 	}
 	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, width); statusBlock != "" {
@@ -343,10 +365,10 @@ func effectiveBashStatus(item transcript.Item, bashStates map[string]BashWidgetS
 	return nil
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus) transcriptRenderCacheKey {
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool, selectedTableIndex int, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
-		selected: selected, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
+		selected: selected, selectedTableIndex: selectedTableIndex, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
 	}
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model

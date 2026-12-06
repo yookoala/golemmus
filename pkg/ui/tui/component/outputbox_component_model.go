@@ -24,6 +24,13 @@ type OpenBashModalMsg struct {
 	JobID  string
 }
 
+// OpenTableModalMsg requests opening the 2D scrollable Table Viewer modal for a markdown table.
+type OpenTableModalMsg struct {
+	ItemID     string
+	TableIndex int
+	Reasoning  bool
+}
+
 type OutputBoxCompModel struct {
 	Content            string
 	Title              string
@@ -242,9 +249,13 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 
 func (m *OutputBoxCompModel) SetReasoningCollapsed(collapsed bool) {
 	m.ReasoningCollapsed = collapsed
+	parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID)
 	for _, item := range m.Transcript.Snapshot().Items {
 		if item.Kind == transcript.KindReasoning {
 			delete(m.CollapsedItems, string(item.ID))
+			if collapsed && isTable && string(item.ID) == parentID {
+				m.SelectedItemID = ""
+			}
 		}
 	}
 	m.Refresh()
@@ -289,6 +300,13 @@ func (m *OutputBoxCompModel) orderedRenderIDs() []string {
 	return ids
 }
 
+func (m *OutputBoxCompModel) isReasoningCollapsed(itemID string) bool {
+	if collapsed, hasOverride := m.CollapsedItems[itemID]; hasOverride {
+		return collapsed
+	}
+	return m.ReasoningCollapsed
+}
+
 func (m *OutputBoxCompModel) selectableItemIDs() []string {
 	blocks := groupTranscriptItems(m.Transcript.Snapshot().Items)
 	var selectable []string
@@ -302,8 +320,18 @@ func (m *OutputBoxCompModel) selectableItemIDs() []string {
 			}
 			continue
 		}
-		if block.Item.Kind == transcript.KindReasoning || block.Item.Kind == transcript.KindToolInvocation || block.Item.Kind == transcript.KindSubagentSetup {
-			selectable = append(selectable, string(block.Item.ID))
+		item := *block.Item
+		itemID := string(item.ID)
+		if item.Kind == transcript.KindReasoning || item.Kind == transcript.KindToolInvocation || item.Kind == transcript.KindSubagentSetup {
+			selectable = append(selectable, itemID)
+		}
+		if item.Kind == transcript.KindAssistantText || (item.Kind == transcript.KindReasoning && !m.isReasoningCollapsed(itemID)) {
+			if text := safeTranscriptText(item.Text); text != "" {
+				tableCount := CountMarkdownTables(text)
+				for i := 0; i < tableCount; i++ {
+					selectable = append(selectable, TableSubwidgetID(itemID, i))
+				}
+			}
 		}
 	}
 	return selectable
@@ -382,20 +410,45 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 	return *m, cmd
 }
 
+// SelectItemAtRow selects the narrowest interactive widget covering row, or
+// activates it if it is already selected.
+func (m *OutputBoxCompModel) SelectItemAtRow(row int) tea.Cmd {
+	return m.selectItemAtRow(row)
+}
+
+// MoveSelection moves widget selection forward (+1) or backward (-1).
+func (m *OutputBoxCompModel) MoveSelection(direction int) {
+	m.moveSelection(direction)
+}
+
+// ToggleSelectedItem activates or toggles the currently selected widget.
+func (m *OutputBoxCompModel) ToggleSelectedItem() tea.Cmd {
+	return m.toggleSelectedItem()
+}
+
 func (m *OutputBoxCompModel) selectItemAtRow(row int) tea.Cmd {
+	bestID := ""
+	bestHeight := 0
 	for _, itemID := range m.selectableItemIDs() {
 		span, exists := m.ItemRows[itemID]
 		if !exists || row < span.Start || row >= span.End {
 			continue
 		}
-		if m.SelectedItemID == itemID {
-			return m.toggleSelectedItem()
+		height := span.End - span.Start
+		if bestID == "" || height < bestHeight {
+			bestID = itemID
+			bestHeight = height
 		}
-		m.SelectedItemID = itemID
-		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		m.ensureSelectedItemVisible()
+	}
+	if bestID == "" {
 		return nil
 	}
+	if m.SelectedItemID == bestID {
+		return m.toggleSelectedItem()
+	}
+	m.SelectedItemID = bestID
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	m.ensureSelectedItemVisible()
 	return nil
 }
 
@@ -430,6 +483,24 @@ func (m *OutputBoxCompModel) moveSelection(direction int) {
 
 func (m *OutputBoxCompModel) toggleSelectedItem() tea.Cmd {
 	if m.SelectedItemID == "" {
+		return nil
+	}
+	if parentID, tableIdx, ok := ParseTableSubwidgetID(m.SelectedItemID); ok {
+		for _, item := range m.Transcript.Snapshot().Items {
+			if string(item.ID) != parentID {
+				continue
+			}
+			if item.Kind == transcript.KindAssistantText || (item.Kind == transcript.KindReasoning && !m.isReasoningCollapsed(parentID)) {
+				reasoning := item.Kind == transcript.KindReasoning
+				msg := OpenTableModalMsg{
+					ItemID:     parentID,
+					TableIndex: tableIdx,
+					Reasoning:  reasoning,
+				}
+				return func() tea.Msg { return msg }
+			}
+			return nil
+		}
 		return nil
 	}
 	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {

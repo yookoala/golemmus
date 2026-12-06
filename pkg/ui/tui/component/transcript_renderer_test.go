@@ -1520,3 +1520,89 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 		t.Fatalf("narrow render failed: %v", err)
 	}
 }
+
+func TestRenderTranscriptEmitsTableSubwidgetSpansAndCacheInvalidation(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	tr := transcript.New()
+	if err := tr.AddUserMessage("user-1", "turn-1", "# not a heading\n| a | b |\n|---|---|\n| 1 | 2 |", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	reasoningMD := "Long reasoning prose that wraps across multiple lines before the table appears here.\n\n| K | V |\n|---|---|\n| a | 1 |\n"
+	if err := tr.StartTextRun("reason-1", "turn-1", "gen-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("reason-1", reasoningMD); err != nil {
+		t.Fatal(err)
+	}
+	assistantMD := "# Summary\n\n| Col1 | Col2 |\n|---|---|\n| x | y |\n"
+	if err := tr.StartTextRun("text-1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("text-1", assistantMD); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	var cache transcriptRenderCache
+	rendered, err := renderTranscriptWithCache(tr.Snapshot(), 32, "", nil, nil, &cache)
+	if err != nil {
+		t.Fatalf("render transcript: %v", err)
+	}
+	lines := strings.Split(ansi.Strip(rendered.Content), "\n")
+
+	// User message must not emit table subwidgets.
+	if _, ok := rendered.ItemRows[TableSubwidgetID("user-1", 0)]; ok {
+		t.Fatal("user message should not emit table subwidget span")
+	}
+
+	// Reasoning table span must land strictly on the table border lines (after "Thinking:" + wrapped prose).
+	rTableID := TableSubwidgetID("reason-1", 0)
+	rSpan, ok := rendered.ItemRows[rTableID]
+	if !ok {
+		t.Fatalf("missing reasoning table span %q in %+v", rTableID, rendered.ItemRows)
+	}
+	if !strings.Contains(lines[rSpan.Start], "┌") || !strings.Contains(lines[rSpan.End-1], "└") {
+		t.Fatalf("reasoning table span rows [%d..%d) did not align with table borders:\n%q", rSpan.Start, rSpan.End, lines[rSpan.Start:rSpan.End])
+	}
+
+	// Assistant table span must align with its table borders.
+	aTableID := TableSubwidgetID("text-1", 0)
+	aSpan, ok := rendered.ItemRows[aTableID]
+	if !ok {
+		t.Fatalf("missing assistant table span %q", aTableID)
+	}
+	if !strings.Contains(lines[aSpan.Start], "┌") || !strings.Contains(lines[aSpan.End-1], "└") {
+		t.Fatalf("assistant table span rows [%d..%d) did not align with table borders:\n%q", aSpan.Start, aSpan.End, lines[aSpan.Start:aSpan.End])
+	}
+
+	// Selecting the assistant table invalidates only text-1's cache entry, not reason-1's.
+	prevReasonKey := cache.items["reason-1"].key
+	renderedSelected, err := renderTranscriptWithCache(tr.Snapshot(), 32, aTableID, nil, nil, &cache)
+	if err != nil {
+		t.Fatalf("render transcript with selected table: %v", err)
+	}
+	if cache.items["reason-1"].key != prevReasonKey {
+		t.Fatal("selecting assistant table unexpectedly changed reasoning cache key")
+	}
+	if cache.items["text-1"].key.selectedTableIndex != 0 {
+		t.Fatalf("text-1 selectedTableIndex = %d, want 0", cache.items["text-1"].key.selectedTableIndex)
+	}
+	wantTealBorder := lipgloss.NewStyle().Foreground(lipgloss.Color("#5EEAD4")).Render("│")
+	if !strings.Contains(renderedSelected.Content, wantTealBorder) {
+		t.Fatal("selected assistant table missing teal highlight")
+	}
+
+	// Collapsing reasoning removes its nested table span.
+	renderedCollapsed, err := renderTranscriptWithCache(tr.Snapshot(), 32, "", nil, map[string]bool{"reason-1": true}, &cache)
+	if err != nil {
+		t.Fatalf("render collapsed reasoning: %v", err)
+	}
+	if _, exists := renderedCollapsed.ItemRows[rTableID]; exists {
+		t.Fatal("collapsed reasoning should not emit nested table span")
+	}
+}

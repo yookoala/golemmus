@@ -806,3 +806,96 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 		t.Fatalf("Space did not re-expand setup block:\n%s", reexpanded)
 	}
 }
+
+func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	tr := transcript.New()
+	if err := tr.AddUserMessage("user-1", "turn-1", "hi", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTextRun("reason-1", "turn-1", "gen-1", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("reason-1", "Inspecting metrics:\n\n| Metric | Value |\n|---|---:|\n| CPU | 42% |\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTextRun("text-1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("text-1", "# Report\n\n| Env | Status |\n|---|---|\n| prod | ok |\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	conv := NewConversationModel()
+	conv.Transcript = tr
+	model := NewOutputBoxModelWithConversation(conv)
+	model.SetSize(60, 30)
+
+	rTableID := TableSubwidgetID("reason-1", 0)
+	aTableID := TableSubwidgetID("text-1", 0)
+
+	// 1. Keyboard navigation visits reason-1 -> reason-1 table -> text-1 table in document order.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if model.SelectedItemID != "reason-1" {
+		t.Fatalf("step 1 SelectedItemID = %q, want reason-1", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if model.SelectedItemID != rTableID {
+		t.Fatalf("step 2 SelectedItemID = %q, want %q", model.SelectedItemID, rTableID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if model.SelectedItemID != aTableID {
+		t.Fatalf("step 3 SelectedItemID = %q, want %q", model.SelectedItemID, aTableID)
+	}
+
+	// 2. Pressing Enter on selected assistant table emits OpenTableModalMsg.
+	var cmd tea.Cmd
+	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected OpenTableModalMsg cmd on Enter")
+	}
+	msg, ok := cmd().(OpenTableModalMsg)
+	if !ok || msg.ItemID != "text-1" || msg.TableIndex != 0 || msg.Reasoning {
+		t.Fatalf("Enter emitted %#v, want OpenTableModalMsg{ItemID:text-1, TableIndex:0, Reasoning:false}", msg)
+	}
+
+	// 3. Clicking a row inside the reasoning table selects the table (narrowest span), not reason-1.
+	rTableSpan := model.ItemRows[rTableID]
+	model.Viewport.SetYOffset(0)
+	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
+	if cmd != nil {
+		t.Fatalf("first click should select without opening, got cmd %v", cmd)
+	}
+	if model.SelectedItemID != rTableID {
+		t.Fatalf("click on reasoning table selected %q, want %q", model.SelectedItemID, rTableID)
+	}
+
+	// Second click on the same table opens it with Reasoning=true.
+	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
+	if cmd == nil {
+		t.Fatal("second click on reasoning table should emit OpenTableModalMsg")
+	}
+	rMsg, ok := cmd().(OpenTableModalMsg)
+	if !ok || rMsg.ItemID != "reason-1" || rMsg.TableIndex != 0 || !rMsg.Reasoning {
+		t.Fatalf("second click emitted %#v, want OpenTableModalMsg{ItemID:reason-1, TableIndex:0, Reasoning:true}", rMsg)
+	}
+
+	// 4. Clicking prose row of reasoning (outside table) selects reason-1, second click collapses it and hides nested table.
+	rSpan := model.ItemRows["reason-1"]
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
+	if model.SelectedItemID != "reason-1" {
+		t.Fatalf("click on reasoning prose selected %q, want reason-1", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
+	// After collapsing reason-1, moving down should jump straight to aTableID (skipping hidden rTableID).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if model.SelectedItemID != aTableID {
+		t.Fatalf("after collapsing reasoning, next selectable = %q, want %q", model.SelectedItemID, aTableID)
+	}
+}
