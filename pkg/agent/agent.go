@@ -142,6 +142,7 @@ const (
 	RequestKindUser          RequestKind = "user"
 	RequestKindCommand       RequestKind = "user_command"
 	RequestKindSubagentEvent RequestKind = "subagent_event"
+	RequestKindBashEvent     RequestKind = "bash_event"
 )
 
 type ActorType int
@@ -665,6 +666,14 @@ func (a *Agent) BackgroundBash() bool {
 		return false
 	}
 	return a.bashJobs.BackgroundForeground()
+}
+
+// HasActiveBashJobs reports whether any managed bash job is currently running.
+func (a *Agent) HasActiveBashJobs() bool {
+	if a == nil || a.bashJobs == nil {
+		return false
+	}
+	return a.bashJobs.HasActiveBashJobs()
 }
 
 // Peek returns the last generated message, or an error if there's no history.

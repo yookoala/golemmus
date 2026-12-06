@@ -832,6 +832,8 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			rt.turnMu.Unlock()
 		} else if event.Kind == agent.EventKindSubagent {
 			reconcile = true
+		} else if event.Kind == agent.EventKindBash && event.Bash != nil && event.SubagentID == "" {
+			reconcile = true
 		}
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)

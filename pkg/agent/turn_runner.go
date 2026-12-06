@@ -152,10 +152,14 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		turnID = uuid.NewString()
 	}
 	r.events.SetContext(turnID, "")
-	if req.Kind == RequestKindSubagentEvent {
+	if req.Kind == RequestKindSubagentEvent || req.Kind == RequestKindBashEvent {
 		notice := strings.SplitN(req.Content, "\n", 2)[0]
 		if notice == "" {
-			notice = "[Subagent completed]"
+			if req.Kind == RequestKindBashEvent {
+				notice = "[Background bash command completed]"
+			} else {
+				notice = "[Subagent completed]"
+			}
 		}
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting, Content: notice})
 	}
@@ -389,7 +393,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			return outcome
 		}
 		failedTools := false
-		allBackgroundedSubagentCalls := len(choice.ToolCalls) > 0
+		allBackgroundedCalls := len(choice.ToolCalls) > 0
+		backgroundedSubagents := 0
+		backgroundedBash := 0
 		for _, call := range choice.ToolCalls {
 			toolName := call.FunctionCall.Name
 			intent := fmt.Sprintf("Use tool %q", toolName)
@@ -427,14 +433,31 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				meta.applyTo(&toolOutcome)
 				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &toolOutcome})
 			}
-			if toolName != "spawn_subagent" || toolErr != nil {
-				allBackgroundedSubagentCalls = false
+			if toolErr != nil {
+				allBackgroundedCalls = false
 			} else {
-				var response struct {
-					Status string `json:"status"`
-				}
-				if json.Unmarshal([]byte(toolResult), &response) != nil || response.Status != "spawned" {
-					allBackgroundedSubagentCalls = false
+				switch toolName {
+				case "spawn_subagent":
+					var response struct {
+						Status string `json:"status"`
+					}
+					if json.Unmarshal([]byte(toolResult), &response) == nil && response.Status == "spawned" {
+						backgroundedSubagents++
+					} else {
+						allBackgroundedCalls = false
+					}
+				case "bash":
+					var response struct {
+						Background bool   `json:"background"`
+						State      string `json:"state"`
+					}
+					if json.Unmarshal([]byte(toolResult), &response) == nil && response.Background && response.State == "running" {
+						backgroundedBash++
+					} else {
+						allBackgroundedCalls = false
+					}
+				default:
+					allBackgroundedCalls = false
 				}
 			}
 			r.sess.Append(llms.MessageContent{
@@ -461,8 +484,15 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, End: true})
 			return failedTurn(detail, "generation_failed", TurnPhaseFailed)
 		}
-		if allBackgroundedSubagentCalls && !failedTools {
-			r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, "[Subagent running in background; waiting for completion notification.]"))
+		if allBackgroundedCalls && !failedTools {
+			waitNotice := "[Background tasks running; waiting for completion notification.]"
+			switch {
+			case backgroundedSubagents > 0 && backgroundedBash == 0:
+				waitNotice = "[Subagent running in background; waiting for completion notification.]"
+			case backgroundedBash > 0 && backgroundedSubagents == 0:
+				waitNotice = "[Background bash command running; waiting for completion notification.]"
+			}
+			r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, waitNotice))
 			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 			return outcome
 		}

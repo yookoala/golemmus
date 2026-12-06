@@ -29,7 +29,7 @@ func (t *BashCmd) Info() llms.Tool {
 		Type: "function",
 		Function: &llms.FunctionDefinition{
 			Name:        "bash",
-			Description: "Executes a bash shell command.",
+			Description: "Executes a bash shell command. Set background=true to run asynchronously, return immediately, and be notified automatically when it completes.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -43,7 +43,7 @@ func (t *BashCmd) Info() llms.Tool {
 					},
 					"background": map[string]any{
 						"type":        "boolean",
-						"description": "Run in background and return immediately (default false waits for completion)",
+						"description": "Run in background and return immediately; you will be notified automatically when it completes (default false waits for completion)",
 					},
 				},
 				"required": []string{"command"},
