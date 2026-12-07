@@ -27,6 +27,13 @@ type FullScreenOutputStateModel struct {
 	peekFrame                int
 	peekColorIndex           int
 	rewindPreview            *rewindPreviewState
+	navStack                 []focusNavEntry
+}
+
+type focusNavEntry struct {
+	tabID      string
+	focusedRow int
+	yOffset    int
 }
 
 func (m FullScreenOutputStateModel) subagentStopConfirmActive(id string, now time.Time) bool {
@@ -99,7 +106,17 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.rewindPreview != nil {
 			return m, nil
 		}
+		prevTabID := m.ActiveTabID
+		prevRow := m.OutputBox.FocusedRow
+		prevYOffset := m.OutputBox.Viewport.YOffset
 		if m.OpenSubagentTab(msg.SubagentID) {
+			if msg.SubagentID != prevTabID {
+				m.navStack = append(m.navStack, focusNavEntry{
+					tabID:      prevTabID,
+					focusedRow: prevRow,
+					yOffset:    prevYOffset,
+				})
+			}
 			m.SessionError = ""
 			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
@@ -352,7 +369,11 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "d":
 			if isSubagentFinished(tab.Status) {
-				if m.DismissSubagent(tab.ID) {
+				dismissedID := tab.ID
+				if m.DismissSubagent(dismissedID) {
+					if popped, cmd := m.popFocusNav(dismissedID, true); popped {
+						return m, cmd
+					}
 					if m.ActiveSubagentTab() == nil {
 						return m.returnToBasic(nil), nil
 					}
@@ -360,6 +381,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.OutputBox.FocusedRow = -1
 					m.bindActiveConversation()
 					m.OutputBox.FocusLastRow()
+					return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 				}
 			}
 			return m, nil
@@ -367,8 +389,10 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key.String() {
-	case "esc", "q", "ctrl+c":
+	case "ctrl+c":
 		return m.returnToBasic(nil), nil
+	case "esc", "q":
+		return m.exitOrPopFocus()
 	case "up", "k":
 		m.OutputBox.MoveFocusRow(-1)
 	case "down", "j":
@@ -612,7 +636,7 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 				case "subagent_next":
 					return m.Update(tea.KeyMsg{Type: tea.KeyRight})
 				case "exit_focus":
-					return m.returnToBasic(nil), nil
+					return m.exitOrPopFocus()
 				}
 			}
 		}
@@ -875,6 +899,58 @@ func (m FullScreenOutputStateModel) scrollPercent() string {
 		return "100%"
 	}
 	return strconv.Itoa(m.OutputBox.Viewport.YOffset*100/maxOffset) + "%"
+}
+
+func (m *FullScreenOutputStateModel) popFocusNav(skipTabID string, skipDismissed bool) (bool, tea.Cmd) {
+	for len(m.navStack) > 0 {
+		entry := m.navStack[len(m.navStack)-1]
+		m.navStack = m.navStack[:len(m.navStack)-1]
+		if skipTabID != "" && entry.tabID == skipTabID {
+			continue
+		}
+		var cmd tea.Cmd
+		if entry.tabID == "" {
+			m.SelectTab("")
+		} else {
+			if skipDismissed {
+				foundVisible := false
+				for _, tab := range m.VisibleSubagents() {
+					if tab != nil && tab.ID == entry.tabID {
+						foundVisible = true
+						break
+					}
+				}
+				if !foundVisible {
+					continue
+				}
+				m.SelectTab(entry.tabID)
+			} else if !m.OpenSubagentTab(entry.tabID) {
+				continue
+			}
+			cmd = m.loadSubagentTranscriptCmd(entry.tabID)
+		}
+		m.SessionError = ""
+		m.OutputBox.ResetSelection()
+		m.OutputBox.FocusedRow = -1
+		m.bindActiveConversation()
+		m.OutputBox.Title = activeOutputTitle(m.GlobalState)
+		if entry.focusedRow >= 0 && len(m.OutputBox.RowOwners) > 0 {
+			m.OutputBox.FocusedRow = min(entry.focusedRow, len(m.OutputBox.RowOwners)-1)
+		} else {
+			m.OutputBox.FocusLastRow()
+		}
+		m.OutputBox.Refresh()
+		m.OutputBox.Viewport.SetYOffset(max(0, entry.yOffset))
+		return true, cmd
+	}
+	return false, nil
+}
+
+func (m FullScreenOutputStateModel) exitOrPopFocus() (tea.Model, tea.Cmd) {
+	if popped, cmd := m.popFocusNav("", false); popped {
+		return m, cmd
+	}
+	return m.returnToBasic(nil), nil
 }
 
 func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequest) BasicStateModel {
