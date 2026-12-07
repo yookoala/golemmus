@@ -27,13 +27,15 @@ type ActionHint struct {
 
 // InlineBashState holds interactive UI state for an expanded inline bash widget.
 type InlineBashState struct {
-	Filter           BashStreamFilter
-	AutoFollow       bool
-	ScriptExpanded   bool
-	ConfirmTerminate bool
-	ScrollY          int
-	TotalOutputLines int
-	ViewportRows     int
+	Filter            BashStreamFilter
+	AutoFollow        bool
+	ScriptExpanded    bool
+	ConfirmTerminate  bool
+	ScrollY           int
+	FocusedChip       int
+	FocusedOnControls bool
+	TotalOutputLines  int
+	ViewportRows      int
 }
 
 // InlineTableState holds interactive 2D pan offsets for an inline markdown table.
@@ -54,7 +56,7 @@ func defaultInlineBashState(running bool) *InlineBashState {
 func inlineBashCacheFragment(state *InlineBashState, live *BashModalData, canTerminate bool) string {
 	var b strings.Builder
 	if state != nil {
-		fmt.Fprintf(&b, "%s|%t|%t|%t|%d", state.Filter, state.AutoFollow, state.ScriptExpanded, state.ConfirmTerminate, state.ScrollY)
+		fmt.Fprintf(&b, "%s|%t|%t|%t|%d|%d|%t", state.Filter, state.AutoFollow, state.ScriptExpanded, state.ConfirmTerminate, state.ScrollY, state.FocusedChip, state.FocusedOnControls)
 	}
 	fmt.Fprintf(&b, "|term=%t", canTerminate)
 	if live != nil {
@@ -193,6 +195,7 @@ func renderInlineBashLines(
 
 func renderInlineBashControls(itemID string, data BashModalData, state *InlineBashState, wrapWidth int, selected, ascii bool) (string, []MouseHitRegion) {
 	activeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
+	focusedChipStyle := lipgloss.NewStyle().Bold(true).Underline(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#F59E0B"))
 	chipStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#CBD5E1"))
 	warnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B"))
 	dangerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#EF4444"))
@@ -232,6 +235,7 @@ func renderInlineBashControls(itemID string, data BashModalData, state *InlineBa
 	var b strings.Builder
 	var hits []MouseHitRegion
 	col := 0
+	actionIdx := 0
 	for i, c := range chips {
 		w := ansi.StringWidth(c.label)
 		sep := 0
@@ -246,8 +250,11 @@ func renderInlineBashControls(itemID string, data BashModalData, state *InlineBa
 			col++
 		}
 		startX := col
+		isFocusedChip := selected && state.FocusedOnControls && c.action != "" && actionIdx == state.FocusedChip
 		if ascii {
 			b.WriteString(c.label)
+		} else if isFocusedChip {
+			b.WriteString(focusedChipStyle.Render(c.label))
 		} else if c.active {
 			b.WriteString(activeStyle.Render(c.label))
 		} else if c.danger {
@@ -265,6 +272,7 @@ func renderInlineBashControls(itemID string, data BashModalData, state *InlineBa
 				ItemID: itemID,
 				Action: c.action,
 			})
+			actionIdx++
 		}
 	}
 	return b.String(), hits

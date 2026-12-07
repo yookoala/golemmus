@@ -2261,6 +2261,12 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	}
 	toolSpan := model.OutputBox.ItemRows[toolID]
 	toolClick := tea.MouseMsg{X: 2, Y: toolSpan.Start - model.OutputBox.Viewport.YOffset + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
+	// First click outside selected reasoning deselects reasoning; second click expands & selects collapsed tool.
+	updated, _ = model.Update(toolClick)
+	model = updated.(BasicStateModel)
+	if model.OutputBox.SelectedItemID != "" {
+		t.Fatalf("click outside selected reasoning should deselect it, got %q", model.OutputBox.SelectedItemID)
+	}
 	updated, _ = model.Update(toolClick)
 	model = updated.(BasicStateModel)
 	if model.OutputBox.SelectedItemID != toolID || !model.OutputBox.ExpandedItems[toolID] {

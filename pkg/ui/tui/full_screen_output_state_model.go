@@ -149,7 +149,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if key, ok := msg.(tea.KeyMsg); ok {
 		if m.HelpVisible {
 			switch key.String() {
-			case "esc", "f1":
+			case "esc", "?":
 				m.HelpVisible = false
 				return m, nil
 			case "q", "ctrl+c":
@@ -258,7 +258,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	if key.String() == "f1" {
+	if key.String() == "?" {
 		m.HelpVisible = !m.HelpVisible
 		return m, nil
 	}
@@ -351,7 +351,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.OutputBox.MoveFocusRow(-1)
 	case "down", "j":
 		m.OutputBox.MoveFocusRow(1)
-	case "/":
+	case "'":
 		m.OutputBox.ToggleFocusedWidgetExpansion()
 	case "enter", " ":
 		return m, m.OutputBox.ActivateFocusedWidget()
@@ -596,16 +596,16 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 		}
 		return m, nil
 	}
-	// 3. Primary Focus Mode right-aligned Help [F1] / Peek chips.
+	// 3. Primary Focus Mode right-aligned Help [?] / Peek chips.
 	leftW, centerW, rightW := fullScreenStatusColumnWidths(m.ViewWidth)
 	rightStart := leftW + centerW
 	if x >= rightStart && x < rightStart+rightW {
 		rightText := ansi.Strip(m.mouseHelpSegment(rightW))
 		padLeft := max(0, rightW-ansi.StringWidth(rightText))
 		relX := x - rightStart - padLeft
-		if idx := strings.Index(rightText, "Help [F1]"); idx >= 0 {
+		if idx := strings.Index(rightText, "Help [?]"); idx >= 0 {
 			start := ansi.StringWidth(rightText[:idx])
-			end := start + ansi.StringWidth("Help [F1]")
+			end := start + ansi.StringWidth("Help [?]")
 			if relX >= start && relX < end {
 				m.HelpVisible = !m.HelpVisible
 				return m, nil
@@ -747,7 +747,7 @@ func (m FullScreenOutputStateModel) mouseHelpSegment(width int) string {
 		peekStyle = fullScreenStatusActiveStyle
 	}
 	return ansi.Truncate(
-		mouseStyle.Render("Mouse")+fullScreenStatusBarStyle.Render("  ")+peekStyle.Render("Peek")+fullScreenStatusBarStyle.Render("  Help [F1]"),
+		mouseStyle.Render("Mouse")+fullScreenStatusBarStyle.Render("  ")+peekStyle.Render("Peek")+fullScreenStatusBarStyle.Render("  Help [?]"),
 		width,
 		"",
 	)
@@ -827,9 +827,9 @@ func (m FullScreenOutputStateModel) helpModal() string {
 		Background(lipgloss.Color("#1F1F1F")).
 		Foreground(lipgloss.Color("#F5F5F5"))
 	for _, lines := range [][]string{
-		{"FULL-SCREEN KEYS", "", "Esc           Close help", "q Ctrl+C       Return to basic", "Ctrl+P        Toggle peek", "Ctrl+E        Toggle mouse", "F1            Close help", "Up/k Down/j   Scroll", "PgUp/PgDn Home/End  Page / boundary"},
-		{"FULL-SCREEN KEYS", "Esc close", "q/Ctrl+C return", "Ctrl+P peek", "Ctrl+E mouse", "F1 close"},
-		{"F1 closes help"},
+		{"FOCUS MODE KEYS", "", "Esc           Deselect / exit / close help", "q Ctrl+C       Return to basic", "Up/k Down/j   Move focus line", "'             Expand / collapse widget", "Enter         Select / toggle widget", "Ctrl+P        Toggle peek", "Ctrl+E        Toggle mouse", "?             Toggle help", "PgUp/PgDn Home/End  Page / boundary"},
+		{"FOCUS MODE KEYS", "Esc back", "q/Ctrl+C return", "' expand", "Ctrl+P peek", "Ctrl+E mouse", "? help"},
+		{"? closes help"},
 	} {
 		content := make([]string, len(lines))
 		for index, line := range lines {

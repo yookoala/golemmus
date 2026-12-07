@@ -316,14 +316,18 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
 		t.Fatalf("second Enter did not collapse tool details: %q", model.Content)
 	}
-	// '/' expands without selecting, and '/' again collapses.
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
-	if model.SelectedItemID != "" || !strings.Contains(ansi.Strip(model.Content), "file contents") {
-		t.Fatalf("'/' should expand without selecting: selected=%q", model.SelectedItemID)
-	}
+	// '\'' expands without selecting, and '\'' again collapses (and '/' does not toggle).
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	if strings.Contains(ansi.Strip(model.Content), "file contents") {
-		t.Fatalf("second '/' should collapse tool details")
+		t.Fatalf("'/' should no longer toggle expansion")
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
+	if model.SelectedItemID != "" || !strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("'\\'' should expand without selecting: selected=%q", model.SelectedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
+	if strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("second '\\'' should collapse tool details")
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	if model.FocusedItemID() != toolID {
@@ -754,8 +758,9 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		t.Fatalf("expected expanded child tool details:\n%s", visible)
 	}
 
-	// Mouse click on the expanded group header collapses it.
+	// First mouse click on group header outside selected child deselects child; second click collapses group.
 	headerRow := model.ItemRows[groupID].Start - model.Viewport.YOffset
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
 	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 3 files (a.go, b.go, c.go)") || strings.Contains(visible, "package a") {
 		t.Fatalf("mouse click did not collapse expanded group:\n%s", visible)
@@ -827,11 +832,11 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 		t.Fatalf("collapsed setup should hide detail table:\n%s", collapsed)
 	}
 
-	// Toggle back open with '/'.
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	// Toggle back open with '\''.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
 	reexpanded := ansi.Strip(model.Content)
 	if !strings.Contains(reexpanded, "● Subagent Setup") || !strings.Contains(reexpanded, "sub-sess-99") {
-		t.Fatalf("'/' did not re-expand setup block:\n%s", reexpanded)
+		t.Fatalf("'\\'' did not re-expand setup block:\n%s", reexpanded)
 	}
 }
 
@@ -897,9 +902,13 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 		t.Fatalf("selected inline table missing pan controls:\n%s", ansi.Strip(model.Content))
 	}
 
-	// 3. Clicking a row inside the reasoning table selects the table inline (no popup).
+	// 3. Clicking outside currently selected assistant table deselects it; clicking reasoning table selects it inline.
 	rTableSpan := model.ItemRows[rTableID]
 	model.Viewport.SetYOffset(0)
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
+	if model.SelectedItemID != "" {
+		t.Fatalf("click outside selected table should deselect it, got %q", model.SelectedItemID)
+	}
 	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
 	if cmd != nil {
 		t.Fatalf("expected inline table selection without modal cmd, got %T", cmd())
@@ -908,8 +917,9 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 		t.Fatalf("click on reasoning table selected %q, want %q", model.SelectedItemID, rTableID)
 	}
 
-	// 4. Clicking expanded reasoning title row collapses it and hides nested table.
+	// 4. Click outside selected reasoning table to deselect, then click expanded reasoning title row to collapse it.
 	rSpan := model.ItemRows["reason-1"]
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
 	// After collapsing reason-1, MoveSelection(1) should jump straight to aTableID (skipping hidden rTableID).
 	model.MoveSelection(1)

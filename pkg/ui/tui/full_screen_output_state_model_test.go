@@ -88,7 +88,7 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 			t.Errorf("view row %d width = %d, want at most %d: %q", row, width, full.ViewWidth, line)
 		}
 	}
-	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "Mouse  Peek  Help [F1]") {
+	if !strings.Contains(ansi.Strip(full.View()), "Ready") || !strings.Contains(ansi.Strip(full.View()), "Mouse  Peek  Help [?]") {
 		t.Fatalf("full-screen status bar missing: %q", full.View())
 	}
 
@@ -151,7 +151,7 @@ func TestFullScreenOutputScrollsAndTracksSharedStatus(t *testing.T) {
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	full = updated.(FullScreenOutputStateModel)
-	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "Mouse  Peek  Help [F1]") {
+	if !full.MouseMode || command == nil || !strings.Contains(ansi.Strip(full.View()), "Mouse  Peek  Help [?]") {
 		t.Fatalf("Ctrl+E did not update shared mouse state: mouse=%t command:%t view=%q", full.MouseMode, command != nil, full.View())
 	}
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
@@ -322,7 +322,7 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 	}
 	bar := ansi.Strip(full.statusBar())
 	rightColumn := ansi.Cut(bar, left+center, full.ViewWidth)
-	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || strings.TrimSpace(rightColumn) != "Mouse  Peek  Help [F1]" || !strings.HasSuffix(rightColumn, "Mouse  Peek  Help [F1]") {
+	if ansi.StringWidth(bar) != full.ViewWidth || !strings.Contains(ansi.Cut(bar, 0, left), "Streaming") || !strings.Contains(ansi.Cut(bar, left, left+center), "100%") || strings.TrimSpace(rightColumn) != "Mouse  Peek  Help [?]" || !strings.HasSuffix(rightColumn, "Mouse  Peek  Help [?]") {
 		t.Fatalf("unexpected status bar segments: %q", bar)
 	}
 	if fullScreenStatusBarStyle.GetBackground() != lipgloss.Color("#4A4A4A") {
@@ -357,21 +357,21 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 	}
 
 	offsetBeforeHelp := full.OutputBox.Viewport.YOffset
-	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	full = updated.(FullScreenOutputStateModel)
 	help := ansi.Strip(full.View())
-	if !full.HelpVisible || !strings.Contains(help, "FULL-SCREEN KEYS") || !strings.Contains(help, "Esc") || !strings.Contains(help, "q Ctrl+C") || !strings.Contains(help, "Ctrl+P") || !strings.Contains(help, "Ctrl+E") || !strings.Contains(help, "F1") || !strings.Contains(help, "Up/k Down/j") || !strings.Contains(help, "PgUp/PgDn Home/End") {
-		t.Fatalf("F1 did not open help: %q", full.View())
+	if !full.HelpVisible || !strings.Contains(help, "FOCUS MODE KEYS") || !strings.Contains(help, "Esc") || !strings.Contains(help, "q Ctrl+C") || !strings.Contains(help, "Ctrl+P") || !strings.Contains(help, "Ctrl+E") || !strings.Contains(help, "?") || !strings.Contains(help, "'") || !strings.Contains(help, "Up/k Down/j") || !strings.Contains(help, "PgUp/PgDn Home/End") {
+		t.Fatalf("? did not open help: %q", full.View())
 	}
 	if full.OutputBox.Viewport.YOffset != offsetBeforeHelp || full.MouseMode {
 		t.Fatalf("opening help changed local output state: offset=%d mouse=%t", full.OutputBox.Viewport.YOffset, full.MouseMode)
 	}
-	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	full = updated.(FullScreenOutputStateModel)
 	if full.HelpVisible {
-		t.Fatal("F1 did not close help")
+		t.Fatal("? did not close help")
 	}
-	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	full = updated.(FullScreenOutputStateModel)
 	updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	full = updated.(FullScreenOutputStateModel)
@@ -379,7 +379,7 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 		t.Fatal("Esc did not close help")
 	}
 	for _, key := range []tea.KeyMsg{{Type: tea.KeyCtrlC}, {Type: tea.KeyRunes, Runes: []rune{'q'}}} {
-		updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyF1})
+		updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 		full = updated.(FullScreenOutputStateModel)
 		updated, command := full.Update(key)
 		if _, ok := updated.(BasicStateModel); !ok || command != nil {
@@ -878,16 +878,16 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 		t.Fatalf("clicking [Esc] Deselect chip failed: selected=%q expanded=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.ExpandedItems[bashItemID])
 	}
 
-	// Click Help [F1] chip on Primary Focus Mode bottom bar -> opens help modal!
+	// Click Help [?] chip on Primary Focus Mode bottom bar -> opens help modal!
 	primaryBar := ansi.Strip(fs.statusBar())
-	helpIdx := strings.Index(primaryBar, "Help [F1]")
+	helpIdx := strings.Index(primaryBar, "Help [?]")
 	if helpIdx < 0 {
-		t.Fatalf("missing Help [F1] in primary Focus Mode bar: %q", primaryBar)
+		t.Fatalf("missing Help [?] in primary Focus Mode bar: %q", primaryBar)
 	}
 	updated, _ = fs.Update(tea.MouseMsg{X: ansi.StringWidth(primaryBar[:helpIdx]) + 1, Y: fs.contentHeight(), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	fs = updated.(FullScreenOutputStateModel)
 	if !fs.HelpVisible {
-		t.Fatal("clicking Help [F1] chip did not open help overlay")
+		t.Fatal("clicking Help [?] chip did not open help overlay")
 	}
 }
 
@@ -962,7 +962,7 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
 		t.Fatalf("Ctrl+B did not focus last row of primary tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
 	}
-	if bar := ansi.Strip(fs.statusBar()); !strings.Contains(bar, "Help [F1]") {
+	if bar := ansi.Strip(fs.statusBar()); !strings.Contains(bar, "Help [?]") {
 		t.Fatalf("Ctrl+B did not restore primary session bar: %q", bar)
 	}
 }
