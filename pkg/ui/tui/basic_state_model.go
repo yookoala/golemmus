@@ -707,12 +707,19 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.closeBashModal()
 	case component.BashModalTerminateMsg:
 		return m.terminateBashFromModal(msg)
+	case subagentTranscriptMsg:
+		if m.applySubagentTranscript(msg) && m.ActiveTabID == msg.SubagentID {
+			m.bindActiveConversation(true)
+		}
+		return m, nil
 	case component.OpenSubagentFocusMsg:
 		if m.OpenSubagentTab(msg.SubagentID) {
+			m.SessionError = ""
 			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
-			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), m.loadSubagentTranscriptCmd(msg.SubagentID)
 		}
+		m.SessionError = subagentTranscriptUnavailableNotice
 		return m, nil
 	case component.OpenTableModalMsg:
 		return m.openTableModal(msg)

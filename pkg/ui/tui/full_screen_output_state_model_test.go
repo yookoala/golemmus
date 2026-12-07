@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -1163,5 +1165,90 @@ func TestFocusModeUnselectedActionBarAndDismissedSubagentOpen(t *testing.T) {
 	}
 	if st := fs.OutputBox.InlineBash[bashID]; st == nil || st.FocusedChip != 1 {
 		t.Fatalf("Right on unselected bash action bar did not advance FocusedChip: %+v", st)
+	}
+}
+
+type subagentInspectTestClient struct {
+	*browserFlowTestClient
+	windows map[string]wire.Window
+	calls   []string
+}
+
+func (c *subagentInspectTestClient) SubagentInspect(subagentID string, limit int, beforeItemID string) (wire.SubagentInspectResult, error) {
+	c.calls = append(c.calls, subagentID)
+	w, ok := c.windows[subagentID]
+	if !ok {
+		return wire.SubagentInspectResult{}, errors.New("subagent_unavailable")
+	}
+	return wire.SubagentInspectResult{SubagentID: subagentID, Window: w, TotalItems: len(w.Items)}, nil
+}
+
+func TestOpenSessionHydratesResumedSubagentAndShowsLegacyNotice(t *testing.T) {
+	client := &subagentInspectTestClient{
+		browserFlowTestClient: &browserFlowTestClient{},
+		windows: map[string]wire.Window{
+			"sub-resumed-1": {
+				Turns:       []transcript.Turn{{ID: "st-1", State: transcript.StateSucceeded}},
+				Generations: []transcript.Generation{{ID: "sg-1", TurnID: "st-1", State: transcript.StateSucceeded}},
+				Items: []transcript.Item{
+					{ID: "si-1", TurnID: "st-1", GenerationID: "sg-1", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "Hydrated subagent report"},
+				},
+			},
+		},
+	}
+
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// 1. Seed a resumed ended subagent (only metadata/setup, no transcript items yet).
+	updated, _ = m.Update(subagentSeedMsg{
+		Subagents: []wire.SubagentSummary{
+			{
+				ID:          "sub-resumed-1",
+				Description: "researcher",
+				State:       "succeeded",
+				Setup:       &agent.SubagentSetup{SessionID: "sub-resumed-1", ProfileName: "researcher", Prompt: "Audit repo"},
+			},
+		},
+	})
+	m = updated.(BasicStateModel)
+
+	// 2. Legacy unknown subagent_id in BasicStateModel shows clear unavailable notice.
+	updated, cmd := m.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-legacy-missing"})
+	m = updated.(BasicStateModel)
+	if cmd != nil {
+		t.Fatalf("expected nil cmd for missing legacy subagent")
+	}
+	if m.SessionError != subagentTranscriptUnavailableNotice {
+		t.Fatalf("BasicStateModel SessionError = %q, want %q", m.SessionError, subagentTranscriptUnavailableNotice)
+	}
+
+	// 3. Opening resumed subagent enters Focus Mode and returns hydration cmd calling SubagentInspect.
+	updated, cmd = m.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-resumed-1"})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok || fs.ActiveTabID != "sub-resumed-1" {
+		t.Fatalf("expected Focus Mode on sub-resumed-1, got (%T, active=%q)", updated, fs.ActiveTabID)
+	}
+	if cmd == nil {
+		t.Fatal("expected SubagentInspect hydration cmd when opening resumed subagent")
+	}
+	hydratedMsg := cmd()
+	if len(client.calls) != 1 || client.calls[0] != "sub-resumed-1" {
+		t.Fatalf("SubagentInspect calls = %v, want [sub-resumed-1]", client.calls)
+	}
+	updated, _ = fs.Update(hydratedMsg)
+	fs = updated.(FullScreenOutputStateModel)
+	visible := ansi.Strip(fs.OutputBox.Content)
+	if !strings.Contains(visible, "Hydrated subagent report") {
+		t.Fatalf("hydrated Focus Mode transcript missing assistant output:\n%s", visible)
+	}
+
+	// 4. Legacy unknown subagent_id in Focus Mode also shows clear unavailable notice.
+	updated, _ = fs.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-legacy-missing"})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.SessionError != subagentTranscriptUnavailableNotice {
+		t.Fatalf("FullScreenOutputStateModel SessionError = %q, want %q", fs.SessionError, subagentTranscriptUnavailableNotice)
 	}
 }
