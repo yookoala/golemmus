@@ -707,6 +707,13 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.closeBashModal()
 	case component.BashModalTerminateMsg:
 		return m.terminateBashFromModal(msg)
+	case component.OpenSubagentFocusMsg:
+		if m.SelectTab(msg.SubagentID) {
+			m.OutputBox.SelectedItemID = ""
+			m.OutputBox.FocusedRow = -1
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+		}
+		return m, nil
 	case component.OpenTableModalMsg:
 		return m.openTableModal(msg)
 	case component.TableModalCloseMsg:
@@ -1204,6 +1211,7 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.Sidebar.BgBashCount = m.runningBackgroundBashCount()
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
 	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
+	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
 	m.Sidebar.SetTokenPeek(state.LatestToken)
 	m.Sidebar.Active = state.Receiving || m.GlobalState.isSandboxInitiating()
 	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))

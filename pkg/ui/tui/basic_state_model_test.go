@@ -4913,7 +4913,7 @@ func TestSubagentViewInputlessShortcutsAndControls(t *testing.T) {
 	// Enter toggles the collapsible Subagent Setup block.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(BasicStateModel)
-	if collapsed := ansi.Strip(m.OutputBox.Content); !strings.Contains(collapsed, "● Subagent Setup · researcher") || strings.Contains(collapsed, "Audit pkg/hub") {
+	if collapsed := ansi.Strip(m.OutputBox.Content); !strings.Contains(collapsed, "● Subagent Audit pkg/hub") || strings.Contains(collapsed, "128k ctx") {
 		t.Fatalf("Enter in subagent view did not collapse setup block:\n%s", collapsed)
 	}
 

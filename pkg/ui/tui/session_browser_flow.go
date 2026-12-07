@@ -382,6 +382,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	}
 	m.SessionRole = msg.Attach.Role
 	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())
+	m.OutputBox.SetSubagentInfos(nil)
 	m.SessionState = wire.SessionStateAttached
 	m.tailPaging = &tailPagingState{
 		sessionID: msg.Attach.SessionID,
@@ -508,6 +509,7 @@ func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateMode
 		}
 		tab.Receiving = tab.Status == agent.SubagentStatusRunning || tab.Status == agent.SubagentStatusWaitingForSubagent
 	}
+	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
 	m.resize(m.ViewWidth, m.ViewHeight)
 	return *m, nil
 }

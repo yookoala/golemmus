@@ -42,6 +42,7 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 	output.ShowFocusIndicator = true
 	output.SetBashStates(global.bashWidgetStatuses())
 	output.SetBashLiveData(global.bashLiveDataMap(global.canTerminateBash()), global.canTerminateBash())
+	output.SetSubagentInfos(global.subagentWidgetInfos())
 	if conversation := global.ActiveConversation(); conversation != nil {
 		output.Conversation = conversation
 		output.Transcript = conversation.Transcript
@@ -88,6 +89,18 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, m.terminateBashCmd(msg)
+	case component.OpenSubagentFocusMsg:
+		if m.rewindPreview != nil {
+			return m, nil
+		}
+		if m.SelectTab(msg.SubagentID) {
+			m.OutputBox.SelectedItemID = ""
+			m.OutputBox.FocusedRow = -1
+			m.bindActiveConversation()
+			m.OutputBox.Title = activeOutputTitle(m.GlobalState)
+			m.OutputBox.FocusLastRow()
+		}
+		return m, nil
 	case bashTerminateResultMsg:
 		if msg.err != nil {
 			m.SessionError = fmt.Sprintf("terminate bash %s: %v", msg.jobID, msg.err)
@@ -189,6 +202,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.RefreshConversation && m.rewindPreview == nil {
 			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
 			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
+			m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
 			m.bindActiveConversation()
 			m.syncTableModalLive()
 		} else if sessionUpdate.BashUpdated != "" && m.rewindPreview == nil {

@@ -1023,3 +1023,63 @@ func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testi
 		t.Fatalf("refreshTranscript did not clamp FocusedRow=%d (len=%d)", m.OutputBox.FocusedRow, len(m.OutputBox.RowOwners))
 	}
 }
+
+func TestSpawnSubagentOpenButtonEntersFocusMode(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	m.OutputBox.AppendUserMessage("spawn a helper", "gpt-5", "openai")
+	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-spawn", Name: "spawn_subagent", Intent: "Spawn researcher",
+			Arguments: `{"agent":"researcher","prompt":"Check code"}`,
+			State:     agent.ToolCallStateStarted,
+		},
+	})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-spawn", Name: "spawn_subagent", Intent: "Spawn researcher",
+			Arguments: `{"agent":"researcher","prompt":"Check code"}`,
+			Result:    `{"subagent_id":"sub-open-1","status":"succeeded","output":"Finished audit"}`,
+			State:     agent.ToolCallStateSucceeded,
+		},
+	})
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-open-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-open-1", Name: "researcher", Status: agent.SubagentStatusSucceeded,
+			Setup: &agent.SubagentSetup{SessionID: "sub-open-1", ProfileName: "researcher", Prompt: "Check code"},
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Enter Focus Mode, expand & select spawn_subagent, click [Open Subagent] -> steps into sub-open-1 Focus Mode.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := updated.(FullScreenOutputStateModel)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	var openHit component.MouseHitRegion
+	for _, h := range fs.OutputBox.HitRegions {
+		if h.Action == "open_subagent:sub-open-1" {
+			openHit = h
+			break
+		}
+	}
+	if openHit.Action == "" {
+		t.Fatalf("missing [Open Subagent] hit region in Focus Mode: %+v", fs.OutputBox.HitRegions)
+	}
+	updated, cmd := fs.Update(tea.MouseMsg{X: openHit.StartX, Y: openHit.Row - fs.OutputBox.Viewport.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if cmd == nil {
+		t.Fatal("clicking [Open Subagent] did not emit OpenSubagentFocusMsg")
+	}
+	updated, _ = fs.Update(cmd())
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-open-1" {
+		t.Fatalf("ActiveTabID = %q, want sub-open-1", fs.ActiveTabID)
+	}
+}

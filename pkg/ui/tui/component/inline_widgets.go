@@ -1,6 +1,7 @@
 package component
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -328,4 +329,309 @@ func formatInlineBashOutputLines(data BashModalData, filter BashStreamFilter, wr
 	trimmed := strings.TrimRight(b.String(), "\n")
 	wrapped := sealANSILines(ansi.Wrap(trimmed, wrapWidth, " "))
 	return strings.Split(wrapped, "\n")
+}
+
+// SubagentWidgetInfo carries live subagent state for rendering expanded
+// spawn_subagent tool widgets.
+type SubagentWidgetInfo struct {
+	SubagentID   string
+	Status       string
+	Setup        *transcript.SubagentSetupInfo
+	FinalMessage string
+}
+
+// OpenSubagentFocusMsg requests opening the given subagent session in Focus Mode.
+type OpenSubagentFocusMsg struct {
+	SubagentID string
+}
+
+func subagentInfoCacheFragment(info *SubagentWidgetInfo) string {
+	if info == nil {
+		return ""
+	}
+	return info.SubagentID + "|" + info.Status + "|" + info.FinalMessage + "|" + subagentSetupCacheKey(info.Setup)
+}
+
+func subagentSetupTableRows(info *transcript.SubagentSetupInfo) [][2]string {
+	if info == nil {
+		return nil
+	}
+	var rows [][2]string
+	if sid := strings.TrimSpace(safeTranscriptText(info.SessionID)); sid != "" {
+		rows = append(rows, [2]string{"Session ID", sid})
+	}
+	name := strings.TrimSpace(safeTranscriptText(info.ProfileName))
+	if name == "" {
+		name = "subagent"
+	}
+	if desc := strings.TrimSpace(safeTranscriptText(info.ProfileDescription)); desc != "" {
+		rows = append(rows, [2]string{"Profile", name + " — " + desc})
+	} else {
+		rows = append(rows, [2]string{"Profile", name})
+	}
+	if task := strings.TrimSpace(safeTranscriptText(info.TaskDescription)); task != "" {
+		rows = append(rows, [2]string{"Task", task})
+	}
+	provider := strings.TrimSpace(safeTranscriptText(info.ProviderName))
+	if provider == "" {
+		provider = strings.TrimSpace(safeTranscriptText(info.ProviderKey))
+	}
+	modelID := strings.TrimSpace(safeTranscriptText(info.ModelID))
+	var modelParts []string
+	if modelID != "" {
+		modelParts = append(modelParts, modelID)
+	}
+	if provider != "" {
+		modelParts = append(modelParts, provider)
+	}
+	if ctxLabel := formatContextSize(info.ContextSize); ctxLabel != "" {
+		modelParts = append(modelParts, ctxLabel+" ctx")
+	}
+	if len(modelParts) > 0 {
+		rows = append(rows, [2]string{"Model", strings.Join(modelParts, " · ")})
+	}
+	mode := "foreground"
+	if info.Background {
+		mode = "background"
+	}
+	if execID := strings.TrimSpace(safeTranscriptText(info.ExecutorID)); execID != "" {
+		mode += " · Executor: " + execID
+	}
+	rows = append(rows, [2]string{"Mode", mode})
+	if len(info.AllowedTools) > 0 {
+		tools := make([]string, 0, len(info.AllowedTools))
+		for _, t := range info.AllowedTools {
+			if cleaned := strings.TrimSpace(safeTranscriptText(t)); cleaned != "" {
+				tools = append(tools, cleaned)
+			}
+		}
+		if len(tools) > 0 {
+			rows = append(rows, [2]string{fmt.Sprintf("Tools (%d)", len(tools)), strings.Join(tools, ", ")})
+		}
+	}
+	if len(info.Permissions) > 0 {
+		perms := make([]string, 0, len(info.Permissions))
+		for _, p := range info.Permissions {
+			if cleaned := strings.TrimSpace(safeTranscriptText(p)); cleaned != "" {
+				perms = append(perms, cleaned)
+			}
+		}
+		if len(perms) > 0 {
+			rows = append(rows, [2]string{"Permissions", strings.Join(perms, ", ")})
+		}
+	}
+	if prompt := strings.TrimSpace(safeTranscriptText(info.Prompt)); prompt != "" {
+		rows = append(rows, [2]string{"Prompt", prompt})
+	}
+	return rows
+}
+
+func renderTwoColumnKeyValueTable(rows [][2]string, wrapWidth int) []string {
+	if len(rows) == 0 {
+		return nil
+	}
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	valueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	borderStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptMarkdownBorderColor))
+	renderBorder := func(s string) string {
+		if ascii {
+			return s
+		}
+		return borderStyle.Render(s)
+	}
+
+	if wrapWidth < 20 {
+		var out []string
+		for _, r := range rows {
+			line := r[0] + ": " + r[1]
+			out = append(out, strings.Split(sealANSILines(ansi.Wrap(line, max(1, wrapWidth), " ")), "\n")...)
+		}
+		return out
+	}
+
+	col1W := 0
+	for _, r := range rows {
+		if w := ansi.StringWidth(r[0]); w > col1W {
+			col1W = w
+		}
+	}
+	if col1W > 14 {
+		col1W = 14
+	}
+	// Layout: │ <col1> │ <col2> │  => 7 border/padding cells
+	col2W := max(8, wrapWidth-col1W-7)
+
+	tl, tm, tr := "┌", "┬", "┐"
+	bl, bm, br := "└", "┴", "┘"
+	horiz, vert := "─", "│"
+	if ascii {
+		tl, tm, tr = "+", "+", "+"
+		bl, bm, br = "+", "+", "+"
+		horiz, vert = "-", "|"
+	}
+	styledVert := renderBorder(vert)
+	topRule := renderBorder(tl + strings.Repeat(horiz, col1W+2) + tm + strings.Repeat(horiz, col2W+2) + tr)
+	botRule := renderBorder(bl + strings.Repeat(horiz, col1W+2) + bm + strings.Repeat(horiz, col2W+2) + br)
+
+	out := make([]string, 0, len(rows)+2)
+	out = append(out, topRule)
+	for _, r := range rows {
+		keyText := truncateSingleLine(r[0], col1W)
+		valWrapped := strings.Split(ansi.Wrap(r[1], col2W, " "), "\n")
+		for idx, vLine := range valWrapped {
+			kCell := ""
+			if idx == 0 {
+				kCell = keyText
+			}
+			kPad := max(0, col1W-ansi.StringWidth(kCell))
+			vText := ansi.Truncate(vLine, col2W, "")
+			vPad := max(0, col2W-ansi.StringWidth(vText))
+			styledK := kCell
+			styledV := vText
+			if !ascii {
+				if kCell != "" {
+					styledK = labelStyle.Render(kCell)
+				}
+				if vText != "" {
+					styledV = valueStyle.Render(vText)
+				}
+			}
+			rowStr := styledVert + " " + styledK + strings.Repeat(" ", kPad) + " " + styledVert + " " + styledV + strings.Repeat(" ", vPad) + " " + styledVert
+			out = append(out, rowStr)
+		}
+	}
+	out = append(out, botRule)
+	return out
+}
+
+func renderExpandedSubagentSetupLines(info *transcript.SubagentSetupInfo, wrapWidth int) []string {
+	if info == nil {
+		return nil
+	}
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#E2E8F0"))
+	title := renderStatusCircle(statusColorNeutral) + " " + headerStyle.Render("Subagent Setup")
+	lines := []string{truncateSingleLine(title, wrapWidth), ""}
+	lines = append(lines, renderTwoColumnKeyValueTable(subagentSetupTableRows(info), wrapWidth)...)
+	return lines
+}
+
+type spawnSubagentParsedResult struct {
+	SubagentID string `json:"subagent_id"`
+	Status     string `json:"status"`
+	Output     string `json:"output"`
+	Error      string `json:"error"`
+}
+
+type spawnSubagentParsedArgs struct {
+	Prompt      string `json:"prompt"`
+	Description string `json:"description"`
+	Agent       string `json:"agent"`
+	Model       string `json:"model"`
+	Background  bool   `json:"background"`
+}
+
+func parseSpawnSubagentID(item transcript.Item) string {
+	if item.Tool == nil || strings.TrimSpace(item.Tool.Result) == "" {
+		return ""
+	}
+	var res spawnSubagentParsedResult
+	if err := json.Unmarshal([]byte(item.Tool.Result), &res); err == nil {
+		return strings.TrimSpace(res.SubagentID)
+	}
+	return ""
+}
+
+func renderExpandedSpawnSubagentLines(
+	item transcript.Item,
+	runner string,
+	subagentInfos map[string]SubagentWidgetInfo,
+	wrapWidth int,
+	selected bool,
+) ([]string, []MouseHitRegion) {
+	wrapWidth = max(1, wrapWidth)
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+
+	var parsedRes spawnSubagentParsedResult
+	if item.Tool != nil && strings.TrimSpace(item.Tool.Result) != "" {
+		_ = json.Unmarshal([]byte(item.Tool.Result), &parsedRes)
+	}
+	var parsedArgs spawnSubagentParsedArgs
+	if item.Tool != nil && strings.TrimSpace(item.Tool.Arguments) != "" {
+		_ = json.Unmarshal([]byte(item.Tool.Arguments), &parsedArgs)
+	}
+
+	subagentID := strings.TrimSpace(parsedRes.SubagentID)
+	var liveInfo *SubagentWidgetInfo
+	if subagentID != "" && subagentInfos != nil {
+		if info, ok := subagentInfos[subagentID]; ok {
+			copyInfo := info
+			liveInfo = &copyInfo
+		}
+	}
+
+	// Build effective SubagentSetupInfo (preferring live setup, falling back to tool arguments).
+	setup := &transcript.SubagentSetupInfo{
+		SessionID:       subagentID,
+		ProfileName:     strings.TrimSpace(parsedArgs.Agent),
+		TaskDescription: strings.TrimSpace(parsedArgs.Description),
+		Prompt:          strings.TrimSpace(parsedArgs.Prompt),
+		ModelID:         strings.TrimSpace(parsedArgs.Model),
+		Background:      parsedArgs.Background,
+	}
+	if liveInfo != nil && liveInfo.Setup != nil {
+		copied := *liveInfo.Setup
+		if copied.SessionID == "" {
+			copied.SessionID = subagentID
+		}
+		setup = &copied
+	}
+
+	rows := subagentSetupTableRows(setup)
+
+	// Append Result row with truncated subagent final message.
+	finalMsg := strings.TrimSpace(safeTranscriptText(parsedRes.Output))
+	if finalMsg == "" && liveInfo != nil {
+		finalMsg = strings.TrimSpace(safeTranscriptText(liveInfo.FinalMessage))
+	}
+	if finalMsg == "" {
+		finalMsg = strings.TrimSpace(safeTranscriptText(parsedRes.Error))
+	}
+	if finalMsg == "" && item.Tool != nil {
+		finalMsg = strings.TrimSpace(safeTranscriptText(item.Tool.Error))
+	}
+	if finalMsg != "" {
+		oneLine := strings.Join(strings.Fields(finalMsg), " ")
+		maxResultW := max(16, wrapWidth-20)
+		rows = append(rows, [2]string{"Result", truncateSingleLine(oneLine, maxResultW)})
+	} else if item.State == transcript.StateRunning || (liveInfo != nil && (liveInfo.Status == "running" || liveInfo.Status == "waiting_for_subagent")) {
+		rows = append(rows, [2]string{"Result", "(running…)"})
+	}
+
+	title := truncateSingleLine(toolSummary(item, runner), wrapWidth)
+	lines := []string{title, ""}
+	lines = append(lines, renderTwoColumnKeyValueTable(rows, wrapWidth)...)
+
+	var hits []MouseHitRegion
+	if subagentID != "" {
+		btnLabel := "[Open Subagent]"
+		btnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
+		if !selected {
+			btnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#5EEAD4"))
+		}
+		renderedBtn := btnLabel
+		if !ascii {
+			renderedBtn = btnStyle.Render(btnLabel)
+		}
+		btnRow := len(lines)
+		lines = append(lines, renderedBtn)
+		hits = append(hits, MouseHitRegion{
+			Row:    btnRow,
+			StartX: 0,
+			EndX:   ansi.StringWidth(btnLabel),
+			ItemID: string(item.ID),
+			Action: "open_subagent:" + subagentID,
+		})
+	}
+	return lines, hits
 }

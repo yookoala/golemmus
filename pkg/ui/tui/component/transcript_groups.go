@@ -387,6 +387,14 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 					b.WriteString("|bg")
 				}
 			}
+			if childExpanded && item.Tool.Name == "spawn_subagent" {
+				if sid := parseSpawnSubagentID(item); sid != "" && opts.subagentInfos != nil {
+					if info, ok := opts.subagentInfos[sid]; ok {
+						b.WriteByte('|')
+						b.WriteString(subagentInfoCacheFragment(&info))
+					}
+				}
+			}
 			if childExpanded && item.Tool.Name == "bash" {
 				var live *BashModalData
 				if opts.liveBashData != nil {
@@ -469,6 +477,8 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 					st = opts.inlineBash[childID]
 				}
 				childLines, childHits = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth, selectedItemID == childID)
+			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
+				childLines, childHits = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, childWrapWidth, selectedItemID == childID)
 			} else {
 				wrappedChild := sealANSILines(ansi.Wrap(childText, childWrapWidth, " "))
 				childLines = strings.Split(wrappedChild, "\n")
