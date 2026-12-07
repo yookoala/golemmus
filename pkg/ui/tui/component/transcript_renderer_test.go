@@ -1974,22 +1974,78 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 		t.Fatalf("collapsed subagent setup mismatch: %q", stripped)
 	}
 
-	// Expanded spawn_subagent: title + empty bar line + table with Session ID & truncated Result + [Open Subagent] button hit region.
+	// Expanded spawn_subagent: title + [Open Session] button bar + empty bar line + table with Session ID & truncated Result.
 	spawnSpan := rendered.ItemRows["spawn-1"]
 	spawnBlock := ansi.Strip(strings.Join(lines[spawnSpan.Start:spawnSpan.End], "\n"))
-	for _, want := range []string{"Spawn researcher subagent", "▎ \n", "Session ID", "sub-99", "Result", "…", "[Open Subagent]"} {
+	for _, want := range []string{"Spawn researcher subagent", "[Open Session]", "▎ \n", "Session ID", "sub-99", "Result", "…"} {
 		if !strings.Contains(spawnBlock, want) {
 			t.Fatalf("expanded spawn_subagent missing %q:\n%s", want, spawnBlock)
 		}
 	}
 	foundOpenHit := false
 	for _, h := range rendered.HitRegions {
-		if h.ItemID == "spawn-1" && h.Action == "open_subagent:sub-99" {
+		if h.ItemID == "spawn-1" && h.Action == "open_subagent:sub-99" && h.Row == spawnSpan.Start+1 {
 			foundOpenHit = true
 			break
 		}
 	}
 	if !foundOpenHit {
-		t.Fatalf("missing open_subagent:sub-99 hit region: %+v", rendered.HitRegions)
+		t.Fatalf("missing open_subagent:sub-99 hit region on button bar row %d: %+v", spawnSpan.Start+1, rendered.HitRegions)
+	}
+
+	// Running spawn_subagent (empty Tool.Result) resolves live subagent info and renders [Open Session] button bar.
+	runningSnap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-r", State: transcript.StateRunning}},
+		Generations: []transcript.Generation{{ID: "gen-r", TurnID: "turn-r", State: transcript.StateRunning}},
+		Items: []transcript.Item{
+			{
+				ID: "spawn-running", TurnID: "turn-r", GenerationID: "gen-r",
+				Kind: transcript.KindToolInvocation, State: transcript.StateRunning,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "call-run-1",
+					Name:      "spawn_subagent",
+					Intent:    "Spawn running subagent",
+					Arguments: `{"agent":"researcher","description":"Inspect auth","prompt":"Inspect auth flow"}`,
+				},
+			},
+		},
+	}
+	runningRendered, err := renderTranscriptWithOptions(runningSnap, 64, "spawn-running", map[string]bool{"spawn-running": true}, nil, nil, transcriptRenderOptions{
+		runner: "⠋",
+		subagentInfos: map[string]SubagentWidgetInfo{
+			"sub-live-42": {
+				SubagentID: "sub-live-42",
+				Status:     "running",
+				Setup: &transcript.SubagentSetupInfo{
+					SessionID:       "sub-live-42",
+					ProfileName:     "researcher",
+					TaskDescription: "Inspect auth",
+					Prompt:          "Inspect auth flow",
+					ModelID:         "claude-sonnet",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runSpan := runningRendered.ItemRows["spawn-running"]
+	runLines := strings.Split(runningRendered.Content, "\n")
+	runBlock := ansi.Strip(strings.Join(runLines[runSpan.Start:runSpan.End], "\n"))
+	for _, want := range []string{"[Open Session]", "sub-live-42", "claude-sonnet", "(running…)"} {
+		if !strings.Contains(runBlock, want) {
+			t.Fatalf("running spawn_subagent missing %q:\n%s", want, runBlock)
+		}
+	}
+	foundRunningHit := false
+	for _, h := range runningRendered.HitRegions {
+		if h.ItemID == "spawn-running" && h.Action == "open_subagent:sub-live-42" && h.Row == runSpan.Start+1 {
+			foundRunningHit = true
+			break
+		}
+	}
+	if !foundRunningHit {
+		t.Fatalf("missing open_subagent:sub-live-42 hit region for running spawn_subagent: %+v", runningRendered.HitRegions)
 	}
 }

@@ -267,10 +267,8 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
 		}
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" && expanded {
-			if sid := parseSpawnSubagentID(item); sid != "" && opts.subagentInfos != nil {
-				if info, ok := opts.subagentInfos[sid]; ok {
-					key.subagentInfoKey = subagentInfoCacheFragment(&info)
-				}
+			if sid, info := resolveSpawnSubagentInfo(item, opts.subagentInfos); sid != "" {
+				key.subagentInfoKey = sid + "|" + subagentInfoCacheFragment(info)
 			}
 		}
 		if item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning {
