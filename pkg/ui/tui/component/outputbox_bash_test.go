@@ -338,3 +338,83 @@ func TestOutputBox_InlineBashAndTableHitRegionsAndScrolling(t *testing.T) {
 		t.Fatalf("clicking [▶] did not pan table right: %+v", st)
 	}
 }
+
+func TestOutputBox_ConfinedSelectionCursorAndBashControlBarKeyboardNav(t *testing.T) {
+	box := NewOutputBoxModel()
+	box.SetSize(80, 24)
+	box.ShowFocusIndicator = true
+	box.AppendUserMessage("run bash", "gpt-5", "openai")
+	_ = box.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+	_ = box.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-nav", Name: "bash", Arguments: `{"command":"echo out && echo err >&2"}`, Intent: "Nav test",
+			State: agent.ToolCallStateStarted,
+		},
+	})
+	_ = box.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1",
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "c-nav", Name: "bash", Arguments: `{"command":"echo out && echo err >&2"}`, Intent: "Nav test",
+			Result: `{"status":"success","job_id":"j-nav","state":"running","background":true}`,
+			State:  agent.ToolCallStateSucceeded, BashJobID: "j-nav", BashState: "running",
+		},
+	})
+	_ = box.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "after bash",
+	})
+	_ = box.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateSucceeded})
+	box.SetBashLiveData(map[string]BashModalData{
+		"c-nav": {
+			JobID: "j-nav", CallID: "c-nav", Command: "echo out && echo err >&2",
+			State: "running", Background: true, CanTerminate: true,
+			Chunks: []BashModalChunk{{Stream: "stdout", Data: "out\n"}, {Stream: "stderr", Data: "err\n"}},
+		},
+	}, true)
+
+	itemID := box.FindBashItemID("j-nav", "c-nav")
+	if !box.ExpandAndSelectItem(itemID) {
+		t.Fatal("ExpandAndSelectItem failed")
+	}
+	span := box.ItemRows[itemID]
+	ctrlRow := box.TitleRows[itemID] + 1
+
+	// 1. Confined cursor: Up at top and hover outside cannot leave [span.Start, span.End-1].
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if box.FocusedRow < span.Start || box.FocusedRow >= span.End {
+		t.Fatalf("Up escaped selected widget: row=%d span=%+v", box.FocusedRow, span)
+	}
+	box.HoverAtRow(1) // user message outside bash widget
+	if box.FocusedRow < span.Start || box.FocusedRow >= span.End {
+		t.Fatalf("HoverAtRow escaped selected widget: row=%d span=%+v", box.FocusedRow, span)
+	}
+
+	// 2. Down moves FocusedRow onto the control bar; Right x2 selects [Stderr]; Enter activates it!
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if box.FocusedRow != ctrlRow {
+		t.Fatalf("Down from title did not land on control bar: row=%d want=%d", box.FocusedRow, ctrlRow)
+	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight}) // [Stdout]
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight}) // [Stderr]
+	if box.InlineBash[itemID].FocusedChip != 2 {
+		t.Fatalf("FocusedChip = %d, want 2 ([Stderr])", box.InlineBash[itemID].FocusedChip)
+	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if box.InlineBash[itemID].Filter != BashStreamFilterStderr {
+		t.Fatalf("Enter on focused [Stderr] chip set filter=%q, want stderr", box.InlineBash[itemID].Filter)
+	}
+
+	// 3. Down repeatedly stays confined inside [span.Start, span.End-1].
+	for i := 0; i < 15; i++ {
+		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	if box.FocusedRow < span.Start || box.FocusedRow >= span.End {
+		t.Fatalf("repeated Down escaped selected widget: row=%d span=%+v", box.FocusedRow, span)
+	}
+
+	// 4. Clicking outside selected widget deselects it without collapsing.
+	box.ClickAt(2, 1)
+	if box.SelectedItemID != "" || !box.ExpandedItems[itemID] {
+		t.Fatalf("clicking outside should deselect without collapsing: selected=%q expanded=%v", box.SelectedItemID, box.ExpandedItems[itemID])
+	}
+}
