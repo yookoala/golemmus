@@ -2,12 +2,14 @@ package hub
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -265,5 +267,104 @@ func TestSessionsExportRawAndSelectionModes(t *testing.T) {
 		Latest: true,
 	}); err == nil {
 		t.Fatal("expected error for all + latest")
+	}
+}
+
+func TestHubSessionsExportImportWithSubagentsAndPolicies(t *testing.T) {
+	server := streamingMockServer(t, "ok")
+	defer server.Close()
+
+	dir := testSessionDirectory(t)
+	dbSrc := openTestDatabase(t)
+	sess := createConversationRow(t, dbSrc, dir, "parent with subagent")
+	subSnap, _ := json.Marshal(transcript.New().Snapshot())
+	if err := dbSrc.UpsertSubagentSession(db.SubagentSession{
+		SessionID:  sess.ID,
+		SubagentID: "sub-exp-1",
+		Name:       "researcher",
+		Status:     "succeeded",
+		Setup:      []byte(`{"profile_name":"researcher","prompt":"audit"}`),
+		Transcript: subSnap,
+	}); err != nil {
+		t.Fatalf("UpsertSubagentSession: %v", err)
+	}
+
+	hSrc, err := newSupervisedHub(supervisorConfigFor(server.URL, dbSrc, dir))
+	if err != nil {
+		t.Fatalf("hub src: %v", err)
+	}
+	defer hSrc.Close()
+	cSrc := connectHub(t, hSrc)
+	defer cSrc.Close()
+	expRes, err := cSrc.SessionsExport(wire.SessionsExportParams{SessionIDs: []string{sess.ID}})
+	if err != nil {
+		t.Fatalf("SessionsExport: %v", err)
+	}
+
+	// Target hub & DB.
+	dbDst := openTestDatabase(t)
+	hDst, err := newSupervisedHub(supervisorConfigFor(server.URL, dbDst, dir))
+	if err != nil {
+		t.Fatalf("hub dst: %v", err)
+	}
+	defer hDst.Close()
+	cDst := connectHub(t, hDst)
+	defer cDst.Close()
+
+	// 1. Dry-run does not mutate DB.
+	dryRes, err := cDst.SessionsImport(wire.SessionsImportParams{Archive: expRes.Archive, DryRun: true})
+	if err != nil || !dryRes.DryRun || len(dryRes.Sessions) != 1 || dryRes.Sessions[0].Outcome != string(db.ImportOutcomeCreated) {
+		t.Fatalf("dry-run import = %+v, err=%v", dryRes, err)
+	}
+	if subs, _ := dbDst.ListSubagentSessions(sess.ID); len(subs) != 0 {
+		t.Fatalf("dry-run mutated subagents: %+v", subs)
+	}
+
+	// 2. Created import persists subagent under original session ID.
+	imp1, err := cDst.SessionsImport(wire.SessionsImportParams{Archive: expRes.Archive})
+	if err != nil || len(imp1.Sessions) != 1 || imp1.Sessions[0].FinalID != sess.ID {
+		t.Fatalf("initial import = %+v, err=%v", imp1, err)
+	}
+	subs1, err := dbDst.ListSubagentSessions(sess.ID)
+	if err != nil || len(subs1) != 1 || subs1[0].SubagentID != "sub-exp-1" {
+		t.Fatalf("imported subagents = %+v, err=%v", subs1, err)
+	}
+
+	// 3. Conflict policy new-id re-keys subagent to the newly allocated SessionID.
+	impNew, err := cDst.SessionsImport(wire.SessionsImportParams{Archive: expRes.Archive, ConflictPolicy: string(db.ImportConflictNewID)})
+	if err != nil || impNew.Sessions[0].Outcome != string(db.ImportOutcomeCreatedNew) {
+		t.Fatalf("new-id import = %+v, err=%v", impNew, err)
+	}
+	newID := impNew.Sessions[0].FinalID
+	subsNew, err := dbDst.ListSubagentSessions(newID)
+	if err != nil || len(subsNew) != 1 || subsNew[0].SessionID != newID || subsNew[0].SubagentID != "sub-exp-1" {
+		t.Fatalf("new-id subagents = %+v, err=%v", subsNew, err)
+	}
+
+	// 4. Conflict policy skip leaves modified existing subagents untouched.
+	if err := dbDst.UpsertSubagentSession(db.SubagentSession{
+		SessionID:  sess.ID,
+		SubagentID: "sub-local-only",
+		Name:       "local",
+		Status:     "succeeded",
+		Transcript: subSnap,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	impSkip, err := cDst.SessionsImport(wire.SessionsImportParams{Archive: expRes.Archive, ConflictPolicy: string(db.ImportConflictSkip)})
+	if err != nil || impSkip.Sessions[0].Outcome != string(db.ImportOutcomeSkipped) {
+		t.Fatalf("skip import = %+v, err=%v", impSkip, err)
+	}
+	if subsSkip, _ := dbDst.ListSubagentSessions(sess.ID); len(subsSkip) != 2 {
+		t.Fatalf("skip should leave existing 2 subagents intact, got %+v", subsSkip)
+	}
+
+	// 5. Conflict policy overwrite replaces existing subagents with the archive's subagents.
+	impOver, err := cDst.SessionsImport(wire.SessionsImportParams{Archive: expRes.Archive, ConflictPolicy: string(db.ImportConflictOverwrite)})
+	if err != nil || impOver.Sessions[0].Outcome != string(db.ImportOutcomeOverwritten) {
+		t.Fatalf("overwrite import = %+v, err=%v", impOver, err)
+	}
+	if subsOver, _ := dbDst.ListSubagentSessions(sess.ID); len(subsOver) != 1 || subsOver[0].SubagentID != "sub-exp-1" {
+		t.Fatalf("overwrite should replace subagents with archive's 1 subagent, got %+v", subsOver)
 	}
 }

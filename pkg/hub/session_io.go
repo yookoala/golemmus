@@ -36,21 +36,51 @@ func (h *Hub) handleSessionsExport(request wire.Request) (any, string) {
 	}
 
 	var liveWarnings []string
+	subagentsBySession := make(map[string][]db.SubagentSession, len(rows))
 	for i := range rows {
-		rt := h.sup.runtimeFor(rows[i].ID)
-		if rt == nil || rt.isClosed() {
-			continue
+		persistedSubs, subErr := database.ListSubagentSessions(rows[i].ID)
+		if subErr != nil {
+			return nil, fmt.Sprintf("sessions_export: list subagents for %s: %v", rows[i].ID, subErr)
 		}
-		if snap, snapErr := rt.coordinatorSnapshot(); snapErr == nil && len(snap.History) > 0 && len(snap.Transcript) > 0 {
-			rows[i].History = snap.History
-			rows[i].Transcript = snap.Transcript
-			rows[i].Checkpoints = snap.Checkpoints
-			if snap.Preview != "" {
-				rows[i].Preview = snap.Preview
+		merged := persistedSubs
+		rt := h.sup.runtimeFor(rows[i].ID)
+		if rt != nil && !rt.isClosed() {
+			if snap, snapErr := rt.coordinatorSnapshot(); snapErr == nil && len(snap.History) > 0 && len(snap.Transcript) > 0 {
+				rows[i].History = snap.History
+				rows[i].Transcript = snap.Transcript
+				rows[i].Checkpoints = snap.Checkpoints
+				if snap.Preview != "" {
+					rows[i].Preview = snap.Preview
+				}
+			}
+			if liveSubs := rt.liveSubagentSessions(rows[i].ID); len(liveSubs) > 0 {
+				byID := make(map[string]db.SubagentSession, len(liveSubs))
+				for _, ls := range liveSubs {
+					byID[ls.SubagentID] = ls
+				}
+				combined := make([]db.SubagentSession, 0, len(persistedSubs)+len(liveSubs))
+				seen := make(map[string]bool, len(persistedSubs)+len(liveSubs))
+				for _, ps := range persistedSubs {
+					if ls, ok := byID[ps.SubagentID]; ok {
+						combined = append(combined, ls)
+					} else {
+						combined = append(combined, ps)
+					}
+					seen[ps.SubagentID] = true
+				}
+				for _, ls := range liveSubs {
+					if !seen[ls.SubagentID] {
+						combined = append(combined, ls)
+					}
+				}
+				merged = combined
+			}
+			if rt.hasActiveWork() {
+				liveWarnings = append(liveWarnings, fmt.Sprintf("session %s has an in-flight turn; exported snapshot may be incomplete", rows[i].ID))
 			}
 		}
-		if rt.hasActiveWork() {
-			liveWarnings = append(liveWarnings, fmt.Sprintf("session %s has an in-flight turn; exported snapshot may be incomplete", rows[i].ID))
+		if len(merged) > 0 {
+			subagentsBySession[rows[i].ID] = merged
 		}
 	}
 
@@ -58,6 +88,7 @@ func (h *Hub) handleSessionsExport(request wire.Request) (any, string) {
 	res, err := session.WriteArchive(&buf, rows, session.ExportOptions{
 		IncludeCheckpoints: params.IncludeCheckpoints,
 		Raw:                params.Raw,
+		SubagentsBySession: subagentsBySession,
 	})
 	if err != nil {
 		return nil, fmt.Sprintf("sessions_export: %v", err)
@@ -200,14 +231,20 @@ func (h *Hub) handleSessionsImport(request wire.Request) (any, string) {
 		return nil, fmt.Sprintf("sessions_import: %v", err)
 	}
 
-	// Validate and prepare every session before mutating the database.
+	// Validate and prepare every session (and its subagents) before mutating the database.
 	prepared := make([]db.ConversationSession, 0, len(decoded.Sessions))
+	preparedSubagents := make([][]db.SubagentSession, 0, len(decoded.Sessions))
 	for _, item := range decoded.Sessions {
 		row, err := session.PrepareImportRow(item, params.Directory)
 		if err != nil {
 			return nil, fmt.Sprintf("sessions_import: %v", err)
 		}
+		subRows, err := session.PrepareImportSubagentRows(item, row.ID)
+		if err != nil {
+			return nil, fmt.Sprintf("sessions_import: %v", err)
+		}
 		prepared = append(prepared, row)
+		preparedSubagents = append(preparedSubagents, subRows)
 	}
 
 	if params.DryRun {
@@ -222,7 +259,7 @@ func (h *Hub) handleSessionsImport(request wire.Request) (any, string) {
 	}
 
 	records := make([]wire.ImportedSessionRecord, 0, len(prepared))
-	for _, row := range prepared {
+	for i, row := range prepared {
 		if policy == db.ImportConflictOverwrite {
 			if rt := h.sup.runtimeFor(row.ID); rt != nil && !rt.isClosed() {
 				if !h.sup.evictIfIdle(rt) {
@@ -236,6 +273,11 @@ func (h *Hub) handleSessionsImport(request wire.Request) (any, string) {
 				return nil, fmt.Sprintf("%s: session %s has an active lease", sessionBusyReason, row.ID)
 			}
 			return nil, fmt.Sprintf("sessions_import: %v", err)
+		}
+		if outcome != db.ImportOutcomeSkipped && (len(preparedSubagents[i]) > 0 || outcome == db.ImportOutcomeOverwritten) {
+			if err := database.ReplaceSubagentSessions(stored.ID, preparedSubagents[i]); err != nil {
+				return nil, fmt.Sprintf("sessions_import: store subagents for %s: %v", stored.ID, err)
+			}
 		}
 		records = append(records, wire.ImportedSessionRecord{
 			OriginalID: row.ID,
