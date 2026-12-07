@@ -417,6 +417,10 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 					b.WriteByte('|')
 					b.WriteString(subagentInfoCacheFragment(info))
 				}
+				if sf := subfieldExpandedCacheFragment(string(item.ID), expandedItems); sf != "" {
+					b.WriteByte('|')
+					b.WriteString(sf)
+				}
 			}
 		}
 	}
@@ -449,6 +453,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 	allLines := make([]string, 0, len(headerLines)+len(group.Items))
 	allLines = append(allLines, headerLines...)
 	var childSpans []groupChildSpan
+	var subfieldSpans []groupChildSpan
 	var hitRegions []MouseHitRegion
 
 	if expanded {
@@ -470,6 +475,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 			}
 			var childLines []string
 			var childHits []MouseHitRegion
+			var childSubfields []SubfieldSpan
 			if !childExpanded {
 				childLines = []string{truncateSingleLine(childText, childWrapWidth)}
 			} else if child.Tool != nil && child.Tool.Name == "bash" {
@@ -486,7 +492,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 				}
 				childLines, childHits = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth, selectedItemID == childID)
 			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
-				childLines, childHits = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, childWrapWidth, selectedItemID == childID)
+				childLines, childHits, childSubfields = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth, selectedItemID == childID)
 			} else {
 				wrappedChild := sealANSILines(ansi.Wrap(childText, childWrapWidth, " "))
 				childLines = strings.Split(wrappedChild, "\n")
@@ -504,6 +510,13 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 				h.EndX += indentW
 				hitRegions = append(hitRegions, h)
 			}
+			for _, sf := range childSubfields {
+				subfieldSpans = append(subfieldSpans, groupChildSpan{
+					itemID: SubfieldSubwidgetID(childID, sf.Field),
+					start:  childStart + sf.Span.Start,
+					end:    childStart + sf.Span.End,
+				})
+			}
 			childSpans = append(childSpans, groupChildSpan{
 				itemID: childID,
 				start:  childStart,
@@ -513,13 +526,14 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 	}
 
 	entry := transcriptGroupRenderCacheEntry{
-		key:        key,
-		lines:      allLines,
-		rowCount:   len(allLines),
-		headerRows: len(headerLines),
-		isExpanded: expanded,
-		childSpans: childSpans,
-		hitRegions: hitRegions,
+		key:           key,
+		lines:         allLines,
+		rowCount:      len(allLines),
+		headerRows:    len(headerLines),
+		isExpanded:    expanded,
+		childSpans:    childSpans,
+		subfieldSpans: subfieldSpans,
+		hitRegions:    hitRegions,
 	}
 	if cache != nil {
 		if cache.groups == nil {

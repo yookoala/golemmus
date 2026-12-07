@@ -1974,13 +1974,40 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 		t.Fatalf("collapsed subagent setup mismatch: %q", stripped)
 	}
 
-	// Expanded spawn_subagent: title + [Open Session] button bar + empty bar line + table with Session ID & truncated Result.
+	// Expanded spawn_subagent: title + [Open Session] button bar + empty bar line + label-content sections with collapsible PROMPT & RESULT.
 	spawnSpan := rendered.ItemRows["spawn-1"]
 	spawnBlock := ansi.Strip(strings.Join(lines[spawnSpan.Start:spawnSpan.End], "\n"))
-	for _, want := range []string{"Spawn researcher subagent", "[Open Session]", "▎ \n", "Session ID", "sub-99", "Result", "…"} {
+	for _, want := range []string{"Spawn researcher subagent", "[Open Session]", "▎ \n", "SESSION ID", "sub-99", "PROMPT  Inspect auth", "RESULT  All auth checks", "…"} {
 		if !strings.Contains(spawnBlock, want) {
 			t.Fatalf("expanded spawn_subagent missing %q:\n%s", want, spawnBlock)
 		}
+	}
+	if strings.Contains(spawnBlock, "┌") || strings.Contains(spawnBlock, "└") {
+		t.Fatalf("expanded spawn_subagent should not use ASCII box borders:\n%s", spawnBlock)
+	}
+	// Collapsed PROMPT and RESULT sit on consecutive rows (0 blank rows between them).
+	promptSubID := SubfieldSubwidgetID("spawn-1", "prompt")
+	resultSubID := SubfieldSubwidgetID("spawn-1", "result")
+	pSpan, okP := rendered.ItemRows[promptSubID]
+	rSpan, okR := rendered.ItemRows[resultSubID]
+	if !okP || !okR || pSpan.End-pSpan.Start != 1 || rSpan.End-rSpan.Start != 1 || rSpan.Start != pSpan.End {
+		t.Fatalf("collapsed PROMPT/RESULT spans invalid: prompt=%+v (ok=%v) result=%+v (ok=%v)", pSpan, okP, rSpan, okR)
+	}
+	// Expanding RESULT invalidates cache and renders full untruncated content with a gap before it.
+	var cache transcriptRenderCache
+	_, _ = renderTranscriptWithOptions(snap, 48, "spawn-1", map[string]bool{"spawn-1": true}, map[string]bool{"say-1": true, "say-legacy": true, "setup-1": true}, &cache, transcriptRenderOptions{runner: "⠋", now: t1})
+	expResRendered, err := renderTranscriptWithOptions(snap, 48, "spawn-1", map[string]bool{"spawn-1": true, resultSubID: true}, map[string]bool{"say-1": true, "say-legacy": true, "setup-1": true}, &cache, transcriptRenderOptions{runner: "⠋", now: t1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expResLines := strings.Split(expResRendered.Content, "\n")
+	expRSpan := expResRendered.ItemRows[resultSubID]
+	if expRSpan.End-expRSpan.Start < 3 {
+		t.Fatalf("expanded RESULT should span label + wrapped content rows, got %+v", expRSpan)
+	}
+	expRBlock := ansi.Strip(strings.Join(expResLines[expRSpan.Start:expRSpan.End], "\n"))
+	if !strings.Contains(expRBlock, "pkg/hub and pkg/api.") {
+		t.Fatalf("expanded RESULT missing full untruncated content:\n%s", expRBlock)
 	}
 	foundOpenHit := false
 	for _, h := range rendered.HitRegions {

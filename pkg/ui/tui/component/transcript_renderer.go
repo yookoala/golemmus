@@ -56,13 +56,14 @@ type transcriptRenderCache struct {
 }
 
 type transcriptGroupRenderCacheEntry struct {
-	key        string
-	lines      []string
-	rowCount   int
-	headerRows int
-	isExpanded bool
-	childSpans []groupChildSpan
-	hitRegions []MouseHitRegion
+	key           string
+	lines         []string
+	rowCount      int
+	headerRows    int
+	isExpanded    bool
+	childSpans    []groupChildSpan
+	subfieldSpans []groupChildSpan
+	hitRegions    []MouseHitRegion
 }
 
 type groupChildSpan struct {
@@ -101,6 +102,7 @@ type transcriptRenderCacheKey struct {
 	inlineBashKey       string
 	inlineTableKey      string
 	subagentInfoKey     string
+	subfieldKey         string
 }
 
 type transcriptRenderCacheEntry struct {
@@ -116,6 +118,7 @@ type transcriptRenderCacheEntry struct {
 	useStreamSpin   bool
 	spinnerText     string
 	tableSpans      []MarkdownTableSpan
+	subfieldSpans   []SubfieldSpan
 	hitRegions      []MouseHitRegion
 }
 
@@ -227,6 +230,12 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						break
 					}
 				}
+				for _, sf := range entry.subfieldSpans {
+					if i >= sf.start && i < sf.end {
+						owner = sf.itemID
+						break
+					}
+				}
 				rowOwners = append(rowOwners, owner)
 			}
 			row += entry.rowCount
@@ -235,6 +244,10 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			for _, child := range entry.childSpans {
 				itemRows[child.itemID] = RowSpan{Start: start + child.start, End: start + child.end}
 				titleRows[child.itemID] = start + child.start
+			}
+			for _, sf := range entry.subfieldSpans {
+				itemRows[sf.itemID] = RowSpan{Start: start + sf.start, End: start + sf.end}
+				titleRows[sf.itemID] = start + sf.start
 			}
 			visibleItemCount++
 			prevExpanded = currExpanded
@@ -270,6 +283,10 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			if sid, info := resolveSpawnSubagentInfo(item, opts.subagentInfos); sid != "" {
 				key.subagentInfoKey = sid + "|" + subagentInfoCacheFragment(info)
 			}
+			key.subfieldKey = subfieldExpandedCacheFragment(itemID, expandedItems)
+		}
+		if item.Kind == transcript.KindSubagentSetup && !collapsed {
+			key.subfieldKey = subfieldExpandedCacheFragment(itemID, expandedItems)
 		}
 		if item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning {
 			key.inlineTableKey = inlineTableCacheFragment(itemID, opts.inlineTables)
@@ -289,6 +306,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				wrapWidth := max(1, width-gutterWidth)
 				var lines []string
 				var tableSpans []MarkdownTableSpan
+				var subfieldSpans []SubfieldSpan
 				var itemHits []MouseHitRegion
 				isUserSurface := false
 				userAccentWidth := 0
@@ -360,7 +378,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						lines, itemHits = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth, selected)
 						isExpanded = true
 					} else if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
-						lines, itemHits = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, wrapWidth, selected)
+						lines, itemHits, subfieldSpans = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, expandedItems, wrapWidth, selected)
 						isExpanded = true
 					} else {
 						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
@@ -372,7 +390,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						lines = []string{truncateSingleLine(text, wrapWidth)}
 						isExpanded = false
 					} else {
-						lines = renderExpandedSubagentSetupLines(item.SubagentSetup, wrapWidth)
+						lines, subfieldSpans = renderExpandedSubagentSetupLines(itemID, item.SubagentSetup, expandedItems, wrapWidth)
 						isExpanded = true
 					}
 				} else if item.Kind == transcript.KindNotice {
@@ -403,6 +421,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					useStreamSpin:   useStreamSpin,
 					spinnerText:     spinnerText,
 					tableSpans:      tableSpans,
+					subfieldSpans:   subfieldSpans,
 					hitRegions:      itemHits,
 				}
 			} else {
@@ -460,6 +479,12 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					break
 				}
 			}
+			for _, sf := range entry.subfieldSpans {
+				if i >= sf.Span.Start && i < sf.Span.End {
+					owner = SubfieldSubwidgetID(itemID, sf.Field)
+					break
+				}
+			}
 			rowOwners = append(rowOwners, owner)
 		}
 		row += entry.rowCount
@@ -472,6 +497,14 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				End:   start + ts.Span.End,
 			}
 			titleRows[tableID] = start + ts.Span.Start
+		}
+		for _, sf := range entry.subfieldSpans {
+			sfID := SubfieldSubwidgetID(itemID, sf.Field)
+			itemRows[sfID] = RowSpan{
+				Start: start + sf.Span.Start,
+				End:   start + sf.Span.End,
+			}
+			titleRows[sfID] = start + sf.Span.Start
 		}
 		visibleItemCount++
 		prevExpanded = currExpanded
@@ -1071,7 +1104,8 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 		}
 		return indicator + " " + headerStyle.Render("Subagent") + " " + valueStyle.Render(preview)
 	}
-	return strings.Join(renderExpandedSubagentSetupLines(info, 80), "\n")
+	lines, _ := renderExpandedSubagentSetupLines("", info, nil, 80)
+	return strings.Join(lines, "\n")
 }
 
 func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus) string {

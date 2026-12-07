@@ -371,25 +371,72 @@ func subagentInfoCacheFragment(info *SubagentWidgetInfo) string {
 	return info.SubagentID + "|" + info.Status + "|" + info.FinalMessage + "|" + subagentSetupCacheKey(info.Setup)
 }
 
-func subagentSetupTableRows(info *transcript.SubagentSetupInfo) [][2]string {
+const subfieldSubwidgetPrefix = "subfield:"
+
+// SubfieldSpan records the row span of a collapsible subfield (e.g. "prompt",
+// "result") relative to its parent widget's rendered lines.
+type SubfieldSpan struct {
+	Field string
+	Span  RowSpan
+}
+
+// SubfieldSubwidgetID returns the deterministic subwidget ID for a collapsible
+// subfield inside itemID.
+func SubfieldSubwidgetID(itemID, field string) string {
+	return fmt.Sprintf("%s%s:%s", subfieldSubwidgetPrefix, itemID, field)
+}
+
+// ParseSubfieldSubwidgetID parses a subwidget ID created by SubfieldSubwidgetID.
+func ParseSubfieldSubwidgetID(id string) (itemID, field string, ok bool) {
+	if !strings.HasPrefix(id, subfieldSubwidgetPrefix) {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(id, subfieldSubwidgetPrefix)
+	sep := strings.LastIndexByte(rest, ':')
+	if sep <= 0 || sep == len(rest)-1 {
+		return "", "", false
+	}
+	return rest[:sep], rest[sep+1:], true
+}
+
+func subfieldExpandedCacheFragment(itemID string, expandedItems map[string]bool) string {
+	if len(expandedItems) == 0 || itemID == "" {
+		return ""
+	}
+	p := expandedItems[SubfieldSubwidgetID(itemID, "prompt")]
+	r := expandedItems[SubfieldSubwidgetID(itemID, "result")]
+	if !p && !r {
+		return ""
+	}
+	return fmt.Sprintf("p=%t,r=%t", p, r)
+}
+
+type labeledSection struct {
+	Label       string
+	Content     string
+	Collapsible bool
+	Field       string
+}
+
+func subagentSetupSections(info *transcript.SubagentSetupInfo) []labeledSection {
 	if info == nil {
 		return nil
 	}
-	var rows [][2]string
+	var sections []labeledSection
 	if sid := strings.TrimSpace(safeTranscriptText(info.SessionID)); sid != "" {
-		rows = append(rows, [2]string{"Session ID", sid})
+		sections = append(sections, labeledSection{Label: "SESSION ID", Content: sid})
 	}
 	name := strings.TrimSpace(safeTranscriptText(info.ProfileName))
 	if name == "" {
 		name = "subagent"
 	}
 	if desc := strings.TrimSpace(safeTranscriptText(info.ProfileDescription)); desc != "" {
-		rows = append(rows, [2]string{"Profile", name + " — " + desc})
+		sections = append(sections, labeledSection{Label: "PROFILE", Content: name + " — " + desc})
 	} else {
-		rows = append(rows, [2]string{"Profile", name})
+		sections = append(sections, labeledSection{Label: "PROFILE", Content: name})
 	}
 	if task := strings.TrimSpace(safeTranscriptText(info.TaskDescription)); task != "" {
-		rows = append(rows, [2]string{"Task", task})
+		sections = append(sections, labeledSection{Label: "TASK", Content: task})
 	}
 	provider := strings.TrimSpace(safeTranscriptText(info.ProviderName))
 	if provider == "" {
@@ -407,7 +454,7 @@ func subagentSetupTableRows(info *transcript.SubagentSetupInfo) [][2]string {
 		modelParts = append(modelParts, ctxLabel+" ctx")
 	}
 	if len(modelParts) > 0 {
-		rows = append(rows, [2]string{"Model", strings.Join(modelParts, " · ")})
+		sections = append(sections, labeledSection{Label: "MODEL", Content: strings.Join(modelParts, " · ")})
 	}
 	mode := "foreground"
 	if info.Background {
@@ -416,7 +463,7 @@ func subagentSetupTableRows(info *transcript.SubagentSetupInfo) [][2]string {
 	if execID := strings.TrimSpace(safeTranscriptText(info.ExecutorID)); execID != "" {
 		mode += " · Executor: " + execID
 	}
-	rows = append(rows, [2]string{"Mode", mode})
+	sections = append(sections, labeledSection{Label: "MODE", Content: mode})
 	if len(info.AllowedTools) > 0 {
 		tools := make([]string, 0, len(info.AllowedTools))
 		for _, t := range info.AllowedTools {
@@ -425,7 +472,10 @@ func subagentSetupTableRows(info *transcript.SubagentSetupInfo) [][2]string {
 			}
 		}
 		if len(tools) > 0 {
-			rows = append(rows, [2]string{fmt.Sprintf("Tools (%d)", len(tools)), strings.Join(tools, ", ")})
+			sections = append(sections, labeledSection{
+				Label:   fmt.Sprintf("TOOLS (%d)", len(tools)),
+				Content: strings.Join(tools, ", "),
+			})
 		}
 	}
 	if len(info.Permissions) > 0 {
@@ -436,103 +486,102 @@ func subagentSetupTableRows(info *transcript.SubagentSetupInfo) [][2]string {
 			}
 		}
 		if len(perms) > 0 {
-			rows = append(rows, [2]string{"Permissions", strings.Join(perms, ", ")})
+			sections = append(sections, labeledSection{Label: "PERMISSIONS", Content: strings.Join(perms, ", ")})
 		}
 	}
 	if prompt := strings.TrimSpace(safeTranscriptText(info.Prompt)); prompt != "" {
-		rows = append(rows, [2]string{"Prompt", prompt})
+		sections = append(sections, labeledSection{
+			Label:       "PROMPT",
+			Content:     prompt,
+			Collapsible: true,
+			Field:       "prompt",
+		})
 	}
-	return rows
+	return sections
 }
 
-func renderTwoColumnKeyValueTable(rows [][2]string, wrapWidth int) []string {
-	if len(rows) == 0 {
-		return nil
+func renderLabeledSections(itemID string, sections []labeledSection, expandedItems map[string]bool, wrapWidth int) ([]string, []SubfieldSpan) {
+	if len(sections) == 0 {
+		return nil, nil
 	}
+	wrapWidth = max(1, wrapWidth)
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
-	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	valueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	borderStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(transcriptMarkdownBorderColor))
-	renderBorder := func(s string) string {
+	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#38BDF8"))
+	contentStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
+
+	renderLabel := func(s string) string {
 		if ascii {
 			return s
 		}
-		return borderStyle.Render(s)
+		return labelStyle.Render(s)
 	}
-
-	if wrapWidth < 20 {
-		var out []string
-		for _, r := range rows {
-			line := r[0] + ": " + r[1]
-			out = append(out, strings.Split(sealANSILines(ansi.Wrap(line, max(1, wrapWidth), " ")), "\n")...)
+	renderContent := func(s string) string {
+		if ascii {
+			return s
 		}
-		return out
+		return contentStyle.Render(s)
 	}
 
-	col1W := 0
-	for _, r := range rows {
-		if w := ansi.StringWidth(r[0]); w > col1W {
-			col1W = w
+	var out []string
+	var spans []SubfieldSpan
+	hasPrev := false
+	prevExpanded := false
+
+	for _, sec := range sections {
+		currExpanded := true
+		if sec.Collapsible {
+			subID := SubfieldSubwidgetID(itemID, sec.Field)
+			currExpanded = expandedItems != nil && expandedItems[subID]
 		}
-	}
-	if col1W > 14 {
-		col1W = 14
-	}
-	// Layout: │ <col1> │ <col2> │  => 7 border/padding cells
-	col2W := max(8, wrapWidth-col1W-7)
-
-	tl, tm, tr := "┌", "┬", "┐"
-	bl, bm, br := "└", "┴", "┘"
-	horiz, vert := "─", "│"
-	if ascii {
-		tl, tm, tr = "+", "+", "+"
-		bl, bm, br = "+", "+", "+"
-		horiz, vert = "-", "|"
-	}
-	styledVert := renderBorder(vert)
-	topRule := renderBorder(tl + strings.Repeat(horiz, col1W+2) + tm + strings.Repeat(horiz, col2W+2) + tr)
-	botRule := renderBorder(bl + strings.Repeat(horiz, col1W+2) + bm + strings.Repeat(horiz, col2W+2) + br)
-
-	out := make([]string, 0, len(rows)+2)
-	out = append(out, topRule)
-	for _, r := range rows {
-		keyText := truncateSingleLine(r[0], col1W)
-		valWrapped := strings.Split(ansi.Wrap(r[1], col2W, " "), "\n")
-		for idx, vLine := range valWrapped {
-			kCell := ""
-			if idx == 0 {
-				kCell = keyText
+		if hasPrev && (prevExpanded || currExpanded) {
+			out = append(out, "")
+		}
+		startRow := len(out)
+		if sec.Collapsible && !currExpanded {
+			preview := strings.Join(strings.Fields(sec.Content), " ")
+			line := renderLabel(sec.Label)
+			if preview != "" {
+				line += "  " + renderContent(preview)
 			}
-			kPad := max(0, col1W-ansi.StringWidth(kCell))
-			vText := ansi.Truncate(vLine, col2W, "")
-			vPad := max(0, col2W-ansi.StringWidth(vText))
-			styledK := kCell
-			styledV := vText
-			if !ascii {
-				if kCell != "" {
-					styledK = labelStyle.Render(kCell)
-				}
-				if vText != "" {
-					styledV = valueStyle.Render(vText)
+			out = append(out, truncateSingleLine(line, wrapWidth))
+		} else {
+			out = append(out, truncateSingleLine(renderLabel(sec.Label), wrapWidth))
+			wrapped := strings.Split(sealANSILines(ansi.Wrap(sec.Content, wrapWidth, " ")), "\n")
+			for _, wLine := range wrapped {
+				if wLine == "" {
+					out = append(out, "")
+				} else {
+					out = append(out, renderContent(wLine))
 				}
 			}
-			rowStr := styledVert + " " + styledK + strings.Repeat(" ", kPad) + " " + styledVert + " " + styledV + strings.Repeat(" ", vPad) + " " + styledVert
-			out = append(out, rowStr)
 		}
+		if sec.Collapsible {
+			spans = append(spans, SubfieldSpan{
+				Field: sec.Field,
+				Span:  RowSpan{Start: startRow, End: len(out)},
+			})
+		}
+		hasPrev = true
+		prevExpanded = currExpanded
 	}
-	out = append(out, botRule)
-	return out
+	return out, spans
 }
 
-func renderExpandedSubagentSetupLines(info *transcript.SubagentSetupInfo, wrapWidth int) []string {
+func renderExpandedSubagentSetupLines(itemID string, info *transcript.SubagentSetupInfo, expandedItems map[string]bool, wrapWidth int) ([]string, []SubfieldSpan) {
 	if info == nil {
-		return nil
+		return nil, nil
 	}
 	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#E2E8F0"))
 	title := renderStatusCircle(statusColorNeutral) + " " + headerStyle.Render("Subagent Setup")
 	lines := []string{truncateSingleLine(title, wrapWidth), ""}
-	lines = append(lines, renderTwoColumnKeyValueTable(subagentSetupTableRows(info), wrapWidth)...)
-	return lines
+	bodyOffset := len(lines)
+	bodyLines, spans := renderLabeledSections(itemID, subagentSetupSections(info), expandedItems, wrapWidth)
+	lines = append(lines, bodyLines...)
+	for i := range spans {
+		spans[i].Span.Start += bodyOffset
+		spans[i].Span.End += bodyOffset
+	}
+	return lines, spans
 }
 
 type spawnSubagentParsedResult struct {
@@ -642,9 +691,10 @@ func renderExpandedSpawnSubagentLines(
 	item transcript.Item,
 	runner string,
 	subagentInfos map[string]SubagentWidgetInfo,
+	expandedItems map[string]bool,
 	wrapWidth int,
 	selected bool,
-) ([]string, []MouseHitRegion) {
+) ([]string, []MouseHitRegion, []SubfieldSpan) {
 	wrapWidth = max(1, wrapWidth)
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 
@@ -676,9 +726,9 @@ func renderExpandedSpawnSubagentLines(
 		setup = &copied
 	}
 
-	rows := subagentSetupTableRows(setup)
+	sections := subagentSetupSections(setup)
 
-	// Append Result row with truncated subagent final message.
+	// Append collapsible Result section (collapsed by default to 1-line preview).
 	finalMsg := strings.TrimSpace(safeTranscriptText(parsedRes.Output))
 	if finalMsg == "" && liveInfo != nil {
 		finalMsg = strings.TrimSpace(safeTranscriptText(liveInfo.FinalMessage))
@@ -690,11 +740,19 @@ func renderExpandedSpawnSubagentLines(
 		finalMsg = strings.TrimSpace(safeTranscriptText(item.Tool.Error))
 	}
 	if finalMsg != "" {
-		oneLine := strings.Join(strings.Fields(finalMsg), " ")
-		maxResultW := max(16, wrapWidth-20)
-		rows = append(rows, [2]string{"Result", truncateSingleLine(oneLine, maxResultW)})
+		sections = append(sections, labeledSection{
+			Label:       "RESULT",
+			Content:     finalMsg,
+			Collapsible: true,
+			Field:       "result",
+		})
 	} else if item.State == transcript.StateRunning || (liveInfo != nil && (liveInfo.Status == "running" || liveInfo.Status == "waiting_for_subagent")) {
-		rows = append(rows, [2]string{"Result", "(running…)"})
+		sections = append(sections, labeledSection{
+			Label:       "RESULT",
+			Content:     "(running…)",
+			Collapsible: true,
+			Field:       "result",
+		})
 	}
 
 	title := truncateSingleLine(toolSummary(item, runner), wrapWidth)
@@ -730,6 +788,12 @@ func renderExpandedSpawnSubagentLines(
 	}
 
 	lines = append(lines, "")
-	lines = append(lines, renderTwoColumnKeyValueTable(rows, wrapWidth)...)
-	return lines, hits
+	bodyOffset := len(lines)
+	bodyLines, spans := renderLabeledSections(string(item.ID), sections, expandedItems, wrapWidth)
+	lines = append(lines, bodyLines...)
+	for i := range spans {
+		spans[i].Span.Start += bodyOffset
+		spans[i].Span.End += bodyOffset
+	}
+	return lines, hits, spans
 }

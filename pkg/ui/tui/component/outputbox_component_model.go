@@ -1125,6 +1125,12 @@ func (m *OutputBoxCompModel) SelectedWidgetHints() []ActionHint {
 			}
 		}
 	}
+	if _, _, isSubfield := ParseSubfieldSubwidgetID(m.SelectedItemID); isSubfield {
+		return []ActionHint{
+			{Key: "'", Label: "Collapse", Action: "toggle_expand"},
+			{Key: "Esc", Label: "Back", Action: "deselect"},
+		}
+	}
 	return []ActionHint{
 		{Key: "'", Label: "Collapse", Action: "toggle_expand"},
 		{Key: "Esc", Label: "Deselect", Action: "deselect"},
@@ -1198,6 +1204,9 @@ func (m *OutputBoxCompModel) isWidgetCollapsed(id string) bool {
 	if _, _, isTable := ParseTableSubwidgetID(id); isTable {
 		return false
 	}
+	if _, _, isSubfield := ParseSubfieldSubwidgetID(id); isSubfield {
+		return !m.ExpandedItems[id]
+	}
 	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
 		if block.Group != nil && block.Group.ID == id {
 			return !toolGroupIsExpandedWithBash(*block.Group, m.ExpandedItems, m.BashStates)
@@ -1224,6 +1233,17 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 	if _, _, isTable := ParseTableSubwidgetID(id); isTable {
 		return false
 	}
+	if _, _, isSubfield := ParseSubfieldSubwidgetID(id); isSubfield {
+		if m.ExpandedItems[id] == expand {
+			return false
+		}
+		if expand {
+			m.ExpandedItems[id] = true
+		} else {
+			delete(m.ExpandedItems, id)
+		}
+		return true
+	}
 	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
 		if block.Group != nil && block.Group.ID == id {
 			cur := toolGroupIsExpandedWithBash(*block.Group, m.ExpandedItems, m.BashStates)
@@ -1232,9 +1252,11 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 			}
 			m.ExpandedItems[block.Group.ID] = expand
 			if !expand {
-				// If a child inside this group was selected, clear selection.
+				// If a child (or its subfield) inside this group was selected, clear selection.
 				for _, child := range block.Group.Items {
 					if m.SelectedItemID == string(child.ID) {
+						m.ResetSelection()
+					} else if parentID, _, isSub := ParseSubfieldSubwidgetID(m.SelectedItemID); isSub && parentID == string(child.ID) {
 						m.ResetSelection()
 					}
 				}
@@ -1252,6 +1274,11 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 				return false
 			}
 			m.ExpandedItems[id] = expand
+			if !expand {
+				if parentID, _, isSub := ParseSubfieldSubwidgetID(m.SelectedItemID); isSub && parentID == id {
+					m.ResetSelection()
+				}
+			}
 			return true
 		case transcript.KindReasoning:
 			wantCollapsed := !expand
@@ -1279,6 +1306,9 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 			} else {
 				m.CollapsedItems[id] = true
 				if parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable && parentID == id {
+					m.ResetSelection()
+				}
+				if parentID, _, isSub := ParseSubfieldSubwidgetID(m.SelectedItemID); isSub && parentID == id {
 					m.ResetSelection()
 				}
 			}
