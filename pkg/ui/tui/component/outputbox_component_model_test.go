@@ -797,21 +797,30 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 	expanded := ansi.Strip(model.Content)
 	for _, want := range []string{
 		"● Subagent Setup",
-		"Session ID",
+		"SESSION ID",
 		"sub-sess-99",
+		"PROFILE",
 		"researcher",
+		"TASK",
 		"Analyze subagent flow",
+		"MODEL",
 		"gpt-5",
 		"OpenAI",
 		"128k ctx",
+		"MODE",
 		"foreground",
+		"TOOLS (3)",
 		"glob, grep, read",
+		"PERMISSIONS",
 		"allow read(pkg/**)",
-		"Find all subagent RPC handlers",
+		"PROMPT  Find all subagent RPC handlers",
 	} {
 		if !strings.Contains(expanded, want) {
 			t.Fatalf("expanded setup missing %q:\n%s", want, expanded)
 		}
+	}
+	if strings.Contains(expanded, "┌") || strings.Contains(expanded, "+--") {
+		t.Fatalf("expanded setup should use label-content layout without ASCII table borders:\n%s", expanded)
 	}
 	// Must have an empty line keeping the leading vertical bar after title.
 	if !strings.Contains(expanded, "● Subagent Setup\n  \n") {
@@ -925,5 +934,127 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 	model.MoveSelection(1)
 	if model.SelectedItemID != aTableID {
 		t.Fatalf("after collapsing reasoning, next selectable = %q, want %q", model.SelectedItemID, aTableID)
+	}
+}
+
+func TestOutputBox_SubagentCollapsibleSubfieldsInteraction(t *testing.T) {
+	tr := transcript.New()
+	if err := tr.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTool("spawn-1", "turn-1", "gen-1", "call-1", "spawn_subagent", `{"agent":"researcher","description":"Audit auth","prompt":"Inspect auth middleware and check token refresh edge cases."}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishTool("spawn-1", `{"subagent_id":"sub-1","output":"All auth checks passed cleanly with zero regressions."}`, "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	conv := NewConversationModel()
+	conv.Transcript = tr
+	model := NewOutputBoxModelWithConversation(conv)
+	model.SetSize(80, 30)
+
+	// Expand and select spawn-1 via Enter.
+	model.FocusItem("spawn-1")
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.SelectedItemID != "spawn-1" {
+		t.Fatalf("SelectedItemID = %q, want spawn-1", model.SelectedItemID)
+	}
+
+	promptID := SubfieldSubwidgetID("spawn-1", "prompt")
+	resultID := SubfieldSubwidgetID("spawn-1", "result")
+	promptSpan, ok := model.ItemRows[promptID]
+	if !ok {
+		t.Fatalf("expected prompt subfield span %q in ItemRows", promptID)
+	}
+	resultSpan, ok := model.ItemRows[resultID]
+	if !ok {
+		t.Fatalf("expected result subfield span %q in ItemRows", resultID)
+	}
+	if promptSpan.End-promptSpan.Start != 1 || resultSpan.End-resultSpan.Start != 1 {
+		t.Fatalf("expected collapsed subfields to be 1 line each, got prompt=%+v result=%+v", promptSpan, resultSpan)
+	}
+	if resultSpan.Start != promptSpan.End {
+		t.Fatalf("expected 0 blank lines between consecutive collapsed subfields, got prompt=%+v result=%+v", promptSpan, resultSpan)
+	}
+
+	// Move FocusedRow inside selected spawn-1 onto PROMPT and verify cursor stays confined.
+	parentSpan := model.ItemRows["spawn-1"]
+	model.FocusedRow = parentSpan.End - 1
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if model.FocusedRow != parentSpan.End-1 {
+		t.Fatalf("FocusedRow escaped selected parent: got %d, want %d", model.FocusedRow, parentSpan.End-1)
+	}
+
+	// Press ' on PROMPT: toggles expansion without selecting PROMPT.
+	model.FocusedRow = promptSpan.Start
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
+	if model.SelectedItemID != "spawn-1" {
+		t.Fatalf("expected SelectedItemID to stay spawn-1 after ', got %q", model.SelectedItemID)
+	}
+	if !model.ExpandedItems[promptID] {
+		t.Fatalf("expected PROMPT subfield to be expanded after '")
+	}
+	// Toggle back collapsed with '.
+	model.FocusedRow = model.ItemRows[promptID].Start
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
+	if model.ExpandedItems[promptID] {
+		t.Fatalf("expected PROMPT subfield to be collapsed after second '")
+	}
+
+	// Move to collapsed RESULT and press Enter: expands & selects RESULT, pushing spawn-1 onto SelectionStack.
+	resultSpan = model.ItemRows[resultID]
+	model.FocusedRow = resultSpan.Start
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !model.ExpandedItems[resultID] {
+		t.Fatalf("expected RESULT subfield to expand on Enter")
+	}
+	if model.SelectedItemID != resultID {
+		t.Fatalf("SelectedItemID = %q, want %q", model.SelectedItemID, resultID)
+	}
+	if len(model.SelectionStack) != 1 || model.SelectionStack[0] != "spawn-1" {
+		t.Fatalf("SelectionStack = %v, want [spawn-1]", model.SelectionStack)
+	}
+
+	// Esc pops SelectionStack back to parent spawn-1 without collapsing RESULT.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.SelectedItemID != "spawn-1" {
+		t.Fatalf("after Esc, SelectedItemID = %q, want spawn-1", model.SelectedItemID)
+	}
+	if len(model.SelectionStack) != 0 {
+		t.Fatalf("after Esc/ClearSelection, SelectionStack = %v, want empty", model.SelectionStack)
+	}
+	if !model.ExpandedItems[resultID] {
+		t.Fatalf("RESULT should remain expanded after popping selection")
+	}
+
+	// Mouse click on expanded RESULT title row collapses it (since spawn-1 is selected, clicking child toggles it).
+	resultSpan = model.ItemRows[resultID]
+	model.Viewport.SetYOffset(0)
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: resultSpan.Start})
+	if model.ExpandedItems[resultID] {
+		t.Fatalf("expected clicking expanded RESULT title row to collapse it")
+	}
+
+	// Re-select RESULT via Enter, then collapse parent spawn-1 and verify child selection + stack are cleaned up.
+	resultSpan = model.ItemRows[resultID]
+	model.FocusedRow = resultSpan.Start
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.SelectedItemID != resultID {
+		t.Fatalf("expected RESULT re-selected, got %q", model.SelectedItemID)
+	}
+	model.setWidgetExpanded("spawn-1", false)
+	model.refreshTranscript(false, 0)
+	if model.SelectedItemID != "" || len(model.SelectionStack) != 0 {
+		t.Fatalf("collapsing parent should clear child selection and stack, got selected=%q stack=%v", model.SelectedItemID, model.SelectionStack)
+	}
+	if _, ok := model.ItemRows[resultID]; ok {
+		t.Fatalf("collapsing parent should hide child subfield %q from ItemRows", resultID)
 	}
 }
