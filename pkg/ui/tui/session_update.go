@@ -307,9 +307,13 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				tab.Status = subagent.Status
 				tab.Background = subagent.Background
 				if subagent.Setup != nil {
-					tab.Setup = subagent.Setup
+					setupCopy := *subagent.Setup
+					if setupCopy.SessionID == "" {
+						setupCopy.SessionID = subagent.SubagentID
+					}
+					tab.Setup = &setupCopy
 					if tab.Conversation != nil {
-						tab.Conversation.EnsureSubagentSetup(subagent.Setup)
+						tab.Conversation.EnsureSubagentSetup(&setupCopy)
 					}
 					effect.RefreshConversation = true
 				}

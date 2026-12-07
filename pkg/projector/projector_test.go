@@ -336,6 +336,7 @@ func TestApplyPreservesStampedTurnIDAcrossGenerationAndTools(t *testing.T) {
 func TestProjectorEnsureSubagentSetupIdempotent(t *testing.T) {
 	p := New()
 	setup := &agent.SubagentSetup{
+		SessionID:    "sub-sess-42",
 		ProfileName:  "reviewer",
 		ModelID:      "gpt-5",
 		ProviderName: "OpenAI",
@@ -349,8 +350,8 @@ func TestProjectorEnsureSubagentSetupIdempotent(t *testing.T) {
 	if err := snap.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if len(snap.Items) != 1 || snap.Items[0].Kind != transcript.KindSubagentSetup {
-		t.Fatalf("items = %+v, want single KindSubagentSetup item", snap.Items)
+	if len(snap.Items) != 1 || snap.Items[0].Kind != transcript.KindSubagentSetup || snap.Items[0].SubagentSetup == nil || snap.Items[0].SubagentSetup.SessionID != "sub-sess-42" {
+		t.Fatalf("items = %+v, want single KindSubagentSetup item with SessionID sub-sess-42", snap.Items)
 	}
 
 	restored, err := Restore(snap)
