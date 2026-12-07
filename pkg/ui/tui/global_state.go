@@ -113,6 +113,16 @@ type GlobalState struct {
 	BashJobs        map[string]*BashJobViewState
 	BashJobByCallID map[string]string
 
+	// InAltScreenOverlay tracks whether an alt-screen heavy overlay
+	// (SessionBrowser, ExecutorsPopup, or RewindPicker) is currently active so
+	// nested transitions (e.g. RewindPicker -> Focus Mode preview -> back)
+	// never double-exit or drop alt-screen prematurely.
+	InAltScreenOverlay bool
+
+	// emittedBgNotices deduplicates background completion notices by key
+	// ("bash:<jobID>" or "subagent:<subagentID>").
+	emittedBgNotices map[string]bool
+
 	// runtime tracks session-only subscriptions and one-time command scheduling.
 	runtime *sessionRuntime
 }
@@ -253,6 +263,7 @@ func (g *GlobalState) subagentWidgetInfos() map[string]component.SubagentWidgetI
 		info := component.SubagentWidgetInfo{
 			SubagentID: tab.ID,
 			Status:     string(tab.Status),
+			Background: tab.Background,
 		}
 		if tab.Setup != nil {
 			info.Setup = &transcript.SubagentSetupInfo{
@@ -699,4 +710,87 @@ type PromptHistoryState struct {
 
 	// PromptHistoryVersion invalidates or merges asynchronous history-load results.
 	PromptHistoryVersion uint64
+}
+
+func (g *GlobalState) resetBackgroundNotices() {
+	g.emittedBgNotices = nil
+}
+
+func (g *GlobalState) emitBackgroundBashCompletionNotice(job *BashJobViewState) bool {
+	if job == nil || job.JobID == "" {
+		return false
+	}
+	if g.emittedBgNotices == nil {
+		g.emittedBgNotices = make(map[string]bool)
+	}
+	key := "bash:" + job.JobID
+	if g.emittedBgNotices[key] {
+		return false
+	}
+	g.ensureConversation()
+	targetID := component.FindBashItemIDInTranscript(g.Conversation.Transcript, job.JobID, job.CallID, g.bashWidgetStatuses())
+	label := strings.TrimSpace(job.Description)
+	if label == "" {
+		label = strings.TrimSpace(job.Command)
+	}
+	if label == "" {
+		label = job.JobID
+	}
+	outcome := job.State
+	noticeState := transcript.StateSucceeded
+	switch job.State {
+	case "succeeded":
+		noticeState = transcript.StateSucceeded
+	case "terminated", "canceled":
+		noticeState = transcript.StateCanceled
+	case "incomplete":
+		noticeState = transcript.StateIncomplete
+	default:
+		noticeState = transcript.StateFailed
+		if job.ExitCode != nil {
+			outcome = fmt.Sprintf("exit %d", *job.ExitCode)
+		}
+	}
+	text := fmt.Sprintf("Background bash finished (%s): %s", outcome, label)
+	if g.Conversation.AppendNoticeWithTarget(text, noticeState, transcript.ItemID(targetID)) == "" {
+		return false
+	}
+	g.emittedBgNotices[key] = true
+	return true
+}
+
+func (g *GlobalState) emitBackgroundSubagentCompletionNotice(tab *SubagentTabState) bool {
+	if tab == nil || tab.ID == "" {
+		return false
+	}
+	if g.emittedBgNotices == nil {
+		g.emittedBgNotices = make(map[string]bool)
+	}
+	key := "subagent:" + tab.ID
+	if g.emittedBgNotices[key] {
+		return false
+	}
+	g.ensureConversation()
+	targetID := component.FindSpawnSubagentItemIDInTranscript(g.Conversation.Transcript, tab.ID)
+	name := strings.TrimSpace(tab.Name)
+	if name == "" {
+		name = tab.ID
+	}
+	noticeState := transcript.StateSucceeded
+	switch tab.Status {
+	case agent.SubagentStatusSucceeded:
+		noticeState = transcript.StateSucceeded
+	case agent.SubagentStatusCanceled:
+		noticeState = transcript.StateCanceled
+	case agent.SubagentStatus("incomplete"):
+		noticeState = transcript.StateIncomplete
+	default:
+		noticeState = transcript.StateFailed
+	}
+	text := fmt.Sprintf("Background subagent finished (%s): %s", string(tab.Status), name)
+	if g.Conversation.AppendNoticeWithTarget(text, noticeState, transcript.ItemID(targetID)) == "" {
+		return false
+	}
+	g.emittedBgNotices[key] = true
+	return true
 }

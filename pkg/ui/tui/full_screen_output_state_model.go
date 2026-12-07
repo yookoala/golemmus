@@ -520,7 +520,7 @@ func (m FullScreenOutputStateModel) statusBar() string {
 	if m.OutputBox.CapturedItemID != "" {
 		return m.renderActionHintBar(m.OutputBox.CapturedItemHints(), "")
 	}
-	if m.OutputBox.IsBashConfirmActive() {
+	if m.OutputBox.IsBashConfirmActive() || m.OutputBox.IsOnJumpNoticeRow() {
 		return m.renderActionHintBar(m.OutputBox.FocusedLineHints(), "")
 	}
 	if tab := m.ActiveSubagentTab(); tab != nil {
@@ -628,11 +628,14 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 		}
 		return m, nil
 	}
-	// 2. Active Bash termination confirmation bar.
-	if m.OutputBox.IsBashConfirmActive() {
+	// 2. Active Bash termination confirmation bar or jump-back completion notice hint.
+	if m.OutputBox.IsBashConfirmActive() || m.OutputBox.IsOnJumpNoticeRow() {
 		_, hits := buildActionHintBar(m.OutputBox.FocusedLineHints(), "")
 		for _, h := range hits {
 			if x >= h.StartX && x < h.EndX {
+				if h.Action == "activate_line" {
+					return m, m.OutputBox.ActivateFocusedLine()
+				}
 				return m, m.OutputBox.HandleInlineAction(m.OutputBox.FocusedItemID(), h.Action)
 			}
 		}

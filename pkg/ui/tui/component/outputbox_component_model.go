@@ -138,13 +138,13 @@ func (m *OutputBoxCompModel) SetSubagentInfos(infos map[string]SubagentWidgetInf
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
-// FindBashItemID returns the transcript item ID of a bash tool invocation matching
-// callID or jobID in the active transcript, or "" if not present.
-func (m *OutputBoxCompModel) FindBashItemID(jobID, callID string) string {
-	if m.Transcript == nil {
+// FindBashItemIDInTranscript returns the transcript item ID of a bash tool
+// invocation matching callID or jobID in t, or "" if not present.
+func FindBashItemIDInTranscript(t *transcript.Transcript, jobID, callID string, bashStates map[string]BashWidgetStatus) string {
+	if t == nil {
 		return ""
 	}
-	for _, item := range m.Transcript.Snapshot().Items {
+	for _, item := range t.Snapshot().Items {
 		if item.Kind != transcript.KindToolInvocation || item.Tool == nil || item.Tool.Name != "bash" {
 			continue
 		}
@@ -154,11 +154,106 @@ func (m *OutputBoxCompModel) FindBashItemID(jobID, callID string) string {
 		if jobID != "" && item.Tool.BashJobID == jobID {
 			return string(item.ID)
 		}
-		if st, ok := m.BashStates[item.Tool.CallID]; ok && jobID != "" && st.JobID == jobID {
+		if st, ok := bashStates[item.Tool.CallID]; ok && jobID != "" && st.JobID == jobID {
 			return string(item.ID)
 		}
 	}
 	return ""
+}
+
+// FindSpawnSubagentItemIDInTranscript returns the transcript item ID of the
+// spawn_subagent tool invocation matching subagentID in t, or "" if not present.
+func FindSpawnSubagentItemIDInTranscript(t *transcript.Transcript, subagentID string) string {
+	if t == nil || subagentID == "" {
+		return ""
+	}
+	for _, item := range t.Snapshot().Items {
+		if item.Kind != transcript.KindToolInvocation || item.Tool == nil || item.Tool.Name != "spawn_subagent" {
+			continue
+		}
+		if parseSpawnSubagentID(item) == subagentID {
+			return string(item.ID)
+		}
+	}
+	return ""
+}
+
+// FindBashItemID returns the transcript item ID of a bash tool invocation matching
+// callID or jobID in the active transcript, or "" if not present.
+func (m *OutputBoxCompModel) FindBashItemID(jobID, callID string) string {
+	return FindBashItemIDInTranscript(m.Transcript, jobID, callID, m.BashStates)
+}
+
+// JumpToItem moves FocusedRow directly to itemID's Line 0 (expanding any
+// enclosing collapsed tool group so itemID is visible) and centers/scrolls it
+// into the viewport. Unlike ExpandAndFocusItem, JumpToItem does not force-expand
+// itemID itself.
+func (m *OutputBoxCompModel) JumpToItem(itemID string) bool {
+	if itemID == "" || m.Transcript == nil {
+		return false
+	}
+	found := false
+	for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
+		if block.Group != nil {
+			for _, child := range block.Group.Items {
+				if string(child.ID) == itemID {
+					m.ExpandedItems[block.Group.ID] = true
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		} else if block.Item != nil && string(block.Item.ID) == itemID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	m.ResetCapture()
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	if titleRow, ok := m.TitleRows[itemID]; ok {
+		m.FocusedRow = titleRow
+		m.clearBashConfirmIfOffRow()
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	} else if span, ok := m.ItemRows[itemID]; ok && span.Start < span.End {
+		m.FocusedRow = span.Start
+		m.clearBashConfirmIfOffRow()
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	}
+	if !m.CenterOnItem(itemID) {
+		m.ensureItemVisible(itemID)
+	}
+	return true
+}
+
+// IsOnJumpNoticeRow reports whether FocusedRow is on a completion notice item
+// that jumps back to an originating background widget.
+func (m *OutputBoxCompModel) IsOnJumpNoticeRow() bool {
+	_, ok := m.jumpTargetAtRow(m.FocusedRow)
+	return ok
+}
+
+func (m *OutputBoxCompModel) jumpTargetAtRow(row int) (string, bool) {
+	if row < 0 || row >= len(m.RowOwners) || m.Transcript == nil {
+		return "", false
+	}
+	owner := m.RowOwners[row]
+	if owner == "" {
+		return "", false
+	}
+	for _, item := range m.Transcript.Snapshot().Items {
+		if string(item.ID) == owner {
+			if item.Kind == transcript.KindNotice && item.TargetItemID != "" {
+				return string(item.TargetItemID), true
+			}
+			return "", false
+		}
+	}
+	return "", false
 }
 
 // ExpandAndFocusItem expands (including any enclosing collapsed tool group),
@@ -395,6 +490,11 @@ func (m *OutputBoxCompModel) hasActiveSpinner() bool {
 	}
 	for _, st := range m.BashStates {
 		if st.State == "running" {
+			return true
+		}
+	}
+	for _, info := range m.SubagentInfos {
+		if info.Status == "running" || info.Status == "waiting_for_subagent" {
 			return true
 		}
 	}
@@ -1067,6 +1167,10 @@ func (m *OutputBoxCompModel) ClickAt(x, row int) tea.Cmd {
 	}
 	m.FocusedRow = row
 	m.clearBashConfirmIfOffRow()
+	if targetID, ok := m.jumpTargetAtRow(row); ok {
+		m.JumpToItem(targetID)
+		return nil
+	}
 	if targetID, ok := m.collapsibleTitleTargetAtRow(row); ok {
 		m.toggleWidgetAtTitleRow(targetID)
 		return nil
@@ -1125,6 +1229,11 @@ func (m *OutputBoxCompModel) FocusedLineHints() []ActionHint {
 				{Key: "Enter", Label: "Activate", Action: "activate_line"},
 				{Key: "'", Label: "Collapse", Action: "toggle_expand"},
 			}
+		}
+	}
+	if _, ok := m.jumpTargetAtRow(m.FocusedRow); ok {
+		return []ActionHint{
+			{Key: "Enter", Label: "Jump to widget", Action: "activate_line"},
 		}
 	}
 	if _, ok := m.capturableTableAtRow(m.FocusedRow); ok {
@@ -1390,6 +1499,10 @@ func (m *OutputBoxCompModel) ToggleFocusedWidgetExpansion() {
 //  4. Plain body line or non-collapsible 1-line widget: no-op.
 func (m *OutputBoxCompModel) ActivateFocusedLine() tea.Cmd {
 	if m.CapturedItemID != "" {
+		return nil
+	}
+	if targetID, ok := m.jumpTargetAtRow(m.FocusedRow); ok {
+		m.JumpToItem(targetID)
 		return nil
 	}
 	if targetID, ok := m.collapsibleTitleTargetAtRow(m.FocusedRow); ok {

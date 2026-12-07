@@ -330,6 +330,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) {
 func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.SettingsPaletteVisible = false
 	m.Focus = FocusInputBox
+	m.resize(m.ViewWidth, m.ViewHeight)
 	return *m, m.InputBox.Focus()
 }
 
@@ -338,6 +339,7 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
 	m.refreshSettingsPalette()
+	m.resize(m.ViewWidth, m.ViewHeight)
 	if data := m.dataClient(); data != nil {
 		return *m, loadTUISettings(data)
 	}
@@ -1350,6 +1352,7 @@ func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Mod
 	m.ModelSelectorVisible = false
 	updated, focusCmd := m.restoreInputFocus()
 	model := updated.(BasicStateModel)
+	model.resize(model.ViewWidth, model.ViewHeight)
 	request := &agent.Request{
 		Kind: agent.RequestKindCommand,
 		ID:   selection.CommandID,
@@ -1415,15 +1418,77 @@ func (m BasicStateModel) restoreInputFocus() (tea.Model, tea.Cmd) {
 	return m, m.InputBox.Focus()
 }
 
+func (m BasicStateModel) hasAltScreenOverlayOpen() bool {
+	return m.SessionBrowserVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible
+}
+
+func (m *BasicStateModel) enterAltScreenOverlayCmd() tea.Cmd {
+	if m.InAltScreenOverlay {
+		return nil
+	}
+	m.InAltScreenOverlay = true
+	return tea.EnterAltScreen
+}
+
+func (m *BasicStateModel) exitAltScreenOverlayCmd() tea.Cmd {
+	if !m.InAltScreenOverlay || m.hasAltScreenOverlayOpen() {
+		return nil
+	}
+	m.InAltScreenOverlay = false
+	return tea.ExitAltScreen
+}
+
+func inlinePickerMaxHeight(viewHeight int) int {
+	if viewHeight <= 0 {
+		return 0
+	}
+	return min(12, max(4, viewHeight/2), max(1, viewHeight-2))
+}
+
+func (m BasicStateModel) inlineModelSelectorHeight(viewHeight int) int {
+	if !m.ModelSelectorVisible {
+		return 0
+	}
+	maxH := inlinePickerMaxHeight(viewHeight)
+	if maxH <= 0 {
+		return 0
+	}
+	h := m.ModelSelector.Height
+	if h <= 0 {
+		h = maxH
+	}
+	return min(h, maxH)
+}
+
+func (m BasicStateModel) inlineSettingsPaletteHeight(viewHeight int) int {
+	if !m.SettingsPaletteVisible || len(m.SettingsPalette.Items) == 0 {
+		return 0
+	}
+	maxH := inlinePickerMaxHeight(viewHeight)
+	if maxH <= 0 {
+		return 0
+	}
+	return min(len(m.SettingsPalette.Items)+2, maxH)
+}
+
 func (m *BasicStateModel) resize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
 	}
 
+	maxPickerH := inlinePickerMaxHeight(height)
+	m.ModelSelector.SetSize(max(1, width), max(1, maxPickerH))
+	if m.ModelSelector.Height > maxPickerH && maxPickerH > 0 {
+		m.ModelSelector.Height = maxPickerH
+	}
+	m.SettingsPalette.Width = min(52, width)
+	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, max(1, maxPickerH))
+
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	chromeHeight := statusHeight + footerHeight + bgBarHeight
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height)
+	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
 	inputHeight := 0
@@ -1449,11 +1514,12 @@ func (m *BasicStateModel) resize(width, height int) {
 	// Basic mode reclaims the two rows formerly used by the output border.
 	m.OutputBox.SyncViewportHeight()
 
-	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
-	m.SettingsPalette.Width = min(52, width)
-	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
 	m.ExecutorsPopup.Width = min(64, width)
-	m.ExecutorsPopup.Height = min(18, height)
+	m.ExecutorsPopup.Height = min(max(1, height-2), 20)
+	if m.SessionBrowserVisible {
+		m.SessionBrowser.Width = min(80, max(24, width-2))
+		m.SessionBrowser.Height = min(max(4, height-4), 24)
+	}
 	if m.RewindPickerVisible {
 		m.RewindPicker.SetSize(width, height)
 	}
@@ -1646,17 +1712,42 @@ func (m BasicStateModel) View() string {
 	}
 
 	width := m.GlobalState.ViewWidth
+	height := m.GlobalState.ViewHeight
+
+	// Heavy full-screen flows run in the alternate screen buffer and render
+	// directly across the full viewport without overlaying the inline view.
+	if m.RewindPickerVisible {
+		return truncateLayoutWidth(strings.TrimRight(m.RewindPicker.View(), "\n"), width)
+	}
+	if m.SessionBrowserVisible {
+		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.SessionBrowser.View()), width)
+	}
+	if m.ExecutorsPopupVisible {
+		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.ExecutorsPopup.View()), width)
+	}
+
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	outputHeight := m.GlobalState.ViewHeight - m.InputBox.Height - statusHeight - footerHeight - bgBarHeight
+	modelSelectorHeight := m.inlineModelSelectorHeight(height)
+	settingsHeight := m.inlineSettingsPaletteHeight(height)
+	outputHeight := height - m.InputBox.Height - statusHeight - footerHeight - bgBarHeight - modelSelectorHeight - settingsHeight
 
-	parts := []string{m.OutputBox.View()}
-	if basicOutputMargin(outputHeight) == 1 {
-		parts = append(parts, " ")
+	parts := make([]string, 0, 8)
+	if outputHeight > 0 {
+		parts = append(parts, m.OutputBox.View())
+		if basicOutputMargin(outputHeight) == 1 {
+			parts = append(parts, " ")
+		}
 	}
 	if statusHeight > 0 {
 		parts = append(parts, m.activeStatusBarView(width))
+	}
+	if m.ModelSelectorVisible && modelSelectorHeight > 0 {
+		parts = append(parts, m.ModelSelector.View())
+	}
+	if m.SettingsPaletteVisible && settingsHeight > 0 {
+		parts = append(parts, m.SettingsPalette.View())
 	}
 	parts = append(parts, m.InputBox.View())
 	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
@@ -1666,23 +1757,7 @@ func (m BasicStateModel) View() string {
 		parts = append(parts, m.footerBarView(width))
 	}
 	view := truncateLayoutWidth(lipgloss.JoinVertical(lipgloss.Left, parts...), width)
-	view = strings.TrimRight(view, "\n")
-	if m.ModelSelectorVisible {
-		view = overlayModal(view, m.ModelSelector.View(), m.ViewWidth, m.ViewHeight)
-	}
-	if m.SettingsPaletteVisible {
-		view = overlayModal(view, m.SettingsPalette.View(), m.ViewWidth, m.ViewHeight)
-	}
-	if m.ExecutorsPopupVisible {
-		view = overlayModal(view, m.ExecutorsPopup.View(), m.ViewWidth, m.ViewHeight)
-	}
-	if m.SessionBrowserVisible {
-		view = overlayModal(view, m.SessionBrowser.View(), m.ViewWidth, m.ViewHeight)
-	}
-	if m.RewindPickerVisible {
-		view = overlayModal(view, m.RewindPicker.View(), m.ViewWidth, m.ViewHeight)
-	}
-	return view
+	return strings.TrimRight(view, "\n")
 }
 
 func truncateLayoutWidth(view string, width int) string {

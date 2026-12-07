@@ -116,7 +116,7 @@ func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 	m.Focus = FocusExecutorsPopup
 	m.InputBox.Blur()
 	m.resize(m.ViewWidth, m.ViewHeight)
-	return *m, nil
+	return *m, m.enterAltScreenOverlayCmd()
 }
 
 func (m *BasicStateModel) closeExecutorsPopup() (BasicStateModel, tea.Cmd) {
@@ -124,7 +124,7 @@ func (m *BasicStateModel) closeExecutorsPopup() (BasicStateModel, tea.Cmd) {
 	m.Focus = FocusInputBox
 	m.executorFlow = nil
 	m.sessionSandbox = nil
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) startExecutorConnection(profile db.RemoteExecutorProfile) (BasicStateModel, tea.Cmd) {
@@ -270,7 +270,7 @@ func (m *BasicStateModel) handleExecutorHubSwitchResult(msg executorHubSwitchRes
 	m.Focus = FocusInputBox
 	m.executorFlow = nil
 	m.updateTurnStatus(time.Now())
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) switchToLocalExecutor() (BasicStateModel, tea.Cmd) {
@@ -309,7 +309,7 @@ func (m *BasicStateModel) executorConnectionFailed(err error) (BasicStateModel, 
 	m.appendExecutorError(err)
 	m.ExecutorsPopupVisible = false
 	m.Focus = FocusInputBox
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) appendExecutorError(err error) {
@@ -512,7 +512,7 @@ func (m *BasicStateModel) finishSandboxSelection(msg component.ExecutorsPopupFin
 		res, err := hub.SandboxStart(params)
 		return sandboxStartResultMsg{result: res, err: err}
 	}
-	return *m, tea.Batch(m.InputBox.Focus(), startCmd, m.GlobalState.ensureActivityTick())
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus(), startCmd, m.GlobalState.ensureActivityTick())
 }
 
 func (m *BasicStateModel) handleSandboxStartResult(msg sandboxStartResultMsg) (BasicStateModel, tea.Cmd) {

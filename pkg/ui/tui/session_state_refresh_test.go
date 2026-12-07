@@ -45,8 +45,7 @@ func TestBrowserRowsRefreshFromSessionState(t *testing.T) {
 	if loadCmd == nil {
 		t.Fatal("opening the browser emitted no listing command")
 	}
-	updated, _ := model.Update(loadCmd())
-	model = updated.(BasicStateModel)
+	model = feedBrowserListing(t, model, loadCmd)
 	// The browser opens on the current scope, which lists the single row the
 	// hub holds in this directory.
 	if len(model.SessionBrowser.Rows) != 1 || client.listCalls != 1 {
@@ -58,7 +57,7 @@ func TestBrowserRowsRefreshFromSessionState(t *testing.T) {
 	}
 
 	// The hub runtime behind row-a starts running: the open row follows it.
-	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", Role: "controller", State: wire.SessionStateRunning})
+	updated, _ := model.Update(hubSessionStateMsg{SessionID: "row-a", Role: "controller", State: wire.SessionStateRunning})
 	model = updated.(BasicStateModel)
 	if row := browserRefreshRow(t, model, "row-a"); row.State != wire.SessionStateRunning || !row.Live {
 		t.Fatalf("row-a after running = %+v, want state=running live=true", row)

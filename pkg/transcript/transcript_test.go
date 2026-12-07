@@ -769,3 +769,33 @@ func TestTranscriptReasoningTimestampsLifecycle(t *testing.T) {
 		t.Fatal("FinishGeneration did not stamp FinishedAt on unclosed reasoning item")
 	}
 }
+
+func TestTranscriptAddNoticeWithTargetRoundTripsJSON(t *testing.T) {
+	model := New()
+	if err := model.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.AddNoticeWithTarget("notice-1", "turn-1", "Background bash finished (succeeded): build", StateSucceeded, "tool-bash-1"); err != nil {
+		t.Fatal(err)
+	}
+	snap := model.Snapshot()
+	if len(snap.Items) != 1 || snap.Items[0].TargetItemID != "tool-bash-1" {
+		t.Fatalf("snapshot notice TargetItemID = %q, want tool-bash-1", snap.Items[0].TargetItemID)
+	}
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Snapshot
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Restore(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredSnap := restored.Snapshot()
+	if len(restoredSnap.Items) != 1 || restoredSnap.Items[0].TargetItemID != "tool-bash-1" {
+		t.Fatalf("restored notice TargetItemID = %q, want tool-bash-1", restoredSnap.Items[0].TargetItemID)
+	}
+}

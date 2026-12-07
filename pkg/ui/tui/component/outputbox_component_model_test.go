@@ -1213,3 +1213,143 @@ func TestOutputBox_OutsideClickBelowCapturedTableAdjustsFocusedRow(t *testing.T)
 		t.Fatalf("FocusedRow = %d, want exact shifted row %d (owner=%q)", model.FocusedRow, wantRow, model.FocusedItemID())
 	}
 }
+
+func TestRenderFrozenBackgroundStartedIconVsLiveSpinner(t *testing.T) {
+	bashItem := transcript.Item{
+		ID:    "tool-bash-1",
+		Kind:  transcript.KindToolInvocation,
+		State: transcript.StateRunning,
+		Tool: &transcript.ToolInvocation{
+			CallID:    "call-bash-1",
+			Name:      "bash",
+			Intent:    "Run long build",
+			BashJobID: "job-1",
+			BashState: "running",
+		},
+	}
+	bashStates := map[string]BashWidgetStatus{
+		"call-bash-1": {JobID: "job-1", State: "running", Background: true},
+	}
+	frozenBash := ansi.Strip(RenderFrozenTranscriptItem(bashItem, 80, bashStates, nil))
+	if !strings.Contains(frozenBash, "◌") || !strings.Contains(frozenBash, "Run long build") {
+		t.Fatalf("frozen background bash should render ◌ icon: %q", frozenBash)
+	}
+
+	subItem := transcript.Item{
+		ID:    "tool-sub-1",
+		Kind:  transcript.KindToolInvocation,
+		State: transcript.StateSucceeded,
+		Tool: &transcript.ToolInvocation{
+			CallID: "call-sub-1",
+			Name:   "spawn_subagent",
+			Intent: "Audit repo",
+			Result: `{"subagent_id":"sub-bg-1"}`,
+		},
+	}
+	subInfos := map[string]SubagentWidgetInfo{
+		"sub-bg-1": {SubagentID: "sub-bg-1", Status: "running", Background: true},
+	}
+	frozenSub := ansi.Strip(RenderFrozenTranscriptItem(subItem, 80, nil, subInfos))
+	if !strings.Contains(frozenSub, "◌") || !strings.Contains(frozenSub, "Audit repo") {
+		t.Fatalf("frozen background subagent should render ◌ icon: %q", frozenSub)
+	}
+
+	// In Focus Mode (non-frozen), the starting widget keeps its live spinner while running
+	// and updates to a solid status dot when finished.
+	conv := NewConversationModel()
+	if err := conv.Transcript.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.StartTool("tool-sub-1", "turn-1", "gen-1", "call-sub-1", "spawn_subagent", `{"prompt":"audit"}`, "Audit repo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishTool("tool-sub-1", `{"subagent_id":"sub-bg-1"}`, "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	model := NewOutputBoxModelWithConversation(conv)
+	model.SetSubagentInfos(subInfos)
+	model.SetSize(80, 20)
+	if !model.hasActiveSpinner() {
+		t.Fatal("expected Focus Mode OutputBox to keep spinner active while background subagent is running")
+	}
+	liveView := ansi.Strip(model.Content)
+	if strings.Contains(liveView, "◌") || !strings.Contains(liveView, "[bg running]") {
+		t.Fatalf("Focus Mode should render live spinner (not ◌) for running background subagent: %q", liveView)
+	}
+
+	// Mark subagent succeeded -> solid dot, no [bg running].
+	subInfos["sub-bg-1"] = SubagentWidgetInfo{SubagentID: "sub-bg-1", Status: "succeeded", Background: true}
+	model.SetSubagentInfos(subInfos)
+	model.Refresh()
+	doneView := ansi.Strip(model.Content)
+	if strings.Contains(doneView, "[bg running]") || !strings.Contains(doneView, "●") {
+		t.Fatalf("finished background subagent should update to solid status dot: %q", doneView)
+	}
+}
+
+func TestOutputBoxJumpToItemFromCompletionNoticeEnterClickAndCollapsedGroup(t *testing.T) {
+	conv := NewConversationModel()
+	if err := conv.Transcript.StartTurn("turn-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.StartGeneration("turn-a", "gen-a"); err != nil {
+		t.Fatal(err)
+	}
+	// Two consecutive tool calls form a collapsible tool group (collapsed by default).
+	if err := conv.Transcript.StartTool("tool-read-1", "turn-a", "gen-a", "call-1", "read_file", `{}`, "Read config"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishTool("tool-read-1", "ok", "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.StartTool("tool-bash-1", "turn-a", "gen-a", "call-2", "bash", `{"command":"make"}`, "Run make"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishTool("tool-bash-1", "bg", "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishGeneration("turn-a", "gen-a", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishTurn("turn-a", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	noticeID := conv.AppendNoticeWithTarget("Background bash finished (succeeded): Run make", transcript.StateSucceeded, "tool-bash-1")
+	if noticeID == "" {
+		t.Fatal("AppendNoticeWithTarget returned empty item ID")
+	}
+
+	model := NewOutputBoxModelWithConversation(conv)
+	model.SetSize(80, 20)
+
+	// Focus the completion notice row and check hint + Enter jump-back.
+	model.FocusItem(string(noticeID))
+	hints := model.FocusedLineHints()
+	foundJumpHint := false
+	for _, h := range hints {
+		if h.Key == "Enter" && h.Label == "Jump to widget" {
+			foundJumpHint = true
+			break
+		}
+	}
+	if !foundJumpHint {
+		t.Fatalf("expected Jump to widget hint on completion notice, got %+v", hints)
+	}
+	_ = model.ActivateFocusedLine()
+	if model.FocusedItemID() != "tool-bash-1" {
+		t.Fatalf("Enter on completion notice focused %q, want tool-bash-1", model.FocusedItemID())
+	}
+	if titleRow, ok := model.TitleRows["tool-bash-1"]; !ok || model.FocusedRow != titleRow {
+		t.Fatalf("Enter did not land on tool-bash-1 Line 0: focused=%d titleRow=%d ok=%t", model.FocusedRow, titleRow, ok)
+	}
+
+	// Clicking the completion notice also jumps back to tool-bash-1 Line 0.
+	noticeRow := model.ItemRows[string(noticeID)].Start
+	_ = model.ClickAt(4, noticeRow)
+	if model.FocusedItemID() != "tool-bash-1" {
+		t.Fatalf("Click on completion notice focused %q, want tool-bash-1", model.FocusedItemID())
+	}
+}

@@ -236,14 +236,26 @@ func (m BasicStateModel) backgroundBarHeight() int {
 	}
 	items := m.backgroundDrawerItems()
 	bodyRows := max(1, min(len(items), maxBackgroundDrawerRows))
-	return 1 + bodyRows + 1
+	total := 1 + bodyRows + 1
+	if maxH := inlinePickerMaxHeight(m.ViewHeight); maxH > 0 {
+		total = min(total, maxH)
+	}
+	return total
+}
+
+func (m BasicStateModel) backgroundDrawerVisibleRows() int {
+	maxRows := maxBackgroundDrawerRows
+	if maxH := inlinePickerMaxHeight(m.ViewHeight); maxH > 0 {
+		maxRows = min(maxRows, max(1, maxH-2))
+	}
+	return maxRows
 }
 
 func (m BasicStateModel) backgroundDrawerWindow(total int) (start, end int) {
 	if total <= 0 {
 		return 0, 0
 	}
-	visible := min(total, maxBackgroundDrawerRows)
+	visible := min(total, m.backgroundDrawerVisibleRows())
 	idx := min(max(0, m.BackgroundDrawerIndex), total-1)
 	start = 0
 	if idx >= visible {

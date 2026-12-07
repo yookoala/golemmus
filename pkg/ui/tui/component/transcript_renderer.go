@@ -142,6 +142,42 @@ type transcriptRenderOptions struct {
 	focusedRow           int
 	showFocus            bool
 	focusedTableID       string
+	frozen               bool
+}
+
+// RenderFrozenTranscriptItem renders a single transcript item for immutable
+// scrollback output (frozen mode: background-started work that has not yet
+// ended renders with the non-solid-circle ◌ icon rather than a live spinner).
+func RenderFrozenTranscriptItem(item transcript.Item, width int, bashStates map[string]BashWidgetStatus, subagentInfos map[string]SubagentWidgetInfo) string {
+	if item.ID == "" {
+		item.ID = "frozen-item"
+	}
+	if item.TurnID == "" {
+		item.TurnID = "frozen-turn"
+	}
+	if item.State == "" {
+		item.State = transcript.StateSucceeded
+	}
+	if item.GenerationID == "" && (item.Kind == transcript.KindToolInvocation || item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning) {
+		item.GenerationID = "frozen-gen"
+	}
+	snap := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns:   []transcript.Turn{{ID: item.TurnID, State: item.State}},
+		Items:   []transcript.Item{item},
+	}
+	if item.GenerationID != "" {
+		snap.Generations = []transcript.Generation{{ID: item.GenerationID, TurnID: item.TurnID, State: item.State}}
+	}
+	rendered, err := renderTranscriptWithOptions(snap, width, "", nil, nil, nil, transcriptRenderOptions{
+		bashStates:    bashStates,
+		subagentInfos: subagentInfos,
+		frozen:        true,
+	})
+	if err != nil {
+		return ""
+	}
+	return rendered.Content
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
@@ -297,11 +333,18 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" && expanded {
 			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
 		}
-		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" && expanded {
+		var subagentInfo *SubagentWidgetInfo
+		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" {
 			if sid, info := resolveSpawnSubagentInfo(item, opts.subagentInfos); sid != "" {
 				key.subagentInfoKey = sid + "|" + subagentInfoCacheFragment(info)
+				if info != nil {
+					copyInfo := *info
+					subagentInfo = &copyInfo
+				}
 			}
-			key.subfieldKey = subfieldExpandedCacheFragment(itemID, expandedItems)
+			if expanded {
+				key.subfieldKey = subfieldExpandedCacheFragment(itemID, expandedItems)
+			}
 		}
 		if item.Kind == transcript.KindSubagentSetup && !collapsed {
 			key.subfieldKey = subfieldExpandedCacheFragment(itemID, expandedItems)
@@ -314,7 +357,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			entry, cached = cache.items[item.ID]
 		}
 		if !cached || entry.key != key {
-			text, visible := renderTranscriptItemWithBash(item, expanded, collapsed, runner, bashStatus)
+			text, visible := renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, subagentInfo, opts.frozen)
 			if visible {
 				edgeColor, hasUnfocusedBar := widgetBarColor(item.Kind, highlighted)
 				gutterWidth := 0
@@ -595,6 +638,10 @@ func renderStatusCircle(color string) string {
 
 func renderHollowStatusCircle(color string) string {
 	return renderStatusGlyph("○", color)
+}
+
+func renderBackgroundStartedIcon() string {
+	return renderStatusGlyph("◌", statusColorNeutral)
 }
 
 func neutralStatusColor(state transcript.State) string {
@@ -1136,6 +1183,10 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 }
 
 func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool, runner string, bashStatus *BashWidgetStatus) (string, bool) {
+	return renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, nil, false)
+}
+
+func renderTranscriptItemWithContext(item transcript.Item, expanded, collapsed bool, runner string, bashStatus *BashWidgetStatus, subagentInfo *SubagentWidgetInfo, frozen bool) (string, bool) {
 	switch item.Kind {
 	case transcript.KindUserMessage:
 		text := safeTranscriptText(item.Text)
@@ -1154,7 +1205,21 @@ func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool
 			return "", false
 		}
 		if item.Tool.Name == "bash" {
-			return renderCompactBashItem(item, runner, bashStatus), true
+			return renderCompactBashItem(item, runner, bashStatus, frozen), true
+		}
+		if item.Tool.Name == "spawn_subagent" {
+			summary := renderCompactSpawnSubagentItem(item, runner, subagentInfo, frozen)
+			if expanded {
+				lines := []string{summary, "Arguments:", safeTranscriptText(item.Tool.Arguments)}
+				if item.Tool.Result != "" {
+					lines = append(lines, "Result:", safeTranscriptText(item.Tool.Result))
+				}
+				if item.Tool.Error != "" {
+					lines = append(lines, "Error:", safeTranscriptText(item.Tool.Error))
+				}
+				return strings.Join(lines, "\n"), true
+			}
+			return summary, true
 		}
 		summary := toolSummary(item, runner)
 		if expanded {
@@ -1176,7 +1241,11 @@ func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool
 		if item.Stateful {
 			return renderStatefulNotice(text, item.State, runner), true
 		}
-		return renderPlainNotice(text, item.State), true
+		rendered := renderPlainNotice(text, item.State)
+		if item.TargetItemID != "" {
+			rendered += " " + lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Render("↗")
+		}
+		return rendered, true
 	case transcript.KindSubagentSetup:
 		if item.SubagentSetup == nil {
 			return "", false
@@ -1249,7 +1318,7 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 	return strings.Join(lines, "\n")
 }
 
-func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus) string {
+func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus, frozen bool) string {
 	intent := safeTranscriptText(item.Tool.Intent)
 	if strings.TrimSpace(intent) == "" {
 		intent = "Run bash command"
@@ -1260,6 +1329,9 @@ func renderCompactBashItem(item transcript.Item, runner string, bashStatus *Bash
 			badge := ""
 			if bashStatus.Background {
 				badge = " [bg running]"
+			}
+			if frozen && bashStatus.Background {
+				return renderBackgroundStartedIcon() + " " + intent + badge
 			}
 			return renderSpinnerPrefix(runner) + " " + intent + badge
 		case "succeeded":
@@ -1276,6 +1348,36 @@ func renderCompactBashItem(item transcript.Item, runner string, bashStatus *Bash
 				suffix = fmt.Sprintf(" (exit %d)", *bashStatus.ExitCode)
 			}
 			return renderStatusCircle(statusColorFailure) + " " + intent + suffix
+		}
+	}
+	if frozen && item.Tool.BashState == "running" {
+		return renderBackgroundStartedIcon() + " " + intent + " [bg running]"
+	}
+	return toolSummary(item, runner)
+}
+
+func renderCompactSpawnSubagentItem(item transcript.Item, runner string, info *SubagentWidgetInfo, frozen bool) string {
+	intent := safeTranscriptText(item.Tool.Intent)
+	if strings.TrimSpace(intent) == "" {
+		intent = "Use tool spawn_subagent"
+	}
+	if info != nil {
+		switch info.Status {
+		case "running", "waiting_for_subagent":
+			badge := ""
+			if info.Background {
+				badge = " [bg running]"
+			}
+			if frozen && info.Background {
+				return renderBackgroundStartedIcon() + " " + intent + badge
+			}
+			return renderSpinnerPrefix(runner) + " " + intent + badge
+		case "succeeded":
+			return renderStatusCircle(statusColorSuccess) + " " + intent
+		case "canceled":
+			return renderStatusCircle(statusColorWarning) + " " + intent + " (canceled)"
+		case "failed", "incomplete":
+			return renderStatusCircle(statusColorFailure) + " " + intent + " (" + info.Status + ")"
 		}
 	}
 	return toolSummary(item, runner)

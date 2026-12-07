@@ -96,13 +96,13 @@ func (m *BasicStateModel) handleRewindTimelineLoaded(msg rewindTimelineLoadedMsg
 	m.RewindPickerVisible = true
 	m.Focus = FocusRewindPicker
 	m.InputBox.Blur()
-	return *m, nil
+	return *m, m.enterAltScreenOverlayCmd()
 }
 
 func (m *BasicStateModel) closeRewindPicker() (BasicStateModel, tea.Cmd) {
 	m.RewindPickerVisible = false
 	m.Focus = FocusInputBox
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) handleRewindPreviewRequest(msg component.RewindPreviewRequestMsg) (BasicStateModel, tea.Cmd) {
@@ -171,20 +171,22 @@ func (m *BasicStateModel) handleRewindConfirm(msg component.RewindConfirmMsg) (B
 
 func (m *BasicStateModel) handleRewindExecuted(msg rewindExecutedMsg) (BasicStateModel, tea.Cmd) {
 	m.RewindPickerVisible = false
+	exitCmd := m.exitAltScreenOverlayCmd()
 	if msg.err != nil {
 		m.OutputBox.AppendError(fmt.Errorf("rewind failed: %w", msg.err))
 		m.Focus = FocusInputBox
-		return *m, m.InputBox.Focus()
+		return *m, tea.Batch(exitCmd, m.InputBox.Focus())
 	}
 	conv, err := component.RestoreConversationModel(wire.SnapshotFromWindow(msg.result.Window))
 	if err != nil {
 		m.OutputBox.AppendError(fmt.Errorf("rewind restore failed: %w", err))
 		m.Focus = FocusInputBox
-		return *m, m.InputBox.Focus()
+		return *m, tea.Batch(exitCmd, m.InputBox.Focus())
 	}
 	m.Conversation = conv
 	m.Subagents = nil
 	m.ActiveTabID = ""
+	m.resetBackgroundNotices()
 	m.Receiving = false
 	m.CancelRequested = false
 	m.TurnPhase = ""
@@ -201,7 +203,7 @@ func (m *BasicStateModel) handleRewindExecuted(msg rewindExecutedMsg) (BasicStat
 		m.SetInput(msg.result.Prompt)
 	}
 	m.Focus = FocusInputBox
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(exitCmd, m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) handleTranscriptReset(msg hubTranscriptResetMsg) (BasicStateModel, tea.Cmd) {

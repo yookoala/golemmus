@@ -48,6 +48,14 @@ func (m *ConversationModel) CloseStatefulNotice(itemID transcript.ItemID) {
 	m.Projector.CloseStatefulNotice(itemID)
 }
 
+// AppendNoticeWithTarget delegates to projector.Projector.AppendNoticeWithTarget.
+func (m *ConversationModel) AppendNoticeWithTarget(text string, state transcript.State, targetItemID transcript.ItemID) transcript.ItemID {
+	if m == nil || m.Projector == nil {
+		return ""
+	}
+	return m.Projector.AppendNoticeWithTarget(text, state, targetItemID)
+}
+
 // EnsureSubagentSetup delegates to projector.Projector.EnsureSubagentSetup.
 func (m *ConversationModel) EnsureSubagentSetup(setup *agent.SubagentSetup) {
 	if m == nil || m.Projector == nil {

@@ -437,6 +437,38 @@ func (p *Projector) StartStatefulNotice(text string) transcript.ItemID {
 	return itemID
 }
 
+// AppendNoticeWithTarget appends a terminal notice item carrying TargetItemID
+// (e.g. a background bash/subagent completion notice that jumps back to its
+// originating tool widget in Focus Mode). If no turn is currently open, a
+// synthetic turn is opened and immediately finished so no open turn leaks.
+func (p *Projector) AppendNoticeWithTarget(text string, state transcript.State, targetItemID transcript.ItemID) transcript.ItemID {
+	turnID := p.activeTurnID
+	ownedTurn := false
+	if turnID == "" || !p.openTurns[turnID] {
+		turnID = p.newID("turn")
+		if err := p.transcript.StartTurn(transcript.TurnID(turnID)); err != nil {
+			return ""
+		}
+		p.turns[turnID] = true
+		p.openTurns[turnID] = true
+		ownedTurn = true
+	}
+	itemID := transcript.ItemID(p.newID("notice"))
+	err := p.transcript.AddNoticeWithTarget(itemID, transcript.TurnID(turnID), text, state, targetItemID)
+	if ownedTurn {
+		finishState := state
+		if err != nil {
+			finishState = transcript.StateFailed
+		}
+		_ = p.transcript.FinishTurn(transcript.TurnID(turnID), finishState)
+		p.openTurns[turnID] = false
+	}
+	if err != nil {
+		return ""
+	}
+	return itemID
+}
+
 func (p *Projector) UpdateStatefulNotice(itemID transcript.ItemID, text string, state transcript.State) {
 	if itemID == "" {
 		return

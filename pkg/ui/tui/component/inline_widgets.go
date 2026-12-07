@@ -234,7 +234,7 @@ func renderInlineBashLines(
 	wrapWidth = max(1, wrapWidth)
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 
-	title := truncateSingleLine(renderCompactBashItem(item, runner, bashStatus), wrapWidth)
+	title := truncateSingleLine(renderCompactBashItem(item, runner, bashStatus, false), wrapWidth)
 	lines := []string{title}
 	var hits []MouseHitRegion
 
@@ -419,6 +419,7 @@ func formatInlineBashOutputLines(data BashModalData, filter BashStreamFilter, wr
 type SubagentWidgetInfo struct {
 	SubagentID   string
 	Status       string
+	Background   bool
 	Setup        *transcript.SubagentSetupInfo
 	FinalMessage string
 }
@@ -432,7 +433,11 @@ func subagentInfoCacheFragment(info *SubagentWidgetInfo) string {
 	if info == nil {
 		return ""
 	}
-	return info.SubagentID + "|" + info.Status + "|" + info.FinalMessage + "|" + subagentSetupCacheKey(info.Setup)
+	bg := "0"
+	if info.Background {
+		bg = "1"
+	}
+	return info.SubagentID + "|" + info.Status + "|" + bg + "|" + info.FinalMessage + "|" + subagentSetupCacheKey(info.Setup)
 }
 
 const subfieldSubwidgetPrefix = "subfield:"

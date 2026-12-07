@@ -274,9 +274,18 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			return effect
 		}
 		if msg.event.Kind == agent.EventKindBash && msg.event.Bash != nil && msg.event.SubagentID == "" {
+			var prevState string
+			var prevBackground bool
+			if existing := g.BashJobs[msg.event.Bash.JobID]; existing != nil {
+				prevState = existing.State
+				prevBackground = existing.Background
+			}
 			g.applyBashEvent(msg.event.Bash)
 			g.ensureConversation()
 			_ = g.Conversation.AppendEvent(msg.event)
+			if job := g.BashJobs[msg.event.Bash.JobID]; job != nil && (job.Background || prevBackground) && prevState == "running" && job.State != "" && job.State != "running" {
+				g.emitBackgroundBashCompletionNotice(job)
+			}
 			effect.BashUpdated = msg.event.Bash.JobID
 			effect.RefreshConversation = true
 			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
@@ -285,6 +294,8 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.event.Kind == agent.EventKindSubagent && msg.event.Subagent != nil {
 			if subagent := msg.event.Subagent; subagent.SubagentID != "" {
 				tab, _ := g.ensureSubagentTab(subagent.SubagentID)
+				prevStatus := tab.Status
+				prevBackground := tab.Background
 				tab.ParentID = subagent.ParentID
 				tab.ExecutorID = subagent.ExecutorID
 				if tab.ExecutorID == "" {
@@ -322,6 +333,13 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				}
 				if subagent.Result != nil && subagent.Result.Error != "" {
 					tab.Error = subagent.Result.Error
+				}
+				if (tab.Background || prevBackground) && isSubagentActive(prevStatus) && isSubagentFinished(tab.Status) {
+					if g.emitBackgroundSubagentCompletionNotice(tab) {
+						effect.RefreshConversation = true
+					}
+				} else if prevStatus != tab.Status {
+					effect.RefreshConversation = true
 				}
 			}
 			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())

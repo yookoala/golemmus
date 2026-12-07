@@ -113,19 +113,19 @@ func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 		listing = browserListing{client: client, currentDirectory: current}
 	}
 	m.SessionBrowser = component.NewSessionBrowserModel(listing, current)
-	m.SessionBrowser.Width = min(68, max(24, m.ViewWidth))
-	m.SessionBrowser.Height = min(12, max(4, m.ViewHeight/2))
+	m.SessionBrowser.Width = min(80, max(24, m.ViewWidth-2))
+	m.SessionBrowser.Height = min(max(4, m.ViewHeight-4), 24)
 	m.SessionBrowserVisible = true
 	m.Focus = FocusSessionBrowser
 	m.InputBox.Blur()
-	return *m, m.SessionBrowser.Init()
+	return *m, tea.Batch(m.enterAltScreenOverlayCmd(), m.SessionBrowser.Init())
 }
 
 // closeSessionBrowser dismisses the popup.
 func (m *BasicStateModel) closeSessionBrowser() (BasicStateModel, tea.Cmd) {
 	m.SessionBrowserVisible = false
 	m.Focus = FocusInputBox
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus())
 }
 
 // routeSessionBrowserMsg feeds browser plumbing messages (listings, status
@@ -175,7 +175,7 @@ func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, view
 	}
 	m.SessionBrowserVisible = false
 	m.Focus = FocusInputBox
-	return *m, func() tea.Msg { return runHubAttach(client, row, viewer) }
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), func() tea.Msg { return runHubAttach(client, row, viewer) })
 }
 
 // runHubAttach performs the RPC sequence of one hub attach (controller claim
@@ -277,7 +277,7 @@ func (m *BasicStateModel) createBrowserSession(directory string) (BasicStateMode
 	}
 	m.SessionBrowserVisible = false
 	m.Focus = FocusInputBox
-	return *m, func() tea.Msg { return runHubCreate(client, directory) }
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), func() tea.Msg { return runHubCreate(client, directory) })
 }
 
 // runHubCreate performs the RPC sequence of one create: sessions_create, the
@@ -318,7 +318,7 @@ func (m *BasicStateModel) completeBrowserCreate(msg sessionBrowserCreateResultMs
 		m.SessionBrowserVisible = true
 		m.Focus = FocusSessionBrowser
 		m.SessionBrowser.Status = fmt.Sprintf("create failed: %v", msg.Err)
-		return *m, nil
+		return *m, m.enterAltScreenOverlayCmd()
 	}
 	m.SessionTitle = ""
 	attachMsg := sessionBrowserAttachResultMsg{
@@ -340,11 +340,12 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 		m.Focus = FocusSessionBrowser
 		if msg.ErrIsBusy {
 			m.SessionBrowser, _ = m.SessionBrowser.Update(component.SessionBrowserBusyMsg{SessionID: msg.Row.ID})
-			return *m, nil
+			return *m, m.enterAltScreenOverlayCmd()
 		}
 		m.SessionBrowser.Status = fmt.Sprintf("attach failed: %v", msg.Err)
-		return *m, nil
+		return *m, m.enterAltScreenOverlayCmd()
 	}
+	m.resetBackgroundNotices()
 	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(msg.Window))
 	if err != nil {
 		m.SessionError = "Conversation session switch failed"

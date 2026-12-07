@@ -45,6 +45,7 @@ type Item struct {
 	State         State              `json:"state"`
 	Stateful      bool               `json:"stateful,omitempty"`
 	Text          string             `json:"text,omitempty"`
+	TargetItemID  ItemID             `json:"target_item_id,omitempty"`
 	Model         string             `json:"model,omitempty"`
 	Provider      string             `json:"provider,omitempty"`
 	Tool          *ToolInvocation    `json:"tool,omitempty"`
@@ -493,17 +494,21 @@ func (t *Transcript) AddNotice(itemID ItemID, turnID TurnID, text string) error 
 }
 
 func (t *Transcript) AddNoticeWithState(itemID ItemID, turnID TurnID, text string, state State) error {
-	return t.mutate(func() error { return t.addNoticeLocked(itemID, turnID, text, state) })
+	return t.AddNoticeWithTarget(itemID, turnID, text, state, "")
 }
 
-func (t *Transcript) addNoticeLocked(itemID ItemID, turnID TurnID, text string, state State) error {
+func (t *Transcript) AddNoticeWithTarget(itemID ItemID, turnID TurnID, text string, state State, targetItemID ItemID) error {
+	return t.mutate(func() error { return t.addNoticeLocked(itemID, turnID, text, state, targetItemID) })
+}
+
+func (t *Transcript) addNoticeLocked(itemID ItemID, turnID TurnID, text string, state State, targetItemID ItemID) error {
 	if err := t.validateNewItem(itemID, turnID); err != nil {
 		return err
 	}
 	if !isTerminalState(state) {
 		return fmt.Errorf("state %q is not a terminal outcome", state)
 	}
-	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: state, Text: text})
+	t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindNotice, State: state, Text: text, TargetItemID: targetItemID})
 	return nil
 }
 

@@ -1,0 +1,302 @@
+package tui
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+func cmdEmitsMsgType[T any](cmd tea.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	raw := cmd()
+	if _, ok := raw.(T); ok {
+		return true
+	}
+	if batch, ok := raw.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if cmdEmitsMsgType[T](sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestInlinePickersRenderInlineAndRespectHeightCap(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+
+	maxCap := inlinePickerMaxHeight(24)
+	if maxCap != 12 {
+		t.Fatalf("inlinePickerMaxHeight(24) = %d, want 12", maxCap)
+	}
+
+	// 1. SettingsPalette renders inline with InputBox & FooterBar visible and total lines <= ViewHeight.
+	m, _ = m.openSettingsPalette()
+	if m.SettingsPalette.Height > maxCap {
+		t.Fatalf("SettingsPalette.Height = %d > cap %d", m.SettingsPalette.Height, maxCap)
+	}
+	settingsView := ansi.Strip(m.View())
+	if !strings.Contains(settingsView, "Enter Key Mode") || !strings.Contains(settingsView, "Ctrl+F Focus") {
+		t.Fatalf("inline SettingsPalette view missing expected chrome:\n%s", settingsView)
+	}
+	if lines := len(strings.Split(settingsView, "\n")); lines > m.ViewHeight {
+		t.Fatalf("SettingsPalette inline view overflowed ViewHeight: %d > %d", lines, m.ViewHeight)
+	}
+	m, _ = m.closeSettingsPalette()
+
+	// 2. ModelSelector (via agent SelectionRequest with many options) caps at inlinePickerMaxHeight(24)=12.
+	opts := make([]agent.SelectionOption, 0, 25)
+	for i := 0; i < 25; i++ {
+		opts = append(opts, agent.SelectionOption{ID: "opt-" + string(rune('a'+i)), Label: "Model Option"})
+	}
+	m.openModelSelector(&agent.SelectionRequest{
+		CommandID:   "cmd-1",
+		Name:        "models",
+		Title:       "Select model",
+		Cancellable: true,
+		Options:     opts,
+	})
+	if m.ModelSelector.Height > maxCap {
+		t.Fatalf("ModelSelector.Height = %d > cap %d", m.ModelSelector.Height, maxCap)
+	}
+	selectorView := ansi.Strip(m.View())
+	if !strings.Contains(selectorView, "Select model") || !strings.Contains(selectorView, "Ctrl+F Focus") {
+		t.Fatalf("inline ModelSelector view missing expected chrome:\n%s", selectorView)
+	}
+	if lines := len(strings.Split(selectorView, "\n")); lines > m.ViewHeight {
+		t.Fatalf("ModelSelector inline view overflowed ViewHeight: %d > %d", lines, m.ViewHeight)
+	}
+	m.ModelSelectorVisible = false
+	m.Focus = FocusInputBox
+	m.resize(m.ViewWidth, m.ViewHeight)
+
+	// 3. BackgroundDrawer caps height and keeps total view <= ViewHeight.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-1",
+		Subagent: &agent.SubagentEvent{SubagentID: "sub-1", Name: "worker", Status: agent.SubagentStatusRunning, Background: true},
+	}})
+	m = updated.(BasicStateModel)
+	m.openBackgroundDrawer()
+	if m.backgroundBarHeight() > maxCap {
+		t.Fatalf("backgroundBarHeight() = %d > cap %d", m.backgroundBarHeight(), maxCap)
+	}
+	drawerView := ansi.Strip(m.View())
+	if !strings.Contains(drawerView, "Subagents (1)") || !strings.Contains(drawerView, "Ctrl+F Focus") {
+		t.Fatalf("inline BackgroundDrawer view missing expected chrome:\n%s", drawerView)
+	}
+	if lines := len(strings.Split(drawerView, "\n")); lines > m.ViewHeight {
+		t.Fatalf("BackgroundDrawer inline view overflowed ViewHeight: %d > %d", lines, m.ViewHeight)
+	}
+}
+
+func TestAltScreenHeavyFlowsEnterExitAndNestedRewindPreview(t *testing.T) {
+	// 1. SessionBrowser enters/exits alt-screen cleanly.
+	m := NewBasicStateModel()
+	m.Agent = &browserFlowTestClient{}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	m, openCmd := m.openSessionBrowser()
+	if !m.InAltScreenOverlay {
+		t.Fatal("openSessionBrowser did not set InAltScreenOverlay=true")
+	}
+	if openCmd == nil {
+		t.Fatal("openSessionBrowser returned nil cmd; expected tea.EnterAltScreen")
+	}
+	m, closeCmd := m.closeSessionBrowser()
+	if m.InAltScreenOverlay {
+		t.Fatal("closeSessionBrowser did not clear InAltScreenOverlay")
+	}
+	if closeCmd == nil {
+		t.Fatal("closeSessionBrowser returned nil cmd; expected tea.ExitAltScreen")
+	}
+
+	// 2. ExecutorsPopup enters/exits alt-screen cleanly.
+	m, execOpenCmd := m.openExecutorsPopup()
+	if !m.ExecutorsPopupVisible || !m.InAltScreenOverlay {
+		t.Fatalf("openExecutorsPopup state = visible:%t alt:%t, want true/true", m.ExecutorsPopupVisible, m.InAltScreenOverlay)
+	}
+	if execOpenCmd == nil {
+		t.Fatal("openExecutorsPopup returned nil cmd; expected tea.EnterAltScreen")
+	}
+	m, execCloseCmd := m.closeExecutorsPopup()
+	if m.ExecutorsPopupVisible || m.InAltScreenOverlay {
+		t.Fatalf("closeExecutorsPopup state = visible:%t alt:%t, want false/false", m.ExecutorsPopupVisible, m.InAltScreenOverlay)
+	}
+	if execCloseCmd == nil {
+		t.Fatal("closeExecutorsPopup returned nil cmd; expected tea.ExitAltScreen")
+	}
+
+	// 3. Nested RewindPicker -> Focus Mode preview -> back to RewindPicker -> close RewindPicker.
+	conv := component.NewConversationModel()
+	if err := conv.AppendUserMessageForTurn("user-1", "turn-1", "first prompt", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rawSnap, err := json.Marshal(conv.Transcript.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.MouseMode = true
+	m, rewindOpenCmd := m.handleRewindTimelineLoaded(rewindTimelineLoadedMsg{
+		mode: component.RewindModeRewind,
+		timeline: wire.RewindTimelineResult{
+			Position: 2,
+			Entries: []wire.RewindEntry{
+				{ID: "cp-1", Prompt: "first prompt", TurnID: "turn-1", ItemID: "user-1"},
+				{ID: "cp-2", Prompt: "second prompt", TurnID: "turn-2", ItemID: "user-2"},
+			},
+		},
+	})
+	if !m.RewindPickerVisible || !m.InAltScreenOverlay || rewindOpenCmd == nil {
+		t.Fatalf("RewindPicker open state = visible:%t alt:%t cmd:%t", m.RewindPickerVisible, m.InAltScreenOverlay, rewindOpenCmd != nil)
+	}
+	// Transition into Focus Mode rewind preview: InAltScreenOverlay must stay true.
+	previewModel, previewCmd := m.handleRewindPreviewLoaded(rewindPreviewLoadedMsg{
+		entry:   component.RewindPickerEntry{ItemID: "user-1", Prompt: "first prompt"},
+		preview: wire.RewindPreviewResult{Transcript: rawSnap},
+	})
+	fs, ok := previewModel.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("rewind preview returned %T, want FullScreenOutputStateModel", previewModel)
+	}
+	if !fs.InAltScreenOverlay {
+		t.Fatal("rewind preview dropped InAltScreenOverlay")
+	}
+	if previewCmd == nil {
+		t.Fatal("rewind preview with MouseMode=true should emit enterFocusModeCmd")
+	}
+	// Return from Focus Mode rewind preview back to RewindPicker: InAltScreenOverlay must stay true!
+	backModel, _ := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m, ok = backModel.(BasicStateModel)
+	if !ok {
+		t.Fatalf("Esc from rewind preview returned %T, want BasicStateModel", backModel)
+	}
+	if !m.RewindPickerVisible || !m.InAltScreenOverlay {
+		t.Fatalf("returning from rewind preview state = visible:%t alt:%t, want true/true", m.RewindPickerVisible, m.InAltScreenOverlay)
+	}
+	// Finally closing RewindPicker exits alt-screen cleanly once.
+	m, rewindCloseCmd := m.closeRewindPicker()
+	if m.RewindPickerVisible || m.InAltScreenOverlay || rewindCloseCmd == nil {
+		t.Fatalf("closing RewindPicker state = visible:%t alt:%t cmd:%t", m.RewindPickerVisible, m.InAltScreenOverlay, rewindCloseCmd != nil)
+	}
+}
+
+func TestBackgroundCompletionNoticesDeduplicateAndJumpBackInFocusMode(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// Seed a turn with both a bash tool call and a spawn_subagent tool call.
+	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "run bg work", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-bash-bg", Name: "bash", Arguments: `{"command":"make test"}`,
+			Intent: "Run tests", State: agent.ToolCallStateStarted,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-sub-bg", Name: "spawn_subagent", Arguments: `{"prompt":"audit"}`,
+			Intent: "Audit codebase", State: agent.ToolCallStateStarted,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-sub-bg", Name: "spawn_subagent",
+			Result: `{"subagent_id":"sub-bg-1"}`, State: agent.ToolCallStateSucceeded,
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Background bash starts running -> finishes -> duplicate terminal event ignored.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindBash,
+		Bash: &agent.BashEvent{
+			JobID: "job-bg-1", CallID: "call-bash-bg", Command: "make test",
+			Description: "Run tests", State: "running", Background: true, StartedAt: time.Now(),
+		},
+	}})
+	m = updated.(BasicStateModel)
+	for i := 0; i < 2; i++ {
+		updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+			Kind: agent.EventKindBash,
+			Bash: &agent.BashEvent{
+				JobID: "job-bg-1", CallID: "call-bash-bg", Command: "make test",
+				Description: "Run tests", State: "succeeded", Background: true,
+			},
+		}})
+		m = updated.(BasicStateModel)
+	}
+
+	// Background subagent starts running -> finishes -> duplicate terminal event ignored.
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-bg-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-bg-1", Name: "auditor", Status: agent.SubagentStatusRunning, Background: true,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	for i := 0; i < 2; i++ {
+		updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+			Kind: agent.EventKindSubagent, SubagentID: "sub-bg-1",
+			Subagent: &agent.SubagentEvent{
+				SubagentID: "sub-bg-1", Name: "auditor", Status: agent.SubagentStatusSucceeded, Background: true,
+			},
+		}})
+		m = updated.(BasicStateModel)
+	}
+
+	var bashNotices, subNotices []transcript.Item
+	for _, it := range m.Conversation.Transcript.Snapshot().Items {
+		if it.Kind != transcript.KindNotice {
+			continue
+		}
+		if strings.Contains(it.Text, "Background bash finished") {
+			bashNotices = append(bashNotices, it)
+		}
+		if strings.Contains(it.Text, "Background subagent finished") {
+			subNotices = append(subNotices, it)
+		}
+	}
+	if len(bashNotices) != 1 || bashNotices[0].TargetItemID == "" {
+		t.Fatalf("expected exactly 1 bash completion notice with TargetItemID, got %+v", bashNotices)
+	}
+	if len(subNotices) != 1 || subNotices[0].TargetItemID == "" {
+		t.Fatalf("expected exactly 1 subagent completion notice with TargetItemID, got %+v", subNotices)
+	}
+
+	// Enter Focus Mode, focus the subagent completion notice, verify bottom bar hint, press Enter to jump back.
+	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := fsModel.(FullScreenOutputStateModel)
+	fs.OutputBox.FocusItem(string(subNotices[0].ID))
+	if view := ansi.Strip(fs.View()); !strings.Contains(view, "Jump to widget") {
+		t.Fatalf("Focus Mode bottom bar missing Jump to widget hint:\n%s", view)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.FocusedItemID() != string(subNotices[0].TargetItemID) {
+		t.Fatalf("Enter on subagent notice focused %q, want %q", fs.OutputBox.FocusedItemID(), subNotices[0].TargetItemID)
+	}
+}

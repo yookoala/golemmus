@@ -81,18 +81,18 @@ type returnToBasicTestMsg struct{}
 func TestSettingsPaletteSizingIncludesPadding(t *testing.T) {
 	model := NewBasicStateModel()
 	model.ViewWidth = 120
-	model.ViewHeight = 6
+	model.ViewHeight = 20
 	model.refreshSettingsPalette()
 	if model.SettingsPalette.Width != 52 || model.SettingsPalette.Height != 6 {
 		t.Fatalf("expected refreshed settings palette size 52x6, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
 	}
 
-	model.resize(120, 4)
+	model.resize(120, 8)
 	if model.SettingsPalette.Width != 52 || model.SettingsPalette.Height != 4 {
-		t.Fatalf("expected resized settings palette width to cap at 52, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
+		t.Fatalf("expected resized settings palette size 52x4 (inline cap at height 8), got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
 	}
 
-	model.resize(40, 4)
+	model.resize(40, 8)
 	if model.SettingsPalette.Width != 40 || model.SettingsPalette.Height != 4 {
 		t.Fatalf("expected resized settings palette size 40x4, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
 	}
@@ -3565,9 +3565,25 @@ func feedBrowserListing(t *testing.T, m BasicStateModel, cmd tea.Cmd) BasicState
 	if cmd == nil {
 		t.Fatal("the browser produced no listing command")
 	}
-	msg, ok := cmd().(component.SessionBrowserRowsMsg)
+	raw := cmd()
+	var msg component.SessionBrowserRowsMsg
+	var ok bool
+	if batch, isBatch := raw.(tea.BatchMsg); isBatch {
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			if rows, match := sub().(component.SessionBrowserRowsMsg); match {
+				msg = rows
+				ok = true
+				break
+			}
+		}
+	} else {
+		msg, ok = raw.(component.SessionBrowserRowsMsg)
+	}
 	if !ok {
-		t.Fatalf("browser listing produced %T, want SessionBrowserRowsMsg", cmd())
+		t.Fatalf("browser listing produced %T, want SessionBrowserRowsMsg", raw)
 	}
 	updated, _ := m.Update(msg)
 	return updated.(BasicStateModel)
@@ -3580,7 +3596,27 @@ func runBrowserModelCmd(t *testing.T, m BasicStateModel, cmd tea.Cmd) (BasicStat
 	if cmd == nil {
 		t.Fatal("the model produced no command")
 	}
-	updated, next := m.Update(cmd())
+	raw := cmd()
+	if batch, isBatch := raw.(tea.BatchMsg); isBatch {
+		var lastNext tea.Cmd
+		model := m
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			updated, next := model.Update(sub())
+			var ok bool
+			model, ok = updated.(BasicStateModel)
+			if !ok {
+				t.Fatalf("browser flow produced %T, want BasicStateModel", updated)
+			}
+			if next != nil {
+				lastNext = next
+			}
+		}
+		return model, lastNext
+	}
+	updated, next := m.Update(raw)
 	model, ok := updated.(BasicStateModel)
 	if !ok {
 		t.Fatalf("browser flow produced %T, want BasicStateModel", updated)
