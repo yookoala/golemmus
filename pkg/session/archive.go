@@ -51,8 +51,25 @@ type ArchiveSessionMeta struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 	SessionVersion int       `json:"session_version"`
 	HasCheckpoints bool      `json:"has_checkpoints"`
+	HasSubagents   bool      `json:"has_subagents,omitempty"`
 	Raw            bool      `json:"raw"`
 	Warnings       []string  `json:"warnings"`
+}
+
+type ArchiveSubagent struct {
+	SubagentID     string          `json:"subagent_id"`
+	ParentID       string          `json:"parent_id,omitempty"`
+	Name           string          `json:"name,omitempty"`
+	ProviderName   string          `json:"provider_name,omitempty"`
+	ModelID        string          `json:"model_id,omitempty"`
+	Status         string          `json:"status"`
+	ExecutorID     string          `json:"executor_id,omitempty"`
+	Background     bool            `json:"background,omitempty"`
+	ElapsedSeconds float64         `json:"elapsed_seconds,omitempty"`
+	Setup          json.RawMessage `json:"setup,omitempty"`
+	Transcript     json.RawMessage `json:"transcript"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
 }
 
 type ExportOptions struct {
@@ -60,6 +77,7 @@ type ExportOptions struct {
 	Raw                bool
 	AppVersion         string
 	Now                func() time.Time
+	SubagentsBySession map[string][]db.SubagentSession
 }
 
 type ExportResult struct {
@@ -72,6 +90,7 @@ type ArchiveSession struct {
 	History     []byte
 	Transcript  []byte
 	Checkpoints []byte
+	Subagents   []ArchiveSubagent
 }
 
 type DecodedArchive struct {
@@ -85,7 +104,9 @@ type preparedArchiveSession struct {
 	historyBytes  []byte
 	transcript    []byte
 	checkpoints   []byte
+	subagents     []byte
 	hasCheckpts   bool
+	hasSubagents  bool
 	raw           bool
 }
 
@@ -105,6 +126,7 @@ func WriteArchive(w io.Writer, sessions []db.ConversationSession, opts ExportOpt
 	prepared := make([]preparedArchiveSession, 0, len(sessions))
 	var warnings []string
 	anyCheckpoints := false
+	anySubagents := false
 	anyRaw := false
 
 	for _, s := range sessions {
@@ -125,6 +147,9 @@ func WriteArchive(w io.Writer, sessions []db.ConversationSession, opts ExportOpt
 		if item.hasCheckpts {
 			anyCheckpoints = true
 		}
+		if item.hasSubagents {
+			anySubagents = true
+		}
 		if item.raw {
 			anyRaw = true
 		}
@@ -133,6 +158,9 @@ func WriteArchive(w io.Writer, sessions []db.ConversationSession, opts ExportOpt
 	optionalFeatures := []string{}
 	if anyCheckpoints {
 		optionalFeatures = append(optionalFeatures, "checkpoints")
+	}
+	if anySubagents {
+		optionalFeatures = append(optionalFeatures, "subagents")
 	}
 	if anyRaw {
 		optionalFeatures = append(optionalFeatures, "raw")
@@ -187,6 +215,13 @@ func WriteArchive(w io.Writer, sessions []db.ConversationSession, opts ExportOpt
 		}
 		if item.hasCheckpts {
 			if err := writeTarFile(tw, base+"/checkpoints.json", item.checkpoints, modTime); err != nil {
+				_ = tw.Close()
+				_ = gz.Close()
+				return ExportResult{}, err
+			}
+		}
+		if item.hasSubagents {
+			if err := writeTarFile(tw, base+"/subagents.json", item.subagents, modTime); err != nil {
 				_ = tw.Close()
 				_ = gz.Close()
 				return ExportResult{}, err
@@ -279,6 +314,84 @@ func prepareArchiveSession(s db.ConversationSession, opts ExportOptions, now tim
 		}
 	}
 
+	var subagentsOut []byte
+	subRows := opts.SubagentsBySession[s.ID]
+	hasSubagents := len(subRows) > 0
+	if hasSubagents {
+		archSubs := make([]ArchiveSubagent, 0, len(subRows))
+		for _, sub := range subRows {
+			subID := strings.TrimSpace(sub.SubagentID)
+			if subID == "" {
+				err := errors.New("subagent row missing subagent_id")
+				if !opts.Raw {
+					return preparedArchiveSession{}, nil, err
+				}
+				isRaw = true
+				sessionWarnings = append(sessionWarnings, err.Error())
+				resultWarnings = append(resultWarnings, fmt.Sprintf("session %s: %v", s.ID, err))
+				continue
+			}
+			var subTranscript json.RawMessage
+			if len(bytes.TrimSpace(sub.Transcript)) > 0 {
+				var snap transcript.Snapshot
+				var subErr error
+				if err := json.Unmarshal(sub.Transcript, &snap); err != nil {
+					subErr = err
+				} else {
+					subErr = snap.Validate()
+				}
+				if subErr != nil {
+					if !opts.Raw {
+						return preparedArchiveSession{}, nil, fmt.Errorf("invalid subagent %s transcript: %w", subID, subErr)
+					}
+					isRaw = true
+					msg := fmt.Sprintf("invalid subagent %s transcript: %v", subID, subErr)
+					sessionWarnings = append(sessionWarnings, msg)
+					resultWarnings = append(resultWarnings, fmt.Sprintf("session %s: %s", s.ID, msg))
+				}
+				if compacted, cErr := compactJSON(sub.Transcript); cErr == nil {
+					subTranscript = compacted
+				} else {
+					emptySnap, _ := json.Marshal(transcript.New().Snapshot())
+					subTranscript = emptySnap
+				}
+			} else {
+				emptySnap, _ := json.Marshal(transcript.New().Snapshot())
+				subTranscript = emptySnap
+			}
+			var subSetup json.RawMessage
+			if len(bytes.TrimSpace(sub.Setup)) > 0 {
+				if compacted, cErr := compactJSON(sub.Setup); cErr == nil {
+					subSetup = compacted
+				}
+			}
+			archSubs = append(archSubs, ArchiveSubagent{
+				SubagentID:     subID,
+				ParentID:       sub.ParentID,
+				Name:           sub.Name,
+				ProviderName:   sub.ProviderName,
+				ModelID:        sub.ModelID,
+				Status:         sub.Status,
+				ExecutorID:     sub.ExecutorID,
+				Background:     sub.Background,
+				ElapsedSeconds: sub.ElapsedSeconds,
+				Setup:          subSetup,
+				Transcript:     subTranscript,
+				CreatedAt:      sub.CreatedAt.UTC(),
+				UpdatedAt:      sub.UpdatedAt.UTC(),
+			})
+		}
+		if len(archSubs) > 0 {
+			var encErr error
+			subagentsOut, encErr = marshalPrettyJSON(archSubs)
+			if encErr != nil {
+				return preparedArchiveSession{}, nil, fmt.Errorf("encode subagents.json: %w", encErr)
+			}
+		} else {
+			hasSubagents = false
+		}
+	}
+
 	meta := ArchiveSessionMeta{
 		ID:             s.ID,
 		Directory:      s.Directory,
@@ -288,6 +401,7 @@ func prepareArchiveSession(s db.ConversationSession, opts ExportOptions, now tim
 		UpdatedAt:      s.UpdatedAt.UTC(),
 		SessionVersion: s.Version,
 		HasCheckpoints: hasCheckpoints,
+		HasSubagents:   hasSubagents,
 		Raw:            isRaw,
 		Warnings:       sessionWarnings,
 	}
@@ -309,7 +423,9 @@ func prepareArchiveSession(s db.ConversationSession, opts ExportOptions, now tim
 		historyBytes: historyOut,
 		transcript:   transcriptOut,
 		checkpoints:  checkpointsOut,
+		subagents:    subagentsOut,
 		hasCheckpts:  hasCheckpoints,
+		hasSubagents: hasSubagents,
 		raw:          isRaw,
 	}, resultWarnings, nil
 }
@@ -452,12 +568,40 @@ func ReadArchive(r io.Reader) (*DecodedArchive, error) {
 		if meta.HasCheckpoints && !hasCPFile {
 			return nil, fmt.Errorf("archive is missing %s/checkpoints.json", cleanBase)
 		}
+		subagentsData, hasSubFile := files[cleanBase+"/subagents.json"]
+		if meta.HasSubagents && !hasSubFile {
+			return nil, fmt.Errorf("archive is missing %s/subagents.json", cleanBase)
+		}
+		var decodedSubagents []ArchiveSubagent
+		if hasSubFile {
+			if err := json.Unmarshal(subagentsData, &decodedSubagents); err != nil {
+				return nil, fmt.Errorf("decode %s/subagents.json: %w", cleanBase, err)
+			}
+			seenSub := make(map[string]struct{}, len(decodedSubagents))
+			for _, sub := range decodedSubagents {
+				if strings.TrimSpace(sub.SubagentID) == "" {
+					return nil, fmt.Errorf("%s/subagents.json contains entry with empty subagent_id", cleanBase)
+				}
+				if _, dup := seenSub[sub.SubagentID]; dup {
+					return nil, fmt.Errorf("%s/subagents.json contains duplicate subagent_id %q", cleanBase, sub.SubagentID)
+				}
+				seenSub[sub.SubagentID] = struct{}{}
+				var snap transcript.Snapshot
+				if err := json.Unmarshal(sub.Transcript, &snap); err != nil {
+					return nil, fmt.Errorf("%s/subagents.json subagent %q transcript: %w", cleanBase, sub.SubagentID, err)
+				}
+				if err := snap.Validate(); err != nil {
+					return nil, fmt.Errorf("%s/subagents.json subagent %q transcript: %w", cleanBase, sub.SubagentID, err)
+				}
+			}
+		}
 
 		decodedSessions = append(decodedSessions, ArchiveSession{
 			Meta:        meta,
 			History:     historyData,
 			Transcript:  transcriptData,
 			Checkpoints: checkpointsData,
+			Subagents:   decodedSubagents,
 		})
 	}
 
@@ -546,6 +690,64 @@ func PrepareImportRow(item ArchiveSession, targetDir string) (db.ConversationSes
 	}, nil
 }
 
+// PrepareImportSubagentRows validates and normalizes decoded ArchiveSubagent
+// entries for a session, binding them to finalSessionID for persistence.
+func PrepareImportSubagentRows(item ArchiveSession, finalSessionID string) ([]db.SubagentSession, error) {
+	if len(item.Subagents) == 0 {
+		return nil, nil
+	}
+	rows := make([]db.SubagentSession, 0, len(item.Subagents))
+	for _, sub := range item.Subagents {
+		subID := strings.TrimSpace(sub.SubagentID)
+		if subID == "" {
+			return nil, fmt.Errorf("session %s subagent missing subagent_id", item.Meta.ID)
+		}
+		var snap transcript.Snapshot
+		if err := json.Unmarshal(sub.Transcript, &snap); err != nil {
+			return nil, fmt.Errorf("session %s subagent %s transcript: %w", item.Meta.ID, subID, err)
+		}
+		if err := snap.Validate(); err != nil {
+			return nil, fmt.Errorf("session %s subagent %s transcript: %w", item.Meta.ID, subID, err)
+		}
+		normalized, err := transcript.NormalizeInterrupted(snap)
+		if err != nil {
+			return nil, fmt.Errorf("session %s subagent %s normalize transcript: %w", item.Meta.ID, subID, err)
+		}
+		encodedTranscript, err := json.Marshal(normalized)
+		if err != nil {
+			return nil, fmt.Errorf("session %s subagent %s encode transcript: %w", item.Meta.ID, subID, err)
+		}
+		var compactSetup []byte
+		if len(bytes.TrimSpace(sub.Setup)) > 0 {
+			compactSetup, err = compactJSON(sub.Setup)
+			if err != nil {
+				return nil, fmt.Errorf("session %s subagent %s setup compact: %w", item.Meta.ID, subID, err)
+			}
+		}
+		status := strings.TrimSpace(sub.Status)
+		if status == "" || status == "running" || status == "waiting_for_subagent" {
+			status = "incomplete"
+		}
+		rows = append(rows, db.SubagentSession{
+			SessionID:      finalSessionID,
+			SubagentID:     subID,
+			ParentID:       sub.ParentID,
+			Name:           sub.Name,
+			ProviderName:   sub.ProviderName,
+			ModelID:        sub.ModelID,
+			Status:         status,
+			ExecutorID:     sub.ExecutorID,
+			Background:     sub.Background,
+			ElapsedSeconds: sub.ElapsedSeconds,
+			Setup:          compactSetup,
+			Transcript:     encodedTranscript,
+			CreatedAt:      sub.CreatedAt,
+			UpdatedAt:      sub.UpdatedAt,
+		})
+	}
+	return rows, nil
+}
+
 func previewFromTranscript(snap transcript.Snapshot) string {
 	for _, item := range snap.Items {
 		if item.Kind == transcript.KindUserMessage {
@@ -591,7 +793,7 @@ func isRecognizedArchivePath(clean string) bool {
 	parts := strings.Split(clean, "/")
 	if len(parts) == 3 && parts[0] == "sessions" && parts[1] != "" {
 		switch parts[2] {
-		case "meta.json", "history.json", "transcript.json", "checkpoints.json":
+		case "meta.json", "history.json", "transcript.json", "checkpoints.json", "subagents.json":
 			return true
 		}
 	}

@@ -420,3 +420,93 @@ func TestReadArchiveSecurityAndFormatErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteAndReadArchiveWithSubagents(t *testing.T) {
+	dir := t.TempDir()
+	s := makeValidArchiveTestSession(t, "550e8400-e29b-41d4-a716-446655440050", dir, "with subagents", false)
+
+	subSnap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "sub-t1", State: transcript.StateSucceeded}},
+		Generations: []transcript.Generation{{ID: "sub-g1", TurnID: "sub-t1", State: transcript.StateSucceeded}},
+		Items: []transcript.Item{
+			{ID: "sub-text-1", TurnID: "sub-t1", GenerationID: "sub-g1", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "subagent answer"},
+		},
+	}
+	subSnapBytes, err := json.Marshal(subSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subRow := db.SubagentSession{
+		SessionID:      s.ID,
+		SubagentID:     "sub-arch-1",
+		Name:           "researcher",
+		ProviderName:   "openai",
+		ModelID:        "gpt-5",
+		Status:         "succeeded",
+		ExecutorID:     "local",
+		Background:     true,
+		ElapsedSeconds: 3.2,
+		Setup:          []byte(`{"profile_name":"researcher","prompt":"check archive"}`),
+		Transcript:     subSnapBytes,
+		CreatedAt:      time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC),
+		UpdatedAt:      time.Date(2026, 12, 7, 10, 0, 3, 0, time.UTC),
+	}
+
+	var buf bytes.Buffer
+	res, err := WriteArchive(&buf, []db.ConversationSession{s}, ExportOptions{
+		SubagentsBySession: map[string][]db.SubagentSession{s.ID: {subRow}},
+	})
+	if err != nil {
+		t.Fatalf("WriteArchive with subagents: %v", err)
+	}
+	if res.Count != 1 {
+		t.Fatalf("export count = %d, want 1", res.Count)
+	}
+
+	decoded, err := ReadArchive(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("ReadArchive with subagents: %v", err)
+	}
+	hasSubFeature := false
+	for _, f := range decoded.Manifest.OptionalFeatures {
+		if f == "subagents" {
+			hasSubFeature = true
+		}
+	}
+	if !hasSubFeature {
+		t.Fatalf("manifest optional_features missing 'subagents': %v", decoded.Manifest.OptionalFeatures)
+	}
+	if !decoded.Sessions[0].Meta.HasSubagents || len(decoded.Sessions[0].Subagents) != 1 {
+		t.Fatalf("decoded session subagents mismatch: meta=%+v subs=%+v", decoded.Sessions[0].Meta, decoded.Sessions[0].Subagents)
+	}
+	preparedSubs, err := PrepareImportSubagentRows(decoded.Sessions[0], "rekeyed-session-id")
+	if err != nil {
+		t.Fatalf("PrepareImportSubagentRows: %v", err)
+	}
+	if len(preparedSubs) != 1 || preparedSubs[0].SessionID != "rekeyed-session-id" || preparedSubs[0].SubagentID != "sub-arch-1" {
+		t.Fatalf("unexpected prepared subagent rows: %+v", preparedSubs)
+	}
+
+	// Invalid subagent transcript rejected when !Raw, allowed with warning when Raw.
+	badSub := subRow
+	badSub.Transcript = []byte(`{"version":999}`)
+	var badBuf bytes.Buffer
+	if _, err := WriteArchive(&badBuf, []db.ConversationSession{s}, ExportOptions{
+		SubagentsBySession: map[string][]db.SubagentSession{s.ID: {badSub}},
+	}); err == nil {
+		t.Fatal("expected invalid subagent transcript error when Raw=false")
+	}
+	badBuf.Reset()
+	rawRes, err := WriteArchive(&badBuf, []db.ConversationSession{s}, ExportOptions{
+		Raw:                true,
+		SubagentsBySession: map[string][]db.SubagentSession{s.ID: {badSub}},
+	})
+	if err != nil {
+		t.Fatalf("expected Raw=true export to succeed with warning, got %v", err)
+	}
+	if len(rawRes.Warnings) == 0 {
+		t.Fatalf("expected warning on Raw=true export of invalid subagent transcript")
+	}
+}
