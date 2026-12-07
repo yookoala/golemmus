@@ -163,6 +163,14 @@ func TestMainBufferWatermarkFlushesFinalizedBlocksOnceInOrder(t *testing.T) {
 	}})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
+	// Turn-2 completes while the background bash job continues running ->
+	// the starting bash widget flushes to scrollback with the frozen ◌ icon.
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-2", GenerationID: "gen-2",
+		Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
 	foundBgIcon := false
 	for _, rec := range *log {
 		if rec.kind == "print" && strings.Contains(ansi.Strip(rec.text), "◌") && strings.Contains(ansi.Strip(rec.text), "Build project") {
@@ -435,5 +443,87 @@ func TestSessionRewriteClearsMainBufferAndReRendersTargetSession(t *testing.T) {
 	runCmdRecording(rewindCmd)
 	if len(*log) != 2 || (*log)[0].kind != "clear" || !strings.Contains(ansi.Strip((*log)[1].text), "rewound prompt") {
 		t.Fatalf("rewind did not clear + re-render target history cleanly: %+v", *log)
+	}
+}
+
+func TestMainBufferDoesNotPrematurelyFlushGrowingToolGroup(t *testing.T) {
+	log := installScrollbackRecorder(t)
+
+	m := NewBasicStateModel()
+	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+
+	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "inspect files", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	runCmdRecording(m.flushFinalizedScrollbackCmd())
+	if len(*log) != 1 {
+		t.Fatalf("expected user message flushed once, got %d", len(*log))
+	}
+
+	// Tool #1 starts and completes while the turn is still receiving -> MUST stay in active tail
+	// because a second read_file could merge with it into a 2-tool group.
+	m.Receiving = true
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-1", Name: "read_file", Arguments: `{"path":"a.go"}`,
+			Intent: "Read a.go", State: agent.ToolCallStateStarted,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-1", Name: "read_file", Result: "ok", State: agent.ToolCallStateSucceeded,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if len(*log) != 1 {
+		t.Fatalf("completed tool #1 during active turn was prematurely flushed standalone: %+v", *log)
+	}
+
+	// Tool #2 of the same category starts and completes -> still in active tail until turn closes.
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-2", Name: "read_file", Arguments: `{"path":"b.go"}`,
+			Intent: "Read b.go", State: agent.ToolCallStateStarted,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-2", Name: "read_file", Result: "ok", State: agent.ToolCallStateSucceeded,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if len(*log) != 1 {
+		t.Fatalf("growing 2-tool group should not flush while turn is still receiving: %+v", *log)
+	}
+
+	// Turn completes -> merged 2-tool group flushes ONCE with no duplicate tool #1!
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if len(*log) != 2 {
+		t.Fatalf("expected exactly 1 merged tool-group print after turn completion (total 2), got %d: %+v", len(*log), *log)
+	}
+	groupText := ansi.Strip((*log)[1].text)
+	if !strings.Contains(groupText, "2") {
+		t.Fatalf("expected merged 2-tool group summary in scrollback, got %q", groupText)
 	}
 }

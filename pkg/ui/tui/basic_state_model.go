@@ -738,6 +738,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
+			m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
+			m.syncSessionTitle()
+			m.updateTurnStatus(time.Now())
+			return m, m.flushFinalizedScrollbackCmd()
 		}
 		m.syncSessionTitle()
 		m.updateTurnStatus(time.Now())

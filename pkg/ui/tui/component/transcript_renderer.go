@@ -256,6 +256,12 @@ func PartitionTranscriptForMainBuffer(
 			}
 			finalizedCount++
 		} else if block.Item != nil {
+			// A trailing single tool call during an actively receiving turn may
+			// merge into a multi-tool group if another tool of the same category
+			// follows; keep it in the active tail until closed.
+			if receiving && idx == len(blocks)-1 && block.Item.Kind == transcript.KindToolInvocation {
+				break
+			}
 			if !isTranscriptItemFinalizedForMainBuffer(*block.Item, bashStates, subagentInfos) {
 				break
 			}
