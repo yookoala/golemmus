@@ -242,6 +242,56 @@ func (g *GlobalState) visibleBackgroundBashJobs() []*BashJobViewState {
 	return jobs
 }
 
+func (g *GlobalState) subagentWidgetInfos() map[string]component.SubagentWidgetInfo {
+	if len(g.Subagents) == 0 {
+		return nil
+	}
+	out := make(map[string]component.SubagentWidgetInfo, len(g.Subagents))
+	for _, tab := range g.Subagents {
+		if tab == nil || tab.ID == "" {
+			continue
+		}
+		info := component.SubagentWidgetInfo{
+			SubagentID: tab.ID,
+			Status:     string(tab.Status),
+		}
+		if tab.Setup != nil {
+			info.Setup = &transcript.SubagentSetupInfo{
+				SessionID:          tab.Setup.SessionID,
+				ProfileName:        tab.Setup.ProfileName,
+				ProfileDescription: tab.Setup.ProfileDescription,
+				TaskDescription:    tab.Setup.TaskDescription,
+				Prompt:             tab.Setup.Prompt,
+				ProviderKey:        tab.Setup.ProviderKey,
+				ProviderName:       tab.Setup.ProviderName,
+				ModelID:            tab.Setup.ModelID,
+				ContextSize:        tab.Setup.ContextSize,
+				AllowedTools:       append([]string(nil), tab.Setup.AllowedTools...),
+				Permissions:        append([]string(nil), tab.Setup.Permissions...),
+				Background:         tab.Setup.Background,
+				ExecutorID:         tab.Setup.ExecutorID,
+			}
+			if info.Setup.SessionID == "" {
+				info.Setup.SessionID = tab.ID
+			}
+		}
+		if tab.Conversation != nil && tab.Conversation.Transcript != nil {
+			items := tab.Conversation.Transcript.Snapshot().Items
+			for i := len(items) - 1; i >= 0; i-- {
+				if items[i].Kind == transcript.KindAssistantText && strings.TrimSpace(items[i].Text) != "" {
+					info.FinalMessage = items[i].Text
+					break
+				}
+			}
+		}
+		if info.FinalMessage == "" && tab.Error != "" {
+			info.FinalMessage = tab.Error
+		}
+		out[tab.ID] = info
+	}
+	return out
+}
+
 func (g *GlobalState) bashLiveDataMap(canTerminate bool) map[string]component.BashModalData {
 	if len(g.BashJobs) == 0 {
 		return nil

@@ -1,6 +1,8 @@
 package component
 
 import (
+	"strings"
+
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
@@ -58,6 +60,7 @@ type OutputBoxCompModel struct {
 	CanTerminateBash   bool
 	InlineBash         map[string]*InlineBashState
 	InlineTables       map[string]*InlineTableState
+	SubagentInfos      map[string]SubagentWidgetInfo
 	renderCache        transcriptRenderCache
 	toolSpinner        spinner.Model
 }
@@ -123,6 +126,13 @@ func (m *OutputBoxCompModel) SetBashStates(states map[string]BashWidgetStatus) {
 func (m *OutputBoxCompModel) SetBashLiveData(data map[string]BashModalData, canTerminate bool) {
 	m.BashLiveData = data
 	m.CanTerminateBash = canTerminate
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// SetSubagentInfos updates the live subagent state map (keyed by SubagentID)
+// used by expanded spawn_subagent tool widgets.
+func (m *OutputBoxCompModel) SetSubagentInfos(infos map[string]SubagentWidgetInfo) {
+	m.SubagentInfos = infos
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
@@ -373,6 +383,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		liveBashData:         m.BashLiveData,
 		inlineBash:           m.InlineBash,
 		inlineTables:         m.InlineTables,
+		subagentInfos:        m.SubagentInfos,
 		canTerminateBash:     m.CanTerminateBash,
 		focusedRow:           m.FocusedRow,
 		showFocus:            m.showFocusLine(),
@@ -766,11 +777,28 @@ func (m *OutputBoxCompModel) handleSelectedWidgetKey(key tea.KeyMsg) (bool, tea.
 			return true, nil
 		}
 	}
+	// Check if focused row is an [Open Subagent] button on a selected spawn_subagent widget.
+	if m.SelectedItemID != "" && key.Type == tea.KeyEnter {
+		for _, h := range m.HitRegions {
+			if h.Row == m.FocusedRow && h.ItemID == m.SelectedItemID && strings.HasPrefix(h.Action, "open_subagent:") {
+				return true, m.HandleInlineAction(h.ItemID, h.Action)
+			}
+		}
+	}
 	return false, nil
 }
 
 // HandleInlineAction dispatches a clickable inline widget control action.
 func (m *OutputBoxCompModel) HandleInlineAction(itemID, action string) tea.Cmd {
+	if strings.HasPrefix(action, "open_subagent:") {
+		subagentID := strings.TrimPrefix(action, "open_subagent:")
+		if subagentID != "" {
+			return func() tea.Msg {
+				return OpenSubagentFocusMsg{SubagentID: subagentID}
+			}
+		}
+		return nil
+	}
 	if _, _, isTable := ParseTableSubwidgetID(itemID); isTable {
 		st := m.ensureInlineTableState(itemID)
 		switch action {
@@ -912,6 +940,14 @@ func (m *OutputBoxCompModel) SelectedWidgetHints() []ActionHint {
 		}
 		hints = append(hints, ActionHint{Key: "Esc", Label: "Deselect", Action: "deselect"})
 		return hints
+	}
+	if item, ok := m.findItem(m.SelectedItemID); ok && item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" {
+		if sid := parseSpawnSubagentID(item); sid != "" {
+			return []ActionHint{
+				{Key: "Enter", Label: "Open Subagent", Action: "open_subagent:" + sid},
+				{Key: "Esc", Label: "Deselect", Action: "deselect"},
+			}
+		}
 	}
 	return []ActionHint{
 		{Key: "/", Label: "Collapse", Action: "toggle_expand"},

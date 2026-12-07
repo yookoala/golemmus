@@ -774,6 +774,7 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(80, 24)
 	model.Conversation.EnsureSubagentSetup(&agent.SubagentSetup{
+		SessionID:          "sub-sess-99",
 		ProfileName:        "researcher",
 		ProfileDescription: "Read-only codebase explorer",
 		TaskDescription:    "Analyze subagent flow",
@@ -791,6 +792,8 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 	expanded := ansi.Strip(model.Content)
 	for _, want := range []string{
 		"● Subagent Setup",
+		"Session ID",
+		"sub-sess-99",
 		"researcher",
 		"Analyze subagent flow",
 		"gpt-5",
@@ -805,6 +808,10 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 			t.Fatalf("expanded setup missing %q:\n%s", want, expanded)
 		}
 	}
+	// Must have an empty line keeping the leading vertical bar after title.
+	if !strings.Contains(expanded, "● Subagent Setup\n  \n") {
+		t.Fatalf("expanded setup missing blank bar line after title:\n%q", expanded)
+	}
 
 	// Focus the setup block and collapse with Enter.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
@@ -813,17 +820,17 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	collapsed := ansi.Strip(model.Content)
-	if !strings.Contains(collapsed, "● Subagent Setup · researcher · gpt-5 (OpenAI) · 3 tools") {
+	if !strings.Contains(collapsed, "● Subagent Find all subagent RPC handlers") {
 		t.Fatalf("collapsed setup header mismatch:\n%s", collapsed)
 	}
-	if strings.Contains(collapsed, "Find all subagent RPC handlers") {
-		t.Fatalf("collapsed setup should hide prompt:\n%s", collapsed)
+	if strings.Contains(collapsed, "128k ctx") {
+		t.Fatalf("collapsed setup should hide detail table:\n%s", collapsed)
 	}
 
 	// Toggle back open with '/'.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	reexpanded := ansi.Strip(model.Content)
-	if !strings.Contains(reexpanded, "● Subagent Setup") || !strings.Contains(reexpanded, "Find all subagent RPC handlers") {
+	if !strings.Contains(reexpanded, "● Subagent Setup") || !strings.Contains(reexpanded, "sub-sess-99") {
 		t.Fatalf("'/' did not re-expand setup block:\n%s", reexpanded)
 	}
 }

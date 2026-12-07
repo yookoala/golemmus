@@ -16,7 +16,7 @@ const (
 	widgetColorPrompt        = "#5EEAD4"
 	widgetColorThinking      = "#94A3B8"
 	widgetColorTool          = "#60A5FA"
-	widgetColorSubagentSetup = "#A78BFA"
+	widgetColorSubagentSetup = "#E2E8F0"
 	widgetColorNotice        = "#64748B"
 	widgetColorAssistant     = "#5EEAD4"
 	widgetColorRewindTarget  = "#F59E0B"
@@ -100,6 +100,7 @@ type transcriptRenderCacheKey struct {
 	streamingSpinner    bool
 	inlineBashKey       string
 	inlineTableKey      string
+	subagentInfoKey     string
 }
 
 type transcriptRenderCacheEntry struct {
@@ -128,6 +129,7 @@ type transcriptRenderOptions struct {
 	liveBashData         map[string]BashModalData
 	inlineBash           map[string]*InlineBashState
 	inlineTables         map[string]*InlineTableState
+	subagentInfos        map[string]SubagentWidgetInfo
 	canTerminateBash     bool
 	now                  time.Time
 	focusedRow           int
@@ -264,6 +266,13 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" && expanded {
 			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
 		}
+		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" && expanded {
+			if sid := parseSpawnSubagentID(item); sid != "" && opts.subagentInfos != nil {
+				if info, ok := opts.subagentInfos[sid]; ok {
+					key.subagentInfoKey = subagentInfoCacheFragment(&info)
+				}
+			}
+		}
 		if item.Kind == transcript.KindAssistantText || item.Kind == transcript.KindReasoning {
 			key.inlineTableKey = inlineTableCacheFragment(itemID, opts.inlineTables)
 		}
@@ -306,7 +315,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					}
 				} else if item.Kind == transcript.KindAssistantText {
 					if collapsed {
-						lines = []string{truncateSingleLine(firstNonEmptyLine(text), wrapWidth)}
+						lines = []string{renderCollapsedAssistantText(item, text, runner, now, wrapWidth)}
 						isExpanded = false
 					} else {
 						wrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, lipgloss.NewStyle(), false, itemID, selectedTableIndex, opts.inlineTables, true)
@@ -314,12 +323,12 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						tableSpans = spans
 						itemHits = hits
 						isExpanded = true
-					}
-					if streamingSpinner {
-						st, sw := normalizedSpinnerText(runner)
-						if width >= sw+2 {
-							useStreamSpin = true
-							spinnerText = st
+						if streamingSpinner {
+							st, sw := normalizedSpinnerText(runner)
+							if width >= sw+2 {
+								useStreamSpin = true
+								spinnerText = st
+							}
 						}
 					}
 				} else if item.Kind == transcript.KindReasoning {
@@ -351,6 +360,9 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					} else if item.Tool != nil && item.Tool.Name == "bash" {
 						lines, itemHits = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth, selected)
 						isExpanded = true
+					} else if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
+						lines, itemHits = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, wrapWidth, selected)
+						isExpanded = true
 					} else {
 						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 						lines = strings.Split(wrapped, "\n")
@@ -361,8 +373,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						lines = []string{truncateSingleLine(text, wrapWidth)}
 						isExpanded = false
 					} else {
-						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
-						lines = strings.Split(wrapped, "\n")
+						lines = renderExpandedSubagentSetupLines(item.SubagentSetup, wrapWidth)
 						isExpanded = true
 					}
 				} else if item.Kind == transcript.KindNotice {
@@ -671,6 +682,42 @@ func reasoningDuration(item transcript.Item, now time.Time) (time.Duration, bool
 	return d, true
 }
 
+func renderCollapsedAssistantText(item transcript.Item, rawText, runner string, now time.Time, wrapWidth int) string {
+	streaming := item.State == transcript.StateStreaming
+	var parts []string
+	if d, ok := reasoningDuration(item, now); ok {
+		parts = append(parts, formatReasoningDuration(d))
+	}
+	if tokens := estimateReasoningTokens(rawText); tokens > 0 {
+		parts = append(parts, formatCompactTokenEstimate(tokens))
+	}
+	meta := ""
+	if len(parts) > 0 {
+		meta = " (" + strings.Join(parts, ", ") + ")"
+	}
+	preview := strings.Join(strings.Fields(rawText), " ")
+	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
+	metaStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+
+	var prefix string
+	if streaming {
+		prefix = renderSpinnerPrefix(runner) + " "
+	}
+	label := "Say"
+	if !ascii {
+		label = titleStyle.Render(label)
+		if meta != "" {
+			meta = metaStyle.Render(meta)
+		}
+	}
+	head := prefix + label + meta + ": "
+	if preview == "" {
+		return truncateSingleLine(strings.TrimSuffix(head, ": "), wrapWidth)
+	}
+	return truncateSingleLine(head+preview, wrapWidth)
+}
+
 func renderReasoningTitle(item transcript.Item, rawText, runner string, now time.Time) string {
 	active := isReasoningStreaming(item)
 	label := "Thought"
@@ -826,6 +873,14 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool,
 			key.reasoningElapsedSec = int(d / time.Second)
 		}
 	}
+	if item.Kind == transcript.KindAssistantText && collapsed {
+		if item.State == transcript.StateStreaming {
+			key.runner = runner
+		}
+		if d, ok := reasoningDuration(item, now); ok {
+			key.reasoningElapsedSec = int(d / time.Second)
+		}
+	}
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
 		key.provider = item.Provider
@@ -962,7 +1017,8 @@ func subagentSetupCacheKey(info *transcript.SubagentSetupInfo) string {
 	if info == nil {
 		return ""
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%t\x00%s",
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%t\x00%s",
+		info.SessionID,
 		info.ProfileName,
 		info.ProfileDescription,
 		info.TaskDescription,
@@ -998,104 +1054,24 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 	if info == nil {
 		return ""
 	}
-	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#A78BFA"))
-	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+	headerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#E2E8F0"))
 	valueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	indicator := renderStatusCircle(statusColorNeutral)
 
-	name := strings.TrimSpace(safeTranscriptText(info.ProfileName))
-	if name == "" {
-		name = "subagent"
-	}
-	provider := strings.TrimSpace(safeTranscriptText(info.ProviderName))
-	if provider == "" {
-		provider = strings.TrimSpace(safeTranscriptText(info.ProviderKey))
-	}
-	modelID := strings.TrimSpace(safeTranscriptText(info.ModelID))
-
 	if collapsed {
-		parts := []string{"Subagent Setup", name}
-		if modelID != "" {
-			if provider != "" {
-				parts = append(parts, fmt.Sprintf("%s (%s)", modelID, provider))
-			} else {
-				parts = append(parts, modelID)
-			}
-		} else if provider != "" {
-			parts = append(parts, provider)
+		preview := strings.Join(strings.Fields(safeTranscriptText(info.Prompt)), " ")
+		if preview == "" {
+			preview = strings.TrimSpace(safeTranscriptText(info.TaskDescription))
 		}
-		if len(info.AllowedTools) > 0 {
-			parts = append(parts, fmt.Sprintf("%d tools", len(info.AllowedTools)))
+		if preview == "" {
+			preview = strings.TrimSpace(safeTranscriptText(info.ProfileName))
 		}
-		return indicator + " " + headerStyle.Render(strings.Join(parts, " · "))
-	}
-
-	lines := []string{indicator + " " + headerStyle.Render("Subagent Setup")}
-
-	profileDesc := strings.TrimSpace(safeTranscriptText(info.ProfileDescription))
-	if profileDesc != "" {
-		lines = append(lines, labelStyle.Render("Profile: ")+valueStyle.Render(name+" — "+profileDesc))
-	} else {
-		lines = append(lines, labelStyle.Render("Profile: ")+valueStyle.Render(name))
-	}
-	if taskDesc := strings.TrimSpace(safeTranscriptText(info.TaskDescription)); taskDesc != "" {
-		lines = append(lines, labelStyle.Render("Task: ")+valueStyle.Render(taskDesc))
-	}
-
-	var modelParts []string
-	if modelID != "" {
-		modelParts = append(modelParts, modelID)
-	}
-	if provider != "" {
-		modelParts = append(modelParts, provider)
-	}
-	if ctxLabel := formatContextSize(info.ContextSize); ctxLabel != "" {
-		modelParts = append(modelParts, ctxLabel+" ctx")
-	}
-	if len(modelParts) > 0 {
-		lines = append(lines, labelStyle.Render("Model: ")+valueStyle.Render(strings.Join(modelParts, " · ")))
-	}
-
-	mode := "foreground"
-	if info.Background {
-		mode = "background"
-	}
-	modeValue := mode
-	if execID := strings.TrimSpace(safeTranscriptText(info.ExecutorID)); execID != "" {
-		modeValue += " · Executor: " + execID
-	}
-	lines = append(lines, labelStyle.Render("Mode: ")+valueStyle.Render(modeValue))
-
-	if len(info.AllowedTools) > 0 {
-		tools := make([]string, 0, len(info.AllowedTools))
-		for _, t := range info.AllowedTools {
-			if cleaned := strings.TrimSpace(safeTranscriptText(t)); cleaned != "" {
-				tools = append(tools, cleaned)
-			}
+		if preview == "" {
+			return indicator + " " + headerStyle.Render("Subagent")
 		}
-		if len(tools) > 0 {
-			lines = append(lines, labelStyle.Render(fmt.Sprintf("Tools (%d): ", len(tools)))+valueStyle.Render(strings.Join(tools, ", ")))
-		}
+		return indicator + " " + headerStyle.Render("Subagent") + " " + valueStyle.Render(preview)
 	}
-
-	if len(info.Permissions) > 0 {
-		perms := make([]string, 0, len(info.Permissions))
-		for _, p := range info.Permissions {
-			if cleaned := strings.TrimSpace(safeTranscriptText(p)); cleaned != "" {
-				perms = append(perms, cleaned)
-			}
-		}
-		if len(perms) > 0 {
-			lines = append(lines, labelStyle.Render("Permissions: ")+valueStyle.Render(strings.Join(perms, ", ")))
-		}
-	}
-
-	if prompt := strings.TrimSpace(safeTranscriptText(info.Prompt)); prompt != "" {
-		lines = append(lines, labelStyle.Render("Prompt:"))
-		lines = append(lines, valueStyle.Render(prompt))
-	}
-
-	return strings.Join(lines, "\n")
+	return strings.Join(renderExpandedSubagentSetupLines(info, 80), "\n")
 }
 
 func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus) string {

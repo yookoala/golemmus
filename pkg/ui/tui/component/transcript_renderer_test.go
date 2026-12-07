@@ -1848,3 +1848,104 @@ func TestRenderTranscriptStandardizedBarsCirclesGapsAndLineFocus(t *testing.T) {
 		t.Fatalf("focused assistant line 1 lacks teal ▌: %q", fLines[a1Span.Start+1])
 	}
 }
+
+func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(3 * time.Second)
+
+	// 1. Collapsed KindAssistantText shows "Say (<duration>, <compact tokens>): <truncated text>…"
+	snap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-1", State: transcript.StateSucceeded}},
+		Generations: []transcript.Generation{{ID: "gen-1", TurnID: "turn-1", State: transcript.StateSucceeded}},
+		Items: []transcript.Item{
+			{
+				ID: "say-1", TurnID: "turn-1", GenerationID: "gen-1",
+				Kind: transcript.KindAssistantText, State: transcript.StateSucceeded,
+				Text: "Here is the detailed analysis of all modules across the codebase with extra words",
+				StartedAt: &t0, FinishedAt: &t1,
+			},
+			{
+				ID: "say-legacy", TurnID: "turn-1", GenerationID: "gen-1",
+				Kind: transcript.KindAssistantText, State: transcript.StateSucceeded,
+				Text: "Legacy response without timestamps",
+			},
+			{
+				ID: "setup-1", TurnID: "turn-1",
+				Kind: transcript.KindSubagentSetup, State: transcript.StateSucceeded,
+				SubagentSetup: &transcript.SubagentSetupInfo{
+					SessionID:   "sub-99",
+					ProfileName: "researcher",
+					Prompt:      "Inspect all HTTP handlers and summarize auth boundaries",
+					ModelID:     "gpt-5",
+				},
+			},
+			{
+				ID: "spawn-1", TurnID: "turn-1", GenerationID: "gen-1",
+				Kind: transcript.KindToolInvocation, State: transcript.StateSucceeded,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "call-spawn-1",
+					Name:      "spawn_subagent",
+					Intent:    "Spawn researcher subagent",
+					Arguments: `{"agent":"researcher","description":"Audit auth","prompt":"Inspect auth"}`,
+					Result:    `{"subagent_id":"sub-99","status":"succeeded","output":"All auth checks passed cleanly across every handler in pkg/hub and pkg/api."}`,
+				},
+			},
+		},
+	}
+
+	rendered, err := renderTranscriptWithOptions(snap, 48, "spawn-1", map[string]bool{"spawn-1": true}, map[string]bool{"say-1": true, "say-legacy": true, "setup-1": true}, nil, transcriptRenderOptions{
+		runner: "⠋",
+		now:    t1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(rendered.Content, "\n")
+
+	// Collapsed assistant text say-1: 1 line, Say (3s, ~21 tokens): ...…
+	say1Span := rendered.ItemRows["say-1"]
+	if say1Span.End-say1Span.Start != 1 {
+		t.Fatalf("collapsed assistant text must be 1 line, got %+v", say1Span)
+	}
+	say1Line := ansi.Strip(lines[say1Span.Start])
+	if !strings.Contains(say1Line, "Say (3s, ~") || !strings.HasSuffix(say1Line, "…") {
+		t.Fatalf("collapsed assistant text mismatch: %q", say1Line)
+	}
+
+	// Legacy collapsed assistant text omits duration cleanly.
+	sayLegacyLine := ansi.Strip(lines[rendered.ItemRows["say-legacy"].Start])
+	if !strings.Contains(sayLegacyLine, "Say (~") || strings.Contains(sayLegacyLine, "0s") {
+		t.Fatalf("legacy collapsed assistant text mismatch: %q", sayLegacyLine)
+	}
+
+	// Collapsed subagent setup: #E2E8F0 bar + "● Subagent <truncated prompt>…"
+	setupRow := lines[rendered.ItemRows["setup-1"].Start]
+	wantSetupEdge := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0")).Render("▎") + " "
+	if !strings.HasPrefix(setupRow, wantSetupEdge) {
+		t.Fatalf("collapsed subagent setup lacks #E2E8F0 edge: %q", setupRow)
+	}
+	if stripped := ansi.Strip(setupRow); !strings.Contains(stripped, "● Subagent Inspect all HTTP") || !strings.HasSuffix(stripped, "…") {
+		t.Fatalf("collapsed subagent setup mismatch: %q", stripped)
+	}
+
+	// Expanded spawn_subagent: title + empty bar line + table with Session ID & truncated Result + [Open Subagent] button hit region.
+	spawnSpan := rendered.ItemRows["spawn-1"]
+	spawnBlock := ansi.Strip(strings.Join(lines[spawnSpan.Start:spawnSpan.End], "\n"))
+	for _, want := range []string{"Spawn researcher subagent", "▎ \n", "Session ID", "sub-99", "Result", "…", "[Open Subagent]"} {
+		if !strings.Contains(spawnBlock, want) {
+			t.Fatalf("expanded spawn_subagent missing %q:\n%s", want, spawnBlock)
+		}
+	}
+	foundOpenHit := false
+	for _, h := range rendered.HitRegions {
+		if h.ItemID == "spawn-1" && h.Action == "open_subagent:sub-99" {
+			foundOpenHit = true
+			break
+		}
+	}
+	if !foundOpenHit {
+		t.Fatalf("missing open_subagent:sub-99 hit region: %+v", rendered.HitRegions)
+	}
+}
