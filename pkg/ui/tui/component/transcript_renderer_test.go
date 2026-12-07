@@ -739,8 +739,8 @@ func TestRenderTranscriptDecoratesWrappedUserRowsAndKeepsSelection(t *testing.T)
 	if selected.Content == "" {
 		t.Fatal("selected user block disappeared")
 	}
-	if selected.Content != rendered.Content {
-		t.Fatalf("selection changed the user block, but its edge is already selected:\nrendered: %q\nselected: %q", rendered.Content, selected.Content)
+	if !strings.Contains(ansi.Strip(selected.Content), "▌") || strings.Contains(ansi.Strip(selected.Content), "▎") {
+		t.Fatalf("selected user block should upgrade left rail from ▎ to ▌:\nselected: %q", ansi.Strip(selected.Content))
 	}
 }
 
@@ -1977,7 +1977,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	// Expanded spawn_subagent: title + [Open Session] button bar + empty bar line + label-content sections with collapsible PROMPT & RESULT.
 	spawnSpan := rendered.ItemRows["spawn-1"]
 	spawnBlock := ansi.Strip(strings.Join(lines[spawnSpan.Start:spawnSpan.End], "\n"))
-	for _, want := range []string{"Spawn researcher subagent", "[Open Session]", "▎ \n", "SESSION ID", "sub-99", "PROMPT  Inspect auth", "RESULT  All auth checks", "…"} {
+	for _, want := range []string{"Spawn researcher subagent", "[Open Session]", "▌ \n", "SESSION ID", "sub-99", "PROMPT  Inspect auth", "RESULT  All auth checks", "…"} {
 		if !strings.Contains(spawnBlock, want) {
 			t.Fatalf("expanded spawn_subagent missing %q:\n%s", want, spawnBlock)
 		}
@@ -2074,5 +2074,260 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	}
 	if !foundRunningHit {
 		t.Fatalf("missing open_subagent:sub-live-42 hit region for running spawn_subagent: %+v", runningRendered.HitRegions)
+	}
+}
+
+func TestSelectedWidgetGutterRail(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	now := time.Date(2026, 12, 7, 12, 0, 10, 0, time.UTC)
+	started := now.Add(-2 * time.Second)
+	finished := now
+
+	snap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-1", State: transcript.StateSucceeded}},
+		Generations: []transcript.Generation{{ID: "gen-1", TurnID: "turn-1", State: transcript.StateSucceeded}},
+		Items: []transcript.Item{
+			{
+				ID:     "user-1",
+				TurnID: "turn-1",
+				Kind:   transcript.KindUserMessage,
+				State:  transcript.StateSucceeded,
+				Text:   "First line of user prompt\nSecond line of user prompt",
+			},
+			{
+				ID:           "reason-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindReasoning,
+				State:        transcript.StateSucceeded,
+				Text:         "Thinking line one\nThinking line two",
+				StartedAt:    &started,
+				FinishedAt:   &finished,
+			},
+			{
+				ID:           "text-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindAssistantText,
+				State:        transcript.StateSucceeded,
+				Text:         "Intro line\n\n| ColA | ColB |\n|---|---|\n| 1 | 2 |\n\nOutro line",
+				StartedAt:    &started,
+				FinishedAt:   &finished,
+			},
+			{
+				ID:     "setup-1",
+				TurnID: "turn-1",
+				Kind:   transcript.KindSubagentSetup,
+				State:  transcript.StateSucceeded,
+				SubagentSetup: &transcript.SubagentSetupInfo{
+					SessionID:   "sub-1",
+					ProfileName: "researcher",
+					Prompt:      "Detailed prompt line one\nDetailed prompt line two",
+				},
+			},
+			{
+				ID:           "tool-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindToolInvocation,
+				State:        transcript.StateSucceeded,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "c1",
+					Name:      "read_file",
+					Arguments: `{"path":"a.go"}`,
+					Result:    "alpha\nbeta",
+				},
+			},
+			{
+				ID:           "tool-2",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindToolInvocation,
+				State:        transcript.StateSucceeded,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "c2",
+					Name:      "read_file",
+					Arguments: `{"path":"b.go"}`,
+					Result:    "gamma\ndelta",
+				},
+			},
+		},
+	}
+
+	promptSubID := SubfieldSubwidgetID("setup-1", "prompt")
+	tableSubID := TableSubwidgetID("text-1", 0)
+	groupID := toolGroupID("tool-1")
+	expanded := map[string]bool{
+		promptSubID: true,
+		groupID:     true,
+		"tool-1":    true,
+		"tool-2":    true,
+	}
+
+	// Baseline render (unselected, unfocused) to inspect row spans.
+	base, err := renderTranscriptWithOptions(snap, 64, "", expanded, nil, nil, transcriptRenderOptions{now: now, groupTools: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseLines := strings.Split(ansi.Strip(base.Content), "\n")
+
+	// 1. Standalone KindReasoning: unselected unfocused (▎), unselected focused (▌), selected non-cursor (▌), selected cursor (█).
+	rSpan := base.ItemRows["reason-1"]
+	if !strings.HasPrefix(baseLines[rSpan.Start], "▎ ") {
+		t.Fatalf("unselected unfocused reasoning row = %q, want ▎ prefix", baseLines[rSpan.Start])
+	}
+	rFocusOnly, err := renderTranscriptWithOptions(snap, 64, "", expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: rSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rfLines := strings.Split(ansi.Strip(rFocusOnly.Content), "\n")
+	if !strings.HasPrefix(rfLines[rSpan.Start], "▌ ") || !strings.HasPrefix(rfLines[rSpan.Start+1], "▎ ") {
+		t.Fatalf("unselected focused reasoning rows = %q / %q, want ▌ then ▎", rfLines[rSpan.Start], rfLines[rSpan.Start+1])
+	}
+	rSelected, err := renderTranscriptWithOptions(snap, 64, "reason-1", expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: rSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsLines := strings.Split(ansi.Strip(rSelected.Content), "\n")
+	if !strings.HasPrefix(rsLines[rSpan.Start], "█ ") {
+		t.Fatalf("selected cursor reasoning row = %q, want █ prefix", rsLines[rSpan.Start])
+	}
+	for row := rSpan.Start + 1; row < rSpan.End; row++ {
+		if !strings.HasPrefix(rsLines[row], "▌ ") {
+			t.Fatalf("selected non-cursor reasoning row %d = %q, want ▌ prefix", row, rsLines[row])
+		}
+	}
+
+	// 2. Expanded KindAssistantText: blank unfocused, ▌ selected rail, █ focused cursor inside selected.
+	aSpan := base.ItemRows["text-1"]
+	if !strings.HasPrefix(baseLines[aSpan.Start], "  ") {
+		t.Fatalf("unselected unfocused assistant row = %q, want blank gutter", baseLines[aSpan.Start])
+	}
+	aSelected, err := renderTranscriptWithOptions(snap, 64, "text-1", expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: aSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asLines := strings.Split(ansi.Strip(aSelected.Content), "\n")
+	if !strings.HasPrefix(asLines[aSpan.Start], "█ ") {
+		t.Fatalf("selected cursor assistant row = %q, want █ prefix", asLines[aSpan.Start])
+	}
+	if !strings.HasPrefix(asLines[aSpan.End-1], "▌ ") {
+		t.Fatalf("selected non-cursor assistant row = %q, want ▌ prefix", asLines[aSpan.End-1])
+	}
+
+	// 2b. Inline Markdown Table selected inside expanded KindAssistantText: only table rows get ▌/█.
+	tSpan := base.ItemRows[tableSubID]
+	tSelected, err := renderTranscriptWithOptions(snap, 64, tableSubID, expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: tSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsLines := strings.Split(ansi.Strip(tSelected.Content), "\n")
+	tsTableSpan := tSelected.ItemRows[tableSubID]
+	tsTextSpan := tSelected.ItemRows["text-1"]
+	if !strings.HasPrefix(tsLines[tsTextSpan.Start], "  ") {
+		t.Fatalf("non-table assistant row while table selected = %q, want blank gutter", tsLines[tsTextSpan.Start])
+	}
+	if !strings.HasPrefix(tsLines[tsTableSpan.Start], "█ ") {
+		t.Fatalf("selected table cursor row = %q, want █ prefix", tsLines[tsTableSpan.Start])
+	}
+	if !strings.HasPrefix(tsLines[tsTableSpan.Start+1], "▌ ") {
+		t.Fatalf("selected table non-cursor row = %q, want ▌ prefix", tsLines[tsTableSpan.Start+1])
+	}
+
+	// 3. KindUserMessage: ▎ unfocused, ▌ selected non-cursor, █ selected cursor.
+	uSpan := base.ItemRows["user-1"]
+	if !strings.HasPrefix(baseLines[uSpan.Start], "▎") {
+		t.Fatalf("unselected unfocused user row = %q, want ▎ prefix", baseLines[uSpan.Start])
+	}
+	uSelected, err := renderTranscriptWithOptions(snap, 64, "user-1", expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: uSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usLines := strings.Split(ansi.Strip(uSelected.Content), "\n")
+	if !strings.HasPrefix(usLines[uSpan.Start], "█") {
+		t.Fatalf("selected cursor user row = %q, want █ prefix", usLines[uSpan.Start])
+	}
+	for row := uSpan.Start + 1; row < uSpan.End; row++ {
+		if !strings.HasPrefix(usLines[row], "▌") {
+			t.Fatalf("selected non-cursor user row %d = %q, want ▌ prefix", row, usLines[row])
+		}
+	}
+
+	// 4. Nested selection: tool group child & collapsible subfield highlight only their own rows.
+	t2Span := base.ItemRows["tool-2"]
+	gSpan := base.ItemRows[groupID]
+	t1Span := base.ItemRows["tool-1"]
+	childSelected, err := renderTranscriptWithOptions(snap, 64, "tool-2", expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		groupTools: true,
+		showFocus:  true,
+		focusedRow: t2Span.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	csLines := strings.Split(ansi.Strip(childSelected.Content), "\n")
+	if !strings.HasPrefix(csLines[gSpan.Start], "▎ ") || !strings.HasPrefix(csLines[t1Span.Start], "▎ ") {
+		t.Fatalf("unselected group header/sibling should stay ▎, got %q / %q", csLines[gSpan.Start], csLines[t1Span.Start])
+	}
+	if !strings.HasPrefix(csLines[t2Span.Start], "█ ") || !strings.HasPrefix(csLines[t2Span.Start+1], "▌ ") {
+		t.Fatalf("selected child tool rows = %q / %q, want █ then ▌", csLines[t2Span.Start], csLines[t2Span.Start+1])
+	}
+
+	pSpan := base.ItemRows[promptSubID]
+	sSpan := base.ItemRows["setup-1"]
+	subSelected, err := renderTranscriptWithOptions(snap, 64, promptSubID, expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		groupTools: true,
+		showFocus:  true,
+		focusedRow: pSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssLines := strings.Split(ansi.Strip(subSelected.Content), "\n")
+	if !strings.HasPrefix(ssLines[sSpan.Start], "▎ ") {
+		t.Fatalf("parent setup row outside selected subfield = %q, want ▎ prefix", ssLines[sSpan.Start])
+	}
+	if !strings.HasPrefix(ssLines[pSpan.Start], "█ ") || !strings.HasPrefix(ssLines[pSpan.Start+1], "▌ ") {
+		t.Fatalf("selected PROMPT subfield rows = %q / %q, want █ then ▌", ssLines[pSpan.Start], ssLines[pSpan.Start+1])
+	}
+
+	// 5. ASCII profile renders no Unicode block glyphs.
+	lipgloss.SetColorProfile(termenv.Ascii)
+	asciiRendered, err := renderTranscriptWithOptions(snap, 64, "reason-1", expanded, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: rSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(asciiRendered.Content, "▎▌█") {
+		t.Fatalf("ASCII render should not contain Unicode block rail glyphs:\n%s", asciiRendered.Content)
 	}
 }
