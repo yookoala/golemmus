@@ -1431,14 +1431,14 @@ func TestFocusModeNavigationHistoryStack(t *testing.T) {
 
 func TestFocusModeLineFirstNavStackSingleButtonBarAndReleaseClick(t *testing.T) {
 	m := NewBasicStateModel()
-	updated, _ := m.Update(tea.WindowSizeMsg{Width: 70, Height: 24})
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 130, Height: 24})
 	m = updated.(BasicStateModel)
 
 	m.OutputBox.AppendUserMessage("primary", "gpt-5", "openai")
 	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
 	_ = m.OutputBox.AppendEvent(&agent.Event{
 		TurnID: "t1", GenerationID: "g1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText,
-		Content: "| ColumnAlphaVeryLong | ColumnBetaVeryLong | ColumnGammaVeryLong | ColumnDeltaVeryLong |\n|---|---|---|---|\n| val-1 | val-2 | val-3 | val-4 |\n",
+		Content: "| ColumnAlphaVeryLongHeaderName | ColumnBetaVeryLongHeaderName | ColumnGammaVeryLongHeaderName | ColumnDeltaVeryLongHeaderName | ColumnEpsilonVeryLongHeaderName |\n|---|---|---|---|---|\n| val-1 | val-2 | val-3 | val-4 | val-5 |\n",
 	})
 	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateSucceeded})
 
@@ -1535,15 +1535,38 @@ func TestFocusModeLineFirstNavStackSingleButtonBarAndReleaseClick(t *testing.T) 
 		t.Fatalf("Left on single-button action bar switched subagent tab to %q", fs.ActiveTabID)
 	}
 
+	// Clicking [←/→] Switch on the bottom bar while focused on the action bar row MUST still switch to sub-2!
+	subBar := ansi.Strip(fs.statusBar())
+	switchIdx := strings.Index(subBar, "[←/→] Switch")
+	if switchIdx < 0 {
+		t.Fatalf("missing [←/→] Switch in subagent Focus Mode bar: %q", subBar)
+	}
+	updated, _ = fs.Update(tea.MouseMsg{X: ansi.StringWidth(subBar[:switchIdx]) + 1, Y: fs.contentHeight(), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-2" {
+		t.Fatalf("clicking [←/→] Switch on bottom bar while on action bar row did not switch to sub-2, got %q", fs.ActiveTabID)
+	}
+
 	// 3. Single Esc unwinds navStack back to Primary Focus Mode in one press (no double-Esc)!
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	fs, ok := updated.(FullScreenOutputStateModel)
 	if !ok || fs.ActiveTabID != "" {
 		t.Fatalf("single Esc did not pop navStack back to Primary Focus Mode: (%T, active=%q)", updated, fs.ActiveTabID)
 	}
-	// Next single Esc exits Focus Mode to BasicStateModel.
-	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if _, isBasic := updated.(BasicStateModel); !isBasic {
-		t.Fatalf("Esc in Primary Focus Mode did not exit to BasicStateModel, got %T", updated)
+
+	// 4. Exiting Primary Focus Mode via Ctrl+C while a table is captured clears CapturedItemID.
+	fs.OutputBox.FocusItem(tableID)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("expected table captured before Ctrl+C, got %q", fs.OutputBox.CapturedItemID)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	basicAfterCtrlC, isBasic := updated.(BasicStateModel)
+	if !isBasic {
+		t.Fatalf("Ctrl+C in Primary Focus Mode did not exit to BasicStateModel, got %T", updated)
+	}
+	if basicAfterCtrlC.OutputBox.CapturedItemID != "" {
+		t.Fatalf("Ctrl+C from Primary Focus Mode left stale CapturedItemID=%q", basicAfterCtrlC.OutputBox.CapturedItemID)
 	}
 }

@@ -132,10 +132,16 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 	if model.OutputBox.CapturedItemID != "" || model.Focus != FocusOutputBox {
 		t.Fatalf("expected Esc to release inline table capture and keep FocusOutputBox, got captured=%q focus=%v", model.OutputBox.CapturedItemID, model.Focus)
 	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	// Re-capture table and blur via Ctrl+O -> must clear CapturedItemID as well as returning to FocusInputBox.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox {
-		t.Fatalf("expected second Esc to return to FocusInputBox, got %v", model.Focus)
+	if model.OutputBox.CapturedItemID != wantTableID {
+		t.Fatalf("expected table re-captured before Ctrl+O, got %q", model.OutputBox.CapturedItemID)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusInputBox || model.OutputBox.CapturedItemID != "" {
+		t.Fatalf("expected Ctrl+O blur to return to FocusInputBox and clear capture, got focus=%v captured=%q", model.Focus, model.OutputBox.CapturedItemID)
 	}
 }
 

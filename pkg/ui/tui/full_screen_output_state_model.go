@@ -339,23 +339,9 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if tab := m.ActiveSubagentTab(); tab != nil {
 		switch key.String() {
 		case "left":
-			if m.cycleSubagentOnly(-1) {
-				m.OutputBox.ResetCapture()
-				m.OutputBox.FocusedRow = -1
-				m.bindActiveConversation()
-				m.OutputBox.FocusLastRow()
-				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
-			}
-			return m, nil
+			return m, m.switchSubagentTab(-1)
 		case "right":
-			if m.cycleSubagentOnly(1) {
-				m.OutputBox.ResetCapture()
-				m.OutputBox.FocusedRow = -1
-				m.bindActiveConversation()
-				m.OutputBox.FocusLastRow()
-				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
-			}
-			return m, nil
+			return m, m.switchSubagentTab(1)
 		case "x":
 			if isSubagentActive(tab.Status) && m.SessionRole != "viewer" {
 				now := time.Now()
@@ -651,7 +637,7 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 				case "subagent_dismiss":
 					return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 				case "subagent_next":
-					return m.Update(tea.KeyMsg{Type: tea.KeyRight})
+					return m, m.switchSubagentTab(1)
 				case "exit_focus":
 					return m.exitOrPopFocus()
 				default:
@@ -972,6 +958,17 @@ func (m FullScreenOutputStateModel) exitOrPopFocus() (tea.Model, tea.Cmd) {
 	return m.returnToBasic(nil), nil
 }
 
+func (m *FullScreenOutputStateModel) switchSubagentTab(delta int) tea.Cmd {
+	if !m.cycleSubagentOnly(delta) {
+		return nil
+	}
+	m.OutputBox.ResetCapture()
+	m.OutputBox.FocusedRow = -1
+	m.bindActiveConversation()
+	m.OutputBox.FocusLastRow()
+	return m.loadSubagentTranscriptCmd(m.ActiveTabID)
+}
+
 func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequest) BasicStateModel {
 	wasSubagent := m.rewindPreview == nil && m.ActiveSubagentTab() != nil
 	if wasSubagent {
@@ -990,8 +987,8 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 	model.OutputBox = m.OutputBox
 	model.OutputBox.ShowFocusIndicator = false
 	model.OutputBox.Hovered = false
+	model.OutputBox.ResetCapture()
 	if wasSubagent {
-		model.OutputBox.ResetCapture()
 		model.OutputBox.FocusedRow = -1
 	}
 	if conv := model.ActiveConversation(); conv != nil {

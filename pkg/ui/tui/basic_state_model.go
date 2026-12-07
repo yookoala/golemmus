@@ -1052,6 +1052,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.Focus == FocusOutputBox {
 				m.Focus = FocusInputBox
 				m.OutputBox.Focused = false
+				m.OutputBox.ResetCapture()
 				m.OutputBox.Refresh()
 				return m, m.InputBox.Focus()
 			}

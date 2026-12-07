@@ -1163,3 +1163,53 @@ func TestOutputBox_UnselectedActionBarInteraction(t *testing.T) {
 		t.Fatalf("expected clicking Follow while unselected to toggle AutoFollow")
 	}
 }
+
+func TestOutputBox_OutsideClickBelowCapturedTableAdjustsFocusedRow(t *testing.T) {
+	tr := transcript.New()
+	if err := tr.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTextRun("text-1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AppendText("text-1", "| ColumnAlphaLong | ColumnBetaLong | ColumnGammaLong | ColumnDeltaLong |\n|---|---|---|---|\n| val-1 | val-2 | val-3 | val-4 |\n\nLine after table"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.AddUserMessage("user-after", "turn-2", "follow-up prompt", "gpt-5", "openai"); err != nil {
+		t.Fatal(err)
+	}
+
+	conv := NewConversationModel()
+	conv.Transcript = tr
+	model := NewOutputBoxModelWithConversation(conv)
+	model.SetSize(45, 30)
+
+	tableID := TableSubwidgetID("text-1", 0)
+	model.FocusItem(tableID)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.CapturedItemID != tableID {
+		t.Fatalf("expected table %q captured, got %q", tableID, model.CapturedItemID)
+	}
+
+	// Click the title row of user-after BELOW the captured table while the 1-row pan control bar is visible.
+	capturedUserStart := model.ItemRows["user-after"].Start
+	model.Viewport.SetYOffset(0)
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 3, Y: capturedUserStart})
+
+	if model.CapturedItemID != "" {
+		t.Fatalf("expected outside click below table to release capture, got %q", model.CapturedItemID)
+	}
+	wantRow := model.ItemRows["user-after"].Start
+	if wantRow != capturedUserStart-1 {
+		t.Fatalf("expected user-after start to shift up by 1 after releasing table control bar: before=%d after=%d", capturedUserStart, wantRow)
+	}
+	if model.FocusedRow != wantRow {
+		t.Fatalf("FocusedRow = %d, want exact shifted row %d (owner=%q)", model.FocusedRow, wantRow, model.FocusedItemID())
+	}
+}

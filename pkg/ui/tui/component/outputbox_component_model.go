@@ -1021,14 +1021,25 @@ func (m *OutputBoxCompModel) ClickAt(x, row int) tea.Cmd {
 				return m.HandleInlineAction(h.ItemID, h.Action)
 			}
 		}
-		span, hasSpan := m.ItemRows[m.CapturedItemID]
-		if !hasSpan || row < span.Start || row >= span.End {
+		capturedID := m.CapturedItemID
+		prevSpan, hasSpan := m.ItemRows[capturedID]
+		if !hasSpan || row < prevSpan.Start || row >= prevSpan.End {
+			clickedNonGap := row >= 0 && row < len(m.RowOwners) && m.RowOwners[row] != ""
 			m.ResetCapture()
-			if row >= 0 && row < len(m.RowOwners) && m.RowOwners[row] != "" {
-				m.FocusedRow = row
-				m.clearBashConfirmIfOffRow()
-			}
 			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			if clickedNonGap {
+				targetRow := row
+				if hasSpan && row >= prevSpan.End {
+					if newSpan, ok := m.ItemRows[capturedID]; ok {
+						targetRow -= prevSpan.End - newSpan.End
+					}
+				}
+				if targetRow >= 0 && targetRow < len(m.RowOwners) && m.RowOwners[targetRow] != "" {
+					m.FocusedRow = targetRow
+					m.clearBashConfirmIfOffRow()
+					m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+				}
+			}
 			return nil
 		}
 		return nil
