@@ -709,7 +709,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.terminateBashFromModal(msg)
 	case component.OpenSubagentFocusMsg:
 		if m.SelectTab(msg.SubagentID) {
-			m.OutputBox.SelectedItemID = ""
+			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}
@@ -989,7 +989,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+n" && m.CycleTab(1) {
 			if m.ActiveSubagentTab() != nil {
-				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.ResetSelection()
 				m.OutputBox.FocusedRow = -1
 				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 			}
@@ -998,7 +998,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+b" && m.CycleTab(-1) {
 			if m.ActiveSubagentTab() != nil {
-				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.ResetSelection()
 				m.OutputBox.FocusedRow = -1
 				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 			}
@@ -1456,7 +1456,7 @@ func (m *BasicStateModel) activateCurrentTab() {
 		m.Focus = FocusOutputBox
 		m.InputBox.Blur()
 		m.OutputBox.Focused = true
-		m.OutputBox.SelectedItemID = ""
+		m.OutputBox.ResetSelection()
 		m.OutputBox.SelectLastWidget()
 	} else {
 		m.Focus = FocusInputBox
