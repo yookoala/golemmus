@@ -1338,3 +1338,117 @@ func TestDrawerOpenAndTabCycleHydrateResumedSubagentAndPreserveLiveItems(t *test
 		t.Fatalf("expected live-streamed text preserved, got %+v", liveSnap.Items)
 	}
 }
+
+func TestFocusModeNavigationHistoryStack(t *testing.T) {
+	setupModel := func() BasicStateModel {
+		m := NewBasicStateModel()
+		updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+		m = updated.(BasicStateModel)
+		m.OutputBox.AppendUserMessage("primary line 1\nprimary line 2", "gpt-5", "openai")
+		updated, _ = m.Update(subagentSeedMsg{
+			Subagents: []wire.SubagentSummary{
+				{ID: "sub-A", Description: "worker A", State: "succeeded", Setup: &agent.SubagentSetup{SessionID: "sub-A", ProfileName: "worker-a", Prompt: "Task A"}},
+				{ID: "sub-B", ParentID: "sub-A", Description: "worker B", State: "succeeded", Setup: &agent.SubagentSetup{SessionID: "sub-B", ProfileName: "worker-b", Prompt: "Task B"}},
+			},
+		})
+		return updated.(BasicStateModel)
+	}
+
+	// 1. Primary Focus Mode -> Subagent A -> Esc returns to Primary Focus Mode (restoring focusedRow) -> Esc exits to BasicStateModel.
+	m := setupModel()
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := updated.(FullScreenOutputStateModel)
+	fs.OutputBox.FocusedRow = 1
+	updated, _ = fs.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-A"})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-A" || len(fs.navStack) != 1 {
+		t.Fatalf("after opening sub-A: active=%q stack=%+v", fs.ActiveTabID, fs.navStack)
+	}
+	// Re-opening already-active sub-A must not push a duplicate entry.
+	updated, _ = fs.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-A"})
+	fs = updated.(FullScreenOutputStateModel)
+	if len(fs.navStack) != 1 {
+		t.Fatalf("re-opening active sub-A pushed duplicate navStack entry: %+v", fs.navStack)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok || fs.ActiveTabID != "" {
+		t.Fatalf("Esc in sub-A should return to Primary Focus Mode, got (%T, active=%q)", updated, fs.ActiveTabID)
+	}
+	if fs.OutputBox.FocusedRow != 1 {
+		t.Fatalf("restored Primary Focus Mode FocusedRow = %d, want 1", fs.OutputBox.FocusedRow)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("second Esc should exit to BasicStateModel, got %T", updated)
+	}
+
+	// 2. Primary Focus Mode -> Subagent A -> Sub-subagent B -> q returns to A -> Esc returns to Primary -> Esc exits to BasicStateModel.
+	m2 := setupModel()
+	updated, _ = m2.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs2 := updated.(FullScreenOutputStateModel)
+	updated, _ = fs2.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-A"})
+	fs2 = updated.(FullScreenOutputStateModel)
+	fs2.OutputBox.FocusedRow = 1
+	updated, _ = fs2.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-B"})
+	fs2 = updated.(FullScreenOutputStateModel)
+	if fs2.ActiveTabID != "sub-B" || len(fs2.navStack) != 2 {
+		t.Fatalf("nested open sub-B: active=%q stack=%+v", fs2.ActiveTabID, fs2.navStack)
+	}
+	updated, _ = fs2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
+	fs2, ok = updated.(FullScreenOutputStateModel)
+	if !ok || fs2.ActiveTabID != "sub-A" || fs2.OutputBox.FocusedRow != 1 {
+		t.Fatalf("q in sub-B should return to sub-A row 1, got (%T, active=%q, row=%d)", updated, fs2.ActiveTabID, fs2.OutputBox.FocusedRow)
+	}
+	updated, _ = fs2.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs2, ok = updated.(FullScreenOutputStateModel)
+	if !ok || fs2.ActiveTabID != "" {
+		t.Fatalf("Esc in sub-A should return to Primary Focus Mode, got (%T, active=%q)", updated, fs2.ActiveTabID)
+	}
+	updated, _ = fs2.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("Esc in Primary Focus Mode should exit to BasicStateModel, got %T", updated)
+	}
+
+	// 3. Direct Subagent A (from BasicStateModel) -> Sub-subagent B -> Esc returns to A -> Esc exits to BasicStateModel.
+	m3 := setupModel()
+	updated, _ = m3.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-A"})
+	fs3 := updated.(FullScreenOutputStateModel)
+	if len(fs3.navStack) != 0 {
+		t.Fatalf("direct Basic -> sub-A should start with empty navStack, got %+v", fs3.navStack)
+	}
+	updated, _ = fs3.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-B"})
+	fs3 = updated.(FullScreenOutputStateModel)
+	updated, _ = fs3.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs3, ok = updated.(FullScreenOutputStateModel)
+	if !ok || fs3.ActiveTabID != "sub-A" {
+		t.Fatalf("Esc in sub-B should return to sub-A, got (%T, active=%q)", updated, fs3.ActiveTabID)
+	}
+	updated, _ = fs3.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("Esc in directly-opened sub-A should exit to BasicStateModel, got %T", updated)
+	}
+
+	// 4. Ctrl+C exits straight to BasicStateModel even with non-empty navStack.
+	m4 := setupModel()
+	updated, _ = m4.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs4 := updated.(FullScreenOutputStateModel)
+	updated, _ = fs4.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-A"})
+	fs4 = updated.(FullScreenOutputStateModel)
+	updated, _ = fs4.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("Ctrl+C should exit straight to BasicStateModel, got %T", updated)
+	}
+
+	// 5. Dismissing finished sub-A with 'd' pops navStack back to Primary Focus Mode.
+	m5 := setupModel()
+	updated, _ = m5.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs5 := updated.(FullScreenOutputStateModel)
+	updated, _ = fs5.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-A"})
+	fs5 = updated.(FullScreenOutputStateModel)
+	updated, _ = fs5.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	fs5, ok = updated.(FullScreenOutputStateModel)
+	if !ok || fs5.ActiveTabID != "" {
+		t.Fatalf("dismissing sub-A opened from Primary Focus Mode should pop back to Primary Focus Mode, got (%T, active=%q)", updated, fs5.ActiveTabID)
+	}
+}
