@@ -1854,7 +1854,8 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	t1 := t0.Add(3 * time.Second)
 
-	// 1. Collapsed KindAssistantText shows "Say (<duration>, <compact tokens>): <truncated text>…"
+	// 1. Collapsed KindAssistantText shows "Said (<duration>, <compact tokens>): <truncated text>…" when done
+	//    and "Saying (<duration>, <compact tokens>): <truncated text>…" with spinner while streaming.
 	snap := transcript.Snapshot{
 		Version:     transcript.SnapshotVersion,
 		Turns:       []transcript.Turn{{ID: "turn-1", State: transcript.StateSucceeded}},
@@ -1904,7 +1905,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	}
 	lines := strings.Split(rendered.Content, "\n")
 
-	// Collapsed assistant text say-1: 1 line, leading ▎ bar, Say (3s, ~21 tokens): ...…
+	// Collapsed assistant text say-1: 1 line, leading ▎ bar, Said (3s, ~21 tokens): ...…
 	say1Span := rendered.ItemRows["say-1"]
 	if say1Span.End-say1Span.Start != 1 {
 		t.Fatalf("collapsed assistant text must be 1 line, got %+v", say1Span)
@@ -1914,8 +1915,33 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 		t.Fatalf("collapsed assistant text lacks leading ▎ edge: %q", lines[say1Span.Start])
 	}
 	say1Line := ansi.Strip(lines[say1Span.Start])
-	if !strings.Contains(say1Line, "Say (3s, ~") || !strings.HasSuffix(say1Line, "…") {
+	if !strings.Contains(say1Line, "Said (3s, ~") || !strings.HasSuffix(say1Line, "…") {
 		t.Fatalf("collapsed assistant text mismatch: %q", say1Line)
+	}
+
+	// Streaming collapsed assistant text shows spinner + "Saying (...)".
+	streamingSnap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-s", State: transcript.StateRunning}},
+		Generations: []transcript.Generation{{ID: "gen-s", TurnID: "turn-s", State: transcript.StateRunning}},
+		Items: []transcript.Item{
+			{
+				ID: "saying-1", TurnID: "turn-s", GenerationID: "gen-s",
+				Kind: transcript.KindAssistantText, State: transcript.StateStreaming,
+				Text: "Streaming partial response tokens", StartedAt: &t0,
+			},
+		},
+	}
+	streamingRendered, err := renderTranscriptWithOptions(streamingSnap, 60, "", nil, map[string]bool{"saying-1": true}, nil, transcriptRenderOptions{
+		runner: "⠋",
+		now:    t1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sayingLine := ansi.Strip(strings.Split(streamingRendered.Content, "\n")[streamingRendered.ItemRows["saying-1"].Start])
+	if !strings.Contains(sayingLine, "⠋ Saying (3s, ~") {
+		t.Fatalf("streaming collapsed assistant text mismatch: %q", sayingLine)
 	}
 
 	// Expanded assistant text must NOT have an unfocused leading ▎ bar.
@@ -1934,7 +1960,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 
 	// Legacy collapsed assistant text omits duration cleanly.
 	sayLegacyLine := ansi.Strip(lines[rendered.ItemRows["say-legacy"].Start])
-	if !strings.Contains(sayLegacyLine, "Say (~") || strings.Contains(sayLegacyLine, "0s") {
+	if !strings.Contains(sayLegacyLine, "Said (~") || strings.Contains(sayLegacyLine, "0s") {
 		t.Fatalf("legacy collapsed assistant text mismatch: %q", sayLegacyLine)
 	}
 
