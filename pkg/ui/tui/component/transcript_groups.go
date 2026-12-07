@@ -410,6 +410,14 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 				b.WriteByte('|')
 				b.WriteString(inlineBashCacheFragment(st, live, opts.canTerminateBash))
 			}
+			if childExpanded && item.Tool.Name == "spawn_subagent" {
+				if sid, info := resolveSpawnSubagentInfo(item, opts.subagentInfos); sid != "" {
+					b.WriteByte('|')
+					b.WriteString(sid)
+					b.WriteByte('|')
+					b.WriteString(subagentInfoCacheFragment(info))
+				}
+			}
 		}
 	}
 	return b.String()

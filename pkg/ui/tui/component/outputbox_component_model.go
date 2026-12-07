@@ -1118,9 +1118,9 @@ func (m *OutputBoxCompModel) SelectedWidgetHints() []ActionHint {
 		return hints
 	}
 	if item, ok := m.findItem(m.SelectedItemID); ok && item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" {
-		if sid := parseSpawnSubagentID(item); sid != "" {
+		if sid, _ := resolveSpawnSubagentInfo(item, m.SubagentInfos); sid != "" {
 			return []ActionHint{
-				{Key: "Enter", Label: "Open Subagent", Action: "open_subagent:" + sid},
+				{Key: "Enter", Label: "Open Session", Action: "open_subagent:" + sid},
 				{Key: "Esc", Label: "Deselect", Action: "deselect"},
 			}
 		}

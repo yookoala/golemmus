@@ -3,6 +3,7 @@ package component
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -560,6 +561,83 @@ func parseSpawnSubagentID(item transcript.Item) string {
 	return ""
 }
 
+// resolveSpawnSubagentInfo resolves the subagent ID and live SubagentWidgetInfo
+// for a spawn_subagent tool invocation. When the tool is still running in the
+// foreground (Tool.Result is empty), it matches against live subagentInfos by
+// prompt/description/profile, preferring active subagents.
+func resolveSpawnSubagentInfo(item transcript.Item, subagentInfos map[string]SubagentWidgetInfo) (string, *SubagentWidgetInfo) {
+	subagentID := parseSpawnSubagentID(item)
+	if subagentID != "" {
+		if subagentInfos != nil {
+			if info, ok := subagentInfos[subagentID]; ok {
+				copyInfo := info
+				return subagentID, &copyInfo
+			}
+		}
+		return subagentID, nil
+	}
+	if len(subagentInfos) == 0 || item.Tool == nil {
+		return "", nil
+	}
+	var parsedArgs spawnSubagentParsedArgs
+	if strings.TrimSpace(item.Tool.Arguments) != "" {
+		_ = json.Unmarshal([]byte(item.Tool.Arguments), &parsedArgs)
+	}
+	wantPrompt := strings.TrimSpace(parsedArgs.Prompt)
+	wantDesc := strings.TrimSpace(parsedArgs.Description)
+	wantAgent := strings.TrimSpace(parsedArgs.Agent)
+
+	ids := make([]string, 0, len(subagentInfos))
+	for id := range subagentInfos {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	bestID := ""
+	bestScore := -1
+	activeCount := 0
+	onlyActiveID := ""
+	for _, id := range ids {
+		info := subagentInfos[id]
+		active := info.Status == "running" || info.Status == "waiting_for_subagent"
+		if active {
+			activeCount++
+			onlyActiveID = id
+		}
+		if info.Setup == nil {
+			continue
+		}
+		score := 0
+		if wantPrompt != "" && strings.TrimSpace(info.Setup.Prompt) == wantPrompt {
+			score += 10
+		}
+		if wantDesc != "" && strings.TrimSpace(info.Setup.TaskDescription) == wantDesc {
+			score += 4
+		}
+		if wantAgent != "" && strings.TrimSpace(info.Setup.ProfileName) == wantAgent {
+			score += 2
+		}
+		if score == 0 {
+			continue
+		}
+		if active {
+			score += 5
+		}
+		if score > bestScore {
+			bestScore = score
+			bestID = id
+		}
+	}
+	if bestID == "" && item.State == transcript.StateRunning && activeCount == 1 {
+		bestID = onlyActiveID
+	}
+	if bestID != "" {
+		copyInfo := subagentInfos[bestID]
+		return bestID, &copyInfo
+	}
+	return "", nil
+}
+
 func renderExpandedSpawnSubagentLines(
 	item transcript.Item,
 	runner string,
@@ -579,14 +657,7 @@ func renderExpandedSpawnSubagentLines(
 		_ = json.Unmarshal([]byte(item.Tool.Arguments), &parsedArgs)
 	}
 
-	subagentID := strings.TrimSpace(parsedRes.SubagentID)
-	var liveInfo *SubagentWidgetInfo
-	if subagentID != "" && subagentInfos != nil {
-		if info, ok := subagentInfos[subagentID]; ok {
-			copyInfo := info
-			liveInfo = &copyInfo
-		}
-	}
+	subagentID, liveInfo := resolveSpawnSubagentInfo(item, subagentInfos)
 
 	// Build effective SubagentSetupInfo (preferring live setup, falling back to tool arguments).
 	setup := &transcript.SubagentSetupInfo{
@@ -627,12 +698,13 @@ func renderExpandedSpawnSubagentLines(
 	}
 
 	title := truncateSingleLine(toolSummary(item, runner), wrapWidth)
-	lines := []string{title, ""}
-	lines = append(lines, renderTwoColumnKeyValueTable(rows, wrapWidth)...)
+	lines := []string{title}
 
+	// Button bar (row 1): [Open Session] (or dimmed [Starting…] before ID arrives).
 	var hits []MouseHitRegion
+	btnRow := len(lines)
 	if subagentID != "" {
-		btnLabel := "[Open Subagent]"
+		btnLabel := "[Open Session]"
 		btnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
 		if !selected {
 			btnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#5EEAD4"))
@@ -641,15 +713,23 @@ func renderExpandedSpawnSubagentLines(
 		if !ascii {
 			renderedBtn = btnStyle.Render(btnLabel)
 		}
-		btnRow := len(lines)
-		lines = append(lines, renderedBtn)
+		lines = append(lines, truncateSingleLine(renderedBtn, wrapWidth))
 		hits = append(hits, MouseHitRegion{
 			Row:    btnRow,
 			StartX: 0,
-			EndX:   ansi.StringWidth(btnLabel),
+			EndX:   min(wrapWidth, ansi.StringWidth(btnLabel)),
 			ItemID: string(item.ID),
 			Action: "open_subagent:" + subagentID,
 		})
+	} else {
+		pendingLabel := "[Starting…]"
+		if !ascii {
+			pendingLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Render(pendingLabel)
+		}
+		lines = append(lines, truncateSingleLine(pendingLabel, wrapWidth))
 	}
+
+	lines = append(lines, "")
+	lines = append(lines, renderTwoColumnKeyValueTable(rows, wrapWidth)...)
 	return lines, hits
 }
