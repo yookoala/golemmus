@@ -441,6 +441,9 @@ func (s *coordinator) Close() error {
 	if cancelTranscript != nil {
 		cancelTranscript()
 	}
+	if !lostLease && s.projector.runtime != nil {
+		s.projector.runtime.persistAllSubagents()
+	}
 	if lostLease {
 		return errors.Join(saveErr, db.ErrSessionOwnershipLost)
 	}

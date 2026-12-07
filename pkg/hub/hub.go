@@ -843,6 +843,9 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)
 		rt.projMu.Unlock()
+		if event.Kind == agent.EventKindSubagent && event.Subagent != nil && shouldPersistSubagentEvent(event.Subagent) {
+			rt.persistSubagent(event.Subagent.SubagentID, event.Subagent)
+		}
 		rt.Journal.append(wire.EventFrameOf(event))
 		if reconcile && rt.hub != nil && rt.hub.sup != nil {
 			rt.hub.sup.reconcileRuntime(rt)
