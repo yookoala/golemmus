@@ -316,6 +316,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				} else if item.Kind == transcript.KindAssistantText {
 					if collapsed {
 						lines = []string{renderCollapsedAssistantText(item, text, runner, now, wrapWidth)}
+						hasUnfocusedBar = true
 						isExpanded = false
 					} else {
 						wrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, lipgloss.NewStyle(), false, itemID, selectedTableIndex, opts.inlineTables, true)

@@ -1904,14 +1904,32 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	}
 	lines := strings.Split(rendered.Content, "\n")
 
-	// Collapsed assistant text say-1: 1 line, Say (3s, ~21 tokens): ...…
+	// Collapsed assistant text say-1: 1 line, leading ▎ bar, Say (3s, ~21 tokens): ...…
 	say1Span := rendered.ItemRows["say-1"]
 	if say1Span.End-say1Span.Start != 1 {
 		t.Fatalf("collapsed assistant text must be 1 line, got %+v", say1Span)
 	}
+	wantSayEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▎") + " "
+	if !strings.HasPrefix(lines[say1Span.Start], wantSayEdge) {
+		t.Fatalf("collapsed assistant text lacks leading ▎ edge: %q", lines[say1Span.Start])
+	}
 	say1Line := ansi.Strip(lines[say1Span.Start])
 	if !strings.Contains(say1Line, "Say (3s, ~") || !strings.HasSuffix(say1Line, "…") {
 		t.Fatalf("collapsed assistant text mismatch: %q", say1Line)
+	}
+
+	// Expanded assistant text must NOT have an unfocused leading ▎ bar.
+	expandedSay, err := renderTranscriptWithOptions(snap, 48, "", nil, nil, nil, transcriptRenderOptions{
+		runner: "⠋",
+		now:    t1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expLines := strings.Split(expandedSay.Content, "\n")
+	expSaySpan := expandedSay.ItemRows["say-1"]
+	if strings.Contains(ansi.Strip(expLines[expSaySpan.Start]), "▎") {
+		t.Fatalf("expanded assistant text should not have unfocused ▎ bar: %q", expLines[expSaySpan.Start])
 	}
 
 	// Legacy collapsed assistant text omits duration cleanly.
