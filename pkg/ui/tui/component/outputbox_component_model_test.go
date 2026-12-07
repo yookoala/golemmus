@@ -150,12 +150,12 @@ func TestOutputBoxReducesStructuredEventsToTranscriptItems(t *testing.T) {
 		t.Fatalf("tool item = %+v", toolItem)
 	}
 	visible := ansi.Strip(model.Content)
-	for _, expected := range []string{"question", "● Thought (", "thinking carefully", "answer", `● Read file "a.txt"`} {
+	for _, expected := range []string{"question", "○ Thought (", "thinking carefully", "answer", `● Read file "a.txt"`} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("derived transcript rendering missing %q: %q", expected, visible)
 		}
 	}
-	if !strings.Contains(visible, "● Thought (<1s, ~5 tokens)\n  \n  thinking carefully") {
+	if !strings.Contains(visible, "○ Thought (<1s, ~5 tokens)\n  \n  thinking carefully") {
 		t.Fatalf("reasoning blank bar line + body missing: %q", visible)
 	}
 	if strings.Contains(visible, "file contents") || strings.Contains(visible, `{"path":"a.txt"}`) {
@@ -274,7 +274,7 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if model.FocusedItemID() != reasoningID {
 		t.Fatalf("first focus = %q, want reasoning item %q", model.FocusedItemID(), reasoningID)
 	}
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Thought (") || !strings.Contains(visible, "private reasoning") {
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "○ Thought (") || !strings.Contains(visible, "private reasoning") {
 		t.Fatalf("focused reasoning label/content rows are missing: %q", visible)
 	}
 	if strings.Contains(ansi.Strip(model.Content), "* ") {
@@ -282,7 +282,7 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	}
 	// Enter on already-expanded reasoning collapses it to 1 line.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if collapsed := ansi.Strip(model.Content); !strings.Contains(collapsed, "● Thought (") || strings.Contains(collapsed, "private reasoning") || strings.Contains(collapsed, "[collapsed]") {
+	if collapsed := ansi.Strip(model.Content); !strings.Contains(collapsed, "○ Thought (") || strings.Contains(collapsed, "private reasoning") || strings.Contains(collapsed, "[collapsed]") {
 		t.Fatalf("reasoning did not collapse to single title line: %q", collapsed)
 	}
 	// Moving down from 1-line collapsed reasoning moves directly to the collapsed tool (0 blank gap rows).
