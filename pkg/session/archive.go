@@ -579,13 +579,14 @@ func ReadArchive(r io.Reader) (*DecodedArchive, error) {
 			}
 			seenSub := make(map[string]struct{}, len(decodedSubagents))
 			for _, sub := range decodedSubagents {
-				if strings.TrimSpace(sub.SubagentID) == "" {
+				subID := strings.TrimSpace(sub.SubagentID)
+				if subID == "" {
 					return nil, fmt.Errorf("%s/subagents.json contains entry with empty subagent_id", cleanBase)
 				}
-				if _, dup := seenSub[sub.SubagentID]; dup {
-					return nil, fmt.Errorf("%s/subagents.json contains duplicate subagent_id %q", cleanBase, sub.SubagentID)
+				if _, dup := seenSub[subID]; dup {
+					return nil, fmt.Errorf("%s/subagents.json contains duplicate subagent_id %q", cleanBase, subID)
 				}
-				seenSub[sub.SubagentID] = struct{}{}
+				seenSub[subID] = struct{}{}
 				var snap transcript.Snapshot
 				if err := json.Unmarshal(sub.Transcript, &snap); err != nil {
 					return nil, fmt.Errorf("%s/subagents.json subagent %q transcript: %w", cleanBase, sub.SubagentID, err)

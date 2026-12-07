@@ -181,7 +181,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 				m.OutputBox.FocusLastRow()
-				return m, nil
+				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 			}
 			if key.String() == "ctrl+b" && m.CycleTab(-1) {
 				m.OutputBox.ResetSelection()
@@ -189,7 +189,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 				m.OutputBox.FocusLastRow()
-				return m, nil
+				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 			}
 		}
 	}
@@ -321,6 +321,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.FocusLastRow()
+				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 			}
 			return m, nil
 		case "right":
@@ -329,6 +330,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.FocusLastRow()
+				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 			}
 			return m, nil
 		case "x":

@@ -472,6 +472,17 @@ func (g *GlobalState) applySubagentTranscript(msg subagentTranscriptMsg) bool {
 	if tab == nil {
 		return false
 	}
+	if tab.TranscriptLoaded {
+		return false
+	}
+	if tab.Conversation != nil {
+		for _, item := range tab.Conversation.Snapshot().Items {
+			if item.Kind != transcript.KindSubagentSetup {
+				tab.TranscriptLoaded = true
+				return false
+			}
+		}
+	}
 	snap := transcript.Snapshot{
 		Version:     transcript.SnapshotVersion,
 		Turns:       msg.Window.Turns,

@@ -232,8 +232,12 @@ func (rt *Runtime) liveSubagentSessions(sessionID string) []db.SubagentSession {
 }
 
 func (rt *Runtime) persistAllSubagents() {
-	sessionID := rt.persistedSessionID()
-	if sessionID == "" || rt.Database == nil {
+	rt.persistAllSubagentsForSession(rt.persistedSessionID())
+}
+
+func (rt *Runtime) persistAllSubagentsForSession(sessionID string) {
+	sessionID = strings.TrimSpace(sessionID)
+	if rt == nil || rt.Database == nil || sessionID == "" {
 		return
 	}
 	for _, row := range rt.liveSubagentSessions(sessionID) {

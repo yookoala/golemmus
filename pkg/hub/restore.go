@@ -175,6 +175,10 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 			}
 		}
 	}
+	rt.projMu.Lock()
+	rt.subagentProjectors = nil
+	rt.subagentProjectorOrder = nil
+	rt.projMu.Unlock()
 	if adopted != nil {
 		adopted.Observe()
 	}

@@ -1252,3 +1252,89 @@ func TestOpenSessionHydratesResumedSubagentAndShowsLegacyNotice(t *testing.T) {
 		t.Fatalf("FullScreenOutputStateModel SessionError = %q, want %q", fs.SessionError, subagentTranscriptUnavailableNotice)
 	}
 }
+
+func TestDrawerOpenAndTabCycleHydrateResumedSubagentAndPreserveLiveItems(t *testing.T) {
+	client := &subagentInspectTestClient{
+		browserFlowTestClient: &browserFlowTestClient{},
+		windows: map[string]wire.Window{
+			"sub-inc-1": {
+				Turns:       []transcript.Turn{{ID: "st-1", State: transcript.StateSucceeded}},
+				Generations: []transcript.Generation{{ID: "sg-1", TurnID: "st-1", State: transcript.StateSucceeded}},
+				Items: []transcript.Item{
+					{ID: "si-1", TurnID: "st-1", GenerationID: "sg-1", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "Hydrated from drawer"},
+				},
+			},
+			"sub-next-2": {
+				Turns:       []transcript.Turn{{ID: "st-2", State: transcript.StateSucceeded}},
+				Generations: []transcript.Generation{{ID: "sg-2", TurnID: "st-2", State: transcript.StateSucceeded}},
+				Items: []transcript.Item{
+					{ID: "si-2", TurnID: "st-2", GenerationID: "sg-2", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "Hydrated from right cycle"},
+				},
+			},
+		},
+	}
+
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	updated, _ = m.Update(subagentSeedMsg{
+		Subagents: []wire.SubagentSummary{
+			{ID: "sub-inc-1", Description: "crashed worker", State: "incomplete"},
+			{ID: "sub-next-2", Description: "second worker", State: "succeeded"},
+		},
+	})
+	m = updated.(BasicStateModel)
+
+	// 1. "incomplete" subagent is counted as ended in Ctrl+A drawer.
+	if got := m.endedSubagentCount(); got != 2 {
+		t.Fatalf("endedSubagentCount() = %d, want 2 (incomplete + succeeded)", got)
+	}
+
+	// 2. Opening resumed subagent from Ctrl+A drawer returns hydration cmd.
+	openedModel, cmd := m.openBackgroundDrawerItem(backgroundDrawerItem{Kind: bgDrawerSubagent, SubagentID: "sub-inc-1"})
+	fs, ok := openedModel.(FullScreenOutputStateModel)
+	if !ok || fs.ActiveTabID != "sub-inc-1" {
+		t.Fatalf("drawer open did not enter Focus Mode on sub-inc-1: (%T, active=%q)", openedModel, fs.ActiveTabID)
+	}
+	if cmd == nil {
+		t.Fatal("expected hydration cmd when opening resumed subagent from drawer")
+	}
+	updated, _ = fs.Update(cmd())
+	fs = updated.(FullScreenOutputStateModel)
+	if !strings.Contains(ansi.Strip(fs.OutputBox.Content), "Hydrated from drawer") {
+		t.Fatalf("drawer-opened subagent missing hydrated output:\n%s", ansi.Strip(fs.OutputBox.Content))
+	}
+
+	// 3. Cycling right to sub-next-2 in Focus Mode also triggers hydration cmd.
+	updated, cmd = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-next-2" {
+		t.Fatalf("ActiveTabID after Right = %q, want sub-next-2", fs.ActiveTabID)
+	}
+	if cmd == nil {
+		t.Fatal("expected hydration cmd when cycling to unhydrated subagent tab")
+	}
+
+	// 4. Live-streamed items on a tab must NOT be clobbered by a late subagentTranscriptMsg.
+	tab := fs.ActiveSubagentTab()
+	_ = tab.Conversation.AppendEvent(&agent.Event{TurnID: "live-t", GenerationID: "live-g", GenerationState: agent.GenerationStateStarted})
+	_ = tab.Conversation.AppendEvent(&agent.Event{TurnID: "live-t", GenerationID: "live-g", Content: "Live streamed text"})
+	lateMsg := cmd()
+	updated, _ = fs.Update(lateMsg)
+	fs = updated.(FullScreenOutputStateModel)
+	liveSnap := tab.Conversation.Snapshot()
+	foundLive := false
+	for _, it := range liveSnap.Items {
+		if strings.Contains(it.Text, "Live streamed text") {
+			foundLive = true
+		}
+		if strings.Contains(it.Text, "Hydrated from right cycle") {
+			t.Fatalf("late subagentTranscriptMsg clobbered live-streamed transcript: %+v", liveSnap.Items)
+		}
+	}
+	if !foundLive {
+		t.Fatalf("expected live-streamed text preserved, got %+v", liveSnap.Items)
+	}
+}
