@@ -184,7 +184,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 	if !strings.HasPrefix(visible, "\n▎") || !strings.Contains(visible, "\n▎  question") || !strings.Contains(visible, "\n▎  - · -") {
 		t.Fatalf("user input-box block missing: %q", visible)
 	}
-	for _, expected := range []string{"▎ ● Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "  answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
+	for _, expected := range []string{"▎ ○ Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "  answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("rendered transcript missing %q in %q", expected, visible)
 		}
@@ -1714,7 +1714,7 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatalf("live tick row 0 = %q, want 4s", lines2[r2.ItemRows["reason-1"].Start])
 	}
 
-	// FinishReasoningAt flips to "● Thought (12s, ~1.2k tokens)" and stops spinner.
+	// FinishReasoningAt flips to "○ Thought (12s, ~1.2k tokens)" and stops spinner.
 	if err := tr.FinishReasoningAt("reason-1", t0.Add(12*time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -1727,8 +1727,8 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	linesDone := strings.Split(ansi.Strip(rDone.Content), "\n")
-	if linesDone[rDone.ItemRows["reason-1"].Start] != "▎ ● Thought (12s, ~1.2k tokens)" {
-		t.Fatalf("finished row 0 = %q, want %q", linesDone[rDone.ItemRows["reason-1"].Start], "▎ ● Thought (12s, ~1.2k tokens)")
+	if linesDone[rDone.ItemRows["reason-1"].Start] != "▎ ○ Thought (12s, ~1.2k tokens)" {
+		t.Fatalf("finished row 0 = %q, want %q", linesDone[rDone.ItemRows["reason-1"].Start], "▎ ○ Thought (12s, ~1.2k tokens)")
 	}
 
 	// Collapsed finished reasoning shows only single title line (no colon, no chevron, no [collapsed]).
@@ -1740,7 +1740,7 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 	}
 	cSpan := rCollapsed.ItemRows["reason-1"]
 	cLines := strings.Split(ansi.Strip(rCollapsed.Content), "\n")
-	if cSpan.End-cSpan.Start != 1 || cLines[cSpan.Start] != "▎ ● Thought (12s, ~1.2k tokens)" {
+	if cSpan.End-cSpan.Start != 1 || cLines[cSpan.Start] != "▎ ○ Thought (12s, ~1.2k tokens)" {
 		t.Fatalf("collapsed finished reasoning = %q", cLines[cSpan.Start:cSpan.End])
 	}
 
@@ -1753,7 +1753,7 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	canceledLines := strings.Split(ansi.Strip(rCanceled.Content), "\n")
-	if canceledLines[rCanceled.ItemRows["reason-1"].Start] != "▎ ● Thought (canceled · 12s, ~1.2k tokens)" {
+	if canceledLines[rCanceled.ItemRows["reason-1"].Start] != "▎ ○ Thought (canceled · 12s, ~1.2k tokens)" {
 		t.Fatalf("canceled row 0 = %q", canceledLines[rCanceled.ItemRows["reason-1"].Start])
 	}
 
@@ -1772,8 +1772,8 @@ func TestRenderThinkingWidgetStatesFormattingAndLiveTick(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacyLines := strings.Split(ansi.Strip(rLegacy.Content), "\n")
-	if legacyLines[rLegacy.ItemRows["reason-old"].Start] != "▎ ● Thought (~4 tokens)" {
-		t.Fatalf("legacy row 0 = %q, want %q", legacyLines[rLegacy.ItemRows["reason-old"].Start], "▎ ● Thought (~4 tokens)")
+	if legacyLines[rLegacy.ItemRows["reason-old"].Start] != "▎ ○ Thought (~4 tokens)" {
+		t.Fatalf("legacy row 0 = %q, want %q", legacyLines[rLegacy.ItemRows["reason-old"].Start], "▎ ○ Thought (~4 tokens)")
 	}
 }
 
@@ -1905,7 +1905,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	}
 	lines := strings.Split(rendered.Content, "\n")
 
-	// Collapsed assistant text say-1: 1 line, leading ▎ bar, Said (3s, ~21 tokens): ...…
+	// Collapsed assistant text say-1: 1 line, leading ▎ bar, ● Said (3s, ~21 tokens): ...…
 	say1Span := rendered.ItemRows["say-1"]
 	if say1Span.End-say1Span.Start != 1 {
 		t.Fatalf("collapsed assistant text must be 1 line, got %+v", say1Span)
@@ -1915,7 +1915,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 		t.Fatalf("collapsed assistant text lacks leading ▎ edge: %q", lines[say1Span.Start])
 	}
 	say1Line := ansi.Strip(lines[say1Span.Start])
-	if !strings.Contains(say1Line, "Said (3s, ~") || !strings.HasSuffix(say1Line, "…") {
+	if !strings.Contains(say1Line, "● Said (3s, ~") || !strings.HasSuffix(say1Line, "…") {
 		t.Fatalf("collapsed assistant text mismatch: %q", say1Line)
 	}
 
@@ -1960,7 +1960,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 
 	// Legacy collapsed assistant text omits duration cleanly.
 	sayLegacyLine := ansi.Strip(lines[rendered.ItemRows["say-legacy"].Start])
-	if !strings.Contains(sayLegacyLine, "Said (~") || strings.Contains(sayLegacyLine, "0s") {
+	if !strings.Contains(sayLegacyLine, "● Said (~") || strings.Contains(sayLegacyLine, "0s") {
 		t.Fatalf("legacy collapsed assistant text mismatch: %q", sayLegacyLine)
 	}
 

@@ -532,11 +532,30 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	}, nil
 }
 
-func renderStatusCircle(color string) string {
+func renderStatusGlyph(glyph, color string) string {
 	if lipgloss.ColorProfile() == termenv.Ascii {
-		return "●"
+		return glyph
 	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render("●")
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(glyph)
+}
+
+func renderStatusCircle(color string) string {
+	return renderStatusGlyph("●", color)
+}
+
+func renderHollowStatusCircle(color string) string {
+	return renderStatusGlyph("○", color)
+}
+
+func neutralStatusColor(state transcript.State) string {
+	switch state {
+	case transcript.StateFailed, transcript.StateIncomplete:
+		return statusColorFailure
+	case transcript.StateCanceled:
+		return statusColorWarning
+	default:
+		return statusColorNeutral
+	}
 }
 
 func renderSpinnerPrefix(runner string) string {
@@ -737,6 +756,8 @@ func renderCollapsedAssistantText(item transcript.Item, rawText, runner string, 
 	if streaming {
 		prefix = renderSpinnerPrefix(runner) + " "
 		label = "Saying"
+	} else {
+		prefix = renderStatusCircle(neutralStatusColor(item.State)) + " "
 	}
 	if !ascii {
 		label = titleStyle.Render(label)
@@ -787,14 +808,7 @@ func renderReasoningTitle(item transcript.Item, rawText, runner string, now time
 	if active {
 		indicator = renderSpinnerPrefix(runner)
 	} else {
-		switch item.State {
-		case transcript.StateFailed, transcript.StateIncomplete:
-			indicator = renderStatusCircle(statusColorFailure)
-		case transcript.StateCanceled:
-			indicator = renderStatusCircle(statusColorWarning)
-		default:
-			indicator = renderStatusCircle(statusColorNeutral)
-		}
+		indicator = renderHollowStatusCircle(neutralStatusColor(item.State))
 	}
 	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
 	metaStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
