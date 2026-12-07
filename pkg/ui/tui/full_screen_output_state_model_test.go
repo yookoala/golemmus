@@ -748,24 +748,16 @@ func TestUnifiedFocusModeSubagentControlsAndWidgetHints(t *testing.T) {
 	})
 	updated, _ = basic.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
 	fs = updated.(FullScreenOutputStateModel)
+	bashID := fs.OutputBox.FocusedItemID()
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	fs = updated.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID == "" {
-		t.Fatal("expected bash widget to be selected on Enter in Focus Mode")
+	if !fs.OutputBox.ExpandedItems[bashID] || fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("expected bash widget expanded without capture on Enter in Focus Mode, expanded=%v captured=%q", fs.OutputBox.ExpandedItems[bashID], fs.OutputBox.CapturedItemID)
 	}
-	bar := ansi.Strip(fs.statusBar())
-	if !strings.Contains(bar, "[m/1/2] Stream") || !strings.Contains(bar, "[Esc] Deselect") {
-		t.Fatalf("expected selected bash widget hints in Focus Mode bar, got: %q", bar)
-	}
-	// First Esc deselects without exiting Focus Mode; second Esc returns to BasicStateModel.
-	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	fs, ok = updated.(FullScreenOutputStateModel)
-	if !ok || fs.OutputBox.SelectedItemID != "" {
-		t.Fatalf("first Esc should deselect within Focus Mode, got (%T, selected=%q)", updated, fs.OutputBox.SelectedItemID)
-	}
+	// Single Esc exits Focus Mode immediately when not captured!
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if _, isBasic := updated.(BasicStateModel); !isBasic {
-		t.Fatalf("second Esc should exit Focus Mode to BasicStateModel, got %T", updated)
+		t.Fatalf("single Esc should exit Focus Mode to BasicStateModel when not captured, got %T", updated)
 	}
 }
 
@@ -843,15 +835,15 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 		t.Fatalf("Focus Mode hover row = %d, want 1", fs.OutputBox.FocusedRow)
 	}
 
-	// Click collapsed bash row -> expands AND selects it.
+	// Click collapsed bash Line 0 -> expands it without capturing.
 	bashRow = fs.OutputBox.ItemRows[bashItemID].Start
 	updated, _ = fs.Update(tea.MouseMsg{X: 5, Y: bashRow - fs.OutputBox.Viewport.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	fs = updated.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID != bashItemID || !fs.OutputBox.ExpandedItems[bashItemID] {
-		t.Fatalf("clicking collapsed bash did not expand & select: selected=%q expanded=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.ExpandedItems[bashItemID])
+	if fs.OutputBox.CapturedItemID != "" || !fs.OutputBox.ExpandedItems[bashItemID] {
+		t.Fatalf("clicking collapsed bash did not expand without capturing: captured=%q expanded=%v", fs.OutputBox.CapturedItemID, fs.OutputBox.ExpandedItems[bashItemID])
 	}
 
-	// Click [Stderr] inline control inside the expanded selected bash widget -> filters stderr without collapsing!
+	// Click [Stderr] inline control inside the expanded bash widget -> filters stderr without collapsing!
 	var stderrHit component.MouseHitRegion
 	for _, h := range fs.OutputBox.HitRegions {
 		if h.ItemID == bashItemID && h.Action == "bash_filter_stderr" {
@@ -864,20 +856,8 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 	}
 	updated, _ = fs.Update(tea.MouseMsg{X: stderrHit.StartX, Y: stderrHit.Row - fs.OutputBox.Viewport.YOffset, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	fs = updated.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID != bashItemID || fs.OutputBox.InlineBash[bashItemID].Filter != component.BashStreamFilterStderr {
-		t.Fatalf("clicking [Stderr] failed: selected=%q filter=%q", fs.OutputBox.SelectedItemID, fs.OutputBox.InlineBash[bashItemID].Filter)
-	}
-
-	// Click [Esc] Deselect chip on Focus Mode bottom bar -> deselects without collapsing!
-	barText := ansi.Strip(fs.statusBar())
-	deselectIdx := strings.Index(barText, "[Esc] Deselect")
-	if deselectIdx < 0 {
-		t.Fatalf("missing [Esc] Deselect in Focus Mode bar: %q", barText)
-	}
-	updated, _ = fs.Update(tea.MouseMsg{X: ansi.StringWidth(barText[:deselectIdx]) + 1, Y: fs.contentHeight(), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	fs = updated.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID != "" || !fs.OutputBox.ExpandedItems[bashItemID] {
-		t.Fatalf("clicking [Esc] Deselect chip failed: selected=%q expanded=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.ExpandedItems[bashItemID])
+	if fs.OutputBox.InlineBash[bashItemID].Filter != component.BashStreamFilterStderr || !fs.OutputBox.ExpandedItems[bashItemID] {
+		t.Fatalf("clicking [Stderr] failed: filter=%q expanded=%v", fs.OutputBox.InlineBash[bashItemID].Filter, fs.OutputBox.ExpandedItems[bashItemID])
 	}
 
 	// Click Help [?] chip on Primary Focus Mode bottom bar -> opens help modal!
@@ -893,7 +873,7 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 	}
 }
 
-func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T) {
+func TestFocusModeCtrlNCtrlBClearsCaptureAndFocusesNewTabLastRow(t *testing.T) {
 	m := NewBasicStateModel()
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	m = updated.(BasicStateModel)
@@ -901,19 +881,10 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 	m.OutputBox.AppendUserMessage("primary prompt", "gpt-5", "openai")
 	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
 	_ = m.OutputBox.AppendEvent(&agent.Event{
-		TurnID: "t1", GenerationID: "g1",
-		ToolCall: &agent.ToolCallEvent{
-			CallID: "c-bash-tab", Name: "bash", Arguments: `{"command":"echo hi"}`, Intent: "Run echo",
-			State: agent.ToolCallStateStarted,
-		},
+		TurnID: "t1", GenerationID: "g1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText,
+		Content: "| ColumnAlphaVeryLongHeader | ColumnBetaVeryLongHeader | ColumnGammaVeryLongHeader | ColumnDeltaVeryLongHeader | ColumnEpsilonVeryLongHeader |\n|---|---|---|---|---|\n| val-alpha-long-1 | val-beta-long-2 | val-gamma-long-3 | val-delta-long-4 | val-epsilon-long-5 |\n",
 	})
-	_ = m.OutputBox.AppendEvent(&agent.Event{
-		TurnID: "t1", GenerationID: "g1",
-		ToolCall: &agent.ToolCallEvent{
-			CallID: "c-bash-tab", Name: "bash", Arguments: `{"command":"echo hi"}`, Intent: "Run echo",
-			Result: `{"status":"success","stdout":"hi\n"}`, State: agent.ToolCallStateSucceeded,
-		},
-	})
+	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateSucceeded})
 	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindSubagent, SubagentID: "sub-tab-1",
 		Subagent: &agent.SubagentEvent{
@@ -923,27 +894,35 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 	}})
 	m = updated.(BasicStateModel)
 
-	// Enter Focus Mode on Primary and select the bash widget.
+	// Enter Focus Mode on Primary and capture the overflowing markdown table.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
 	fs := updated.(FullScreenOutputStateModel)
+	var tableID string
+	for id := range fs.OutputBox.CapturableItems {
+		tableID = id
+		break
+	}
+	if tableID == "" {
+		t.Fatal("expected overflowing table in CapturableItems")
+	}
+	fs.OutputBox.FocusItem(tableID)
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	fs = updated.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID == "" {
-		t.Fatal("expected bash widget selected before Ctrl+N")
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("expected table %q captured before Ctrl+N, got %q", tableID, fs.OutputBox.CapturedItemID)
 	}
-	if !strings.Contains(ansi.Strip(fs.statusBar()), "[m/1/2] Stream") {
-		t.Fatalf("expected widget hints before Ctrl+N, got %q", ansi.Strip(fs.statusBar()))
+	if !strings.Contains(ansi.Strip(fs.statusBar()), "[Esc] Release") {
+		t.Fatalf("expected captured table hints before Ctrl+N, got %q", ansi.Strip(fs.statusBar()))
 	}
 
-	// Ctrl+N switches to sub-tab-1: must clear SelectedItemID & SelectionStack, focus last row of sub-tab-1, and restore subagent session hints.
-	fs.OutputBox.SelectionStack = []string{"group:outer"}
+	// Ctrl+N switches to sub-tab-1: must clear CapturedItemID, focus last row of sub-tab-1, and show subagent session hints.
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
 	fs = updated.(FullScreenOutputStateModel)
 	if fs.ActiveTabID != "sub-tab-1" {
 		t.Fatalf("ActiveTabID = %q, want sub-tab-1", fs.ActiveTabID)
 	}
-	if fs.OutputBox.SelectedItemID != "" || len(fs.OutputBox.SelectionStack) != 0 {
-		t.Fatalf("Ctrl+N retained stale selection: id=%q stack=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.SelectionStack)
+	if fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("Ctrl+N retained stale capture: id=%q", fs.OutputBox.CapturedItemID)
 	}
 	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
 		t.Fatalf("Ctrl+N did not focus last row of subagent tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
@@ -952,16 +931,15 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 		t.Fatalf("Ctrl+N did not restore subagent session hints: %q", bar)
 	}
 
-	// Select a widget on sub-tab-1 and Ctrl+B back to Primary.
-	fs.OutputBox.SelectedItemID = "subagent-setup"
-	fs.OutputBox.SelectionStack = []string{"group:sub-outer"}
+	// Simulate capture on sub-tab-1 and Ctrl+B back to Primary.
+	fs.OutputBox.CapturedItemID = "table:sub:0"
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
 	fs = updated.(FullScreenOutputStateModel)
 	if fs.ActiveTabID != "" {
 		t.Fatalf("ActiveTabID after Ctrl+B = %q, want primary", fs.ActiveTabID)
 	}
-	if fs.OutputBox.SelectedItemID != "" || len(fs.OutputBox.SelectionStack) != 0 {
-		t.Fatalf("Ctrl+B retained stale selection: id=%q stack=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.SelectionStack)
+	if fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("Ctrl+B retained stale capture: id=%q", fs.OutputBox.CapturedItemID)
 	}
 	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
 		t.Fatalf("Ctrl+B did not focus last row of primary tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
@@ -971,14 +949,13 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 	}
 }
 
-func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testing.T) {
+func TestSessionSwitchClearsOutputBoxCaptureFocusHoverAndInlineStates(t *testing.T) {
 	m := NewBasicStateModel()
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	m = updated.(BasicStateModel)
 
 	m.OutputBox.AppendUserMessage("old session prompt", "gpt-5", "openai")
-	m.OutputBox.SelectedItemID = "old-item"
-	m.OutputBox.SelectionStack = []string{"old-outer"}
+	m.OutputBox.CapturedItemID = "table:old:0"
 	m.OutputBox.FocusedRow = 42
 	m.OutputBox.Hovered = true
 	m.OutputBox.InlineBash["old-bash"] = &component.InlineBashState{Filter: component.BashStreamFilterStderr}
@@ -998,8 +975,8 @@ func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testi
 	})
 	m = updated.(BasicStateModel)
 
-	if m.OutputBox.SelectedItemID != "" || len(m.OutputBox.SelectionStack) != 0 {
-		t.Fatalf("session switch retained selection: id=%q stack=%v", m.OutputBox.SelectedItemID, m.OutputBox.SelectionStack)
+	if m.OutputBox.CapturedItemID != "" {
+		t.Fatalf("session switch retained capture: id=%q", m.OutputBox.CapturedItemID)
 	}
 	if m.OutputBox.FocusedRow != -1 {
 		t.Fatalf("session switch retained FocusedRow=%d, want -1", m.OutputBox.FocusedRow)
@@ -1017,13 +994,12 @@ func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testi
 		t.Fatalf("session switch retained inline states: bash=%+v tables=%+v", m.OutputBox.InlineBash, m.OutputBox.InlineTables)
 	}
 
-	// Verify refreshTranscript also defensively prunes stale SelectedItemID, SelectionStack, and out-of-range FocusedRow.
-	m.OutputBox.SelectedItemID = "nonexistent-id"
-	m.OutputBox.SelectionStack = []string{"nonexistent-outer"}
+	// Verify refreshTranscript also defensively prunes stale CapturedItemID and out-of-range FocusedRow.
+	m.OutputBox.CapturedItemID = "table:nonexistent:0"
 	m.OutputBox.FocusedRow = 999
 	m.OutputBox.Refresh()
-	if m.OutputBox.SelectedItemID != "" || len(m.OutputBox.SelectionStack) != 0 {
-		t.Fatalf("refreshTranscript did not prune stale selection: id=%q stack=%v", m.OutputBox.SelectedItemID, m.OutputBox.SelectionStack)
+	if m.OutputBox.CapturedItemID != "" {
+		t.Fatalf("refreshTranscript did not prune stale capture: id=%q", m.OutputBox.CapturedItemID)
 	}
 	if m.OutputBox.FocusedRow >= len(m.OutputBox.RowOwners) {
 		t.Fatalf("refreshTranscript did not clamp FocusedRow=%d (len=%d)", m.OutputBox.FocusedRow, len(m.OutputBox.RowOwners))
@@ -1154,8 +1130,8 @@ func TestFocusModeUnselectedActionBarAndDismissedSubagentOpen(t *testing.T) {
 	fs.OutputBox.Refresh()
 	fs.OutputBox.FocusedRow = fs.OutputBox.TitleRows[bashID] + 1
 	fs.OutputBox.Refresh()
-	if fs.OutputBox.SelectedItemID != "" || !fs.OutputBox.IsOnActionBarRow() {
-		t.Fatalf("expected unselected action bar row, selected=%q onBar=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.IsOnActionBarRow())
+	if fs.OutputBox.CapturedItemID != "" || !fs.OutputBox.IsOnActionBarRow() {
+		t.Fatalf("expected action bar row without capture, captured=%q onBar=%v", fs.OutputBox.CapturedItemID, fs.OutputBox.IsOnActionBarRow())
 	}
 
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
@@ -1450,5 +1426,124 @@ func TestFocusModeNavigationHistoryStack(t *testing.T) {
 	fs5, ok = updated.(FullScreenOutputStateModel)
 	if !ok || fs5.ActiveTabID != "" {
 		t.Fatalf("dismissing sub-A opened from Primary Focus Mode should pop back to Primary Focus Mode, got (%T, active=%q)", updated, fs5.ActiveTabID)
+	}
+}
+
+func TestFocusModeLineFirstNavStackSingleButtonBarAndReleaseClick(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 70, Height: 24})
+	m = updated.(BasicStateModel)
+
+	m.OutputBox.AppendUserMessage("primary", "gpt-5", "openai")
+	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+	_ = m.OutputBox.AppendEvent(&agent.Event{
+		TurnID: "t1", GenerationID: "g1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText,
+		Content: "| ColumnAlphaVeryLong | ColumnBetaVeryLong | ColumnGammaVeryLong | ColumnDeltaVeryLong |\n|---|---|---|---|\n| val-1 | val-2 | val-3 | val-4 |\n",
+	})
+	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateSucceeded})
+
+	for _, id := range []string{"sub-1", "sub-2"} {
+		updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+			Kind: agent.EventKindSubagent, SubagentID: id,
+			Subagent: &agent.SubagentEvent{
+				SubagentID: id, Name: id, Status: agent.SubagentStatusRunning,
+				Setup: &agent.SubagentSetup{ProfileName: id, Prompt: "work"},
+			},
+		}})
+		m = updated.(BasicStateModel)
+	}
+	// Add a spawn_subagent tool inside sub-1 so it has a single-button [Open Session] action bar.
+	for _, tab := range m.Subagents {
+		if tab.ID == "sub-1" {
+			_ = tab.Conversation.AppendEvent(&agent.Event{TurnID: "ts", GenerationID: "gs", GenerationState: agent.GenerationStateStarted})
+			_ = tab.Conversation.AppendEvent(&agent.Event{
+				TurnID: "ts", GenerationID: "gs",
+				ToolCall: &agent.ToolCallEvent{
+					CallID: "c-nested", Name: "spawn_subagent", Arguments: `{"agent":"sub-2","prompt":"nested"}`,
+					State: agent.ToolCallStateStarted,
+				},
+			})
+			_ = tab.Conversation.AppendEvent(&agent.Event{
+				TurnID: "ts", GenerationID: "gs",
+				ToolCall: &agent.ToolCallEvent{
+					CallID: "c-nested", Name: "spawn_subagent", Arguments: `{"agent":"sub-2","prompt":"nested"}`,
+					Result: `{"subagent_id":"sub-2","output":"ok"}`, State: agent.ToolCallStateSucceeded,
+				},
+			})
+			_ = tab.Conversation.AppendEvent(&agent.Event{TurnID: "ts", GenerationID: "gs", GenerationState: agent.GenerationStateSucceeded})
+		}
+	}
+
+	// 1. Primary Focus Mode: capture overflowing table, then click [Esc] Release on bottom bar.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := updated.(FullScreenOutputStateModel)
+	var tableID string
+	for id := range fs.OutputBox.CapturableItems {
+		tableID = id
+		break
+	}
+	if tableID == "" {
+		t.Fatal("missing overflowing table in CapturableItems")
+	}
+	fs.OutputBox.FocusItem(tableID)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("expected table captured, got %q", fs.OutputBox.CapturedItemID)
+	}
+	barText := ansi.Strip(fs.statusBar())
+	releaseIdx := strings.Index(barText, "[Esc] Release")
+	if releaseIdx < 0 {
+		t.Fatalf("missing [Esc] Release in captured table bar: %q", barText)
+	}
+	updated, _ = fs.Update(tea.MouseMsg{X: ansi.StringWidth(barText[:releaseIdx]) + 1, Y: fs.contentHeight(), Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("clicking [Esc] Release did not release table capture: %q", fs.OutputBox.CapturedItemID)
+	}
+
+	// 2. Open sub-1 from Primary Focus Mode, expand nested spawn_subagent, focus its single-button [Open Session] row.
+	// Pressing Left/Right must be consumed as no-op and NOT switch to sibling sub-2!
+	updated, _ = fs.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-1"})
+	fs = updated.(FullScreenOutputStateModel)
+	var spawnID string
+	for _, item := range fs.OutputBox.Transcript.Snapshot().Items {
+		if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
+			spawnID = string(item.ID)
+			break
+		}
+	}
+	if spawnID == "" {
+		t.Fatal("missing spawn_subagent item in sub-1")
+	}
+	fs.OutputBox.FocusItem(spawnID)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter}) // expand spawn_subagent on Line 0
+	fs = updated.(FullScreenOutputStateModel)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyDown}) // move onto [Open Session] action bar row
+	fs = updated.(FullScreenOutputStateModel)
+	if !fs.OutputBox.IsOnActionBarRow() {
+		t.Fatalf("expected FocusedRow on Open Session action bar row, got %d", fs.OutputBox.FocusedRow)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-1" {
+		t.Fatalf("Right on single-button action bar switched subagent tab to %q", fs.ActiveTabID)
+	}
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-1" {
+		t.Fatalf("Left on single-button action bar switched subagent tab to %q", fs.ActiveTabID)
+	}
+
+	// 3. Single Esc unwinds navStack back to Primary Focus Mode in one press (no double-Esc)!
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok || fs.ActiveTabID != "" {
+		t.Fatalf("single Esc did not pop navStack back to Primary Focus Mode: (%T, active=%q)", updated, fs.ActiveTabID)
+	}
+	// Next single Esc exits Focus Mode to BasicStateModel.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if _, isBasic := updated.(BasicStateModel); !isBasic {
+		t.Fatalf("Esc in Primary Focus Mode did not exit to BasicStateModel, got %T", updated)
 	}
 }

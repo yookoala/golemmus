@@ -226,7 +226,7 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		model.Focus = FocusOutputBox
 		model.InputBox.Blur()
 		model.OutputBox.Focused = true
-		model.OutputBox.SelectLastWidget()
+		model.OutputBox.FocusLastRow()
 	} else {
 		model.Focus = FocusInputBox
 		model.OutputBox.Focused = false
@@ -715,7 +715,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.OpenSubagentFocusMsg:
 		if m.OpenSubagentTab(msg.SubagentID) {
 			m.SessionError = ""
-			m.OutputBox.ResetSelection()
+			m.OutputBox.ResetCapture()
 			m.OutputBox.FocusedRow = -1
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), m.loadSubagentTranscriptCmd(msg.SubagentID)
 		}
@@ -996,7 +996,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+n" && m.CycleTab(1) {
 			if m.ActiveSubagentTab() != nil {
-				m.OutputBox.ResetSelection()
+				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
 				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 			}
@@ -1005,7 +1005,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+b" && m.CycleTab(-1) {
 			if m.ActiveSubagentTab() != nil {
-				m.OutputBox.ResetSelection()
+				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
 				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 			}
@@ -1063,7 +1063,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Type == tea.KeyEsc && m.Focus == FocusOutputBox && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
-			if m.OutputBox.SelectedItemID != "" {
+			if m.OutputBox.CapturedItemID != "" || m.OutputBox.IsBashConfirmActive() {
 				var cmd tea.Cmd
 				m.OutputBox, cmd = m.OutputBox.Update(msg)
 				return m, cmd
@@ -1463,8 +1463,9 @@ func (m *BasicStateModel) activateCurrentTab() {
 		m.Focus = FocusOutputBox
 		m.InputBox.Blur()
 		m.OutputBox.Focused = true
-		m.OutputBox.ResetSelection()
-		m.OutputBox.SelectLastWidget()
+		m.OutputBox.ResetCapture()
+		m.OutputBox.FocusedRow = -1
+		m.OutputBox.FocusLastRow()
 	} else {
 		m.Focus = FocusInputBox
 		m.OutputBox.Focused = false

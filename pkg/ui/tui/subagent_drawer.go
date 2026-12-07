@@ -453,7 +453,7 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (t
 	switch item.Kind {
 	case bgDrawerSubagent:
 		if m.SelectTab(item.SubagentID) {
-			m.OutputBox.ResetSelection()
+			m.OutputBox.ResetCapture()
 			m.OutputBox.FocusedRow = -1
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), m.loadSubagentTranscriptCmd(item.SubagentID)
 		}
@@ -467,7 +467,7 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (t
 			m.InputBox.Blur()
 			m.resize(m.ViewWidth, m.ViewHeight)
 			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
-			m.OutputBox.ExpandAndSelectItem(itemID)
+			m.OutputBox.ExpandAndFocusItem(itemID)
 			return *m, nil
 		}
 		m.Focus = FocusInputBox

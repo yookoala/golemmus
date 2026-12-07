@@ -879,8 +879,8 @@ func TestBasicOutputMarginIsOutsideOutputMouseBounds(t *testing.T) {
 
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: marginY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != "" {
-		t.Fatalf("click on output/input margin selected item %q", model.OutputBox.SelectedItemID)
+	if model.OutputBox.CapturedItemID != "" || model.OutputBox.FocusedRow != -1 {
+		t.Fatalf("click on output/input margin affected output: captured=%q focusedRow=%d", model.OutputBox.CapturedItemID, model.OutputBox.FocusedRow)
 	}
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: marginY, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
 	model = updated.(BasicStateModel)
@@ -2235,19 +2235,19 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	if model.Focus != FocusInputBox || !model.InputBox.Focused || !model.OutputBox.CollapsedItems[reasoningID] {
 		t.Fatalf("output click did not preserve input focus and collapse expanded reasoning: focus=%v collapsed=%v", model.Focus, model.OutputBox.CollapsedItems[reasoningID])
 	}
-	// Click on collapsed reasoning expands AND selects it.
+	// Click on collapsed reasoning expands it without capturing.
 	updated, _ = model.Update(click)
 	model = updated.(BasicStateModel)
-	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.SelectedItemID != reasoningID {
-		t.Fatalf("second click on collapsed reasoning did not expand & select it: collapsed=%v selected=%q", model.OutputBox.CollapsedItems[reasoningID], model.OutputBox.SelectedItemID)
+	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.FocusedItemID() != reasoningID || model.OutputBox.CapturedItemID != "" {
+		t.Fatalf("second click on collapsed reasoning did not expand & focus it: collapsed=%v focused=%q captured=%q", model.OutputBox.CollapsedItems[reasoningID], model.OutputBox.FocusedItemID(), model.OutputBox.CapturedItemID)
 	}
 
 	model.Focus = FocusInputBox
 	model.InputBox.Focused = true
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || !model.InputBox.Focused || model.OutputBox.SelectedItemID != reasoningID {
-		t.Fatal("clicking the output title should preserve input focus without changing selection")
+	if model.Focus != FocusInputBox || !model.InputBox.Focused || model.OutputBox.FocusedItemID() != reasoningID {
+		t.Fatal("clicking the output title should preserve input focus without changing focused item")
 	}
 	var toolID string
 	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
@@ -2261,16 +2261,11 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	}
 	toolSpan := model.OutputBox.ItemRows[toolID]
 	toolClick := tea.MouseMsg{X: 2, Y: toolSpan.Start - model.OutputBox.Viewport.YOffset + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
-	// First click outside selected reasoning deselects reasoning; second click expands & selects collapsed tool.
+	// Single click on collapsed tool Line 0 immediately expands & focuses it (no extra deselect click needed).
 	updated, _ = model.Update(toolClick)
 	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != "" {
-		t.Fatalf("click outside selected reasoning should deselect it, got %q", model.OutputBox.SelectedItemID)
-	}
-	updated, _ = model.Update(toolClick)
-	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != toolID || !model.OutputBox.ExpandedItems[toolID] {
-		t.Fatal("click on collapsed tool row did not select and expand it")
+	if model.OutputBox.FocusedItemID() != toolID || !model.OutputBox.ExpandedItems[toolID] {
+		t.Fatal("click on collapsed tool row did not expand and focus it")
 	}
 
 	model.Focus = FocusInputBox
@@ -2282,13 +2277,13 @@ func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
 	}
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.Viewport.Height + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != toolID {
-		t.Fatal("click below output box changed selection")
+	if model.OutputBox.FocusedItemID() != toolID {
+		t.Fatal("click below output box changed focused item")
 	}
 	model.MouseMode = false
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: toolClick.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || model.OutputBox.SelectedItemID != toolID {
+	if model.Focus != FocusInputBox || !model.OutputBox.ExpandedItems[toolID] {
 		t.Fatal("mouse event changed output while mouse mode was off")
 	}
 }
@@ -2320,8 +2315,8 @@ func TestBasicStateModelMouseRoutesUntitledOutputFromFirstRow(t *testing.T) {
 	}
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.ItemRows[reasoningID].Start, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != reasoningID {
-		t.Fatalf("second output row click selected %q, want %q", model.OutputBox.SelectedItemID, reasoningID)
+	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.FocusedItemID() != reasoningID {
+		t.Fatalf("second output row click did not expand & focus %q: collapsed=%v focused=%q", reasoningID, model.OutputBox.CollapsedItems[reasoningID], model.OutputBox.FocusedItemID())
 	}
 }
 
@@ -2378,8 +2373,8 @@ func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
 	visibleRow = span.Start - model.OutputBox.Viewport.YOffset
 	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != reasoningID {
-		t.Fatal("second scrolled viewport click did not select reasoning row")
+	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.FocusedItemID() != reasoningID {
+		t.Fatal("second scrolled viewport click did not expand & focus reasoning row")
 	}
 
 	updated, _ = model.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
@@ -4916,7 +4911,8 @@ func TestSubagentViewInputlessShortcutsAndControls(t *testing.T) {
 		t.Fatalf("subagent view should hide InputBox:\n%s", view)
 	}
 
-	// Enter toggles the collapsible Subagent Setup block.
+	// Enter on Line 0 of Subagent Setup toggles the collapsible Subagent Setup block.
+	m.OutputBox.FocusFirstRow()
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(BasicStateModel)
 	if collapsed := ansi.Strip(m.OutputBox.Content); !strings.Contains(collapsed, "● Subagent Audit pkg/hub") || strings.Contains(collapsed, "128k ctx") {

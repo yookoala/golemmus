@@ -71,7 +71,7 @@ func TestOutputBox_BashWidgetOpensModalAndSupportsArrowNavigation(t *testing.T) 
 		t.Fatalf("expected bash widget to be focused after KeyDown, got %q", box.FocusedItemID())
 	}
 
-	// Enter expands & selects the bash widget inline (no popup) with live controls.
+	// Enter on Line 0 expands the bash widget inline (no modal, no capture).
 	box.SetBashLiveData(map[string]BashModalData{
 		"call-bash-1": {
 			JobID:        "bash-42",
@@ -87,12 +87,13 @@ func TestOutputBox_BashWidgetOpensModalAndSupportsArrowNavigation(t *testing.T) 
 			},
 		},
 	}, true)
+	bashItemID := box.FocusedItemID()
 	box, cmd = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd != nil {
 		t.Fatalf("expected inline expansion (no modal cmd) on Enter, got %T", cmd())
 	}
-	if box.SelectedItemID == "" {
-		t.Fatal("expected bash widget to be selected after Enter")
+	if !box.ExpandedItems[bashItemID] || box.CapturedItemID != "" {
+		t.Fatalf("expected bash widget expanded without capture, got expanded=%v captured=%q", box.ExpandedItems[bashItemID], box.CapturedItemID)
 	}
 	expandedView := ansi.Strip(box.View())
 	for _, want := range []string{"[Mixed]", "[Stdout]", "[Stderr]", "[Follow]", "[Cmd]", "[Stop]", "SECRET_RAW_CMD", "hello stdout", "warn stderr"} {
@@ -101,21 +102,32 @@ func TestOutputBox_BashWidgetOpensModalAndSupportsArrowNavigation(t *testing.T) 
 		}
 	}
 
-	// Stream filters: '1' = Stdout only, '2' = Stderr only, 'm' = Mixed.
-	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	// Move down to the action bar row and cycle stream filter buttons via Right + Enter.
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if !box.IsOnActionBarRow() {
+		t.Fatalf("expected Down from title to land on action bar row, got row=%d", box.FocusedRow)
+	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight}) // Stdout
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	stdoutView := ansi.Strip(box.View())
 	if !strings.Contains(stdoutView, "hello stdout") || strings.Contains(stdoutView, "warn stderr") {
 		t.Fatalf("stdout filter failed:\n%s", stdoutView)
 	}
-	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight}) // Stderr
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	stderrView := ansi.Strip(box.View())
 	if !strings.Contains(stderrView, "warn stderr") || strings.Contains(stderrView, "hello stdout") {
 		t.Fatalf("stderr filter failed:\n%s", stderrView)
 	}
-	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyLeft}) // Stdout
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyLeft}) // Mixed
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 
-	// Terminate confirmation: 'x' asks confirmation, 'y' emits BashModalTerminateMsg.
-	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	// Navigate to [Stop] button, press Enter -> asks confirmation, 'y' emits BashModalTerminateMsg.
+	for box.InlineBash[bashItemID].FocusedChip != 7 {
+		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight})
+	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !strings.Contains(ansi.Strip(box.View()), "Terminate?") {
 		t.Fatalf("expected inline terminate confirmation:\n%s", ansi.Strip(box.View()))
 	}
@@ -128,13 +140,9 @@ func TestOutputBox_BashWidgetOpensModalAndSupportsArrowNavigation(t *testing.T) 
 		t.Fatalf("unexpected terminate msg: %#v", termMsg)
 	}
 
-	// Esc deselects without collapsing.
-	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if box.SelectedItemID != "" {
-		t.Fatalf("expected Esc to deselect inline bash, got %q", box.SelectedItemID)
-	}
+	// Widget remains expanded after stop confirmation finishes.
 	if !strings.Contains(ansi.Strip(box.View()), "hello stdout") {
-		t.Fatalf("Esc should not collapse inline bash widget")
+		t.Fatalf("inline bash widget should remain expanded")
 	}
 }
 
@@ -255,8 +263,8 @@ func TestOutputBox_InlineBashAndTableHitRegionsAndScrolling(t *testing.T) {
 	if itemID == "" {
 		t.Fatal("FindBashItemID failed to locate bash item")
 	}
-	if !box.ExpandAndSelectItem(itemID) {
-		t.Fatal("ExpandAndSelectItem failed")
+	if !box.ExpandAndFocusItem(itemID) {
+		t.Fatal("ExpandAndFocusItem failed")
 	}
 	// Click [Stderr] hit region directly.
 	var stderrHit MouseHitRegion
@@ -320,8 +328,8 @@ func TestOutputBox_InlineBashAndTableHitRegionsAndScrolling(t *testing.T) {
 	}
 	box.FocusItem(tableID)
 	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if box.SelectedItemID != tableID {
-		t.Fatalf("expected table %q selected, got %q", tableID, box.SelectedItemID)
+	if box.CapturedItemID != tableID {
+		t.Fatalf("expected overflowing table %q captured, got %q", tableID, box.CapturedItemID)
 	}
 	var rightHit MouseHitRegion
 	for _, h := range box.HitRegions {
@@ -339,7 +347,7 @@ func TestOutputBox_InlineBashAndTableHitRegionsAndScrolling(t *testing.T) {
 	}
 }
 
-func TestOutputBox_ConfinedSelectionCursorAndBashControlBarKeyboardNav(t *testing.T) {
+func TestOutputBox_FreeCursorAndBashControlBarKeyboardNav(t *testing.T) {
 	box := NewOutputBoxModel()
 	box.SetSize(80, 24)
 	box.ShowFocusIndicator = true
@@ -373,27 +381,23 @@ func TestOutputBox_ConfinedSelectionCursorAndBashControlBarKeyboardNav(t *testin
 	}, true)
 
 	itemID := box.FindBashItemID("j-nav", "c-nav")
-	if !box.ExpandAndSelectItem(itemID) {
-		t.Fatal("ExpandAndSelectItem failed")
+	if !box.ExpandAndFocusItem(itemID) {
+		t.Fatal("ExpandAndFocusItem failed")
 	}
 	span := box.ItemRows[itemID]
 	ctrlRow := box.TitleRows[itemID] + 1
 
-	// 1. Confined cursor: Up at top and hover outside cannot leave [span.Start, span.End-1].
+	// 1. Free cursor: Up from title row leaves the bash widget freely (never trapped).
 	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyUp})
-	if box.FocusedRow < span.Start || box.FocusedRow >= span.End {
-		t.Fatalf("Up escaped selected widget: row=%d span=%+v", box.FocusedRow, span)
+	if box.FocusedRow >= span.Start {
+		t.Fatalf("Up from bash title should move freely above widget: row=%d span=%+v", box.FocusedRow, span)
 	}
-	box.HoverAtRow(1) // user message outside bash widget
-	if box.FocusedRow < span.Start || box.FocusedRow >= span.End {
-		t.Fatalf("HoverAtRow escaped selected widget: row=%d span=%+v", box.FocusedRow, span)
+	box.HoverAtRow(ctrlRow)
+	if box.FocusedRow != ctrlRow {
+		t.Fatalf("HoverAtRow to control bar failed: row=%d want=%d", box.FocusedRow, ctrlRow)
 	}
 
-	// 2. Down moves FocusedRow onto the control bar; Right x2 selects [Stderr]; Enter activates it!
-	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if box.FocusedRow != ctrlRow {
-		t.Fatalf("Down from title did not land on control bar: row=%d want=%d", box.FocusedRow, ctrlRow)
-	}
+	// 2. Right x2 selects [Stderr]; Enter activates it!
 	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight}) // [Stdout]
 	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight}) // [Stderr]
 	if box.InlineBash[itemID].FocusedChip != 2 {
@@ -404,34 +408,46 @@ func TestOutputBox_ConfinedSelectionCursorAndBashControlBarKeyboardNav(t *testin
 		t.Fatalf("Enter on focused [Stderr] chip set filter=%q, want stderr", box.InlineBash[itemID].Filter)
 	}
 
-	// 2b. Navigate to [Stop] (last chip, index 7) and press Enter -> FocusedChip resets to 0 ([y] Yes) so Enter immediately confirms terminate!
+	// 2b. Navigate to [Stop] (last chip, index 7) and press Enter -> ConfirmTerminate active;
+	// moving Down off the action bar automatically clears ConfirmTerminate!
 	for box.InlineBash[itemID].FocusedChip != 7 {
 		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight})
 	}
 	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if !box.InlineBash[itemID].ConfirmTerminate || box.InlineBash[itemID].FocusedChip != 0 {
-		t.Fatalf("Enter on [Stop] did not reset FocusedChip to 0: confirm=%v chip=%d", box.InlineBash[itemID].ConfirmTerminate, box.InlineBash[itemID].FocusedChip)
+		t.Fatalf("Enter on [Stop] did not enter ConfirmTerminate: confirm=%v chip=%d", box.InlineBash[itemID].ConfirmTerminate, box.InlineBash[itemID].FocusedChip)
 	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if box.InlineBash[itemID].ConfirmTerminate {
+		t.Fatal("moving off action bar row did not clear ConfirmTerminate")
+	}
+
+	// 2c. Enter on plain body line of bash widget is a no-op (does not collapse or capture).
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !box.ExpandedItems[itemID] || box.CapturedItemID != "" {
+		t.Fatalf("Enter on plain body line should be a no-op: expanded=%v captured=%q", box.ExpandedItems[itemID], box.CapturedItemID)
+	}
+
+	// 2d. Return to action bar, enter ConfirmTerminate, press Enter -> emits BashModalTerminateMsg.
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyUp})
+	for box.InlineBash[itemID].FocusedChip != 7 {
+		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight})
+	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	var stopCmd tea.Cmd
 	box, stopCmd = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if stopCmd == nil {
-		t.Fatal("Enter on focused [y] Yes chip did not emit BashModalTerminateMsg")
+		t.Fatal("Enter on focused Yes chip did not emit BashModalTerminateMsg")
 	}
 	if termMsg, ok := stopCmd().(BashModalTerminateMsg); !ok || termMsg.JobID != "j-nav" {
 		t.Fatalf("unexpected terminate msg: %#v", termMsg)
 	}
 
-	// 3. Down repeatedly stays confined inside [span.Start, span.End-1].
+	// 3. Down repeatedly moves freely past the bash widget onto subsequent items.
 	for i := 0; i < 15; i++ {
 		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})
 	}
-	if box.FocusedRow < span.Start || box.FocusedRow >= span.End {
-		t.Fatalf("repeated Down escaped selected widget: row=%d span=%+v", box.FocusedRow, span)
-	}
-
-	// 4. Clicking outside selected widget deselects it without collapsing.
-	box.ClickAt(2, 1)
-	if box.SelectedItemID != "" || !box.ExpandedItems[itemID] {
-		t.Fatalf("clicking outside should deselect without collapsing: selected=%q expanded=%v", box.SelectedItemID, box.ExpandedItems[itemID])
+	if box.FocusedRow < span.End {
+		t.Fatalf("repeated Down should move freely past bash widget: row=%d span=%+v", box.FocusedRow, span)
 	}
 }

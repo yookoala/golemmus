@@ -91,10 +91,10 @@ func TestOutputBoxGlobalReasoningCollapsedSetting(t *testing.T) {
 		t.Fatalf("expected single-line collapsed reasoning after SetReasoningCollapsed(true), got %q", collapsed)
 	}
 
-	model.SelectedItemID = string(model.Transcript.Snapshot().Items[0].ID)
-	model.toggleSelectedItem()
+	model.FocusItem(string(model.Transcript.Snapshot().Items[0].ID))
+	model.ActivateFocusedLine()
 	if toggled := ansi.Strip(model.Content); !strings.Contains(toggled, "Thought (") || !strings.Contains(toggled, "detailed chain of thought") {
-		t.Fatalf("expected selected reasoning to toggle open under global collapse, got %q", toggled)
+		t.Fatalf("expected focused reasoning to toggle open under global collapse, got %q", toggled)
 	}
 
 	model.SetReasoningCollapsed(true)
@@ -294,40 +294,41 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
 		t.Fatalf("tool details should be collapsed initially: %q", model.Content)
 	}
-	// Enter on collapsed tool expands AND selects it.
+	// Enter on collapsed tool Line 0 expands it without capturing.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if model.SelectedItemID != toolID {
-		t.Fatalf("Enter on collapsed tool did not select %q: got %q", toolID, model.SelectedItemID)
+	if model.CapturedItemID != "" {
+		t.Fatalf("Enter on collapsed tool should not capture, got %q", model.CapturedItemID)
 	}
 	visible := ansi.Strip(model.Content)
 	if !strings.Contains(visible, `{"path":"a.txt"}`) || !strings.Contains(visible, "file contents") {
 		t.Fatalf("expanded tool details missing: %q", visible)
 	}
-	// Esc deselects without collapsing.
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if model.SelectedItemID != "" {
-		t.Fatalf("Esc did not clear selection: got %q", model.SelectedItemID)
-	}
-	if !strings.Contains(ansi.Strip(model.Content), "file contents") {
-		t.Fatalf("Esc should not collapse expanded tool")
-	}
-	// Enter on already-expanded tool collapses & unselects it.
+	// Moving down onto a plain body line: Enter is a no-op (does not collapse).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
-		t.Fatalf("second Enter did not collapse tool details: %q", model.Content)
+	if !strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("Enter on plain body line should not collapse expanded tool")
 	}
-	// '\'' expands without selecting, and '\'' again collapses (and '/' does not toggle).
+	// '\'' on a plain body line collapses the enclosing expanded tool and focuses its title row.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
+	if strings.Contains(model.Content, `{"path":"a.txt"}`) || strings.Contains(model.Content, "file contents") {
+		t.Fatalf("'\\'' on body line did not collapse tool details: %q", model.Content)
+	}
+	if model.FocusedRow != model.TitleRows[toolID] {
+		t.Fatalf("'\\'' did not focus title row %d, got %d", model.TitleRows[toolID], model.FocusedRow)
+	}
+	// '/' does not toggle expansion; '\'' on Line 0 expands, and Enter on Line 0 collapses.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	if strings.Contains(ansi.Strip(model.Content), "file contents") {
 		t.Fatalf("'/' should no longer toggle expansion")
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
-	if model.SelectedItemID != "" || !strings.Contains(ansi.Strip(model.Content), "file contents") {
-		t.Fatalf("'\\'' should expand without selecting: selected=%q", model.SelectedItemID)
+	if model.CapturedItemID != "" || !strings.Contains(ansi.Strip(model.Content), "file contents") {
+		t.Fatalf("'\\'' should expand without capturing: captured=%q", model.CapturedItemID)
 	}
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if strings.Contains(ansi.Strip(model.Content), "file contents") {
-		t.Fatalf("second '\\'' should collapse tool details")
+		t.Fatalf("Enter on expanded tool Line 0 should collapse tool details")
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	if model.FocusedItemID() != toolID {
@@ -342,31 +343,46 @@ func TestOutputBoxKeyboardSelectionAndExpansion(t *testing.T) {
 	}
 }
 
-func TestOutputBoxSelectionSurvivesStreamingAndResize(t *testing.T) {
+func TestOutputBoxCaptureSurvivesStreamingAndResize(t *testing.T) {
 	model := NewOutputBoxModel()
-	model.SetSize(30, 8)
-	model.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long prompt ", 8), "", "")
+	model.SetSize(30, 10)
+	model.AppendUserMessageForTurn("prompt", "turn-1", "show wide table", "", "")
 	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
-	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
-	model.MoveSelection(1)
-	selectedID := model.SelectedItemID
-	model.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: strings.Repeat("answer ", 20)})
-	model.SetSize(8, 5)
-	if model.SelectedItemID != selectedID || model.ItemRows[string(selectedID)].End <= model.ItemRows[string(selectedID)].Start {
-		t.Fatalf("selection did not survive updates: selected=%q rows=%+v", model.SelectedItemID, model.ItemRows)
+	model.AppendEvent(&agent.Event{
+		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText,
+		Content: "| ColumnAlphaLong | ColumnBetaLong | ColumnGammaLong |\n|---|---|---|\n| val-alpha-1 | val-beta-1 | val-gamma-1 |\n",
+	})
+	var tableID string
+	for id := range model.ItemRows {
+		if _, _, ok := ParseTableSubwidgetID(id); ok {
+			tableID = id
+			break
+		}
 	}
-	span := model.ItemRows[string(selectedID)]
+	if tableID == "" {
+		t.Fatal("missing wide table subwidget")
+	}
+	model.FocusItem(tableID)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.CapturedItemID != tableID {
+		t.Fatalf("expected wide table %q captured, got %q", tableID, model.CapturedItemID)
+	}
+	model.SetSize(24, 6)
+	if model.CapturedItemID != tableID || model.ItemRows[tableID].End <= model.ItemRows[tableID].Start {
+		t.Fatalf("capture did not survive resize: captured=%q rows=%+v", model.CapturedItemID, model.ItemRows)
+	}
+	span := model.ItemRows[tableID]
 	top, bottom := model.Viewport.YOffset, model.Viewport.YOffset+model.Viewport.Height
 	if span.End-span.Start > model.Viewport.Height {
 		if span.Start != top {
-			t.Fatalf("resize did not position oversized selected item at viewport start: span=%+v viewport=%d..%d", span, top, bottom)
+			t.Fatalf("resize did not position oversized captured table at viewport start: span=%+v viewport=%d..%d", span, top, bottom)
 		}
 	} else if span.Start < top || span.End > bottom {
-		t.Fatalf("resize hid selected item: span=%+v viewport=%d..%d", span, top, bottom)
+		t.Fatalf("resize hid captured table: span=%+v viewport=%d..%d", span, top, bottom)
 	}
 }
 
-func TestOutputBoxSelectionScrollsSelectedItemIntoView(t *testing.T) {
+func TestOutputBoxFocusScrollsFocusedRowIntoView(t *testing.T) {
 	model := NewOutputBoxModel()
 	model.SetSize(30, 5)
 	if err := model.AppendUserMessageForTurn("prompt", "turn-1", "question", "", ""); err != nil {
@@ -382,21 +398,21 @@ func TestOutputBoxSelectionScrollsSelectedItemIntoView(t *testing.T) {
 		}
 	}
 	model.Viewport.SetYOffset(0)
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	span := model.ItemRows[model.SelectedItemID]
+	for i := 0; i < 8; i++ {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	}
 	top := model.Viewport.YOffset
 	bottom := top + model.Viewport.Height
-	if span.Start < top || span.End > bottom {
-		t.Fatalf("selected item is not in viewport: selection=%q span=%+v viewport=%d..%d", model.SelectedItemID, span, top, bottom)
+	if model.FocusedRow < top || model.FocusedRow >= bottom {
+		t.Fatalf("focused row is not in viewport: row=%d viewport=%d..%d", model.FocusedRow, top, bottom)
 	}
 }
 
 func TestOutputBoxNavigationHandlesEmptyTranscript(t *testing.T) {
 	model := NewOutputBoxModel()
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	if model.SelectedItemID != "" {
-		t.Fatalf("empty transcript selected %q", model.SelectedItemID)
+	if model.CapturedItemID != "" || model.FocusedRow != -1 {
+		t.Fatalf("empty transcript captured=%q focusedRow=%d", model.CapturedItemID, model.FocusedRow)
 	}
 }
 
@@ -718,11 +734,17 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		Type:     agent.EventTypeToolCallResponse,
 		ToolCall: &agent.ToolCallEvent{CallID: "c2", Name: "read", Arguments: `{"filename":"b.go"}`, Intent: `Read file "b.go"`, Result: "package b", State: agent.ToolCallStateSucceeded},
 	})
-	model.MoveSelection(1)
-	if !strings.HasPrefix(model.SelectedItemID, "group:") {
-		t.Fatalf("SelectedItemID = %q, want group:*", model.SelectedItemID)
+	var groupID string
+	for id := range model.ItemRows {
+		if strings.HasPrefix(id, "group:") {
+			groupID = id
+			break
+		}
 	}
-	groupID := model.SelectedItemID
+	if groupID == "" {
+		t.Fatalf("expected group:* in ItemRows, got %+v", model.ItemRows)
+	}
+	model.FocusItem(groupID)
 
 	// Press Enter to expand the group.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
@@ -730,7 +752,7 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		t.Fatalf("group did not expand on Enter:\n%s", visible)
 	}
 
-	// Appending a 3rd consecutive read keeps the same stable group ID selected & expanded.
+	// Appending a 3rd consecutive read keeps the same stable group ID expanded.
 	model.AppendEvent(&agent.Event{
 		TurnID: "turn-1", GenerationID: "gen-1",
 		Type:     agent.EventTypeToolCallRequest,
@@ -741,8 +763,8 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		Type:     agent.EventTypeToolCallResponse,
 		ToolCall: &agent.ToolCallEvent{CallID: "c3", Name: "read", Arguments: `{"filename":"c.go"}`, Intent: `Read file "c.go"`, Result: "package c", State: agent.ToolCallStateSucceeded},
 	})
-	if model.SelectedItemID != groupID {
-		t.Fatalf("SelectedItemID changed after group grew: got %q, want %q", model.SelectedItemID, groupID)
+	if !model.ExpandedItems[groupID] {
+		t.Fatalf("group %q did not stay expanded after growing", groupID)
 	}
 	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 3 files (a.go, b.go, c.go)") {
 		t.Fatalf("grown group did not stay expanded with 3 files:\n%s", visible)
@@ -758,9 +780,8 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		t.Fatalf("expected expanded child tool details:\n%s", visible)
 	}
 
-	// First mouse click on group header outside selected child deselects child; second click collapses group.
+	// Single mouse click on group header (Line 0) immediately collapses the expanded group.
 	headerRow := model.ItemRows[groupID].Start - model.Viewport.YOffset
-	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: headerRow})
 	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 3 files (a.go, b.go, c.go)") || strings.Contains(visible, "package a") {
 		t.Fatalf("mouse click did not collapse expanded group:\n%s", visible)
@@ -867,7 +888,7 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 	if err := tr.StartTextRun("text-1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.AppendText("text-1", "# Report\n\n| Env | Status |\n|---|---|\n| prod | ok |\n"); err != nil {
+	if err := tr.AppendText("text-1", "# Report\n\n| ColumnAlphaLong | ColumnBetaLong | ColumnGammaLong | ColumnDeltaLong |\n|---|---|---|---|\n| prod-alpha-1 | ok-beta-1 | gamma-value-1 | delta-value-1 |\n"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
@@ -877,63 +898,73 @@ func TestOutputBoxTableSubwidgetSelectionClickAndReasoningOverlap(t *testing.T) 
 	conv := NewConversationModel()
 	conv.Transcript = tr
 	model := NewOutputBoxModelWithConversation(conv)
-	model.SetSize(60, 30)
+	model.SetSize(45, 30)
 
 	rTableID := TableSubwidgetID("reason-1", 0)
 	aTableID := TableSubwidgetID("text-1", 0)
 
-	// 1. MoveSelection visits reason-1 -> reason-1 table -> text-1 table in document order.
-	model.MoveSelection(1)
-	if model.SelectedItemID != "reason-1" {
-		t.Fatalf("step 1 SelectedItemID = %q, want reason-1", model.SelectedItemID)
+	// 1. Non-overflowing reasoning table is NOT capturable; Enter and click are no-ops for capture.
+	if model.IsTableCapturable(rTableID) {
+		t.Fatalf("small reasoning table %q should not be capturable", rTableID)
 	}
-	model.MoveSelection(1)
-	if model.SelectedItemID != rTableID {
-		t.Fatalf("step 2 SelectedItemID = %q, want %q", model.SelectedItemID, rTableID)
-	}
-	model.MoveSelection(1)
-	if model.SelectedItemID != aTableID {
-		t.Fatalf("step 3 SelectedItemID = %q, want %q", model.SelectedItemID, aTableID)
+	model.FocusItem(rTableID)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.CapturedItemID != "" {
+		t.Fatalf("Enter on non-overflowing table should not capture, got %q", model.CapturedItemID)
 	}
 
-	// 2. Pressing Enter on focused assistant table toggles inline table selection (no popup).
+	// 2. Overflowing assistant table IS capturable: Enter enters capture mode with pan controls.
+	if !model.IsTableCapturable(aTableID) {
+		t.Fatalf("wide assistant table %q should be capturable", aTableID)
+	}
 	var cmd tea.Cmd
-	model.SelectedItemID = ""
 	model.FocusItem(aTableID)
 	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd != nil {
-		t.Fatalf("expected inline table selection (no modal cmd), got %T", cmd())
+		t.Fatalf("expected inline table capture (no modal cmd), got %T", cmd())
 	}
-	if model.SelectedItemID != aTableID {
-		t.Fatalf("Enter did not select table %q, got %q", aTableID, model.SelectedItemID)
+	if model.CapturedItemID != aTableID {
+		t.Fatalf("Enter did not capture overflowing table %q, got %q", aTableID, model.CapturedItemID)
 	}
 	if !strings.Contains(ansi.Strip(model.Content), "[◀]") || !strings.Contains(ansi.Strip(model.Content), "[▶]") {
-		t.Fatalf("selected inline table missing pan controls:\n%s", ansi.Strip(model.Content))
+		t.Fatalf("captured inline table missing pan controls:\n%s", ansi.Strip(model.Content))
 	}
 
-	// 3. Clicking outside currently selected assistant table deselects it; clicking reasoning table selects it inline.
-	rTableSpan := model.ItemRows[rTableID]
+	// 2b. While captured, mouse hover outside does not hijack focus; Right pans table; Esc releases capture.
+	capturedRow := model.FocusedRow
+	model.HoverAtRow(1)
+	if model.FocusedRow != capturedRow || model.CapturedItemID != aTableID {
+		t.Fatalf("mouse hover hijacked focus while captured: row=%d captured=%q", model.FocusedRow, model.CapturedItemID)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if st := model.InlineTables[aTableID]; st == nil || st.ScrollX == 0 {
+		t.Fatalf("Right did not pan captured table: %+v", st)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.CapturedItemID != "" {
+		t.Fatalf("Esc did not release table capture: got %q", model.CapturedItemID)
+	}
+
+	// 3. Clicking overflowing table captures it; clicking outside releases capture without collapsing.
+	aSpan := model.ItemRows[aTableID]
 	model.Viewport.SetYOffset(0)
-	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
-	if model.SelectedItemID != "" {
-		t.Fatalf("click outside selected table should deselect it, got %q", model.SelectedItemID)
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: aSpan.Start + 1})
+	if model.CapturedItemID != aTableID {
+		t.Fatalf("click on overflowing table did not capture %q, got %q", aTableID, model.CapturedItemID)
 	}
-	model, cmd = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rTableSpan.Start + 1})
-	if cmd != nil {
-		t.Fatalf("expected inline table selection without modal cmd, got %T", cmd())
-	}
-	if model.SelectedItemID != rTableID {
-		t.Fatalf("click on reasoning table selected %q, want %q", model.SelectedItemID, rTableID)
-	}
-
-	// 4. Click outside selected reasoning table to deselect, then click expanded reasoning title row to collapse it.
 	rSpan := model.ItemRows["reason-1"]
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
+	if model.CapturedItemID != "" {
+		t.Fatalf("click outside captured table should release capture, got %q", model.CapturedItemID)
+	}
+	if model.isReasoningCollapsed("reason-1") {
+		t.Fatalf("click that releases capture should not also collapse reasoning")
+	}
+
+	// 4. Clicking reasoning Line 0 when not captured collapses it.
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: rSpan.Start})
-	// After collapsing reason-1, MoveSelection(1) should jump straight to aTableID (skipping hidden rTableID).
-	model.MoveSelection(1)
-	if model.SelectedItemID != aTableID {
-		t.Fatalf("after collapsing reasoning, next selectable = %q, want %q", model.SelectedItemID, aTableID)
+	if !model.isReasoningCollapsed("reason-1") {
+		t.Fatalf("click on reasoning Line 0 should collapse it")
 	}
 }
 
@@ -960,11 +991,11 @@ func TestOutputBox_SubagentCollapsibleSubfieldsInteraction(t *testing.T) {
 	model := NewOutputBoxModelWithConversation(conv)
 	model.SetSize(80, 30)
 
-	// Expand and select spawn-1 via Enter.
+	// Expand spawn-1 via Enter on Line 0 (no capture, no trap).
 	model.FocusItem("spawn-1")
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if model.SelectedItemID != "spawn-1" {
-		t.Fatalf("SelectedItemID = %q, want spawn-1", model.SelectedItemID)
+	if !model.ExpandedItems["spawn-1"] || model.CapturedItemID != "" {
+		t.Fatalf("expected spawn-1 expanded without capture, got expanded=%v captured=%q", model.ExpandedItems["spawn-1"], model.CapturedItemID)
 	}
 
 	promptID := SubfieldSubwidgetID("spawn-1", "prompt")
@@ -984,76 +1015,52 @@ func TestOutputBox_SubagentCollapsibleSubfieldsInteraction(t *testing.T) {
 		t.Fatalf("expected 0 blank lines between consecutive collapsed subfields, got prompt=%+v result=%+v", promptSpan, resultSpan)
 	}
 
-	// Move FocusedRow inside selected spawn-1 onto PROMPT and verify cursor stays confined.
-	parentSpan := model.ItemRows["spawn-1"]
-	model.FocusedRow = parentSpan.End - 1
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if model.FocusedRow != parentSpan.End-1 {
-		t.Fatalf("FocusedRow escaped selected parent: got %d, want %d", model.FocusedRow, parentSpan.End-1)
-	}
-
-	// Press ' on PROMPT: toggles expansion without selecting PROMPT.
+	// Press ' on PROMPT Line 0: toggles expansion.
 	model.FocusedRow = promptSpan.Start
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
-	if model.SelectedItemID != "spawn-1" {
-		t.Fatalf("expected SelectedItemID to stay spawn-1 after ', got %q", model.SelectedItemID)
-	}
 	if !model.ExpandedItems[promptID] {
 		t.Fatalf("expected PROMPT subfield to be expanded after '")
 	}
-	// Toggle back collapsed with '.
-	model.FocusedRow = model.ItemRows[promptID].Start
+	// Move onto PROMPT body line (>0): Enter is a no-op, ' collapses PROMPT and focuses its Line 0.
+	promptBodyRow := model.ItemRows[promptID].Start + 1
+	model.FocusedRow = promptBodyRow
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !model.ExpandedItems[promptID] {
+		t.Fatalf("Enter on PROMPT body line should be a no-op")
+	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'\''}})
 	if model.ExpandedItems[promptID] {
-		t.Fatalf("expected PROMPT subfield to be collapsed after second '")
+		t.Fatalf("expected PROMPT subfield to be collapsed after ' on body line")
+	}
+	if model.FocusedRow != model.TitleRows[promptID] {
+		t.Fatalf("expected focus on PROMPT title row %d, got %d", model.TitleRows[promptID], model.FocusedRow)
 	}
 
-	// Move to collapsed RESULT and press Enter: expands & selects RESULT, pushing spawn-1 onto SelectionStack.
+	// Move to collapsed RESULT Line 0 and press Enter: expands RESULT without capturing.
 	resultSpan = model.ItemRows[resultID]
 	model.FocusedRow = resultSpan.Start
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !model.ExpandedItems[resultID] {
-		t.Fatalf("expected RESULT subfield to expand on Enter")
-	}
-	if model.SelectedItemID != resultID {
-		t.Fatalf("SelectedItemID = %q, want %q", model.SelectedItemID, resultID)
-	}
-	if len(model.SelectionStack) != 1 || model.SelectionStack[0] != "spawn-1" {
-		t.Fatalf("SelectionStack = %v, want [spawn-1]", model.SelectionStack)
+	if !model.ExpandedItems[resultID] || model.CapturedItemID != "" {
+		t.Fatalf("expected RESULT subfield to expand without capture: expanded=%v captured=%q", model.ExpandedItems[resultID], model.CapturedItemID)
 	}
 
-	// Esc pops SelectionStack back to parent spawn-1 without collapsing RESULT.
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if model.SelectedItemID != "spawn-1" {
-		t.Fatalf("after Esc, SelectedItemID = %q, want spawn-1", model.SelectedItemID)
-	}
-	if len(model.SelectionStack) != 0 {
-		t.Fatalf("after Esc/ClearSelection, SelectionStack = %v, want empty", model.SelectionStack)
-	}
-	if !model.ExpandedItems[resultID] {
-		t.Fatalf("RESULT should remain expanded after popping selection")
-	}
-
-	// Mouse click on expanded RESULT title row collapses it (since spawn-1 is selected, clicking child toggles it).
+	// Mouse click on expanded RESULT body line focuses it without collapsing.
 	resultSpan = model.ItemRows[resultID]
 	model.Viewport.SetYOffset(0)
+	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: resultSpan.Start + 1})
+	if !model.ExpandedItems[resultID] || model.FocusedRow != resultSpan.Start+1 {
+		t.Fatalf("clicking RESULT body line should focus only: expanded=%v row=%d", model.ExpandedItems[resultID], model.FocusedRow)
+	}
+
+	// Mouse click on expanded RESULT title row (Line 0) collapses it.
 	model, _ = model.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, Y: resultSpan.Start})
 	if model.ExpandedItems[resultID] {
 		t.Fatalf("expected clicking expanded RESULT title row to collapse it")
 	}
 
-	// Re-select RESULT via Enter, then collapse parent spawn-1 and verify child selection + stack are cleaned up.
-	resultSpan = model.ItemRows[resultID]
-	model.FocusedRow = resultSpan.Start
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if model.SelectedItemID != resultID {
-		t.Fatalf("expected RESULT re-selected, got %q", model.SelectedItemID)
-	}
+	// Collapsing parent spawn-1 hides child subfield from ItemRows.
 	model.setWidgetExpanded("spawn-1", false)
 	model.refreshTranscript(false, 0)
-	if model.SelectedItemID != "" || len(model.SelectionStack) != 0 {
-		t.Fatalf("collapsing parent should clear child selection and stack, got selected=%q stack=%v", model.SelectedItemID, model.SelectionStack)
-	}
 	if _, ok := model.ItemRows[resultID]; ok {
 		t.Fatalf("collapsing parent should hide child subfield %q from ItemRows", resultID)
 	}
@@ -1090,9 +1097,9 @@ func TestOutputBox_UnselectedActionBarInteraction(t *testing.T) {
 	model.ExpandedItems["bash-1"] = true
 	model.SetSize(80, 30)
 
-	// 1. Simply expanded (unselected) spawn_subagent: move cursor to Open Session row, Enter emits OpenSubagentFocusMsg.
-	if model.SelectedItemID != "" {
-		t.Fatalf("expected SelectedItemID empty, got %q", model.SelectedItemID)
+	// 1. Expanded spawn_subagent: move cursor to Open Session row, Enter emits OpenSubagentFocusMsg.
+	if model.CapturedItemID != "" {
+		t.Fatalf("expected CapturedItemID empty, got %q", model.CapturedItemID)
 	}
 	spawnActionRow := model.TitleRows["spawn-1"] + 1
 	model.FocusedRow = spawnActionRow
