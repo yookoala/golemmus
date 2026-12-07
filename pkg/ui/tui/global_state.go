@@ -56,9 +56,6 @@ type GlobalState struct {
 	// ReasoningCollapsed controls the default presentation of reasoning output.
 	ReasoningCollapsed bool
 
-	// SidebarVisible controls whether the sidebar is rendered.
-	SidebarVisible bool
-
 	// TokenPeekVisible indicates whether views should present latest-token activity.
 	TokenPeekVisible bool
 

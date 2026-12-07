@@ -175,8 +175,9 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	if model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "fast-forward" || model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "rename" {
 		t.Fatalf("TUI commands are not last in palette listing in the expected order: %+v", model.InputBox.Commands)
 	}
-	baseHeight := dynamicInputBoxHeight(30, 1)
-	outputHeight := 30 - model.InputBox.Height
+	availableHeight := 30 - model.footerBarHeight()
+	baseHeight := dynamicInputBoxHeight(availableHeight, 1)
+	outputHeight := availableHeight - model.InputBox.Height
 	wantOutputHeight := max(1, outputHeight-2-basicOutputMargin(outputHeight))
 	if model.InputBox.Height != baseHeight+5 || model.OutputBox.Height != wantOutputHeight {
 		t.Fatalf("palette sizing input=%d output=%d, want input=%d output=%d", model.InputBox.Height, model.OutputBox.Height, baseHeight+5, wantOutputHeight)
@@ -479,8 +480,8 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	if model.ExecutorID == "local" || model.ExecutorLabel != "test executor (deploy@mock-host)" || model.ExecutorsPopupVisible {
 		t.Fatalf("remote executor switch = id:%q label:%q popup:%t", model.ExecutorID, model.ExecutorLabel, model.ExecutorsPopupVisible)
 	}
-	if !strings.Contains(model.Sidebar.View(), "EXECUTOR") || !strings.Contains(model.Sidebar.View(), "test executor (deploy@mock-host)") {
-		t.Fatalf("sidebar did not display remote executor: %q", model.Sidebar.View())
+	if !strings.Contains(ansi.Strip(model.footerBarView(120)), "test executor (deploy@mock-host)") {
+		t.Fatalf("footer bar did not display remote executor: %q", ansi.Strip(model.footerBarView(120)))
 	}
 	firstProfileID := model.ExecutorID
 
@@ -761,7 +762,6 @@ func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing
 			Conversation:       component.NewConversationModel(),
 			EnterKeyMode:       component.EnterKeyModeNewline,
 			ReasoningCollapsed: true,
-			SidebarVisible:     true,
 			TokenPeekVisible:   true,
 		}
 		model := NewBasicStateModelFromGlobalState(global)
@@ -807,7 +807,8 @@ func TestBasicStateModel_Update(t *testing.T) {
 }
 
 func TestOutputBoxFillsAllocationWithConditionalMargin(t *testing.T) {
-	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 32}, {100, 40, 34}} {
+	// 1-line Footer Bar is always shown when height >= 2, reducing output allocation by 1 row.
+	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 31}, {100, 40, 33}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -831,7 +832,7 @@ func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
 	for _, size := range []struct {
 		width, height, outputHeight, outputRows int
 		margin                                  bool
-	}{{100, 24, 19, 18, true}, {100, 9, 4, 3, true}, {100, 8, 3, 3, false}} {
+	}{{100, 24, 18, 17, true}, {100, 10, 4, 3, true}, {100, 9, 3, 3, false}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -845,16 +846,15 @@ func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
 			if len(viewRows) != size.height {
 				t.Fatalf("layout renders %d rows, want terminal height %d", len(viewRows), size.height)
 			}
-			mainWidth, _, _ := basicPaneWidths(size.width, model.SidebarVisible)
 			inputStart := size.outputRows
 			if size.margin {
-				margin := ansi.Strip(ansi.Truncate(viewRows[inputStart], mainWidth, ""))
+				margin := ansi.Strip(ansi.Truncate(viewRows[inputStart], size.width, ""))
 				if strings.TrimSpace(ansi.Strip(margin)) != "" {
 					t.Fatalf("output/input margin row is not blank: %q", margin)
 				}
 				inputStart++
 			}
-			layoutInput := ansi.Strip(ansi.Truncate(viewRows[inputStart], mainWidth, ""))
+			layoutInput := ansi.Strip(ansi.Truncate(viewRows[inputStart], size.width, ""))
 			if layoutInput != ansi.Strip(strings.Split(model.InputBox.View(), "\n")[0]) {
 				t.Fatalf("input box starts at row %d, got %q", inputStart, viewRows[inputStart])
 			}
@@ -862,77 +862,43 @@ func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
 	}
 }
 
-func TestBasicOutputMarginIsOutsideOutputMouseBounds(t *testing.T) {
-	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
-	model = updated.(BasicStateModel)
-	model.MouseMode = true
-	model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80), "", "")
-	model.OutputBox.AppendEvent(&agent.Event{
-		TurnID: "turn-1", GenerationID: "generation-1",
-		Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning,
-		Content: strings.Repeat("reasoning row\n", 40),
-	})
-	model.OutputBox.Viewport.SetYOffset(0)
-	before := model.OutputBox.Viewport.YOffset
-	marginY := model.OutputBox.Viewport.Height
-
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: marginY, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CapturedItemID != "" || model.OutputBox.FocusedRow != -1 {
-		t.Fatalf("click on output/input margin affected output: captured=%q focusedRow=%d", model.OutputBox.CapturedItemID, model.OutputBox.FocusedRow)
-	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: marginY, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.Viewport.YOffset != before {
-		t.Fatalf("wheel on output/input margin changed output scroll offset from %d to %d", before, model.OutputBox.Viewport.YOffset)
-	}
-}
-
-func TestBasicStateSidebarUsesOuterAllocation(t *testing.T) {
-	for _, size := range []struct{ width, height, sidebarWidth int }{{100, 40, 25}, {160, 45, 32}} {
+func TestBasicStateUsesFullWidthWithCompactFooterAndStatusChrome(t *testing.T) {
+	for _, size := range []struct{ width, height int }{{100, 40}, {160, 45}, {18, 12}, {5, 12}, {1, 12}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
+			model.ModelID = "gpt-5"
+			model.ProviderName = "openai"
+			model.ExecutorLabel = "local"
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
 			model = updated.(BasicStateModel)
-			mainWidth := size.width - size.sidebarWidth - 1
-			inputHeight := 5
-			outputHeight := size.height - inputHeight
-			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
-				t.Fatalf("sidebar outer size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
+
+			if model.InputBox.Width != size.width || model.OutputBox.Width != max(1, size.width-2) {
+				t.Fatalf("main-panel did not use full width %d: input=%d output=%d", size.width, model.InputBox.Width, model.OutputBox.Width)
 			}
-			if model.InputBox.Width != mainWidth || model.OutputBox.Width != mainWidth-2 || model.InputBox.Height != inputHeight || model.OutputBox.Height != outputHeight-2-1 {
-				t.Fatalf("main-panel dimensions changed: input=%dx%d output=%dx%d", model.InputBox.Width, model.InputBox.Height, model.OutputBox.Width, model.OutputBox.Height)
+			view := model.View()
+			if strings.Contains(ansi.Strip(view), "STATUS / API") {
+				t.Fatalf("retired sidebar content appeared in Main UI:\n%s", ansi.Strip(view))
 			}
-			for _, row := range strings.Split(model.View(), "\n") {
+			for _, row := range strings.Split(view, "\n") {
 				if got := ansi.StringWidth(row); got > size.width {
-					t.Fatalf("joined layout row is %d cells wide, terminal width is %d: %q", got, size.width, row)
+					t.Fatalf("row width %d exceeds terminal width %d: %q", got, size.width, row)
 				}
 			}
-
-			model.Sidebar.AgentName = "subagent-researcher"
-			model.Sidebar.SubagentSummary = "1 running · 2 done"
-			updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
-			model = updated.(BasicStateModel)
-			if model.SidebarVisible || model.InputBox.Width != size.width || model.OutputBox.Width != size.width-2 {
-				t.Fatal("hiding the sidebar did not restore the full main-panel allocation")
-			}
-			if model.Sidebar.Width != 0 || model.Sidebar.Height != size.height {
-				t.Fatalf("hidden sidebar allocation = %dx%d, want reserved size 0x%d", model.Sidebar.Width, model.Sidebar.Height, size.height)
-			}
-			updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
-			model = updated.(BasicStateModel)
-			if !model.SidebarVisible || model.Sidebar.AgentName != "subagent-researcher" || model.Sidebar.SubagentSummary != "1 running · 2 done" {
-				t.Fatalf("showing sidebar lost visibility or subagent details: visible=%t agent=%q summary=%q", model.SidebarVisible, model.Sidebar.AgentName, model.Sidebar.SubagentSummary)
-			}
-			if model.Sidebar.Width != size.sidebarWidth || model.Sidebar.Height != size.height {
-				t.Fatalf("restored sidebar size = %dx%d, want %dx%d", model.Sidebar.Width, model.Sidebar.Height, size.sidebarWidth, size.height)
+			if size.width >= 100 {
+				footer := ansi.Strip(model.footerBarView(size.width))
+				for _, want := range []string{"gpt-5 (openai)", "local", "Ready", "Ctrl+F Focus", "Ctrl+A Bg"} {
+					if !strings.Contains(footer, want) {
+						t.Fatalf("footer bar missing %q: %q", want, footer)
+					}
+				}
 			}
 		})
 	}
 }
 
 func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
+	// Compact 1-line Footer Bar reserves 1 row whenever height >= 2 (and includes bg summary,
+	// so having running subagents does not take an extra row when the drawer is closed).
 	tests := []struct {
 		name       string
 		height     int
@@ -941,22 +907,25 @@ func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
 		wantInput  int
 	}{
 		{name: "compact on tall terminal", height: 40, draftLines: 1, wantInput: 5},
-		{name: "dynamic threshold cap", height: 10, draftLines: 2, wantInput: 5},
-		{name: "half-cap still compact", height: 11, draftLines: 2, wantInput: 5},
-		{name: "first growable height", height: 12, draftLines: 2, wantInput: 6},
+		{name: "dynamic threshold cap", height: 11, draftLines: 2, wantInput: 5},
+		{name: "half-cap still compact", height: 12, draftLines: 2, wantInput: 5},
+		{name: "first growable height", height: 13, draftLines: 2, wantInput: 6},
 		{name: "dynamic threshold cap with tabs", height: 11, tabs: true, draftLines: 2, wantInput: 5},
 		{name: "half-cap compact with tabs", height: 12, tabs: true, draftLines: 2, wantInput: 5},
 		{name: "first growable height with tabs", height: 13, tabs: true, draftLines: 2, wantInput: 6},
 		{name: "one row per draft line", height: 40, draftLines: 6, wantInput: 10},
-		{name: "cap boundary", height: 40, draftLines: 16, wantInput: 20},
-		{name: "one past cap boundary", height: 40, draftLines: 17, wantInput: 20},
-		{name: "tab bar available height", height: 41, tabs: true, draftLines: 16, wantInput: 20},
-		{name: "tab bar odd-height cap rounds down", height: 40, tabs: true, draftLines: 20, wantInput: 19},
+		{name: "cap boundary", height: 41, draftLines: 16, wantInput: 20},
+		{name: "one past cap boundary", height: 41, draftLines: 17, wantInput: 20},
+		{name: "footer odd-height cap rounds down", height: 40, tabs: true, draftLines: 20, wantInput: 19},
 	}
 	for height := 1; height <= 9; height++ {
 		for _, tabs := range []bool{false, true} {
-			wantInput := min(height-1, max(5, height/4))
-			if height == 1 {
+			avail := height
+			if height >= 2 {
+				avail = height - 1 // 1-line Footer Bar
+			}
+			wantInput := min(avail-1, max(5, avail/4))
+			if avail <= 1 {
 				wantInput = 1
 			}
 			name := fmt.Sprintf("small height %d tabs %t", height, tabs)
@@ -983,11 +952,8 @@ func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
 				t.Fatalf("input height = %d, want %d", model.InputBox.Height, test.wantInput)
 			}
 
-			tabBarHeight := 0
-			if test.tabs {
-				tabBarHeight = 1
-			}
-			outputHeight := max(0, test.height-test.wantInput-tabBarHeight)
+			footerHeight := model.footerBarHeight()
+			outputHeight := max(0, test.height-footerHeight-test.wantInput)
 			wantOutput := max(1, outputHeight-2-basicOutputMargin(outputHeight))
 			if model.OutputBox.Height != wantOutput {
 				t.Fatalf("output height = %d, want %d from output allocation %d", model.OutputBox.Height, wantOutput, outputHeight)
@@ -998,7 +964,8 @@ func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
 
 func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
 	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	// Height 21 reserves 1 row for Footer Bar, leaving 20 rows (cap = 10).
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 21})
 	model = updated.(BasicStateModel)
 	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
 
@@ -1015,7 +982,7 @@ func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
 		if model.InputBox.Height != wantInput {
 			t.Fatalf("input height = %d, want %d for %d draft lines", model.InputBox.Height, wantInput, wantLines)
 		}
-		outputHeight := 20 - wantInput
+		outputHeight := 21 - model.footerBarHeight() - model.activeStatusBarHeight() - wantInput
 		wantOutput := max(1, outputHeight-2-basicOutputMargin(outputHeight))
 		if model.OutputBox.Height != wantOutput {
 			t.Fatalf("output height = %d, want %d at input height %d", model.OutputBox.Height, wantOutput, wantInput)
@@ -1064,7 +1031,7 @@ func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
 
 func TestBasicInputBoxNewlineAtCapKeepsCursorVisible(t *testing.T) {
 	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 21})
 	model = updated.(BasicStateModel)
 	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
 	model.SetInput("one\ntwo\nthree\nfour\nfive\nsix")
@@ -1091,7 +1058,7 @@ func TestBasicInputBoxNewlineAtCapKeepsCursorVisible(t *testing.T) {
 
 func TestBasicInputBoxKeepsPreviousLineVisibleWhenGrowing(t *testing.T) {
 	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 12})
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 13})
 	model = updated.(BasicStateModel)
 	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
 	model.SetInput("hello")
@@ -1117,7 +1084,7 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 	}
 
 	model := NewBasicStateModelFromGlobalState(GlobalState{
-		ModelID: "main-model", ProviderName: "main-provider", SidebarVisible: true,
+		ModelID: "main-model", ProviderName: "main-provider",
 	})
 	model.resize(100, 30)
 	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "main-model · main-provider") {
@@ -1132,112 +1099,9 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "updated-model · updated-provider") {
 		t.Fatalf("model/provider update did not refresh prompt footer: %q", got)
 	}
-
-	child := &SubagentTabState{
-		ID: "child", Name: "researcher", ModelID: "child-model", ProviderName: "child-provider",
-		Conversation: component.NewConversationModel(),
+	if got := ansi.Strip(model.footerBarView(100)); !strings.Contains(got, "updated-model (updated-provider)") {
+		t.Fatalf("compact footer bar did not refresh model/provider: %q", got)
 	}
-	model.Subagents = []*SubagentTabState{child}
-	model.ActiveTabID = child.ID
-	model.syncViewedTab(time.Now())
-	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "updated-model · updated-provider") || strings.Contains(got, "child-model · child-provider") {
-		t.Fatalf("viewing a subagent changed the submitting session footer: %q", got)
-	}
-	if model.Sidebar.Model != "child-model" || model.Sidebar.Provider != "child-provider" {
-		t.Fatalf("sidebar no longer follows the viewed subagent: model=%q provider=%q", model.Sidebar.Model, model.Sidebar.Provider)
-	}
-}
-
-func TestBasicStateMainPanelsHaveConditionalSidebarGutter(t *testing.T) {
-	for _, width := range []int{100, 160} {
-		model := NewBasicStateModel()
-		updated, _ := model.Update(tea.WindowSizeMsg{Width: width, Height: 40})
-		model = updated.(BasicStateModel)
-		mainWidth, sidebarWidth, gutterWidth := width-model.Sidebar.Width-1, model.Sidebar.Width, 1
-		if model.InputBox.Width != mainWidth || model.OutputBox.Width+2 != mainWidth || sidebarWidth+mainWidth+gutterWidth != width {
-			t.Fatalf("visible pane allocation = input %d output %d sidebar %d gutter %d, want main %d + 1 + sidebar = %d", model.InputBox.Width, model.OutputBox.Width+2, sidebarWidth, gutterWidth, mainWidth, width)
-		}
-		assertMainSidebarGap(t, model.View(), mainWidth, width)
-
-		model.Subagents = []*SubagentTabState{{ID: "child", Name: "researcher"}}
-		model.resize(width, 40)
-		assertMainSidebarGap(t, model.View(), mainWidth, width)
-
-		model.MouseMode = true
-		model.OutputBox.AppendUserMessage(strings.Repeat("scrollable output line\n", 80), "", "")
-		model.OutputBox.Viewport.SetYOffset(10)
-		before := model.OutputBox.Viewport.YOffset
-		updated, _ = model.Update(tea.MouseMsg{X: mainWidth, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-		model = updated.(BasicStateModel)
-		if model.ActiveTabID != "" {
-			t.Fatalf("gutter click selected a tab: %q", model.ActiveTabID)
-		}
-		updated, _ = model.Update(tea.MouseMsg{X: mainWidth, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
-		model = updated.(BasicStateModel)
-		if model.OutputBox.Viewport.YOffset != before {
-			t.Fatalf("gutter wheel changed output scroll offset from %d to %d", before, model.OutputBox.Viewport.YOffset)
-		}
-
-		updated, _ = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeySidebarVisible})
-		model = updated.(BasicStateModel)
-		if model.SidebarVisible || model.InputBox.Width != width || model.OutputBox.Width+2 != width {
-			t.Fatalf("hidden sidebar did not reclaim gutter: visible=%t input=%d output=%d width=%d", model.SidebarVisible, model.InputBox.Width, model.OutputBox.Width+2, width)
-		}
-		for _, row := range strings.Split(model.View(), "\n") {
-			if got := ansi.StringWidth(row); got > width {
-				t.Fatalf("hidden-sidebar row width %d exceeds %d: %q", got, width, row)
-			}
-		}
-	}
-
-	resized := NewBasicStateModel()
-	updated, _ := resized.Update(tea.WindowSizeMsg{Width: 100, Height: 35})
-	resized = updated.(BasicStateModel)
-	updated, _ = resized.Update(tea.WindowSizeMsg{Width: 80, Height: 32})
-	resized = updated.(BasicStateModel)
-	mainWidth, sidebarWidth, _ := basicPaneWidths(80, true)
-	if resized.InputBox.Width != mainWidth || resized.OutputBox.Width+2 != mainWidth || resized.Sidebar.Width != sidebarWidth {
-		t.Fatalf("runtime resize did not recompute panes: input=%d output=%d sidebar=%d, want %d/%d/%d", resized.InputBox.Width, resized.OutputBox.Width+2, resized.Sidebar.Width, mainWidth, mainWidth, sidebarWidth)
-	}
-	assertMainSidebarGap(t, resized.View(), mainWidth, 80)
-
-	for _, width := range []int{1, 2, 3, 4, 5, 6, 18} {
-		model := NewBasicStateModel()
-		updated, _ := model.Update(tea.WindowSizeMsg{Width: width, Height: 12})
-		model = updated.(BasicStateModel)
-		if width < 3 && model.Sidebar.Width != 0 {
-			t.Fatalf("width %d allocated a sidebar despite lacking room for both panels and a gutter: %d", width, model.Sidebar.Width)
-		}
-		if width >= 3 && model.Sidebar.Width+model.InputBox.Width+1 != width {
-			t.Fatalf("width %d panes do not retain one main cell and a gutter: main=%d gutter=1 sidebar=%d", width, model.InputBox.Width, model.Sidebar.Width)
-		}
-		for _, row := range strings.Split(model.View(), "\n") {
-			if got := ansi.StringWidth(row); got > width {
-				t.Fatalf("degenerate width %d rendered %d cells: %q", width, got, row)
-			}
-		}
-	}
-}
-
-func assertMainSidebarGap(t *testing.T, view string, mainWidth, totalWidth int) {
-	t.Helper()
-	for index, row := range strings.Split(view, "\n") {
-		plain := []rune(ansi.Strip(row))
-		if got := ansi.StringWidth(row); got > totalWidth {
-			t.Fatalf("row %d width %d exceeds terminal %d: %q", index, got, totalWidth, row)
-		}
-		if len(plain) <= mainWidth+3 || !strings.Contains(string(plain[mainWidth+3:]), "STATUS / API") {
-			continue
-		}
-		if plain[mainWidth] != ' ' {
-			t.Fatalf("main/sidebar gutter at cell %d is not whitespace: %q", mainWidth, row)
-		}
-		if mainWidth > 0 && plain[mainWidth-1] != ' ' {
-			t.Fatalf("output right margin before gutter is not whitespace: %q", row)
-		}
-		return
-	}
-	t.Fatalf("could not find sidebar content after expected gutter at main width %d: %q", mainWidth, view)
 }
 
 func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(t *testing.T) {
@@ -1324,22 +1188,20 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	if strings.Contains(model.OutputBox.Content, "child response") || !strings.Contains(model.OutputBox.Content, "primary transcript") {
 		t.Fatalf("primary output mixed in child transcript: %q", model.OutputBox.Content)
 	}
-	model.MouseMode = true
-	// Click bottom background status bar to open drawer, then click first row to open subagent in Focus Mode.
-	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: model.ViewHeight - 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	// Ctrl+A opens background drawer in Main UI (mouse is retired in Main UI),
+	// and pressing Enter on the first subagent row enters Focus Mode.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
 	model = updated.(BasicStateModel)
 	if !model.BackgroundDrawerOpen {
-		t.Fatalf("status bar click did not open background drawer")
+		t.Fatalf("Ctrl+A did not open background drawer")
 	}
-	drawerTop := model.ViewHeight - model.backgroundBarHeight()
-	// Row 0 of drawer is the tab header; row 1 is the first subagent entry.
-	updated, _ = model.Update(tea.MouseMsg{X: 5, Y: drawerTop + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	fs, ok = updated.(FullScreenOutputStateModel)
 	if !ok {
-		t.Fatalf("drawer row click returned %T, want FullScreenOutputStateModel (Focus Mode)", updated)
+		t.Fatalf("drawer Enter returned %T, want FullScreenOutputStateModel (Focus Mode)", updated)
 	}
 	if fs.ActiveTabID != child.ID || fs.OutputBox.Conversation != child.Conversation {
-		t.Fatalf("drawer row click did not select subagent: active=%q", fs.ActiveTabID)
+		t.Fatalf("drawer Enter did not select subagent: active=%q", fs.ActiveTabID)
 	}
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
@@ -1374,8 +1236,8 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	if len(model.Subagents) != 2 || model.Subagents[1].Error != "provider failed" || model.Subagents[1].TurnPhase != agent.TurnPhaseFailed {
 		t.Fatalf("failed subagent state = %+v", model.Subagents)
 	}
-	if model.Sidebar.SubagentSummary != "1 done · 1 failed" {
-		t.Fatalf("terminal subagent summary = %q", model.Sidebar.SubagentSummary)
+	if model.SubagentSummary() != "1 done · 1 failed" {
+		t.Fatalf("terminal subagent summary = %q", model.SubagentSummary())
 	}
 }
 
@@ -1645,8 +1507,8 @@ func TestGlobalStateSurvivesAlternateViewDuringStreaming(t *testing.T) {
 			t.Fatalf("late prompt history load lost ID %d: %+v", id, returned.PromptHistory)
 		}
 	}
-	if returned.Agent != client || !returned.MouseMode || !returned.Sidebar.MouseMode || returned.Sidebar.Provider != "provider-a" || returned.Sidebar.Model != "model-a" {
-		t.Fatalf("session dependencies or sidebar identity were not restored: agent=%t mouse=%t sidebar=%+v", returned.Agent == client, returned.MouseMode, returned.Sidebar)
+	if returned.Agent != client || !returned.MouseMode || returned.ProviderName != "provider-a" || returned.ModelID != "model-a" {
+		t.Fatalf("session dependencies or identity were not restored: agent=%t mouse=%t provider=%q model=%q", returned.Agent == client, returned.MouseMode, returned.ProviderName, returned.ModelID)
 	}
 	items := returned.Conversation.Transcript.Snapshot().Items
 	if len(items) != 2 || items[1].Text != "first second" || !strings.Contains(returned.OutputBox.Content, "first second") {
@@ -1699,8 +1561,8 @@ func TestAlternateViewTerminalOutcomes(t *testing.T) {
 			}
 			updated, _ = alternate.Update(returnToBasicTestMsg{})
 			returned := updated.(BasicStateModel)
-			if returned.Sidebar.Status != test.status || returned.Sidebar.APIStatus != test.detail {
-				t.Fatalf("returned sidebar = %+v", returned.Sidebar)
+			if returned.StatusText != test.status || returned.APIStatusText != test.detail {
+				t.Fatalf("returned status = %q / %q", returned.StatusText, returned.APIStatusText)
 			}
 			items := returned.Conversation.Transcript.Snapshot().Items
 			if test.phase == agent.TurnPhaseFailed && (len(items) != 2 || items[1].State != transcript.StateFailed) {
@@ -1734,8 +1596,8 @@ func TestAlternateViewToolAssemblyAndSessionUpdates(t *testing.T) {
 	alternate = updated.(alternateTestState)
 	updated, mouseCommand := alternate.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	alternate = updated.(alternateTestState)
-	if mouseCommand == nil || !alternate.MouseMode {
-		t.Fatal("hidden view did not enable mouse tracking")
+	if mouseCommand != nil || !alternate.MouseMode {
+		t.Fatalf("Ctrl+E in alternate/main state should toggle MouseMode setting without enabling main-UI mouse tracking: mouseMode=%t cmd=%v", alternate.MouseMode, mouseCommand != nil)
 	}
 	updated, _ = alternate.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindModelState, ModelState: &agent.ModelState{ProviderName: "provider-b", ModelID: "model-b"},
@@ -1754,7 +1616,7 @@ func TestAlternateViewToolAssemblyAndSessionUpdates(t *testing.T) {
 	if len(items) != 2 || items[1].Kind != transcript.KindToolInvocation || items[1].State != transcript.StateSucceeded || !strings.Contains(returned.OutputBox.Content, "read_file") {
 		t.Fatalf("tool outcome lost correlation on return: %+v", items)
 	}
-	if !returned.Sidebar.MouseMode || returned.Sidebar.Provider != "provider-b" || returned.Sidebar.Model != "model-b" || returned.ViewWidth != 90 || returned.ViewHeight != 25 {
+	if !returned.MouseMode || returned.ProviderName != "provider-b" || returned.ModelID != "model-b" || returned.ViewWidth != 90 || returned.ViewHeight != 25 {
 		t.Fatalf("hidden session updates were not restored: %+v", returned.GlobalState)
 	}
 }
@@ -1777,12 +1639,12 @@ func TestCancellationIntentSurvivesAlternateViewUntilActiveTurnEnds(t *testing.T
 			}
 			updated, _ := model.Update(key)
 			model = updated.(BasicStateModel)
-			if !model.CancelRequested || client.terminated != 1 || model.Sidebar.Status != "Canceling" {
-				t.Fatalf("cancellation intent = %t terminated=%d status=%q", model.CancelRequested, client.terminated, model.Sidebar.Status)
+			if !model.CancelRequested || client.terminated != 1 || model.StatusText != "Canceling" {
+				t.Fatalf("cancellation intent = %t terminated=%d status=%q", model.CancelRequested, client.terminated, model.StatusText)
 			}
 			updated, _ = model.Update(agentEventMsg{event: &agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseStreamingText, Content: "still streaming"}})
 			model = updated.(BasicStateModel)
-			if !model.CancelRequested || model.Sidebar.Status != "Canceling" {
+			if !model.CancelRequested || model.StatusText != "Canceling" {
 				t.Fatalf("active intermediate event overwrote cancellation: %+v", model.TurnState)
 			}
 
@@ -1796,13 +1658,13 @@ func TestCancellationIntentSurvivesAlternateViewUntilActiveTurnEnds(t *testing.T
 			}
 			returned, _ := alternate.Update(returnToBasicTestMsg{})
 			model = returned.(BasicStateModel)
-			if model.Sidebar.Status != "Canceling" || model.Sidebar.APIStatus != "Stopping current response" {
-				t.Fatalf("canceling state did not survive view return: %+v", model.Sidebar)
+			if model.StatusText != "Canceling" || model.APIStatusText != "Stopping current response" {
+				t.Fatalf("canceling state did not survive view return: %q / %q", model.StatusText, model.APIStatusText)
 			}
 
 			updated, _ = model.Update(agentEventMsg{event: &agent.Event{TurnID: "turn-1", Phase: agent.TurnPhaseCanceled, End: true}})
 			model = updated.(BasicStateModel)
-			if model.CancelRequested || model.Receiving || model.Sidebar.Status != "Canceled" {
+			if model.CancelRequested || model.Receiving || model.StatusText != "Canceled" {
 				t.Fatalf("terminal event did not clear cancellation: %+v", model.TurnState)
 			}
 		})
@@ -2014,8 +1876,10 @@ func TestBasicStateModelPgUpPgDnScrollOutputWhileKeepingInputFocus(t *testing.T)
 
 func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) {
 	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
 	model.InputBox.SetValue("draft")
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
 	model = updated.(BasicStateModel)
 	if model.InputBox.Value() != "/" || model.InputBox.PaletteMatchCount() == 0 || model.Focus != FocusInputBox {
 		t.Fatalf("Ctrl+P did not open command palette: value=%q matches=%d focus=%v", model.InputBox.Value(), model.InputBox.PaletteMatchCount(), model.Focus)
@@ -2025,28 +1889,30 @@ func TestBasicStateModelCtrlETogglesMouseModeAndEnterStillSubmits(t *testing.T) 
 	if model.InputBox.PaletteMatchCount() != 0 || model.InputBox.Value() != "draft" || model.Focus != FocusInputBox || !model.InputBox.Focused {
 		t.Fatalf("Esc did not dismiss palette and restore draft/focus: value=%q matches=%d focus=%v focused=%t", model.InputBox.Value(), model.InputBox.PaletteMatchCount(), model.Focus, model.InputBox.Focused)
 	}
+	// Ctrl+E toggles MouseMode setting for Focus Mode WITHOUT enabling terminal mouse tracking in Main UI.
 	updated, enableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
-	if !model.MouseMode || !model.Sidebar.MouseMode || enableCmd == nil || enableCmd() == nil {
-		t.Fatalf("Ctrl+E did not enable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, enableCmd)
+	if !model.MouseMode || enableCmd != nil {
+		t.Fatalf("Ctrl+E in Main UI should toggle MouseMode without enabling mouse tracking: mode=%t cmd=%v", model.MouseMode, enableCmd)
 	}
 	if model.InputBox.Value() != "draft" {
 		t.Fatalf("toggle changed prompt draft to %q", model.InputBox.Value())
 	}
+	// Entering Focus Mode with MouseMode=true emits EnableMouseAllMotion; exiting emits DisableMouse.
+	updated, enterCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok || enterCmd == nil {
+		t.Fatalf("Ctrl+F with MouseMode=true did not enter Focus Mode with mouse command: %T cmd=%v", updated, enterCmd)
+	}
+	updated, exitCmd := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model, ok = updated.(BasicStateModel)
+	if !ok || exitCmd == nil {
+		t.Fatalf("Esc from Focus Mode did not return to BasicStateModel with DisableMouse: %T cmd=%v", updated, exitCmd)
+	}
 	updated, disableCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
 	model = updated.(BasicStateModel)
-	if model.MouseMode || model.Sidebar.MouseMode || disableCmd == nil || disableCmd() == nil {
-		t.Fatalf("Ctrl+E did not disable mouse mode: mode=%t sidebar=%t cmd=%v", model.MouseMode, model.Sidebar.MouseMode, disableCmd)
-	}
-	updated, enableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
-	model = updated.(BasicStateModel)
-	if !model.MouseMode || enableCmd == nil || enableCmd() == nil {
-		t.Fatal("Ctrl+E should toggle mouse mode while input has focus")
-	}
-	updated, disableCmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlE})
-	model = updated.(BasicStateModel)
-	if model.MouseMode || disableCmd == nil || disableCmd() == nil {
-		t.Fatal("Ctrl+E should disable mouse mode while input has focus")
+	if model.MouseMode || disableCmd != nil {
+		t.Fatalf("Ctrl+E did not disable mouse mode cleanly: mode=%t cmd=%v", model.MouseMode, disableCmd)
 	}
 	updated, submitCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
@@ -2089,16 +1955,15 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	if instance1.InputBox.Value() != "" {
 		t.Fatalf("settings selection should preserve the initially empty draft, got %q", instance1.InputBox.Value())
 	}
-	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "STATUS / API") {
-		t.Fatalf("settings overlay did not preserve the underlying view: %q", view)
+	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "Ctrl+F Focus") {
+		t.Fatalf("settings overlay did not preserve the underlying compact footer view: %q", view)
 	}
 
 	wantValues := map[string]string{
 		component.SettingKeyEnterMode:       "Enter newline (Ctrl+S submits)",
 		component.SettingKeyReasoningOutput: "Collapsed",
-		component.SettingKeySidebarVisible:  "Hidden",
 	}
-	for _, key := range []string{component.SettingKeyEnterMode, component.SettingKeyReasoningOutput, component.SettingKeySidebarVisible} {
+	for _, key := range []string{component.SettingKeyEnterMode, component.SettingKeyReasoningOutput} {
 		updated, saveCommand := instance1.Update(component.SettingsPaletteToggleMsg{Key: key})
 		instance1 = updated.(BasicStateModel)
 		if saveCommand == nil {
@@ -2117,8 +1982,8 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 			t.Fatalf("palette value for %q = %q, want %q", key, got, wantValues[key])
 		}
 	}
-	if instance1.SidebarVisible || strings.Contains(ansi.Strip(instance1.View()), "STATUS / API") || !instance1.OutputBox.ReasoningCollapsed {
-		t.Fatalf("settings not applied to first instance: sidebar=%t reasoningCollapsed=%t view=%q", instance1.SidebarVisible, instance1.OutputBox.ReasoningCollapsed, instance1.View())
+	if !instance1.OutputBox.ReasoningCollapsed {
+		t.Fatalf("reasoningCollapsed not applied to first instance")
 	}
 	for _, setting := range []struct {
 		key   string
@@ -2157,7 +2022,7 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settings[component.SettingKeyEnterMode] != "newline" || settings[component.SettingKeyReasoningOutput] != "collapsed" || settings[component.SettingKeySidebarVisible] != "false" || settings[component.SettingKeyTokenPeek] != "false" || settings[component.SettingKeyMouseMode] != "false" {
+	if settings[component.SettingKeyEnterMode] != "newline" || settings[component.SettingKeyReasoningOutput] != "collapsed" || settings[component.SettingKeyTokenPeek] != "false" || settings[component.SettingKeyMouseMode] != "false" {
 		t.Fatalf("persisted settings = %#v", settings)
 	}
 
@@ -2165,8 +2030,12 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	var loaded bool
 	for _, command := range instance2.GlobalState.InitCommands() {
 		if msg, ok := command().(tuiSettingsLoadMsg); ok {
-			updated, _ = instance2.Update(msg)
+			var loadMouseCmd tea.Cmd
+			updated, loadMouseCmd = instance2.Update(msg)
 			instance2 = updated.(BasicStateModel)
+			if loadMouseCmd != nil {
+				t.Fatalf("loading persisted settings in Main UI should not emit mouse tracking command")
+			}
 			loaded = true
 			break
 		}
@@ -2174,8 +2043,8 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	if !loaded {
 		t.Fatal("InitCommands did not load persisted TUI settings")
 	}
-	if instance2.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !instance2.ReasoningCollapsed || instance2.SidebarVisible || instance2.TokenPeekVisible || instance2.MouseMode {
-		t.Fatalf("second instance did not load settings: enter=%q collapsed=%t sidebar=%t tokenPeek=%t mouse=%t", instance2.InputBox.EnterKeyMode, instance2.ReasoningCollapsed, instance2.SidebarVisible, instance2.TokenPeekVisible, instance2.MouseMode)
+	if instance2.InputBox.EnterKeyMode != component.EnterKeyModeNewline || !instance2.ReasoningCollapsed || instance2.TokenPeekVisible || instance2.MouseMode {
+		t.Fatalf("second instance did not load settings: enter=%q collapsed=%t tokenPeek=%t mouse=%t", instance2.InputBox.EnterKeyMode, instance2.ReasoningCollapsed, instance2.TokenPeekVisible, instance2.MouseMode)
 	}
 }
 
@@ -2200,206 +2069,30 @@ func commandList(t *testing.T, command tea.Cmd) tea.BatchMsg {
 	return tea.BatchMsg{func() tea.Msg { return message }}
 }
 
-func TestBasicStateModelMouseRoutesOnlyToOutputViewport(t *testing.T) {
+func TestBasicStateModelIgnoresMouseEventsInMainUI(t *testing.T) {
 	model := NewBasicStateModel()
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	model.SessionTitle = "Session title"
-	model.syncSessionTitle()
-	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", "question", "", "")
-	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
-	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
-	model.OutputBox.AppendEvent(&agent.Event{
-		TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeToolCallResponse,
-		ToolCall: &agent.ToolCallEvent{CallID: "call-1", Name: "read", Arguments: `{"path":"a.txt"}`, Intent: "Read file", State: agent.ToolCallStateStarted},
-	})
 	model.MouseMode = true
-	model.Sidebar.MouseMode = true
-	model.OutputBox.Viewport.SetYOffset(0)
-	var reasoningID string
-	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindReasoning {
-			reasoningID = string(item.ID)
-			break
-		}
-	}
-	if reasoningID == "" {
-		t.Fatal("reasoning item missing")
-	}
-	span := model.OutputBox.ItemRows[reasoningID]
-	row := span.Start + 1
-	// Click on already-expanded reasoning collapses it while preserving input focus.
-	click := tea.MouseMsg{X: 2, Y: row, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
-	updated, _ = model.Update(click)
-	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || !model.InputBox.Focused || !model.OutputBox.CollapsedItems[reasoningID] {
-		t.Fatalf("output click did not preserve input focus and collapse expanded reasoning: focus=%v collapsed=%v", model.Focus, model.OutputBox.CollapsedItems[reasoningID])
-	}
-	// Click on collapsed reasoning expands it without capturing.
-	updated, _ = model.Update(click)
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.FocusedItemID() != reasoningID || model.OutputBox.CapturedItemID != "" {
-		t.Fatalf("second click on collapsed reasoning did not expand & focus it: collapsed=%v focused=%q captured=%q", model.OutputBox.CollapsedItems[reasoningID], model.OutputBox.FocusedItemID(), model.OutputBox.CapturedItemID)
-	}
-
-	model.Focus = FocusInputBox
-	model.InputBox.Focused = true
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || !model.InputBox.Focused || model.OutputBox.FocusedItemID() != reasoningID {
-		t.Fatal("clicking the output title should preserve input focus without changing focused item")
-	}
-	var toolID string
-	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindToolInvocation {
-			toolID = string(item.ID)
-			break
-		}
-	}
-	if toolID == "" {
-		t.Fatal("tool item missing")
-	}
-	toolSpan := model.OutputBox.ItemRows[toolID]
-	toolClick := tea.MouseMsg{X: 2, Y: toolSpan.Start - model.OutputBox.Viewport.YOffset + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft}
-	// Single click on collapsed tool Line 0 immediately expands & focuses it (no extra deselect click needed).
-	updated, _ = model.Update(toolClick)
-	model = updated.(BasicStateModel)
-	if model.OutputBox.FocusedItemID() != toolID || !model.OutputBox.ExpandedItems[toolID] {
-		t.Fatal("click on collapsed tool row did not expand and focus it")
-	}
-
-	model.Focus = FocusInputBox
-	model.InputBox.Focused = true
-	updated, _ = model.Update(tea.MouseMsg{X: model.OutputBox.Width + 2, Y: row, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox {
-		t.Fatal("click outside output panel changed focus")
-	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.Viewport.Height + 1, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.FocusedItemID() != toolID {
-		t.Fatal("click below output box changed focused item")
-	}
-	model.MouseMode = false
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: toolClick.Y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || !model.OutputBox.ExpandedItems[toolID] {
-		t.Fatal("mouse event changed output while mouse mode was off")
-	}
-}
-
-func TestBasicStateModelMouseRoutesUntitledOutputFromFirstRow(t *testing.T) {
-	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	model = updated.(BasicStateModel)
-	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
-	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
-	model.MouseMode = true
-	model.Sidebar.MouseMode = true
-
-	var reasoningID string
-	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindReasoning {
-			reasoningID = string(item.ID)
-			break
-		}
-	}
-	if reasoningID == "" {
-		t.Fatal("reasoning item missing")
-	}
-	// First click on already-expanded reasoning collapses it; second click expands & selects it.
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.ItemRows[reasoningID].Start, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if !model.OutputBox.CollapsedItems[reasoningID] {
-		t.Fatalf("first output row click did not collapse expanded reasoning")
-	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: model.OutputBox.ItemRows[reasoningID].Start, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.FocusedItemID() != reasoningID {
-		t.Fatalf("second output row click did not expand & focus %q: collapsed=%v focused=%q", reasoningID, model.OutputBox.CollapsedItems[reasoningID], model.OutputBox.FocusedItemID())
-	}
-}
-
-func TestBasicStateModelMouseWheelScrollsOutput(t *testing.T) {
-	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	model = updated.(BasicStateModel)
 	model.OutputBox.AppendUserMessage(strings.Repeat("scroll line\n", 40), "", "")
-	model.MouseMode = true
-	model.Sidebar.MouseMode = true
-	before := model.OutputBox.Viewport.YOffset
-	if before == 0 {
-		t.Fatal("test output did not overflow viewport")
-	}
-	updated, _ = model.Update(tea.MouseMsg{X: 4, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.Viewport.YOffset >= before {
-		t.Fatalf("wheel up offset = %d, want less than %d", model.OutputBox.Viewport.YOffset, before)
-	}
-	if model.Focus != FocusInputBox || !model.InputBox.Focused {
-		t.Fatalf("wheel scrolling changed keyboard focus: focus=%v inputFocused=%t", model.Focus, model.InputBox.Focused)
-	}
-}
-
-func TestBasicStateModelMouseHitTestingAfterScrollAndResize(t *testing.T) {
-	model := NewBasicStateModel()
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	model = updated.(BasicStateModel)
-	model.OutputBox.AppendUserMessageForTurn("prompt", "turn-1", strings.Repeat("long transcript ", 300), "", "")
 	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", GenerationState: agent.GenerationStateStarted})
-	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "inspect this item"})
-	model.MouseMode = true
-	model.Sidebar.MouseMode = true
-	var reasoningID string
-	for _, item := range model.OutputBox.Transcript.Snapshot().Items {
-		if item.Kind == transcript.KindReasoning {
-			reasoningID = string(item.ID)
-			break
+	model.OutputBox.AppendEvent(&agent.Event{TurnID: "turn-1", GenerationID: "generation-1", Type: agent.EventTypeReasoning, Phase: agent.TurnPhaseStreamingReasoning, Content: "thinking"})
+	beforeOffset := model.OutputBox.Viewport.YOffset
+
+	// Mouse clicks, wheel, and motion are ignored in Main UI (MouseMode applies only to Focus Mode).
+	for _, msg := range []tea.MouseMsg{
+		{X: 4, Y: 3, Action: tea.MouseActionMotion},
+		{X: 4, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft},
+		{X: 4, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp},
+	} {
+		updated, cmd := model.Update(msg)
+		model = updated.(BasicStateModel)
+		if cmd != nil {
+			t.Fatalf("Main UI mouse event %+v returned unexpected cmd", msg)
 		}
 	}
-	if reasoningID == "" {
-		t.Fatal("reasoning item missing")
-	}
-	model.OutputBox.Viewport.SetYOffset(model.OutputBox.ItemRows[reasoningID].Start)
-	span := model.OutputBox.ItemRows[reasoningID]
-	visibleRow := span.Start - model.OutputBox.Viewport.YOffset
-	// First click collapses already-expanded reasoning; second click expands & selects it.
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if !model.OutputBox.CollapsedItems[reasoningID] {
-		t.Fatal("scrolled viewport click did not collapse expanded reasoning row")
-	}
-	span = model.OutputBox.ItemRows[reasoningID]
-	visibleRow = span.Start - model.OutputBox.Viewport.YOffset
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CollapsedItems[reasoningID] || model.OutputBox.FocusedItemID() != reasoningID {
-		t.Fatal("second scrolled viewport click did not expand & focus reasoning row")
-	}
-
-	updated, _ = model.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
-	model = updated.(BasicStateModel)
-	span = model.OutputBox.ItemRows[reasoningID]
-	visibleRow = span.Start - model.OutputBox.Viewport.YOffset
-	if visibleRow < 0 || visibleRow >= model.OutputBox.Viewport.Height {
-		t.Fatalf("selected reasoning row not visible after resize: row=%d viewport=%+v", visibleRow, model.OutputBox.Viewport)
-	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if !model.OutputBox.CollapsedItems[reasoningID] {
-		t.Fatal("resized viewport click did not toggle selected reasoning row")
-	}
-	updated, _ = model.Update(tea.WindowSizeMsg{Width: 30, Height: 18})
-	model = updated.(BasicStateModel)
-	span = model.OutputBox.ItemRows[reasoningID]
-	visibleRow = span.Start - model.OutputBox.Viewport.YOffset
-	if visibleRow < 0 || visibleRow >= model.OutputBox.Viewport.Height {
-		t.Fatalf("selected reasoning row not visible at narrow size: row=%d viewport=%+v", visibleRow, model.OutputBox.Viewport)
-	}
-	updated, _ = model.Update(tea.MouseMsg{X: 2, Y: visibleRow, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CollapsedItems[reasoningID] {
-		t.Fatal("narrow viewport click did not toggle selected reasoning row")
+	if model.OutputBox.Hovered || model.OutputBox.Viewport.YOffset != beforeOffset || model.Focus != FocusInputBox {
+		t.Fatalf("Main UI mouse events mutated state: hovered=%v offset=%d (want %d) focus=%v", model.OutputBox.Hovered, model.OutputBox.Viewport.YOffset, beforeOffset, model.Focus)
 	}
 }
 
@@ -2447,7 +2140,7 @@ func TestBasicStateModelSubmitAndEndEvent(t *testing.T) {
 		End:     true,
 	}})
 	model = updated.(BasicStateModel)
-	if model.Receiving || model.Sidebar.Status != "Ready" {
+	if model.Receiving || model.StatusText != "Ready" {
 		t.Fatal("End event should clear the active generation state")
 	}
 	if receiveCmd == nil {
@@ -2458,22 +2151,16 @@ func TestBasicStateModelSubmitAndEndEvent(t *testing.T) {
 	}
 }
 
-func TestOutputFocusEnterDoesNotSubmitPrompt(t *testing.T) {
-	client := &testAgentClient{}
+func TestCtrlOIsRetiredInMainUI(t *testing.T) {
 	model := NewBasicStateModel()
-	model.Agent = client
-	model.Focus = FocusOutputBox
-	model.OutputBox.Focused = true
-	model.OutputBox.AppendUserMessage("existing transcript", "", "")
-	before := model.OutputBox.Transcript.Snapshot()
-
-	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(BasicStateModel)
-	if cmd != nil || len(client.requests) != 0 {
-		t.Fatalf("Enter in output focus submitted a prompt: cmd=%v requests=%+v", cmd, client.requests)
-	}
-	if !reflect.DeepEqual(model.OutputBox.Transcript.Snapshot(), before) {
-		t.Fatal("output-focused Enter changed the transcript")
+	model.OutputBox.AppendUserMessage("existing transcript", "", "")
+
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusInputBox || model.OutputBox.Focused {
+		t.Fatalf("retired Ctrl+O should keep focus in InputBox: focus=%v outputFocused=%v", model.Focus, model.OutputBox.Focused)
 	}
 }
 
@@ -2531,14 +2218,14 @@ func TestAcceptedCompactCommandStartsItsOwnUITurn(t *testing.T) {
 		},
 	}})
 	model = updated.(BasicStateModel)
-	if !model.Receiving || model.ActiveTurnID != requestID || !model.Sidebar.Active || model.TurnPhase != agent.TurnPhaseCompacting {
-		t.Fatalf("accepted compaction did not start a UI operation turn: receiving=%t turn=%q sidebar=%+v phase=%q", model.Receiving, model.ActiveTurnID, model.Sidebar, model.TurnPhase)
+	if !model.Receiving || model.ActiveTurnID != requestID || !model.statusActive || model.TurnPhase != agent.TurnPhaseCompacting {
+		t.Fatalf("accepted compaction did not start a UI operation turn: receiving=%t turn=%q active=%t phase=%q", model.Receiving, model.ActiveTurnID, model.statusActive, model.TurnPhase)
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindTurn, TurnID: requestID, Phase: agent.TurnPhaseCompacted, End: true,
 	}})
 	model = updated.(BasicStateModel)
-	if model.Receiving || model.ActiveTurnID != "" || model.Sidebar.Active {
+	if model.Receiving || model.ActiveTurnID != "" || model.statusActive {
 		t.Fatal("compaction terminal event did not close its UI operation turn")
 	}
 }
@@ -2570,7 +2257,7 @@ func TestAcceptedCompactCommandClearsPriorCancellationIntent(t *testing.T) {
 		},
 	}})
 	model = updated.(BasicStateModel)
-	if !model.Receiving || model.ActiveTurnID != "compact-turn" || model.CancelRequested || model.Sidebar.Status == "Canceling" {
+	if !model.Receiving || model.ActiveTurnID != "compact-turn" || model.CancelRequested || model.StatusText == "Canceling" {
 		t.Fatalf("accepted compaction retained prior cancellation state: %+v", model.TurnState)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
@@ -2586,13 +2273,13 @@ func TestBasicStateModelCompactingPhaseStatus(t *testing.T) {
 	model.TurnPhase = agent.TurnPhaseCompacting
 	model.TurnDetail = string(session.CompactionStagePriorContext)
 	model.updateTurnStatus(time.Now())
-	if model.Sidebar.Status != "Compacting prior context" {
-		t.Fatalf("prior phase status = %q", model.Sidebar.Status)
+	if model.StatusText != "Compacting prior context" {
+		t.Fatalf("prior phase status = %q", model.StatusText)
 	}
 	model.TurnDetail = string(session.CompactionStageRecentWork)
 	model.updateTurnStatus(time.Now())
-	if model.Sidebar.Status != "Compacting recent work" {
-		t.Fatalf("recent phase status = %q", model.Sidebar.Status)
+	if model.StatusText != "Compacting recent work" {
+		t.Fatalf("recent phase status = %q", model.StatusText)
 	}
 }
 
@@ -2633,8 +2320,8 @@ func TestBasicStateModelEscapeRequiresConfirmationToInterrupt(t *testing.T) {
 	if cmd != nil || client.terminated != 0 {
 		t.Fatal("first Escape should only request cancellation confirmation")
 	}
-	if model.StopConfirmationUntil.IsZero() || model.Sidebar.Status != "Press again to stop the current response" {
-		t.Fatalf("first Escape should show confirmation, got deadline %v and status %q", model.StopConfirmationUntil, model.Sidebar.Status)
+	if model.StopConfirmationUntil.IsZero() || model.StatusText != "Press again to stop the current response" {
+		t.Fatalf("first Escape should show confirmation, got deadline %v and status %q", model.StopConfirmationUntil, model.StatusText)
 	}
 
 	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -2642,8 +2329,8 @@ func TestBasicStateModelEscapeRequiresConfirmationToInterrupt(t *testing.T) {
 	if cmd != nil || client.terminated != 1 {
 		t.Fatal("second Escape within the window should interrupt the response")
 	}
-	if !model.StopConfirmationUntil.IsZero() || model.Sidebar.Status != "Canceling" {
-		t.Fatalf("confirmed cancellation state = deadline %v, status %q", model.StopConfirmationUntil, model.Sidebar.Status)
+	if !model.StopConfirmationUntil.IsZero() || model.StatusText != "Canceling" {
+		t.Fatalf("confirmed cancellation state = deadline %v, status %q", model.StopConfirmationUntil, model.StatusText)
 	}
 }
 
@@ -2664,11 +2351,11 @@ func TestBasicStateModelEscapeConfirmationExpires(t *testing.T) {
 func TestBasicStateModelReceiveErrorClearsGeneration(t *testing.T) {
 	model := NewBasicStateModel()
 	model.Receiving = true
-	model.Sidebar.Status = "Generating"
+	model.StatusText = "Generating"
 
 	updated, _ := model.Update(agentEventMsg{err: errors.New("agent stopped")})
 	model = updated.(BasicStateModel)
-	if model.Receiving || model.Sidebar.Status != "Failed" {
+	if model.Receiving || model.StatusText != "Failed" {
 		t.Fatal("receive error should clear the active generation state as a failure")
 	}
 	if !strings.Contains(model.OutputBox.Content, "agent stopped") {
@@ -2682,18 +2369,18 @@ func TestTurnPhaseStatusAndInactivityTick(t *testing.T) {
 	model.LastActivity = time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
 	model.TurnPhase = agent.TurnPhaseStreamingText
 	model.updateTurnStatus(model.LastActivity.Add(2 * time.Second))
-	if model.Sidebar.Status != "Streaming" || model.Sidebar.APIStatus != "Active · 2s" {
-		t.Fatalf("stream status = %q / %q", model.Sidebar.Status, model.Sidebar.APIStatus)
+	if model.StatusText != "Streaming" || model.APIStatusText != "Active · 2s" {
+		t.Fatalf("stream status = %q / %q", model.StatusText, model.APIStatusText)
 	}
 	updated, tick := model.Update(activityTickMsg(model.LastActivity.Add(17 * time.Second)))
 	model = updated.(BasicStateModel)
-	if tick == nil || model.Sidebar.APIStatus != "Active · 17s" {
-		t.Fatalf("tick did not refresh elapsed activity: %q", model.Sidebar.APIStatus)
+	if tick == nil || model.APIStatusText != "Active · 17s" {
+		t.Fatalf("tick did not refresh elapsed activity: %q", model.APIStatusText)
 	}
 	model.TurnPhase = agent.TurnPhaseNoRecentActivity
 	model.updateTurnStatus(model.LastActivity.Add(18 * time.Second))
-	if !strings.Contains(model.Sidebar.Status, "No activity") || model.Sidebar.APIStatus != "No activity observed" {
-		t.Fatalf("idle status = %q / %q", model.Sidebar.Status, model.Sidebar.APIStatus)
+	if !strings.Contains(model.StatusText, "No activity") || model.APIStatusText != "No activity observed" {
+		t.Fatalf("idle status = %q / %q", model.StatusText, model.APIStatusText)
 	}
 }
 
@@ -2716,14 +2403,14 @@ func TestSpinnerTickAnimatesSpinnersOnItsOwnFastClock(t *testing.T) {
 	model.Receiving = true
 	model.TurnPhase = agent.TurnPhaseStreamingText
 	model.syncViewedTab(time.Now())
-	if !model.Sidebar.Active {
-		t.Fatal("receiving turn did not activate the sidebar spinner")
+	if !model.statusActive {
+		t.Fatal("receiving turn did not activate the status bar spinner")
 	}
-	before := model.Sidebar.View()
+	before := model.activeStatusBarView(80)
 
 	updated, activityTick := model.Update(activityTickMsg(time.Now()))
 	model = updated.(BasicStateModel)
-	if model.Sidebar.View() != before {
+	if model.activeStatusBarView(80) != before {
 		t.Fatal("the 1 Hz activity tick should not advance spinner frames")
 	}
 	if activityTick == nil || !model.runtime.activityTickScheduled {
@@ -2735,8 +2422,8 @@ func TestSpinnerTickAnimatesSpinnersOnItsOwnFastClock(t *testing.T) {
 	if tick == nil || !model.runtime.spinnerTickScheduled {
 		t.Fatalf("spinner tick did not schedule its successor: cmd=%t", tick != nil)
 	}
-	if model.Sidebar.View() == before {
-		t.Fatal("spinner tick did not advance the sidebar spinner frame")
+	if model.activeStatusBarView(80) == before {
+		t.Fatal("spinner tick did not advance the status bar spinner frame")
 	}
 
 	model.Receiving = false
@@ -2748,7 +2435,7 @@ func TestSpinnerTickAnimatesSpinnersOnItsOwnFastClock(t *testing.T) {
 	}
 }
 
-func TestTurnPhaseSidebarMapping(t *testing.T) {
+func TestTurnPhaseStatusMapping(t *testing.T) {
 	tests := []struct {
 		phase     agent.TurnPhase
 		detail    string
@@ -2778,8 +2465,8 @@ func TestTurnPhaseSidebarMapping(t *testing.T) {
 		model.TurnDetail = test.detail
 		model.LastActivity = time.Now()
 		model.updateTurnStatus(model.LastActivity)
-		if model.Sidebar.Status != test.status || model.Sidebar.APIStatus != test.apiStatus {
-			t.Errorf("phase %s: got %q / %q, want %q / %q", test.phase, model.Sidebar.Status, model.Sidebar.APIStatus, test.status, test.apiStatus)
+		if model.StatusText != test.status || model.APIStatusText != test.apiStatus {
+			t.Errorf("phase %s: got %q / %q, want %q / %q", test.phase, model.StatusText, model.APIStatusText, test.status, test.apiStatus)
 		}
 	}
 }
@@ -2795,8 +2482,8 @@ func TestProviderPingDiagnosticDoesNotUnlockTurnAndStreamingRecoversStatus(t *te
 		OccurredAt: time.Now(),
 	}})
 	model = updated.(BasicStateModel)
-	if !model.Receiving || !strings.HasPrefix(model.Sidebar.APIStatus, "Provider unavailable · ") {
-		t.Fatalf("ping diagnostic ended turn or was hidden: receiving=%t api=%q", model.Receiving, model.Sidebar.APIStatus)
+	if !model.Receiving || !strings.HasPrefix(model.APIStatusText, "Provider unavailable · ") {
+		t.Fatalf("ping diagnostic ended turn or was hidden: receiving=%t api=%q", model.Receiving, model.APIStatusText)
 	}
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/models"})
 	model = updated.(BasicStateModel)
@@ -2813,8 +2500,8 @@ func TestProviderPingDiagnosticDoesNotUnlockTurnAndStreamingRecoversStatus(t *te
 		Content:    "response",
 	}})
 	model = updated.(BasicStateModel)
-	if model.Sidebar.Status != "Streaming" || model.Sidebar.APIStatus != "Active · 0s" || !model.LastActivity.Equal(streamAt) {
-		t.Fatalf("streaming did not recover status: %+v", model.Sidebar)
+	if model.StatusText != "Streaming" || model.APIStatusText != "Active · 0s" || !model.LastActivity.Equal(streamAt) {
+		t.Fatalf("streaming did not recover status: %q / %q", model.StatusText, model.APIStatusText)
 	}
 }
 
@@ -2828,8 +2515,8 @@ func TestStreamingEventsUpdateTokenPeekIncludingToolArguments(t *testing.T) {
 		OccurredAt: streamedAt,
 	}})
 	model = updated.(BasicStateModel)
-	if !model.Sidebar.Active || !strings.Contains(model.Sidebar.View(), "first") {
-		t.Fatalf("streaming event did not activate sidebar or update peek: %q", model.Sidebar.View())
+	if !model.statusActive || !strings.Contains(ansi.Strip(model.activeStatusBarView(100)), "first") {
+		t.Fatalf("streaming event did not activate status bar or update peek: %q", ansi.Strip(model.activeStatusBarView(100)))
 	}
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Phase:      agent.TurnPhaseStreamingToolCall,
@@ -2837,13 +2524,18 @@ func TestStreamingEventsUpdateTokenPeekIncludingToolArguments(t *testing.T) {
 		OccurredAt: streamedAt.Add(time.Second),
 	}})
 	model = updated.(BasicStateModel)
-	if !strings.Contains(model.Sidebar.View(), "hidden arguments") {
-		t.Fatalf("tool arguments did not update sidebar peek: %q", model.Sidebar.View())
+	if !strings.Contains(ansi.Strip(model.activeStatusBarView(100)), "hidden arguments") {
+		t.Fatalf("tool arguments did not update status bar peek: %q", ansi.Strip(model.activeStatusBarView(100)))
+	}
+	// Turning TokenPeekVisible off hides the token peek from the Active Status Bar.
+	model.TokenPeekVisible = false
+	if strings.Contains(ansi.Strip(model.activeStatusBarView(100)), "hidden arguments") {
+		t.Fatalf("status bar should hide token peek when TokenPeekVisible=false: %q", ansi.Strip(model.activeStatusBarView(100)))
 	}
 	updated, _ = model.Update(activityTickMsg(streamedAt.Add(2 * time.Second)))
 	model = updated.(BasicStateModel)
-	if !model.Sidebar.Active {
-		t.Fatal("activity tick should keep sidebar spinner active during a turn")
+	if !model.statusActive {
+		t.Fatal("activity tick should keep status bar spinner active during a turn")
 	}
 }
 
@@ -2859,8 +2551,8 @@ func TestTurnFailureAndCancellationHaveDistinctTerminalStatuses(t *testing.T) {
 		model.Receiving = true
 		updated, _ := model.Update(agentEventMsg{event: &agent.Event{Phase: test.phase, End: true}})
 		model = updated.(BasicStateModel)
-		if model.Receiving || model.Sidebar.Status != test.want {
-			t.Errorf("phase %s produced receiving=%t status=%q", test.phase, model.Receiving, model.Sidebar.Status)
+		if model.Receiving || model.StatusText != test.want {
+			t.Errorf("phase %s produced receiving=%t status=%q", test.phase, model.Receiving, model.StatusText)
 		}
 	}
 }
@@ -3071,7 +2763,7 @@ func TestBasicStateModelModelSelectorOverlaysExistingUI(t *testing.T) {
 		"OpenAI",
 		"existing transcript message",
 		"draft prompt text",
-		"MODEL",
+		"gpt-4o (OpenAI)",
 	} {
 		if !strings.Contains(view, expected) {
 			t.Errorf("expected overlaid view to contain %q, got:\n%s", expected, view)
@@ -3260,7 +2952,7 @@ func TestBasicStateModelModelCommandWithoutAgentShowsError(t *testing.T) {
 	}
 }
 
-func TestBasicStateModelModelStateEventSetsSidebarMetadata(t *testing.T) {
+func TestBasicStateModelModelStateEventSetsFooterMetadata(t *testing.T) {
 	models := []BasicStateModel{NewBasicStateModel(), NewBasicStateModel()}
 	message := agentEventMsg{event: &agent.Event{
 		Kind:       agent.EventKindModelState,
@@ -3269,20 +2961,24 @@ func TestBasicStateModelModelStateEventSetsSidebarMetadata(t *testing.T) {
 	for index := range models {
 		updated, _ := models[index].Update(message)
 		models[index] = updated.(BasicStateModel)
-		if models[index].Sidebar.Provider != "Startup Provider" || models[index].Sidebar.Model != "startup-model" {
-			t.Fatalf("UI %d did not reconcile model state: %q/%q", index, models[index].Sidebar.Provider, models[index].Sidebar.Model)
+		if models[index].ProviderName != "Startup Provider" || models[index].ModelID != "startup-model" {
+			t.Fatalf("UI %d did not reconcile model state: %q/%q", index, models[index].ProviderName, models[index].ModelID)
+		}
+		footer := ansi.Strip(models[index].footerBarView(120))
+		if !strings.Contains(footer, "startup-model (Startup Provider)") {
+			t.Fatalf("UI %d footer missing model/provider: %q", index, footer)
 		}
 	}
 }
 
-func TestBasicStateModelAgentStateEventUpdatesSidebar(t *testing.T) {
+func TestBasicStateModelAgentStateEventUpdatesGlobalState(t *testing.T) {
 	model := NewBasicStateModel()
 	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindAgentState, AgentState: &agent.AgentState{Name: "planner", Description: "Read-only planner"},
 	}})
 	model = updated.(BasicStateModel)
-	if model.AgentName != "planner" || model.AgentDescription != "Read-only planner" || model.Sidebar.AgentName != "planner" {
-		t.Fatalf("agent state was not propagated: global=%+v sidebar=%+v", model.GlobalState, model.Sidebar)
+	if model.AgentName != "planner" || model.AgentDescription != "Read-only planner" {
+		t.Fatalf("agent state was not propagated: global=%+v", model.GlobalState)
 	}
 }
 
@@ -4229,8 +3925,8 @@ func TestBasicStateModelSandboxStatusGatesPromptsAndEscCancels(t *testing.T) {
 	if !m.GlobalState.isSandboxInitiating() {
 		t.Fatal("expected isSandboxInitiating() == true while running")
 	}
-	if m.Sidebar.Status != "Starting sandbox" {
-		t.Fatalf("Sidebar.Status = %q, want Starting sandbox", m.Sidebar.Status)
+	if m.StatusText != "Starting sandbox" {
+		t.Fatalf("StatusText = %q, want Starting sandbox", m.StatusText)
 	}
 
 	// Prompt submission is gated while initiating
@@ -4649,8 +4345,8 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 	m = updated.(BasicStateModel)
 
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "1 subagent running · 1 bash running") || !strings.Contains(view, "[↓ browse]") {
-		t.Fatalf("background status line missing expected active-only counts:\n%s", view)
+	if !strings.Contains(view, "bg: 1 subagent, 1 bash") || !strings.Contains(view, "Ctrl+A Bg") {
+		t.Fatalf("expected compact footer background summary in view:\n%s", view)
 	}
 	if strings.Contains(view, "2 subagents") || strings.Contains(view, "[#1 researcher") {
 		t.Fatalf("status line should show only running counts and no top tab bar:\n%s", view)
@@ -4755,20 +4451,20 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 	if bashView := ansi.Strip(m.View()); !strings.Contains(bashView, "[Bash (1)]") || !strings.Contains(bashView, "Long build") {
 		t.Fatalf("Bash tab view mismatch:\n%s", bashView)
 	}
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = updated.(BasicStateModel)
-	if !m.BashModalVisible || m.BashModal.Data.JobID != "bash-1" {
-		t.Fatalf("Enter on bash item did not open BashModal: visible=%t job=%q", m.BashModalVisible, m.BashModal.Data.JobID)
+	// Enter on bash item opens Focus Mode focused on the bash widget.
+	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs, ok := fsModel.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Enter on bash item returned %T, want FullScreenOutputStateModel", fsModel)
 	}
-	// Close BashModal.
-	updated, closeCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = updated.(BasicStateModel)
-	if closeCmd != nil {
-		updated, _ = m.Update(closeCmd())
-		m = updated.(BasicStateModel)
+	if fs.ActiveTabID != "" {
+		t.Fatalf("Enter on bash item switched away from primary tab: %q", fs.ActiveTabID)
 	}
-	if m.BashModalVisible {
-		t.Fatal("Esc did not close BashModal")
+	// Esc returns from Focus Mode to BasicStateModel.
+	backModel, _ := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m, ok = backModel.(BasicStateModel)
+	if !ok {
+		t.Fatalf("Esc from Focus Mode returned %T, want BasicStateModel", backModel)
 	}
 
 	// Reopen drawer, press Ctrl+A to show ended, select finished subagent (idx 1 = sub-2), press 'd' to dismiss it.
@@ -4784,9 +4480,9 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 		t.Fatalf("d in drawer did not dismiss finished subagent: visible=%+v", m.VisibleSubagents())
 	}
 
-	// Open subagent view with Enter on index 0 (sub-1) -> enters unified Focus Mode (hiding InputBox & Sidebar).
+	// Open subagent view with Enter on index 0 (sub-1) -> enters unified Focus Mode.
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	fs, ok := updated.(FullScreenOutputStateModel)
+	fs, ok = updated.(FullScreenOutputStateModel)
 	if !ok {
 		t.Fatalf("Enter on subagent returned %T, want FullScreenOutputStateModel (Focus Mode)", updated)
 	}
@@ -4818,9 +4514,9 @@ func TestBackgroundDrawerZeroRunningHiddenStatusLineAndCtrlAEnded(t *testing.T) 
 	}})
 	m = updated.(BasicStateModel)
 
-	// Collapsed status line must be hidden when 0 are running.
-	if m.backgroundBarHeight() != 0 || m.backgroundStatusBarView(80) != "" {
-		t.Fatalf("expected hidden status line when 0 running: height=%d view=%q", m.backgroundBarHeight(), m.backgroundStatusBarView(80))
+	// Background summary in footer is empty when 0 are running, and drawer height is 0 when closed.
+	if m.backgroundBarHeight() != 0 || m.footerBackgroundSummary() != "" {
+		t.Fatalf("expected hidden background summary when 0 running: height=%d summary=%q", m.backgroundBarHeight(), m.footerBackgroundSummary())
 	}
 
 	// Pressing Down still opens the drawer showing empty-state + Ctrl+A hint.
@@ -4886,110 +4582,115 @@ func TestSubagentViewInputlessShortcutsAndControls(t *testing.T) {
 	}})
 	m = updated.(BasicStateModel)
 
-	// Enter subagent view for sub-run.
-	m.SelectTab("sub-run")
-	m.activateCurrentTab()
-
-	if m.Focus != FocusOutputBox || !m.OutputBox.Focused {
-		t.Fatalf("subagent view did not auto-focus OutputBox: focus=%v outFocused=%t", m.Focus, m.OutputBox.Focused)
+	// Ctrl+N on Primary routes directly into Focus Mode viewing sub-run.
+	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs, ok := fsModel.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Ctrl+N on Primary returned %T, want FullScreenOutputStateModel", fsModel)
 	}
-	view := ansi.Strip(m.View())
+	if fs.ActiveTabID != "sub-run" || !fs.OutputBox.Focused {
+		t.Fatalf("subagent Focus Mode did not focus sub-run OutputBox: tab=%q outFocused=%t", fs.ActiveTabID, fs.OutputBox.Focused)
+	}
+	view := ansi.Strip(fs.View())
 	for _, want := range []string{
-		"Subagent: researcher [running]",
+		"Subagent: researcher [running fg]",
 		"● Subagent Setup",
 		"Audit pkg/hub",
 		"[x] Stop",
 		"[b] Background",
-		"[Esc] Primary",
+		"[Esc] Back",
 		"[←/→] Switch",
 	} {
 		if !strings.Contains(view, want) {
-			t.Fatalf("subagent view missing %q:\n%s", want, view)
+			t.Fatalf("subagent Focus Mode view missing %q:\n%s", want, view)
 		}
 	}
 	if strings.Contains(view, "Type a message") {
-		t.Fatalf("subagent view should hide InputBox:\n%s", view)
+		t.Fatalf("subagent Focus Mode should hide InputBox:\n%s", view)
 	}
 
 	// Enter on Line 0 of Subagent Setup toggles the collapsible Subagent Setup block.
-	m.OutputBox.FocusFirstRow()
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = updated.(BasicStateModel)
-	if collapsed := ansi.Strip(m.OutputBox.Content); !strings.Contains(collapsed, "● Subagent Audit pkg/hub") || strings.Contains(collapsed, "128k ctx") {
-		t.Fatalf("Enter in subagent view did not collapse setup block:\n%s", collapsed)
+	fs.OutputBox.FocusFirstRow()
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
+	if collapsed := ansi.Strip(fs.OutputBox.Content); !strings.Contains(collapsed, "● Subagent Audit pkg/hub") || strings.Contains(collapsed, "128k ctx") {
+		t.Fatalf("Enter in subagent Focus Mode did not collapse setup block:\n%s", collapsed)
 	}
 
 	// 'b' calls BackgroundSubagent.
-	updated, bgCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
-	m = updated.(BasicStateModel)
+	updated, bgCmd := fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+	fs = updated.(FullScreenOutputStateModel)
 	if bgCmd == nil {
 		t.Fatal("'b' on foreground running subagent returned nil cmd")
 	}
-	updated, _ = m.Update(bgCmd())
-	m = updated.(BasicStateModel)
+	updated, _ = fs.Update(bgCmd())
+	fs = updated.(FullScreenOutputStateModel)
 	if client.backgroundedID != "sub-run" {
 		t.Fatalf("BackgroundSubagent called with %q, want sub-run", client.backgroundedID)
 	}
-	if strings.Contains(ansi.Strip(m.View()), "[b] Background") {
+	if strings.Contains(ansi.Strip(fs.View()), "[b] Background") {
 		t.Fatalf("already-backgrounded subagent should hide [b] Background shortcut")
 	}
 
 	// First 'x' arms 2s confirmation; second 'x' invokes TerminateSubagent.
-	updated, stopCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-	m = updated.(BasicStateModel)
+	updated, stopCmd := fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	fs = updated.(FullScreenOutputStateModel)
 	if stopCmd != nil || client.terminatedID != "" {
 		t.Fatal("first 'x' should only arm confirmation, not terminate immediately")
 	}
-	if !strings.Contains(ansi.Strip(m.View()), "Press x again to stop subagent") {
-		t.Fatalf("confirmation prompt missing after first 'x':\n%s", ansi.Strip(m.View()))
+	if !strings.Contains(ansi.Strip(fs.View()), "Press [x] again to stop researcher") {
+		t.Fatalf("confirmation prompt missing after first 'x':\n%s", ansi.Strip(fs.View()))
 	}
-	updated, stopCmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-	m = updated.(BasicStateModel)
+	updated, stopCmd = fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	fs = updated.(FullScreenOutputStateModel)
 	if stopCmd == nil {
 		t.Fatal("second 'x' did not return terminate cmd")
 	}
-	updated, _ = m.Update(stopCmd())
-	m = updated.(BasicStateModel)
+	updated, _ = fs.Update(stopCmd())
+	fs = updated.(FullScreenOutputStateModel)
 	if client.terminatedID != "sub-run" {
 		t.Fatalf("TerminateSubagent called with %q, want sub-run", client.terminatedID)
 	}
 
 	// Right arrow switches to sub-done (finished subagent).
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
-	m = updated.(BasicStateModel)
-	if m.ActiveTabID != "sub-done" {
-		t.Fatalf("Right arrow did not switch to sub-done: active=%q", m.ActiveTabID)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-done" {
+		t.Fatalf("Right arrow did not switch to sub-done: active=%q", fs.ActiveTabID)
 	}
-	doneView := ansi.Strip(m.View())
+	doneView := ansi.Strip(fs.View())
 	if !strings.Contains(doneView, "[d] Dismiss") || strings.Contains(doneView, "[x] Stop") {
 		t.Fatalf("finished subagent action bar mismatch:\n%s", doneView)
 	}
 
-	// 'd' dismisses finished subagent and returns to Primary with InputBox focused.
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	m = updated.(BasicStateModel)
-	if m.ActiveTabID != "" || m.Focus != FocusInputBox || m.OutputBox.Focused {
-		t.Fatalf("d did not return to Primary with InputBox focus: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	// 'd' dismisses finished subagent and returns to Primary BasicStateModel with InputBox focused.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	back, ok := updated.(BasicStateModel)
+	if !ok {
+		t.Fatalf("'d' returned %T, want BasicStateModel", updated)
 	}
-	if len(m.VisibleSubagents()) != 1 {
-		t.Fatalf("VisibleSubagents after dismiss = %d, want 1", len(m.VisibleSubagents()))
+	if back.ActiveTabID != "" || back.Focus != FocusInputBox || back.OutputBox.Focused {
+		t.Fatalf("d did not return to Primary with InputBox focus: active=%q focus=%v outFocused=%t", back.ActiveTabID, back.Focus, back.OutputBox.Focused)
 	}
-
-	// Open sub-run again and press Esc -> returns to Primary and restores InputBox focus.
-	m.SelectTab("sub-run")
-	m.activateCurrentTab()
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = updated.(BasicStateModel)
-	if m.ActiveTabID != "" || m.Focus != FocusInputBox || m.OutputBox.Focused {
-		t.Fatalf("Esc did not return to Primary with InputBox focus: active=%q focus=%v outFocused=%t", m.ActiveTabID, m.Focus, m.OutputBox.Focused)
+	if len(back.VisibleSubagents()) != 1 {
+		t.Fatalf("VisibleSubagents after dismiss = %d, want 1", len(back.VisibleSubagents()))
 	}
 
-	// Viewer role hides mutating [x] Stop and [b] Background shortcuts.
-	m.SessionRole = "viewer"
-	m.Subagents[0].Background = false
-	m.SelectTab("sub-run")
-	m.activateCurrentTab()
-	viewerView := ansi.Strip(m.View())
+	// Re-enter sub-run via Ctrl+N and press Esc -> returns to Primary BasicStateModel with InputBox focused.
+	fsModel, _ = back.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs = fsModel.(FullScreenOutputStateModel)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	back = updated.(BasicStateModel)
+	if back.ActiveTabID != "" || back.Focus != FocusInputBox || back.OutputBox.Focused {
+		t.Fatalf("Esc did not return to Primary with InputBox focus: active=%q focus=%v outFocused=%t", back.ActiveTabID, back.Focus, back.OutputBox.Focused)
+	}
+
+	// Viewer role hides mutating [x] Stop and [b] Background shortcuts in Focus Mode.
+	back.SessionRole = "viewer"
+	back.Subagents[0].Background = false
+	fsModel, _ = back.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	fs = fsModel.(FullScreenOutputStateModel)
+	viewerView := ansi.Strip(fs.View())
 	if strings.Contains(viewerView, "[x] Stop") || strings.Contains(viewerView, "[b] Background") {
 		t.Fatalf("viewer subagent view should hide Stop/Background shortcuts:\n%s", viewerView)
 	}
@@ -5009,14 +4710,11 @@ func TestSubagentFullScreenRoundTripPreservesFocusAndTitle(t *testing.T) {
 	}})
 	m = updated.(BasicStateModel)
 
-	m.SelectTab("sub-fs")
-	m.activateCurrentTab()
-
-	// Ctrl+F enters FullScreenOutputStateModel keeping subagent title.
-	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	// Ctrl+N on Primary enters FullScreenOutputStateModel directly on sub-fs with subagent title.
+	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
 	fs, ok := fsModel.(FullScreenOutputStateModel)
 	if !ok {
-		t.Fatalf("Ctrl+F returned %T, want FullScreenOutputStateModel", fsModel)
+		t.Fatalf("Ctrl+N returned %T, want FullScreenOutputStateModel", fsModel)
 	}
 	if fs.OutputBox.Title != "Subagent: researcher [running]" {
 		t.Fatalf("full-screen subagent title = %q, want Subagent: researcher [running]", fs.OutputBox.Title)
@@ -5058,8 +4756,16 @@ func TestSubagentFullScreenRoundTripPreservesFocusAndTitle(t *testing.T) {
 	}
 }
 
-func TestBackgroundDrawerAndActionBarNarrowTruncationFitsWidth(t *testing.T) {
+func TestCompactChromeAndDrawerNarrowTruncationFitsWidth(t *testing.T) {
 	m := NewBasicStateModel()
+	m.ModelID = "very-long-model-identifier-for-truncation"
+	m.ProviderName = "Very Long Provider Name"
+	m.ExecutorLabel = "container-sandbox"
+	m.Receiving = true
+	m.statusActive = true
+	m.StatusText = "Streaming a very long status message"
+	m.APIStatusText = "Active · 12s"
+	m.peekToken = "a very long streamed token preview that should truncate cleanly"
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 24})
 	m = updated.(BasicStateModel)
 	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
@@ -5073,25 +4779,77 @@ func TestBackgroundDrawerAndActionBarNarrowTruncationFitsWidth(t *testing.T) {
 
 	const narrow = 24
 	for name, rendered := range map[string]string{
-		"statusBar": m.backgroundStatusBarView(narrow),
-		"drawer":    m.backgroundDrawerView(narrow),
+		"activeStatus": m.activeStatusBarView(narrow),
+		"footerBar":    m.footerBarView(narrow),
+		"drawer":       m.backgroundDrawerView(narrow),
 	} {
-		for _, line := range strings.Split(rendered, "\n") {
+		lines := strings.Split(rendered, "\n")
+		if (name == "activeStatus" || name == "footerBar") && len(lines) != 1 {
+			t.Fatalf("%s wrapped onto %d lines: %q", name, len(lines), ansi.Strip(rendered))
+		}
+		for _, line := range lines {
 			if w := ansi.StringWidth(line); w > narrow {
 				t.Fatalf("%s line width = %d > %d: %q", name, w, narrow, ansi.Strip(line))
 			}
 		}
 	}
+}
 
-	m.SelectTab("sub-narrow")
-	m.activateCurrentTab()
-	if w := ansi.StringWidth(m.subagentActionBarView(narrow)); w > narrow {
-		t.Fatalf("actionBar width = %d > %d", w, narrow)
+func TestCtrlADrawerOpensBgBashDirectlyInFocusMode(t *testing.T) {
+	m := NewBasicStateModel()
+	m.MouseMode = true
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m = updated.(BasicStateModel)
+
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindBash,
+		Bash: &agent.BashEvent{
+			JobID: "job-bg-1", CallID: "call-bg-1", Command: "tail -f /tmp/log",
+			Description: "Follow logs", State: "running", Background: true,
+			StartedAt: time.Now(),
+		},
+	}})
+	m = updated.(BasicStateModel)
+	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-bg", "run logs", "", ""); err != nil {
+		t.Fatal(err)
 	}
-	m.SubagentStopConfirmID = "sub-narrow"
-	m.SubagentStopConfirmUntil = time.Now().Add(time.Minute)
-	if w := ansi.StringWidth(m.subagentActionBarView(narrow)); w > narrow {
-		t.Fatalf("confirmBar width = %d > %d", w, narrow)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind:            agent.EventKindTurn,
+		TurnID:          "turn-bg",
+		GenerationID:    "gen-bg",
+		GenerationState: agent.GenerationStateStarted,
+		Phase:           agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID:    "call-bg-1",
+			Name:      "bash",
+			Arguments: `{"command":"tail -f /tmp/log"}`,
+			State:     agent.ToolCallStateStarted,
+		},
+	}})
+	m = updated.(BasicStateModel)
+
+	// Ctrl+A opens the background drawer directly; with only a running bash job it defaults to Bash tab.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
+	m = updated.(BasicStateModel)
+	if !m.BackgroundDrawerOpen || m.Focus != FocusBackgroundDrawer {
+		t.Fatalf("Ctrl+A did not open background drawer: open=%t focus=%v", m.BackgroundDrawerOpen, m.Focus)
+	}
+	if m.BackgroundDrawerTab != bgDrawerTabBash {
+		t.Fatalf("expected Bash tab by default when only bash is running, got %v", m.BackgroundDrawerTab)
+	}
+	fsModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs, ok := fsModel.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Enter on background bash item returned %T, want FullScreenOutputStateModel", fsModel)
+	}
+	if cmd == nil {
+		t.Fatal("expected Focus Mode mouse-enable command when MouseMode=true")
+	}
+	if fs.ActiveTabID != "" {
+		t.Fatalf("background bash Focus Mode should stay on primary tab, got %q", fs.ActiveTabID)
+	}
+	if !strings.Contains(ansi.Strip(fs.View()), "tail -f /tmp/log") {
+		t.Fatalf("Focus Mode view missing focused bash command:\n%s", ansi.Strip(fs.View()))
 	}
 }
 
@@ -5105,8 +4863,6 @@ func TestCompleteBrowserAttachResetsDrawerAndSubagentTransientState(t *testing.T
 	m.BackgroundDrawerIndex = 2
 	m.BackgroundDrawerTab = bgDrawerTabBash
 	m.BackgroundDrawerShowEnded = true
-	m.SubagentStopConfirmID = "sub-old"
-	m.SubagentStopConfirmUntil = time.Now().Add(time.Minute)
 	m.OutputBox.Focused = true
 	m.Focus = FocusBackgroundDrawer
 
@@ -5115,9 +4871,9 @@ func TestCompleteBrowserAttachResetsDrawerAndSubagentTransientState(t *testing.T
 		Attach: wire.SessionsAttachResult{SessionID: "sess-new", Role: "controller"},
 		Window: wire.Window{},
 	})
-	if m.BackgroundDrawerOpen || m.BackgroundDrawerIndex != 0 || m.BackgroundDrawerTab != bgDrawerTabSubagents || m.BackgroundDrawerShowEnded || m.SubagentStopConfirmID != "" || !m.SubagentStopConfirmUntil.IsZero() || m.OutputBox.Focused || m.Focus != FocusInputBox {
-		t.Fatalf("session switch leaked transient state: open=%t idx=%d tab=%v showEnded=%t confirmID=%q confirmUntil=%v outFocused=%t focus=%v",
-			m.BackgroundDrawerOpen, m.BackgroundDrawerIndex, m.BackgroundDrawerTab, m.BackgroundDrawerShowEnded, m.SubagentStopConfirmID, m.SubagentStopConfirmUntil, m.OutputBox.Focused, m.Focus)
+	if m.BackgroundDrawerOpen || m.BackgroundDrawerIndex != 0 || m.BackgroundDrawerTab != bgDrawerTabSubagents || m.BackgroundDrawerShowEnded || m.OutputBox.Focused || m.Focus != FocusInputBox {
+		t.Fatalf("session switch leaked transient state: open=%t idx=%d tab=%v showEnded=%t outFocused=%t focus=%v",
+			m.BackgroundDrawerOpen, m.BackgroundDrawerIndex, m.BackgroundDrawerTab, m.BackgroundDrawerShowEnded, m.OutputBox.Focused, m.Focus)
 	}
 }
 
@@ -5145,7 +4901,7 @@ func TestSubagentControlErrorSurfacesOnActiveSubagentTab(t *testing.T) {
 	if m.Subagents[0].Error != "permission denied" {
 		t.Fatalf("tab.Error = %q, want permission denied", m.Subagents[0].Error)
 	}
-	if m.Sidebar.Status != "Failed" {
-		t.Fatalf("Sidebar.Status = %q, want Failed when subagent control error is set", m.Sidebar.Status)
+	if m.StatusText != "Failed" {
+		t.Fatalf("StatusText = %q, want Failed when subagent control error is set", m.StatusText)
 	}
 }

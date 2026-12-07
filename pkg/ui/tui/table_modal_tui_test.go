@@ -77,37 +77,39 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 	model = updated.(BasicStateModel)
 	model.OutputBox.Refresh()
 
-	// Switch to OutputBox focus, focus the table subwidget, and press Enter.
-	model.Focus = FocusOutputBox
-	model.OutputBox.Focused = true
-	model.InputBox.Blur()
+	// Enter Focus Mode via Ctrl+F, focus the table subwidget, and press Enter.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok {
+		t.Fatalf("Ctrl+F did not enter Focus Mode, got %T", updated)
+	}
 	wantTableID := component.TableSubwidgetID(textItemID, 0)
-	model.OutputBox.FocusItem(wantTableID)
-	if model.OutputBox.FocusedItemID() != wantTableID {
-		t.Fatalf("FocusedItemID = %q, want %q", model.OutputBox.FocusedItemID(), wantTableID)
+	fs.OutputBox.FocusItem(wantTableID)
+	if fs.OutputBox.FocusedItemID() != wantTableID {
+		t.Fatalf("FocusedItemID = %q, want %q", fs.OutputBox.FocusedItemID(), wantTableID)
 	}
 
 	// Press Enter -> captures overflowing inline table (no popup modal).
 	var cmd tea.Cmd
-	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(BasicStateModel)
+	updated, cmd = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = updated.(FullScreenOutputStateModel)
 	if cmd != nil {
 		t.Fatalf("expected inline table capture (no modal cmd), got %T", cmd())
 	}
-	if model.TableModalVisible {
+	if fs.TableModalVisible {
 		t.Fatal("expected inline table interaction, not TableModalVisible popup")
 	}
-	if model.OutputBox.CapturedItemID != wantTableID {
-		t.Fatalf("CapturedItemID = %q, want %q", model.OutputBox.CapturedItemID, wantTableID)
+	if fs.OutputBox.CapturedItemID != wantTableID {
+		t.Fatalf("CapturedItemID = %q, want %q", fs.OutputBox.CapturedItemID, wantTableID)
 	}
-	if view := ansi.Strip(model.View()); !strings.Contains(view, "[◀]") && !strings.Contains(view, "[<]") {
-		t.Fatalf("BasicStateModel.View() missing inline table pan controls:\n%s", view)
+	if view := ansi.Strip(fs.View()); !strings.Contains(view, "[◀]") && !strings.Contains(view, "[<]") {
+		t.Fatalf("Focus Mode View() missing inline table pan controls:\n%s", view)
 	}
 
 	// Pan right with → and verify horizontal offset changed.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
-	model = updated.(BasicStateModel)
-	if st := model.OutputBox.InlineTables[wantTableID]; st == nil || st.ScrollX == 0 {
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
+	fs = updated.(FullScreenOutputStateModel)
+	if st := fs.OutputBox.InlineTables[wantTableID]; st == nil || st.ScrollX == 0 {
 		t.Fatalf("expected InlineTables[%q].ScrollX > 0 after panning right, got %+v", wantTableID, st)
 	}
 
@@ -120,28 +122,22 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 		Content:      "\n| search-idx | ap-east-1 | 15ms | 92ms | healthy | shard-rebalanced |",
 		Phase:        agent.TurnPhaseStreamingText,
 	}
-	updated, _ = model.Update(agentEventMsg{event: ev})
-	model = updated.(BasicStateModel)
-	if !strings.Contains(ansi.Strip(model.OutputBox.Content), "ap-east-1") {
-		t.Fatalf("live streamed table row missing from inline table:\n%s", ansi.Strip(model.OutputBox.Content))
+	updated, _ = fs.Update(agentEventMsg{event: ev})
+	fs = updated.(FullScreenOutputStateModel)
+	if !strings.Contains(ansi.Strip(fs.OutputBox.Content), "ap-east-1") {
+		t.Fatalf("live streamed table row missing from inline table:\n%s", ansi.Strip(fs.OutputBox.Content))
 	}
 
-	// Esc releases table capture (keeping FocusOutputBox), second Esc blurs to FocusInputBox.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CapturedItemID != "" || model.Focus != FocusOutputBox {
-		t.Fatalf("expected Esc to release inline table capture and keep FocusOutputBox, got captured=%q focus=%v", model.OutputBox.CapturedItemID, model.Focus)
+	// First Esc releases table capture (keeping Focus Mode); second Esc exits to BasicStateModel.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs, ok = updated.(FullScreenOutputStateModel)
+	if !ok || fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("expected Esc to release inline table capture in Focus Mode, got (%T, captured=%q)", updated, fs.OutputBox.CapturedItemID)
 	}
-	// Re-capture table and blur via Ctrl+O -> must clear CapturedItemID as well as returning to FocusInputBox.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.CapturedItemID != wantTableID {
-		t.Fatalf("expected table re-captured before Ctrl+O, got %q", model.OutputBox.CapturedItemID)
-	}
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
-	model = updated.(BasicStateModel)
-	if model.Focus != FocusInputBox || model.OutputBox.CapturedItemID != "" {
-		t.Fatalf("expected Ctrl+O blur to return to FocusInputBox and clear capture, got focus=%v captured=%q", model.Focus, model.OutputBox.CapturedItemID)
+	updated, exitCmd := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model, ok = updated.(BasicStateModel)
+	if !ok || model.Focus != FocusInputBox || exitCmd == nil {
+		t.Fatalf("expected second Esc to return to BasicStateModel with exitFocusModeCmd, got %T cmd=%v", updated, exitCmd != nil)
 	}
 }
 

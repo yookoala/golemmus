@@ -96,8 +96,11 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 
 	updated, command = full.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	returned, ok := updated.(BasicStateModel)
-	if !ok || command != nil {
-		t.Fatalf("Ctrl+C = %T command:%t, want basic model and no command", updated, command != nil)
+	if !ok {
+		t.Fatalf("Ctrl+C = %T, want basic model", updated)
+	}
+	if command == nil {
+		t.Fatalf("Ctrl+C exiting Focus Mode should emit exitFocusModeCmd (tea.DisableMouse)")
 	}
 	if returned.InputBox.Value() != "unsent draft" || returned.PromptDraft != "unsent draft" {
 		t.Fatalf("return lost draft: widget=%q shared=%q", returned.InputBox.Value(), returned.PromptDraft)
@@ -384,8 +387,8 @@ func TestFullScreenOutputStatusBarSegmentsAndHelp(t *testing.T) {
 		updated, _ = full.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 		full = updated.(FullScreenOutputStateModel)
 		updated, command := full.Update(key)
-		if _, ok := updated.(BasicStateModel); !ok || command != nil {
-			t.Fatalf("%s from help = %T command:%t, want basic model and no command", key.String(), updated, command != nil)
+		if _, ok := updated.(BasicStateModel); !ok || command == nil {
+			t.Fatalf("%s from help = %T command:%t, want basic model and exitFocusModeCmd", key.String(), updated, command != nil)
 		}
 		full = NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 	}
@@ -446,9 +449,26 @@ func TestFullScreenOutputReturnsToSelectorForSelectionRequest(t *testing.T) {
 	}
 
 	events <- &agent.Event{TurnID: "selection-turn", Phase: agent.TurnPhaseStreamingText, Content: "continued stream"}
-	next, ok := command().(agentEventMsg)
-	if !ok || next.event == nil || next.event.Content != "continued stream" {
-		t.Fatalf("selection continuation = %#v, want next stream event", command())
+	var next agentEventMsg
+	var found bool
+	msg := command()
+	if batch, isBatch := msg.(tea.BatchMsg); isBatch {
+		for _, subCmd := range batch {
+			if subCmd == nil {
+				continue
+			}
+			if ev, ok := subCmd().(agentEventMsg); ok {
+				next = ev
+				found = true
+				break
+			}
+		}
+	} else if ev, ok := msg.(agentEventMsg); ok {
+		next = ev
+		found = true
+	}
+	if !found || next.event == nil || next.event.Content != "continued stream" {
+		t.Fatalf("selection continuation = %#v, want next stream event", msg)
 	}
 	updated, _ = returned.Update(next)
 	returned = updated.(BasicStateModel)
@@ -772,7 +792,6 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	m = updated.(BasicStateModel)
 	m.MouseMode = true
-	m.Sidebar.MouseMode = true
 
 	m.OutputBox.AppendUserMessage("hello", "gpt-5", "openai")
 	_ = m.OutputBox.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
@@ -795,36 +814,19 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 		t.Fatal("missing bash item in transcript")
 	}
 
-	// 1. Default Primary View: no ▌ while InputBox is focused and not hovered.
-	if strings.Contains(ansi.Strip(m.OutputBox.Content), "▌") {
-		t.Fatalf("unfocused & unhovered Default Primary View should not render ▌")
-	}
-
-	// Hovering over the bash row focuses it and renders ▌ while keeping FocusInputBox.
-	titleRows := 0
-	if m.OutputBox.Title != "" {
-		titleRows = 1
-	}
+	// 1. Main UI retires mouse mode: mouse motion in BasicStateModel is ignored and never sets Hovered.
 	bashRow := m.OutputBox.ItemRows[bashItemID].Start
-	hoverY := titleRows + (bashRow - m.OutputBox.Viewport.YOffset)
-	updated, _ = m.Update(tea.MouseMsg{X: 4, Y: hoverY, Action: tea.MouseActionMotion})
-	m = updated.(BasicStateModel)
-	if !m.OutputBox.Hovered || m.OutputBox.FocusedRow != bashRow || m.Focus != FocusInputBox {
-		t.Fatalf("hover state = hovered:%v row:%d wantRow:%d focus:%v", m.OutputBox.Hovered, m.OutputBox.FocusedRow, bashRow, m.Focus)
-	}
-	if !strings.Contains(ansi.Strip(m.OutputBox.Content), "▌") {
-		t.Fatalf("hovered OutputBox row should render ▌")
-	}
-
-	// Moving mouse outside OutputBox clears Hovered and hides ▌.
-	updated, _ = m.Update(tea.MouseMsg{X: m.ViewWidth - 2, Y: 2, Action: tea.MouseActionMotion})
+	updated, _ = m.Update(tea.MouseMsg{X: 4, Y: bashRow, Action: tea.MouseActionMotion})
 	m = updated.(BasicStateModel)
 	if m.OutputBox.Hovered || strings.Contains(ansi.Strip(m.OutputBox.Content), "▌") {
-		t.Fatalf("leaving OutputBox should clear Hovered and hide ▌")
+		t.Fatalf("Main UI should ignore mouse motion: hovered=%v", m.OutputBox.Hovered)
 	}
 
-	// 2. Enter Focus Mode and test hover, click-to-expand+select, inline [Stderr] hit click, gap deselect, and bottom-bar click.
-	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	// 2. Enter Focus Mode (emits EnableMouseAllMotion when MouseMode is on) and test hover, click-to-expand, inline [Stderr] hit click, and bottom-bar click.
+	updated, enterCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	if enterCmd == nil {
+		t.Fatal("expected Ctrl+F with MouseMode=true to emit enterFocusModeCmd")
+	}
 	fs := updated.(FullScreenOutputStateModel)
 	fs.MouseMode = true
 

@@ -266,7 +266,6 @@ func (m *BasicStateModel) handleExecutorHubSwitchResult(msg executorHubSwitchRes
 		m.ActiveTabID = ""
 		m.bindActiveConversation(true)
 	}
-	m.Sidebar.Executor = m.ExecutorLabel
 	m.ExecutorsPopupVisible = false
 	m.Focus = FocusInputBox
 	m.executorFlow = nil

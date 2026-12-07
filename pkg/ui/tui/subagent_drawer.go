@@ -3,13 +3,11 @@ package tui
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
 const maxBackgroundDrawerRows = 6
@@ -111,10 +109,6 @@ func (m *BasicStateModel) openBackgroundDrawer() {
 	m.Focus = FocusBackgroundDrawer
 	m.InputBox.Blur()
 	m.resize(m.ViewWidth, m.ViewHeight)
-}
-
-func (m *BasicStateModel) subagentStopConfirmActive(subagentID string, now time.Time) bool {
-	return subagentID != "" && m.SubagentStopConfirmID == subagentID && !m.SubagentStopConfirmUntil.IsZero() && now.Before(m.SubagentStopConfirmUntil)
 }
 
 func (g *GlobalState) cycleSubagentOnly(delta int) bool {
@@ -237,13 +231,7 @@ func (m BasicStateModel) backgroundDrawerItems() []backgroundDrawerItem {
 }
 
 func (m BasicStateModel) backgroundBarHeight() int {
-	if m.ActiveSubagentTab() != nil {
-		return 0
-	}
 	if !m.BackgroundDrawerOpen {
-		if m.runningSubagentCount() > 0 || m.runningBackgroundBashCount() > 0 {
-			return 1
-		}
 		return 0
 	}
 	items := m.backgroundDrawerItems()
@@ -263,28 +251,6 @@ func (m BasicStateModel) backgroundDrawerWindow(total int) (start, end int) {
 	}
 	end = min(total, start+visible)
 	return start, end
-}
-
-func (m BasicStateModel) backgroundStatusBarView(width int) string {
-	runningSubs := m.runningSubagentCount()
-	runningBash := m.runningBackgroundBashCount()
-	if runningSubs == 0 && runningBash == 0 {
-		return ""
-	}
-	var parts []string
-	if runningSubs > 0 {
-		noun := "subagents"
-		if runningSubs == 1 {
-			noun = "subagent"
-		}
-		parts = append(parts, fmt.Sprintf("%d %s running", runningSubs, noun))
-	}
-	if runningBash > 0 {
-		parts = append(parts, fmt.Sprintf("%d bash running", runningBash))
-	}
-	line := "↓ " + strings.Join(parts, " · ") + "  [↓ browse]"
-	innerWidth := max(1, width-bgStatusBarStyle.GetHorizontalFrameSize())
-	return bgStatusBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
 }
 
 func (m BasicStateModel) backgroundDrawerView(width int) string {
@@ -402,44 +368,6 @@ func bashDrawerStatusIcon(state string) string {
 	}
 }
 
-func (m BasicStateModel) subagentActionBarView(width int) string {
-	tab := m.ActiveSubagentTab()
-	if tab == nil {
-		return ""
-	}
-	width = max(1, width)
-	now := time.Now()
-	if m.subagentStopConfirmActive(tab.ID, now) {
-		msg := "⚠ Press x again to stop subagent · Esc back to Primary"
-		innerWidth := max(1, width-subagentConfirmBarStyle.GetHorizontalFrameSize())
-		return subagentConfirmBarStyle.Render(ansi.Truncate(msg, innerWidth, "…"))
-	}
-
-	mode := "fg"
-	if tab.Background {
-		mode = "bg"
-	}
-	badge := fmt.Sprintf("%s %s (%s)", subagentStatusIcon(tab.Status), tab.Status, mode)
-	shortcuts := []string{badge}
-	if isSubagentActive(tab.Status) && m.SessionRole != "viewer" {
-		shortcuts = append(shortcuts, "[x] Stop")
-		if !tab.Background {
-			shortcuts = append(shortcuts, "[b] Background")
-		}
-	}
-	if isSubagentFinished(tab.Status) {
-		shortcuts = append(shortcuts, "[d] Dismiss")
-	}
-	shortcuts = append(shortcuts, "[Esc] Primary")
-	if len(m.VisibleSubagents()) > 1 {
-		shortcuts = append(shortcuts, "[←/→] Switch")
-	}
-	shortcuts = append(shortcuts, "[Enter] Toggle", "[Ctrl+F] Full")
-
-	innerWidth := max(1, width-subagentActionBarStyle.GetHorizontalFrameSize())
-	return subagentActionBarStyle.Render(ansi.Truncate(strings.Join(shortcuts, " · "), innerWidth, "…"))
-}
-
 func (m *BasicStateModel) closeBackgroundDrawer() (BasicStateModel, tea.Cmd) {
 	m.BackgroundDrawerOpen = false
 	m.Focus = FocusInputBox
@@ -455,24 +383,20 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (t
 		if m.SelectTab(item.SubagentID) {
 			m.OutputBox.ResetCapture()
 			m.OutputBox.FocusedRow = -1
-			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), m.loadSubagentTranscriptCmd(item.SubagentID)
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), tea.Batch(enterFocusModeCmd(m.MouseMode), m.loadSubagentTranscriptCmd(item.SubagentID))
 		}
 		m.Focus = FocusInputBox
 		m.resize(m.ViewWidth, m.ViewHeight)
 		return *m, m.InputBox.Focus()
 	case bgDrawerBash:
-		if itemID := m.OutputBox.FindBashItemID(item.JobID, item.CallID); itemID != "" {
-			m.Focus = FocusOutputBox
-			m.OutputBox.Focused = true
-			m.InputBox.Blur()
-			m.resize(m.ViewWidth, m.ViewHeight)
-			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
-			m.OutputBox.ExpandAndFocusItem(itemID)
-			return *m, nil
+		m.SelectTab("")
+		m.OutputBox.ResetCapture()
+		m.OutputBox.FocusedRow = -1
+		fs := NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox)
+		if itemID := fs.OutputBox.FindBashItemID(item.JobID, item.CallID); itemID != "" {
+			fs.OutputBox.ExpandAndFocusItem(itemID)
 		}
-		m.Focus = FocusInputBox
-		m.resize(m.ViewWidth, m.ViewHeight)
-		return m.openBashModal(component.OpenBashModalMsg{JobID: item.JobID, CallID: item.CallID})
+		return fs, enterFocusModeCmd(m.MouseMode)
 	default:
 		return m.closeBackgroundDrawer()
 	}
@@ -551,62 +475,7 @@ func (m *BasicStateModel) handleBackgroundDrawerKey(msg tea.KeyMsg) (tea.Model, 
 	}
 }
 
-func (m *BasicStateModel) handleSubagentViewKey(msg tea.KeyMsg) (BasicStateModel, tea.Cmd) {
-	tab := m.ActiveSubagentTab()
-	if tab == nil {
-		return *m, nil
-	}
-	switch msg.String() {
-	case "esc":
-		m.SelectTab("")
-		m.activateCurrentTab()
-		return *m, nil
-	case "left":
-		if m.cycleSubagentOnly(-1) {
-			m.activateCurrentTab()
-			return *m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
-		}
-		return *m, nil
-	case "right":
-		if m.cycleSubagentOnly(1) {
-			m.activateCurrentTab()
-			return *m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
-		}
-		return *m, nil
-	case "x":
-		if isSubagentActive(tab.Status) && m.SessionRole != "viewer" {
-			now := time.Now()
-			if m.subagentStopConfirmActive(tab.ID, now) {
-				m.SubagentStopConfirmID = ""
-				m.SubagentStopConfirmUntil = time.Time{}
-				return *m, m.terminateSubagentCmd(tab.ID, "terminated by user")
-			}
-			m.SubagentStopConfirmID = tab.ID
-			m.SubagentStopConfirmUntil = now.Add(stopConfirmationWindow)
-		}
-		return *m, nil
-	case "b":
-		if isSubagentActive(tab.Status) && !tab.Background && m.SessionRole != "viewer" {
-			return *m, m.backgroundSubagentCmd(tab.ID)
-		}
-		return *m, nil
-	case "d":
-		if isSubagentFinished(tab.Status) {
-			if m.DismissSubagent(tab.ID) {
-				m.activateCurrentTab()
-			}
-		}
-		return *m, nil
-	}
-	var cmd tea.Cmd
-	m.OutputBox, cmd = m.OutputBox.Update(msg)
-	return *m, cmd
-}
-
 var (
-	bgStatusBarStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#94A3B8"}).
-				Padding(0, 1)
 	bgDrawerHeaderStyle = lipgloss.NewStyle().
 				Padding(0, 1)
 	bgDrawerActiveTabStyle = lipgloss.NewStyle().
@@ -628,10 +497,6 @@ var (
 				Padding(0, 1)
 	bgDrawerHintStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"}).
-				Padding(0, 1)
-	subagentActionBarStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.AdaptiveColor{Light: "#334155", Dark: "#CBD5E1"}).
-				Background(lipgloss.AdaptiveColor{Light: "#E2E8F0", Dark: "#1E293B"}).
 				Padding(0, 1)
 	subagentConfirmBarStyle = lipgloss.NewStyle().
 				Bold(true).

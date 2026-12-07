@@ -11,7 +11,6 @@ import (
 const (
 	SettingKeyEnterMode       = "enter_key_mode"
 	SettingKeyReasoningOutput = "reasoning_output"
-	SettingKeySidebarVisible  = "sidebar_visible"
 	SettingKeyTokenPeek       = "token_peek_visible"
 	SettingKeyMouseMode       = "mouse_mode"
 

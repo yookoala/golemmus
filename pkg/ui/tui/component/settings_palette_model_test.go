@@ -18,7 +18,7 @@ func TestSettingsPaletteRendersBorderlessUniformBackgroundAndSingleRowHighlight(
 	palette := NewSettingsPaletteModel([]SettingsPaletteItem{
 		{Key: SettingKeyEnterMode, Label: "Enter Key Mode", Value: "Enter submits"},
 		{Key: SettingKeyReasoningOutput, Label: "Reasoning Output", Value: "Expanded"},
-		{Key: SettingKeySidebarVisible, Label: "Sidebar", Value: "Shown"},
+		{Key: SettingKeyTokenPeek, Label: "Token Peek", Value: "On"},
 	})
 	if palette.Width != 52 || palette.Height != len(palette.Items)+2 {
 		t.Fatalf("expected default palette size 52x%d, got %dx%d", len(palette.Items)+2, palette.Width, palette.Height)

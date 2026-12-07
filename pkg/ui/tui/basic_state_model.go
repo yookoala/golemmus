@@ -34,17 +34,18 @@ type BasicStateModel struct {
 	Focus                     BasicStateFocus
 	InputBox                  component.InputBoxCompModel
 	OutputBox                 component.OutputBoxCompModel
-	Sidebar                   component.SidebarCompModel
 	ModelSelector             component.ModelSelectorModel
 	SettingsPalette           component.SettingsPaletteModel
 	ExecutorsPopup            component.ExecutorsPopupModel
 	SessionBrowser            component.SessionBrowserModel
 	RewindPicker              component.RewindPickerModel
-	BashModal                 component.BashModalModel
-	TableModal                component.TableModalModel
+	StatusText                string
+	APIStatusText             string
+	statusActive              bool
+	statusSpinner             spinner.Model
+	peekToken                 string
+	peekColor                 int
 	StopConfirmationUntil     time.Time
-	SubagentStopConfirmID     string
-	SubagentStopConfirmUntil  time.Time
 	BackgroundDrawerOpen      bool
 	BackgroundDrawerIndex     int
 	BackgroundDrawerTab       backgroundDrawerTab
@@ -54,10 +55,6 @@ type BasicStateModel struct {
 	ExecutorsPopupVisible     bool
 	SessionBrowserVisible     bool
 	RewindPickerVisible       bool
-	BashModalVisible          bool
-	bashModalPrevFocus        BasicStateFocus
-	TableModalVisible         bool
-	tableModalPrevFocus       BasicStateFocus
 	executorFlow              *executorFlowState
 	sessionSandbox            *wire.SandboxSessionStateInfo
 	CommandsLoaded            bool
@@ -81,15 +78,11 @@ type BasicStateFocus int
 const (
 	FocusNone BasicStateFocus = iota
 	FocusInputBox
-	FocusOutputBox
-	FocusSidebar
 	FocusModelSelector
 	FocusSettingsPalette
 	FocusExecutorsPopup
 	FocusSessionBrowser
 	FocusRewindPicker
-	FocusBashModal
-	FocusTableModal
 	FocusBackgroundDrawer
 )
 
@@ -168,6 +161,13 @@ func NewBasicStateModelWithData(data DataClient, initialMessage ...string) Basic
 	return m
 }
 
+func newStatusSpinner() spinner.Model {
+	return spinner.New(
+		spinner.WithSpinner(spinner.Dot),
+		spinner.WithStyle(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#5EEAD4"))),
+	)
+}
+
 func newBasicStateModelWithConversation(data DataClient, conversation *component.ConversationModel, initMsg string) BasicStateModel {
 	if conversation == nil {
 		conversation = component.NewConversationModel()
@@ -181,7 +181,6 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		Conversation:     conversation,
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
-		SidebarVisible:   true,
 		TokenPeekVisible: true,
 		runtime:          &sessionRuntime{titleEligible: len(conversation.Transcript.Snapshot().Items) == 0},
 	}
@@ -192,9 +191,11 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		Focus:              FocusInputBox,
 		InputBox:           inputBox,
 		OutputBox:          outputBox,
-		Sidebar:            component.NewSidebarModel(),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, "local", nil),
+		StatusText:         "Ready",
+		APIStatusText:      "-",
+		statusSpinner:      newStatusSpinner(),
 		PromptHistoryIndex: -1,
 	}
 	model.syncPromptIdentity()
@@ -205,14 +206,17 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	global.normalizeExecutorState()
 	global.ensureRuntime()
 	global.ensureConversation()
+	global.ActiveTabID = ""
 	model := BasicStateModel{
 		GlobalState:        global,
 		Focus:              FocusInputBox,
 		InputBox:           component.NewInputBoxModel(global.PromptDraft),
 		OutputBox:          component.NewOutputBoxModelWithConversation(global.Conversation),
-		Sidebar:            component.NewSidebarModel(),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, global.ExecutorID, nil),
+		StatusText:         "Ready",
+		APIStatusText:      "-",
+		statusSpinner:      newStatusSpinner(),
 		PromptHistoryIndex: -1,
 	}
 	model.syncPromptIdentity()
@@ -222,15 +226,8 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 	model.InputBox.SetEnterKeyMode(model.EnterKeyMode)
 	model.OutputBox.SetReasoningCollapsed(model.ReasoningCollapsed)
 	model.bindActiveConversation(true)
-	if model.ActiveSubagentTab() != nil {
-		model.Focus = FocusOutputBox
-		model.InputBox.Blur()
-		model.OutputBox.Focused = true
-		model.OutputBox.FocusLastRow()
-	} else {
-		model.Focus = FocusInputBox
-		model.OutputBox.Focused = false
-	}
+	model.Focus = FocusInputBox
+	model.OutputBox.Focused = false
 	model.syncSessionTitle()
 	model.syncViewedTab(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
@@ -267,9 +264,6 @@ func (m *BasicStateModel) applyTUISettingsToView(previous GlobalState) {
 	if previous.ReasoningCollapsed != m.ReasoningCollapsed {
 		m.OutputBox.SetReasoningCollapsed(m.ReasoningCollapsed)
 	}
-	if previous.SidebarVisible != m.SidebarVisible {
-		m.resize(m.ViewWidth, m.ViewHeight)
-	}
 	m.refreshSettingsPalette()
 }
 
@@ -282,10 +276,6 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 	if m.ReasoningCollapsed {
 		reasoning = "Collapsed"
 	}
-	sidebar := "Shown"
-	if !m.SidebarVisible {
-		sidebar = "Hidden"
-	}
 	tokenPeek := "On"
 	if !m.TokenPeekVisible {
 		tokenPeek = "Off"
@@ -297,7 +287,6 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 	m.SettingsPalette.Items = []component.SettingsPaletteItem{
 		{Key: component.SettingKeyEnterMode, Label: "Enter Key Mode", Value: enterMode},
 		{Key: component.SettingKeyReasoningOutput, Label: "Reasoning Output", Value: reasoning},
-		{Key: component.SettingKeySidebarVisible, Label: "Sidebar", Value: sidebar},
 		{Key: component.SettingKeyTokenPeek, Label: "Token Peek", Value: tokenPeek},
 		{Key: component.SettingKeyMouseMode, Label: "Mouse Mode", Value: mouseMode},
 	}
@@ -388,22 +377,13 @@ func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
 		if m.ReasoningCollapsed {
 			value = "collapsed"
 		}
-	case component.SettingKeySidebarVisible:
-		m.SidebarVisible = !m.SidebarVisible
-		m.resize(m.ViewWidth, m.ViewHeight)
-		value = strconv.FormatBool(m.SidebarVisible)
 	case component.SettingKeyTokenPeek:
 		m.TokenPeekVisible = !m.TokenPeekVisible
-		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 		value = strconv.FormatBool(m.TokenPeekVisible)
 	case component.SettingKeyMouseMode:
+		// Mouse Mode applies exclusively to Focus Mode; never enable mouse
+		// tracking while in the Main UI.
 		m.MouseMode = !m.MouseMode
-		m.Sidebar.MouseMode = m.MouseMode
-		if m.MouseMode {
-			command = tea.EnableMouseAllMotion
-		} else {
-			command = tea.DisableMouse
-		}
 		value = strconv.FormatBool(m.MouseMode)
 	default:
 		return *m, nil
@@ -701,12 +681,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applySubagentSeed(msg)
 	case bashJobsSeedMsg:
 		return m.applyBashJobsSeed(msg)
-	case component.OpenBashModalMsg:
-		return m.openBashModal(msg)
-	case component.BashModalCloseMsg:
-		return m.closeBashModal()
-	case component.BashModalTerminateMsg:
-		return m.terminateBashFromModal(msg)
 	case subagentTranscriptMsg:
 		if m.applySubagentTranscript(msg) && m.ActiveTabID == msg.SubagentID {
 			m.bindActiveConversation(true)
@@ -717,14 +691,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.SessionError = ""
 			m.OutputBox.ResetCapture()
 			m.OutputBox.FocusedRow = -1
-			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), m.loadSubagentTranscriptCmd(msg.SubagentID)
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), tea.Batch(enterFocusModeCmd(m.MouseMode), m.loadSubagentTranscriptCmd(msg.SubagentID))
 		}
 		m.SessionError = subagentTranscriptUnavailableNotice
 		return m, nil
-	case component.OpenTableModalMsg:
-		return m.openTableModal(msg)
-	case component.TableModalCloseMsg:
-		return m.closeTableModal()
 	case bashTerminateResultMsg:
 		if msg.err != nil {
 			m.SessionError = "Failed to terminate bash job: " + msg.err.Error()
@@ -793,7 +763,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
 			m.bindActiveConversation(true)
-			m.syncTableModalLive()
 		}
 		if subagentTabsChanged || m.backgroundBarHeight() != previousBgBarHeight {
 			m.resize(m.ViewWidth, m.ViewHeight)
@@ -806,8 +775,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		m.restoreCtrlPPaletteDraft(false)
-		m.Sidebar.MouseMode = m.MouseMode
-		m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 		if sessionUpdate.TUISettingsChanged {
 			if _, isSettingsLoad := msg.(tuiSettingsLoadMsg); isSettingsLoad {
 				m.applyTUISettingsToView(previousGlobalState)
@@ -823,14 +790,15 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			statusTime = time.Time(msg.(activityTickMsg))
 		}
 		if sessionUpdate.SpinnerTick {
-			m.Sidebar.AdvanceSpinner()
+			m.advanceStatusSpinner()
 			m.OutputBox.AdvanceToolSpinner()
 		}
 		if sessionUpdate.TokenPeek != "" {
-			m.Sidebar.SetTokenPeek(sessionUpdate.TokenPeek)
+			m.setTokenPeek(sessionUpdate.TokenPeek)
 		}
 		if sessionUpdate.BashUpdated != "" {
-			m.syncBashModalLive(sessionUpdate.BashUpdated)
+			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 		}
 		if sessionUpdate.Selection != nil {
 			m.openModelSelector(sessionUpdate.Selection)
@@ -863,106 +831,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.toggleSetting(msg.Key)
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
-	case tea.MouseMsg:
-		if m.TableModalVisible {
-			if m.MouseMode && msg.Action == tea.MouseActionPress && tea.MouseEvent(msg).IsWheel() {
-				var cmd tea.Cmd
-				m.TableModal, cmd = m.TableModal.Update(msg)
-				return m, cmd
-			}
-			return m, nil
-		}
-		if m.BashModalVisible {
-			if m.MouseMode && msg.Action == tea.MouseActionPress && tea.MouseEvent(msg).IsWheel() {
-				var cmd tea.Cmd
-				m.BashModal, cmd = m.BashModal.Update(msg)
-				return m, cmd
-			}
-			return m, nil
-		}
-		if !m.MouseMode || m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.RewindPickerVisible || (msg.Action != tea.MouseActionPress && msg.Action != tea.MouseActionMotion) {
-			return m, nil
-		}
-		mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-		if msg.Action == tea.MouseActionPress && m.ActiveSubagentTab() == nil {
-			if bgBarHeight := m.backgroundBarHeight(); bgBarHeight > 0 {
-				bgBarStartY := m.ViewHeight - bgBarHeight
-				if msg.Button == tea.MouseButtonLeft && msg.X >= 0 && msg.X < mainWidth && msg.Y >= bgBarStartY && msg.Y < m.ViewHeight {
-					if !m.BackgroundDrawerOpen {
-						m.openBackgroundDrawer()
-						return m, nil
-					}
-					relY := msg.Y - bgBarStartY
-					if relY == 0 {
-						if m.BackgroundDrawerTab == bgDrawerTabSubagents {
-							m.BackgroundDrawerTab = bgDrawerTabBash
-						} else {
-							m.BackgroundDrawerTab = bgDrawerTabSubagents
-						}
-						m.BackgroundDrawerIndex = 0
-						m.resize(m.ViewWidth, m.ViewHeight)
-						return m, nil
-					}
-					items := m.backgroundDrawerItems()
-					bodyRows := max(1, min(len(items), maxBackgroundDrawerRows))
-					if relY >= 1 && relY <= bodyRows {
-						if len(items) > 0 {
-							rowIdx := relY - 1
-							start, end := m.backgroundDrawerWindow(len(items))
-							if start+rowIdx < end {
-								m.BackgroundDrawerIndex = start + rowIdx
-								return m.openBackgroundDrawerItem(items[start+rowIdx])
-							}
-						}
-						return m, nil
-					}
-					return m.closeBackgroundDrawer()
-				}
-			}
-		}
-		titleRows := 0
-		if m.OutputBox.Title != "" {
-			titleRows = 1
-		}
-		viewportOriginX, viewportOriginY := 1, titleRows
-		inViewport := msg.X >= viewportOriginX && msg.X < min(mainWidth, m.OutputBox.Width+2) &&
-			msg.X < viewportOriginX+m.OutputBox.Viewport.Width &&
-			msg.Y >= viewportOriginY && msg.Y < viewportOriginY+m.OutputBox.Viewport.Height
-		if msg.Action == tea.MouseActionMotion {
-			if inViewport {
-				m.OutputBox.HoverAtRow(m.OutputBox.Viewport.YOffset + (msg.Y - viewportOriginY))
-			} else if m.OutputBox.Hovered {
-				m.OutputBox.Hovered = false
-				m.OutputBox.Refresh()
-			}
-			return m, nil
-		}
-		if msg.X < 0 || msg.X >= mainWidth || msg.X >= m.OutputBox.Width+2 || msg.Y < 0 || msg.Y >= titleRows+m.OutputBox.Viewport.Height {
-			return m, nil
-		}
-		isWheel := tea.MouseEvent(msg).IsWheel()
-		if msg.Button != tea.MouseButtonLeft && !isWheel {
-			return m, nil
-		}
-		if !inViewport {
-			return m, nil
-		}
-		msg.X -= viewportOriginX
-		msg.Y -= viewportOriginY
-		var cmd tea.Cmd
-		m.OutputBox, cmd = m.OutputBox.Update(msg)
-		return m, cmd
 	case tea.KeyMsg:
-		if m.TableModalVisible {
-			var cmd tea.Cmd
-			m.TableModal, cmd = m.TableModal.Update(msg)
-			return m, cmd
-		}
-		if m.BashModalVisible {
-			var cmd tea.Cmd
-			m.BashModal, cmd = m.BashModal.Update(msg)
-			return m, cmd
-		}
 		if msg.String() == "ctrl+g" {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
@@ -998,7 +867,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.ActiveSubagentTab() != nil {
 				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
-				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), tea.Batch(enterFocusModeCmd(m.MouseMode), m.loadSubagentTranscriptCmd(m.ActiveTabID))
 			}
 			m.activateCurrentTab()
 			return m, nil
@@ -1007,7 +876,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.ActiveSubagentTab() != nil {
 				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
-				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), tea.Batch(enterFocusModeCmd(m.MouseMode), m.loadSubagentTranscriptCmd(m.ActiveTabID))
 			}
 			m.activateCurrentTab()
 			return m, nil
@@ -1035,44 +904,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ModelSelector, cmd = m.ModelSelector.Update(msg)
 			return m, cmd
 		}
-		if m.ActiveSubagentTab() != nil && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible {
-			if msg.String() == "ctrl+f" {
-				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
-			}
-			return m.handleSubagentViewKey(msg)
-		}
 		if m.Focus == FocusBackgroundDrawer && m.BackgroundDrawerOpen && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible {
 			if msg.String() == "ctrl+f" {
 				m.BackgroundDrawerOpen = false
-				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), enterFocusModeCmd(m.MouseMode)
 			}
 			return m.handleBackgroundDrawerKey(msg)
 		}
-		if msg.String() == "ctrl+o" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
-			if m.Focus == FocusOutputBox {
-				m.Focus = FocusInputBox
-				m.OutputBox.Focused = false
-				m.OutputBox.ResetCapture()
-				m.OutputBox.Refresh()
-				return m, m.InputBox.Focus()
-			}
-			m.Focus = FocusOutputBox
-			m.InputBox.Blur()
-			m.OutputBox.Focused = true
-			m.OutputBox.FocusLastRow()
-			m.OutputBox.Refresh()
+		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible && m.hasAnyBackgroundEntries() {
+			m.openBackgroundDrawer()
 			return m, nil
-		}
-		if msg.Type == tea.KeyEsc && m.Focus == FocusOutputBox && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible {
-			if m.OutputBox.CapturedItemID != "" || m.OutputBox.IsBashConfirmActive() {
-				var cmd tea.Cmd
-				m.OutputBox, cmd = m.OutputBox.Update(msg)
-				return m, cmd
-			}
-			m.Focus = FocusInputBox
-			m.OutputBox.Focused = false
-			m.OutputBox.Refresh()
-			return m, m.InputBox.Focus()
 		}
 		if msg.Type == tea.KeyCtrlP {
 			if m.SettingsPaletteVisible {
@@ -1100,7 +941,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+f" {
 			m.restoreCtrlPPaletteDraft(true)
-			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), enterFocusModeCmd(m.MouseMode)
 		}
 		if msg.String() == "esc" && m.GlobalState.isSandboxInitiating() {
 			return m.cancelSandboxInitiation()
@@ -1168,12 +1009,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	if m.Focus == FocusInputBox {
 		if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, m.InputBox.TextArea.KeyMap.InsertNewline) && m.ViewWidth > 0 && m.ViewHeight > 0 {
-			bgBarHeight := m.backgroundBarHeight()
-			available := m.ViewHeight - bgBarHeight
+			chromeHeight := m.activeStatusBarHeight() + m.footerBarHeight() + m.backgroundBarHeight()
+			available := m.ViewHeight - chromeHeight
 			if available >= 10 {
-				mainWidth, _, _ := basicPaneWidths(m.ViewWidth, m.SidebarVisible)
-				draftLines := m.InputBox.VisualLineCount(mainWidth) + 1
-				m.InputBox.SetSize(mainWidth, dynamicInputBoxHeight(available, draftLines))
+				draftLines := m.InputBox.VisualLineCount(m.ViewWidth) + 1
+				m.InputBox.SetSize(m.ViewWidth, dynamicInputBoxHeight(available, draftLines))
 			}
 		}
 		previousValue := m.InputBox.Value()
@@ -1187,22 +1027,41 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.restoreCtrlPPaletteDraft(false)
 		return m, cmd
 	}
-	if m.Focus == FocusOutputBox {
-		if _, ok := msg.(tea.KeyMsg); ok {
-			var cmd tea.Cmd
-			m.OutputBox, cmd = m.OutputBox.Update(msg)
-			return m, cmd
-		}
-	}
 	return m, nil
 }
 
+var mainStatusPeekColors = []lipgloss.Color{
+	"#0F766E",
+	"#2563EB",
+	"#9333EA",
+	"#C2410C",
+}
+
+func (m *BasicStateModel) advanceStatusSpinner() {
+	if m.statusActive {
+		m.statusSpinner, _ = m.statusSpinner.Update(m.statusSpinner.Tick())
+	}
+}
+
+func (m *BasicStateModel) setTokenPeek(token string) {
+	peek := component.FormatTokenPeek(token)
+	if peek == "" {
+		m.peekToken = ""
+		return
+	}
+	if peek == m.peekToken {
+		return
+	}
+	m.peekToken = peek
+	m.peekColor = (m.peekColor + 1) % len(mainStatusPeekColors)
+}
+
 func (m *BasicStateModel) updateTurnStatus(now time.Time) {
+	prevActive := m.statusActive
 	state := m.viewedGlobalState()
 	if m.ExecutorLabel == "" {
 		m.ExecutorLabel = "local"
 	}
-	m.Sidebar.Executor = m.ExecutorLabel
 	if state.AgentName == "" {
 		state.AgentName = "default"
 	}
@@ -1212,40 +1071,40 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	if state.ModelID == "" {
 		state.ModelID = "-"
 	}
-	m.Sidebar.AgentName = state.AgentName
-	m.Sidebar.Provider = state.ProviderName
-	m.Sidebar.Model = state.ModelID
-	m.Sidebar.SubagentSummary = m.SubagentSummary()
-	m.Sidebar.BgBashCount = m.runningBackgroundBashCount()
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
 	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
-	m.Sidebar.SetTokenPeek(state.LatestToken)
-	m.Sidebar.Active = state.Receiving || m.GlobalState.isSandboxInitiating()
+	m.setTokenPeek(state.LatestToken)
+	m.statusActive = state.Receiving || m.GlobalState.isSandboxInitiating() || m.stopConfirmationActive(now)
 	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))
+	defer func() {
+		if prevActive != m.statusActive && m.ViewWidth > 0 && m.ViewHeight > 0 {
+			m.resize(m.ViewWidth, m.ViewHeight)
+		}
+	}()
 	if warning := persistenceWarningText(state.SessionError); warning != "" {
-		m.Sidebar.Status = "Save warning"
-		m.Sidebar.APIStatus = warning
+		m.StatusText = "Save warning"
+		m.APIStatusText = warning
 		return
 	}
-	if m.ActiveSubagentTab() == nil && m.GlobalState.isSandboxInitiating() {
-		m.Sidebar.Status = "Starting sandbox"
-		m.Sidebar.APIStatus = "Press Esc to cancel"
+	if m.GlobalState.isSandboxInitiating() {
+		m.StatusText = "Starting sandbox"
+		m.APIStatusText = "Press Esc to cancel"
 		return
 	}
-	if m.ActiveSubagentTab() == nil && m.stopConfirmationActive(now) {
-		m.Sidebar.Status = "Press again to stop the current response"
-		m.Sidebar.APIStatus = "Esc again within 2s"
+	if m.stopConfirmationActive(now) {
+		m.StatusText = "Press again to stop the current response"
+		m.APIStatusText = "Esc again within 2s"
 		return
 	}
 	if state.Receiving && state.CancelRequested {
-		m.Sidebar.Status = "Canceling"
-		m.Sidebar.APIStatus = "Stopping current response"
+		m.StatusText = "Canceling"
+		m.APIStatusText = "Stopping current response"
 		return
 	}
 	if state.SessionError != "" {
-		m.Sidebar.Status = "Failed"
-		m.Sidebar.APIStatus = state.SessionError
+		m.StatusText = "Failed"
+		m.APIStatusText = state.SessionError
 		return
 	}
 	m.StopConfirmationUntil = time.Time{}
@@ -1254,71 +1113,71 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		elapsed = now.Sub(state.LastActivity).Round(time.Second)
 	}
 	if state.TurnPhase == agent.TurnPhaseNoRecentActivity {
-		m.Sidebar.Status = "No activity · " + elapsed.String()
-		m.Sidebar.APIStatus = "No activity observed"
+		m.StatusText = "No activity · " + elapsed.String()
+		m.APIStatusText = "No activity observed"
 		return
 	}
 	switch state.TurnPhase {
 	case agent.TurnPhaseConnecting:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Connecting", "Active · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Connecting", "Active · "+elapsed.String()
 	case agent.TurnPhaseSendingRequest:
 		if state.TurnDetail != "" {
-			m.Sidebar.Status = "Sending " + state.TurnDetail
+			m.StatusText = "Sending " + state.TurnDetail
 		} else {
-			m.Sidebar.Status = "Sending request"
+			m.StatusText = "Sending request"
 		}
-		m.Sidebar.APIStatus = "Active · " + elapsed.String()
+		m.APIStatusText = "Active · " + elapsed.String()
 	case agent.TurnPhaseEvaluatingContext:
-		m.Sidebar.Status = "Evaluating context"
+		m.StatusText = "Evaluating context"
 		if state.TurnDetail != "" {
-			m.Sidebar.APIStatus = state.TurnDetail + " · " + elapsed.String()
+			m.APIStatusText = state.TurnDetail + " · " + elapsed.String()
 		} else {
-			m.Sidebar.APIStatus = "Active · " + elapsed.String()
+			m.APIStatusText = "Active · " + elapsed.String()
 		}
 	case agent.TurnPhaseStreamingText, agent.TurnPhaseStreamingReasoning:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Streaming", "Active · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Streaming", "Active · "+elapsed.String()
 	case agent.TurnPhaseStreamingToolCall:
 		if state.TurnDetail != "" {
-			m.Sidebar.Status = "Preparing " + state.TurnDetail
+			m.StatusText = "Preparing " + state.TurnDetail
 		} else {
-			m.Sidebar.Status = "Receiving tool call"
+			m.StatusText = "Receiving tool call"
 		}
-		m.Sidebar.APIStatus = "Active · " + elapsed.String()
+		m.APIStatusText = "Active · " + elapsed.String()
 	case agent.TurnPhaseExecutingTool:
 		toolDetail := state.TurnDetail
 		if toolDetail == "" {
 			toolDetail = "tool"
 		}
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Running "+toolDetail, "Active · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Running "+toolDetail, "Active · "+elapsed.String()
 	case agent.TurnPhaseWaitingForModel:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Active · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Waiting for model", "Active · "+elapsed.String()
 	case agent.TurnPhaseWaitingForSubagent:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for subagent", "Active · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Waiting for subagent", "Active · "+elapsed.String()
 	case agent.TurnPhaseCheckingProvider:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Checking provider · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Waiting for model", "Checking provider · "+elapsed.String()
 	case agent.TurnPhaseProviderReachable:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider reachable · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Waiting for model", "Provider reachable · "+elapsed.String()
 	case agent.TurnPhaseProviderUnavailable:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Provider unavailable · "+elapsed.String()
+		m.StatusText, m.APIStatusText = "Waiting for model", "Provider unavailable · "+elapsed.String()
 	case agent.TurnPhaseCompacting:
 		if state.TurnDetail == string(session.CompactionStagePriorContext) {
-			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting prior context", "Active · "+elapsed.String()
+			m.StatusText, m.APIStatusText = "Compacting prior context", "Active · "+elapsed.String()
 		} else {
-			m.Sidebar.Status, m.Sidebar.APIStatus = "Compacting recent work", "Active · "+elapsed.String()
+			m.StatusText, m.APIStatusText = "Compacting recent work", "Active · "+elapsed.String()
 		}
 	case agent.TurnPhaseCompacted:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
+		m.StatusText, m.APIStatusText = "Ready", "-"
 	case agent.TurnPhaseCompleted:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
+		m.StatusText, m.APIStatusText = "Ready", "-"
 	case agent.TurnPhaseCanceled:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Canceled", "-"
+		m.StatusText, m.APIStatusText = "Canceled", "-"
 	case agent.TurnPhaseFailed:
-		m.Sidebar.Status, m.Sidebar.APIStatus = "Failed", "Request failed"
+		m.StatusText, m.APIStatusText = "Failed", "Request failed"
 	default:
 		if state.Receiving {
-			m.Sidebar.Status, m.Sidebar.APIStatus = "Waiting for model", "Active · "+elapsed.String()
+			m.StatusText, m.APIStatusText = "Waiting for model", "Active · "+elapsed.String()
 		} else {
-			m.Sidebar.Status, m.Sidebar.APIStatus = "Ready", "-"
+			m.StatusText, m.APIStatusText = "Ready", "-"
 		}
 	}
 }
@@ -1427,8 +1286,6 @@ func formatLiveByteSize(n int) string {
 
 func (m *BasicStateModel) syncViewedTab(now time.Time) {
 	m.syncPromptIdentity()
-	m.Sidebar.MouseMode = m.MouseMode
-	m.Sidebar.TokenPeekVisible = m.TokenPeekVisible
 	m.updateTurnStatus(now)
 }
 
@@ -1456,22 +1313,11 @@ func (m *BasicStateModel) bindActiveConversation(refresh bool) {
 }
 
 func (m *BasicStateModel) activateCurrentTab() {
-	m.SubagentStopConfirmID = ""
-	m.SubagentStopConfirmUntil = time.Time{}
+	m.ActiveTabID = ""
 	m.bindActiveConversation(true)
-	if m.ActiveSubagentTab() != nil {
-		m.BackgroundDrawerOpen = false
-		m.Focus = FocusOutputBox
-		m.InputBox.Blur()
-		m.OutputBox.Focused = true
-		m.OutputBox.ResetCapture()
-		m.OutputBox.FocusedRow = -1
-		m.OutputBox.FocusLastRow()
-	} else {
-		m.Focus = FocusInputBox
-		m.OutputBox.Focused = false
-		m.InputBox.Focus()
-	}
+	m.Focus = FocusInputBox
+	m.OutputBox.Focused = false
+	m.InputBox.Focus()
 	m.syncSessionTitle()
 	m.syncViewedTab(time.Now())
 	m.resize(m.ViewWidth, m.ViewHeight)
@@ -1574,40 +1420,35 @@ func (m *BasicStateModel) resize(width, height int) {
 		return
 	}
 
-	mainWidth, sidebarWidth, _ := basicPaneWidths(width, m.SidebarVisible)
+	statusHeight := m.activeStatusBarHeight()
+	footerHeight := m.footerBarHeight()
+	bgBarHeight := m.backgroundBarHeight()
+	chromeHeight := statusHeight + footerHeight + bgBarHeight
+	available := max(1, height-chromeHeight)
 
-	m.Sidebar.SetSize(sidebarWidth, height)
-	if m.ActiveSubagentTab() != nil {
-		actionBarHeight := 1
-		outputHeight := max(0, height-actionBarHeight)
-		m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
-		m.OutputBox.SyncViewportHeight()
-	} else {
-		bgBarHeight := m.backgroundBarHeight()
-		available := height - bgBarHeight
-		inputHeight := 0
-		paletteRows := 0
-		if available >= 10 {
-			draftLines := m.InputBox.VisualLineCount(mainWidth)
-			inputHeight = dynamicInputBoxHeight(available, draftLines)
-			paletteRows = min(m.InputBox.PaletteMatchCount(), 5, available-1-inputHeight)
-			if paletteRows < 0 {
-				paletteRows = 0
-			}
-		} else {
-			inputHeight = min(height-1, max(5, height/4))
-			if height == 1 {
-				inputHeight = 1
-			}
+	inputHeight := 0
+	paletteRows := 0
+	if available >= 10 {
+		draftLines := m.InputBox.VisualLineCount(width)
+		inputHeight = dynamicInputBoxHeight(available, draftLines)
+		paletteRows = min(m.InputBox.PaletteMatchCount(), 5, available-1-inputHeight)
+		if paletteRows < 0 {
+			paletteRows = 0
 		}
-		m.InputBox.SetPaletteRows(paletteRows)
-		outputHeight := max(0, height-inputHeight-paletteRows-bgBarHeight)
-
-		m.InputBox.SetSize(mainWidth, max(1, inputHeight+paletteRows))
-		m.OutputBox.SetSize(max(1, mainWidth-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
-		// Basic mode reclaims the two rows formerly used by the output border.
-		m.OutputBox.SyncViewportHeight()
+	} else {
+		inputHeight = min(max(1, available-1), max(5, available/4))
+		if available <= 1 {
+			inputHeight = 1
+		}
 	}
+	m.InputBox.SetPaletteRows(paletteRows)
+	outputHeight := max(0, height-inputHeight-paletteRows-chromeHeight)
+
+	m.InputBox.SetSize(width, max(1, inputHeight+paletteRows))
+	m.OutputBox.SetSize(max(1, width-2), max(1, outputHeight-2-basicOutputMargin(outputHeight)))
+	// Basic mode reclaims the two rows formerly used by the output border.
+	m.OutputBox.SyncViewportHeight()
+
 	m.ModelSelector.SetSize(max(1, width-2), max(1, height-2))
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, height)
@@ -1615,12 +1456,6 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.ExecutorsPopup.Height = min(18, height)
 	if m.RewindPickerVisible {
 		m.RewindPicker.SetSize(width, height)
-	}
-	if m.BashModalVisible {
-		m.BashModal.SetSize(width, height)
-	}
-	if m.TableModalVisible {
-		m.TableModal.SetSize(width, height)
 	}
 }
 
@@ -1673,22 +1508,126 @@ func basicOutputMargin(outputHeight int) int {
 	return 0
 }
 
-func basicPaneWidths(width int, sidebarVisible bool) (mainWidth, sidebarWidth, gutterWidth int) {
-	if width <= 0 {
-		return 0, 0, 0
+func (m BasicStateModel) activeStatusBarHeight() int {
+	if !m.statusActive || m.ViewHeight < 3 {
+		return 0
 	}
-	if !sidebarVisible || width < 3 {
-		return width, 0, 0
-	}
-	gutterWidth = 1
-	sidebarWidth = min(32, max(22, width/4))
-	if sidebarWidth > width-gutterWidth-1 {
-		sidebarWidth = max(1, width/3)
-	}
-	sidebarWidth = min(sidebarWidth, width-gutterWidth-1)
-	mainWidth = width - sidebarWidth - gutterWidth
-	return mainWidth, sidebarWidth, gutterWidth
+	return 1
 }
+
+func (m BasicStateModel) footerBarHeight() int {
+	if m.ViewHeight < 2 {
+		return 0
+	}
+	return 1
+}
+
+func (m BasicStateModel) activeStatusBarView(width int) string {
+	if width <= 0 || !m.statusActive {
+		return ""
+	}
+	status := strings.TrimSpace(m.StatusText)
+	if status == "" {
+		status = "Working"
+	}
+	var parts []string
+	spin := strings.TrimSpace(m.statusSpinner.View())
+	if spin != "" {
+		parts = append(parts, spin+" "+activeStatusTextStyle.Render(status))
+	} else {
+		parts = append(parts, activeStatusTextStyle.Render(status))
+	}
+	if m.TokenPeekVisible && m.peekToken != "" {
+		peekStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#FFFFFF")).
+			Background(mainStatusPeekColors[m.peekColor]).
+			Padding(0, 1)
+		parts = append(parts, peekStyle.Render(m.peekToken))
+	}
+	if m.GlobalState.isSandboxInitiating() {
+		parts = append(parts, footerMutedStyle.Render("Esc cancel"))
+	} else if !m.CancelRequested {
+		parts = append(parts, footerMutedStyle.Render("Esc interrupt"))
+	}
+	line := strings.Join(parts, footerMutedStyle.Render(" · "))
+	innerWidth := max(1, width-activeStatusBarStyle.GetHorizontalFrameSize())
+	return activeStatusBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
+}
+
+func (m BasicStateModel) footerBarView(width int) string {
+	if width <= 0 {
+		return ""
+	}
+	modelID := strings.TrimSpace(m.ModelID)
+	if modelID == "" {
+		modelID = "-"
+	}
+	provider := strings.TrimSpace(m.ProviderName)
+	modelPart := modelID
+	if provider != "" && provider != "-" {
+		modelPart = fmt.Sprintf("%s (%s)", modelID, provider)
+	}
+	executor := strings.TrimSpace(m.ExecutorLabel)
+	if executor == "" {
+		executor = "local"
+	}
+	parts := []string{modelPart, executor}
+
+	apiStatus := strings.TrimSpace(m.APIStatusText)
+	status := strings.TrimSpace(m.StatusText)
+	switch {
+	case apiStatus != "" && apiStatus != "-":
+		if status == "Save warning" || status == "Failed" {
+			parts = append(parts, status+": "+apiStatus)
+		} else {
+			parts = append(parts, apiStatus)
+		}
+	case status != "":
+		parts = append(parts, status)
+	}
+
+	if bgSummary := m.footerBackgroundSummary(); bgSummary != "" {
+		parts = append(parts, bgSummary)
+	}
+	parts = append(parts, "Ctrl+F Focus", "Ctrl+A Bg")
+
+	line := strings.Join(parts, " · ")
+	innerWidth := max(1, width-footerBarStyle.GetHorizontalFrameSize())
+	return footerBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
+}
+
+func (m BasicStateModel) footerBackgroundSummary() string {
+	runningSubs := m.runningSubagentCount()
+	runningBash := m.runningBackgroundBashCount()
+	var items []string
+	if runningSubs > 0 {
+		noun := "subagents"
+		if runningSubs == 1 {
+			noun = "subagent"
+		}
+		items = append(items, fmt.Sprintf("%d %s", runningSubs, noun))
+	}
+	if runningBash > 0 {
+		items = append(items, fmt.Sprintf("%d bash", runningBash))
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	return "bg: " + strings.Join(items, ", ")
+}
+
+var (
+	activeStatusBarStyle = lipgloss.NewStyle().
+				Padding(0, 1)
+	activeStatusTextStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#E2E8F0"})
+	footerBarStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#94A3B8"}).
+			Padding(0, 1)
+	footerMutedStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"})
+)
 
 func (m BasicStateModel) View() string {
 	if !m.Initialized {
@@ -1698,40 +1637,27 @@ func (m BasicStateModel) View() string {
 		return ""
 	}
 
-	mainWidth, sidebarWidth, gutterWidth := basicPaneWidths(m.GlobalState.ViewWidth, m.SidebarVisible)
-	output := m.OutputBox.View()
-	main := ""
-	if m.ActiveSubagentTab() != nil {
-		actionBar := m.subagentActionBarView(mainWidth)
-		outputHeight := m.GlobalState.ViewHeight - 1
-		if basicOutputMargin(outputHeight) == 1 {
-			main = lipgloss.JoinVertical(lipgloss.Left, output, " ", actionBar)
-		} else {
-			main = lipgloss.JoinVertical(lipgloss.Left, output, actionBar)
-		}
-	} else {
-		bgBarHeight := m.backgroundBarHeight()
-		outputHeight := m.GlobalState.ViewHeight - m.InputBox.Height - bgBarHeight
-		parts := []string{output}
-		if basicOutputMargin(outputHeight) == 1 {
-			parts = append(parts, " ")
-		}
-		parts = append(parts, m.InputBox.View())
-		if bgBarHeight > 0 {
-			if m.BackgroundDrawerOpen {
-				parts = append(parts, m.backgroundDrawerView(mainWidth))
-			} else {
-				parts = append(parts, m.backgroundStatusBarView(mainWidth))
-			}
-		}
-		main = lipgloss.JoinVertical(lipgloss.Left, parts...)
+	width := m.GlobalState.ViewWidth
+	statusHeight := m.activeStatusBarHeight()
+	footerHeight := m.footerBarHeight()
+	bgBarHeight := m.backgroundBarHeight()
+	outputHeight := m.GlobalState.ViewHeight - m.InputBox.Height - statusHeight - footerHeight - bgBarHeight
+
+	parts := []string{m.OutputBox.View()}
+	if basicOutputMargin(outputHeight) == 1 {
+		parts = append(parts, " ")
 	}
-	main = truncateLayoutWidth(main, mainWidth)
-	view := main
-	if sidebarWidth > 0 && gutterWidth > 0 {
-		gutter := strings.TrimSuffix(strings.Repeat(" \n", m.GlobalState.ViewHeight), "\n")
-		view = lipgloss.JoinHorizontal(lipgloss.Top, main, gutter, m.Sidebar.View())
+	if statusHeight > 0 {
+		parts = append(parts, m.activeStatusBarView(width))
 	}
+	parts = append(parts, m.InputBox.View())
+	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
+		parts = append(parts, m.backgroundDrawerView(width))
+	}
+	if footerHeight > 0 {
+		parts = append(parts, m.footerBarView(width))
+	}
+	view := truncateLayoutWidth(lipgloss.JoinVertical(lipgloss.Left, parts...), width)
 	view = strings.TrimRight(view, "\n")
 	if m.ModelSelectorVisible {
 		view = overlayModal(view, m.ModelSelector.View(), m.ViewWidth, m.ViewHeight)
@@ -1747,12 +1673,6 @@ func (m BasicStateModel) View() string {
 	}
 	if m.RewindPickerVisible {
 		view = overlayModal(view, m.RewindPicker.View(), m.ViewWidth, m.ViewHeight)
-	}
-	if m.BashModalVisible {
-		view = overlayModal(view, m.BashModal.View(), m.ViewWidth, m.ViewHeight)
-	}
-	if m.TableModalVisible {
-		view = overlayModal(view, m.TableModal.View(), m.ViewWidth, m.ViewHeight)
 	}
 	return view
 }

@@ -220,16 +220,8 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			slog.Warn("load TUI settings failed", "error", msg.err)
 			return effect
 		}
-		previousMouseMode := g.MouseMode
 		g.applyTUISettings(msg.settings)
 		effect.TUISettingsChanged = true
-		if previousMouseMode != g.MouseMode {
-			if g.MouseMode {
-				effect.Command = tea.EnableMouseAllMotion
-			} else {
-				effect.Command = tea.DisableMouse
-			}
-		}
 	case tuiSettingSaveMsg:
 		effect.Handled = true
 		if msg.err != nil {
@@ -499,14 +491,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.MouseMode = !g.MouseMode
 			effect.Handled = true
 			effect.TUISettingsChanged = true
-			if g.MouseMode {
-				effect.Command = tea.EnableMouseAllMotion
-			} else {
-				effect.Command = tea.DisableMouse
-			}
 			if data := g.dataClient(); data != nil {
 				value := strconv.FormatBool(g.MouseMode)
-				effect.Command = tea.Batch(effect.Command, saveTUISetting(data, component.SettingKeyMouseMode, value))
+				effect.Command = saveTUISetting(data, component.SettingKeyMouseMode, value)
 			}
 		}
 	}
@@ -852,10 +839,6 @@ func (g *GlobalState) applyTUISettings(settings map[string]string) {
 				g.ReasoningCollapsed = false
 			case "collapsed":
 				g.ReasoningCollapsed = true
-			}
-		case component.SettingKeySidebarVisible:
-			if visible, err := strconv.ParseBool(value); err == nil {
-				g.SidebarVisible = visible
 			}
 		case component.SettingKeyTokenPeek:
 			if visible, err := strconv.ParseBool(value); err == nil {
