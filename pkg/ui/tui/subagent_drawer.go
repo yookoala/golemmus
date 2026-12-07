@@ -53,7 +53,7 @@ func isSubagentActive(status agent.SubagentStatus) bool {
 }
 
 func isSubagentFinished(status agent.SubagentStatus) bool {
-	return status == agent.SubagentStatusSucceeded || status == agent.SubagentStatusFailed || status == agent.SubagentStatusCanceled
+	return status == agent.SubagentStatusSucceeded || status == agent.SubagentStatusFailed || status == agent.SubagentStatusCanceled || status == agent.SubagentStatus("incomplete")
 }
 
 func (m BasicStateModel) runningSubagentCount() int {
@@ -455,7 +455,7 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (t
 		if m.SelectTab(item.SubagentID) {
 			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
-			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
+			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), m.loadSubagentTranscriptCmd(item.SubagentID)
 		}
 		m.Focus = FocusInputBox
 		m.resize(m.ViewWidth, m.ViewHeight)
@@ -564,11 +564,13 @@ func (m *BasicStateModel) handleSubagentViewKey(msg tea.KeyMsg) (BasicStateModel
 	case "left":
 		if m.cycleSubagentOnly(-1) {
 			m.activateCurrentTab()
+			return *m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 		}
 		return *m, nil
 	case "right":
 		if m.cycleSubagentOnly(1) {
 			m.activateCurrentTab()
+			return *m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 		}
 		return *m, nil
 	case "x":

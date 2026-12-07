@@ -231,18 +231,25 @@ func (s *coordinator) Observe() {
 
 func (s *coordinator) receiveHistory(mutation session.HistoryMutation) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed || s.paused || (s.historyObserved && mutation.Version <= s.historyVersion) {
+		s.mu.Unlock()
 		return
 	}
 	s.historyObserved, s.historyVersion = true, mutation.Version
 	s.historyErr = mutation.Err
 	if mutation.Err != nil {
 		s.recordSaveErrorLocked(mutation.Err)
+		s.mu.Unlock()
 		return
 	}
 	s.snapshot.History = append([]byte(nil), mutation.Data...)
-	_ = s.saveLocked()
+	err := s.saveLocked()
+	sessionID := s.sessionID
+	rt := s.projector.runtime
+	s.mu.Unlock()
+	if err == nil && rt != nil && sessionID != "" {
+		rt.persistAllSubagentsForSession(sessionID)
+	}
 }
 
 func (s *coordinator) receiveTranscript(snapshot transcript.Snapshot) {
@@ -297,8 +304,14 @@ func (s *coordinator) Save() error {
 		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saveLocked()
+	err := s.saveLocked()
+	sessionID := s.sessionID
+	rt := s.projector.runtime
+	s.mu.Unlock()
+	if err == nil && rt != nil && sessionID != "" {
+		rt.persistAllSubagentsForSession(sessionID)
+	}
+	return err
 }
 
 func (s *coordinator) saveLocked() error {
@@ -441,8 +454,8 @@ func (s *coordinator) Close() error {
 	if cancelTranscript != nil {
 		cancelTranscript()
 	}
-	if !lostLease && s.projector.runtime != nil {
-		s.projector.runtime.persistAllSubagents()
+	if !empty && !lostLease && s.projector.runtime != nil && s.sessionID != "" {
+		s.projector.runtime.persistAllSubagentsForSession(s.sessionID)
 	}
 	if lostLease {
 		return errors.Join(saveErr, db.ErrSessionOwnershipLost)

@@ -492,3 +492,59 @@ func TestHubSubagentPersistenceAndReloadAfterRestart(t *testing.T) {
 		t.Fatalf("resumed subagent_inspect missing setup=%v or answer=%v: %+v", foundSetup, foundAnswer, inspectRes.Window.Items)
 	}
 }
+
+func TestHubCoordinatorClosePersistsInFlightSubagentWithoutRestoreLeak(t *testing.T) {
+	server := streamingMockServer(t, "ok")
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	// Create two sessions: session A (outgoing) and session B (restore target).
+	sessA := createConversationRow(t, database, directory, "session A prompt")
+	sessB := createConversationRow(t, database, directory, "session B prompt")
+
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	c := dialRawHub(t, h)
+	attachA := decodeAttachResult(t, mustRPC(t, c, "attach-a", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessA.ID}))
+	if attachA.AttachID != "" {
+		mustRPC(t, c, "commit-a", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachA.AttachID})
+	}
+	rt := h.sup.runtimeFor(sessA.ID)
+	if rt == nil {
+		t.Fatal("missing runtime for session A")
+	}
+
+	// Project an in-flight (unterminated) subagent turn directly into rt.subagentProjectors without a terminal event.
+	rt.projMu.Lock()
+	rt.projectEventLocked(&agent.Event{
+		Kind:       agent.EventKindTurn,
+		TurnID:     "sub-turn-1",
+		SubagentID: "sub-inflight-1",
+		Content:    "in-flight partial answer",
+	})
+	rt.projMu.Unlock()
+
+	// Closing the hub/runtime must persist the in-flight subagent to sessA.ID (NOT empty / NOT sessB.ID).
+	h.Close()
+
+	rowsA, err := database.ListSubagentSessions(sessA.ID)
+	if err != nil {
+		t.Fatalf("ListSubagentSessions A: %v", err)
+	}
+	if len(rowsA) != 1 || rowsA[0].SubagentID != "sub-inflight-1" {
+		t.Fatalf("expected in-flight subagent persisted on close under session A, got %+v", rowsA)
+	}
+	rowsB, err := database.ListSubagentSessions(sessB.ID)
+	if err != nil {
+		t.Fatalf("ListSubagentSessions B: %v", err)
+	}
+	if len(rowsB) != 0 {
+		t.Fatalf("session B should have 0 leaked subagents, got %+v", rowsB)
+	}
+}
