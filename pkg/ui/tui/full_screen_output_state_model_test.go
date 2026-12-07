@@ -1087,3 +1087,81 @@ func TestSpawnSubagentOpenButtonEntersFocusMode(t *testing.T) {
 		t.Fatalf("ActiveTabID = %q, want sub-open-1", fs.ActiveTabID)
 	}
 }
+
+func TestFocusModeUnselectedActionBarAndDismissedSubagentOpen(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// Add two subagent tabs: sub-1 (running, with an expanded bash tool) and sub-2 (ended & dismissed).
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-1",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-1", Name: "worker-1", Status: agent.SubagentStatusRunning,
+			Setup: &agent.SubagentSetup{SessionID: "sub-1", ProfileName: "worker-1", Prompt: "Run bash"},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSubagent, SubagentID: "sub-2",
+		Subagent: &agent.SubagentEvent{
+			SubagentID: "sub-2", Name: "worker-2", Status: agent.SubagentStatusSucceeded,
+			Setup: &agent.SubagentSetup{SessionID: "sub-2", ProfileName: "worker-2", Prompt: "Done"},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	for _, tab := range m.Subagents {
+		if tab.ID == "sub-2" {
+			tab.Dismissed = true
+		}
+		if tab.ID == "sub-1" {
+			_ = tab.Conversation.AppendEvent(&agent.Event{TurnID: "t1", GenerationID: "g1", GenerationState: agent.GenerationStateStarted})
+			_ = tab.Conversation.AppendEvent(&agent.Event{
+				TurnID: "t1", GenerationID: "g1",
+				ToolCall: &agent.ToolCallEvent{
+					CallID: "c-sub-bash", Name: "bash", Arguments: `{"command":"echo sub"}`,
+					State: agent.ToolCallStateStarted,
+				},
+			})
+			_ = tab.Conversation.AppendEvent(&agent.Event{
+				TurnID: "t1", GenerationID: "g1",
+				ToolCall: &agent.ToolCallEvent{
+					CallID: "c-sub-bash", Name: "bash", Arguments: `{"command":"echo sub"}`,
+					Result: `{"status":"success","stdout":"sub\n"}`, State: agent.ToolCallStateSucceeded,
+				},
+			})
+		}
+	}
+
+	// Open dismissed/ended sub-2 via OpenSubagentFocusMsg -> un-dismisses and activates it in Focus Mode.
+	updated, _ = m.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-2"})
+	fs, ok := updated.(FullScreenOutputStateModel)
+	if !ok || fs.ActiveTabID != "sub-2" {
+		t.Fatalf("OpenSubagentFocusMsg on dismissed ended sub-2 failed: (%T, active=%q)", updated, fs.ActiveTabID)
+	}
+
+	// Switch to sub-1 in Focus Mode, expand bash WITHOUT selecting it, focus its action bar row, and press Right.
+	// Right must move the bash button cursor (NOT cycle to sub-2)!
+	updated, _ = fs.Update(component.OpenSubagentFocusMsg{SubagentID: "sub-1"})
+	fs = updated.(FullScreenOutputStateModel)
+	bashID := fs.OutputBox.FindBashItemID("", "c-sub-bash")
+	if bashID == "" {
+		t.Fatal("missing bash item on sub-1")
+	}
+	fs.OutputBox.ExpandedItems[bashID] = true
+	fs.OutputBox.Refresh()
+	fs.OutputBox.FocusedRow = fs.OutputBox.TitleRows[bashID] + 1
+	fs.OutputBox.Refresh()
+	if fs.OutputBox.SelectedItemID != "" || !fs.OutputBox.IsOnActionBarRow() {
+		t.Fatalf("expected unselected action bar row, selected=%q onBar=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.IsOnActionBarRow())
+	}
+
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyRight})
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.ActiveTabID != "sub-1" {
+		t.Fatalf("Right on unselected bash action bar cycled subagent tab to %q", fs.ActiveTabID)
+	}
+	if st := fs.OutputBox.InlineBash[bashID]; st == nil || st.FocusedChip != 1 {
+		t.Fatalf("Right on unselected bash action bar did not advance FocusedChip: %+v", st)
+	}
+}

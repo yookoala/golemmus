@@ -64,12 +64,14 @@ type transcriptGroupRenderCacheEntry struct {
 	childSpans    []groupChildSpan
 	subfieldSpans []groupChildSpan
 	hitRegions    []MouseHitRegion
+	actionBars    []actionBarSpec
 }
 
 type groupChildSpan struct {
-	itemID string
-	start  int
-	end    int
+	itemID   string
+	start    int
+	end      int
+	expanded bool
 }
 
 type transcriptRenderCacheKey struct {
@@ -120,6 +122,7 @@ type transcriptRenderCacheEntry struct {
 	tableSpans      []MarkdownTableSpan
 	subfieldSpans   []SubfieldSpan
 	hitRegions      []MouseHitRegion
+	actionBars      []actionBarSpec
 }
 
 type transcriptRenderOptions struct {
@@ -212,13 +215,17 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				focusedLocal = opts.focusedRow - start
 			}
 			var selectedSpan RowSpan
+			var nestedSelectedSpan RowSpan
+			parentSelected := false
 			if selectedItemID != "" {
 				if selectedItemID == block.Group.ID {
 					selectedSpan = RowSpan{Start: 0, End: entry.rowCount}
+					parentSelected = true
 				} else {
 					for _, child := range entry.childSpans {
 						if child.itemID == selectedItemID {
 							selectedSpan = RowSpan{Start: child.start, End: child.end}
+							parentSelected = true
 							break
 						}
 					}
@@ -226,13 +233,23 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						for _, sf := range entry.subfieldSpans {
 							if sf.itemID == selectedItemID {
 								selectedSpan = RowSpan{Start: sf.start, End: sf.end}
+								nestedSelectedSpan = selectedSpan
 								break
 							}
 						}
 					}
 				}
 			}
-			content.WriteString(applyBlockGutter(entry.lines, width, widgetColorTool, true, false, "", focusedLocal, selectedSpan))
+			var nestedSpans []nestedGutterSpan
+			for _, sf := range entry.subfieldSpans {
+				nestedSpans = append(nestedSpans, nestedGutterSpan{
+					Start:    sf.start,
+					End:      sf.end,
+					Expanded: sf.expanded,
+				})
+			}
+			groupLines := applyFocusedActionBars(entry.lines, entry.actionBars, focusedLocal)
+			content.WriteString(applyBlockGutter(groupLines, width, widgetColorTool, true, false, "", focusedLocal, selectedSpan, parentSelected, nestedSpans, nestedSelectedSpan))
 			gutterOffset := 0
 			if width >= 3 {
 				gutterOffset = 2
@@ -329,6 +346,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				var tableSpans []MarkdownTableSpan
 				var subfieldSpans []SubfieldSpan
 				var itemHits []MouseHitRegion
+				var itemActionBars []actionBarSpec
 				isUserSurface := false
 				userAccentWidth := 0
 				isExpanded := false
@@ -396,10 +414,18 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						lines = []string{truncateSingleLine(text, wrapWidth)}
 						isExpanded = false
 					} else if item.Tool != nil && item.Tool.Name == "bash" {
-						lines, itemHits = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth, selected)
+						var bar *actionBarSpec
+						lines, itemHits, bar = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth, selected)
+						if bar != nil {
+							itemActionBars = append(itemActionBars, *bar)
+						}
 						isExpanded = true
 					} else if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
-						lines, itemHits, subfieldSpans = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, expandedItems, wrapWidth, selected)
+						var bar *actionBarSpec
+						lines, itemHits, subfieldSpans, bar = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, expandedItems, wrapWidth, selected)
+						if bar != nil {
+							itemActionBars = append(itemActionBars, *bar)
+						}
 						isExpanded = true
 					} else {
 						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
@@ -444,6 +470,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					tableSpans:      tableSpans,
 					subfieldSpans:   subfieldSpans,
 					hitRegions:      itemHits,
+					actionBars:      itemActionBars,
 				}
 			} else {
 				entry = transcriptRenderCacheEntry{key: key}
@@ -478,6 +505,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			focusedLocal = opts.focusedRow - start
 		}
 		var selectedSpan RowSpan
+		var nestedSelectedSpan RowSpan
 		if selected {
 			selectedSpan = RowSpan{Start: 0, End: entry.rowCount}
 		} else if selectedTableIndex >= 0 {
@@ -491,14 +519,24 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			for _, sf := range entry.subfieldSpans {
 				if sf.Field == selField {
 					selectedSpan = sf.Span
+					nestedSelectedSpan = sf.Span
 					break
 				}
 			}
 		}
+		var nestedSpans []nestedGutterSpan
+		for _, sf := range entry.subfieldSpans {
+			nestedSpans = append(nestedSpans, nestedGutterSpan{
+				Start:    sf.Span.Start,
+				End:      sf.Span.End,
+				Expanded: sf.Expanded,
+			})
+		}
+		itemLines := applyFocusedActionBars(entry.lines, entry.actionBars, focusedLocal)
 		if entry.isUserSurface {
-			content.WriteString(applyUserMessageGutter(entry.lines, entry.userAccentWidth, entry.edgeColor, focusedLocal, selected))
+			content.WriteString(applyUserMessageGutter(itemLines, entry.userAccentWidth, entry.edgeColor, focusedLocal, selected))
 		} else {
-			content.WriteString(applyBlockGutter(entry.lines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal, selectedSpan))
+			content.WriteString(applyBlockGutter(itemLines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal, selectedSpan, selected, nestedSpans, nestedSelectedSpan))
 		}
 		gutterOffset := 0
 		if width >= 3 {
@@ -656,7 +694,44 @@ func firstNonEmptyLine(text string) string {
 	return strings.TrimSpace(text)
 }
 
-func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedBar, useStreamSpin bool, spinnerText string, focusedLocal int, selectedSpan RowSpan) string {
+type nestedGutterSpan struct {
+	Start    int
+	End      int
+	Expanded bool
+}
+
+func applyFocusedActionBars(lines []string, bars []actionBarSpec, focusedLocal int) []string {
+	if focusedLocal < 0 || len(bars) == 0 {
+		return lines
+	}
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	var out []string
+	for _, bar := range bars {
+		if bar.LocalRow == focusedLocal && bar.LocalRow >= 0 && bar.LocalRow < len(lines) {
+			if out == nil {
+				out = append([]string(nil), lines...)
+			}
+			out[bar.LocalRow], _ = renderActionBarButtons(bar, true, ascii)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return lines
+}
+
+func applyBlockGutter(
+	lines []string,
+	width int,
+	edgeColor string,
+	hasUnfocusedBar, useStreamSpin bool,
+	spinnerText string,
+	focusedLocal int,
+	selectedSpan RowSpan,
+	parentSelected bool,
+	nestedSpans []nestedGutterSpan,
+	nestedSelectedSpan RowSpan,
+) string {
 	if width < 3 {
 		return strings.Join(lines, "\n")
 	}
@@ -676,9 +751,40 @@ func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedB
 	if useStreamSpin && !ascii {
 		spinCell = spinnerStyle.Render(spinnerText)
 	}
+	const mutedNestedColor = "#64748B"
 	out := make([]string, len(lines))
 	for i, line := range lines {
 		isFocused := i == focusedLocal
+		if ns, ok := findNestedGutterSpan(nestedSpans, i); ok {
+			if ascii {
+				out[i] = "   " + line
+				continue
+			}
+			outerGlyph := "▎"
+			if parentSelected {
+				outerGlyph = "▌"
+			}
+			lit := ns.Expanded || isFocused
+			bridgeBg := mutedNestedColor
+			innerColor := mutedNestedColor
+			innerGlyph := "▎"
+			if lit {
+				bridgeBg = edgeColor
+				innerColor = edgeColor
+				isSubSelected := i >= nestedSelectedSpan.Start && i < nestedSelectedSpan.End
+				if isSubSelected && isFocused {
+					innerGlyph = "█"
+				} else if isSubSelected || isFocused {
+					innerGlyph = "▌"
+				} else {
+					innerGlyph = "▎"
+				}
+			}
+			col0 := lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Background(lipgloss.Color(bridgeBg)).Render(outerGlyph)
+			col1 := lipgloss.NewStyle().Foreground(lipgloss.Color(innerColor)).Render(innerGlyph)
+			out[i] = col0 + col1 + " " + line
+			continue
+		}
 		isSelected := i >= selectedSpan.Start && i < selectedSpan.End
 		if isSelected && isFocused {
 			out[i] = strongCell + " " + line
@@ -694,6 +800,15 @@ func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedB
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+func findNestedGutterSpan(spans []nestedGutterSpan, row int) (nestedGutterSpan, bool) {
+	for _, s := range spans {
+		if row >= s.Start && row < s.End {
+			return s, true
+		}
+	}
+	return nestedGutterSpan{}, false
 }
 
 func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int, selected bool) string {

@@ -384,6 +384,22 @@ func (g *GlobalState) SelectTab(tabID string) bool {
 	return false
 }
 
+// OpenSubagentTab activates any known subagent tab (running, idle, ended, or
+// previously dismissed) and returns true when the tab exists.
+func (g *GlobalState) OpenSubagentTab(tabID string) bool {
+	if tabID == "" {
+		return false
+	}
+	for _, tab := range g.Subagents {
+		if tab != nil && tab.ID == tabID {
+			tab.Dismissed = false
+			g.ActiveTabID = tabID
+			return true
+		}
+	}
+	return false
+}
+
 // CycleTab selects the next or previous tab, wrapping around the primary tab.
 func (g *GlobalState) CycleTab(delta int) bool {
 	visible := g.VisibleSubagents()

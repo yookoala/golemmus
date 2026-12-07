@@ -630,6 +630,8 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 			if handled, cmd := m.handleSelectedWidgetKey(key); handled {
 				return *m, cmd
 			}
+		} else if handled, cmd := m.handleUnselectedActionBarKey(key); handled {
+			return *m, cmd
 		}
 		if key.Type == tea.KeyRunes && len(key.Runes) == 1 {
 			switch key.Runes[0] {
@@ -1054,8 +1056,92 @@ func (m *OutputBoxCompModel) HoverAtRow(row int) {
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
+func isActionBarHit(h MouseHitRegion) bool {
+	return strings.HasPrefix(h.Action, "bash_") || strings.HasPrefix(h.Action, "open_subagent:")
+}
+
+func (m *OutputBoxCompModel) actionBarAtRow(row int) (string, []MouseHitRegion) {
+	if row < 0 {
+		return "", nil
+	}
+	var itemID string
+	var hits []MouseHitRegion
+	for _, h := range m.HitRegions {
+		if h.Row != row || !isActionBarHit(h) {
+			continue
+		}
+		if itemID == "" {
+			itemID = h.ItemID
+		}
+		if h.ItemID == itemID {
+			hits = append(hits, h)
+		}
+	}
+	return itemID, hits
+}
+
+// IsOnActionBarRow reports whether FocusedRow is currently on a widget action
+// bar row (Bash controls or spawn_subagent Open Session), regardless of whether
+// the widget is selected or simply expanded.
+func (m *OutputBoxCompModel) IsOnActionBarRow() bool {
+	_, hits := m.actionBarAtRow(m.FocusedRow)
+	return len(hits) > 0
+}
+
+func (m *OutputBoxCompModel) handleUnselectedActionBarKey(key tea.KeyMsg) (bool, tea.Cmd) {
+	itemID, hits := m.actionBarAtRow(m.FocusedRow)
+	if len(hits) == 0 || itemID == "" {
+		return false, nil
+	}
+	if strings.HasPrefix(hits[0].Action, "open_subagent:") {
+		switch key.String() {
+		case "left", "h", "right", "l":
+			return true, nil
+		case "enter":
+			return true, m.HandleInlineAction(hits[0].ItemID, hits[0].Action)
+		}
+		return false, nil
+	}
+	if _, ok := m.isBashItem(itemID); ok {
+		st := m.ensureInlineBashState(itemID)
+		chips := m.bashControlActions(itemID)
+		if len(chips) > 0 {
+			st.FocusedChip = min(max(0, st.FocusedChip), len(chips)-1)
+		}
+		switch key.String() {
+		case "left", "h":
+			if len(chips) > 0 {
+				st.FocusedChip = (st.FocusedChip - 1 + len(chips)) % len(chips)
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			}
+			return true, nil
+		case "right", "l":
+			if len(chips) > 0 {
+				st.FocusedChip = (st.FocusedChip + 1) % len(chips)
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			}
+			return true, nil
+		case "enter":
+			if len(chips) > 0 && st.FocusedChip >= 0 && st.FocusedChip < len(chips) {
+				return true, m.HandleInlineAction(itemID, chips[st.FocusedChip])
+			}
+			return true, nil
+		case "y", "Y":
+			if st.ConfirmTerminate {
+				return true, m.HandleInlineAction(itemID, "bash_confirm_stop")
+			}
+		case "n", "N":
+			if st.ConfirmTerminate {
+				return true, m.HandleInlineAction(itemID, "bash_cancel_stop")
+			}
+		}
+	}
+	return false, nil
+}
+
 // ClickAt handles left-click at transcript coordinates (x, row):
 // - If clicking an interactive control hit region of the currently selected widget: invokes it.
+// - If clicking an interactive action-bar button on an expanded unselected widget: invokes it.
 // - If clicking outside the currently selected widget: deselects without collapsing.
 // - If clicking empty gap space: deselects without collapsing.
 // - If clicking a collapsed widget: expands AND selects it.
@@ -1071,6 +1157,13 @@ func (m *OutputBoxCompModel) ClickAt(x, row int) tea.Cmd {
 		if start, end, confined := m.selectedWidgetBounds(); confined && (row < start || row >= end) {
 			m.ClearSelection()
 			return nil
+		}
+	} else {
+		for _, h := range m.HitRegions {
+			if h.Row == row && isActionBarHit(h) && x >= h.StartX && x < h.EndX {
+				m.FocusedRow = row
+				return m.HandleInlineAction(h.ItemID, h.Action)
+			}
 		}
 	}
 	return m.selectItemAtRow(row)
