@@ -1522,34 +1522,42 @@ func (m BasicStateModel) footerBarHeight() int {
 	return 1
 }
 
+func flattenSingleLine(value string) string {
+	if !strings.ContainsAny(value, "\r\n") {
+		return strings.TrimSpace(value)
+	}
+	replacer := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+	return strings.TrimSpace(replacer.Replace(value))
+}
+
 func (m BasicStateModel) activeStatusBarView(width int) string {
 	if width <= 0 || !m.statusActive {
 		return ""
 	}
-	status := strings.TrimSpace(m.StatusText)
+	status := flattenSingleLine(m.StatusText)
 	if status == "" {
 		status = "Working"
 	}
 	var parts []string
-	spin := strings.TrimSpace(m.statusSpinner.View())
+	spin := flattenSingleLine(m.statusSpinner.View())
 	if spin != "" {
 		parts = append(parts, spin+" "+activeStatusTextStyle.Render(status))
 	} else {
 		parts = append(parts, activeStatusTextStyle.Render(status))
 	}
-	if m.TokenPeekVisible && m.peekToken != "" {
+	if peek := flattenSingleLine(m.peekToken); m.TokenPeekVisible && peek != "" {
 		peekStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FFFFFF")).
 			Background(mainStatusPeekColors[m.peekColor]).
 			Padding(0, 1)
-		parts = append(parts, peekStyle.Render(m.peekToken))
+		parts = append(parts, peekStyle.Render(peek))
 	}
 	if m.GlobalState.isSandboxInitiating() {
 		parts = append(parts, footerMutedStyle.Render("Esc cancel"))
 	} else if !m.CancelRequested {
 		parts = append(parts, footerMutedStyle.Render("Esc interrupt"))
 	}
-	line := strings.Join(parts, footerMutedStyle.Render(" · "))
+	line := flattenSingleLine(strings.Join(parts, footerMutedStyle.Render(" · ")))
 	innerWidth := max(1, width-activeStatusBarStyle.GetHorizontalFrameSize())
 	return activeStatusBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
 }
@@ -1558,23 +1566,23 @@ func (m BasicStateModel) footerBarView(width int) string {
 	if width <= 0 {
 		return ""
 	}
-	modelID := strings.TrimSpace(m.ModelID)
+	modelID := flattenSingleLine(m.ModelID)
 	if modelID == "" {
 		modelID = "-"
 	}
-	provider := strings.TrimSpace(m.ProviderName)
+	provider := flattenSingleLine(m.ProviderName)
 	modelPart := modelID
 	if provider != "" && provider != "-" {
 		modelPart = fmt.Sprintf("%s (%s)", modelID, provider)
 	}
-	executor := strings.TrimSpace(m.ExecutorLabel)
+	executor := flattenSingleLine(m.ExecutorLabel)
 	if executor == "" {
 		executor = "local"
 	}
 	parts := []string{modelPart, executor}
 
-	apiStatus := strings.TrimSpace(m.APIStatusText)
-	status := strings.TrimSpace(m.StatusText)
+	apiStatus := flattenSingleLine(m.APIStatusText)
+	status := flattenSingleLine(m.StatusText)
 	switch {
 	case apiStatus != "" && apiStatus != "-":
 		if status == "Save warning" || status == "Failed" {
@@ -1591,7 +1599,7 @@ func (m BasicStateModel) footerBarView(width int) string {
 	}
 	parts = append(parts, "Ctrl+F Focus", "Ctrl+A Bg")
 
-	line := strings.Join(parts, " · ")
+	line := flattenSingleLine(strings.Join(parts, " · "))
 	innerWidth := max(1, width-footerBarStyle.GetHorizontalFrameSize())
 	return footerBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
 }

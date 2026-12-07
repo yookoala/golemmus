@@ -138,7 +138,7 @@ func (m *BasicStateModel) handleRewindPreviewLoaded(msg rewindPreviewLoadedMsg) 
 		return *m, nil
 	}
 	targetItemID := resolveRewindTargetItemID(snap, msg.entry)
-	return NewRewindPreviewFullScreenModel(m.GlobalState, previewConv, targetItemID, m.RewindPicker), nil
+	return NewRewindPreviewFullScreenModel(m.GlobalState, previewConv, targetItemID, m.RewindPicker), enterFocusModeCmd(m.MouseMode)
 }
 
 func resolveRewindTargetItemID(snap transcript.Snapshot, entry component.RewindPickerEntry) string {

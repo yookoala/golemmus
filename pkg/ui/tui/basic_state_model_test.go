@@ -4905,3 +4905,58 @@ func TestSubagentControlErrorSurfacesOnActiveSubagentTab(t *testing.T) {
 		t.Fatalf("StatusText = %q, want Failed when subagent control error is set", m.StatusText)
 	}
 }
+
+func TestRewindPreviewFocusModeEmitsMouseCmd(t *testing.T) {
+	conv := component.NewConversationModel()
+	if err := conv.AppendUserMessageForTurn("user-1", "turn-1", "hello", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rawSnap, err := json.Marshal(conv.Transcript.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mouseMode := range []bool{true, false} {
+		t.Run(fmt.Sprintf("mouseMode=%t", mouseMode), func(t *testing.T) {
+			m := NewBasicStateModel()
+			m.MouseMode = mouseMode
+			updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+			m = updated.(BasicStateModel)
+			m.RewindPickerVisible = true
+
+			nextModel, cmd := m.Update(rewindPreviewLoadedMsg{
+				entry:   component.RewindPickerEntry{ItemID: "user-1", Prompt: "hello"},
+				preview: wire.RewindPreviewResult{Transcript: rawSnap},
+			})
+			if _, ok := nextModel.(FullScreenOutputStateModel); !ok {
+				t.Fatalf("rewindPreviewLoadedMsg returned %T, want FullScreenOutputStateModel", nextModel)
+			}
+			if mouseMode && cmd == nil {
+				t.Fatal("expected enterFocusModeCmd (non-nil) when entering rewind preview with MouseMode=true")
+			}
+			if !mouseMode && cmd != nil {
+				t.Fatal("expected nil command when entering rewind preview with MouseMode=false")
+			}
+		})
+	}
+}
+
+func TestCompactChromeFlattensNewlinesToSingleLine(t *testing.T) {
+	m := NewBasicStateModel()
+	m.ModelID = "gpt-5\npreview"
+	m.ProviderName = "OpenAI\r\nInc"
+	m.ExecutorLabel = "local\nbox"
+	m.statusActive = true
+	m.StatusText = "Streaming\nline two"
+	m.APIStatusText = "save error:\r\ndisk full\ndetails"
+	m.peekToken = "tok1\ntok2"
+	m.TokenPeekVisible = true
+
+	for name, rendered := range map[string]string{
+		"activeStatus": m.activeStatusBarView(120),
+		"footerBar":    m.footerBarView(120),
+	} {
+		if strings.ContainsAny(rendered, "\r\n") {
+			t.Fatalf("%s must flatten newlines to 1 line, got: %q", name, ansi.Strip(rendered))
+		}
+	}
+}
