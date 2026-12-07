@@ -186,8 +186,8 @@ func TestRenderTranscriptWithToolGroupsCollapseExpandCacheAndFailure(t *testing.
 	if !strings.Contains(expVisible, "▎ ● Explored 2 files (a.go, b.go)") {
 		t.Fatalf("missing expanded header on group:r1: %q", expVisible)
 	}
-	if !strings.Contains(expVisible, `▌   ● Read file "a.go"`) || !strings.Contains(expVisible, "Arguments:") || !strings.Contains(expVisible, "package a") {
-		t.Fatalf("expanded child r1 missing focus edge or details:\n%s", expVisible)
+	if !strings.Contains(expVisible, `█   ● Read file "a.go"`) || !strings.Contains(expVisible, "▌   Arguments:") || !strings.Contains(expVisible, "package a") {
+		t.Fatalf("expanded child r1 missing selected focus edge or details:\n%s", expVisible)
 	}
 	if _, ok := renderedExp.ItemRows["r1"]; !ok {
 		t.Fatalf("expected child r1 in ItemRows when group expanded: %+v", renderedExp.ItemRows)

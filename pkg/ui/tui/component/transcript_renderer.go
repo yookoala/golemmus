@@ -211,7 +211,28 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			if opts.showFocus && opts.focusedRow >= start && opts.focusedRow < start+entry.rowCount {
 				focusedLocal = opts.focusedRow - start
 			}
-			content.WriteString(applyBlockGutter(entry.lines, width, widgetColorTool, true, false, "", focusedLocal))
+			var selectedSpan RowSpan
+			if selectedItemID != "" {
+				if selectedItemID == block.Group.ID {
+					selectedSpan = RowSpan{Start: 0, End: entry.rowCount}
+				} else {
+					for _, child := range entry.childSpans {
+						if child.itemID == selectedItemID {
+							selectedSpan = RowSpan{Start: child.start, End: child.end}
+							break
+						}
+					}
+					if selectedSpan.End <= selectedSpan.Start {
+						for _, sf := range entry.subfieldSpans {
+							if sf.itemID == selectedItemID {
+								selectedSpan = RowSpan{Start: sf.start, End: sf.end}
+								break
+							}
+						}
+					}
+				}
+			}
+			content.WriteString(applyBlockGutter(entry.lines, width, widgetColorTool, true, false, "", focusedLocal, selectedSpan))
 			gutterOffset := 0
 			if width >= 3 {
 				gutterOffset = 2
@@ -456,10 +477,28 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		if opts.showFocus && opts.focusedRow >= start && opts.focusedRow < start+entry.rowCount {
 			focusedLocal = opts.focusedRow - start
 		}
+		var selectedSpan RowSpan
+		if selected {
+			selectedSpan = RowSpan{Start: 0, End: entry.rowCount}
+		} else if selectedTableIndex >= 0 {
+			for _, ts := range entry.tableSpans {
+				if ts.Index == selectedTableIndex {
+					selectedSpan = ts.Span
+					break
+				}
+			}
+		} else if selParent, selField, isSub := ParseSubfieldSubwidgetID(selectedItemID); isSub && selParent == itemID {
+			for _, sf := range entry.subfieldSpans {
+				if sf.Field == selField {
+					selectedSpan = sf.Span
+					break
+				}
+			}
+		}
 		if entry.isUserSurface {
-			content.WriteString(applyUserMessageGutter(entry.lines, entry.userAccentWidth, entry.edgeColor, focusedLocal))
+			content.WriteString(applyUserMessageGutter(entry.lines, entry.userAccentWidth, entry.edgeColor, focusedLocal, selected))
 		} else {
-			content.WriteString(applyBlockGutter(entry.lines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal))
+			content.WriteString(applyBlockGutter(entry.lines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal, selectedSpan))
 		}
 		gutterOffset := 0
 		if width >= 3 {
@@ -617,7 +656,7 @@ func firstNonEmptyLine(text string) string {
 	return strings.TrimSpace(text)
 }
 
-func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedBar, useStreamSpin bool, spinnerText string, focusedLocal int) string {
+func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedBar, useStreamSpin bool, spinnerText string, focusedLocal int, selectedSpan RowSpan) string {
 	if width < 3 {
 		return strings.Join(lines, "\n")
 	}
@@ -626,9 +665,12 @@ func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedB
 	if hasUnfocusedBar && !ascii {
 		unfocusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▎")
 	}
-	focusedCell := " "
+	mediumCell := " "
+	strongCell := " "
 	if !ascii && edgeColor != "" {
-		focusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▌")
+		style := lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor))
+		mediumCell = style.Render("▌")
+		strongCell = style.Render("█")
 	}
 	spinCell := spinnerText
 	if useStreamSpin && !ascii {
@@ -636,8 +678,12 @@ func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedB
 	}
 	out := make([]string, len(lines))
 	for i, line := range lines {
-		if i == focusedLocal {
-			out[i] = focusedCell + " " + line
+		isFocused := i == focusedLocal
+		isSelected := i >= selectedSpan.Start && i < selectedSpan.End
+		if isSelected && isFocused {
+			out[i] = strongCell + " " + line
+		} else if isSelected || isFocused {
+			out[i] = mediumCell + " " + line
 		} else if i == 0 && useStreamSpin {
 			pad := max(1, 2-ansi.StringWidth(spinnerText))
 			out[i] = spinCell + strings.Repeat(" ", pad) + line
@@ -650,23 +696,30 @@ func applyBlockGutter(lines []string, width int, edgeColor string, hasUnfocusedB
 	return strings.Join(out, "\n")
 }
 
-func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int) string {
+func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int, selected bool) string {
 	if accentWidth <= 0 {
 		return strings.Join(bodyRows, "\n")
 	}
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 	unfocusedGlyph := "▎"
-	focusedGlyph := "▌"
+	mediumGlyph := "▌"
+	strongGlyph := "█"
 	if ascii {
 		unfocusedGlyph = " "
-		focusedGlyph = " "
+		mediumGlyph = " "
+		strongGlyph = " "
 	}
-	unfocusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground)).Render(unfocusedGlyph)
-	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground)).Render(focusedGlyph)
+	edgeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground))
+	unfocusedEdge := edgeStyle.Render(unfocusedGlyph)
+	mediumEdge := edgeStyle.Render(mediumGlyph)
+	strongEdge := edgeStyle.Render(strongGlyph)
 	out := make([]string, len(bodyRows))
 	for i, body := range bodyRows {
-		if i == focusedLocal {
-			out[i] = focusedEdge + body
+		isFocused := i == focusedLocal
+		if selected && isFocused {
+			out[i] = strongEdge + body
+		} else if selected || isFocused {
+			out[i] = mediumEdge + body
 		} else {
 			out[i] = unfocusedEdge + body
 		}
@@ -1001,7 +1054,7 @@ func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) s
 	if highlighted {
 		accentColor = widgetColorRewindTarget
 	}
-	return applyUserMessageGutter(rows, accentWidth, accentColor, -1)
+	return applyUserMessageGutter(rows, accentWidth, accentColor, -1, false)
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {
