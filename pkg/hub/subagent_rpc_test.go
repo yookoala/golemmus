@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -368,5 +369,126 @@ func TestHubTargetedSubagentControlRPCs(t *testing.T) {
 	}
 	if termRes.Result.SubagentID != childID || termRes.Result.FailureCode != "canceled" {
 		t.Fatalf("terminate_subagent result = %+v", termRes)
+	}
+}
+
+func TestHubSubagentPersistenceAndReloadAfterRestart(t *testing.T) {
+	var parentSpawns sync.Map
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, message := range payload.Messages {
+			if message.Role == "user" {
+				latestUser = message.Content
+			}
+		}
+		switch {
+		case latestUser == "spawn persisted child":
+			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
+				writeExecutorCompletion(writer, map[string]any{
+					"tool_calls": []any{executorTestCall("persist-spawn", "spawn_subagent", `{"prompt":"PERSIST_CHILD_TASK","description":"persist task","background":false}`)},
+				}, "tool_calls")
+				return
+			}
+			writeExecutorCompletion(writer, map[string]any{"content": "parent done"}, "stop")
+		case latestUser == "PERSIST_CHILD_TASK":
+			writeExecutorCompletion(writer, map[string]any{"content": "persisted child finished"}, "stop")
+		default:
+			writeExecutorCompletion(writer, map[string]any{"content": "default"}, "stop")
+		}
+	}))
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	// 1. First hub runs a session with a subagent to completion, then shuts down.
+	h1, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub 1: %v", err)
+	}
+	c1 := dialRawHub(t, h1)
+	created := decodeAttachResult(t, mustRPC(t, c1, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	mustRPC(t, c1, "send", wire.MethodSend, wire.SendParams{Request: agent.Request{Content: "spawn persisted child", TurnID: "turn-1"}})
+
+	deadline := time.Now().Add(10 * time.Second)
+	var childID string
+	for time.Now().Before(deadline) {
+		rows, err := database.ListSubagentSessions(created.SessionID)
+		if err == nil && len(rows) > 0 && rows[0].Status == string(agent.SubagentStatusSucceeded) {
+			childID = rows[0].SubagentID
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childID == "" {
+		rows, _ := database.ListSubagentSessions(created.SessionID)
+		t.Fatalf("subagent was not persisted as succeeded in DB: %+v", rows)
+	}
+	h1.Close()
+
+	// Also insert a crashed "running" persisted subagent row to verify restart normalization.
+	crashedSnap, _ := json.Marshal(transcript.New().Snapshot())
+	if err := database.UpsertSubagentSession(db.SubagentSession{
+		SessionID:  created.SessionID,
+		SubagentID: "sub-crashed",
+		Name:       "crashed worker",
+		Status:     string(agent.SubagentStatusRunning),
+		Transcript: crashedSnap,
+	}); err != nil {
+		t.Fatalf("upsert crashed subagent: %v", err)
+	}
+
+	// 2. Second hub (fresh in-memory state) resumes the same session from SQLite.
+	h2, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub 2: %v", err)
+	}
+	defer h2.Close()
+
+	c2 := dialRawHub(t, h2)
+	attachRes := decodeAttachResult(t, mustRPC(t, c2, "attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: created.SessionID}))
+	if attachRes.AttachID != "" {
+		mustRPC(t, c2, "commit", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachRes.AttachID})
+	}
+
+	state := decodeSubagentsState(t, mustRPC(t, c2, "state", wire.MethodSubagentsState, wire.SubagentsStateParams{}))
+	if len(state.Subagents) != 2 {
+		t.Fatalf("resumed subagents_state count = %d, want 2: %+v", len(state.Subagents), state.Subagents)
+	}
+	byID := make(map[string]wire.SubagentSummary, len(state.Subagents))
+	for _, s := range state.Subagents {
+		byID[s.ID] = s
+	}
+	if got := byID[childID]; got.State != "succeeded" || got.Setup == nil || got.Setup.Prompt != "PERSIST_CHILD_TASK" {
+		t.Fatalf("resumed succeeded subagent mismatch: %+v", got)
+	}
+	if got := byID["sub-crashed"]; got.State != "incomplete" {
+		t.Fatalf("crashed persisted subagent state = %q, want incomplete", got.State)
+	}
+
+	// 3. subagent_inspect on the resumed hub loads the persisted transcript from SQLite.
+	inspectRes := decodeSubagentInspect(t, mustRPC(t, c2, "inspect", wire.MethodSubagentInspect, wire.SubagentInspectParams{SubagentID: childID}))
+	foundAnswer := false
+	foundSetup := false
+	for _, item := range inspectRes.Window.Items {
+		if item.Kind == transcript.KindSubagentSetup {
+			foundSetup = true
+		}
+		if item.Kind == transcript.KindAssistantText && strings.Contains(item.Text, "persisted child finished") {
+			foundAnswer = true
+		}
+	}
+	if !foundSetup || !foundAnswer {
+		t.Fatalf("resumed subagent_inspect missing setup=%v or answer=%v: %+v", foundSetup, foundAnswer, inspectRes.Window.Items)
 	}
 }
