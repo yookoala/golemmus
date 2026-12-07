@@ -455,6 +455,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 	var childSpans []groupChildSpan
 	var subfieldSpans []groupChildSpan
 	var hitRegions []MouseHitRegion
+	var actionBars []actionBarSpec
 
 	if expanded {
 		childSpans = make([]groupChildSpan, 0, len(group.Items))
@@ -476,6 +477,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 			var childLines []string
 			var childHits []MouseHitRegion
 			var childSubfields []SubfieldSpan
+			var childBar *actionBarSpec
 			if !childExpanded {
 				childLines = []string{truncateSingleLine(childText, childWrapWidth)}
 			} else if child.Tool != nil && child.Tool.Name == "bash" {
@@ -490,9 +492,9 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 				if opts.inlineBash != nil {
 					st = opts.inlineBash[childID]
 				}
-				childLines, childHits = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth, selectedItemID == childID)
+				childLines, childHits, childBar = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth, selectedItemID == childID)
 			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
-				childLines, childHits, childSubfields = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth, selectedItemID == childID)
+				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth, selectedItemID == childID)
 			} else {
 				wrappedChild := sealANSILines(ansi.Wrap(childText, childWrapWidth, " "))
 				childLines = strings.Split(wrappedChild, "\n")
@@ -504,6 +506,14 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 			}
 			childStart := len(allLines)
 			allLines = append(allLines, childLines...)
+			if childBar != nil {
+				bar := *childBar
+				bar.LocalRow += childStart
+				if hasIndent {
+					bar.Prefix = "  "
+				}
+				actionBars = append(actionBars, bar)
+			}
 			for _, h := range childHits {
 				h.Row += childStart
 				h.StartX += indentW
@@ -512,9 +522,10 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 			}
 			for _, sf := range childSubfields {
 				subfieldSpans = append(subfieldSpans, groupChildSpan{
-					itemID: SubfieldSubwidgetID(childID, sf.Field),
-					start:  childStart + sf.Span.Start,
-					end:    childStart + sf.Span.End,
+					itemID:   SubfieldSubwidgetID(childID, sf.Field),
+					start:    childStart + sf.Span.Start,
+					end:      childStart + sf.Span.End,
+					expanded: sf.Expanded,
 				})
 			}
 			childSpans = append(childSpans, groupChildSpan{
@@ -534,6 +545,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 		childSpans:    childSpans,
 		subfieldSpans: subfieldSpans,
 		hitRegions:    hitRegions,
+		actionBars:    actionBars,
 	}
 	if cache != nil {
 		if cache.groups == nil {

@@ -93,7 +93,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.rewindPreview != nil {
 			return m, nil
 		}
-		if m.SelectTab(msg.SubagentID) {
+		if m.OpenSubagentTab(msg.SubagentID) {
 			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
 			m.bindActiveConversation()
@@ -290,6 +290,17 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.OutputBox, cmd = m.OutputBox.Update(key)
 		return m, cmd
+	}
+
+	// Unselected action bar row: route button navigation/activation to OutputBox
+	// instead of cycling subagent tabs with left/right.
+	if m.OutputBox.IsOnActionBarRow() {
+		switch key.String() {
+		case "left", "right", "h", "l", "enter", "y", "Y", "n", "N":
+			var cmd tea.Cmd
+			m.OutputBox, cmd = m.OutputBox.Update(key)
+			return m, cmd
+		}
 	}
 
 	// Unselected: session-level interactions (Subagent or Primary Focus Mode).

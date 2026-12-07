@@ -1977,7 +1977,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	// Expanded spawn_subagent: title + [Open Session] button bar + empty bar line + label-content sections with collapsible PROMPT & RESULT.
 	spawnSpan := rendered.ItemRows["spawn-1"]
 	spawnBlock := ansi.Strip(strings.Join(lines[spawnSpan.Start:spawnSpan.End], "\n"))
-	for _, want := range []string{"Spawn researcher subagent", "[Open Session]", "▌ \n", "SESSION ID", "sub-99", "PROMPT  Inspect auth", "RESULT  All auth checks", "…"} {
+	for _, want := range []string{"Spawn researcher subagent", " Open Session ", "▌ \n", "Session ID", "sub-99", "Prompt  Inspect auth", "Result  All auth checks", "…"} {
 		if !strings.Contains(spawnBlock, want) {
 			t.Fatalf("expanded spawn_subagent missing %q:\n%s", want, spawnBlock)
 		}
@@ -2060,7 +2060,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	runSpan := runningRendered.ItemRows["spawn-running"]
 	runLines := strings.Split(runningRendered.Content, "\n")
 	runBlock := ansi.Strip(strings.Join(runLines[runSpan.Start:runSpan.End], "\n"))
-	for _, want := range []string{"[Open Session]", "sub-live-42", "claude-sonnet", "(running…)"} {
+	for _, want := range []string{" Open Session ", "sub-live-42", "claude-sonnet", "(running…)"} {
 		if !strings.Contains(runBlock, want) {
 			t.Fatalf("running spawn_subagent missing %q:\n%s", want, runBlock)
 		}
@@ -2313,8 +2313,8 @@ func TestSelectedWidgetGutterRail(t *testing.T) {
 	if !strings.HasPrefix(ssLines[sSpan.Start], "▎ ") {
 		t.Fatalf("parent setup row outside selected subfield = %q, want ▎ prefix", ssLines[sSpan.Start])
 	}
-	if !strings.HasPrefix(ssLines[pSpan.Start], "█ ") || !strings.HasPrefix(ssLines[pSpan.Start+1], "▌ ") {
-		t.Fatalf("selected PROMPT subfield rows = %q / %q, want █ then ▌", ssLines[pSpan.Start], ssLines[pSpan.Start+1])
+	if !strings.HasPrefix(ssLines[pSpan.Start], "▎█ ") || !strings.HasPrefix(ssLines[pSpan.Start+1], "▎▌ ") {
+		t.Fatalf("selected Prompt subfield rows = %q / %q, want ▎█ then ▎▌", ssLines[pSpan.Start], ssLines[pSpan.Start+1])
 	}
 
 	// 5. ASCII profile renders no Unicode block glyphs.
@@ -2326,6 +2326,180 @@ func TestSelectedWidgetGutterRail(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.ContainsAny(asciiRendered.Content, "▎▌█") {
+		t.Fatalf("ASCII render should not contain Unicode block rail glyphs:\n%s", asciiRendered.Content)
+	}
+}
+
+func TestActionBarButtonsAndTightNestedSubfieldGutter(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	snap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-1", State: transcript.StateSucceeded}},
+		Generations: []transcript.Generation{{ID: "gen-1", TurnID: "turn-1", State: transcript.StateSucceeded}},
+		Items: []transcript.Item{
+			{
+				ID:           "bash-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindToolInvocation,
+				State:        transcript.StateSucceeded,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "c-bash",
+					Name:      "bash",
+					Arguments: `{"command":"echo ok"}`,
+					Result:    `{"exit_code":0,"stdout":"ok\n"}`,
+				},
+			},
+			{
+				ID:           "spawn-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindToolInvocation,
+				State:        transcript.StateSucceeded,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "c-spawn",
+					Name:      "spawn_subagent",
+					Arguments: `{"agent":"researcher","description":"Audit","prompt":"Inspect auth flow in detail across packages"}`,
+					Result:    `{"subagent_id":"sub-77","output":"All auth checks passed across all packages."}`,
+				},
+			},
+		},
+	}
+
+	expanded := map[string]bool{"bash-1": true, "spawn-1": true}
+	bashState := map[string]*InlineBashState{
+		"bash-1": {Filter: BashStreamFilterMixed, AutoFollow: true, FocusedChip: 1}, // Stdout focused, Mixed & Follow active
+	}
+	var cache transcriptRenderCache
+
+	// 1. Unselected, cursor NOT on action bar -> buttons dimmed, no [] brackets.
+	dimmed, err := renderTranscriptWithOptions(snap, 72, "", expanded, nil, &cache, transcriptRenderOptions{
+		inlineBash: bashState,
+		showFocus:  true,
+		focusedRow: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dimLines := strings.Split(dimmed.Content, "\n")
+	bashBarRow := dimmed.TitleRows["bash-1"] + 1
+	spawnBarRow := dimmed.TitleRows["spawn-1"] + 1
+
+	bashDimRaw := dimLines[bashBarRow]
+	bashDimPlain := ansi.Strip(bashDimRaw)
+	if strings.Contains(bashDimPlain, "[Mixed]") || strings.Contains(bashDimPlain, "[Stdout]") {
+		t.Fatalf("color bash action bar should not use [] brackets: %q", bashDimPlain)
+	}
+	if !strings.Contains(bashDimPlain, " ● Mixed ") || !strings.Contains(bashDimPlain, " Stdout ") {
+		t.Fatalf("bash action bar missing padded labels / active dot: %q", bashDimPlain)
+	}
+	wantDimActive := lipgloss.NewStyle().Foreground(lipgloss.Color("#3F7A5A")).Background(lipgloss.Color("#15241F")).Render(" ● Mixed ")
+	wantDimNormal := lipgloss.NewStyle().Foreground(lipgloss.Color("#64748B")).Background(lipgloss.Color("#1E222A")).Render(" Stdout ")
+	if !strings.Contains(bashDimRaw, wantDimActive) || !strings.Contains(bashDimRaw, wantDimNormal) {
+		t.Fatalf("expected dimmed bash buttons (#15241F / #1E222A), got: %q", bashDimRaw)
+	}
+
+	// 2. Unselected, cursor ON bash action bar -> undimmed, focused Stdout gets #5EEAD4, active Mixed gets #16352B.
+	bashLit, err := renderTranscriptWithOptions(snap, 72, "", expanded, nil, &cache, transcriptRenderOptions{
+		inlineBash: bashState,
+		showFocus:  true,
+		focusedRow: bashBarRow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bashLitRaw := strings.Split(bashLit.Content, "\n")[bashBarRow]
+	wantFocused := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4")).Render(" Stdout ")
+	wantActive := lipgloss.NewStyle().Foreground(lipgloss.Color("#4ADE80")).Background(lipgloss.Color("#16352B")).Render(" ● Mixed ")
+	if !strings.Contains(bashLitRaw, wantFocused) || !strings.Contains(bashLitRaw, wantActive) {
+		t.Fatalf("expected focused teal (#5EEAD4) + active green (#16352B) on focused bash bar, got: %q", bashLitRaw)
+	}
+
+	// 3. Unselected, cursor ON spawn_subagent Open Session bar -> undimmed teal focus (#5EEAD4).
+	spawnLit, err := renderTranscriptWithOptions(snap, 72, "", expanded, nil, &cache, transcriptRenderOptions{
+		inlineBash: bashState,
+		showFocus:  true,
+		focusedRow: spawnBarRow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawnLitRaw := strings.Split(spawnLit.Content, "\n")[spawnBarRow]
+	wantOpenFocused := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4")).Render(" Open Session ")
+	if !strings.Contains(spawnLitRaw, wantOpenFocused) {
+		t.Fatalf("expected focused Open Session button (#5EEAD4) even when unselected, got: %q", spawnLitRaw)
+	}
+
+	// 4. Tight nested gutter on collapsed & unfocused Prompt: col 0 has bg #64748B (100;116;139), col 1 has ▎ in #64748B, no space between bars.
+	promptID := SubfieldSubwidgetID("spawn-1", "prompt")
+	pRow := dimmed.ItemRows[promptID].Start
+	pCollapsedRaw := dimLines[pRow]
+	pCollapsedPlain := ansi.Strip(pCollapsedRaw)
+	if !strings.HasPrefix(pCollapsedPlain, "▎▎ Prompt  ") {
+		t.Fatalf("collapsed unfocused Prompt tight gutter = %q, want ▎▎ Prompt  ...", pCollapsedPlain)
+	}
+	if !strings.Contains(pCollapsedRaw, "48;2;100;116;139") {
+		t.Fatalf("collapsed unfocused Prompt missing #64748B bridge bg: %q", pCollapsedRaw)
+	}
+
+	// 5. Focused (still collapsed) Prompt: bridge bg upgrades to parentColor #60A5FA (96;165;250), inner glyph upgrades to ▌.
+	pFocused, err := renderTranscriptWithOptions(snap, 72, "", expanded, nil, &cache, transcriptRenderOptions{
+		inlineBash: bashState,
+		showFocus:  true,
+		focusedRow: pRow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pFocusedRaw := strings.Split(pFocused.Content, "\n")[pRow]
+	if !strings.HasPrefix(ansi.Strip(pFocusedRaw), "▎▌ Prompt  ") {
+		t.Fatalf("focused collapsed Prompt tight gutter = %q, want ▎▌ Prompt  ...", ansi.Strip(pFocusedRaw))
+	}
+	if !strings.Contains(pFocusedRaw, "48;2;96;165;250") {
+		t.Fatalf("focused Prompt missing parentColor (#60A5FA) bridge bg: %q", pFocusedRaw)
+	}
+
+	// 6. Expanded & unfocused Prompt: parentColor bridge stays lit on ALL rows of Prompt, inner glyph is ▎, no line overflows width 72.
+	expandedWithPrompt := map[string]bool{"bash-1": true, "spawn-1": true, promptID: true}
+	pExpanded, err := renderTranscriptWithOptions(snap, 72, "", expandedWithPrompt, nil, &cache, transcriptRenderOptions{
+		inlineBash: bashState,
+		showFocus:  true,
+		focusedRow: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pExpLines := strings.Split(pExpanded.Content, "\n")
+	pExpSpan := pExpanded.ItemRows[promptID]
+	for r := pExpSpan.Start; r < pExpSpan.End; r++ {
+		if !strings.HasPrefix(ansi.Strip(pExpLines[r]), "▎▎ ") {
+			t.Fatalf("expanded unfocused Prompt row %d = %q, want ▎▎ prefix", r, ansi.Strip(pExpLines[r]))
+		}
+		if !strings.Contains(pExpLines[r], "48;2;96;165;250") {
+			t.Fatalf("expanded unfocused Prompt row %d missing parentColor bridge bg: %q", r, pExpLines[r])
+		}
+		if w := ansi.StringWidth(pExpLines[r]); w > 72 {
+			t.Fatalf("expanded Prompt row %d width = %d, exceeds 72", r, w)
+		}
+	}
+
+	// 7. ASCII profile fallback: [Open Session] and [Mixed] brackets, no Unicode rail glyphs.
+	lipgloss.SetColorProfile(termenv.Ascii)
+	asciiRendered, err := renderTranscriptWithOptions(snap, 72, "", expandedWithPrompt, nil, nil, transcriptRenderOptions{
+		inlineBash: bashState,
+		showFocus:  true,
+		focusedRow: spawnBarRow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(asciiRendered.Content, "[Open Session]") || !strings.Contains(asciiRendered.Content, "[Mixed]") {
+		t.Fatalf("ASCII render should fall back to [Label] buttons:\n%s", asciiRendered.Content)
 	}
 	if strings.ContainsAny(asciiRendered.Content, "▎▌█") {
 		t.Fatalf("ASCII render should not contain Unicode block rail glyphs:\n%s", asciiRendered.Content)

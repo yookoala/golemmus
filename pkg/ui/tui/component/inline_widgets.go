@@ -89,6 +89,126 @@ func inlineTableCacheFragment(itemID string, states map[string]*InlineTableState
 	return b.String()
 }
 
+// actionBarButton describes a single button or non-interactive label in a
+// widget action bar (e.g. Bash controls or spawn_subagent Open Session).
+type actionBarButton struct {
+	Label   string
+	Action  string
+	Active  bool
+	Danger  bool
+	Warning bool
+}
+
+// actionBarSpec captures the rendered button bar metadata so the transcript
+// renderer can re-render the bar undimmed whenever FocusedRow lands on it
+// without invalidating the item render cache.
+type actionBarSpec struct {
+	LocalRow   int
+	ItemID     string
+	Prefix     string
+	Buttons    []actionBarButton
+	FocusedBtn int
+	WrapWidth  int
+}
+
+func renderActionBarButtons(spec actionBarSpec, rowFocused, ascii bool) (string, []MouseHitRegion) {
+	actionCount := 0
+	for _, btn := range spec.Buttons {
+		if btn.Action != "" {
+			actionCount++
+		}
+	}
+	focusedBtn := spec.FocusedBtn
+	if actionCount > 0 {
+		focusedBtn = min(max(0, focusedBtn), actionCount-1)
+	}
+
+	dimNormalStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#64748B")).Background(lipgloss.Color("#1E222A"))
+	dimActiveStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#3F7A5A")).Background(lipgloss.Color("#15241F"))
+	dimDangerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#8F4F56")).Background(lipgloss.Color("#28191C"))
+
+	normalStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#CBD5E1")).Background(lipgloss.Color("#2A2F3A"))
+	activeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#4ADE80")).Background(lipgloss.Color("#16352B"))
+	dangerStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#FCA5A5")).Background(lipgloss.Color("#3B1D22"))
+
+	focusedStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
+	focusedDangerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#EF4444"))
+
+	warnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B"))
+	mutedTextStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#64748B"))
+
+	var b strings.Builder
+	var hits []MouseHitRegion
+	col := 0
+	actionIdx := 0
+	for i, btn := range spec.Buttons {
+		var text string
+		if btn.Action == "" {
+			text = btn.Label
+		} else if ascii {
+			text = "[" + btn.Label + "]"
+		} else if btn.Active {
+			text = " ● " + btn.Label + " "
+		} else {
+			text = " " + btn.Label + " "
+		}
+		w := ansi.StringWidth(text)
+		sep := 0
+		if i > 0 {
+			sep = 1
+		}
+		if col+sep+w > spec.WrapWidth {
+			break
+		}
+		if sep > 0 {
+			b.WriteByte(' ')
+			col++
+		}
+		startX := col
+		if ascii {
+			b.WriteString(text)
+		} else if btn.Action == "" {
+			if btn.Warning {
+				b.WriteString(warnStyle.Render(text))
+			} else {
+				b.WriteString(mutedTextStyle.Render(text))
+			}
+		} else if !rowFocused {
+			if btn.Danger {
+				b.WriteString(dimDangerStyle.Render(text))
+			} else if btn.Active {
+				b.WriteString(dimActiveStyle.Render(text))
+			} else {
+				b.WriteString(dimNormalStyle.Render(text))
+			}
+		} else if actionIdx == focusedBtn {
+			if btn.Danger {
+				b.WriteString(focusedDangerStyle.Render(text))
+			} else {
+				b.WriteString(focusedStyle.Render(text))
+			}
+		} else if btn.Danger {
+			b.WriteString(dangerStyle.Render(text))
+		} else if btn.Active {
+			b.WriteString(activeStyle.Render(text))
+		} else {
+			b.WriteString(normalStyle.Render(text))
+		}
+		col += w
+		if btn.Action != "" {
+			hits = append(hits, MouseHitRegion{
+				Row:    spec.LocalRow,
+				StartX: startX,
+				EndX:   col,
+				ItemID: spec.ItemID,
+				Action: btn.Action,
+			})
+			actionIdx++
+		}
+	}
+	return spec.Prefix + b.String(), hits
+}
+
 // renderInlineBashLines renders an expanded inline bash widget without the left
 // transcript gutter bar. Returned hitRegions have Row relative to the widget
 // (0-based) and X coordinates relative to the inner content (before gutter).
@@ -101,7 +221,7 @@ func renderInlineBashLines(
 	state *InlineBashState,
 	wrapWidth int,
 	selected bool,
-) ([]string, []MouseHitRegion) {
+) ([]string, []MouseHitRegion, *actionBarSpec) {
 	data := ParseBashModalDataFromItem(item, live, canTerminate)
 	if state == nil {
 		state = defaultInlineBashState(data.State == "running")
@@ -122,10 +242,7 @@ func renderInlineBashLines(
 	// Control bar (row 1).
 	itemID := string(item.ID)
 	ctrlRow := len(lines)
-	ctrlLine, ctrlHits := renderInlineBashControls(itemID, data, state, wrapWidth, selected, ascii)
-	for i := range ctrlHits {
-		ctrlHits[i].Row = ctrlRow
-	}
+	ctrlLine, ctrlHits, ctrlSpec := renderInlineBashControls(itemID, ctrlRow, data, state, wrapWidth, ascii)
 	lines = append(lines, ctrlLine)
 	hits = append(hits, ctrlHits...)
 
@@ -191,102 +308,50 @@ func renderInlineBashLines(
 		}
 	}
 
-	return lines, hits
+	return lines, hits, &ctrlSpec
 }
 
-func renderInlineBashControls(itemID string, data BashModalData, state *InlineBashState, wrapWidth int, selected, ascii bool) (string, []MouseHitRegion) {
-	activeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
-	focusedChipStyle := lipgloss.NewStyle().Bold(true).Underline(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#F59E0B"))
-	chipStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#CBD5E1"))
-	warnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F59E0B"))
-	dangerStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#EF4444"))
-	if !selected && !ascii {
-		chipStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	}
-
-	type chip struct {
-		label  string
-		action string
-		active bool
-		danger bool
-		warn   bool
-	}
-	var chips []chip
+func renderInlineBashControls(itemID string, ctrlRow int, data BashModalData, state *InlineBashState, wrapWidth int, ascii bool) (string, []MouseHitRegion, actionBarSpec) {
+	var buttons []actionBarButton
 	if state.ConfirmTerminate && data.State == "running" && data.CanTerminate {
-		chips = []chip{
-			{label: "Terminate?", warn: true},
-			{label: "[y] Yes", action: "bash_confirm_stop", danger: true},
-			{label: "[n] No", action: "bash_cancel_stop"},
+		buttons = []actionBarButton{
+			{Label: "Terminate?", Warning: true},
+			{Label: "Yes", Action: "bash_confirm_stop", Danger: true},
+			{Label: "No", Action: "bash_cancel_stop"},
 		}
 	} else {
-		chips = []chip{
-			{label: "[Mixed]", action: "bash_filter_mixed", active: state.Filter == BashStreamFilterMixed},
-			{label: "[Stdout]", action: "bash_filter_stdout", active: state.Filter == BashStreamFilterStdout},
-			{label: "[Stderr]", action: "bash_filter_stderr", active: state.Filter == BashStreamFilterStderr},
-			{label: "[Follow]", action: "bash_toggle_follow", active: state.AutoFollow},
-			{label: "[Cmd]", action: "bash_toggle_cmd", active: state.ScriptExpanded},
-			{label: "[▲]", action: "bash_scroll_up"},
-			{label: "[▼]", action: "bash_scroll_down"},
+		buttons = []actionBarButton{
+			{Label: "Mixed", Action: "bash_filter_mixed", Active: state.Filter == BashStreamFilterMixed},
+			{Label: "Stdout", Action: "bash_filter_stdout", Active: state.Filter == BashStreamFilterStdout},
+			{Label: "Stderr", Action: "bash_filter_stderr", Active: state.Filter == BashStreamFilterStderr},
+			{Label: "Follow", Action: "bash_toggle_follow", Active: state.AutoFollow},
+			{Label: "Cmd", Action: "bash_toggle_cmd", Active: state.ScriptExpanded},
+			{Label: "▲", Action: "bash_scroll_up"},
+			{Label: "▼", Action: "bash_scroll_down"},
 		}
 		if data.State == "running" && data.CanTerminate {
-			chips = append(chips, chip{label: "[Stop]", action: "bash_request_stop", danger: true})
+			buttons = append(buttons, actionBarButton{Label: "Stop", Action: "bash_request_stop", Danger: true})
 		}
 	}
 
 	actionCount := 0
-	for _, c := range chips {
-		if c.action != "" {
+	for _, b := range buttons {
+		if b.Action != "" {
 			actionCount++
 		}
 	}
 	if actionCount > 0 {
 		state.FocusedChip = min(max(0, state.FocusedChip), actionCount-1)
 	}
-
-	var b strings.Builder
-	var hits []MouseHitRegion
-	col := 0
-	actionIdx := 0
-	for i, c := range chips {
-		w := ansi.StringWidth(c.label)
-		sep := 0
-		if i > 0 {
-			sep = 1
-		}
-		if col+sep+w > wrapWidth {
-			break
-		}
-		if sep > 0 {
-			b.WriteByte(' ')
-			col++
-		}
-		startX := col
-		isFocusedChip := selected && state.FocusedOnControls && c.action != "" && actionIdx == state.FocusedChip
-		if ascii {
-			b.WriteString(c.label)
-		} else if isFocusedChip {
-			b.WriteString(focusedChipStyle.Render(c.label))
-		} else if c.active {
-			b.WriteString(activeStyle.Render(c.label))
-		} else if c.danger {
-			b.WriteString(dangerStyle.Render(c.label))
-		} else if c.warn {
-			b.WriteString(warnStyle.Render(c.label))
-		} else {
-			b.WriteString(chipStyle.Render(c.label))
-		}
-		col += w
-		if c.action != "" {
-			hits = append(hits, MouseHitRegion{
-				StartX: startX,
-				EndX:   col,
-				ItemID: itemID,
-				Action: c.action,
-			})
-			actionIdx++
-		}
+	spec := actionBarSpec{
+		LocalRow:   ctrlRow,
+		ItemID:     itemID,
+		Buttons:    buttons,
+		FocusedBtn: state.FocusedChip,
+		WrapWidth:  wrapWidth,
 	}
-	return b.String(), hits
+	line, hits := renderActionBarButtons(spec, false, ascii)
+	return line, hits, spec
 }
 
 func formatInlineBashOutputLines(data BashModalData, filter BashStreamFilter, wrapWidth int, ascii bool) []string {
@@ -376,8 +441,9 @@ const subfieldSubwidgetPrefix = "subfield:"
 // SubfieldSpan records the row span of a collapsible subfield (e.g. "prompt",
 // "result") relative to its parent widget's rendered lines.
 type SubfieldSpan struct {
-	Field string
-	Span  RowSpan
+	Field    string
+	Span     RowSpan
+	Expanded bool
 }
 
 // SubfieldSubwidgetID returns the deterministic subwidget ID for a collapsible
@@ -424,19 +490,19 @@ func subagentSetupSections(info *transcript.SubagentSetupInfo) []labeledSection 
 	}
 	var sections []labeledSection
 	if sid := strings.TrimSpace(safeTranscriptText(info.SessionID)); sid != "" {
-		sections = append(sections, labeledSection{Label: "SESSION ID", Content: sid})
+		sections = append(sections, labeledSection{Label: "Session ID", Content: sid})
 	}
 	name := strings.TrimSpace(safeTranscriptText(info.ProfileName))
 	if name == "" {
 		name = "subagent"
 	}
 	if desc := strings.TrimSpace(safeTranscriptText(info.ProfileDescription)); desc != "" {
-		sections = append(sections, labeledSection{Label: "PROFILE", Content: name + " — " + desc})
+		sections = append(sections, labeledSection{Label: "Profile", Content: name + " — " + desc})
 	} else {
-		sections = append(sections, labeledSection{Label: "PROFILE", Content: name})
+		sections = append(sections, labeledSection{Label: "Profile", Content: name})
 	}
 	if task := strings.TrimSpace(safeTranscriptText(info.TaskDescription)); task != "" {
-		sections = append(sections, labeledSection{Label: "TASK", Content: task})
+		sections = append(sections, labeledSection{Label: "Task", Content: task})
 	}
 	provider := strings.TrimSpace(safeTranscriptText(info.ProviderName))
 	if provider == "" {
@@ -454,7 +520,7 @@ func subagentSetupSections(info *transcript.SubagentSetupInfo) []labeledSection 
 		modelParts = append(modelParts, ctxLabel+" ctx")
 	}
 	if len(modelParts) > 0 {
-		sections = append(sections, labeledSection{Label: "MODEL", Content: strings.Join(modelParts, " · ")})
+		sections = append(sections, labeledSection{Label: "Model", Content: strings.Join(modelParts, " · ")})
 	}
 	mode := "foreground"
 	if info.Background {
@@ -463,7 +529,7 @@ func subagentSetupSections(info *transcript.SubagentSetupInfo) []labeledSection 
 	if execID := strings.TrimSpace(safeTranscriptText(info.ExecutorID)); execID != "" {
 		mode += " · Executor: " + execID
 	}
-	sections = append(sections, labeledSection{Label: "MODE", Content: mode})
+	sections = append(sections, labeledSection{Label: "Mode", Content: mode})
 	if len(info.AllowedTools) > 0 {
 		tools := make([]string, 0, len(info.AllowedTools))
 		for _, t := range info.AllowedTools {
@@ -473,7 +539,7 @@ func subagentSetupSections(info *transcript.SubagentSetupInfo) []labeledSection 
 		}
 		if len(tools) > 0 {
 			sections = append(sections, labeledSection{
-				Label:   fmt.Sprintf("TOOLS (%d)", len(tools)),
+				Label:   fmt.Sprintf("Tools (%d)", len(tools)),
 				Content: strings.Join(tools, ", "),
 			})
 		}
@@ -486,12 +552,12 @@ func subagentSetupSections(info *transcript.SubagentSetupInfo) []labeledSection 
 			}
 		}
 		if len(perms) > 0 {
-			sections = append(sections, labeledSection{Label: "PERMISSIONS", Content: strings.Join(perms, ", ")})
+			sections = append(sections, labeledSection{Label: "Permissions", Content: strings.Join(perms, ", ")})
 		}
 	}
 	if prompt := strings.TrimSpace(safeTranscriptText(info.Prompt)); prompt != "" {
 		sections = append(sections, labeledSection{
-			Label:       "PROMPT",
+			Label:       "Prompt",
 			Content:     prompt,
 			Collapsible: true,
 			Field:       "prompt",
@@ -537,16 +603,21 @@ func renderLabeledSections(itemID string, sections []labeledSection, expandedIte
 			out = append(out, "")
 		}
 		startRow := len(out)
+		secWidth := wrapWidth
+		if sec.Collapsible {
+			// Reserve 1 extra cell for the tight nested second gutter bar.
+			secWidth = max(1, wrapWidth-1)
+		}
 		if sec.Collapsible && !currExpanded {
 			preview := strings.Join(strings.Fields(sec.Content), " ")
 			line := renderLabel(sec.Label)
 			if preview != "" {
 				line += "  " + renderContent(preview)
 			}
-			out = append(out, truncateSingleLine(line, wrapWidth))
+			out = append(out, truncateSingleLine(line, secWidth))
 		} else {
-			out = append(out, truncateSingleLine(renderLabel(sec.Label), wrapWidth))
-			wrapped := strings.Split(sealANSILines(ansi.Wrap(sec.Content, wrapWidth, " ")), "\n")
+			out = append(out, truncateSingleLine(renderLabel(sec.Label), secWidth))
+			wrapped := strings.Split(sealANSILines(ansi.Wrap(sec.Content, secWidth, " ")), "\n")
 			for _, wLine := range wrapped {
 				if wLine == "" {
 					out = append(out, "")
@@ -557,8 +628,9 @@ func renderLabeledSections(itemID string, sections []labeledSection, expandedIte
 		}
 		if sec.Collapsible {
 			spans = append(spans, SubfieldSpan{
-				Field: sec.Field,
-				Span:  RowSpan{Start: startRow, End: len(out)},
+				Field:    sec.Field,
+				Span:     RowSpan{Start: startRow, End: len(out)},
+				Expanded: currExpanded,
 			})
 		}
 		hasPrev = true
@@ -694,7 +766,7 @@ func renderExpandedSpawnSubagentLines(
 	expandedItems map[string]bool,
 	wrapWidth int,
 	selected bool,
-) ([]string, []MouseHitRegion, []SubfieldSpan) {
+) ([]string, []MouseHitRegion, []SubfieldSpan, *actionBarSpec) {
 	wrapWidth = max(1, wrapWidth)
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 
@@ -741,14 +813,14 @@ func renderExpandedSpawnSubagentLines(
 	}
 	if finalMsg != "" {
 		sections = append(sections, labeledSection{
-			Label:       "RESULT",
+			Label:       "Result",
 			Content:     finalMsg,
 			Collapsible: true,
 			Field:       "result",
 		})
 	} else if item.State == transcript.StateRunning || (liveInfo != nil && (liveInfo.Status == "running" || liveInfo.Status == "waiting_for_subagent")) {
 		sections = append(sections, labeledSection{
-			Label:       "RESULT",
+			Label:       "Result",
 			Content:     "(running…)",
 			Collapsible: true,
 			Field:       "result",
@@ -758,31 +830,30 @@ func renderExpandedSpawnSubagentLines(
 	title := truncateSingleLine(toolSummary(item, runner), wrapWidth)
 	lines := []string{title}
 
-	// Button bar (row 1): [Open Session] (or dimmed [Starting…] before ID arrives).
+	// Button bar (row 1): Open Session (or dimmed Starting… before ID arrives).
 	var hits []MouseHitRegion
+	var barSpec *actionBarSpec
 	btnRow := len(lines)
 	if subagentID != "" {
-		btnLabel := "[Open Session]"
-		btnStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#5EEAD4"))
-		if !selected {
-			btnStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#5EEAD4"))
+		spec := actionBarSpec{
+			LocalRow: btnRow,
+			ItemID:   string(item.ID),
+			Buttons: []actionBarButton{
+				{Label: "Open Session", Action: "open_subagent:" + subagentID},
+			},
+			FocusedBtn: 0,
+			WrapWidth:  wrapWidth,
 		}
-		renderedBtn := btnLabel
-		if !ascii {
-			renderedBtn = btnStyle.Render(btnLabel)
-		}
-		lines = append(lines, truncateSingleLine(renderedBtn, wrapWidth))
-		hits = append(hits, MouseHitRegion{
-			Row:    btnRow,
-			StartX: 0,
-			EndX:   min(wrapWidth, ansi.StringWidth(btnLabel)),
-			ItemID: string(item.ID),
-			Action: "open_subagent:" + subagentID,
-		})
+		renderedBtn, btnHits := renderActionBarButtons(spec, false, ascii)
+		lines = append(lines, renderedBtn)
+		hits = append(hits, btnHits...)
+		barSpec = &spec
 	} else {
-		pendingLabel := "[Starting…]"
-		if !ascii {
-			pendingLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Render(pendingLabel)
+		pendingLabel := "Starting…"
+		if ascii {
+			pendingLabel = "[Starting…]"
+		} else {
+			pendingLabel = lipgloss.NewStyle().Foreground(lipgloss.Color("#64748B")).Render(" " + pendingLabel + " ")
 		}
 		lines = append(lines, truncateSingleLine(pendingLabel, wrapWidth))
 	}
@@ -795,5 +866,5 @@ func renderExpandedSpawnSubagentLines(
 		spans[i].Span.Start += bodyOffset
 		spans[i].Span.End += bodyOffset
 	}
-	return lines, hits, spans
+	return lines, hits, spans, barSpec
 }

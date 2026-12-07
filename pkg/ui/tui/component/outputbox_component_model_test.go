@@ -797,23 +797,23 @@ func TestOutputBoxSubagentSetupCollapsible(t *testing.T) {
 	expanded := ansi.Strip(model.Content)
 	for _, want := range []string{
 		"● Subagent Setup",
-		"SESSION ID",
+		"Session ID",
 		"sub-sess-99",
-		"PROFILE",
+		"Profile",
 		"researcher",
-		"TASK",
+		"Task",
 		"Analyze subagent flow",
-		"MODEL",
+		"Model",
 		"gpt-5",
 		"OpenAI",
 		"128k ctx",
-		"MODE",
+		"Mode",
 		"foreground",
-		"TOOLS (3)",
+		"Tools (3)",
 		"glob, grep, read",
-		"PERMISSIONS",
+		"Permissions",
 		"allow read(pkg/**)",
-		"PROMPT  Find all subagent RPC handlers",
+		"Prompt  Find all subagent RPC handlers",
 	} {
 		if !strings.Contains(expanded, want) {
 			t.Fatalf("expanded setup missing %q:\n%s", want, expanded)
@@ -1056,5 +1056,103 @@ func TestOutputBox_SubagentCollapsibleSubfieldsInteraction(t *testing.T) {
 	}
 	if _, ok := model.ItemRows[resultID]; ok {
 		t.Fatalf("collapsing parent should hide child subfield %q from ItemRows", resultID)
+	}
+}
+
+func TestOutputBox_UnselectedActionBarInteraction(t *testing.T) {
+	tr := transcript.New()
+	if err := tr.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTool("spawn-1", "turn-1", "gen-1", "call-spawn", "spawn_subagent", `{"agent":"researcher","description":"Audit auth","prompt":"Inspect auth"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishTool("spawn-1", `{"subagent_id":"sub-42","output":"Done"}`, "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StartTool("bash-1", "turn-1", "gen-1", "call-bash", "bash", `{"command":"echo hi"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishTool("bash-1", `{"exit_code":0,"stdout":"hi\n","stderr":"warn\n"}`, "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	conv := NewConversationModel()
+	conv.Transcript = tr
+	model := NewOutputBoxModelWithConversation(conv)
+	model.ExpandedItems["spawn-1"] = true
+	model.ExpandedItems["bash-1"] = true
+	model.SetSize(80, 30)
+
+	// 1. Simply expanded (unselected) spawn_subagent: move cursor to Open Session row, Enter emits OpenSubagentFocusMsg.
+	if model.SelectedItemID != "" {
+		t.Fatalf("expected SelectedItemID empty, got %q", model.SelectedItemID)
+	}
+	spawnActionRow := model.TitleRows["spawn-1"] + 1
+	model.FocusedRow = spawnActionRow
+	model.refreshTranscript(false, 0)
+	if !model.IsOnActionBarRow() {
+		t.Fatalf("expected IsOnActionBarRow() true on spawn_subagent action bar row %d", spawnActionRow)
+	}
+	var cmd tea.Cmd
+	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected OpenSubagentFocusMsg cmd from Enter on unselected Open Session row")
+	}
+	openMsg, ok := cmd().(OpenSubagentFocusMsg)
+	if !ok || openMsg.SubagentID != "sub-42" {
+		t.Fatalf("unexpected msg from Enter on Open Session: %#v", cmd())
+	}
+
+	// Clicking Open Session while unselected also emits OpenSubagentFocusMsg.
+	var spawnHit MouseHitRegion
+	for _, h := range model.HitRegions {
+		if h.ItemID == "spawn-1" && h.Action == "open_subagent:sub-42" {
+			spawnHit = h
+			break
+		}
+	}
+	cmd = model.ClickAt(spawnHit.StartX+1, spawnHit.Row)
+	if cmd == nil {
+		t.Fatalf("expected OpenSubagentFocusMsg cmd from click on unselected Open Session button")
+	}
+	if msg, ok := cmd().(OpenSubagentFocusMsg); !ok || msg.SubagentID != "sub-42" {
+		t.Fatalf("unexpected msg from click on Open Session: %#v", msg)
+	}
+
+	// 2. Simply expanded (unselected) bash: move cursor to control bar, Right moves to Stdout, Enter switches filter.
+	bashActionRow := model.TitleRows["bash-1"] + 1
+	model.FocusedRow = bashActionRow
+	model.refreshTranscript(false, 0)
+	if !model.IsOnActionBarRow() {
+		t.Fatalf("expected IsOnActionBarRow() true on bash action bar row %d", bashActionRow)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
+	st := model.ensureInlineBashState("bash-1")
+	if st.FocusedChip != 1 {
+		t.Fatalf("FocusedChip after Right = %d, want 1 (Stdout)", st.FocusedChip)
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if st.Filter != BashStreamFilterStdout {
+		t.Fatalf("Filter after Enter on Stdout = %q, want %q", st.Filter, BashStreamFilterStdout)
+	}
+	// Clicking Follow while unselected toggles AutoFollow.
+	var followHit MouseHitRegion
+	for _, h := range model.HitRegions {
+		if h.ItemID == "bash-1" && h.Action == "bash_toggle_follow" {
+			followHit = h
+			break
+		}
+	}
+	prevFollow := st.AutoFollow
+	_ = model.ClickAt(followHit.StartX+1, followHit.Row)
+	if st.AutoFollow == prevFollow {
+		t.Fatalf("expected clicking Follow while unselected to toggle AutoFollow")
 	}
 }

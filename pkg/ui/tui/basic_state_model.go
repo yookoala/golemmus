@@ -708,7 +708,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.BashModalTerminateMsg:
 		return m.terminateBashFromModal(msg)
 	case component.OpenSubagentFocusMsg:
-		if m.SelectTab(msg.SubagentID) {
+		if m.OpenSubagentTab(msg.SubagentID) {
 			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
