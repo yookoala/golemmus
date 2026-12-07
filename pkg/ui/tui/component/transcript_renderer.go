@@ -43,11 +43,12 @@ type MouseHitRegion struct {
 }
 
 type RenderedTranscript struct {
-	Content    string
-	ItemRows   map[string]RowSpan
-	RowOwners  []string
-	TitleRows  map[string]int
-	HitRegions []MouseHitRegion
+	Content         string
+	ItemRows        map[string]RowSpan
+	RowOwners       []string
+	TitleRows       map[string]int
+	HitRegions      []MouseHitRegion
+	CapturableItems map[string]bool
 }
 
 type transcriptRenderCache struct {
@@ -95,8 +96,8 @@ type transcriptRenderCacheKey struct {
 	reasoningElapsedSec int
 	reasoningFinished   bool
 	width               int
-	selected            bool
-	selectedTableIndex  int
+	capturedTableIndex  int
+	focusedTableIndex   int
 	highlighted         bool
 	expanded            bool
 	collapsed           bool
@@ -140,25 +141,26 @@ type transcriptRenderOptions struct {
 	now                  time.Time
 	focusedRow           int
 	showFocus            bool
+	focusedTableID       string
 }
 
 func RenderTranscript(snapshot transcript.Snapshot, width int) (RenderedTranscript, error) {
 	return renderTranscriptWithState(snapshot, width, "", nil, nil)
 }
 
-func renderTranscriptWithState(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool) (RenderedTranscript, error) {
-	return renderTranscriptWithCache(snapshot, width, selectedItemID, expandedItems, collapsedItems, nil)
+func renderTranscriptWithState(snapshot transcript.Snapshot, width int, capturedItemID string, expandedItems, collapsedItems map[string]bool) (RenderedTranscript, error) {
+	return renderTranscriptWithCache(snapshot, width, capturedItemID, expandedItems, collapsedItems, nil)
 }
 
-func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache) (RenderedTranscript, error) {
-	return renderTranscriptWithCacheAndRunner(snapshot, width, selectedItemID, expandedItems, collapsedItems, cache, "[runner]")
+func renderTranscriptWithCache(snapshot transcript.Snapshot, width int, capturedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache) (RenderedTranscript, error) {
+	return renderTranscriptWithCacheAndRunner(snapshot, width, capturedItemID, expandedItems, collapsedItems, cache, "[runner]")
 }
 
-func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, runner string) (RenderedTranscript, error) {
-	return renderTranscriptWithOptions(snapshot, width, selectedItemID, expandedItems, collapsedItems, cache, transcriptRenderOptions{runner: runner})
+func renderTranscriptWithCacheAndRunner(snapshot transcript.Snapshot, width int, capturedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, runner string) (RenderedTranscript, error) {
+	return renderTranscriptWithOptions(snapshot, width, capturedItemID, expandedItems, collapsedItems, cache, transcriptRenderOptions{runner: runner})
 }
 
-func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, selectedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, opts transcriptRenderOptions) (RenderedTranscript, error) {
+func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, capturedItemID string, expandedItems, collapsedItems map[string]bool, cache *transcriptRenderCache, opts transcriptRenderOptions) (RenderedTranscript, error) {
 	runner := opts.runner
 	now := opts.now
 	if now.IsZero() {
@@ -174,6 +176,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	var content strings.Builder
 	itemRows := make(map[string]RowSpan)
 	titleRows := make(map[string]int)
+	capturableItems := make(map[string]bool)
 	var rowOwners []string
 	var hitRegions []MouseHitRegion
 	row := 0
@@ -194,7 +197,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 	}
 	for _, block := range blocks {
 		if block.Group != nil {
-			entry := renderToolGroupCached(*block.Group, width, selectedItemID, expandedItems, cache, runner, opts)
+			entry := renderToolGroupCached(*block.Group, width, expandedItems, cache, runner, opts)
 			currExpanded := entry.isExpanded || entry.rowCount > 1
 			if visibleItemCount > 0 {
 				if prevExpanded || currExpanded {
@@ -214,32 +217,6 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 			if opts.showFocus && opts.focusedRow >= start && opts.focusedRow < start+entry.rowCount {
 				focusedLocal = opts.focusedRow - start
 			}
-			var selectedSpan RowSpan
-			var nestedSelectedSpan RowSpan
-			parentSelected := false
-			if selectedItemID != "" {
-				if selectedItemID == block.Group.ID {
-					selectedSpan = RowSpan{Start: 0, End: entry.rowCount}
-					parentSelected = true
-				} else {
-					for _, child := range entry.childSpans {
-						if child.itemID == selectedItemID {
-							selectedSpan = RowSpan{Start: child.start, End: child.end}
-							parentSelected = true
-							break
-						}
-					}
-					if selectedSpan.End <= selectedSpan.Start {
-						for _, sf := range entry.subfieldSpans {
-							if sf.itemID == selectedItemID {
-								selectedSpan = RowSpan{Start: sf.start, End: sf.end}
-								nestedSelectedSpan = selectedSpan
-								break
-							}
-						}
-					}
-				}
-			}
 			var nestedSpans []nestedGutterSpan
 			for _, sf := range entry.subfieldSpans {
 				nestedSpans = append(nestedSpans, nestedGutterSpan{
@@ -249,7 +226,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				})
 			}
 			groupLines := applyFocusedActionBars(entry.lines, entry.actionBars, focusedLocal)
-			content.WriteString(applyBlockGutter(groupLines, width, widgetColorTool, true, false, "", focusedLocal, selectedSpan, parentSelected, nestedSpans, nestedSelectedSpan))
+			content.WriteString(applyBlockGutter(groupLines, width, widgetColorTool, true, false, "", focusedLocal, RowSpan{}, nestedSpans))
 			gutterOffset := 0
 			if width >= 3 {
 				gutterOffset = 2
@@ -294,10 +271,13 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		item := *block.Item
 		itemID := string(item.ID)
 		expanded, collapsed := expandedItems[itemID], collapsedItems[itemID]
-		selected := itemID == selectedItemID
-		selectedTableIndex := -1
-		if selItemID, idx, ok := ParseTableSubwidgetID(selectedItemID); ok && selItemID == itemID {
-			selectedTableIndex = idx
+		capturedTableIndex := -1
+		if capItemID, idx, ok := ParseTableSubwidgetID(capturedItemID); ok && capItemID == itemID {
+			capturedTableIndex = idx
+		}
+		focusedTableIndex := -1
+		if focItemID, idx, ok := ParseTableSubwidgetID(opts.focusedTableID); ok && focItemID == itemID {
+			focusedTableIndex = idx
 		}
 		streamingSpinner := streamingItemID != "" && item.ID == streamingItemID
 		highlighted := opts.highlightItemID != "" && string(item.ID) == opts.highlightItemID
@@ -313,7 +293,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		if opts.inlineBash != nil {
 			bashState = opts.inlineBash[itemID]
 		}
-		key := transcriptRenderCacheKeyFor(item, width, selected, selectedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus, now)
+		key := transcriptRenderCacheKeyFor(item, width, capturedTableIndex, focusedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus, now)
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" && expanded {
 			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
 		}
@@ -374,7 +354,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						hasUnfocusedBar = true
 						isExpanded = false
 					} else {
-						wrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, lipgloss.NewStyle(), false, itemID, selectedTableIndex, opts.inlineTables, true)
+						wrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, lipgloss.NewStyle(), false, itemID, capturedTableIndex, focusedTableIndex, opts.inlineTables, true)
 						lines = strings.Split(wrapped, "\n")
 						tableSpans = spans
 						itemHits = hits
@@ -395,7 +375,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 					} else {
 						baseStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 						prefixWrapped := sealANSILines(ansi.Wrap(title, wrapWidth, " "))
-						bodyWrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, baseStyle, true, itemID, selectedTableIndex, opts.inlineTables, true)
+						bodyWrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, baseStyle, true, itemID, capturedTableIndex, focusedTableIndex, opts.inlineTables, true)
 						prefixRows := strings.Count(prefixWrapped, "\n") + 1
 						for i := range spans {
 							spans[i].Span.Start += prefixRows + 1
@@ -415,14 +395,14 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 						isExpanded = false
 					} else if item.Tool != nil && item.Tool.Name == "bash" {
 						var bar *actionBarSpec
-						lines, itemHits, bar = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth, selected)
+						lines, itemHits, bar = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth)
 						if bar != nil {
 							itemActionBars = append(itemActionBars, *bar)
 						}
 						isExpanded = true
 					} else if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
 						var bar *actionBarSpec
-						lines, itemHits, subfieldSpans, bar = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, expandedItems, wrapWidth, selected)
+						lines, itemHits, subfieldSpans, bar = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, expandedItems, wrapWidth)
 						if bar != nil {
 							itemActionBars = append(itemActionBars, *bar)
 						}
@@ -504,22 +484,11 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		if opts.showFocus && opts.focusedRow >= start && opts.focusedRow < start+entry.rowCount {
 			focusedLocal = opts.focusedRow - start
 		}
-		var selectedSpan RowSpan
-		var nestedSelectedSpan RowSpan
-		if selected {
-			selectedSpan = RowSpan{Start: 0, End: entry.rowCount}
-		} else if selectedTableIndex >= 0 {
+		var capturedSpan RowSpan
+		if capturedTableIndex >= 0 {
 			for _, ts := range entry.tableSpans {
-				if ts.Index == selectedTableIndex {
-					selectedSpan = ts.Span
-					break
-				}
-			}
-		} else if selParent, selField, isSub := ParseSubfieldSubwidgetID(selectedItemID); isSub && selParent == itemID {
-			for _, sf := range entry.subfieldSpans {
-				if sf.Field == selField {
-					selectedSpan = sf.Span
-					nestedSelectedSpan = sf.Span
+				if ts.Index == capturedTableIndex && ts.Overflow {
+					capturedSpan = ts.Span
 					break
 				}
 			}
@@ -534,9 +503,9 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		}
 		itemLines := applyFocusedActionBars(entry.lines, entry.actionBars, focusedLocal)
 		if entry.isUserSurface {
-			content.WriteString(applyUserMessageGutter(itemLines, entry.userAccentWidth, entry.edgeColor, focusedLocal, selected))
+			content.WriteString(applyUserMessageGutter(itemLines, entry.userAccentWidth, entry.edgeColor, focusedLocal))
 		} else {
-			content.WriteString(applyBlockGutter(itemLines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal, selectedSpan, selected, nestedSpans, nestedSelectedSpan))
+			content.WriteString(applyBlockGutter(itemLines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal, capturedSpan, nestedSpans))
 		}
 		gutterOffset := 0
 		if width >= 3 {
@@ -574,6 +543,9 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 				End:   start + ts.Span.End,
 			}
 			titleRows[tableID] = start + ts.Span.Start
+			if ts.Overflow {
+				capturableItems[tableID] = true
+			}
 		}
 		for _, sf := range entry.subfieldSpans {
 			sfID := SubfieldSubwidgetID(itemID, sf.Field)
@@ -601,11 +573,12 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, select
 		}
 	}
 	return RenderedTranscript{
-		Content:    content.String(),
-		ItemRows:   itemRows,
-		RowOwners:  rowOwners,
-		TitleRows:  titleRows,
-		HitRegions: hitRegions,
+		Content:         content.String(),
+		ItemRows:        itemRows,
+		RowOwners:       rowOwners,
+		TitleRows:       titleRows,
+		HitRegions:      hitRegions,
+		CapturableItems: capturableItems,
 	}, nil
 }
 
@@ -727,10 +700,8 @@ func applyBlockGutter(
 	hasUnfocusedBar, useStreamSpin bool,
 	spinnerText string,
 	focusedLocal int,
-	selectedSpan RowSpan,
-	parentSelected bool,
+	capturedSpan RowSpan,
 	nestedSpans []nestedGutterSpan,
-	nestedSelectedSpan RowSpan,
 ) string {
 	if width < 3 {
 		return strings.Join(lines, "\n")
@@ -761,9 +732,6 @@ func applyBlockGutter(
 				continue
 			}
 			outerGlyph := "▎"
-			if parentSelected {
-				outerGlyph = "▌"
-			}
 			lit := ns.Expanded || isFocused
 			bridgeBg := mutedNestedColor
 			innerColor := mutedNestedColor
@@ -771,10 +739,7 @@ func applyBlockGutter(
 			if lit {
 				bridgeBg = edgeColor
 				innerColor = edgeColor
-				isSubSelected := i >= nestedSelectedSpan.Start && i < nestedSelectedSpan.End
-				if isSubSelected && isFocused {
-					innerGlyph = "█"
-				} else if isSubSelected || isFocused {
+				if isFocused {
 					innerGlyph = "▌"
 				} else {
 					innerGlyph = "▎"
@@ -785,10 +750,10 @@ func applyBlockGutter(
 			out[i] = col0 + col1 + " " + line
 			continue
 		}
-		isSelected := i >= selectedSpan.Start && i < selectedSpan.End
-		if isSelected && isFocused {
+		isCaptured := i >= capturedSpan.Start && i < capturedSpan.End
+		if isCaptured {
 			out[i] = strongCell + " " + line
-		} else if isSelected || isFocused {
+		} else if isFocused {
 			out[i] = mediumCell + " " + line
 		} else if i == 0 && useStreamSpin {
 			pad := max(1, 2-ansi.StringWidth(spinnerText))
@@ -811,29 +776,23 @@ func findNestedGutterSpan(spans []nestedGutterSpan, row int) (nestedGutterSpan, 
 	return nestedGutterSpan{}, false
 }
 
-func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int, selected bool) string {
+func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int) string {
 	if accentWidth <= 0 {
 		return strings.Join(bodyRows, "\n")
 	}
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 	unfocusedGlyph := "▎"
 	mediumGlyph := "▌"
-	strongGlyph := "█"
 	if ascii {
 		unfocusedGlyph = " "
 		mediumGlyph = " "
-		strongGlyph = " "
 	}
 	edgeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground))
 	unfocusedEdge := edgeStyle.Render(unfocusedGlyph)
 	mediumEdge := edgeStyle.Render(mediumGlyph)
-	strongEdge := edgeStyle.Render(strongGlyph)
 	out := make([]string, len(bodyRows))
 	for i, body := range bodyRows {
-		isFocused := i == focusedLocal
-		if selected && isFocused {
-			out[i] = strongEdge + body
-		} else if selected || isFocused {
+		if i == focusedLocal {
 			out[i] = mediumEdge + body
 		} else {
 			out[i] = unfocusedEdge + body
@@ -1073,10 +1032,10 @@ func effectiveBashStatus(item transcript.Item, bashStates map[string]BashWidgetS
 	return nil
 }
 
-func transcriptRenderCacheKeyFor(item transcript.Item, width int, selected bool, selectedTableIndex int, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus, now time.Time) transcriptRenderCacheKey {
+func transcriptRenderCacheKeyFor(item transcript.Item, width int, capturedTableIndex, focusedTableIndex int, highlighted, expanded, collapsed bool, runner string, streamingSpinner bool, bashStatus *BashWidgetStatus, now time.Time) transcriptRenderCacheKey {
 	key := transcriptRenderCacheKey{
 		kind: item.Kind, state: item.State, stateful: item.Stateful, text: item.Text, width: width,
-		selected: selected, selectedTableIndex: selectedTableIndex, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
+		capturedTableIndex: capturedTableIndex, focusedTableIndex: focusedTableIndex, highlighted: highlighted, expanded: expanded, collapsed: collapsed, streamingSpinner: streamingSpinner,
 		reasoningElapsedSec: -1,
 	}
 	if item.Kind == transcript.KindReasoning {
@@ -1169,7 +1128,7 @@ func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) s
 	if highlighted {
 		accentColor = widgetColorRewindTarget
 	}
-	return applyUserMessageGutter(rows, accentWidth, accentColor, -1, false)
+	return applyUserMessageGutter(rows, accentWidth, accentColor, -1)
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {

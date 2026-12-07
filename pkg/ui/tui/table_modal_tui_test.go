@@ -87,18 +87,18 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 		t.Fatalf("FocusedItemID = %q, want %q", model.OutputBox.FocusedItemID(), wantTableID)
 	}
 
-	// Press Enter -> selects inline table (no popup modal).
+	// Press Enter -> captures overflowing inline table (no popup modal).
 	var cmd tea.Cmd
 	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
 	if cmd != nil {
-		t.Fatalf("expected inline table selection (no modal cmd), got %T", cmd())
+		t.Fatalf("expected inline table capture (no modal cmd), got %T", cmd())
 	}
 	if model.TableModalVisible {
 		t.Fatal("expected inline table interaction, not TableModalVisible popup")
 	}
-	if model.OutputBox.SelectedItemID != wantTableID {
-		t.Fatalf("SelectedItemID = %q, want %q", model.OutputBox.SelectedItemID, wantTableID)
+	if model.OutputBox.CapturedItemID != wantTableID {
+		t.Fatalf("CapturedItemID = %q, want %q", model.OutputBox.CapturedItemID, wantTableID)
 	}
 	if view := ansi.Strip(model.View()); !strings.Contains(view, "[◀]") && !strings.Contains(view, "[<]") {
 		t.Fatalf("BasicStateModel.View() missing inline table pan controls:\n%s", view)
@@ -126,11 +126,16 @@ func TestBasicStateModel_TableModalOpenPanLiveSyncResizeAndClose(t *testing.T) {
 		t.Fatalf("live streamed table row missing from inline table:\n%s", ansi.Strip(model.OutputBox.Content))
 	}
 
-	// Esc deselects inline table (keeping FocusOutputBox).
+	// Esc releases table capture (keeping FocusOutputBox), second Esc blurs to FocusInputBox.
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != "" || model.Focus != FocusOutputBox {
-		t.Fatalf("expected Esc to deselect inline table and keep FocusOutputBox, got selected=%q focus=%v", model.OutputBox.SelectedItemID, model.Focus)
+	if model.OutputBox.CapturedItemID != "" || model.Focus != FocusOutputBox {
+		t.Fatalf("expected Esc to release inline table capture and keep FocusOutputBox, got captured=%q focus=%v", model.OutputBox.CapturedItemID, model.Focus)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if model.Focus != FocusInputBox {
+		t.Fatalf("expected second Esc to return to FocusInputBox, got %v", model.Focus)
 	}
 }
 
@@ -148,7 +153,7 @@ func TestFullScreenOutputStateModel_TableModalClickKeyboardAndRewindGuard(t *tes
 	output := component.NewOutputBoxModelWithConversation(conv)
 	fs := NewFullScreenOutputStateModel(global, output)
 
-	// 1. Left-click on table selects it, second click opens TableModal.
+	// 1. Left-click on overflowing table captures it cleanly.
 	tableID := component.TableSubwidgetID(textItemID, 0)
 	span, ok := fs.OutputBox.ItemRows[tableID]
 	if !ok {
@@ -159,43 +164,54 @@ func TestFullScreenOutputStateModel_TableModalClickKeyboardAndRewindGuard(t *tes
 
 	m, cmd := fs.Update(clickMsg)
 	fs = m.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID != tableID {
-		t.Fatalf("click selected %q, want %q", fs.OutputBox.SelectedItemID, tableID)
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("click captured %q, want %q", fs.OutputBox.CapturedItemID, tableID)
 	}
 	if cmd != nil {
-		t.Fatalf("expected inline table selection (no modal cmd), got %T", cmd())
+		t.Fatalf("expected inline table capture (no modal cmd), got %T", cmd())
 	}
 	if fs.TableModalVisible {
-		t.Fatal("expected inline table selection without TableModalVisible popup")
+		t.Fatal("expected inline table capture without TableModalVisible popup")
 	}
 	if view := ansi.Strip(fs.View()); !strings.Contains(view, "[◀]") && !strings.Contains(view, "[<]") {
 		t.Fatalf("full-screen View() missing inline table pan controls:\n%s", view)
 	}
+	if bar := ansi.Strip(fs.statusBar()); !strings.Contains(bar, "[Esc] Release") {
+		t.Fatalf("captured table statusBar missing [Esc] Release: %q", bar)
+	}
 
-	// Second click on table deselects it cleanly.
+	// Clicking inside captured table keeps it captured; clicking outside releases capture.
 	m, _ = fs.Update(clickMsg)
 	fs = m.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID != "" {
-		t.Fatalf("expected second click to deselect inline table, got %q", fs.OutputBox.SelectedItemID)
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("clicking inside captured table should keep it captured, got %q", fs.OutputBox.CapturedItemID)
 	}
-
-	// 2. Keyboard Tab selects the inline table cleanly (no modal popup).
-	fs.OutputBox.SelectedItemID = ""
-	m, _ = fs.Update(tea.KeyMsg{Type: tea.KeyTab})
+	outsideClick := tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 4, Y: 1}
+	m, _ = fs.Update(outsideClick)
 	fs = m.(FullScreenOutputStateModel)
-	if fs.OutputBox.SelectedItemID != tableID {
-		t.Fatalf("Tab selected %q, want %q", fs.OutputBox.SelectedItemID, tableID)
-	}
-	if fs.TableModalVisible {
-		t.Fatal("expected inline table interaction without TableModalVisible popup")
+	if fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("expected outside click to release table capture, got %q", fs.OutputBox.CapturedItemID)
 	}
 
-	// 3. Rewind preview guard disables table selection/modal opening.
+	// 2. Keyboard Enter on focused overflowing table captures it; Esc releases capture.
+	fs.OutputBox.FocusItem(tableID)
+	m, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	fs = m.(FullScreenOutputStateModel)
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("Enter captured %q, want %q", fs.OutputBox.CapturedItemID, tableID)
+	}
+	m, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	fs = m.(FullScreenOutputStateModel)
+	if fs.OutputBox.CapturedItemID != "" {
+		t.Fatalf("Esc did not release table capture, got %q", fs.OutputBox.CapturedItemID)
+	}
+
+	// 3. Rewind preview guard disables table capture/modal opening.
 	preview := NewRewindPreviewFullScreenModel(global, conv, "user-1", component.RewindPickerModel{})
-	m, cmd = preview.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m, cmd = preview.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	preview = m.(FullScreenOutputStateModel)
-	if preview.OutputBox.SelectedItemID != "" {
-		t.Fatalf("rewind preview should ignore Tab selection, got %q", preview.OutputBox.SelectedItemID)
+	if preview.OutputBox.CapturedItemID != "" {
+		t.Fatalf("rewind preview should ignore Enter capture, got %q", preview.OutputBox.CapturedItemID)
 	}
 	m, cmd = preview.Update(component.OpenTableModalMsg{ItemID: textItemID, TableIndex: 0})
 	preview = m.(FullScreenOutputStateModel)

@@ -220,7 +220,6 @@ func renderInlineBashLines(
 	canTerminate bool,
 	state *InlineBashState,
 	wrapWidth int,
-	selected bool,
 ) ([]string, []MouseHitRegion, *actionBarSpec) {
 	data := ParseBashModalDataFromItem(item, live, canTerminate)
 	if state == nil {
@@ -765,7 +764,6 @@ func renderExpandedSpawnSubagentLines(
 	subagentInfos map[string]SubagentWidgetInfo,
 	expandedItems map[string]bool,
 	wrapWidth int,
-	selected bool,
 ) ([]string, []MouseHitRegion, []SubfieldSpan, *actionBarSpec) {
 	wrapWidth = max(1, wrapWidth)
 	ascii := lipgloss.ColorProfile() == termenv.Ascii

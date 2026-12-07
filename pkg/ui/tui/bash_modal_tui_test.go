@@ -125,7 +125,8 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 		t.Fatal("expected last row to be focused when entering FocusOutputBox")
 	}
 
-	// Press Enter in FocusOutputBox -> expands & selects inline bash widget (no popup).
+	// Press Enter in FocusOutputBox -> expands inline bash widget (no popup, no capture).
+	bashItemID := model.OutputBox.FocusedItemID()
 	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
 	if cmd != nil {
@@ -134,15 +135,21 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 	if model.BashModalVisible {
 		t.Fatal("expected inline bash expansion, not BashModalVisible popup")
 	}
-	if model.OutputBox.SelectedItemID == "" {
-		t.Fatal("expected inline bash widget to be selected")
+	if !model.OutputBox.ExpandedItems[bashItemID] || model.OutputBox.CapturedItemID != "" {
+		t.Fatalf("expected inline bash widget expanded without capture, got expanded=%v captured=%q", model.OutputBox.ExpandedItems[bashItemID], model.OutputBox.CapturedItemID)
 	}
 	if !strings.Contains(ansi.Strip(model.View()), "live-out") {
 		t.Fatalf("expected inline bash widget to render live-out")
 	}
 
-	// Press x then y as controller -> calls BashJobTerminate.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	// Move down onto the Bash action bar, select [Stop], press Enter -> confirm, then 'y' -> calls BashJobTerminate.
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model = updated.(BasicStateModel)
+	for model.OutputBox.InlineBash[bashItemID].FocusedChip != 7 {
+		updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
+		model = updated.(BasicStateModel)
+	}
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
 	updated, termCmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	model = updated.(BasicStateModel)
@@ -180,16 +187,11 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 		t.Fatalf("Sidebar.BgBashCount after finish = %d, want 0", model.Sidebar.BgBashCount)
 	}
 
-	// First Esc deselects inline bash widget (staying in FocusOutputBox), second Esc returns to FocusInputBox.
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	model = updated.(BasicStateModel)
-	if model.OutputBox.SelectedItemID != "" || model.Focus != FocusOutputBox {
-		t.Fatalf("expected first Esc to deselect inline bash in FocusOutputBox, got selected=%q focus=%v", model.OutputBox.SelectedItemID, model.Focus)
-	}
+	// Single Esc in FocusOutputBox (not captured) returns immediately to FocusInputBox.
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	model = updated.(BasicStateModel)
 	if model.Focus != FocusInputBox {
-		t.Fatalf("expected second Esc in FocusOutputBox to return to FocusInputBox, got %v", model.Focus)
+		t.Fatalf("expected single Esc in FocusOutputBox to return to FocusInputBox, got %v", model.Focus)
 	}
 }
 

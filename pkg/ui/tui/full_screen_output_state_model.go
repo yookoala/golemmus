@@ -118,7 +118,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				})
 			}
 			m.SessionError = ""
-			m.OutputBox.ResetSelection()
+			m.OutputBox.ResetCapture()
 			m.OutputBox.FocusedRow = -1
 			m.bindActiveConversation()
 			m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -193,7 +193,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if key.String() == "ctrl+n" && m.CycleTab(1) {
-				m.OutputBox.ResetSelection()
+				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -201,7 +201,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.loadSubagentTranscriptCmd(m.ActiveTabID)
 			}
 			if key.String() == "ctrl+b" && m.CycleTab(-1) {
-				m.OutputBox.ResetSelection()
+				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -308,8 +308,8 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Selected widget receives widget-specific interactions first.
-	if m.OutputBox.SelectedItemID != "" {
+	// Captured navigation item (e.g. overflowing Markdown Table) receives keys first.
+	if m.OutputBox.CapturedItemID != "" {
 		if key.String() == "ctrl+c" {
 			return m.returnToBasic(nil), nil
 		}
@@ -318,23 +318,29 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
-	// Unselected action bar row: route button navigation/activation to OutputBox
-	// instead of cycling subagent tabs with left/right.
+	// Action bar row: route button navigation/activation to OutputBox instead of
+	// cycling subagent tabs with left/right; route Esc only when confirming stop.
 	if m.OutputBox.IsOnActionBarRow() {
 		switch key.String() {
 		case "left", "right", "h", "l", "enter", "y", "Y", "n", "N":
 			var cmd tea.Cmd
 			m.OutputBox, cmd = m.OutputBox.Update(key)
 			return m, cmd
+		case "esc":
+			if m.OutputBox.IsBashConfirmActive() {
+				var cmd tea.Cmd
+				m.OutputBox, cmd = m.OutputBox.Update(key)
+				return m, cmd
+			}
 		}
 	}
 
-	// Unselected: session-level interactions (Subagent or Primary Focus Mode).
+	// Session-level interactions (Subagent Focus Mode).
 	if tab := m.ActiveSubagentTab(); tab != nil {
 		switch key.String() {
 		case "left":
 			if m.cycleSubagentOnly(-1) {
-				m.OutputBox.ResetSelection()
+				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.FocusLastRow()
@@ -343,7 +349,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "right":
 			if m.cycleSubagentOnly(1) {
-				m.OutputBox.ResetSelection()
+				m.OutputBox.ResetCapture()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.FocusLastRow()
@@ -377,7 +383,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if m.ActiveSubagentTab() == nil {
 						return m.returnToBasic(nil), nil
 					}
-					m.OutputBox.ResetSelection()
+					m.OutputBox.ResetCapture()
 					m.OutputBox.FocusedRow = -1
 					m.bindActiveConversation()
 					m.OutputBox.FocusLastRow()
@@ -400,19 +406,15 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "'":
 		m.OutputBox.ToggleFocusedWidgetExpansion()
 	case "enter", " ":
-		return m, m.OutputBox.ActivateFocusedWidget()
+		return m, m.OutputBox.ActivateFocusedLine()
 	case "pgup":
-		m.scroll(-m.contentHeight())
+		m.OutputBox.MoveFocusRow(-max(1, m.contentHeight()))
 	case "pgdown":
-		m.scroll(m.contentHeight())
+		m.OutputBox.MoveFocusRow(max(1, m.contentHeight()))
 	case "home":
-		m.OutputBox.Viewport.SetYOffset(0)
+		m.OutputBox.FocusFirstRow()
 	case "end":
-		m.OutputBox.Viewport.GotoBottom()
-	case "tab":
-		m.OutputBox.MoveSelection(1)
-	case "shift+tab":
-		m.OutputBox.MoveSelection(-1)
+		m.OutputBox.MoveFocusToEnd()
 	}
 	return m, nil
 }
@@ -500,8 +502,11 @@ func (m FullScreenOutputStateModel) statusBar() string {
 			fullScreenStatusColumn(centerWidth, lipgloss.Center, ansi.Truncate(m.scrollPercent(), centerWidth, "")) +
 			fullScreenStatusColumn(rightWidth, lipgloss.Right, right)
 	}
-	if m.OutputBox.SelectedItemID != "" {
-		return m.renderActionHintBar(m.OutputBox.SelectedWidgetHints(), "")
+	if m.OutputBox.CapturedItemID != "" {
+		return m.renderActionHintBar(m.OutputBox.CapturedItemHints(), "")
+	}
+	if m.OutputBox.IsBashConfirmActive() {
+		return m.renderActionHintBar(m.OutputBox.FocusedLineHints(), "")
 	}
 	if tab := m.ActiveSubagentTab(); tab != nil {
 		return m.renderSubagentFocusBar(tab)
@@ -553,7 +558,8 @@ func (m FullScreenOutputStateModel) renderSubagentFocusBar(tab *SubagentTabState
 		mode = "bg"
 	}
 	prefix := fmt.Sprintf("Subagent: %s [%s %s]", profile, tab.Status, mode)
-	return m.renderActionHintBar(m.subagentSessionHints(tab), prefix)
+	hints := append(m.OutputBox.FocusedLineHints(), m.subagentSessionHints(tab)...)
+	return m.renderActionHintBar(hints, prefix)
 }
 
 func (m FullScreenOutputStateModel) renderActionHintBar(hints []component.ActionHint, prefix string) string {
@@ -593,26 +599,31 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 	if m.rewindPreview != nil {
 		return m, nil
 	}
-	// 1. Selected widget action bar.
-	if m.OutputBox.SelectedItemID != "" {
-		_, hits := buildActionHintBar(m.OutputBox.SelectedWidgetHints(), "")
+	// 1. Captured item action bar (e.g. overflowing Markdown Table).
+	if m.OutputBox.CapturedItemID != "" {
+		_, hits := buildActionHintBar(m.OutputBox.CapturedItemHints(), "")
 		for _, h := range hits {
 			if x >= h.StartX && x < h.EndX {
-				switch h.Action {
-				case "deselect":
-					m.OutputBox.ClearSelection()
+				if h.Action == "release_capture" {
+					m.OutputBox.ClearCapture()
 					return m, nil
-				case "toggle_expand":
-					m.OutputBox.ToggleFocusedWidgetExpansion()
-					return m, nil
-				default:
-					return m, m.OutputBox.HandleInlineAction(m.OutputBox.SelectedItemID, h.Action)
 				}
+				return m, m.OutputBox.HandleInlineAction(m.OutputBox.CapturedItemID, h.Action)
 			}
 		}
 		return m, nil
 	}
-	// 2. Subagent session action bar.
+	// 2. Active Bash termination confirmation bar.
+	if m.OutputBox.IsBashConfirmActive() {
+		_, hits := buildActionHintBar(m.OutputBox.FocusedLineHints(), "")
+		for _, h := range hits {
+			if x >= h.StartX && x < h.EndX {
+				return m, m.OutputBox.HandleInlineAction(m.OutputBox.FocusedItemID(), h.Action)
+			}
+		}
+		return m, nil
+	}
+	// 3. Subagent session action bar (line hints + session hints).
 	if tab := m.ActiveSubagentTab(); tab != nil {
 		profile := strings.TrimSpace(tab.Name)
 		if profile == "" {
@@ -623,10 +634,16 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 			mode = "bg"
 		}
 		prefix := fmt.Sprintf("Subagent: %s [%s %s]", profile, tab.Status, mode)
-		_, hits := buildActionHintBar(m.subagentSessionHints(tab), prefix)
+		hints := append(m.OutputBox.FocusedLineHints(), m.subagentSessionHints(tab)...)
+		_, hits := buildActionHintBar(hints, prefix)
 		for _, h := range hits {
 			if x >= h.StartX && x < h.EndX {
 				switch h.Action {
+				case "activate_line":
+					return m, m.OutputBox.ActivateFocusedLine()
+				case "toggle_expand":
+					m.OutputBox.ToggleFocusedWidgetExpansion()
+					return m, nil
 				case "subagent_stop":
 					return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
 				case "subagent_bg":
@@ -637,6 +654,8 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 					return m.Update(tea.KeyMsg{Type: tea.KeyRight})
 				case "exit_focus":
 					return m.exitOrPopFocus()
+				default:
+					return m, m.OutputBox.HandleInlineAction(m.OutputBox.FocusedItemID(), h.Action)
 				}
 			}
 		}
@@ -873,7 +892,7 @@ func (m FullScreenOutputStateModel) helpModal() string {
 		Background(lipgloss.Color("#1F1F1F")).
 		Foreground(lipgloss.Color("#F5F5F5"))
 	for _, lines := range [][]string{
-		{"FOCUS MODE KEYS", "", "Esc           Deselect / exit / close help", "q Ctrl+C       Return to basic", "Up/k Down/j   Move focus line", "'             Expand / collapse widget", "Enter         Select / toggle widget", "Ctrl+P        Toggle peek", "Ctrl+E        Toggle mouse", "?             Toggle help", "PgUp/PgDn Home/End  Page / boundary"},
+		{"FOCUS MODE KEYS", "", "Esc           Release table / back / exit", "q Ctrl+C      Return to basic", "Up/k Down/j   Move line (←→ bar / tab)", "Enter         Toggle title / activate / pan", "'             Expand / collapse widget", "Ctrl+P        Toggle peek", "Ctrl+E        Toggle mouse", "?             Toggle help", "PgUp/PgDn Home/End  Page / boundary"},
 		{"FOCUS MODE KEYS", "Esc back", "q/Ctrl+C return", "' expand", "Ctrl+P peek", "Ctrl+E mouse", "? help"},
 		{"? closes help"},
 	} {
@@ -930,7 +949,7 @@ func (m *FullScreenOutputStateModel) popFocusNav(skipTabID string, skipDismissed
 			cmd = m.loadSubagentTranscriptCmd(entry.tabID)
 		}
 		m.SessionError = ""
-		m.OutputBox.ResetSelection()
+		m.OutputBox.ResetCapture()
 		m.OutputBox.FocusedRow = -1
 		m.bindActiveConversation()
 		m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -972,7 +991,7 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 	model.OutputBox.ShowFocusIndicator = false
 	model.OutputBox.Hovered = false
 	if wasSubagent {
-		model.OutputBox.ResetSelection()
+		model.OutputBox.ResetCapture()
 		model.OutputBox.FocusedRow = -1
 	}
 	if conv := model.ActiveConversation(); conv != nil {

@@ -361,7 +361,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	m.SubagentStopConfirmUntil = time.Time{}
 	m.OutputBox.Focused = false
 	m.OutputBox.Hovered = false
-	m.OutputBox.ResetSelection()
+	m.OutputBox.ResetCapture()
 	m.OutputBox.FocusedRow = -1
 	m.OutputBox.InlineBash = make(map[string]*component.InlineBashState)
 	m.OutputBox.InlineTables = make(map[string]*component.InlineTableState)

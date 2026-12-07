@@ -12,6 +12,7 @@ import (
 
 const (
 	transcriptMarkdownBorderColor      = "#334155"
+	transcriptTableFocusedBorderColor  = "#38BDF8"
 	transcriptTableSelectedBorderColor = "#5EEAD4"
 	transcriptTableClipCueUnselected   = "#64748B"
 	transcriptTableClipCueSelected     = "#5EEAD4"
@@ -35,10 +36,12 @@ type MarkdownTable struct {
 }
 
 // MarkdownTableSpan records the row span of a rendered table relative to its
-// containing markdown output (after wrapping).
+// containing markdown output (after wrapping), along with whether the table
+// overflows horizontally or vertically and therefore supports capture panning.
 type MarkdownTableSpan struct {
-	Index int
-	Span  RowSpan
+	Index    int
+	Span     RowSpan
+	Overflow bool
 }
 
 // TableSubwidgetID returns the deterministic subwidget ID for the tableIndex-th
@@ -73,12 +76,12 @@ func markdownToANSI(text string, wrapWidth int, baseStyle lipgloss.Style) string
 // text along with table row spans. When preWrap is true, every non-table line
 // is wrapped to wrapWidth and sealed so returned table RowSpans match the final
 // wrapped line indices exactly.
-func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, selectedTableIndex int, preWrap bool) (string, []MarkdownTableSpan) {
-	rendered, spans, _ := renderMarkdownWithTablesAndState(text, wrapWidth, baseStyle, reasoning, "", selectedTableIndex, nil, preWrap)
+func renderMarkdownWithTables(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, capturedTableIndex int, preWrap bool) (string, []MarkdownTableSpan) {
+	rendered, spans, _ := renderMarkdownWithTablesAndState(text, wrapWidth, baseStyle, reasoning, "", capturedTableIndex, -1, nil, preWrap)
 	return rendered, spans
 }
 
-func renderMarkdownWithTablesAndState(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, itemID string, selectedTableIndex int, tableStates map[string]*InlineTableState, preWrap bool) (string, []MarkdownTableSpan, []MouseHitRegion) {
+func renderMarkdownWithTablesAndState(text string, wrapWidth int, baseStyle lipgloss.Style, reasoning bool, itemID string, capturedTableIndex int, focusedTableIndex int, tableStates map[string]*InlineTableState, preWrap bool) (string, []MarkdownTableSpan, []MouseHitRegion) {
 	lines := strings.Split(text, "\n")
 	output := make([]string, 0, len(lines))
 	var tableSpans []MarkdownTableSpan
@@ -137,7 +140,7 @@ func renderMarkdownWithTablesAndState(text string, wrapWidth int, baseStyle lipg
 			if st != nil {
 				scrollX, scrollY = st.ScrollX, st.ScrollY
 			}
-			tableRows, tableHits, maxX, maxY := RenderMarkdownTableLinesWithPan(table, baseStyle, reasoning, tableIndex == selectedTableIndex, wrapWidth, scrollX, scrollY)
+			tableRows, tableHits, maxX, maxY := RenderMarkdownTableLinesWithPan(table, baseStyle, reasoning, tableIndex == capturedTableIndex, tableIndex == focusedTableIndex, wrapWidth, scrollX, scrollY)
 			if st != nil {
 				st.MaxScrollX = maxX
 				st.MaxScrollY = maxY
@@ -162,8 +165,9 @@ func renderMarkdownWithTablesAndState(text string, wrapWidth int, baseStyle lipg
 			}
 			endRow := len(output)
 			tableSpans = append(tableSpans, MarkdownTableSpan{
-				Index: tableIndex,
-				Span:  RowSpan{Start: startRow, End: endRow},
+				Index:    tableIndex,
+				Span:     RowSpan{Start: startRow, End: endRow},
+				Overflow: maxX > 0 || maxY > 0,
 			})
 			tableIndex++
 			index += consumed - 1
@@ -450,14 +454,14 @@ func parseTableDelimiterRow(line string) ([]TableAlignment, bool) {
 // is clipped to wrapWidth with a right-edge ellipsis cue so visible width is
 // always <= wrapWidth. When wrapWidth <= 0, the full unclipped table is
 // returned (used by TableModalModel).
-func RenderMarkdownTableLines(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, selected bool, wrapWidth int) []string {
-	lines, _, _, _ := RenderMarkdownTableLinesWithPan(table, baseStyle, reasoning, selected, wrapWidth, 0, 0)
+func RenderMarkdownTableLines(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, captured bool, wrapWidth int) []string {
+	lines, _, _, _ := RenderMarkdownTableLinesWithPan(table, baseStyle, reasoning, captured, false, wrapWidth, 0, 0)
 	return lines
 }
 
 // RenderMarkdownTableLinesWithPan renders a MarkdownTable with optional 2D
-// inline panning and clickable pan controls when selected.
-func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, selected bool, wrapWidth int, scrollX, scrollY int) ([]string, []MouseHitRegion, int, int) {
+// inline panning and clickable pan controls when captured and overflowing.
+func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Style, reasoning bool, captured bool, focused bool, wrapWidth int, scrollX, scrollY int) ([]string, []MouseHitRegion, int, int) {
 	colCount := len(table.Headers)
 	if colCount == 0 {
 		return nil, nil, 0, 0
@@ -501,9 +505,36 @@ func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Sty
 		horiz, vert = "-", "|"
 	}
 
+	maxScrollY := 0
+	visibleRows := renderedRows
+	if wrapWidth > 0 && len(renderedRows) > inlineTableMaxRows {
+		maxScrollY = len(renderedRows) - inlineTableMaxRows
+		scrollY = min(max(0, scrollY), maxScrollY)
+		visibleRows = renderedRows[scrollY : scrollY+inlineTableMaxRows]
+	} else {
+		scrollY = 0
+	}
+
+	maxScrollX := 0
+	if wrapWidth > 0 {
+		naturalWidth := 1
+		for _, w := range colWidths {
+			naturalWidth += w + 3
+		}
+		if naturalWidth > wrapWidth {
+			maxScrollX = naturalWidth - wrapWidth
+			scrollX = min(max(0, scrollX), maxScrollX)
+		} else {
+			scrollX = 0
+		}
+	}
+	overflowing := maxScrollX > 0 || maxScrollY > 0
+
 	borderColor := transcriptMarkdownBorderColor
-	if selected {
+	if captured && overflowing {
 		borderColor = transcriptTableSelectedBorderColor
+	} else if focused && overflowing {
+		borderColor = transcriptTableFocusedBorderColor
 	}
 	borderStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(borderColor))
 	renderBorder := func(s string) string {
@@ -558,16 +589,6 @@ func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Sty
 		return b.String()
 	}
 
-	maxScrollY := 0
-	visibleRows := renderedRows
-	if wrapWidth > 0 && len(renderedRows) > inlineTableMaxRows {
-		maxScrollY = len(renderedRows) - inlineTableMaxRows
-		scrollY = min(max(0, scrollY), maxScrollY)
-		visibleRows = renderedRows[scrollY : scrollY+inlineTableMaxRows]
-	} else {
-		scrollY = 0
-	}
-
 	lines := make([]string, 0, len(visibleRows)+5)
 	lines = append(lines, buildRule(tl, tm, tr))
 	lines = append(lines, buildDataRow(renderedHeaders))
@@ -577,16 +598,9 @@ func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Sty
 	}
 	lines = append(lines, buildRule(bl, bm, br))
 
-	maxScrollX := 0
 	var hits []MouseHitRegion
 	if wrapWidth > 0 {
-		naturalWidth := 1
-		for _, w := range colWidths {
-			naturalWidth += w + 3
-		}
-		if naturalWidth > wrapWidth {
-			maxScrollX = naturalWidth - wrapWidth
-			scrollX = min(max(0, scrollX), maxScrollX)
+		if maxScrollX > 0 {
 			cueGlyph := "…"
 			if ascii {
 				cueGlyph = ">"
@@ -599,8 +613,10 @@ func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Sty
 			leftCue := leftCueGlyph
 			if !ascii {
 				cueColor := transcriptTableClipCueUnselected
-				if selected {
+				if captured {
 					cueColor = transcriptTableClipCueSelected
+				} else if focused {
+					cueColor = transcriptTableFocusedBorderColor
 				}
 				cueStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(cueColor))
 				cue = cueStyle.Render(cueGlyph)
@@ -632,10 +648,8 @@ func RenderMarkdownTableLinesWithPan(table MarkdownTable, baseStyle lipgloss.Sty
 				pad := max(0, innerW-ansi.StringWidth(cut))
 				lines[i] = prefix + cut + strings.Repeat(" ", pad) + suffix
 			}
-		} else {
-			scrollX = 0
 		}
-		if selected {
+		if captured && overflowing {
 			ctrlRow := len(lines)
 			ctrlLine, ctrlHits := renderInlineTableControls(wrapWidth, scrollX, scrollY, maxScrollX, maxScrollY, ascii)
 			for i := range ctrlHits {

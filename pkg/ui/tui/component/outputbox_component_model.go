@@ -49,8 +49,8 @@ type OutputBoxCompModel struct {
 	RowOwners          []string
 	TitleRows          map[string]int
 	HitRegions         []MouseHitRegion
-	SelectedItemID     string
-	SelectionStack     []string
+	CapturedItemID     string
+	CapturableItems    map[string]bool
 	HighlightItemID    string
 	ExpandedItems      map[string]bool
 	CollapsedItems     map[string]bool
@@ -86,9 +86,10 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 		Viewport:       viewport.New(80, 0),
 		Conversation:   conversation,
 		Transcript:     conversation.Transcript,
-		ItemRows:       make(map[string]RowSpan),
-		TitleRows:      make(map[string]int),
-		ExpandedItems:  make(map[string]bool),
+		ItemRows:        make(map[string]RowSpan),
+		TitleRows:       make(map[string]int),
+		CapturableItems: make(map[string]bool),
+		ExpandedItems:   make(map[string]bool),
 		CollapsedItems: make(map[string]bool),
 		InlineBash:     make(map[string]*InlineBashState),
 		InlineTables:   make(map[string]*InlineTableState),
@@ -160,9 +161,9 @@ func (m *OutputBoxCompModel) FindBashItemID(jobID, callID string) string {
 	return ""
 }
 
-// ExpandAndSelectItem expands (including any enclosing collapsed tool group),
-// selects, focuses, and scrolls itemID into view.
-func (m *OutputBoxCompModel) ExpandAndSelectItem(itemID string) bool {
+// ExpandAndFocusItem expands (including any enclosing collapsed tool group),
+// focuses, and scrolls itemID into view without trapping navigation.
+func (m *OutputBoxCompModel) ExpandAndFocusItem(itemID string) bool {
 	if itemID == "" || m.Transcript == nil {
 		return false
 	}
@@ -187,33 +188,19 @@ func (m *OutputBoxCompModel) ExpandAndSelectItem(itemID string) bool {
 	if !found {
 		return false
 	}
+	m.ResetCapture()
 	m.setWidgetExpanded(itemID, true)
-	m.ensureInlineBashState(itemID)
-	m.SelectedItemID = itemID
+	if _, isBash := m.isBashItem(itemID); isBash {
+		m.ensureInlineBashState(itemID)
+	}
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	if titleRow, ok := m.TitleRows[itemID]; ok {
 		m.FocusedRow = titleRow
+		m.clearBashConfirmIfOffRow()
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}
-	m.ensureSelectedItemVisible()
+	m.ensureItemVisible(itemID)
 	return true
-}
-
-// SelectLastWidget selects the most recent selectable widget if none is selected yet.
-func (m *OutputBoxCompModel) SelectLastWidget() {
-	if m.SelectedItemID != "" {
-		return
-	}
-	selectable := m.selectableItemIDs()
-	if len(selectable) == 0 {
-		return
-	}
-	m.SelectedItemID = selectable[len(selectable)-1]
-	if row, ok := m.TitleRows[m.SelectedItemID]; ok {
-		m.FocusedRow = row
-	}
-	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-	m.ensureSelectedItemVisible()
 }
 
 // FocusLastRow moves line focus to the last non-gap transcript row if none is focused.
@@ -221,14 +208,45 @@ func (m *OutputBoxCompModel) FocusLastRow() {
 	if m.FocusedRow >= 0 && m.FocusedRow < len(m.RowOwners) && m.RowOwners[m.FocusedRow] != "" {
 		return
 	}
-	for r := len(m.RowOwners) - 1; r >= 0; r-- {
+	m.MoveFocusToEnd()
+}
+
+// FocusFirstRow moves line focus to the first non-gap transcript row and scrolls to top.
+func (m *OutputBoxCompModel) FocusFirstRow() {
+	if m.CapturedItemID != "" {
+		return
+	}
+	for r := 0; r < len(m.RowOwners); r++ {
 		if m.RowOwners[r] != "" {
-			m.FocusedRow = r
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			m.ensureRowVisible(m.FocusedRow)
+			if m.FocusedRow != r {
+				m.FocusedRow = r
+				m.clearBashConfirmIfOffRow()
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			}
+			m.Viewport.SetYOffset(0)
 			return
 		}
 	}
+	m.Viewport.SetYOffset(0)
+}
+
+// MoveFocusToEnd moves line focus to the last non-gap transcript row and scrolls to bottom.
+func (m *OutputBoxCompModel) MoveFocusToEnd() {
+	if m.CapturedItemID != "" {
+		return
+	}
+	for r := len(m.RowOwners) - 1; r >= 0; r-- {
+		if m.RowOwners[r] != "" {
+			if m.FocusedRow != r {
+				m.FocusedRow = r
+				m.clearBashConfirmIfOffRow()
+				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+			}
+			m.Viewport.GotoBottom()
+			return
+		}
+	}
+	m.Viewport.GotoBottom()
 }
 
 // FocusItem moves line focus to the title row of itemID if present.
@@ -238,6 +256,7 @@ func (m *OutputBoxCompModel) FocusItem(itemID string) bool {
 		return false
 	}
 	m.FocusedRow = row
+	m.clearBashConfirmIfOffRow()
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	m.ensureRowVisible(row)
 	return true
@@ -251,76 +270,119 @@ func (m *OutputBoxCompModel) FocusedItemID() string {
 	return m.RowOwners[m.FocusedRow]
 }
 
-// ResetSelection clears SelectedItemID and SelectionStack without triggering
-// a refresh (for callers that will rebind or refresh immediately after).
-func (m *OutputBoxCompModel) ResetSelection() {
-	m.SelectedItemID = ""
-	m.SelectionStack = nil
+// ResetCapture clears CapturedItemID without triggering a refresh (for callers
+// that will rebind or refresh immediately after).
+func (m *OutputBoxCompModel) ResetCapture() {
+	m.CapturedItemID = ""
 }
 
-func (m *OutputBoxCompModel) popSelectionNoRefresh() {
-	if len(m.SelectionStack) > 0 {
-		m.SelectedItemID = m.SelectionStack[len(m.SelectionStack)-1]
-		m.SelectionStack = m.SelectionStack[:len(m.SelectionStack)-1]
-		return
-	}
-	m.SelectedItemID = ""
-}
-
-// ClearSelection deselects the currently selected widget (and any outer stack)
-// without collapsing it. Returns true if a selection was cleared.
-func (m *OutputBoxCompModel) ClearSelection() bool {
-	if m.SelectedItemID == "" && len(m.SelectionStack) == 0 {
+// ClearCapture releases any currently captured navigation item (e.g. an
+// overflowing Markdown Table) and refreshes the transcript.
+func (m *OutputBoxCompModel) ClearCapture() bool {
+	if m.CapturedItemID == "" {
 		return false
 	}
-	m.ResetSelection()
+	m.CapturedItemID = ""
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	return true
 }
 
-// PopSelectionOrClear pops back to the enclosing selected widget if one was
-// pushed onto SelectionStack; otherwise clears SelectedItemID without collapsing.
-func (m *OutputBoxCompModel) PopSelectionOrClear() bool {
-	if len(m.SelectionStack) > 0 {
-		parent := m.SelectionStack[len(m.SelectionStack)-1]
-		m.SelectionStack = m.SelectionStack[:len(m.SelectionStack)-1]
-		m.SelectedItemID = parent
-		if start, end, ok := m.selectedWidgetBounds(); ok && (m.FocusedRow < start || m.FocusedRow >= end) {
-			m.FocusedRow = start
-		}
-		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		return true
-	}
-	return m.ClearSelection()
+// IsTableCapturable reports whether tableID is a rendered Markdown Table that
+// overflows horizontally or vertically and therefore supports 2D capture.
+func (m *OutputBoxCompModel) IsTableCapturable(tableID string) bool {
+	return m.CapturableItems != nil && m.CapturableItems[tableID]
 }
 
-// selectedWidgetBounds returns the half-open row span [start, end) of the
-// currently selected widget (including all children when an expanded tool group
-// is selected).
-func (m *OutputBoxCompModel) selectedWidgetBounds() (int, int, bool) {
-	if m.SelectedItemID == "" {
-		return 0, 0, false
+func (m *OutputBoxCompModel) capturableTableAtRow(row int) (string, bool) {
+	if row < 0 || row >= len(m.RowOwners) {
+		return "", false
 	}
-	span, ok := m.ItemRows[m.SelectedItemID]
+	owner := m.RowOwners[row]
+	if _, _, isTable := ParseTableSubwidgetID(owner); isTable && m.IsTableCapturable(owner) {
+		return owner, true
+	}
+	return "", false
+}
+
+func (m *OutputBoxCompModel) isWidgetCollapsible(id string) bool {
+	if id == "" {
+		return false
+	}
+	if _, _, isTable := ParseTableSubwidgetID(id); isTable {
+		return false
+	}
+	if _, _, isSubfield := ParseSubfieldSubwidgetID(id); isSubfield {
+		return true
+	}
+	if strings.HasPrefix(id, "group:") {
+		return true
+	}
+	item, ok := m.findItem(id)
 	if !ok {
-		return 0, 0, false
+		return false
 	}
-	start, end := span.Start, span.End
-	if strings.HasPrefix(m.SelectedItemID, "group:") && m.Transcript != nil {
-		for _, block := range groupTranscriptItems(m.Transcript.Snapshot().Items) {
-			if block.Group != nil && block.Group.ID == m.SelectedItemID {
-				for _, child := range block.Group.Items {
-					if cSpan, exists := m.ItemRows[string(child.ID)]; exists {
-						if cSpan.End > end {
-							end = cSpan.End
-						}
-					}
-				}
-				break
-			}
+	switch item.Kind {
+	case transcript.KindToolInvocation, transcript.KindReasoning, transcript.KindSubagentSetup, transcript.KindUserMessage, transcript.KindAssistantText:
+		return true
+	case transcript.KindNotice:
+		if m.CollapsedItems[id] {
+			return true
+		}
+		if span, exists := m.ItemRows[id]; exists {
+			return span.End-span.Start > 1
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// collapsibleTitleTargetAtRow returns the narrowest collapsible widget or
+// subwidget whose Line 0 (title row) is row.
+func (m *OutputBoxCompModel) collapsibleTitleTargetAtRow(row int) (string, bool) {
+	if row < 0 || row >= len(m.RowOwners) {
+		return "", false
+	}
+	owner := m.RowOwners[row]
+	if owner == "" {
+		return "", false
+	}
+	if parentID, _, isTable := ParseTableSubwidgetID(owner); isTable {
+		if m.IsTableCapturable(owner) {
+			return "", false
+		}
+		if titleRow, ok := m.TitleRows[parentID]; ok && titleRow == row && m.isWidgetCollapsible(parentID) {
+			return parentID, true
+		}
+		return "", false
+	}
+	if titleRow, ok := m.TitleRows[owner]; ok && titleRow == row && m.isWidgetCollapsible(owner) {
+		return owner, true
+	}
+	return "", false
+}
+
+func (m *OutputBoxCompModel) clearBashConfirmIfOffRow() {
+	for id, st := range m.InlineBash {
+		if st == nil || !st.ConfirmTerminate {
+			continue
+		}
+		titleRow, ok := m.TitleRows[id]
+		if !ok || m.FocusedRow != titleRow+1 {
+			st.ConfirmTerminate = false
 		}
 	}
-	return start, end, end > start
+}
+
+// IsBashConfirmActive reports whether FocusedRow is currently on a Bash action
+// bar row with termination confirmation active.
+func (m *OutputBoxCompModel) IsBashConfirmActive() bool {
+	itemID, hits := m.actionBarAtRow(m.FocusedRow)
+	if len(hits) == 0 || itemID == "" {
+		return false
+	}
+	st, ok := m.InlineBash[itemID]
+	return ok && st != nil && st.ConfirmTerminate
 }
 
 func (m *OutputBoxCompModel) showFocusLine() bool {
@@ -360,8 +422,8 @@ func (m *OutputBoxCompModel) SetSize(width, height int) {
 	if !wasAtBottom && hasAnchor {
 		m.restoreScrollAnchor(anchor)
 	}
-	if m.SelectedItemID != "" {
-		m.ensureSelectedItemVisible()
+	if m.CapturedItemID != "" {
+		m.ensureItemVisible(m.CapturedItemID)
 	}
 }
 
@@ -440,9 +502,17 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 			continue
 		}
 		titleRow, hasTitle := m.TitleRows[id]
-		st.FocusedOnControls = hasTitle && m.SelectedItemID == id && m.FocusedRow == titleRow+1
+		st.FocusedOnControls = hasTitle && m.showFocusLine() && m.FocusedRow == titleRow+1
 	}
-	rendered, err := renderTranscriptWithOptions(snapshot, max(1, m.Viewport.Width), m.SelectedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, transcriptRenderOptions{
+	focusedTableID := ""
+	if m.CapturedItemID == "" && m.showFocusLine() {
+		if owner := m.FocusedItemID(); owner != "" {
+			if _, _, isTable := ParseTableSubwidgetID(owner); isTable {
+				focusedTableID = owner
+			}
+		}
+	}
+	rendered, err := renderTranscriptWithOptions(snapshot, max(1, m.Viewport.Width), m.CapturedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, transcriptRenderOptions{
 		runner:               m.toolSpinner.View(),
 		liveStatus:           m.LiveStatus,
 		highlightItemID:      m.HighlightItemID,
@@ -456,6 +526,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		canTerminateBash:     m.CanTerminateBash,
 		focusedRow:           m.FocusedRow,
 		showFocus:            m.showFocusLine(),
+		focusedTableID:       focusedTableID,
 	})
 	if err != nil {
 		return
@@ -465,22 +536,10 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	m.RowOwners = rendered.RowOwners
 	m.TitleRows = rendered.TitleRows
 	m.HitRegions = rendered.HitRegions
-	if len(m.SelectionStack) > 0 {
-		filtered := m.SelectionStack[:0]
-		for _, id := range m.SelectionStack {
-			if _, exists := rendered.ItemRows[id]; exists {
-				filtered = append(filtered, id)
-			}
-		}
-		if len(filtered) == 0 {
-			m.SelectionStack = nil
-		} else {
-			m.SelectionStack = filtered
-		}
-	}
-	if m.SelectedItemID != "" {
-		if _, exists := rendered.ItemRows[m.SelectedItemID]; !exists {
-			m.ResetSelection()
+	m.CapturableItems = rendered.CapturableItems
+	if m.CapturedItemID != "" {
+		if _, exists := rendered.ItemRows[m.CapturedItemID]; !exists || !rendered.CapturableItems[m.CapturedItemID] {
+			m.ResetCapture()
 		}
 	}
 	if m.FocusedRow >= len(rendered.RowOwners) {
@@ -496,12 +555,12 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 
 func (m *OutputBoxCompModel) SetReasoningCollapsed(collapsed bool) {
 	m.ReasoningCollapsed = collapsed
-	parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID)
+	parentID, _, isTable := ParseTableSubwidgetID(m.CapturedItemID)
 	for _, item := range m.Transcript.Snapshot().Items {
 		if item.Kind == transcript.KindReasoning {
 			delete(m.CollapsedItems, string(item.ID))
 			if collapsed && isTable && string(item.ID) == parentID {
-				m.ResetSelection()
+				m.ResetCapture()
 			}
 		}
 	}
@@ -554,36 +613,6 @@ func (m *OutputBoxCompModel) isReasoningCollapsed(itemID string) bool {
 	return m.ReasoningCollapsed
 }
 
-func (m *OutputBoxCompModel) selectableItemIDs() []string {
-	blocks := groupTranscriptItems(m.Transcript.Snapshot().Items)
-	var selectable []string
-	for _, block := range blocks {
-		if block.Group != nil {
-			selectable = append(selectable, block.Group.ID)
-			if toolGroupIsExpandedWithBash(*block.Group, m.ExpandedItems, m.BashStates) {
-				for _, child := range block.Group.Items {
-					selectable = append(selectable, string(child.ID))
-				}
-			}
-			continue
-		}
-		item := *block.Item
-		itemID := string(item.ID)
-		if item.Kind == transcript.KindReasoning || item.Kind == transcript.KindToolInvocation || item.Kind == transcript.KindSubagentSetup {
-			selectable = append(selectable, itemID)
-		}
-		if item.Kind == transcript.KindAssistantText || (item.Kind == transcript.KindReasoning && !m.isReasoningCollapsed(itemID)) {
-			if text := safeTranscriptText(item.Text); text != "" {
-				tableCount := CountMarkdownTables(text)
-				for i := 0; i < tableCount; i++ {
-					selectable = append(selectable, TableSubwidgetID(itemID, i))
-				}
-			}
-		}
-	}
-	return selectable
-}
-
 func (m *OutputBoxCompModel) captureScrollAnchor(offset int) (scrollAnchor, bool) {
 	var previous scrollAnchor
 	for _, itemID := range m.orderedRenderIDs() {
@@ -626,11 +655,13 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 		}
 	}
 	if key, ok := msg.(tea.KeyMsg); ok {
-		if m.SelectedItemID != "" {
-			if handled, cmd := m.handleSelectedWidgetKey(key); handled {
+		if m.CapturedItemID != "" {
+			if handled, cmd := m.handleCapturedItemKey(key); handled {
 				return *m, cmd
 			}
-		} else if handled, cmd := m.handleUnselectedActionBarKey(key); handled {
+			return *m, nil
+		}
+		if handled, cmd := m.handleActionBarKey(key); handled {
 			return *m, cmd
 		}
 		if key.Type == tea.KeyRunes && len(key.Runes) == 1 {
@@ -645,14 +676,7 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 				m.ToggleFocusedWidgetExpansion()
 				return *m, nil
 			case ' ':
-				if m.FocusedItemID() != "" {
-					m.ToggleFocusedWidgetExpansion()
-					return *m, nil
-				}
-				if m.SelectedItemID != "" {
-					cmd := m.toggleSelectedItem()
-					return *m, cmd
-				}
+				return *m, m.ActivateFocusedLine()
 			}
 		}
 		switch key.Type {
@@ -662,21 +686,28 @@ func (m *OutputBoxCompModel) Update(msg tea.Msg) (OutputBoxCompModel, tea.Cmd) {
 		case tea.KeyUp:
 			m.MoveFocusRow(-1)
 			return *m, nil
-		case tea.KeyEnter:
-			cmd := m.ActivateFocusedWidget()
-			return *m, cmd
-		case tea.KeyEsc:
-			m.PopSelectionOrClear()
-			return *m, nil
-		case tea.KeySpace:
-			if m.FocusedItemID() != "" {
-				m.ToggleFocusedWidgetExpansion()
+		case tea.KeyPgDown:
+			if m.showFocusLine() {
+				m.MoveFocusRow(max(1, m.Viewport.Height))
 				return *m, nil
 			}
-			if m.SelectedItemID != "" {
-				cmd := m.toggleSelectedItem()
-				return *m, cmd
+		case tea.KeyPgUp:
+			if m.showFocusLine() {
+				m.MoveFocusRow(-max(1, m.Viewport.Height))
+				return *m, nil
 			}
+		case tea.KeyHome:
+			if m.showFocusLine() {
+				m.FocusFirstRow()
+				return *m, nil
+			}
+		case tea.KeyEnd:
+			if m.showFocusLine() {
+				m.MoveFocusToEnd()
+				return *m, nil
+			}
+		case tea.KeyEnter, tea.KeySpace:
+			return *m, m.ActivateFocusedLine()
 		}
 	}
 	var cmd tea.Cmd
@@ -751,10 +782,9 @@ func (m *OutputBoxCompModel) bashControlActions(itemID string) []string {
 	return actions
 }
 
-func (m *OutputBoxCompModel) handleSelectedWidgetKey(key tea.KeyMsg) (bool, tea.Cmd) {
-	// 1. Selected inline markdown table panning.
-	if _, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable {
-		tableID := m.SelectedItemID
+func (m *OutputBoxCompModel) handleCapturedItemKey(key tea.KeyMsg) (bool, tea.Cmd) {
+	if _, _, isTable := ParseTableSubwidgetID(m.CapturedItemID); isTable {
+		tableID := m.CapturedItemID
 		st := m.ensureInlineTableState(tableID)
 		switch key.String() {
 		case "left", "h":
@@ -777,176 +807,13 @@ func (m *OutputBoxCompModel) handleSelectedWidgetKey(key tea.KeyMsg) (bool, tea.
 			st.ScrollX = 0
 			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 			return true, nil
-		case "esc", "enter":
-			m.PopSelectionOrClear()
+		case "esc":
+			m.ClearCapture()
+			return true, nil
+		case "enter", " ", "pgup", "pgdown", "end":
 			return true, nil
 		}
 		return false, nil
-	}
-
-	// 2. Selected expanded inline bash widget.
-	if item, ok := m.isBashItem(m.SelectedItemID); ok && m.ExpandedItems[m.SelectedItemID] {
-		itemID := m.SelectedItemID
-		st := m.ensureInlineBashState(itemID)
-		var live *BashModalData
-		if m.BashLiveData != nil {
-			if data, exists := m.BashLiveData[item.Tool.CallID]; exists {
-				copyData := data
-				live = &copyData
-			}
-		}
-		data := ParseBashModalDataFromItem(item, live, m.CanTerminateBash)
-		span, hasSpan := m.ItemRows[itemID]
-		ctrlRow := m.TitleRows[itemID] + 1
-		onControlRow := hasSpan && m.FocusedRow == ctrlRow
-		chips := m.bashControlActions(itemID)
-		if len(chips) > 0 {
-			st.FocusedChip = min(max(0, st.FocusedChip), len(chips)-1)
-		}
-
-		if st.ConfirmTerminate && data.State == "running" && data.CanTerminate {
-			switch key.String() {
-			case "left", "h":
-				if len(chips) > 0 {
-					st.FocusedChip = (st.FocusedChip - 1 + len(chips)) % len(chips)
-					m.FocusedRow = ctrlRow
-					m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				}
-				return true, nil
-			case "right", "l":
-				if len(chips) > 0 {
-					st.FocusedChip = (st.FocusedChip + 1) % len(chips)
-					m.FocusedRow = ctrlRow
-					m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				}
-				return true, nil
-			case "enter":
-				if onControlRow && st.FocusedChip >= 0 && st.FocusedChip < len(chips) {
-					return true, m.HandleInlineAction(itemID, chips[st.FocusedChip])
-				}
-				st.ConfirmTerminate = false
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				jobID, callID := data.JobID, data.CallID
-				return true, func() tea.Msg {
-					return BashModalTerminateMsg{JobID: jobID, CallID: callID}
-				}
-			case "y", "Y":
-				st.ConfirmTerminate = false
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				jobID, callID := data.JobID, data.CallID
-				return true, func() tea.Msg {
-					return BashModalTerminateMsg{JobID: jobID, CallID: callID}
-				}
-			case "n", "N", "esc":
-				st.ConfirmTerminate = false
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				return true, nil
-			}
-			return true, nil
-		}
-
-		switch key.String() {
-		case "left", "h":
-			if onControlRow && len(chips) > 0 {
-				st.FocusedChip = (st.FocusedChip - 1 + len(chips)) % len(chips)
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			}
-			return true, nil
-		case "right", "l":
-			if onControlRow && len(chips) > 0 {
-				st.FocusedChip = (st.FocusedChip + 1) % len(chips)
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			}
-			return true, nil
-		case "enter":
-			if onControlRow && st.FocusedChip >= 0 && st.FocusedChip < len(chips) {
-				return true, m.HandleInlineAction(itemID, chips[st.FocusedChip])
-			}
-			return false, nil
-		case "m":
-			st.Filter = BashStreamFilterMixed
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "1", "o":
-			st.Filter = BashStreamFilterStdout
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "2", "e":
-			st.Filter = BashStreamFilterStderr
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "f":
-			st.AutoFollow = !st.AutoFollow
-			if st.AutoFollow {
-				st.ScrollY = max(0, st.TotalOutputLines-st.ViewportRows)
-			}
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "c":
-			st.ScriptExpanded = !st.ScriptExpanded
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "x":
-			if data.State == "running" && data.CanTerminate {
-				st.ConfirmTerminate = true
-				st.FocusedChip = 0
-				m.FocusedRow = ctrlRow
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			}
-			return true, nil
-		case "up", "k":
-			if hasSpan && m.FocusedRow > span.Start {
-				m.FocusedRow--
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				m.ensureRowVisible(m.FocusedRow)
-				return true, nil
-			}
-			st.AutoFollow = false
-			st.ScrollY = max(0, st.ScrollY-1)
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "down", "j":
-			if hasSpan && m.FocusedRow < span.End-1 {
-				m.FocusedRow++
-				m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-				m.ensureRowVisible(m.FocusedRow)
-				return true, nil
-			}
-			maxScroll := max(0, st.TotalOutputLines-st.ViewportRows)
-			st.ScrollY = min(maxScroll, st.ScrollY+1)
-			if st.ScrollY >= maxScroll {
-				st.AutoFollow = true
-			}
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "pgup":
-			st.AutoFollow = false
-			st.ScrollY = max(0, st.ScrollY-max(1, st.ViewportRows/2))
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "pgdown":
-			maxScroll := max(0, st.TotalOutputLines-st.ViewportRows)
-			st.ScrollY = min(maxScroll, st.ScrollY+max(1, st.ViewportRows/2))
-			if st.ScrollY >= maxScroll {
-				st.AutoFollow = true
-			}
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			return true, nil
-		case "esc":
-			m.PopSelectionOrClear()
-			return true, nil
-		case "'":
-			m.ToggleFocusedWidgetExpansion()
-			return true, nil
-		}
-	}
-	// Check if focused row is an [Open Subagent] button on a selected spawn_subagent widget.
-	if m.SelectedItemID != "" && key.Type == tea.KeyEnter {
-		for _, h := range m.HitRegions {
-			if h.Row == m.FocusedRow && h.ItemID == m.SelectedItemID && strings.HasPrefix(h.Action, "open_subagent:") {
-				return true, m.HandleInlineAction(h.ItemID, h.Action)
-			}
-		}
 	}
 	return false, nil
 }
@@ -1035,24 +902,23 @@ func (m *OutputBoxCompModel) HandleInlineAction(itemID, action string) tea.Cmd {
 }
 
 // HoverAtRow focuses the hovered transcript row (when non-gap) in Mouse Mode.
-// When a widget is selected, hover is strictly confined within the selected widget.
+// While a navigation-capturing item is active, mouse hover does not hijack focus.
 func (m *OutputBoxCompModel) HoverAtRow(row int) {
+	if m.CapturedItemID != "" {
+		return
+	}
 	if row < 0 || row >= len(m.RowOwners) {
 		return
 	}
 	if m.RowOwners[row] == "" {
 		return
 	}
-	if start, end, confined := m.selectedWidgetBounds(); confined {
-		if row < start || row >= end {
-			return
-		}
-	}
 	if m.FocusedRow == row && m.Hovered {
 		return
 	}
 	m.Hovered = true
 	m.FocusedRow = row
+	m.clearBashConfirmIfOffRow()
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
@@ -1081,14 +947,13 @@ func (m *OutputBoxCompModel) actionBarAtRow(row int) (string, []MouseHitRegion) 
 }
 
 // IsOnActionBarRow reports whether FocusedRow is currently on a widget action
-// bar row (Bash controls or spawn_subagent Open Session), regardless of whether
-// the widget is selected or simply expanded.
+// bar row (Bash controls or spawn_subagent Open Session).
 func (m *OutputBoxCompModel) IsOnActionBarRow() bool {
 	_, hits := m.actionBarAtRow(m.FocusedRow)
 	return len(hits) > 0
 }
 
-func (m *OutputBoxCompModel) handleUnselectedActionBarKey(key tea.KeyMsg) (bool, tea.Cmd) {
+func (m *OutputBoxCompModel) handleActionBarKey(key tea.KeyMsg) (bool, tea.Cmd) {
 	itemID, hits := m.actionBarAtRow(m.FocusedRow)
 	if len(hits) == 0 || itemID == "" {
 		return false, nil
@@ -1134,114 +999,157 @@ func (m *OutputBoxCompModel) handleUnselectedActionBarKey(key tea.KeyMsg) (bool,
 			if st.ConfirmTerminate {
 				return true, m.HandleInlineAction(itemID, "bash_cancel_stop")
 			}
+		case "esc":
+			if st.ConfirmTerminate {
+				return true, m.HandleInlineAction(itemID, "bash_cancel_stop")
+			}
 		}
 	}
 	return false, nil
 }
 
 // ClickAt handles left-click at transcript coordinates (x, row):
-// - If clicking an interactive control hit region of the currently selected widget: invokes it.
-// - If clicking an interactive action-bar button on an expanded unselected widget: invokes it.
-// - If clicking outside the currently selected widget: deselects without collapsing.
-// - If clicking empty gap space: deselects without collapsing.
-// - If clicking a collapsed widget: expands AND selects it.
-// - If clicking an already-expanded widget: collapses & unselects it.
+//   - While captured: clicking pan controls activates them; clicking outside
+//     releases capture (and focuses the clicked non-gap row without toggling).
+//   - When not captured: clicking an action-bar button activates it; clicking
+//     Line 0 of a collapsible widget/subwidget toggles it; clicking an overflowing
+//     Markdown Table captures it; clicking a plain body line focuses it only.
 func (m *OutputBoxCompModel) ClickAt(x, row int) tea.Cmd {
-	if m.SelectedItemID != "" {
+	if m.CapturedItemID != "" {
 		for _, h := range m.HitRegions {
-			if h.Row == row && h.ItemID == m.SelectedItemID && x >= h.StartX && x < h.EndX {
-				m.FocusedRow = row
+			if h.Row == row && h.ItemID == m.CapturedItemID && x >= h.StartX && x < h.EndX {
 				return m.HandleInlineAction(h.ItemID, h.Action)
 			}
 		}
-		if start, end, confined := m.selectedWidgetBounds(); confined && (row < start || row >= end) {
-			m.ClearSelection()
+		span, hasSpan := m.ItemRows[m.CapturedItemID]
+		if !hasSpan || row < span.Start || row >= span.End {
+			m.ResetCapture()
+			if row >= 0 && row < len(m.RowOwners) && m.RowOwners[row] != "" {
+				m.FocusedRow = row
+				m.clearBashConfirmIfOffRow()
+			}
+			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 			return nil
 		}
-	} else {
-		for _, h := range m.HitRegions {
-			if h.Row == row && isActionBarHit(h) && x >= h.StartX && x < h.EndX {
-				m.FocusedRow = row
-				return m.HandleInlineAction(h.ItemID, h.Action)
-			}
-		}
-	}
-	return m.selectItemAtRow(row)
-}
-
-// SelectedWidgetHints returns the context-sensitive action hints for the
-// currently selected widget (used by Focus Mode's bottom bar).
-func (m *OutputBoxCompModel) SelectedWidgetHints() []ActionHint {
-	if m.SelectedItemID == "" {
 		return nil
 	}
-	if _, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable {
+
+	for _, h := range m.HitRegions {
+		if h.Row == row && isActionBarHit(h) && x >= h.StartX && x < h.EndX {
+			m.FocusedRow = row
+			m.clearBashConfirmIfOffRow()
+			if _, ok := m.isBashItem(h.ItemID); ok {
+				st := m.ensureInlineBashState(h.ItemID)
+				for idx, act := range m.bashControlActions(h.ItemID) {
+					if act == h.Action {
+						st.FocusedChip = idx
+						break
+					}
+				}
+			}
+			return m.HandleInlineAction(h.ItemID, h.Action)
+		}
+	}
+
+	if row < 0 || row >= len(m.RowOwners) || m.RowOwners[row] == "" {
+		return nil
+	}
+	m.FocusedRow = row
+	m.clearBashConfirmIfOffRow()
+	if targetID, ok := m.collapsibleTitleTargetAtRow(row); ok {
+		m.toggleWidgetAtTitleRow(targetID)
+		return nil
+	}
+	if tableID, ok := m.capturableTableAtRow(row); ok {
+		m.CapturedItemID = tableID
+		m.ensureInlineTableState(tableID)
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		m.ensureItemVisible(tableID)
+		return nil
+	}
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	return nil
+}
+
+// CapturedItemHints returns the bottom-bar hints while a navigation-capturing
+// item (currently an overflowing Markdown Table) is captured.
+func (m *OutputBoxCompModel) CapturedItemHints() []ActionHint {
+	if m.CapturedItemID == "" {
+		return nil
+	}
+	if _, _, isTable := ParseTableSubwidgetID(m.CapturedItemID); isTable {
 		return []ActionHint{
 			{Key: "←→", Label: "Pan H", Action: "table_right"},
 			{Key: "↑↓", Label: "Pan V", Action: "table_down"},
-			{Key: "Esc", Label: "Done", Action: "deselect"},
-		}
-	}
-	if item, ok := m.isBashItem(m.SelectedItemID); ok && m.ExpandedItems[m.SelectedItemID] {
-		st := m.ensureInlineBashState(m.SelectedItemID)
-		var live *BashModalData
-		if m.BashLiveData != nil {
-			if data, exists := m.BashLiveData[item.Tool.CallID]; exists {
-				copyData := data
-				live = &copyData
-			}
-		}
-		data := ParseBashModalDataFromItem(item, live, m.CanTerminateBash)
-		if st.ConfirmTerminate && data.State == "running" && data.CanTerminate {
-			return []ActionHint{
-				{Key: "y", Label: "Confirm Stop", Action: "bash_confirm_stop"},
-				{Key: "n", Label: "Cancel", Action: "bash_cancel_stop"},
-			}
-		}
-		hints := []ActionHint{
-			{Key: "m/1/2", Label: "Stream", Action: "bash_filter_mixed"},
-			{Key: "f", Label: "Follow", Action: "bash_toggle_follow"},
-			{Key: "c", Label: "Cmd", Action: "bash_toggle_cmd"},
-			{Key: "↑↓", Label: "Scroll", Action: "bash_scroll_down"},
-		}
-		if data.State == "running" && data.CanTerminate {
-			hints = append(hints, ActionHint{Key: "x", Label: "Stop", Action: "bash_request_stop"})
-		}
-		hints = append(hints, ActionHint{Key: "Esc", Label: "Deselect", Action: "deselect"})
-		return hints
-	}
-	if item, ok := m.findItem(m.SelectedItemID); ok && item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" {
-		if sid, _ := resolveSpawnSubagentInfo(item, m.SubagentInfos); sid != "" {
-			return []ActionHint{
-				{Key: "Enter", Label: "Open Session", Action: "open_subagent:" + sid},
-				{Key: "Esc", Label: "Deselect", Action: "deselect"},
-			}
-		}
-	}
-	if _, _, isSubfield := ParseSubfieldSubwidgetID(m.SelectedItemID); isSubfield {
-		return []ActionHint{
-			{Key: "'", Label: "Collapse", Action: "toggle_expand"},
-			{Key: "Esc", Label: "Back", Action: "deselect"},
+			{Key: "Esc", Label: "Release", Action: "release_capture"},
 		}
 	}
 	return []ActionHint{
-		{Key: "'", Label: "Collapse", Action: "toggle_expand"},
-		{Key: "Esc", Label: "Deselect", Action: "deselect"},
+		{Key: "Esc", Label: "Release", Action: "release_capture"},
 	}
 }
 
-// MoveFocusRow moves line-based focus by delta rows, skipping blank gap rows,
-// and scrolls the viewport to keep the focused line visible.
-// When a widget is selected, movement is strictly confined within that widget.
+// FocusedLineHints returns context-sensitive action hints for FocusedRow when
+// not inside a captured item.
+func (m *OutputBoxCompModel) FocusedLineHints() []ActionHint {
+	if m.CapturedItemID != "" {
+		return m.CapturedItemHints()
+	}
+	if itemID, hits := m.actionBarAtRow(m.FocusedRow); len(hits) > 0 && itemID != "" {
+		if strings.HasPrefix(hits[0].Action, "open_subagent:") {
+			return []ActionHint{
+				{Key: "Enter", Label: "Open Session", Action: hits[0].Action},
+				{Key: "'", Label: "Collapse", Action: "toggle_expand"},
+			}
+		}
+		if _, ok := m.isBashItem(itemID); ok {
+			if st, exists := m.InlineBash[itemID]; exists && st != nil && st.ConfirmTerminate {
+				return []ActionHint{
+					{Key: "y/Enter", Label: "Confirm Stop", Action: "bash_confirm_stop"},
+					{Key: "n/Esc", Label: "Cancel", Action: "bash_cancel_stop"},
+				}
+			}
+			return []ActionHint{
+				{Key: "←→", Label: "Select", Action: ""},
+				{Key: "Enter", Label: "Activate", Action: "activate_line"},
+				{Key: "'", Label: "Collapse", Action: "toggle_expand"},
+			}
+		}
+	}
+	if _, ok := m.capturableTableAtRow(m.FocusedRow); ok {
+		return []ActionHint{
+			{Key: "Enter", Label: "Pan Table", Action: "activate_line"},
+			{Key: "'", Label: "Collapse", Action: "toggle_expand"},
+		}
+	}
+	if targetID, ok := m.collapsibleTitleTargetAtRow(m.FocusedRow); ok {
+		label := "Collapse"
+		if m.isWidgetCollapsed(targetID) {
+			label = "Expand"
+		}
+		return []ActionHint{
+			{Key: "Enter", Label: label, Action: "activate_line"},
+		}
+	}
+	owner := m.FocusedItemID()
+	if parentID, _, isTable := ParseTableSubwidgetID(owner); isTable {
+		owner = parentID
+	}
+	if owner != "" && m.isWidgetCollapsible(owner) && !m.isWidgetCollapsed(owner) {
+		return []ActionHint{
+			{Key: "'", Label: "Collapse", Action: "toggle_expand"},
+		}
+	}
+	return nil
+}
+
+// MoveFocusRow moves line-based focus freely by delta rows, skipping blank gap
+// rows, and scrolls the viewport to keep the focused line visible.
 func (m *OutputBoxCompModel) MoveFocusRow(delta int) {
-	if len(m.RowOwners) == 0 || delta == 0 {
+	if m.CapturedItemID != "" || len(m.RowOwners) == 0 || delta == 0 {
 		return
 	}
 	minRow, maxRow := 0, len(m.RowOwners)-1
-	if start, end, confined := m.selectedWidgetBounds(); confined {
-		minRow = max(0, start)
-		maxRow = min(len(m.RowOwners)-1, end-1)
-	}
 	step := 1
 	count := delta
 	if delta < 0 {
@@ -1269,6 +1177,7 @@ func (m *OutputBoxCompModel) MoveFocusRow(delta int) {
 			return
 		}
 		m.FocusedRow = row
+		m.clearBashConfirmIfOffRow()
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		m.ensureRowVisible(row)
 		return
@@ -1287,6 +1196,7 @@ func (m *OutputBoxCompModel) MoveFocusRow(delta int) {
 	}
 	if next != m.FocusedRow {
 		m.FocusedRow = next
+		m.clearBashConfirmIfOffRow()
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		m.ensureRowVisible(next)
 	}
@@ -1345,12 +1255,9 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 			}
 			m.ExpandedItems[block.Group.ID] = expand
 			if !expand {
-				// If a child (or its subfield) inside this group was selected, clear selection.
 				for _, child := range block.Group.Items {
-					if m.SelectedItemID == string(child.ID) {
-						m.ResetSelection()
-					} else if parentID, _, isSub := ParseSubfieldSubwidgetID(m.SelectedItemID); isSub && parentID == string(child.ID) {
-						m.ResetSelection()
+					if st, ok := m.InlineBash[string(child.ID)]; ok && st != nil {
+						st.ConfirmTerminate = false
 					}
 				}
 			}
@@ -1368,8 +1275,8 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 			}
 			m.ExpandedItems[id] = expand
 			if !expand {
-				if parentID, _, isSub := ParseSubfieldSubwidgetID(m.SelectedItemID); isSub && parentID == id {
-					m.ResetSelection()
+				if st, ok := m.InlineBash[id]; ok && st != nil {
+					st.ConfirmTerminate = false
 				}
 			}
 			return true
@@ -1384,8 +1291,8 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 				m.CollapsedItems[id] = wantCollapsed
 			}
 			if wantCollapsed {
-				if parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable && parentID == id {
-					m.ResetSelection()
+				if parentID, _, isTable := ParseTableSubwidgetID(m.CapturedItemID); isTable && parentID == id {
+					m.ResetCapture()
 				}
 			}
 			return true
@@ -1398,11 +1305,8 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 				delete(m.CollapsedItems, id)
 			} else {
 				m.CollapsedItems[id] = true
-				if parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable && parentID == id {
-					m.ResetSelection()
-				}
-				if parentID, _, isSub := ParseSubfieldSubwidgetID(m.SelectedItemID); isSub && parentID == id {
-					m.ResetSelection()
+				if parentID, _, isTable := ParseTableSubwidgetID(m.CapturedItemID); isTable && parentID == id {
+					m.ResetCapture()
 				}
 			}
 			return true
@@ -1411,29 +1315,56 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 	return false
 }
 
-// ToggleFocusedWidgetExpansion toggles inline expansion of the widget owning FocusedRow
-// without changing focus (snapping FocusedRow to the widget's title row if collapsed).
-func (m *OutputBoxCompModel) ToggleFocusedWidgetExpansion() {
-	targetID := m.FocusedItemID()
-	if targetID == "" {
-		targetID = m.SelectedItemID
+func (m *OutputBoxCompModel) toggleWidgetAtTitleRow(targetID string) {
+	wantExpand := m.isWidgetCollapsed(targetID)
+	if !m.setWidgetExpanded(targetID, wantExpand) {
+		return
 	}
+	if wantExpand {
+		if _, isBash := m.isBashItem(targetID); isBash {
+			m.ensureInlineBashState(targetID)
+		}
+	}
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+	if titleRow, ok := m.TitleRows[targetID]; ok {
+		m.FocusedRow = titleRow
+		m.clearBashConfirmIfOffRow()
+		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+		m.ensureRowVisible(titleRow)
+	}
+}
+
+// ToggleFocusedWidgetExpansion implements the ' key:
+// - On Line 0 of a collapsible widget/subwidget: toggles expand/collapse.
+// - On a non-first body line of an expanded widget/subwidget: collapses the
+//   innermost enclosing expanded widget/subwidget and focuses its title row.
+func (m *OutputBoxCompModel) ToggleFocusedWidgetExpansion() {
+	if m.CapturedItemID != "" {
+		return
+	}
+	targetID := m.FocusedItemID()
 	if targetID == "" {
 		return
 	}
 	if parentID, _, isTable := ParseTableSubwidgetID(targetID); isTable {
 		targetID = parentID
 	}
+	if !m.isWidgetCollapsible(targetID) {
+		return
+	}
 	wantExpand := m.isWidgetCollapsed(targetID)
 	if !m.setWidgetExpanded(targetID, wantExpand) {
 		return
 	}
-	if !wantExpand && m.SelectedItemID == targetID {
-		m.popSelectionNoRefresh()
+	if wantExpand {
+		if _, isBash := m.isBashItem(targetID); isBash {
+			m.ensureInlineBashState(targetID)
+		}
 	}
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	if titleRow, ok := m.TitleRows[targetID]; ok && (!wantExpand || m.FocusedItemID() != targetID) {
 		m.FocusedRow = titleRow
+		m.clearBashConfirmIfOffRow()
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}
 	if m.FocusedRow >= 0 {
@@ -1441,146 +1372,41 @@ func (m *OutputBoxCompModel) ToggleFocusedWidgetExpansion() {
 	}
 }
 
-// ActivateFocusedWidget implements Enter semantics:
-// - On a collapsed widget: expands AND selects it.
-// - On an already expanded widget: collapses & unselects it (unless selected with
-//   a widget-specific Enter meaning).
-// - On a non-collapsible subwidget (e.g., markdown table): toggles selection.
-func (m *OutputBoxCompModel) ActivateFocusedWidget() tea.Cmd {
-	targetID := m.FocusedItemID()
-	if targetID == "" {
-		targetID = m.SelectedItemID
-	}
-	if targetID == "" {
+// ActivateFocusedLine implements line-first Enter semantics:
+//  1. Line 0 of a collapsible widget/subwidget: toggle expand/collapse.
+//  2. Action bar row: activate the currently highlighted button.
+//  3. Capturable (overflowing) Markdown Table row: enter capture mode.
+//  4. Plain body line or non-collapsible 1-line widget: no-op.
+func (m *OutputBoxCompModel) ActivateFocusedLine() tea.Cmd {
+	if m.CapturedItemID != "" {
 		return nil
 	}
-	if _, _, isTable := ParseTableSubwidgetID(targetID); isTable {
-		if m.SelectedItemID == targetID {
-			m.PopSelectionOrClear()
-		} else {
-			if m.SelectedItemID != "" && m.SelectedItemID != targetID {
-				m.SelectionStack = append(m.SelectionStack, m.SelectedItemID)
+	if targetID, ok := m.collapsibleTitleTargetAtRow(m.FocusedRow); ok {
+		m.toggleWidgetAtTitleRow(targetID)
+		return nil
+	}
+	if itemID, hits := m.actionBarAtRow(m.FocusedRow); len(hits) > 0 && itemID != "" {
+		if strings.HasPrefix(hits[0].Action, "open_subagent:") {
+			return m.HandleInlineAction(hits[0].ItemID, hits[0].Action)
+		}
+		if _, ok := m.isBashItem(itemID); ok {
+			st := m.ensureInlineBashState(itemID)
+			chips := m.bashControlActions(itemID)
+			if len(chips) > 0 {
+				st.FocusedChip = min(max(0, st.FocusedChip), len(chips)-1)
+				return m.HandleInlineAction(itemID, chips[st.FocusedChip])
 			}
-			m.SelectedItemID = targetID
-			m.ensureInlineTableState(targetID)
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		}
 		return nil
 	}
-	if m.isWidgetCollapsed(targetID) {
-		if m.SelectedItemID != "" && m.SelectedItemID != targetID {
-			m.SelectionStack = append(m.SelectionStack, m.SelectedItemID)
-		}
-		m.setWidgetExpanded(targetID, true)
-		if _, isBash := m.isBashItem(targetID); isBash {
-			m.ensureInlineBashState(targetID)
-		}
-		m.SelectedItemID = targetID
+	if tableID, ok := m.capturableTableAtRow(m.FocusedRow); ok {
+		m.CapturedItemID = tableID
+		m.ensureInlineTableState(tableID)
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		if titleRow, ok := m.TitleRows[targetID]; ok && (m.FocusedRow < 0 || m.FocusedItemID() != targetID) {
-			m.FocusedRow = titleRow
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		}
-		m.ensureSelectedItemVisible()
+		m.ensureItemVisible(tableID)
 		return nil
-	}
-	// Already expanded: collapse & unselect (or pop back to outer selected widget).
-	if m.setWidgetExpanded(targetID, false) {
-		if m.SelectedItemID == targetID {
-			m.popSelectionNoRefresh()
-		}
-		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		if titleRow, ok := m.TitleRows[targetID]; ok {
-			m.FocusedRow = titleRow
-			m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-			m.ensureRowVisible(titleRow)
-		}
-		return nil
-	}
-	if m.SelectedItemID == targetID {
-		m.popSelectionNoRefresh()
-		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}
 	return nil
-}
-
-// SelectItemAtRow selects the narrowest interactive widget covering row, or
-// activates it if it is already selected.
-func (m *OutputBoxCompModel) SelectItemAtRow(row int) tea.Cmd {
-	return m.selectItemAtRow(row)
-}
-
-// MoveSelection moves widget selection forward (+1) or backward (-1).
-func (m *OutputBoxCompModel) MoveSelection(direction int) {
-	m.moveSelection(direction)
-}
-
-// ToggleSelectedItem activates or toggles the currently selected widget.
-func (m *OutputBoxCompModel) ToggleSelectedItem() tea.Cmd {
-	return m.toggleSelectedItem()
-}
-
-func (m *OutputBoxCompModel) selectItemAtRow(row int) tea.Cmd {
-	if row < 0 || row >= len(m.RowOwners) {
-		if m.ClearSelection() {
-			return nil
-		}
-		return nil
-	}
-	owner := m.RowOwners[row]
-	if owner == "" {
-		m.ClearSelection()
-		return nil
-	}
-	m.FocusedRow = row
-	return m.ActivateFocusedWidget()
-}
-
-func (m *OutputBoxCompModel) moveSelection(direction int) {
-	selectable := m.selectableItemIDs()
-	if len(selectable) == 0 {
-		m.ResetSelection()
-		return
-	}
-	currentID := m.SelectedItemID
-	if currentID == "" {
-		currentID = m.FocusedItemID()
-	}
-	index := -1
-	for candidateIndex, itemID := range selectable {
-		if itemID == currentID {
-			index = candidateIndex
-			break
-		}
-	}
-	if index < 0 {
-		if direction > 0 {
-			index = 0
-		} else {
-			index = len(selectable) - 1
-		}
-	} else {
-		index = min(max(0, index+direction), len(selectable)-1)
-	}
-	nextID := selectable[index]
-	if m.SelectedItemID != nextID || (m.TitleRows[nextID] != m.FocusedRow) {
-		m.SelectedItemID = nextID
-		if row, ok := m.TitleRows[nextID]; ok {
-			m.FocusedRow = row
-		}
-		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
-		m.ensureSelectedItemVisible()
-	}
-}
-
-func (m *OutputBoxCompModel) toggleSelectedItem() tea.Cmd {
-	if m.SelectedItemID == "" {
-		return nil
-	}
-	if row, ok := m.TitleRows[m.SelectedItemID]; ok && m.FocusedItemID() != m.SelectedItemID {
-		m.FocusedRow = row
-	}
-	return m.ActivateFocusedWidget()
 }
 
 func (m *OutputBoxCompModel) ensureRowVisible(row int) {
@@ -1597,8 +1423,8 @@ func (m *OutputBoxCompModel) ensureRowVisible(row int) {
 	}
 }
 
-func (m *OutputBoxCompModel) ensureSelectedItemVisible() {
-	span, exists := m.ItemRows[m.SelectedItemID]
+func (m *OutputBoxCompModel) ensureItemVisible(itemID string) {
+	span, exists := m.ItemRows[itemID]
 	if !exists {
 		return
 	}

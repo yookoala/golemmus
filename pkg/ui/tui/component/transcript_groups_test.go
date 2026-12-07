@@ -173,7 +173,7 @@ func TestRenderTranscriptWithToolGroupsCollapseExpandCacheAndFailure(t *testing.
 	}
 
 	// Expanding group:r1 exposes children in ItemRows, and focusing child r1 renders ▌ on its focused row.
-	renderedExp, err := renderTranscriptWithOptions(snapshot, 80, "r1", map[string]bool{"group:r1": true, "r1": true}, nil, &cache, transcriptRenderOptions{
+	renderedExp, err := renderTranscriptWithOptions(snapshot, 80, "", map[string]bool{"group:r1": true, "r1": true}, nil, &cache, transcriptRenderOptions{
 		runner:     "⠙",
 		groupTools: true,
 		focusedRow: 2,
@@ -186,8 +186,8 @@ func TestRenderTranscriptWithToolGroupsCollapseExpandCacheAndFailure(t *testing.
 	if !strings.Contains(expVisible, "▎ ● Explored 2 files (a.go, b.go)") {
 		t.Fatalf("missing expanded header on group:r1: %q", expVisible)
 	}
-	if !strings.Contains(expVisible, `█   ● Read file "a.go"`) || !strings.Contains(expVisible, "▌   Arguments:") || !strings.Contains(expVisible, "package a") {
-		t.Fatalf("expanded child r1 missing selected focus edge or details:\n%s", expVisible)
+	if !strings.Contains(expVisible, `▌   ● Read file "a.go"`) || !strings.Contains(expVisible, "▎   Arguments:") || !strings.Contains(expVisible, "package a") {
+		t.Fatalf("expanded child r1 missing focused edge or details:\n%s", expVisible)
 	}
 	if _, ok := renderedExp.ItemRows["r1"]; !ok {
 		t.Fatalf("expected child r1 in ItemRows when group expanded: %+v", renderedExp.ItemRows)

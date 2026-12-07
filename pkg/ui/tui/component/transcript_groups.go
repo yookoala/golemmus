@@ -338,7 +338,7 @@ func toolGroupSummaryWithBash(group toolGroupBlock, runner string, expanded bool
 	}
 }
 
-func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, expanded bool, expandedItems map[string]bool, runner string, opts transcriptRenderOptions) string {
+func toolGroupCacheKey(group toolGroupBlock, width int, expanded bool, expandedItems map[string]bool, runner string, opts transcriptRenderOptions) string {
 	bashStates := opts.bashStates
 	state := toolGroupStateWithBash(group.Items, bashStates)
 	var b strings.Builder
@@ -348,10 +348,6 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatBool(expanded))
 	b.WriteByte('|')
-	if selectedItemID == group.ID {
-		b.WriteString("sel:group")
-	}
-	b.WriteByte('|')
 	if state == transcript.StateRunning {
 		b.WriteString(runner)
 	}
@@ -360,9 +356,6 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 		b.WriteString(string(item.ID))
 		b.WriteByte('|')
 		b.WriteString(string(item.State))
-		if selectedItemID == string(item.ID) {
-			b.WriteString("|sel")
-		}
 		childExpanded := expanded && expandedItems != nil && expandedItems[string(item.ID)]
 		if childExpanded {
 			b.WriteString("|exp")
@@ -427,10 +420,10 @@ func toolGroupCacheKey(group toolGroupBlock, width int, selectedItemID string, e
 	return b.String()
 }
 
-func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID string, expandedItems map[string]bool, cache *transcriptRenderCache, runner string, opts transcriptRenderOptions) transcriptGroupRenderCacheEntry {
+func renderToolGroupCached(group toolGroupBlock, width int, expandedItems map[string]bool, cache *transcriptRenderCache, runner string, opts transcriptRenderOptions) transcriptGroupRenderCacheEntry {
 	bashStates := opts.bashStates
 	expanded := toolGroupIsExpandedWithBash(group, expandedItems, bashStates)
-	key := toolGroupCacheKey(group, width, selectedItemID, expanded, expandedItems, runner, opts)
+	key := toolGroupCacheKey(group, width, expanded, expandedItems, runner, opts)
 	if cache != nil && cache.groups != nil {
 		if entry, ok := cache.groups[group.ID]; ok && entry.key == key {
 			return entry
@@ -492,9 +485,9 @@ func renderToolGroupCached(group toolGroupBlock, width int, selectedItemID strin
 				if opts.inlineBash != nil {
 					st = opts.inlineBash[childID]
 				}
-				childLines, childHits, childBar = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth, selectedItemID == childID)
+				childLines, childHits, childBar = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth)
 			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
-				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth, selectedItemID == childID)
+				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth)
 			} else {
 				wrappedChild := sealANSILines(ansi.Wrap(childText, childWrapWidth, " "))
 				childLines = strings.Split(wrappedChild, "\n")
