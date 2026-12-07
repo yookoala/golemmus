@@ -37,7 +37,7 @@ func TestInlinePickersRenderInlineAndRespectHeightCap(t *testing.T) {
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m = updated.(BasicStateModel)
 
-	maxCap := inlinePickerMaxHeight(24)
+	maxCap := m.inlinePickerMaxHeight(24)
 	if maxCap != 12 {
 		t.Fatalf("inlinePickerMaxHeight(24) = %d, want 12", maxCap)
 	}
@@ -298,5 +298,93 @@ func TestBackgroundCompletionNoticesDeduplicateAndJumpBackInFocusMode(t *testing
 	fs = updated.(FullScreenOutputStateModel)
 	if fs.OutputBox.FocusedItemID() != string(subNotices[0].TargetItemID) {
 		t.Fatalf("Enter on subagent notice focused %q, want %q", fs.OutputBox.FocusedItemID(), subNotices[0].TargetItemID)
+	}
+}
+
+func TestSelectionRequestDismissesAltScreenOverlaysAndInlinePickers(t *testing.T) {
+	m := NewBasicStateModel()
+	m.Agent = &browserFlowTestClient{}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// Open SessionBrowser (alt-screen overlay) and also verify ctrl+g is blocked during RewindPicker.
+	m, _ = m.openSessionBrowser()
+	if !m.SessionBrowserVisible || !m.InAltScreenOverlay {
+		t.Fatalf("expected SessionBrowser open in alt-screen, got visible=%t alt=%t", m.SessionBrowserVisible, m.InAltScreenOverlay)
+	}
+
+	// Incoming SelectionRequest must dismiss SessionBrowser, exit alt-screen, and open ModelSelector inline.
+	updated, cmd := m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSelection,
+		Selection: &agent.SelectionRequest{
+			CommandID:   "sel-1",
+			Name:        "models",
+			Title:       "Select model",
+			Cancellable: true,
+			Options:     []agent.SelectionOption{{ID: "m1", Label: "gpt-5"}},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	if m.SessionBrowserVisible || m.InAltScreenOverlay || !m.ModelSelectorVisible || m.Focus != FocusModelSelector {
+		t.Fatalf("SelectionRequest did not cleanly dismiss alt-screen overlay: browser=%t alt=%t selector=%t focus=%v",
+			m.SessionBrowserVisible, m.InAltScreenOverlay, m.ModelSelectorVisible, m.Focus)
+	}
+	if cmd == nil {
+		t.Fatal("expected tea.ExitAltScreen command when SelectionRequest dismissed alt-screen overlay")
+	}
+
+	// ctrl+g must be ignored while RewindPicker is open, and must close BackgroundDrawer when opening SessionBrowser.
+	m.ModelSelectorVisible = false
+	m.RewindPickerVisible = true
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+	m = updated.(BasicStateModel)
+	if m.SessionBrowserVisible {
+		t.Fatal("ctrl+g should not open SessionBrowser while RewindPicker is open")
+	}
+	m.RewindPickerVisible = false
+	m.BackgroundDrawerOpen = true
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlG})
+	m = updated.(BasicStateModel)
+	if !m.SessionBrowserVisible || m.BackgroundDrawerOpen {
+		t.Fatalf("ctrl+g did not close BackgroundDrawer when opening SessionBrowser: browser=%t drawer=%t", m.SessionBrowserVisible, m.BackgroundDrawerOpen)
+	}
+}
+
+func TestInlinePickersNeverOverflowShortTerminalsWithActiveStatusBar(t *testing.T) {
+	for _, height := range []int{4, 5, 6, 7, 8} {
+		for _, active := range []bool{false, true} {
+			m := NewBasicStateModel()
+			m.Receiving = active
+			m.statusActive = active
+			m.StatusText = "Streaming"
+			updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+			m = updated.(BasicStateModel)
+
+			// 1. SettingsPalette
+			m, _ = m.openSettingsPalette()
+			if lines := len(strings.Split(m.View(), "\n")); lines > height {
+				t.Fatalf("height=%d active=%t SettingsPalette overflowed: %d > %d", height, active, lines, height)
+			}
+			m, _ = m.closeSettingsPalette()
+
+			// 2. ModelSelector
+			m.openModelSelector(&agent.SelectionRequest{
+				CommandID: "c1", Name: "models", Title: "Select model", Cancellable: true,
+				Options: []agent.SelectionOption{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}, {ID: "c", Label: "C"}},
+			})
+			if lines := len(strings.Split(m.View(), "\n")); lines > height {
+				t.Fatalf("height=%d active=%t ModelSelector overflowed: %d > %d", height, active, lines, height)
+			}
+			m.ModelSelectorVisible = false
+			m.Focus = FocusInputBox
+			m.resize(m.ViewWidth, m.ViewHeight)
+
+			// 3. BackgroundDrawer
+			m.Subagents = []*SubagentTabState{{ID: "s1", Name: "worker", Status: agent.SubagentStatusRunning, Background: true}}
+			m.openBackgroundDrawer()
+			if lines := len(strings.Split(m.View(), "\n")); lines > height {
+				t.Fatalf("height=%d active=%t BackgroundDrawer overflowed: %d > %d (barH=%d)", height, active, lines, height, m.backgroundBarHeight())
+			}
+		}
 	}
 }

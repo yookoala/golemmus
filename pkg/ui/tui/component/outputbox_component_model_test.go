@@ -1279,6 +1279,11 @@ func TestRenderFrozenBackgroundStartedIconVsLiveSpinner(t *testing.T) {
 	if strings.Contains(liveView, "◌") || !strings.Contains(liveView, "[bg running]") {
 		t.Fatalf("Focus Mode should render live spinner (not ◌) for running background subagent: %q", liveView)
 	}
+	// Advancing spinner tick must invalidate render cache and animate the running background subagent icon.
+	model.AdvanceToolSpinner()
+	if ansi.Strip(model.Content) == liveView {
+		t.Fatalf("AdvanceToolSpinner did not animate running background spawn_subagent widget: %q", liveView)
+	}
 
 	// Mark subagent succeeded -> solid dot, no [bg running].
 	subInfos["sub-bg-1"] = SubagentWidgetInfo{SubagentID: "sub-bg-1", Status: "succeeded", Background: true}

@@ -340,6 +340,9 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 				if info != nil {
 					copyInfo := *info
 					subagentInfo = &copyInfo
+					if !opts.frozen && (info.Status == "running" || info.Status == "waiting_for_subagent") {
+						key.runner = runner
+					}
 				}
 			}
 			if expanded {

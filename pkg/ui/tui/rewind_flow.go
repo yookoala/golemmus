@@ -230,6 +230,7 @@ func (m *BasicStateModel) handleViewerTranscriptResynced(msg viewerTranscriptRes
 	m.Conversation = conv
 	m.Subagents = nil
 	m.ActiveTabID = ""
+	m.resetBackgroundNotices()
 	m.Receiving = false
 	m.CancelRequested = false
 	if m.tailPaging != nil {

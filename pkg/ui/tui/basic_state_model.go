@@ -297,10 +297,21 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, m.ViewHeight)
 }
 
-func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) {
+func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) tea.Cmd {
 	if selection == nil {
-		return
+		return nil
 	}
+	// Dismiss any open inline pickers and alt-screen heavy overlays so the
+	// incoming SelectionRequest renders cleanly inline on the main view.
+	m.SettingsPaletteVisible = false
+	m.BackgroundDrawerOpen = false
+	m.SessionBrowserVisible = false
+	m.ExecutorsPopupVisible = false
+	m.RewindPickerVisible = false
+	m.executorFlow = nil
+	m.sessionSandbox = nil
+	exitAltCmd := m.exitAltScreenOverlayCmd()
+
 	options := append([]agent.SelectionOption(nil), selection.Options...)
 	if selection.Name == agent.CommandModel {
 		sort.SliceStable(options, func(i, j int) bool {
@@ -325,6 +336,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) {
 	m.ModelSelectorVisible = true
 	m.Focus = FocusModelSelector
 	m.resize(m.ViewWidth, m.ViewHeight)
+	return exitAltCmd
 }
 
 func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
@@ -803,7 +815,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 		}
 		if sessionUpdate.Selection != nil {
-			m.openModelSelector(sessionUpdate.Selection)
+			if exitAltCmd := m.openModelSelector(sessionUpdate.Selection); exitAltCmd != nil {
+				sessionUpdate.Command = tea.Batch(sessionUpdate.Command, exitAltCmd)
+			}
 		}
 		switch msg := msg.(type) {
 		case agentEventMsg:
@@ -838,9 +852,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
 			}
-			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible {
+			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible {
 				return m, nil
 			}
+			m.BackgroundDrawerOpen = false
 			return m.openSessionBrowser()
 		}
 		if m.SessionBrowserVisible {
@@ -1438,18 +1453,25 @@ func (m *BasicStateModel) exitAltScreenOverlayCmd() tea.Cmd {
 	return tea.ExitAltScreen
 }
 
-func inlinePickerMaxHeight(viewHeight int) int {
+func (m BasicStateModel) inlinePickerMaxHeight(viewHeight int) int {
 	if viewHeight <= 0 {
 		return 0
 	}
-	return min(12, max(4, viewHeight/2), max(1, viewHeight-2))
+	// Reserve fixed chrome (active status bar + footer bar + at least 1 row for InputBox)
+	// so inline pickers never cause BasicStateModel.View() to exceed ViewHeight.
+	fixedChrome := m.activeStatusBarHeight() + m.footerBarHeight() + 1
+	remaining := viewHeight - fixedChrome
+	if remaining <= 0 {
+		return 0
+	}
+	return min(12, max(4, viewHeight/2), remaining)
 }
 
 func (m BasicStateModel) inlineModelSelectorHeight(viewHeight int) int {
 	if !m.ModelSelectorVisible {
 		return 0
 	}
-	maxH := inlinePickerMaxHeight(viewHeight)
+	maxH := m.inlinePickerMaxHeight(viewHeight)
 	if maxH <= 0 {
 		return 0
 	}
@@ -1464,7 +1486,7 @@ func (m BasicStateModel) inlineSettingsPaletteHeight(viewHeight int) int {
 	if !m.SettingsPaletteVisible || len(m.SettingsPalette.Items) == 0 {
 		return 0
 	}
-	maxH := inlinePickerMaxHeight(viewHeight)
+	maxH := m.inlinePickerMaxHeight(viewHeight)
 	if maxH <= 0 {
 		return 0
 	}
@@ -1476,7 +1498,7 @@ func (m *BasicStateModel) resize(width, height int) {
 		return
 	}
 
-	maxPickerH := inlinePickerMaxHeight(height)
+	maxPickerH := m.inlinePickerMaxHeight(height)
 	m.ModelSelector.SetSize(max(1, width), max(1, maxPickerH))
 	if m.ModelSelector.Height > maxPickerH && maxPickerH > 0 {
 		m.ModelSelector.Height = maxPickerH
@@ -1735,8 +1757,18 @@ func (m BasicStateModel) View() string {
 
 	parts := make([]string, 0, 8)
 	if outputHeight > 0 {
-		parts = append(parts, m.OutputBox.View())
-		if basicOutputMargin(outputHeight) == 1 {
+		outView := m.OutputBox.View()
+		margin := basicOutputMargin(outputHeight)
+		maxOutRows := outputHeight - margin
+		if maxOutRows > 0 {
+			outRows := strings.Split(outView, "\n")
+			if len(outRows) > maxOutRows {
+				outRows = outRows[len(outRows)-maxOutRows:]
+				outView = strings.Join(outRows, "\n")
+			}
+			parts = append(parts, outView)
+		}
+		if margin == 1 {
 			parts = append(parts, " ")
 		}
 	}

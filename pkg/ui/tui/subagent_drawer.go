@@ -237,7 +237,8 @@ func (m BasicStateModel) backgroundBarHeight() int {
 	items := m.backgroundDrawerItems()
 	bodyRows := max(1, min(len(items), maxBackgroundDrawerRows))
 	total := 1 + bodyRows + 1
-	if maxH := inlinePickerMaxHeight(m.ViewHeight); maxH > 0 {
+	if m.ViewHeight > 0 {
+		maxH := m.inlinePickerMaxHeight(m.ViewHeight)
 		total = min(total, maxH)
 	}
 	return total
@@ -245,8 +246,10 @@ func (m BasicStateModel) backgroundBarHeight() int {
 
 func (m BasicStateModel) backgroundDrawerVisibleRows() int {
 	maxRows := maxBackgroundDrawerRows
-	if maxH := inlinePickerMaxHeight(m.ViewHeight); maxH > 0 {
-		maxRows = min(maxRows, max(1, maxH-2))
+	if m.ViewHeight > 0 {
+		if maxH := m.inlinePickerMaxHeight(m.ViewHeight); maxH > 0 {
+			maxRows = min(maxRows, max(1, maxH-2))
+		}
 	}
 	return maxRows
 }
@@ -362,6 +365,15 @@ func (m BasicStateModel) backgroundDrawerView(width int) string {
 	hint := strings.Join(hintParts, " · ")
 	hintInnerWidth := max(1, width-bgDrawerHintStyle.GetHorizontalFrameSize())
 	rows = append(rows, bgDrawerHintStyle.Render(ansi.Truncate(hint, hintInnerWidth, "…")))
+	if m.BackgroundDrawerOpen {
+		maxRows := m.backgroundBarHeight()
+		if maxRows <= 0 {
+			return ""
+		}
+		if len(rows) > maxRows {
+			rows = rows[:maxRows]
+		}
+	}
 	return strings.Join(rows, "\n")
 }
 
