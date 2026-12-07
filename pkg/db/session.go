@@ -317,6 +317,9 @@ func (db *DB) DeleteConversationSession(id, directory string) error {
 		if result.RowsAffected == 0 {
 			return ErrSessionNotFound
 		}
+		if err := tx.Where("session_id = ?", sessions[0].ID).Delete(&SubagentSession{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("local_session_key = ?", sessions[0].ID).Delete(&ExecutorSessionCredential{}).Error; err != nil {
 			return err
 		}

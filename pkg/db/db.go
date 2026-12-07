@@ -56,6 +56,7 @@ func InitDB(dbPath string) (*DB, error) {
 		&UserChoice{},
 		&PromptHistory{},
 		&ConversationSession{},
+		&SubagentSession{},
 		&TUISetting{},
 		&RemoteExecutorProfile{},
 		&ExecutorSessionCredential{},
