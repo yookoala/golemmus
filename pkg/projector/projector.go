@@ -149,6 +149,7 @@ func (p *Projector) EnsureSubagentSetup(setup *agent.SubagentSetup) {
 		return
 	}
 	info := transcript.SubagentSetupInfo{
+		SessionID:          setup.SessionID,
 		ProfileName:        setup.ProfileName,
 		ProfileDescription: setup.ProfileDescription,
 		TaskDescription:    setup.TaskDescription,

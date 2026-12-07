@@ -60,6 +60,7 @@ type SubagentHealth struct {
 // SubagentSetup captures the initial configuration and prompt used to spawn a
 // child agent.
 type SubagentSetup struct {
+	SessionID          string   `json:"session_id,omitempty"`
 	ProfileName        string   `json:"profile_name,omitempty"`
 	ProfileDescription string   `json:"profile_description,omitempty"`
 	TaskDescription    string   `json:"task_description,omitempty"`
@@ -432,6 +433,7 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	}
 	permissions := formatSubagentPermissions(profilePermissions, params.Permissions)
 	setup := &SubagentSetup{
+		SessionID:          id,
 		ProfileName:        profileName,
 		ProfileDescription: profileDescription,
 		TaskDescription:    strings.TrimSpace(params.Description),

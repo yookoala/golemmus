@@ -497,9 +497,13 @@ func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateMode
 		tab.Status = agent.SubagentStatus(summary.State)
 		tab.Background = summary.Background
 		if summary.Setup != nil {
-			tab.Setup = summary.Setup
+			setupCopy := *summary.Setup
+			if setupCopy.SessionID == "" {
+				setupCopy.SessionID = summary.ID
+			}
+			tab.Setup = &setupCopy
 			if tab.Conversation != nil {
-				tab.Conversation.EnsureSubagentSetup(summary.Setup)
+				tab.Conversation.EnsureSubagentSetup(&setupCopy)
 			}
 		}
 		tab.Receiving = tab.Status == agent.SubagentStatusRunning || tab.Status == agent.SubagentStatusWaitingForSubagent

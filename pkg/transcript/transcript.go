@@ -54,6 +54,7 @@ type Item struct {
 }
 
 type SubagentSetupInfo struct {
+	SessionID          string   `json:"session_id,omitempty"`
 	ProfileName        string   `json:"profile_name,omitempty"`
 	ProfileDescription string   `json:"profile_description,omitempty"`
 	TaskDescription    string   `json:"task_description,omitempty"`
@@ -316,7 +317,7 @@ func (t *Transcript) startTextRunLocked(itemID ItemID, turnID TurnID, generation
 		return err
 	}
 	item := Item{ID: itemID, TurnID: turnID, GenerationID: generationID, Kind: kind, State: StateStreaming}
-	if kind == KindReasoning {
+	if kind == KindReasoning || kind == KindAssistantText {
 		started := at
 		item.StartedAt = &started
 	}
@@ -590,7 +591,7 @@ func (t *Transcript) finishGenerationLocked(turnID TurnID, generationID Generati
 			if item.State == StateStreaming {
 				item.State = outcome
 			}
-			if item.Kind == KindReasoning && item.FinishedAt == nil {
+			if (item.Kind == KindReasoning || item.Kind == KindAssistantText) && item.FinishedAt == nil {
 				finished := now
 				item.FinishedAt = &finished
 			}
@@ -633,7 +634,7 @@ func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 				item.State = StateIncomplete
 			}
 		}
-		if item.Kind == KindReasoning && item.FinishedAt == nil {
+		if (item.Kind == KindReasoning || item.Kind == KindAssistantText) && item.FinishedAt == nil {
 			finished := now
 			item.FinishedAt = &finished
 		}
