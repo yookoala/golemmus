@@ -251,14 +251,29 @@ func (m *OutputBoxCompModel) FocusedItemID() string {
 	return m.RowOwners[m.FocusedRow]
 }
 
+// ResetSelection clears SelectedItemID and SelectionStack without triggering
+// a refresh (for callers that will rebind or refresh immediately after).
+func (m *OutputBoxCompModel) ResetSelection() {
+	m.SelectedItemID = ""
+	m.SelectionStack = nil
+}
+
+func (m *OutputBoxCompModel) popSelectionNoRefresh() {
+	if len(m.SelectionStack) > 0 {
+		m.SelectedItemID = m.SelectionStack[len(m.SelectionStack)-1]
+		m.SelectionStack = m.SelectionStack[:len(m.SelectionStack)-1]
+		return
+	}
+	m.SelectedItemID = ""
+}
+
 // ClearSelection deselects the currently selected widget (and any outer stack)
 // without collapsing it. Returns true if a selection was cleared.
 func (m *OutputBoxCompModel) ClearSelection() bool {
 	if m.SelectedItemID == "" && len(m.SelectionStack) == 0 {
 		return false
 	}
-	m.SelectedItemID = ""
-	m.SelectionStack = nil
+	m.ResetSelection()
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	return true
 }
@@ -450,9 +465,22 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	m.RowOwners = rendered.RowOwners
 	m.TitleRows = rendered.TitleRows
 	m.HitRegions = rendered.HitRegions
+	if len(m.SelectionStack) > 0 {
+		filtered := m.SelectionStack[:0]
+		for _, id := range m.SelectionStack {
+			if _, exists := rendered.ItemRows[id]; exists {
+				filtered = append(filtered, id)
+			}
+		}
+		if len(filtered) == 0 {
+			m.SelectionStack = nil
+		} else {
+			m.SelectionStack = filtered
+		}
+	}
 	if m.SelectedItemID != "" {
 		if _, exists := rendered.ItemRows[m.SelectedItemID]; !exists {
-			m.SelectedItemID = ""
+			m.ResetSelection()
 		}
 	}
 	if m.FocusedRow >= len(rendered.RowOwners) {
@@ -473,7 +501,7 @@ func (m *OutputBoxCompModel) SetReasoningCollapsed(collapsed bool) {
 		if item.Kind == transcript.KindReasoning {
 			delete(m.CollapsedItems, string(item.ID))
 			if collapsed && isTable && string(item.ID) == parentID {
-				m.SelectedItemID = ""
+				m.ResetSelection()
 			}
 		}
 	}
@@ -983,6 +1011,10 @@ func (m *OutputBoxCompModel) HandleInlineAction(itemID, action string) tea.Cmd {
 		case "bash_request_stop":
 			if data.State == "running" && data.CanTerminate {
 				st.ConfirmTerminate = true
+				st.FocusedChip = 0
+				if titleRow, ok := m.TitleRows[itemID]; ok {
+					m.FocusedRow = titleRow + 1
+				}
 			}
 		case "bash_confirm_stop":
 			st.ConfirmTerminate = false
@@ -1203,7 +1235,7 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 				// If a child inside this group was selected, clear selection.
 				for _, child := range block.Group.Items {
 					if m.SelectedItemID == string(child.ID) {
-						m.SelectedItemID = ""
+						m.ResetSelection()
 					}
 				}
 			}
@@ -1233,7 +1265,7 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 			}
 			if wantCollapsed {
 				if parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable && parentID == id {
-					m.SelectedItemID = ""
+					m.ResetSelection()
 				}
 			}
 			return true
@@ -1247,7 +1279,7 @@ func (m *OutputBoxCompModel) setWidgetExpanded(id string, expand bool) bool {
 			} else {
 				m.CollapsedItems[id] = true
 				if parentID, _, isTable := ParseTableSubwidgetID(m.SelectedItemID); isTable && parentID == id {
-					m.SelectedItemID = ""
+					m.ResetSelection()
 				}
 			}
 			return true
@@ -1274,7 +1306,7 @@ func (m *OutputBoxCompModel) ToggleFocusedWidgetExpansion() {
 		return
 	}
 	if !wantExpand && m.SelectedItemID == targetID {
-		m.SelectedItemID = ""
+		m.popSelectionNoRefresh()
 	}
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	if titleRow, ok := m.TitleRows[targetID]; ok && (!wantExpand || m.FocusedItemID() != targetID) {
@@ -1329,10 +1361,10 @@ func (m *OutputBoxCompModel) ActivateFocusedWidget() tea.Cmd {
 		m.ensureSelectedItemVisible()
 		return nil
 	}
-	// Already expanded: collapse & unselect.
+	// Already expanded: collapse & unselect (or pop back to outer selected widget).
 	if m.setWidgetExpanded(targetID, false) {
 		if m.SelectedItemID == targetID {
-			m.SelectedItemID = ""
+			m.popSelectionNoRefresh()
 		}
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 		if titleRow, ok := m.TitleRows[targetID]; ok {
@@ -1343,7 +1375,7 @@ func (m *OutputBoxCompModel) ActivateFocusedWidget() tea.Cmd {
 		return nil
 	}
 	if m.SelectedItemID == targetID {
-		m.SelectedItemID = ""
+		m.popSelectionNoRefresh()
 		m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 	}
 	return nil
@@ -1384,7 +1416,7 @@ func (m *OutputBoxCompModel) selectItemAtRow(row int) tea.Cmd {
 func (m *OutputBoxCompModel) moveSelection(direction int) {
 	selectable := m.selectableItemIDs()
 	if len(selectable) == 0 {
-		m.SelectedItemID = ""
+		m.ResetSelection()
 		return
 	}
 	currentID := m.SelectedItemID

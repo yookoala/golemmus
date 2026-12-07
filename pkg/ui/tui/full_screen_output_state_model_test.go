@@ -933,14 +933,15 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 		t.Fatalf("expected widget hints before Ctrl+N, got %q", ansi.Strip(fs.statusBar()))
 	}
 
-	// Ctrl+N switches to sub-tab-1: must clear SelectedItemID, focus last row of sub-tab-1, and restore subagent session hints.
+	// Ctrl+N switches to sub-tab-1: must clear SelectedItemID & SelectionStack, focus last row of sub-tab-1, and restore subagent session hints.
+	fs.OutputBox.SelectionStack = []string{"group:outer"}
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
 	fs = updated.(FullScreenOutputStateModel)
 	if fs.ActiveTabID != "sub-tab-1" {
 		t.Fatalf("ActiveTabID = %q, want sub-tab-1", fs.ActiveTabID)
 	}
-	if fs.OutputBox.SelectedItemID != "" {
-		t.Fatalf("Ctrl+N retained stale SelectedItemID=%q", fs.OutputBox.SelectedItemID)
+	if fs.OutputBox.SelectedItemID != "" || len(fs.OutputBox.SelectionStack) != 0 {
+		t.Fatalf("Ctrl+N retained stale selection: id=%q stack=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.SelectionStack)
 	}
 	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
 		t.Fatalf("Ctrl+N did not focus last row of subagent tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
@@ -949,15 +950,16 @@ func TestFocusModeCtrlNCtrlBClearsSelectionAndFocusesNewTabLastRow(t *testing.T)
 		t.Fatalf("Ctrl+N did not restore subagent session hints: %q", bar)
 	}
 
-	// Select a widget on sub-tab-1 (or collapse/expand) and Ctrl+B back to Primary.
+	// Select a widget on sub-tab-1 and Ctrl+B back to Primary.
 	fs.OutputBox.SelectedItemID = "subagent-setup"
+	fs.OutputBox.SelectionStack = []string{"group:sub-outer"}
 	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
 	fs = updated.(FullScreenOutputStateModel)
 	if fs.ActiveTabID != "" {
 		t.Fatalf("ActiveTabID after Ctrl+B = %q, want primary", fs.ActiveTabID)
 	}
-	if fs.OutputBox.SelectedItemID != "" {
-		t.Fatalf("Ctrl+B retained stale SelectedItemID=%q", fs.OutputBox.SelectedItemID)
+	if fs.OutputBox.SelectedItemID != "" || len(fs.OutputBox.SelectionStack) != 0 {
+		t.Fatalf("Ctrl+B retained stale selection: id=%q stack=%v", fs.OutputBox.SelectedItemID, fs.OutputBox.SelectionStack)
 	}
 	if fs.OutputBox.FocusedRow < 0 || fs.OutputBox.FocusedItemID() == "" {
 		t.Fatalf("Ctrl+B did not focus last row of primary tab: row=%d owner=%q", fs.OutputBox.FocusedRow, fs.OutputBox.FocusedItemID())
@@ -974,6 +976,7 @@ func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testi
 
 	m.OutputBox.AppendUserMessage("old session prompt", "gpt-5", "openai")
 	m.OutputBox.SelectedItemID = "old-item"
+	m.OutputBox.SelectionStack = []string{"old-outer"}
 	m.OutputBox.FocusedRow = 42
 	m.OutputBox.Hovered = true
 	m.OutputBox.InlineBash["old-bash"] = &component.InlineBashState{Filter: component.BashStreamFilterStderr}
@@ -993,8 +996,8 @@ func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testi
 	})
 	m = updated.(BasicStateModel)
 
-	if m.OutputBox.SelectedItemID != "" {
-		t.Fatalf("session switch retained SelectedItemID=%q", m.OutputBox.SelectedItemID)
+	if m.OutputBox.SelectedItemID != "" || len(m.OutputBox.SelectionStack) != 0 {
+		t.Fatalf("session switch retained selection: id=%q stack=%v", m.OutputBox.SelectedItemID, m.OutputBox.SelectionStack)
 	}
 	if m.OutputBox.FocusedRow != -1 {
 		t.Fatalf("session switch retained FocusedRow=%d, want -1", m.OutputBox.FocusedRow)
@@ -1012,12 +1015,13 @@ func TestSessionSwitchClearsOutputBoxSelectionFocusHoverAndInlineStates(t *testi
 		t.Fatalf("session switch retained inline states: bash=%+v tables=%+v", m.OutputBox.InlineBash, m.OutputBox.InlineTables)
 	}
 
-	// Verify refreshTranscript also defensively prunes stale SelectedItemID and out-of-range FocusedRow.
+	// Verify refreshTranscript also defensively prunes stale SelectedItemID, SelectionStack, and out-of-range FocusedRow.
 	m.OutputBox.SelectedItemID = "nonexistent-id"
+	m.OutputBox.SelectionStack = []string{"nonexistent-outer"}
 	m.OutputBox.FocusedRow = 999
 	m.OutputBox.Refresh()
-	if m.OutputBox.SelectedItemID != "" {
-		t.Fatalf("refreshTranscript did not prune stale SelectedItemID=%q", m.OutputBox.SelectedItemID)
+	if m.OutputBox.SelectedItemID != "" || len(m.OutputBox.SelectionStack) != 0 {
+		t.Fatalf("refreshTranscript did not prune stale selection: id=%q stack=%v", m.OutputBox.SelectedItemID, m.OutputBox.SelectionStack)
 	}
 	if m.OutputBox.FocusedRow >= len(m.OutputBox.RowOwners) {
 		t.Fatalf("refreshTranscript did not clamp FocusedRow=%d (len=%d)", m.OutputBox.FocusedRow, len(m.OutputBox.RowOwners))

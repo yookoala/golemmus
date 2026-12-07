@@ -453,7 +453,7 @@ func (m *BasicStateModel) openBackgroundDrawerItem(item backgroundDrawerItem) (t
 	switch item.Kind {
 	case bgDrawerSubagent:
 		if m.SelectTab(item.SubagentID) {
-			m.OutputBox.SelectedItemID = ""
+			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), nil
 		}

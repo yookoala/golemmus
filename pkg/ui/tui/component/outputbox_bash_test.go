@@ -404,6 +404,23 @@ func TestOutputBox_ConfinedSelectionCursorAndBashControlBarKeyboardNav(t *testin
 		t.Fatalf("Enter on focused [Stderr] chip set filter=%q, want stderr", box.InlineBash[itemID].Filter)
 	}
 
+	// 2b. Navigate to [Stop] (last chip, index 7) and press Enter -> FocusedChip resets to 0 ([y] Yes) so Enter immediately confirms terminate!
+	for box.InlineBash[itemID].FocusedChip != 7 {
+		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyRight})
+	}
+	box, _ = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !box.InlineBash[itemID].ConfirmTerminate || box.InlineBash[itemID].FocusedChip != 0 {
+		t.Fatalf("Enter on [Stop] did not reset FocusedChip to 0: confirm=%v chip=%d", box.InlineBash[itemID].ConfirmTerminate, box.InlineBash[itemID].FocusedChip)
+	}
+	var stopCmd tea.Cmd
+	box, stopCmd = box.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if stopCmd == nil {
+		t.Fatal("Enter on focused [y] Yes chip did not emit BashModalTerminateMsg")
+	}
+	if termMsg, ok := stopCmd().(BashModalTerminateMsg); !ok || termMsg.JobID != "j-nav" {
+		t.Fatalf("unexpected terminate msg: %#v", termMsg)
+	}
+
 	// 3. Down repeatedly stays confined inside [span.Start, span.End-1].
 	for i := 0; i < 15; i++ {
 		box, _ = box.Update(tea.KeyMsg{Type: tea.KeyDown})

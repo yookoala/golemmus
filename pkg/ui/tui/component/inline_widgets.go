@@ -232,6 +232,16 @@ func renderInlineBashControls(itemID string, data BashModalData, state *InlineBa
 		}
 	}
 
+	actionCount := 0
+	for _, c := range chips {
+		if c.action != "" {
+			actionCount++
+		}
+	}
+	if actionCount > 0 {
+		state.FocusedChip = min(max(0, state.FocusedChip), actionCount-1)
+	}
+
 	var b strings.Builder
 	var hits []MouseHitRegion
 	col := 0

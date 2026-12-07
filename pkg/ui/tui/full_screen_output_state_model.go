@@ -94,7 +94,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.SelectTab(msg.SubagentID) {
-			m.OutputBox.SelectedItemID = ""
+			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
 			m.bindActiveConversation()
 			m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -167,7 +167,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if key.String() == "ctrl+n" && m.CycleTab(1) {
-				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.ResetSelection()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -175,7 +175,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if key.String() == "ctrl+b" && m.CycleTab(-1) {
-				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.ResetSelection()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.Title = activeOutputTitle(m.GlobalState)
@@ -297,7 +297,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch key.String() {
 		case "left":
 			if m.cycleSubagentOnly(-1) {
-				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.ResetSelection()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.FocusLastRow()
@@ -305,7 +305,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "right":
 			if m.cycleSubagentOnly(1) {
-				m.OutputBox.SelectedItemID = ""
+				m.OutputBox.ResetSelection()
 				m.OutputBox.FocusedRow = -1
 				m.bindActiveConversation()
 				m.OutputBox.FocusLastRow()
@@ -334,7 +334,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if m.ActiveSubagentTab() == nil {
 						return m.returnToBasic(nil), nil
 					}
-					m.OutputBox.SelectedItemID = ""
+					m.OutputBox.ResetSelection()
 					m.OutputBox.FocusedRow = -1
 					m.bindActiveConversation()
 					m.OutputBox.FocusLastRow()
@@ -874,7 +874,7 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 	model.OutputBox.ShowFocusIndicator = false
 	model.OutputBox.Hovered = false
 	if wasSubagent {
-		model.OutputBox.SelectedItemID = ""
+		model.OutputBox.ResetSelection()
 		model.OutputBox.FocusedRow = -1
 	}
 	if conv := model.ActiveConversation(); conv != nil {
