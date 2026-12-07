@@ -6,10 +6,12 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // GlobalState holds session-scoped data shared across TUI views.
@@ -360,8 +362,9 @@ type SubagentTabState struct {
 	Status       agent.SubagentStatus
 	Background   bool
 	Setup        *agent.SubagentSetup
-	Dismissed    bool
-	Error        string
+	Dismissed        bool
+	TranscriptLoaded bool
+	Error            string
 	LatestToken  string
 	Conversation *component.ConversationModel
 	TurnState
@@ -398,6 +401,94 @@ func (g *GlobalState) OpenSubagentTab(tabID string) bool {
 		}
 	}
 	return false
+}
+
+const subagentTranscriptUnavailableNotice = "Subagent session transcript unavailable (not persisted)"
+
+type subagentInspectClient interface {
+	SubagentInspect(subagentID string, limit int, beforeItemID string) (wire.SubagentInspectResult, error)
+}
+
+type subagentTranscriptMsg struct {
+	SubagentID string
+	Window     wire.Window
+	Err        error
+}
+
+// loadSubagentTranscriptCmd fetches a persisted/resumed subagent's transcript
+// from the hub via subagent_inspect when the tab has not yet been hydrated.
+func (g *GlobalState) loadSubagentTranscriptCmd(subagentID string) tea.Cmd {
+	if g == nil || subagentID == "" {
+		return nil
+	}
+	var tab *SubagentTabState
+	for _, candidate := range g.Subagents {
+		if candidate != nil && candidate.ID == subagentID {
+			tab = candidate
+			break
+		}
+	}
+	if tab == nil || tab.TranscriptLoaded {
+		return nil
+	}
+	if tab.Conversation != nil {
+		for _, item := range tab.Conversation.Snapshot().Items {
+			if item.Kind != transcript.KindSubagentSetup {
+				tab.TranscriptLoaded = true
+				return nil
+			}
+		}
+	}
+	client, ok := g.Agent.(subagentInspectClient)
+	if !ok {
+		return nil
+	}
+	return func() tea.Msg {
+		res, err := client.SubagentInspect(subagentID, tuiTailLimit, "")
+		if err != nil {
+			return subagentTranscriptMsg{SubagentID: subagentID, Err: err}
+		}
+		return subagentTranscriptMsg{SubagentID: subagentID, Window: res.Window}
+	}
+}
+
+// applySubagentTranscript hydrates a subagent tab's conversation from a
+// subagent_inspect response.
+func (g *GlobalState) applySubagentTranscript(msg subagentTranscriptMsg) bool {
+	if g == nil || msg.SubagentID == "" {
+		return false
+	}
+	if msg.Err != nil {
+		g.SessionError = subagentTranscriptUnavailableNotice
+		return false
+	}
+	var tab *SubagentTabState
+	for _, candidate := range g.Subagents {
+		if candidate != nil && candidate.ID == msg.SubagentID {
+			tab = candidate
+			break
+		}
+	}
+	if tab == nil {
+		return false
+	}
+	snap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       msg.Window.Turns,
+		Generations: msg.Window.Generations,
+		Items:       msg.Window.Items,
+	}
+	conv, err := component.RestoreConversationModel(snap)
+	if err != nil {
+		g.SessionError = subagentTranscriptUnavailableNotice
+		return false
+	}
+	if tab.Setup != nil {
+		conv.EnsureSubagentSetup(tab.Setup)
+	}
+	tab.Conversation = conv
+	tab.TranscriptLoaded = true
+	return true
 }
 
 // CycleTab selects the next or previous tab, wrapping around the primary tab.

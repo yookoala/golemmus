@@ -89,17 +89,26 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, m.terminateBashCmd(msg)
+	case subagentTranscriptMsg:
+		if m.applySubagentTranscript(msg) && m.ActiveTabID == msg.SubagentID {
+			m.bindActiveConversation()
+			m.OutputBox.FocusLastRow()
+		}
+		return m, nil
 	case component.OpenSubagentFocusMsg:
 		if m.rewindPreview != nil {
 			return m, nil
 		}
 		if m.OpenSubagentTab(msg.SubagentID) {
+			m.SessionError = ""
 			m.OutputBox.ResetSelection()
 			m.OutputBox.FocusedRow = -1
 			m.bindActiveConversation()
 			m.OutputBox.Title = activeOutputTitle(m.GlobalState)
 			m.OutputBox.FocusLastRow()
+			return m, m.loadSubagentTranscriptCmd(msg.SubagentID)
 		}
+		m.SessionError = subagentTranscriptUnavailableNotice
 		return m, nil
 	case bashTerminateResultMsg:
 		if msg.err != nil {
