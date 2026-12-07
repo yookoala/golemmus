@@ -89,9 +89,19 @@ func NewRewindPreviewFullScreenModel(global GlobalState, previewConv *component.
 }
 
 // enterFocusModeCmd returns the terminal command emitted when transitioning
-// from the Main UI into Focus Mode (enabling mouse tracking only when MouseMode
-// is turned on).
+// from the Main UI (main buffer) into Focus Mode (alternate screen buffer),
+// enabling mouse tracking only when MouseMode is turned on.
 func enterFocusModeCmd(mouseMode bool) tea.Cmd {
+	if mouseMode {
+		return tea.Sequence(tea.EnterAltScreen, tea.EnableMouseAllMotion)
+	}
+	return tea.EnterAltScreen
+}
+
+// enterFocusModeFromOverlayCmd returns the terminal command emitted when
+// transitioning into Focus Mode from an overlay that is already in the
+// alternate screen buffer (e.g. RewindPicker -> Rewind Preview).
+func enterFocusModeFromOverlayCmd(mouseMode bool) tea.Cmd {
 	if mouseMode {
 		return tea.EnableMouseAllMotion
 	}
@@ -99,10 +109,31 @@ func enterFocusModeCmd(mouseMode bool) tea.Cmd {
 }
 
 // exitFocusModeCmd returns the terminal command emitted when leaving Focus Mode
-// back to the Main UI, always disabling terminal mouse tracking so native
-// scrollback and text selection work.
+// back to the Main UI, always disabling terminal mouse tracking and exiting the
+// alternate screen buffer so native scrollback and text selection work.
 func exitFocusModeCmd() tea.Cmd {
-	return tea.DisableMouse
+	return tea.Sequence(tea.DisableMouse, tea.ExitAltScreen)
+}
+
+func (m FullScreenOutputStateModel) exitFocusModeToBasic(selection *agent.SelectionRequest, extraCmd tea.Cmd) (BasicStateModel, tea.Cmd) {
+	model := m.returnToBasic(selection)
+	var transitionCmd tea.Cmd
+	if model.InAltScreenOverlay {
+		// Returning to an alt-screen overlay (e.g. RewindPicker): disable mouse
+		// tracking only and keep alt-screen active without flushing scrollback.
+		transitionCmd = tea.DisableMouse
+	} else {
+		flushCmd := model.flushFinalizedScrollbackCmd()
+		if flushCmd != nil {
+			transitionCmd = tea.Sequence(tea.DisableMouse, tea.ExitAltScreen, flushCmd)
+		} else {
+			transitionCmd = tea.Sequence(tea.DisableMouse, tea.ExitAltScreen)
+		}
+	}
+	if extraCmd == nil {
+		return model, transitionCmd
+	}
+	return model, tea.Batch(transitionCmd, extraCmd)
 }
 
 func focusModeMouseCmd(mouseMode bool) tea.Cmd {
@@ -204,7 +235,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.HelpVisible = false
 				return m, nil
 			case "q", "ctrl+c":
-				return m.returnToBasic(nil), exitFocusModeCmd()
+				return m.exitFocusModeToBasic(nil, nil)
 			default:
 				return m, nil
 			}
@@ -278,7 +309,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncLiveStatus(statusTime)
 		}
 		if sessionUpdate.Selection != nil && m.rewindPreview == nil {
-			return m.returnToBasic(sessionUpdate.Selection), tea.Batch(exitFocusModeCmd(), sessionUpdate.Command)
+			return m.exitFocusModeToBasic(sessionUpdate.Selection, sessionUpdate.Command)
 		}
 		return m, sessionUpdate.Command
 	}
@@ -320,7 +351,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.rewindPreview != nil {
 		switch key.String() {
 		case "esc", "q", "ctrl+c":
-			return m.returnToBasic(nil), exitFocusModeCmd()
+			return m.exitFocusModeToBasic(nil, nil)
 		case "up", "k":
 			m.scroll(-1)
 		case "down", "j":
@@ -340,7 +371,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// Captured navigation item (e.g. overflowing Markdown Table) receives keys first.
 	if m.OutputBox.CapturedItemID != "" {
 		if key.String() == "ctrl+c" {
-			return m.returnToBasic(nil), exitFocusModeCmd()
+			return m.exitFocusModeToBasic(nil, nil)
 		}
 		var cmd tea.Cmd
 		m.OutputBox, cmd = m.OutputBox.Update(key)
@@ -396,7 +427,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, cmd
 					}
 					if m.ActiveSubagentTab() == nil {
-						return m.returnToBasic(nil), exitFocusModeCmd()
+						return m.exitFocusModeToBasic(nil, nil)
 					}
 					m.OutputBox.ResetCapture()
 					m.OutputBox.FocusedRow = -1
@@ -411,7 +442,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch key.String() {
 	case "ctrl+c":
-		return m.returnToBasic(nil), exitFocusModeCmd()
+		return m.exitFocusModeToBasic(nil, nil)
 	case "esc", "q":
 		return m.exitOrPopFocus()
 	case "up", "k":
@@ -987,7 +1018,7 @@ func (m FullScreenOutputStateModel) exitOrPopFocus() (tea.Model, tea.Cmd) {
 	if popped, cmd := m.popFocusNav("", false); popped {
 		return m, cmd
 	}
-	return m.returnToBasic(nil), exitFocusModeCmd()
+	return m.exitFocusModeToBasic(nil, nil)
 }
 
 func (m *FullScreenOutputStateModel) switchSubagentTab(delta int) tea.Cmd {

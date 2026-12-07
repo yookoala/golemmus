@@ -79,8 +79,8 @@ func TestFullScreenOutputWrapsContentAndReturnsToBasic(t *testing.T) {
 
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
 	full, ok := updated.(FullScreenOutputStateModel)
-	if !ok || command != nil {
-		t.Fatalf("Ctrl+F = %T command:%t, want full-screen model and no command", updated, command != nil)
+	if !ok || command == nil {
+		t.Fatalf("Ctrl+F = %T command:%t, want full-screen model and enterFocusModeCmd (tea.EnterAltScreen)", updated, command != nil)
 	}
 	if !strings.Contains(full.OutputBox.Content, "\n") {
 		t.Fatalf("full-screen output was not application-wrapped: %q", full.OutputBox.Content)
@@ -1061,8 +1061,23 @@ func TestSpawnSubagentOpenButtonEntersFocusMode(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("clicking [Open Subagent] did not emit OpenSubagentFocusMsg")
 	}
-	updated, _ = fs.Update(cmd())
-	fs = updated.(FullScreenOutputStateModel)
+	if raw := cmd(); raw != nil {
+		if batch, isBatch := raw.(tea.BatchMsg); isBatch {
+			for _, sub := range batch {
+				if sub == nil {
+					continue
+				}
+				if msg, ok := sub().(subagentTranscriptMsg); ok {
+					updated, _ = fs.Update(msg)
+					fs = updated.(FullScreenOutputStateModel)
+					break
+				}
+			}
+		} else {
+			updated, _ = fs.Update(raw)
+			fs = updated.(FullScreenOutputStateModel)
+		}
+	}
 	if fs.ActiveTabID != "sub-open-1" {
 		t.Fatalf("ActiveTabID = %q, want sub-open-1", fs.ActiveTabID)
 	}
@@ -1212,7 +1227,22 @@ func TestOpenSessionHydratesResumedSubagentAndShowsLegacyNotice(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("expected SubagentInspect hydration cmd when opening resumed subagent")
 	}
-	hydratedMsg := cmd()
+	var hydratedMsg tea.Msg
+	if raw := cmd(); raw != nil {
+		if batch, isBatch := raw.(tea.BatchMsg); isBatch {
+			for _, sub := range batch {
+				if sub == nil {
+					continue
+				}
+				if msg, ok := sub().(subagentTranscriptMsg); ok {
+					hydratedMsg = msg
+					break
+				}
+			}
+		} else {
+			hydratedMsg = raw
+		}
+	}
 	if len(client.calls) != 1 || client.calls[0] != "sub-resumed-1" {
 		t.Fatalf("SubagentInspect calls = %v, want [sub-resumed-1]", client.calls)
 	}
@@ -1279,8 +1309,23 @@ func TestDrawerOpenAndTabCycleHydrateResumedSubagentAndPreserveLiveItems(t *test
 	if cmd == nil {
 		t.Fatal("expected hydration cmd when opening resumed subagent from drawer")
 	}
-	updated, _ = fs.Update(cmd())
-	fs = updated.(FullScreenOutputStateModel)
+	if raw := cmd(); raw != nil {
+		if batch, isBatch := raw.(tea.BatchMsg); isBatch {
+			for _, sub := range batch {
+				if sub == nil {
+					continue
+				}
+				if msg, ok := sub().(subagentTranscriptMsg); ok {
+					updated, _ = fs.Update(msg)
+					fs = updated.(FullScreenOutputStateModel)
+					break
+				}
+			}
+		} else {
+			updated, _ = fs.Update(raw)
+			fs = updated.(FullScreenOutputStateModel)
+		}
+	}
 	if !strings.Contains(ansi.Strip(fs.OutputBox.Content), "Hydrated from drawer") {
 		t.Fatalf("drawer-opened subagent missing hydrated output:\n%s", ansi.Strip(fs.OutputBox.Content))
 	}

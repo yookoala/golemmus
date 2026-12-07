@@ -983,7 +983,7 @@ func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	model.Agent = client
 	model.Initialized = true
 	model.ViewWidth = 18
-	model.ViewHeight = 4
+	model.ViewHeight = 9
 	model.resize(model.ViewWidth, model.ViewHeight)
 	model.ActiveTurnID = "view-turn"
 	model.Receiving = true

@@ -107,6 +107,11 @@ func (m *OutputBoxCompModel) SetLiveStatus(status string) {
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
+// SpinnerView returns the current rendered frame of the tool spinner.
+func (m *OutputBoxCompModel) SpinnerView() string {
+	return m.toolSpinner.View()
+}
+
 // AdvanceToolSpinner refreshes running tool, stateful notice, and ephemeral
 // live status widgets with the next dot-spinner frame.
 func (m *OutputBoxCompModel) AdvanceToolSpinner() {

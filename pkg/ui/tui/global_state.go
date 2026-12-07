@@ -123,6 +123,15 @@ type GlobalState struct {
 	// ("bash:<jobID>" or "subagent:<subagentID>").
 	emittedBgNotices map[string]bool
 
+	// FlushedBlockKeys tracks finalized scrollback block keys already emitted
+	// via tea.Println to the terminal's native main buffer.
+	FlushedBlockKeys map[string]bool
+
+	// PendingMainBufferClear records that a main-buffer clear + full re-render
+	// is queued (e.g. triggered while in an alt-screen overlay) and must run
+	// upon returning to the main buffer.
+	PendingMainBufferClear bool
+
 	// runtime tracks session-only subscriptions and one-time command scheduling.
 	runtime *sessionRuntime
 }

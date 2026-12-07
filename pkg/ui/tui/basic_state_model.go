@@ -453,7 +453,7 @@ func RunWithConversation(initialMessage, initialTitle string, agentClient AgentC
 func runBasicStateModel(m BasicStateModel) error {
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 	var err error
 	finalModel, err = p.Run()
 	return err
@@ -499,7 +499,7 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 	m.OutputBox.Title = m.SessionTitle
 	m.Agent = client
 	m.InitialMessage = initialMessage
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m)
 	if statusSetter, ok := client.(interface {
 		SetSessionStatusHandler(func(wire.SessionStatus))
 	}); ok {
@@ -830,6 +830,15 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.syncViewedTab(statusTime)
+		if sessionUpdate.RefreshConversation || sessionUpdate.WindowSize {
+			if flushCmd := m.flushFinalizedScrollbackCmd(); flushCmd != nil {
+				if sessionUpdate.Command == nil {
+					sessionUpdate.Command = flushCmd
+				} else {
+					sessionUpdate.Command = tea.Batch(sessionUpdate.Command, flushCmd)
+				}
+			}
+		}
 		return m, sessionUpdate.Command
 	}
 	switch msg := msg.(type) {
@@ -1450,6 +1459,9 @@ func (m *BasicStateModel) exitAltScreenOverlayCmd() tea.Cmd {
 		return nil
 	}
 	m.InAltScreenOverlay = false
+	if flushCmd := m.flushFinalizedScrollbackCmd(); flushCmd != nil {
+		return tea.Sequence(tea.ExitAltScreen, flushCmd)
+	}
 	return tea.ExitAltScreen
 }
 
@@ -1753,23 +1765,15 @@ func (m BasicStateModel) View() string {
 	bgBarHeight := m.backgroundBarHeight()
 	modelSelectorHeight := m.inlineModelSelectorHeight(height)
 	settingsHeight := m.inlineSettingsPaletteHeight(height)
-	outputHeight := height - m.InputBox.Height - statusHeight - footerHeight - bgBarHeight - modelSelectorHeight - settingsHeight
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight)
 
 	parts := make([]string, 0, 8)
-	if outputHeight > 0 {
-		outView := m.OutputBox.View()
-		margin := basicOutputMargin(outputHeight)
-		maxOutRows := outputHeight - margin
-		if maxOutRows > 0 {
-			outRows := strings.Split(outView, "\n")
-			if len(outRows) > maxOutRows {
-				outRows = outRows[len(outRows)-maxOutRows:]
-				outView = strings.Join(outRows, "\n")
+	if maxActiveHeight > 0 {
+		if activeTail := m.activeTailView(width, maxActiveHeight); activeTail != "" {
+			parts = append(parts, activeTail)
+			if len(strings.Split(activeTail, "\n"))+1 <= maxActiveHeight {
+				parts = append(parts, " ")
 			}
-			parts = append(parts, outView)
-		}
-		if margin == 1 {
-			parts = append(parts, " ")
 		}
 	}
 	if statusHeight > 0 {
@@ -1789,7 +1793,11 @@ func (m BasicStateModel) View() string {
 		parts = append(parts, m.footerBarView(width))
 	}
 	view := truncateLayoutWidth(lipgloss.JoinVertical(lipgloss.Left, parts...), width)
-	return strings.TrimRight(view, "\n")
+	view = strings.TrimRight(view, "\n")
+	if rows := strings.Split(view, "\n"); len(rows) > height {
+		view = strings.Join(rows[len(rows)-height:], "\n")
+	}
+	return view
 }
 
 func truncateLayoutWidth(view string, width int) string {

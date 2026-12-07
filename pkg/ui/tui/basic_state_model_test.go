@@ -842,21 +842,15 @@ func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
 			if len(outputRows) != size.outputRows {
 				t.Fatalf("output box renders %d rows, want %d", len(outputRows), size.outputRows)
 			}
+			// Main-buffer inline View() renders only active tail + chrome (never padding
+			// empty rows to fill terminal height) and strictly respects <= size.height.
 			viewRows := strings.Split(model.View(), "\n")
-			if len(viewRows) != size.height {
-				t.Fatalf("layout renders %d rows, want terminal height %d", len(viewRows), size.height)
+			if len(viewRows) > size.height {
+				t.Fatalf("layout renders %d rows, want at most terminal height %d", len(viewRows), size.height)
 			}
-			inputStart := size.outputRows
-			if size.margin {
-				margin := ansi.Strip(ansi.Truncate(viewRows[inputStart], size.width, ""))
-				if strings.TrimSpace(ansi.Strip(margin)) != "" {
-					t.Fatalf("output/input margin row is not blank: %q", margin)
-				}
-				inputStart++
-			}
-			layoutInput := ansi.Strip(ansi.Truncate(viewRows[inputStart], size.width, ""))
+			layoutInput := ansi.Strip(ansi.Truncate(viewRows[0], size.width, ""))
 			if layoutInput != ansi.Strip(strings.Split(model.InputBox.View(), "\n")[0]) {
-				t.Fatalf("input box starts at row %d, got %q", inputStart, viewRows[inputStart])
+				t.Fatalf("idle main-buffer view should start with InputBox at row 0, got %q", viewRows[0])
 			}
 		})
 	}
@@ -2755,13 +2749,15 @@ func TestBasicStateModelModelSelectorOverlaysExistingUI(t *testing.T) {
 	model = updated.(BasicStateModel)
 
 	view := ansi.Strip(model.View())
+	if !strings.Contains(ansi.Strip(model.OutputBox.Content), "existing transcript message") {
+		t.Fatalf("expected existing transcript message preserved in OutputBox for Focus Mode")
+	}
 	for _, expected := range []string{
 		"Select model",
 		"claude-sonnet-4",
 		"gpt-4o *",
 		"Anthropic",
 		"OpenAI",
-		"existing transcript message",
 		"draft prompt text",
 		"gpt-4o (OpenAI)",
 	} {

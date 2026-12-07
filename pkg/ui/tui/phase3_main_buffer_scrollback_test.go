@@ -1,0 +1,439 @@
+package tui
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+type scrollbackRecord struct {
+	kind string // "clear", "print", "enter_alt", "exit_alt"
+	text string
+}
+
+// runCmdRecording walks Bubble Tea commands (including BatchMsg and sequenceMsg)
+// and executes them in order so tests can assert exact ordering of alt-screen,
+// clear, and println emissions.
+func runCmdRecording(cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if msg == nil {
+		return
+	}
+	switch m := msg.(type) {
+	case tea.BatchMsg:
+		for _, sub := range m {
+			runCmdRecording(sub)
+		}
+	default:
+		unwrapSequenceAndRun(msg)
+	}
+}
+
+func unwrapSequenceAndRun(msg tea.Msg) {
+	v := reflect.ValueOf(msg)
+	if v.Kind() != reflect.Slice {
+		return
+	}
+	cmdType := reflect.TypeOf((tea.Cmd)(nil))
+	if !v.Type().Elem().AssignableTo(cmdType) {
+		return
+	}
+	for i := 0; i < v.Len(); i++ {
+		if sub, ok := v.Index(i).Interface().(tea.Cmd); ok && sub != nil {
+			runCmdRecording(sub)
+		}
+	}
+}
+
+func installScrollbackRecorder(t *testing.T) *[]scrollbackRecord {
+	t.Helper()
+	var log []scrollbackRecord
+	origPrint := mainBufferPrintln
+	origClear := mainBufferClear
+	mainBufferPrintln = func(args ...interface{}) tea.Cmd {
+		var parts []string
+		for _, a := range args {
+			if s, ok := a.(string); ok {
+				parts = append(parts, s)
+			}
+		}
+		text := strings.Join(parts, " ")
+		return func() tea.Msg {
+			log = append(log, scrollbackRecord{kind: "print", text: text})
+			return nil
+		}
+	}
+	mainBufferClear = func() tea.Cmd {
+		return func() tea.Msg {
+			log = append(log, scrollbackRecord{kind: "clear", text: mainBufferClearSeq})
+			return nil
+		}
+	}
+	t.Cleanup(func() {
+		mainBufferPrintln = origPrint
+		mainBufferClear = origClear
+	})
+	return &log
+}
+
+func TestMainBufferWatermarkFlushesFinalizedBlocksOnceInOrder(t *testing.T) {
+	log := installScrollbackRecorder(t)
+
+	m := NewBasicStateModel()
+	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if len(*log) != 0 {
+		t.Fatalf("expected 0 prints on empty init, got %d", len(*log))
+	}
+
+	// 1. User message is finalized immediately -> flushed once.
+	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "hello world", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	runCmdRecording(m.flushFinalizedScrollbackCmd())
+	if len(*log) != 1 || (*log)[0].kind != "print" || !strings.Contains(ansi.Strip((*log)[0].text), "hello world") {
+		t.Fatalf("expected user message flushed once, got %+v", *log)
+	}
+
+	// 2. Streaming assistant text stays in active tail (NOT flushed yet).
+	m.Receiving = true
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		GenerationState: agent.GenerationStateStarted,
+		Phase:           agent.TurnPhaseStreamingText,
+		Content:         "partial answer",
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if len(*log) != 1 {
+		t.Fatalf("streaming assistant item must not be flushed early, got %+v", *log)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "partial answer") {
+		t.Fatalf("streaming assistant item missing from active tail View():\n%s", ansi.Strip(m.View()))
+	}
+
+	// 3. Turn finishes -> assistant message flushed once; subsequent flush is a no-op.
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if len(*log) != 2 || !strings.Contains(ansi.Strip((*log)[1].text), "partial answer") {
+		t.Fatalf("expected completed assistant message flushed second, got %+v", *log)
+	}
+	runCmdRecording(m.flushFinalizedScrollbackCmd())
+	if len(*log) != 2 {
+		t.Fatalf("re-flushing produced duplicate prints: %+v", *log)
+	}
+
+	// 4. Background bash starts -> flushed with frozen ◌ icon; finishes -> completion notice flushed once.
+	if err := m.Conversation.AppendUserMessageForTurn("u2", "turn-2", "start bg", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-2", GenerationID: "gen-2",
+		GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseExecutingTool,
+		ToolCall: &agent.ToolCallEvent{
+			CallID: "call-bg-1", Name: "bash", Arguments: `{"command":"make"}`,
+			Intent: "Build project", State: agent.ToolCallStateStarted,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindBash,
+		Bash: &agent.BashEvent{
+			JobID: "job-bg-1", CallID: "call-bg-1", Command: "make",
+			Description: "Build project", State: "running", Background: true, StartedAt: time.Now(),
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	foundBgIcon := false
+	for _, rec := range *log {
+		if rec.kind == "print" && strings.Contains(ansi.Strip(rec.text), "◌") && strings.Contains(ansi.Strip(rec.text), "Build project") {
+			foundBgIcon = true
+		}
+	}
+	if !foundBgIcon {
+		t.Fatalf("expected frozen background bash widget with ◌ icon in scrollback, got %+v", *log)
+	}
+
+	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindBash,
+		Bash: &agent.BashEvent{
+			JobID: "job-bg-1", CallID: "call-bg-1", Command: "make",
+			Description: "Build project", State: "succeeded", Background: true,
+		},
+	}})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	foundNotice := false
+	for _, rec := range *log {
+		if rec.kind == "print" && strings.Contains(ansi.Strip(rec.text), "Background bash finished (succeeded)") {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected background completion notice flushed to scrollback, got %+v", *log)
+	}
+}
+
+func TestMainBufferSuppressesPrintlnInAltScreenAndCatchesUpOnReturn(t *testing.T) {
+	log := installScrollbackRecorder(t)
+
+	m := NewBasicStateModel()
+	m.Agent = &browserFlowTestClient{}
+	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+
+	// 1. Enter Focus Mode: finalized turns arriving while in Focus Mode MUST NOT call tea.Println.
+	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := fsModel.(FullScreenOutputStateModel)
+	if err := fs.Conversation.AppendUserMessageForTurn("u-fs", "turn-fs", "asked in focus", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	fsUpdated, fsCmd := fs.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-fs", GenerationID: "gen-fs",
+		GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseStreamingText,
+		Content: "answered in focus",
+	}})
+	fs = fsUpdated.(FullScreenOutputStateModel)
+	runCmdRecording(fsCmd)
+	fsUpdated, fsCmd = fs.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-fs", GenerationID: "gen-fs",
+		Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	fs = fsUpdated.(FullScreenOutputStateModel)
+	runCmdRecording(fsCmd)
+	if len(*log) != 0 {
+		t.Fatalf("expected ZERO scrollback prints while in Focus Mode, got %+v", *log)
+	}
+
+	// Exit Focus Mode -> catches up flushing both blocks in exact order!
+	backModel, exitCmd := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = backModel.(BasicStateModel)
+	runCmdRecording(exitCmd)
+	if len(*log) != 2 || !strings.Contains(ansi.Strip((*log)[0].text), "asked in focus") || !strings.Contains(ansi.Strip((*log)[1].text), "answered in focus") {
+		t.Fatalf("Focus Mode exit did not catch up in exact order: %+v", *log)
+	}
+
+	// 2. Open alt-screen overlay (SessionBrowser): finalized items MUST NOT print until overlay closes.
+	beforeCount := len(*log)
+	m, _ = m.openSessionBrowser()
+	if !m.InAltScreenOverlay {
+		t.Fatal("expected InAltScreenOverlay=true while SessionBrowser is open")
+	}
+	if err := m.Conversation.AppendUserMessageForTurn("u-ov", "turn-ov", "arrived during overlay", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	runCmdRecording(m.flushFinalizedScrollbackCmd())
+	if len(*log) != beforeCount {
+		t.Fatalf("expected ZERO scrollback prints while InAltScreenOverlay=true, got %+v", (*log)[beforeCount:])
+	}
+
+	// Closing overlay exits alt-screen and catches up immediately.
+	m, closeCmd := m.closeSessionBrowser()
+	runCmdRecording(closeCmd)
+	if len(*log) != beforeCount+1 || !strings.Contains(ansi.Strip((*log)[beforeCount].text), "arrived during overlay") {
+		t.Fatalf("closing alt-screen overlay did not catch up scrollback: %+v", (*log)[beforeCount:])
+	}
+}
+
+func TestFocusModeAltScreenTransitionsAndRewindPreviewLifecycle(t *testing.T) {
+	m := NewBasicStateModel()
+	m.MouseMode = true
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+
+	// Ctrl+F from Main UI emits EnterAltScreen (+ EnableMouseAllMotion when MouseMode=true).
+	fsModel, enterCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs, ok := fsModel.(FullScreenOutputStateModel)
+	if !ok || enterCmd == nil {
+		t.Fatalf("Ctrl+F returned (%T, cmd=%t), want FullScreenOutputStateModel + cmd", fsModel, enterCmd != nil)
+	}
+	// Esc returns to Main UI with DisableMouse + ExitAltScreen.
+	backModel, exitCmd := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m, ok = backModel.(BasicStateModel)
+	if !ok || exitCmd == nil {
+		t.Fatalf("Esc returned (%T, cmd=%t), want BasicStateModel + cmd", backModel, exitCmd != nil)
+	}
+
+	// RewindPicker -> Rewind Preview (MouseMode=false -> nil cmd, no redundant EnterAltScreen) -> Esc -> close.
+	conv := component.NewConversationModel()
+	if err := conv.AppendUserMessageForTurn("user-1", "turn-1", "p1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rawSnap, err := json.Marshal(conv.Transcript.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.MouseMode = false
+	m, openCmd := m.handleRewindTimelineLoaded(rewindTimelineLoadedMsg{
+		mode: component.RewindModeRewind,
+		timeline: wire.RewindTimelineResult{
+			Position: 2,
+			Entries: []wire.RewindEntry{
+				{ID: "cp-1", Prompt: "p1", TurnID: "turn-1", ItemID: "user-1"},
+				{ID: "cp-2", Prompt: "p2", TurnID: "turn-2", ItemID: "user-2"},
+			},
+		},
+	})
+	if !m.InAltScreenOverlay || openCmd == nil {
+		t.Fatalf("RewindPicker did not enter alt-screen: alt=%t cmd=%t", m.InAltScreenOverlay, openCmd != nil)
+	}
+	prevModel, prevCmd := m.handleRewindPreviewLoaded(rewindPreviewLoadedMsg{
+		entry:   component.RewindPickerEntry{ItemID: "user-1", Prompt: "p1"},
+		preview: wire.RewindPreviewResult{Transcript: rawSnap},
+	})
+	fs = prevModel.(FullScreenOutputStateModel)
+	if prevCmd != nil {
+		t.Fatal("entering Rewind Preview from RewindPicker with MouseMode=false should not emit redundant EnterAltScreen")
+	}
+	backModel, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = backModel.(BasicStateModel)
+	if !m.RewindPickerVisible || !m.InAltScreenOverlay {
+		t.Fatalf("Esc from Rewind Preview should preserve RewindPicker and InAltScreenOverlay: visible=%t alt=%t", m.RewindPickerVisible, m.InAltScreenOverlay)
+	}
+	m, closeCmd := m.closeRewindPicker()
+	if m.InAltScreenOverlay || closeCmd == nil {
+		t.Fatalf("closing RewindPicker should exit alt-screen: alt=%t cmd=%t", m.InAltScreenOverlay, closeCmd != nil)
+	}
+}
+
+func TestMainBufferViewStrictlyRespectsHeightCapUnderHeavyStreamingAndPickers(t *testing.T) {
+	huge := strings.Repeat("streaming output line with details\n", 150)
+	for _, height := range []int{6, 12, 24} {
+		m := NewBasicStateModel()
+		updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		m = updated.(BasicStateModel)
+
+		if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "go", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		m.Receiving = true
+		updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+			Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+			GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseStreamingText,
+			Content: huge,
+		}})
+		m = updated.(BasicStateModel)
+		m.SetInput("line 1\nline 2\nline 3")
+
+		// 1. Plain streaming view: strictly <= height and shows truncation indicator.
+		view := ansi.Strip(m.View())
+		if lines := len(strings.Split(view, "\n")); lines > height {
+			t.Fatalf("height=%d streaming View() overflowed: %d > %d", height, lines, height)
+		}
+		if height >= 12 && !strings.Contains(view, "Ctrl+F for full view") {
+			t.Fatalf("height=%d truncated active tail missing Ctrl+F indicator:\n%s", height, view)
+		}
+
+		// 2. With SettingsPalette open inline.
+		m, _ = m.openSettingsPalette()
+		if lines := len(strings.Split(m.View(), "\n")); lines > height {
+			t.Fatalf("height=%d streaming+SettingsPalette overflowed: %d > %d", height, lines, height)
+		}
+		m, _ = m.closeSettingsPalette()
+
+		// 3. With ModelSelector open inline.
+		m.openModelSelector(&agent.SelectionRequest{
+			CommandID: "c1", Name: "models", Title: "Select model", Cancellable: true,
+			Options: []agent.SelectionOption{{ID: "a", Label: "A"}, {ID: "b", Label: "B"}},
+		})
+		if lines := len(strings.Split(m.View(), "\n")); lines > height {
+			t.Fatalf("height=%d streaming+ModelSelector overflowed: %d > %d", height, lines, height)
+		}
+		m.ModelSelectorVisible = false
+		m.Focus = FocusInputBox
+		m.resize(m.ViewWidth, m.ViewHeight)
+
+		// 4. With BackgroundDrawer open inline.
+		m.Subagents = []*SubagentTabState{{ID: "s1", Name: "worker", Status: agent.SubagentStatusRunning, Background: true}}
+		m.openBackgroundDrawer()
+		if lines := len(strings.Split(m.View(), "\n")); lines > height {
+			t.Fatalf("height=%d streaming+BackgroundDrawer overflowed: %d > %d", height, lines, height)
+		}
+	}
+}
+
+func TestSessionRewriteClearsMainBufferAndReRendersTargetSession(t *testing.T) {
+	log := installScrollbackRecorder(t)
+
+	m := NewBasicStateModel()
+	m.Agent = &browserFlowTestClient{}
+	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+
+	// 1. Session switch (completeBrowserAttach) clears main buffer + re-renders target finalized blocks,
+	// while keeping any live streaming item in View().
+	targetWindow := wire.Window{
+		Turns: []transcript.Turn{
+			{ID: "t1", State: transcript.StateSucceeded},
+			{ID: "t2", State: transcript.StateRunning},
+		},
+		Generations: []transcript.Generation{
+			{ID: "g1", TurnID: "t1", State: transcript.StateSucceeded},
+			{ID: "g2", TurnID: "t2", State: transcript.StateRunning},
+		},
+		Items: []transcript.Item{
+			{ID: "u1", TurnID: "t1", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "old finalized prompt"},
+			{ID: "a1", TurnID: "t1", GenerationID: "g1", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "old finalized reply"},
+			{ID: "a2", TurnID: "t2", GenerationID: "g2", Kind: transcript.KindAssistantText, State: transcript.StateStreaming, Text: "live streaming tail"},
+		},
+	}
+	m, attachCmd := m.completeBrowserAttach(sessionBrowserAttachResultMsg{
+		Row:    component.SessionBrowserRow{ID: "sess-2", Title: "Target Session"},
+		Attach: wire.SessionsAttachResult{SessionID: "sess-2", Role: "controller"},
+		Window: targetWindow,
+	})
+	runCmdRecording(attachCmd)
+	if len(*log) < 3 || (*log)[0].kind != "clear" || (*log)[0].text != mainBufferClearSeq {
+		t.Fatalf("expected clear sequence first on session switch, got %+v", *log)
+	}
+	if !strings.Contains(ansi.Strip((*log)[1].text), "old finalized prompt") || !strings.Contains(ansi.Strip((*log)[2].text), "old finalized reply") {
+		t.Fatalf("expected target finalized blocks re-emitted in order, got %+v", *log)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "live streaming tail") {
+		t.Fatalf("expected still-streaming item to render live in View():\n%s", ansi.Strip(m.View()))
+	}
+
+	// 2. Rewind from RewindPicker (InAltScreenOverlay=true) clears main buffer and re-emits rewound history.
+	*log = nil
+	m.RewindPickerVisible = true
+	m.InAltScreenOverlay = true
+	rewoundWindow := wire.Window{
+		Turns: []transcript.Turn{{ID: "rt1", State: transcript.StateSucceeded}},
+		Items: []transcript.Item{{ID: "ru1", TurnID: "rt1", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "rewound prompt"}},
+	}
+	m, rewindCmd := m.handleRewindExecuted(rewindExecutedMsg{
+		mode: component.RewindModeRewind,
+		result: wire.RewindExecuteResult{
+			Prompt: "rewound prompt",
+			Window: rewoundWindow,
+		},
+	})
+	if m.InAltScreenOverlay {
+		t.Fatal("handleRewindExecuted did not clear InAltScreenOverlay")
+	}
+	runCmdRecording(rewindCmd)
+	if len(*log) != 2 || (*log)[0].kind != "clear" || !strings.Contains(ansi.Strip((*log)[1].text), "rewound prompt") {
+		t.Fatalf("rewind did not clear + re-render target history cleanly: %+v", *log)
+	}
+}

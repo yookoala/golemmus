@@ -138,7 +138,7 @@ func (m *BasicStateModel) handleRewindPreviewLoaded(msg rewindPreviewLoadedMsg) 
 		return *m, nil
 	}
 	targetItemID := resolveRewindTargetItemID(snap, msg.entry)
-	return NewRewindPreviewFullScreenModel(m.GlobalState, previewConv, targetItemID, m.RewindPicker), enterFocusModeCmd(m.MouseMode)
+	return NewRewindPreviewFullScreenModel(m.GlobalState, previewConv, targetItemID, m.RewindPicker), enterFocusModeFromOverlayCmd(m.MouseMode)
 }
 
 func resolveRewindTargetItemID(snap transcript.Snapshot, entry component.RewindPickerEntry) string {
@@ -171,14 +171,15 @@ func (m *BasicStateModel) handleRewindConfirm(msg component.RewindConfirmMsg) (B
 
 func (m *BasicStateModel) handleRewindExecuted(msg rewindExecutedMsg) (BasicStateModel, tea.Cmd) {
 	m.RewindPickerVisible = false
-	exitCmd := m.exitAltScreenOverlayCmd()
 	if msg.err != nil {
+		exitCmd := m.exitAltScreenOverlayCmd()
 		m.OutputBox.AppendError(fmt.Errorf("rewind failed: %w", msg.err))
 		m.Focus = FocusInputBox
 		return *m, tea.Batch(exitCmd, m.InputBox.Focus())
 	}
 	conv, err := component.RestoreConversationModel(wire.SnapshotFromWindow(msg.result.Window))
 	if err != nil {
+		exitCmd := m.exitAltScreenOverlayCmd()
 		m.OutputBox.AppendError(fmt.Errorf("rewind restore failed: %w", err))
 		m.Focus = FocusInputBox
 		return *m, tea.Batch(exitCmd, m.InputBox.Focus())
@@ -203,7 +204,12 @@ func (m *BasicStateModel) handleRewindExecuted(msg rewindExecutedMsg) (BasicStat
 		m.SetInput(msg.result.Prompt)
 	}
 	m.Focus = FocusInputBox
-	return *m, tea.Batch(exitCmd, m.InputBox.Focus())
+	m.PendingMainBufferClear = true
+	m.FlushedBlockKeys = nil
+	if exitCmd := m.exitAltScreenOverlayCmd(); exitCmd != nil {
+		return *m, tea.Batch(exitCmd, m.InputBox.Focus())
+	}
+	return *m, tea.Batch(m.rewriteMainBufferCmd(), m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) handleTranscriptReset(msg hubTranscriptResetMsg) (BasicStateModel, tea.Cmd) {
@@ -239,5 +245,5 @@ func (m *BasicStateModel) handleViewerTranscriptResynced(msg viewerTranscriptRes
 	}
 	m.bindActiveConversation(true)
 	m.syncViewedTab(time.Now())
-	return *m, nil
+	return *m, m.rewriteMainBufferCmd()
 }

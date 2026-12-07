@@ -397,7 +397,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	// A session whose children started before this connection joined has no
 	// lifecycle events in the journal the connection replayed; ask the hub for
 	// its subagent snapshot so the tabs are there from the first frame.
-	return *m, tea.Batch(m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID))
+	return *m, tea.Batch(m.rewriteMainBufferCmd(), m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID))
 }
 
 // bashJobsSeedMsg carries one hub bash_jobs_state response back to the model.
