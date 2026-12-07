@@ -702,10 +702,11 @@ func renderCollapsedAssistantText(item transcript.Item, rawText, runner string, 
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 
 	var prefix string
+	label := "Said"
 	if streaming {
 		prefix = renderSpinnerPrefix(runner) + " "
+		label = "Saying"
 	}
-	label := "Say"
 	if !ascii {
 		label = titleStyle.Render(label)
 		if meta != "" {
