@@ -48,6 +48,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer logFile.Close()
+	tui.SetAppVersion(currentVersion())
 
 	var rootCmd = &cobra.Command{
 		Use:   "golemmus",

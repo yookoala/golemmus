@@ -95,9 +95,10 @@ func TestMainBufferWatermarkFlushesFinalizedBlocksOnceInOrder(t *testing.T) {
 	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
-	if len(*log) != 0 {
-		t.Fatalf("expected 0 prints on empty init, got %d", len(*log))
+	if len(*log) != 1 || !strings.Contains(ansi.Strip((*log)[0].text), "Go Lemmus") {
+		t.Fatalf("expected welcome banner printed once on init, got %+v", *log)
 	}
+	*log = nil
 
 	// 1. User message is finalized immediately -> flushed once.
 	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "hello world", "", ""); err != nil {
@@ -209,6 +210,7 @@ func TestMainBufferSuppressesPrintlnInAltScreenAndCatchesUpOnReturn(t *testing.T
 	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
+	*log = nil
 
 	// 1. Enter Focus Mode: finalized turns arriving while in Focus Mode MUST NOT call tea.Println.
 	fsModel, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
@@ -388,6 +390,7 @@ func TestSessionRewriteClearsMainBufferAndReRendersTargetSession(t *testing.T) {
 	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
+	*log = nil
 
 	// 1. Session switch (completeBrowserAttach) clears main buffer + re-renders target finalized blocks,
 	// while keeping any live streaming item in View().
@@ -412,11 +415,11 @@ func TestSessionRewriteClearsMainBufferAndReRendersTargetSession(t *testing.T) {
 		Window: targetWindow,
 	})
 	runCmdRecording(attachCmd)
-	if len(*log) < 3 || (*log)[0].kind != "clear" || (*log)[0].text != mainBufferClearSeq {
+	if len(*log) < 4 || (*log)[0].kind != "clear" || (*log)[0].text != mainBufferClearSeq {
 		t.Fatalf("expected clear sequence first on session switch, got %+v", *log)
 	}
-	if !strings.Contains(ansi.Strip((*log)[1].text), "old finalized prompt") || !strings.Contains(ansi.Strip((*log)[2].text), "old finalized reply") {
-		t.Fatalf("expected target finalized blocks re-emitted in order, got %+v", *log)
+	if !strings.Contains(ansi.Strip((*log)[1].text), "Go Lemmus") || !strings.Contains(ansi.Strip((*log)[2].text), "old finalized prompt") || !strings.Contains(ansi.Strip((*log)[3].text), "old finalized reply") {
+		t.Fatalf("expected welcome banner then target finalized blocks re-emitted in order, got %+v", *log)
 	}
 	if !strings.Contains(ansi.Strip(m.View()), "live streaming tail") {
 		t.Fatalf("expected still-streaming item to render live in View():\n%s", ansi.Strip(m.View()))
@@ -441,8 +444,8 @@ func TestSessionRewriteClearsMainBufferAndReRendersTargetSession(t *testing.T) {
 		t.Fatal("handleRewindExecuted did not clear InAltScreenOverlay")
 	}
 	runCmdRecording(rewindCmd)
-	if len(*log) != 2 || (*log)[0].kind != "clear" || !strings.Contains(ansi.Strip((*log)[1].text), "rewound prompt") {
-		t.Fatalf("rewind did not clear + re-render target history cleanly: %+v", *log)
+	if len(*log) != 3 || (*log)[0].kind != "clear" || !strings.Contains(ansi.Strip((*log)[1].text), "Go Lemmus") || !strings.Contains(ansi.Strip((*log)[2].text), "rewound prompt") {
+		t.Fatalf("rewind did not clear + re-render welcome banner and target history cleanly: %+v", *log)
 	}
 }
 
@@ -453,6 +456,7 @@ func TestMainBufferDoesNotPrematurelyFlushGrowingToolGroup(t *testing.T) {
 	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
+	*log = nil
 
 	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "inspect files", "", ""); err != nil {
 		t.Fatal(err)

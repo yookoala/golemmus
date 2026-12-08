@@ -127,6 +127,11 @@ type GlobalState struct {
 	// via tea.Println to the terminal's native main buffer.
 	FlushedBlockKeys map[string]bool
 
+	// WelcomeBannerPrinted records whether the per-session Go Lemmus mascot
+	// welcome banner has already been emitted to the main buffer for the
+	// current session. Reset on session switch / rewind / clear.
+	WelcomeBannerPrinted bool
+
 	// PendingMainBufferClear records that a main-buffer clear + full re-render
 	// is queued (e.g. triggered while in an alt-screen overlay) and must run
 	// upon returning to the main buffer.

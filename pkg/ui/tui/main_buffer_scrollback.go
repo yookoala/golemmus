@@ -25,6 +25,11 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 	if m.PendingMainBufferClear {
 		return m.rewriteMainBufferCmd()
 	}
+	var cmds []tea.Cmd
+	if !m.WelcomeBannerPrinted {
+		m.WelcomeBannerPrinted = true
+		cmds = append(cmds, mainBufferPrintln(renderWelcomeBanner(AppVersion(), m.welcomeDirectory(), m.ViewWidth)))
+	}
 	width := max(1, m.ViewWidth-2)
 	finalized, _ := component.PartitionTranscriptForMainBuffer(
 		m.Conversation.Transcript.Snapshot(),
@@ -36,19 +41,17 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 		m.OutputBox.SpinnerView(),
 		time.Now(),
 	)
-	if len(finalized) == 0 {
-		return nil
-	}
-	if m.FlushedBlockKeys == nil {
-		m.FlushedBlockKeys = make(map[string]bool, len(finalized))
-	}
-	var cmds []tea.Cmd
-	for _, block := range finalized {
-		if block.Key == "" || m.FlushedBlockKeys[block.Key] {
-			continue
+	if len(finalized) > 0 {
+		if m.FlushedBlockKeys == nil {
+			m.FlushedBlockKeys = make(map[string]bool, len(finalized))
 		}
-		m.FlushedBlockKeys[block.Key] = true
-		cmds = append(cmds, mainBufferPrintln(block.Content))
+		for _, block := range finalized {
+			if block.Key == "" || m.FlushedBlockKeys[block.Key] {
+				continue
+			}
+			m.FlushedBlockKeys[block.Key] = true
+			cmds = append(cmds, mainBufferPrintln(block.Content))
+		}
 	}
 	switch len(cmds) {
 	case 0:
@@ -62,6 +65,7 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 
 func (m *BasicStateModel) rewriteMainBufferCmd() tea.Cmd {
 	m.FlushedBlockKeys = nil
+	m.WelcomeBannerPrinted = false
 	if m.InAltScreenOverlay {
 		m.PendingMainBufferClear = true
 		return nil

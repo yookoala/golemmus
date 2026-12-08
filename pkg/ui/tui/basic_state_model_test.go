@@ -774,11 +774,11 @@ func TestBasicStateModelPreservesSettingsWhenReconstructingComponents(t *testing
 func TestBasicStateModel_Update(t *testing.T) {
 	m := NewBasicStateModel("initial prompt")
 
-	// Test WindowSizeMsg
+	// Test WindowSizeMsg (first resize emits the session welcome banner print cmd)
 	sizeMsg := tea.WindowSizeMsg{Width: 100, Height: 40}
 	updated, cmd := m.Update(sizeMsg)
-	if cmd != nil {
-		t.Fatalf("expected nil cmd for WindowSizeMsg, got %v", cmd)
+	if cmd == nil {
+		t.Fatalf("expected welcome banner cmd on initial WindowSizeMsg, got nil")
 	}
 
 	model, ok := updated.(BasicStateModel)

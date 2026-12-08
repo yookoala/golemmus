@@ -1782,7 +1782,7 @@ func (m BasicStateModel) View() string {
 			if maxActiveHeight >= 2 {
 				parts = append(parts, " ")
 			}
-		} else if len(m.FlushedBlockKeys) > 0 {
+		} else if len(m.FlushedBlockKeys) > 0 || m.WelcomeBannerPrinted {
 			parts = append(parts, " ")
 		}
 	}
