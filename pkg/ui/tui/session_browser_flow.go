@@ -280,8 +280,9 @@ func (m *BasicStateModel) createBrowserSession(directory string) (BasicStateMode
 	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), func() tea.Msg { return runHubCreate(client, directory) })
 }
 
-// runHubCreate performs the RPC sequence of one create: sessions_create, the
-// transcript tail of the fresh session, and the subscription re-point.
+// runHubCreate performs the RPC sequence of one create: sessions_create and
+// the subscription re-point. A freshly created session has an empty transcript,
+// so the redundant TranscriptWindow RPC is skipped.
 func runHubCreate(client HubClient, directory string) sessionBrowserCreateResultMsg {
 	msg := sessionBrowserCreateResultMsg{Directory: directory}
 	attach, err := client.CreateSession(directory)
@@ -296,13 +297,6 @@ func runHubCreate(client HubClient, directory string) sessionBrowserCreateResult
 		msg.Err = errors.New("session create returned no session id")
 		return msg
 	}
-	tail, tailErr := client.TranscriptWindow(attach.SessionID, tuiTailLimit, "")
-	if tailErr != nil {
-		msg.Err = tailErr
-		return msg
-	}
-	msg.Window = tail.Window
-	msg.HasMore = tail.HasMore
 	if watchErr := client.WatchSession(attach); watchErr != nil {
 		msg.Err = watchErr
 		return msg

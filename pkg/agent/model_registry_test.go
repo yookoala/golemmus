@@ -360,3 +360,189 @@ default_provider: local
 		t.Fatalf("warm-up after publication started %d calls, want a second refresh", got)
 	}
 }
+
+type asyncLoadModelProvider struct {
+	blockingModelProvider
+	loadStarted chan string
+	loadRelease chan struct{}
+}
+
+func (p *asyncLoadModelProvider) GetId() string { return "async-load-models-test" }
+func (p *asyncLoadModelProvider) LoadModel(_ *provider.ProviderConfig, modelID string) error {
+	select {
+	case p.loadStarted <- modelID:
+	default:
+	}
+	<-p.loadRelease
+	return nil
+}
+
+func TestModelRegistryRestoreLastModelIsNonBlockingForDynamicProvider(t *testing.T) {
+	blocking := &blockingModelProvider{
+		models:  []string{"default-model", "persisted-dynamic-model"},
+		release: make(chan struct{}),
+		done:    make(chan struct{}, 1),
+	}
+	provider.Index.Register(blocking)
+	t.Cleanup(func() { close(blocking.release) })
+
+	asyncProv := &asyncLoadModelProvider{
+		blockingModelProvider: blockingModelProvider{
+			release: make(chan struct{}),
+			done:    make(chan struct{}, 1),
+		},
+		loadStarted: make(chan string, 1),
+		loadRelease: make(chan struct{}),
+	}
+	provider.Index.Register(asyncProv)
+	t.Cleanup(func() {
+		close(asyncProv.release)
+		close(asyncProv.loadRelease)
+	})
+
+	database, err := db.InitDB(filepath.Join(t.TempDir(), "restore.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := database.RecordChoice("model", "persisted-dynamic-model", "cloud"); err != nil {
+		t.Fatal(err)
+	}
+
+	var appConfig config.Config
+	if err := yaml.Unmarshal([]byte(`
+providers:
+  cloud:
+    type: blocking-models-test
+    name: Cloud Provider
+    model: default-model
+  local-managed:
+    type: async-load-models-test
+    name: Local Managed
+    model: default-local
+    model_self_management: true
+default_provider: cloud
+`), &appConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	registry := newModelRegistry()
+	registry.ConfigureApp(&appConfig)
+	registry.SetDB(database)
+
+	// RestoreLastModel must return immediately without calling GetModelIds on the blocking provider.
+	done := make(chan struct{})
+	go func() {
+		registry.RestoreLastModel()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("RestoreLastModel blocked waiting for provider GetModelIds")
+	}
+
+	if got := blocking.callCount(); got != 0 {
+		t.Fatalf("RestoreLastModel called GetModelIds %d times, want 0", got)
+	}
+	state := registry.ActiveModelState()
+	if state.ProviderKey != "cloud" || state.ModelID != "persisted-dynamic-model" {
+		t.Fatalf("restored active route = %+v, want cloud/persisted-dynamic-model", state)
+	}
+	counts, err := database.GetChoiceCounts("model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := counts["cloud::persisted-dynamic-model"]; got != 1 {
+		t.Fatalf("choice count for cloud::persisted-dynamic-model = %d, want 1 (no duplicate record)", got)
+	}
+
+	// ModelSelfManagement provider: RestoreLastModel must not block on LoadModel,
+	// and must trigger LoadModel asynchronously in the background.
+	if err := database.RecordChoice("model", "managed-model-2", "local-managed"); err != nil {
+		t.Fatal(err)
+	}
+	done2 := make(chan struct{})
+	go func() {
+		registry.RestoreLastModel()
+		close(done2)
+	}()
+	select {
+	case <-done2:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("RestoreLastModel blocked waiting for ModelSelfManagement LoadModel")
+	}
+	state = registry.ActiveModelState()
+	if state.ProviderKey != "local-managed" || state.ModelID != "managed-model-2" {
+		t.Fatalf("restored managed route = %+v, want local-managed/managed-model-2", state)
+	}
+	select {
+	case loaded := <-asyncProv.loadStarted:
+		if loaded != "managed-model-2" {
+			t.Fatalf("async LoadModel called with %q, want managed-model-2", loaded)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected async LoadModel to be triggered for ModelSelfManagement provider")
+	}
+}
+
+func TestModelRegistryRestoreLastModelRejectsInvalidStaticAndUnknownRoutes(t *testing.T) {
+	blocking := &blockingModelProvider{
+		release: make(chan struct{}),
+		done:    make(chan struct{}, 1),
+	}
+	provider.Index.Register(blocking)
+	t.Cleanup(func() { close(blocking.release) })
+
+	var appConfig config.Config
+	if err := yaml.Unmarshal([]byte(`
+providers:
+  static:
+    type: blocking-models-test
+    name: Static Provider
+    model: allowed-1
+    models:
+      - allowed-1
+      - allowed-2
+  unregistered:
+    type: totally-unregistered-provider-type
+    name: Unregistered
+    model: ghost-model
+default_provider: static
+`), &appConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		providerKey string
+		modelID     string
+	}{
+		{name: "unknown provider", providerKey: "missing", modelID: "any-model"},
+		{name: "unregistered provider type", providerKey: "unregistered", modelID: "ghost-model"},
+		{name: "unlisted static model", providerKey: "static", modelID: "not-in-static-list"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			database, err := db.InitDB(filepath.Join(t.TempDir(), "reject.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := database.RecordChoice("model", tc.modelID, tc.providerKey); err != nil {
+				t.Fatal(err)
+			}
+			registry := newModelRegistry()
+			registry.ConfigureApp(&appConfig)
+			registry.SetDB(database)
+
+			registry.RestoreLastModel()
+			state := registry.ActiveModelState()
+			if state.ProviderKey != "static" || state.ModelID != "allowed-1" {
+				t.Fatalf("invalid persisted choice overwrote default: got %+v, want static/allowed-1", state)
+			}
+		})
+	}
+	if got := blocking.callCount(); got != 0 {
+		t.Fatalf("static/invalid restore calls invoked GetModelIds %d times, want 0", got)
+	}
+}

@@ -3746,6 +3746,9 @@ func TestSessionBrowserCreateSwitchesConversationView(t *testing.T) {
 	if len(client.createCalls) != 1 || client.createCalls[0] != "/work/a" {
 		t.Fatalf("create calls = %v, want the browsed folder", client.createCalls)
 	}
+	if len(client.tailCalls) != 0 {
+		t.Fatalf("TranscriptWindow calls during create = %v, want 0 (brand-new session skips redundant TranscriptWindow RPC)", client.tailCalls)
+	}
 	if client.watchedFor != "new-session" {
 		t.Fatalf("event watch = %q, want the new session", client.watchedFor)
 	}
@@ -3755,8 +3758,8 @@ func TestSessionBrowserCreateSwitchesConversationView(t *testing.T) {
 	if m.SessionTitle != "" {
 		t.Fatalf("view title = %q, want the fresh session untitled", m.SessionTitle)
 	}
-	if ids := conversationItemIDs(m.Conversation); len(ids) == 0 {
-		t.Fatalf("view after create = %+v, want the new session's baseline", ids)
+	if ids := conversationItemIDs(m.Conversation); len(ids) != 0 {
+		t.Fatalf("view after create = %+v, want empty transcript for brand-new session", ids)
 	}
 }
 

@@ -23,9 +23,10 @@ const (
 	// hubHealthCheckTimeout bounds the dial-and-ping wait for an autostarted
 	// hub child; hubShutdownWait is how long a graceful `shutdown` RPC gets
 	// before the child is killed.
-	hubHealthCheckTimeout = 10 * time.Second
-	hubShutdownWait       = 5 * time.Second
-	hubDialRetryInterval  = 150 * time.Millisecond
+	hubHealthCheckTimeout       = 10 * time.Second
+	hubShutdownWait             = 5 * time.Second
+	hubDialInitialRetryInterval = 15 * time.Millisecond
+	hubDialRetryInterval        = 150 * time.Millisecond
 	// privateHubDetachGrace is the --detach-grace value (idle warm-cooldown
 	// duration before eviction) autostart forwards to a private hub child.
 	// Autostart leaves --idle-timeout at the daemon default: a private hub
@@ -193,6 +194,7 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, p
 // hub answers, the child dies, or the health-check window runs out.
 func waitForHubChild(ctx context.Context, transport *hubTransport) (*tui.RemoteAgentClient, error) {
 	deadline := time.Now().Add(hubHealthCheckTimeout)
+	retryInterval := hubDialInitialRetryInterval
 	var lastErr error
 	for {
 		select {
@@ -213,11 +215,20 @@ func waitForHubChild(ctx context.Context, transport *hubTransport) (*tui.RemoteA
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("hub child did not become ready: %v (see %s)", lastErr, transport.logPath)
 		}
+		timer := time.NewTimer(retryInterval)
 		select {
+		case waitErr := <-transport.waitDone:
+			timer.Stop()
+			if waitErr != nil {
+				return nil, fmt.Errorf("hub child exited before it was ready: %w (see %s)", waitErr, transport.logPath)
+			}
+			return nil, fmt.Errorf("hub child exited before it was ready (see %s)", transport.logPath)
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(hubDialRetryInterval):
+		case <-timer.C:
 		}
+		retryInterval = min(retryInterval*2, hubDialRetryInterval)
 	}
 }
 

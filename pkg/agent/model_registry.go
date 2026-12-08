@@ -568,12 +568,72 @@ func (r *modelRegistry) ActiveModelState() ModelState {
 // --- history ---
 
 // RestoreLastModel loads the most recent model selected by the user.
-// Uses DB history if available, ignores error if the DB fails to read.
+// Restores persisted (provider, modelID) optimistically using only local config
+// validation so session startup never blocks on synchronous provider HTTP calls
+// (such as GetModelIds or LoadModel). If the restored provider uses
+// ModelSelfManagement, LoadModel is triggered asynchronously in the background.
 func (r *modelRegistry) RestoreLastModel() {
-	if r.db != nil {
-		lastSelection, err := r.db.GetLastChoice("model")
-		if err == nil && lastSelection != nil {
-			_ = r.switchActiveModelWithoutRecording(lastSelection.Provider, lastSelection.ChoiceID)
+	r.ioLock.RLock()
+	database := r.db
+	r.ioLock.RUnlock()
+	if database == nil {
+		return
+	}
+	lastSelection, err := database.GetLastChoice("model")
+	if err != nil || lastSelection == nil {
+		return
+	}
+	providerKey := lastSelection.Provider
+	modelID := lastSelection.ChoiceID
+	if modelID == "" {
+		return
+	}
+
+	r.ioLock.Lock()
+	if r.appConfig == nil {
+		r.ioLock.Unlock()
+		return
+	}
+	newProvider, exists := r.appConfig.Providers[providerKey]
+	if !exists {
+		r.ioLock.Unlock()
+		return
+	}
+	var providerType provider.ProviderType
+	if newProvider.Type != "" || newProvider.ModelSelfManagement {
+		var ok bool
+		providerType, ok = provider.Index.Get(newProvider.Type)
+		if !ok {
+			r.ioLock.Unlock()
+			return
 		}
+	}
+	if len(newProvider.Models) > 0 {
+		found := false
+		for _, candidate := range newProvider.Models {
+			if candidate == modelID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			r.ioLock.Unlock()
+			return
+		}
+	}
+	storedCfg := newProvider
+	r.activeProviderKey = providerKey
+	r.activeProviderCfg = &storedCfg
+	r.activeModel = modelID
+	shouldLoad := newProvider.ModelSelfManagement
+	loadCfg := newProvider
+	r.ioLock.Unlock()
+
+	if shouldLoad {
+		go func(cfg provider.ProviderConfig, pt provider.ProviderType, pKey, mID string) {
+			if loadErr := pt.LoadModel(&cfg, mID); loadErr != nil {
+				slog.Warn("background model load during restore failed", "provider", pKey, "model", mID, "error", loadErr)
+			}
+		}(loadCfg, providerType, providerKey, modelID)
 	}
 }
