@@ -1773,11 +1773,17 @@ func (m BasicStateModel) View() string {
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
-		if activeTail := m.activeTailView(width, maxActiveHeight); activeTail != "" {
+		tailCap := maxActiveHeight
+		if maxActiveHeight >= 2 {
+			tailCap = maxActiveHeight - 1
+		}
+		if activeTail := m.activeTailView(width, tailCap); activeTail != "" {
 			parts = append(parts, activeTail)
-			if len(strings.Split(activeTail, "\n"))+1 <= maxActiveHeight {
+			if maxActiveHeight >= 2 {
 				parts = append(parts, " ")
 			}
+		} else if len(m.FlushedBlockKeys) > 0 {
+			parts = append(parts, " ")
 		}
 	}
 	if statusHeight > 0 {

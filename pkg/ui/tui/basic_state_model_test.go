@@ -4045,8 +4045,8 @@ func TestBasicStateModelCursorBlinkAndTitleSyncDoNotFlickerOutputBottom(t *testi
 		t.Fatalf("YOffset changed on non-layout message: got %d, want %d", m.OutputBox.Viewport.YOffset, initialOffset)
 	}
 	viewLines := strings.Split(ansi.Strip(m.OutputBox.View()), "\n")
-	if got := strings.TrimSpace(viewLines[len(viewLines)-1]); got != "LAST-STREAM-LINE" {
-		t.Fatalf("last output row after blink = %q, want %q", got, "LAST-STREAM-LINE")
+	if len(viewLines) < 2 || strings.TrimSpace(viewLines[len(viewLines)-1]) != "" || strings.TrimSpace(viewLines[len(viewLines)-2]) != "LAST-STREAM-LINE" {
+		t.Fatalf("last two output rows after blink = %q / %q, want %q / %q", viewLines[len(viewLines)-2], viewLines[len(viewLines)-1], "LAST-STREAM-LINE", "")
 	}
 
 	// Trigger title arrival via hubSessionStatusMsg and confirm bottom stays pinned.
@@ -4056,8 +4056,8 @@ func TestBasicStateModelCursorBlinkAndTitleSyncDoNotFlickerOutputBottom(t *testi
 		t.Fatal("expected viewport to remain at bottom after hubSessionStatusMsg sets title")
 	}
 	viewLines = strings.Split(ansi.Strip(m.OutputBox.View()), "\n")
-	if got := strings.TrimSpace(viewLines[len(viewLines)-1]); got != "LAST-STREAM-LINE" {
-		t.Fatalf("last output row after title update = %q, want %q", got, "LAST-STREAM-LINE")
+	if len(viewLines) < 2 || strings.TrimSpace(viewLines[len(viewLines)-1]) != "" || strings.TrimSpace(viewLines[len(viewLines)-2]) != "LAST-STREAM-LINE" {
+		t.Fatalf("last two output rows after title update = %q / %q, want %q / %q", viewLines[len(viewLines)-2], viewLines[len(viewLines)-1], "LAST-STREAM-LINE", "")
 	}
 }
 

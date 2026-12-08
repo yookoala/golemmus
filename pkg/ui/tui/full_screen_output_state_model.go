@@ -473,10 +473,7 @@ func (m FullScreenOutputStateModel) View() string {
 		return m.statusBar()
 	}
 
-	lines := strings.Split(m.OutputBox.Content, "\n")
-	if m.OutputBox.Content == "" {
-		lines = nil
-	}
+	lines := m.displayLines()
 	start := min(m.OutputBox.Viewport.YOffset, max(0, len(lines)-m.contentHeight()))
 	end := min(len(lines), start+m.contentHeight())
 	visible := append([]string(nil), lines[start:end]...)
@@ -530,8 +527,18 @@ func (m *FullScreenOutputStateModel) syncLiveStatus(now time.Time) {
 	m.OutputBox.SetLiveStatus(outputLiveStatus(m.GlobalState.viewedState(), now))
 }
 
+// displayLines returns the rendered transcript lines plus one trailing empty
+// breathing-room line when non-empty, so scrolling to the bottom leaves 1 blank
+// row directly above the Focus Mode bottom bar.
+func (m FullScreenOutputStateModel) displayLines() []string {
+	if m.OutputBox.Content == "" {
+		return nil
+	}
+	return append(strings.Split(m.OutputBox.Content, "\n"), "")
+}
+
 func (m *FullScreenOutputStateModel) scroll(delta int) {
-	maxOffset := max(0, len(strings.Split(m.OutputBox.Content, "\n"))-m.contentHeight())
+	maxOffset := max(0, len(m.displayLines())-m.contentHeight())
 	m.OutputBox.Viewport.SetYOffset(min(max(0, m.OutputBox.Viewport.YOffset+delta), maxOffset))
 }
 
@@ -958,15 +965,13 @@ func (m FullScreenOutputStateModel) helpModal() string {
 }
 
 func (m FullScreenOutputStateModel) scrollPercent() string {
-	lineCount := 0
-	if m.OutputBox.Content != "" {
-		lineCount = len(strings.Split(m.OutputBox.Content, "\n"))
-	}
+	lineCount := len(m.displayLines())
 	maxOffset := max(0, lineCount-m.contentHeight())
 	if maxOffset == 0 {
 		return "100%"
 	}
-	return strconv.Itoa(m.OutputBox.Viewport.YOffset*100/maxOffset) + "%"
+	offset := min(max(0, m.OutputBox.Viewport.YOffset), maxOffset)
+	return strconv.Itoa(offset*100/maxOffset) + "%"
 }
 
 func (m *FullScreenOutputStateModel) popFocusNav(skipTabID string, skipDismissed bool) (bool, tea.Cmd) {

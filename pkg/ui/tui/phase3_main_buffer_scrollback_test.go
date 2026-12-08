@@ -527,3 +527,64 @@ func TestMainBufferDoesNotPrematurelyFlushGrowingToolGroup(t *testing.T) {
 		t.Fatalf("expected merged 2-tool group summary in scrollback, got %q", groupText)
 	}
 }
+
+func TestMainUIBreathingRoomWithFlushedScrollbackAndTruncatedActiveTail(t *testing.T) {
+	_ = installScrollbackRecorder(t)
+
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	m = updated.(BasicStateModel)
+
+	// 1. After flushing finalized transcript history (activeTail == ""), Main UI prepends
+	// 1 empty breathing-room line before InputBox.
+	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-1", "hello", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	runCmdRecording(m.flushFinalizedScrollbackCmd())
+	idleRows := strings.Split(ansi.Strip(m.View()), "\n")
+	if len(idleRows) == 0 || strings.TrimSpace(idleRows[0]) != "" {
+		t.Fatalf("expected leading blank breathing-room line after flushed scrollback, got row 0 = %q", idleRows[0])
+	}
+	if len(idleRows) > m.ViewHeight {
+		t.Fatalf("idle view with breathing room overflowed ViewHeight: %d > %d", len(idleRows), m.ViewHeight)
+	}
+
+	// 2. Huge truncated streaming activeTail still preserves 1 empty breathing-room line right
+	// before ActiveStatusBar / InputBox, while strictly respecting <= ViewHeight on short terminals.
+	huge := strings.Repeat("streaming output line\n", 120)
+	for _, height := range []int{6, 10, 16, 24} {
+		m2 := NewBasicStateModel()
+		updated, _ := m2.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		m2 = updated.(BasicStateModel)
+		if err := m2.Conversation.AppendUserMessageForTurn("u1", "turn-1", "go", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		m2.Receiving = true
+		updated, _ = m2.Update(agentEventMsg{event: &agent.Event{
+			Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+			GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseStreamingText,
+			Content: huge,
+		}})
+		m2 = updated.(BasicStateModel)
+		rows := strings.Split(ansi.Strip(m2.View()), "\n")
+		if len(rows) > height {
+			t.Fatalf("height=%d view overflowed: %d > %d", height, len(rows), height)
+		}
+		if height >= 10 {
+			// Find the ActiveStatusBar row ("Streaming") and verify the row immediately above it is blank.
+			statusIdx := -1
+			for i, r := range rows {
+				if strings.Contains(r, "Streaming") {
+					statusIdx = i
+					break
+				}
+			}
+			if statusIdx <= 0 {
+				t.Fatalf("height=%d expected ActiveStatusBar after active tail, rows=%q", height, rows)
+			}
+			if strings.TrimSpace(rows[statusIdx-1]) != "" {
+				t.Fatalf("height=%d expected blank breathing-room row immediately above ActiveStatusBar, got %q", height, rows[statusIdx-1])
+			}
+		}
+	}
+}

@@ -625,8 +625,8 @@ func TestOutputBoxSyncViewportHeightKeepsBottomPinnedWithoutTrailingBlanks(t *te
 		t.Fatal("expected viewport to remain at bottom after SetSize + SyncViewportHeight")
 	}
 	lines := strings.Split(ansi.Strip(model.View()), "\n")
-	if got := strings.TrimSpace(lines[len(lines)-1]); got != "FINAL-BOTTOM-LINE" {
-		t.Fatalf("last visible row after SetSize + SyncViewportHeight = %q, want %q (all rows: %q)", got, "FINAL-BOTTOM-LINE", lines)
+	if len(lines) < 2 || strings.TrimSpace(lines[len(lines)-1]) != "" || strings.TrimSpace(lines[len(lines)-2]) != "FINAL-BOTTOM-LINE" {
+		t.Fatalf("last two visible rows after SetSize + SyncViewportHeight = %q / %q, want %q / %q (all rows: %q)", lines[len(lines)-2], lines[len(lines)-1], "FINAL-BOTTOM-LINE", "", lines)
 	}
 
 	// Simulate session title appearing (viewport shrinks by 1 row).
@@ -636,8 +636,8 @@ func TestOutputBoxSyncViewportHeightKeepsBottomPinnedWithoutTrailingBlanks(t *te
 		t.Fatal("expected viewport to remain at bottom when title appears")
 	}
 	lines = strings.Split(ansi.Strip(model.View()), "\n")
-	if got := strings.TrimSpace(lines[len(lines)-1]); got != "FINAL-BOTTOM-LINE" {
-		t.Fatalf("last visible row after title appears = %q, want %q", got, "FINAL-BOTTOM-LINE")
+	if len(lines) < 2 || strings.TrimSpace(lines[len(lines)-1]) != "" || strings.TrimSpace(lines[len(lines)-2]) != "FINAL-BOTTOM-LINE" {
+		t.Fatalf("last two visible rows after title appears = %q / %q, want %q / %q", lines[len(lines)-2], lines[len(lines)-1], "FINAL-BOTTOM-LINE", "")
 	}
 
 	// Simulate manual scroll up: SyncViewportHeight must preserve non-bottom offset.

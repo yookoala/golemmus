@@ -673,7 +673,13 @@ func (m *OutputBoxCompModel) SetReasoningCollapsed(collapsed bool) {
 }
 
 func (m *OutputBoxCompModel) setViewportContent() {
-	m.Viewport.SetContent(m.Content)
+	if m.Content == "" {
+		m.Viewport.SetContent("")
+		return
+	}
+	// Include 1 trailing empty breathing-room line so Viewport.GotoBottom()
+	// aligns with Focus Mode's displayLines() and leaves 1 blank row above the bar.
+	m.Viewport.SetContent(m.Content + "\n")
 }
 
 func (m *OutputBoxCompModel) Refresh() {
@@ -1538,6 +1544,15 @@ func (m *OutputBoxCompModel) ActivateFocusedLine() tea.Cmd {
 	return nil
 }
 
+func (m *OutputBoxCompModel) lastNonGapRow() int {
+	for r := len(m.RowOwners) - 1; r >= 0; r-- {
+		if m.RowOwners[r] != "" {
+			return r
+		}
+	}
+	return -1
+}
+
 func (m *OutputBoxCompModel) ensureRowVisible(row int) {
 	if row < 0 {
 		return
@@ -1547,6 +1562,8 @@ func (m *OutputBoxCompModel) ensureRowVisible(row int) {
 	bottom := top + height
 	if row < top {
 		m.Viewport.SetYOffset(row)
+	} else if row == m.lastNonGapRow() && row+1 >= bottom {
+		m.Viewport.SetYOffset(row - height + 2)
 	} else if row >= bottom {
 		m.Viewport.SetYOffset(row - height + 1)
 	}

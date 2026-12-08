@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1615,5 +1616,95 @@ func TestFocusModeLineFirstNavStackSingleButtonBarAndReleaseClick(t *testing.T) 
 	}
 	if basicAfterCtrlC.OutputBox.CapturedItemID != "" {
 		t.Fatalf("Ctrl+C from Primary Focus Mode left stale CapturedItemID=%q", basicAfterCtrlC.OutputBox.CapturedItemID)
+	}
+}
+
+func TestFocusModeBottomBreathingRoomAndMidTranscriptFullHeight(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 12})
+	model = updated.(BasicStateModel)
+
+	var sb strings.Builder
+	for i := 1; i <= 40; i++ {
+		if i > 1 {
+			sb.WriteByte('\n')
+		}
+		fmt.Fprintf(&sb, "transcript line %d", i)
+	}
+	if err := model.Conversation.AppendUserMessageForTurn("u1", "turn-1", "show lines", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		GenerationState: agent.GenerationStateStarted, Phase: agent.TurnPhaseStreamingText,
+		Content: sb.String(),
+	}})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
+		Phase: agent.TurnPhaseCompleted, End: true,
+	}})
+	model = updated.(BasicStateModel)
+
+	fsModel, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := fsModel.(FullScreenOutputStateModel)
+
+	assertBottomBreathingRoom := func(label string, m FullScreenOutputStateModel) {
+		t.Helper()
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		if len(rows) != m.ViewHeight {
+			t.Fatalf("%s: view rows = %d, want %d", label, len(rows), m.ViewHeight)
+		}
+		// rows[len-1] is statusBar(); rows[len-2] must be the empty breathing-room line;
+		// rows[len-3] must be the last transcript line ("transcript line 40").
+		if strings.TrimSpace(rows[len(rows)-2]) != "" {
+			t.Fatalf("%s: expected empty breathing-room line directly above statusBar, got %q", label, rows[len(rows)-2])
+		}
+		if !strings.Contains(rows[len(rows)-3], "transcript line 40") {
+			t.Fatalf("%s: expected last transcript line above breathing-room line, got %q", label, rows[len(rows)-3])
+		}
+		if pct := m.scrollPercent(); pct != "100%" {
+			t.Fatalf("%s: scrollPercent() = %q, want 100%%", label, pct)
+		}
+	}
+
+	// 1. Initial entry (FocusLastRow -> MoveFocusToEnd -> GotoBottom).
+	assertBottomBreathingRoom("initial FocusLastRow", fs)
+
+	// 2. Scroll to top, then press End -> reveals bottom breathing-room line.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyHome})
+	fs = updated.(FullScreenOutputStateModel)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	fs = updated.(FullScreenOutputStateModel)
+	assertBottomBreathingRoom("End key", fs)
+
+	// 3. Step up from last row, scroll viewport so last row is at bottom edge, then press Down onto last row -> reveals breathing room.
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyUp})
+	fs = updated.(FullScreenOutputStateModel)
+	fs.scroll(-1)
+	updated, _ = fs.Update(tea.KeyMsg{Type: tea.KeyDown})
+	fs = updated.(FullScreenOutputStateModel)
+	assertBottomBreathingRoom("Down onto last row", fs)
+
+	// 4. Mouse wheel down to bottom -> reveals breathing room.
+	fs.scroll(-10)
+	fs.scroll(100)
+	assertBottomBreathingRoom("mouse wheel down", fs)
+
+	// 5. Mid-transcript scrolling uses ALL contentHeight() rows (no wasted blank line at bottom).
+	fs.OutputBox.Viewport.SetYOffset(10)
+	midRows := strings.Split(ansi.Strip(fs.View()), "\n")
+	if strings.TrimSpace(midRows[len(midRows)-2]) == "" {
+		t.Fatalf("mid-transcript view wasted bottom content row: %q", midRows)
+	}
+
+	// 6. Hovering and clicking the trailing blank line (row == len(RowOwners)) is a safe no-op.
+	fs.scroll(100)
+	prevFocus := fs.OutputBox.FocusedRow
+	trailingRow := len(fs.OutputBox.RowOwners)
+	fs.OutputBox.HoverAtRow(trailingRow)
+	_ = fs.OutputBox.ClickAt(4, trailingRow)
+	if fs.OutputBox.FocusedRow != prevFocus {
+		t.Fatalf("hover/click on trailing blank line changed FocusedRow from %d to %d", prevFocus, fs.OutputBox.FocusedRow)
 	}
 }
