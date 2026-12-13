@@ -203,3 +203,234 @@ func TestErrorResponseUnwrapping(t *testing.T) {
 		t.Fatalf("missing unwrapped error sections:\n%s", rendered.Content)
 	}
 }
+
+func TestPhase2ToolRenderersAll13Tools(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+
+	cases := []struct {
+		name           string
+		toolName       string
+		args           string
+		result         string
+		wantCollapsed  string
+		wantExpanded   []string
+		forbidExpanded []string
+	}{
+		{
+			name:          "grep with matches",
+			toolName:      "grep",
+			args:          `{"args":["-rn","TODO","pkg/"]}`,
+			result:        `{"status":"success","stdout":"pkg/a.go:12:// TODO fix\npkg/a.go:30:// TODO clean\npkg/b.go:5:// TODO test\n"}`,
+			wantCollapsed: `Grep "TODO" pkg/ (3 matches in 2 files)`,
+			wantExpanded:  []string{"pkg/a.go", "12:", "// TODO fix", "pkg/b.go", "5:"},
+		},
+		{
+			name:          "grep zero matches",
+			toolName:      "grep",
+			args:          `{"args":["needle","src/"]}`,
+			result:        `{"status":"success","stdout":""}`,
+			wantCollapsed: `Grep "needle" src/ (No matches)`,
+			wantExpanded:  []string{"No matches"},
+		},
+		{
+			name:          "find paths",
+			toolName:      "find",
+			args:          `{"args":[".","-name","*.go"]}`,
+			result:        `{"status":"success","stdout":"./main.go\n./pkg/app.go\n"}`,
+			wantCollapsed: `Find . -name *.go (2 paths)`,
+			wantExpanded:  []string{"./main.go", "./pkg/app.go"},
+		},
+		{
+			name:          "find empty",
+			toolName:      "find",
+			args:          `{"args":[".","-name","*.xyz"]}`,
+			result:        `{"status":"success","stdout":""}`,
+			wantCollapsed: `Find . -name *.xyz (0 paths)`,
+			wantExpanded:  []string{"No files found"},
+		},
+		{
+			name:          "glob_search",
+			toolName:      "glob_search",
+			args:          `{"pattern":"pkg/**/*.go"}`,
+			result:        "pkg/a.go\npkg/b.go\n",
+			wantCollapsed: `Glob pkg/**/*.go (2 files)`,
+			wantExpanded:  []string{"pkg/a.go", "pkg/b.go"},
+		},
+		{
+			name:          "git status",
+			toolName:      "git",
+			args:          `{"args":["status","--short"]}`,
+			result:        `{"status":"success","stdout":" M pkg/a.go\n?? pkg/new.go\n D pkg/old.go\n"}`,
+			wantCollapsed: `Git status --short`,
+			wantExpanded:  []string{"M", "pkg/a.go", "??", "pkg/new.go", "D", "pkg/old.go"},
+		},
+		{
+			name:          "git diff",
+			toolName:      "git",
+			args:          `{"args":["diff","pkg/a.go"]}`,
+			result:        `{"status":"success","stdout":"diff --git a/pkg/a.go b/pkg/a.go\n@@ -1,2 +1,2 @@\n-old\n+new\n"}`,
+			wantCollapsed: `Git diff pkg/a.go`,
+			wantExpanded:  []string{"diff --git", "@@ -1,2 +1,2 @@", "-old", "+new"},
+		},
+		{
+			name:          "git log",
+			toolName:      "git",
+			args:          `{"args":["log","-n","2","--oneline"]}`,
+			result:        `{"status":"success","stdout":"abc1234 feat: add feature\ndef5678 fix: bug\n"}`,
+			wantCollapsed: `Git log -n 2 --oneline`,
+			wantExpanded:  []string{"abc1234", "feat: add feature"},
+		},
+		{
+			name:           "inspect_bash",
+			toolName:       "inspect_bash",
+			args:           `{"job_id":"job-42"}`,
+			result:         `{"status":"success","job_id":"job-42","state":"succeeded","exit_code":0,"stream":"mixed","truncated":true,"output":"line one\nline two\n"}`,
+			wantCollapsed:  `Inspect bash job-42 (succeeded, exit 0)`,
+			wantExpanded:   []string{"Job: job-42", "State: succeeded", "Exit: 0", "[truncated]", "line one", "line two"},
+			forbidExpanded: []string{`\n`},
+		},
+		{
+			name:          "terminate_bash",
+			toolName:      "terminate_bash",
+			args:          `{"job_id":"job-42","reason":"timed out"}`,
+			result:        `{"status":"success","job_id":"job-42","state":"terminated","message":"Terminated bash job job-42: timed out"}`,
+			wantCollapsed: `Terminate bash job-42`,
+			wantExpanded:  []string{"Terminated bash job job-42: timed out"},
+		},
+		{
+			name:          "inspect_subagent",
+			toolName:      "inspect_subagent",
+			args:          `{"subagent_id":"sub-7"}`,
+			result:        `{"subagent_id":"sub-7","name":"research","status":"running","phase":"executing_tool","recent_messages":["assistant: checking files","tool: read main.go"]}`,
+			wantCollapsed: `Inspect subagent sub-7 (running, 2 turns)`,
+			wantExpanded:  []string{"Subagent: sub-7", "Status: running", "Profile: research", "[assistant]", "checking files"},
+		},
+		{
+			name:          "terminate_subagent",
+			toolName:      "terminate_subagent",
+			args:          `{"subagent_id":"sub-7","reason":"no longer needed"}`,
+			result:        `{"subagent_id":"sub-7","status":"canceled"}`,
+			wantCollapsed: `Terminate subagent sub-7`,
+			wantExpanded:  []string{"Terminated subagent sub-7 (canceled)", "Reason: no longer needed"},
+		},
+		{
+			name:          "list_skills",
+			toolName:      "list_skills",
+			args:          `{}`,
+			result:        "Available skills:\n- pdf: Read PDF files\n- git-ops: Git helpers\n",
+			wantCollapsed: `List skills (2 available)`,
+			wantExpanded:  []string{"pdf", "Read PDF files", "git-ops"},
+		},
+		{
+			name:          "skill markdown",
+			toolName:      "skill",
+			args:          `{"name":"pdf"}`,
+			result:        "# PDF Skill\n\nUse **pdftotext** to extract text.",
+			wantCollapsed: `Load skill "pdf"`,
+			wantExpanded:  []string{"PDF Skill", "pdftotext"},
+		},
+		{
+			name:          "golemmus_models",
+			toolName:      "golemmus_models",
+			args:          `{}`,
+			result:        `[{"model":"openai/gpt-5","provider":"OpenAI","active":true},{"model":"anthropic/claude","provider":"Anthropic","active":false}]`,
+			wantCollapsed: `List models (2 configured)`,
+			wantExpanded:  []string{"OpenAI", "● openai/gpt-5", "Anthropic", "anthropic/claude"},
+		},
+		{
+			name:          "golemmus_agents list",
+			toolName:      "golemmus_agents",
+			args:          `{}`,
+			result:        `[{"name":"default","model":"openai/gpt-5","active":true},{"name":"reviewer","description":"Reviews code","model":"anthropic/claude","active":false}]`,
+			wantCollapsed: `List agent profiles (2)`,
+			wantExpanded:  []string{"● default", "reviewer", "Reviews code"},
+		},
+		{
+			name:          "golemmus_agents inspect",
+			toolName:      "golemmus_agents",
+			args:          `{"name":"reviewer"}`,
+			result:        `{"name":"reviewer","description":"Reviews code","model":"anthropic/claude","permissions":[{"action":"read","resource":"*","effect":"allow"}],"prompt":"# Reviewer\n\nBe thorough."}`,
+			wantCollapsed: `Inspect agent "reviewer"`,
+			wantExpanded:  []string{"Name: reviewer", "Model: anthropic/claude", "Permissions: allow read(*)", "Be thorough."},
+		},
+		{
+			name:          "golemmus_agents_md present",
+			toolName:      "golemmus_agents_md",
+			args:          `{}`,
+			result:        "# Project Rules\n\n1. Run tests.",
+			wantCollapsed: `Read local AGENTS.md`,
+			wantExpanded:  []string{"Project Rules", "Run tests."},
+		},
+		{
+			name:          "golemmus_agents_md missing",
+			toolName:      "golemmus_agents_md",
+			args:          `{}`,
+			result:        "No local AGENTS.md found.",
+			wantCollapsed: `Read local AGENTS.md`,
+			wantExpanded:  []string{"No local AGENTS.md found."},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := makeToolSnapshot(tc.toolName, tc.args, tc.result, "", transcript.StateSucceeded, nil)
+
+			collapsed, err := renderTranscriptWithState(snap, 90, "", nil, nil)
+			if err != nil {
+				t.Fatalf("render collapsed: %v", err)
+			}
+			assertLinesFitWidth(t, collapsed.Content, 90)
+			if plain := ansi.Strip(collapsed.Content); !strings.Contains(plain, tc.wantCollapsed) {
+				t.Errorf("collapsed = %q, want substring %q", plain, tc.wantCollapsed)
+			}
+
+			expanded, err := renderTranscriptWithState(snap, 90, "", map[string]bool{"tool-1": true}, nil)
+			if err != nil {
+				t.Fatalf("render expanded: %v", err)
+			}
+			assertLinesFitWidth(t, expanded.Content, 90)
+			expPlain := ansi.Strip(expanded.Content)
+			for _, want := range tc.wantExpanded {
+				if !strings.Contains(expPlain, want) {
+					t.Errorf("expanded missing %q:\n%s", want, expPlain)
+				}
+			}
+			for _, forbid := range tc.forbidExpanded {
+				if strings.Contains(expPlain, forbid) {
+					t.Errorf("expanded should not contain %q:\n%s", forbid, expPlain)
+				}
+			}
+		})
+	}
+}
+
+func TestAll18ToolsGracefulOnMalformedAndErrorInputs(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.Ascii)
+	tools := []string{
+		"read", "edit_file", "write_file", "append_file", "delete_file",
+		"grep", "find", "glob_search", "git",
+		"inspect_bash", "terminate_bash", "inspect_subagent", "terminate_subagent",
+		"list_skills", "skill", "golemmus_models", "golemmus_agents", "golemmus_agents_md",
+	}
+	for _, name := range tools {
+		t.Run(name+"_malformed", func(t *testing.T) {
+			snap := makeToolSnapshot(name, `{bad json`, `{also bad json`, "", transcript.StateSucceeded, nil)
+			rendered, err := renderTranscriptWithState(snap, 60, "", map[string]bool{"tool-1": true}, nil)
+			if err != nil {
+				t.Fatalf("render failed: %v", err)
+			}
+			assertLinesFitWidth(t, rendered.Content, 60)
+		})
+		t.Run(name+"_error", func(t *testing.T) {
+			snap := makeToolSnapshot(name, `{}`, `{"status":"error","error":"boom","stderr":"trace"}`, "boom", transcript.StateFailed, nil)
+			rendered, err := renderTranscriptWithState(snap, 60, "", map[string]bool{"tool-1": true}, nil)
+			if err != nil {
+				t.Fatalf("render failed: %v", err)
+			}
+			assertLinesFitWidth(t, rendered.Content, 60)
+			if !strings.Contains(rendered.Content, "boom") {
+				t.Errorf("expected error text in output:\n%s", rendered.Content)
+			}
+		})
+	}
+}

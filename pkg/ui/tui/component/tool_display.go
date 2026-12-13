@@ -163,6 +163,32 @@ func renderRichToolSummary(item transcript.Item, runner string) (string, bool) {
 		body = summarizeDeleteFileTool(item, ascii)
 	case "read":
 		body = summarizeReadFileTool(item)
+	case "grep":
+		body = summarizeGrepTool(item)
+	case "find":
+		body = summarizeFindTool(item)
+	case "glob_search":
+		body = summarizeGlobSearchTool(item)
+	case "git":
+		body = summarizeGitTool(item)
+	case "inspect_bash":
+		body = summarizeInspectBashTool(item)
+	case "terminate_bash":
+		body = summarizeTerminateBashTool(item)
+	case "inspect_subagent":
+		body = summarizeInspectSubagentTool(item)
+	case "terminate_subagent":
+		body = summarizeTerminateSubagentTool(item)
+	case "list_skills":
+		body = summarizeListSkillsTool(item)
+	case "skill":
+		body = summarizeSkillTool(item)
+	case "golemmus_models":
+		body = summarizeGolemmusModelsTool(item)
+	case "golemmus_agents":
+		body = summarizeGolemmusAgentsTool(item)
+	case "golemmus_agents_md":
+		body = summarizeGolemmusAgentsMDTool()
 	default:
 		return "", false
 	}
@@ -414,6 +440,32 @@ func renderExpandedToolLines(item transcript.Item, runner string, wrapWidth int)
 		body = renderExpandedDeleteFile(item, wrapWidth)
 	case "read":
 		body = renderExpandedReadFile(item, wrapWidth)
+	case "grep":
+		body = renderExpandedGrep(item, wrapWidth)
+	case "find":
+		body = renderExpandedFind(item, wrapWidth)
+	case "glob_search":
+		body = renderExpandedGlobSearch(item, wrapWidth)
+	case "git":
+		body = renderExpandedGit(item, wrapWidth)
+	case "inspect_bash":
+		body = renderExpandedInspectBash(item, wrapWidth)
+	case "terminate_bash":
+		body = renderExpandedTerminateBash(item, wrapWidth)
+	case "inspect_subagent":
+		body = renderExpandedInspectSubagent(item, wrapWidth)
+	case "terminate_subagent":
+		body = renderExpandedTerminateSubagent(item, wrapWidth)
+	case "list_skills":
+		body = renderExpandedListSkills(item, wrapWidth)
+	case "skill":
+		body = renderExpandedMarkdownTool(item.Tool.Result, "", wrapWidth)
+	case "golemmus_models":
+		body = renderExpandedGolemmusModels(item, wrapWidth)
+	case "golemmus_agents":
+		body = renderExpandedGolemmusAgents(item, wrapWidth)
+	case "golemmus_agents_md":
+		body = renderExpandedMarkdownTool(item.Tool.Result, "No local AGENTS.md found.", wrapWidth)
 	default:
 		body = renderGenericExpandedToolBody(item, wrapWidth)
 	}
