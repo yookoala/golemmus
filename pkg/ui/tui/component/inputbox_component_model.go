@@ -395,21 +395,13 @@ func (m InputBoxCompModel) View() string {
 			rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, content, inputBackground))
 		}
 	}
-	if surfaceHeight >= 5 {
+	if surfaceHeight >= 3 {
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, "", accentColor))
 	}
 	for _, line := range textRows {
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, line, accentColor))
 	}
-	if surfaceHeight >= 3 {
-		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, "", accentColor))
-	}
 	if surfaceHeight >= 2 {
-		footer := inputFooterText(m.Model, m.Provider, contentWidth)
-		footer = lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(footer)
-		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, footer, accentColor))
-	}
-	if surfaceHeight >= 4 {
 		rows = append(rows, inputHalfRow(width, accentWidth, accentColor))
 	}
 	return strings.Join(rows, "\n")
@@ -422,10 +414,10 @@ func (m InputBoxCompModel) dimensions() (int, int) {
 	}
 	height := m.Height
 	if height <= 0 {
-		height = max(5, m.TextArea.Height()+4)
+		height = max(3, m.TextArea.Height()+2)
 	}
 	if visible := m.PaletteRows(); visible > 0 {
-		height = max(height, 5+visible)
+		height = max(height, 3+visible)
 	}
 	return width, height
 }
@@ -444,8 +436,8 @@ func inputHorizontalLayout(width int) (contentWidth, accentWidth, padding int) {
 }
 
 func inputViewportHeight(height int) int {
-	if height >= 5 {
-		return max(1, height-4)
+	if height >= 3 {
+		return max(1, height-2)
 	}
 	return 1
 }

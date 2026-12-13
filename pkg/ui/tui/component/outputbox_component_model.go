@@ -35,6 +35,7 @@ type OpenTableModalMsg struct {
 
 type OutputBoxCompModel struct {
 	Content            string
+	HeaderBanner       string
 	Title              string
 	Width              int
 	Height             int
@@ -393,6 +394,13 @@ func (m *OutputBoxCompModel) IsTableCapturable(tableID string) bool {
 	return m.CapturableItems != nil && m.CapturableItems[tableID]
 }
 
+// IsOnCapturableTableRow reports whether FocusedRow is on an overflowing
+// Markdown Table that supports 2D panning capture.
+func (m *OutputBoxCompModel) IsOnCapturableTableRow() bool {
+	_, ok := m.capturableTableAtRow(m.FocusedRow)
+	return ok
+}
+
 func (m *OutputBoxCompModel) capturableTableAtRow(row int) (string, bool) {
 	if row < 0 || row >= len(m.RowOwners) {
 		return "", false
@@ -632,6 +640,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 		focusedRow:           m.FocusedRow,
 		showFocus:            m.showFocusLine(),
 		focusedTableID:       focusedTableID,
+		headerBanner:         m.HeaderBanner,
 	})
 	if err != nil {
 		return

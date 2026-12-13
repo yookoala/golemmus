@@ -74,8 +74,8 @@ func shortenWelcomeDirectory(dir string) string {
 	return trimmed
 }
 
-func (m BasicStateModel) welcomeDirectory() string {
-	if dir := strings.TrimSpace(m.SessionDirectory); dir != "" {
+func (g GlobalState) welcomeDirectory() string {
+	if dir := strings.TrimSpace(g.SessionDirectory); dir != "" {
 		return dir
 	}
 	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {

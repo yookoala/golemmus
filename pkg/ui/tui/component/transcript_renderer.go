@@ -21,6 +21,17 @@ const (
 	widgetColorAssistant     = "#5EEAD4"
 	widgetColorRewindTarget  = "#F59E0B"
 
+	widgetColorPromptDim        = "#2B6B63"
+	widgetColorThinkingDim      = "#475569"
+	widgetColorToolDim          = "#2E4D78"
+	widgetColorSubagentSetupDim = "#64748B"
+	widgetColorNoticeDim        = "#64748B"
+	widgetColorAssistantDim     = "#2B6B63"
+	widgetColorRewindTargetDim  = "#925E07"
+
+	focusLineTintBg     = "#161E2E"
+	userFocusLineTintBg = "#1B283D"
+
 	statusColorSuccess = "#22C55E"
 	statusColorFailure = "#EF4444"
 	statusColorWarning = "#F59E0B"
@@ -109,21 +120,24 @@ type transcriptRenderCacheKey struct {
 }
 
 type transcriptRenderCacheEntry struct {
-	key             transcriptRenderCacheKey
-	lines           []string
-	visible         bool
-	rowCount        int
-	isExpanded      bool
-	isUserSurface   bool
-	userAccentWidth int
-	edgeColor       string
-	hasUnfocusedBar bool
-	useStreamSpin   bool
-	spinnerText     string
-	tableSpans      []MarkdownTableSpan
-	subfieldSpans   []SubfieldSpan
-	hitRegions      []MouseHitRegion
-	actionBars      []actionBarSpec
+	key              transcriptRenderCacheKey
+	lines            []string
+	visible          bool
+	rowCount         int
+	isExpanded       bool
+	isUserSurface    bool
+	userAccentWidth  int
+	edgeColor        string
+	dimEdgeColor     string
+	hasUnfocusedBar  bool
+	hasLine0Bar      bool
+	line0Collapsible bool
+	useStreamSpin    bool
+	spinnerText      string
+	tableSpans       []MarkdownTableSpan
+	subfieldSpans    []SubfieldSpan
+	hitRegions       []MouseHitRegion
+	actionBars       []actionBarSpec
 }
 
 type transcriptRenderOptions struct {
@@ -143,6 +157,7 @@ type transcriptRenderOptions struct {
 	showFocus            bool
 	focusedTableID       string
 	frozen               bool
+	headerBanner         string
 }
 
 // RenderFrozenTranscriptItem renders a single transcript item for immutable
@@ -183,8 +198,91 @@ func RenderFrozenTranscriptItem(item transcript.Item, width int, bashStates map[
 // FrozenScrollbackBlock represents one finalized (immutable) transcript block
 // ready to be emitted once to the terminal's native main scrollback buffer.
 type FrozenScrollbackBlock struct {
-	Key     string
-	Content string
+	Key      string
+	Content  string
+	Expanded bool
+}
+
+func isFinalizedItemExpanded(item transcript.Item, trimmedContent string, reasoningCollapsed bool) bool {
+	if strings.Contains(trimmedContent, "\n") {
+		return true
+	}
+	switch item.Kind {
+	case transcript.KindUserMessage, transcript.KindAssistantText, transcript.KindSubagentSetup:
+		return true
+	case transcript.KindReasoning:
+		return !reasoningCollapsed
+	default:
+		return false
+	}
+}
+
+// ActiveTailStartsExpanded reports whether the first unfinalized block in
+// snapshot (the start of the active tail) is an expanded widget/group.
+func ActiveTailStartsExpanded(
+	snapshot transcript.Snapshot,
+	receiving bool,
+	reasoningCollapsed bool,
+	bashStates map[string]BashWidgetStatus,
+	subagentInfos map[string]SubagentWidgetInfo,
+) bool {
+	if len(snapshot.Items) == 0 {
+		return false
+	}
+	blocks := groupTranscriptItems(snapshot.Items)
+	finalizedCount := countFinalizedMainBufferBlocks(blocks, receiving, bashStates, subagentInfos)
+	if finalizedCount >= len(blocks) {
+		return false
+	}
+	first := blocks[finalizedCount]
+	if first.Group != nil {
+		return toolGroupIsExpandedWithBash(*first.Group, nil, bashStates)
+	}
+	if first.Item != nil {
+		return isFinalizedItemExpanded(*first.Item, first.Item.Text, reasoningCollapsed)
+	}
+	return false
+}
+
+func countFinalizedMainBufferBlocks(
+	blocks []transcriptRenderBlock,
+	receiving bool,
+	bashStates map[string]BashWidgetStatus,
+	subagentInfos map[string]SubagentWidgetInfo,
+) int {
+	finalizedCount := 0
+	for idx, block := range blocks {
+		if block.Group != nil {
+			// A tool group at the very end of an actively receiving turn may
+			// still accumulate additional consecutive tool calls.
+			if receiving && idx == len(blocks)-1 {
+				break
+			}
+			allDone := true
+			for _, child := range block.Group.Items {
+				if !isTranscriptItemFinalizedForMainBuffer(child, bashStates, subagentInfos) {
+					allDone = false
+					break
+				}
+			}
+			if !allDone {
+				break
+			}
+			finalizedCount++
+		} else if block.Item != nil {
+			// A trailing single tool call during an actively receiving turn may
+			// merge into a multi-tool group if another tool of the same category
+			// follows; keep it in the active tail until closed.
+			if receiving && idx == len(blocks)-1 && block.Item.Kind == transcript.KindToolInvocation {
+				break
+			}
+			if !isTranscriptItemFinalizedForMainBuffer(*block.Item, bashStates, subagentInfos) {
+				break
+			}
+			finalizedCount++
+		}
+	}
+	return finalizedCount
 }
 
 func isTranscriptItemFinalizedForMainBuffer(item transcript.Item, bashStates map[string]BashWidgetStatus, subagentInfos map[string]SubagentWidgetInfo) bool {
@@ -236,38 +334,7 @@ func PartitionTranscriptForMainBuffer(
 		now = time.Now()
 	}
 	blocks := groupTranscriptItems(snapshot.Items)
-	finalizedCount := 0
-	for idx, block := range blocks {
-		if block.Group != nil {
-			// A tool group at the very end of an actively receiving turn may
-			// still accumulate additional consecutive tool calls.
-			if receiving && idx == len(blocks)-1 {
-				break
-			}
-			allDone := true
-			for _, child := range block.Group.Items {
-				if !isTranscriptItemFinalizedForMainBuffer(child, bashStates, subagentInfos) {
-					allDone = false
-					break
-				}
-			}
-			if !allDone {
-				break
-			}
-			finalizedCount++
-		} else if block.Item != nil {
-			// A trailing single tool call during an actively receiving turn may
-			// merge into a multi-tool group if another tool of the same category
-			// follows; keep it in the active tail until closed.
-			if receiving && idx == len(blocks)-1 && block.Item.Kind == transcript.KindToolInvocation {
-				break
-			}
-			if !isTranscriptItemFinalizedForMainBuffer(*block.Item, bashStates, subagentInfos) {
-				break
-			}
-			finalizedCount++
-		}
-	}
+	finalizedCount := countFinalizedMainBufferBlocks(blocks, receiving, bashStates, subagentInfos)
 
 	var collapsedMap map[string]bool
 	if reasoningCollapsed {
@@ -294,9 +361,11 @@ func PartitionTranscriptForMainBuffer(
 				frozen:        true,
 			})
 			if err == nil && strings.TrimSpace(ansi.Strip(rendered.Content)) != "" {
+				trimmed := strings.TrimPrefix(rendered.Content, "\n")
 				finalized = append(finalized, FrozenScrollbackBlock{
-					Key:     block.Group.ID,
-					Content: rendered.Content,
+					Key:      block.Group.ID,
+					Content:  trimmed,
+					Expanded: strings.Contains(trimmed, "\n") || toolGroupIsExpandedWithBash(*block.Group, nil, bashStates),
 				})
 			}
 		} else if block.Item != nil {
@@ -309,9 +378,11 @@ func PartitionTranscriptForMainBuffer(
 				frozen:        true,
 			})
 			if err == nil && strings.TrimSpace(ansi.Strip(rendered.Content)) != "" {
+				trimmed := strings.TrimPrefix(rendered.Content, "\n")
 				finalized = append(finalized, FrozenScrollbackBlock{
-					Key:     string(block.Item.ID),
-					Content: rendered.Content,
+					Key:      string(block.Item.ID),
+					Content:  trimmed,
+					Expanded: isFinalizedItemExpanded(*block.Item, trimmed, reasoningCollapsed),
 				})
 			}
 		}
@@ -429,6 +500,19 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 	var rowOwners []string
 	var hitRegions []MouseHitRegion
 	row := 0
+	hasHeaderBanner := false
+	if opts.headerBanner != "" {
+		banner := strings.TrimRight(opts.headerBanner, "\n")
+		if banner != "" {
+			hasHeaderBanner = true
+			content.WriteString(banner)
+			bannerLines := strings.Count(banner, "\n") + 1
+			for i := 0; i < bannerLines; i++ {
+				rowOwners = append(rowOwners, "")
+			}
+			row += bannerLines
+		}
+	}
 	visibleItemCount := 0
 	prevExpanded := false
 	var streamingItemID transcript.ItemID
@@ -456,6 +540,10 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 				} else {
 					content.WriteString("\n")
 				}
+			} else if hasHeaderBanner {
+				content.WriteString("\n\n")
+				rowOwners = append(rowOwners, "")
+				row++
 			} else {
 				content.WriteString("\n")
 				rowOwners = append(rowOwners, "")
@@ -467,15 +555,29 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 				focusedLocal = opts.focusedRow - start
 			}
 			var nestedSpans []nestedGutterSpan
+			collapsibleRows := map[int]bool{0: true}
+			for _, child := range entry.childSpans {
+				collapsibleRows[child.start] = true
+			}
 			for _, sf := range entry.subfieldSpans {
 				nestedSpans = append(nestedSpans, nestedGutterSpan{
 					Start:    sf.start,
 					End:      sf.end,
 					Expanded: sf.expanded,
 				})
+				collapsibleRows[sf.start] = true
 			}
 			groupLines := applyFocusedActionBars(entry.lines, entry.actionBars, focusedLocal)
-			content.WriteString(applyBlockGutter(groupLines, width, widgetColorTool, true, false, "", focusedLocal, RowSpan{}, nestedSpans))
+			content.WriteString(applyBlockGutter(groupLines, blockGutterOptions{
+				width:           width,
+				edgeColor:       widgetColorTool,
+				dimEdgeColor:    widgetColorToolDim,
+				hasUnfocusedBar: true,
+				hasLine0Bar:     true,
+				collapsibleRows: collapsibleRows,
+				focusedLocal:    focusedLocal,
+				nestedSpans:     nestedSpans,
+			}))
 			gutterOffset := 0
 			if width >= 3 {
 				gutterOffset = 2
@@ -576,6 +678,9 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			text, visible := renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, subagentInfo, opts.frozen)
 			if visible {
 				edgeColor, hasUnfocusedBar := widgetBarColor(item.Kind, highlighted)
+				dimEdgeColor := widgetBarDimColor(item.Kind, highlighted)
+				hasLine0Bar := hasUnfocusedBar || item.Kind == transcript.KindAssistantText
+				line0Collapsible := item.Kind != transcript.KindNotice
 				gutterWidth := 0
 				if width >= 3 {
 					gutterWidth = 2
@@ -689,33 +794,39 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 					if collapsed {
 						lines = []string{truncateSingleLine(text, wrapWidth)}
 						isExpanded = false
+						line0Collapsible = true
 					} else {
 						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 						lines = strings.Split(wrapped, "\n")
 						isExpanded = len(lines) > 1
+						line0Collapsible = len(lines) > 1
 					}
 				} else {
 					wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
 					lines = strings.Split(wrapped, "\n")
 					isExpanded = len(lines) > 1
+					line0Collapsible = false
 				}
 
 				entry = transcriptRenderCacheEntry{
-					key:             key,
-					lines:           lines,
-					visible:         true,
-					rowCount:        len(lines),
-					isExpanded:      isExpanded,
-					isUserSurface:   isUserSurface,
-					userAccentWidth: userAccentWidth,
-					edgeColor:       edgeColor,
-					hasUnfocusedBar: hasUnfocusedBar,
-					useStreamSpin:   useStreamSpin,
-					spinnerText:     spinnerText,
-					tableSpans:      tableSpans,
-					subfieldSpans:   subfieldSpans,
-					hitRegions:      itemHits,
-					actionBars:      itemActionBars,
+					key:              key,
+					lines:            lines,
+					visible:          true,
+					rowCount:         len(lines),
+					isExpanded:       isExpanded,
+					isUserSurface:    isUserSurface,
+					userAccentWidth:  userAccentWidth,
+					edgeColor:        edgeColor,
+					dimEdgeColor:     dimEdgeColor,
+					hasUnfocusedBar:  hasUnfocusedBar,
+					hasLine0Bar:      hasLine0Bar,
+					line0Collapsible: line0Collapsible,
+					useStreamSpin:    useStreamSpin,
+					spinnerText:      spinnerText,
+					tableSpans:       tableSpans,
+					subfieldSpans:    subfieldSpans,
+					hitRegions:       itemHits,
+					actionBars:       itemActionBars,
 				}
 			} else {
 				entry = transcriptRenderCacheEntry{key: key}
@@ -739,6 +850,10 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			} else {
 				content.WriteString("\n")
 			}
+		} else if hasHeaderBanner {
+			content.WriteString("\n\n")
+			rowOwners = append(rowOwners, "")
+			row++
 		} else {
 			content.WriteString("\n")
 			rowOwners = append(rowOwners, "")
@@ -759,18 +874,49 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			}
 		}
 		var nestedSpans []nestedGutterSpan
+		var collapsibleRows map[int]bool
+		if entry.line0Collapsible {
+			// If Line 0 is occupied by a capturable table, Line 0 enters table
+			// capture rather than toggling the parent widget.
+			line0IsCapturableTable := false
+			for _, ts := range entry.tableSpans {
+				if ts.Overflow && ts.Span.Start <= 0 && ts.Span.End > 0 {
+					line0IsCapturableTable = true
+					break
+				}
+			}
+			if !line0IsCapturableTable {
+				collapsibleRows = map[int]bool{0: true}
+			}
+		}
 		for _, sf := range entry.subfieldSpans {
 			nestedSpans = append(nestedSpans, nestedGutterSpan{
 				Start:    sf.Span.Start,
 				End:      sf.Span.End,
 				Expanded: sf.Expanded,
 			})
+			if collapsibleRows == nil {
+				collapsibleRows = make(map[int]bool)
+			}
+			collapsibleRows[sf.Span.Start] = true
 		}
 		itemLines := applyFocusedActionBars(entry.lines, entry.actionBars, focusedLocal)
 		if entry.isUserSurface {
-			content.WriteString(applyUserMessageGutter(itemLines, entry.userAccentWidth, entry.edgeColor, focusedLocal))
+			content.WriteString(applyUserMessageGutter(itemLines, entry.userAccentWidth, entry.edgeColor, entry.dimEdgeColor, focusedLocal))
 		} else {
-			content.WriteString(applyBlockGutter(itemLines, width, entry.edgeColor, entry.hasUnfocusedBar, entry.useStreamSpin, entry.spinnerText, focusedLocal, capturedSpan, nestedSpans))
+			content.WriteString(applyBlockGutter(itemLines, blockGutterOptions{
+				width:           width,
+				edgeColor:       entry.edgeColor,
+				dimEdgeColor:    entry.dimEdgeColor,
+				hasUnfocusedBar: entry.hasUnfocusedBar,
+				hasLine0Bar:     entry.hasLine0Bar,
+				collapsibleRows: collapsibleRows,
+				useStreamSpin:   entry.useStreamSpin,
+				spinnerText:     entry.spinnerText,
+				focusedLocal:    focusedLocal,
+				capturedSpan:    capturedSpan,
+				nestedSpans:     nestedSpans,
+			}))
 		}
 		gutterOffset := 0
 		if width >= 3 {
@@ -824,7 +970,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 		prevExpanded = currExpanded
 	}
 	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, width); statusBlock != "" {
-		if visibleItemCount > 0 {
+		if visibleItemCount > 0 || hasHeaderBanner {
 			content.WriteString("\n\n")
 			rowOwners = append(rowOwners, "")
 		} else {
@@ -907,6 +1053,28 @@ func widgetBarColor(kind transcript.Kind, highlighted bool) (color string, hasUn
 	}
 }
 
+func widgetBarDimColor(kind transcript.Kind, highlighted bool) string {
+	switch kind {
+	case transcript.KindUserMessage:
+		if highlighted {
+			return widgetColorRewindTargetDim
+		}
+		return widgetColorPromptDim
+	case transcript.KindReasoning:
+		return widgetColorThinkingDim
+	case transcript.KindToolInvocation:
+		return widgetColorToolDim
+	case transcript.KindSubagentSetup:
+		return widgetColorSubagentSetupDim
+	case transcript.KindNotice:
+		return widgetColorNoticeDim
+	case transcript.KindAssistantText:
+		return widgetColorAssistantDim
+	default:
+		return ""
+	}
+}
+
 func truncateSingleLine(s string, maxWidth int) string {
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 		s = s[:idx]
@@ -962,73 +1130,161 @@ func applyFocusedActionBars(lines []string, bars []actionBarSpec, focusedLocal i
 	return lines
 }
 
-func applyBlockGutter(
-	lines []string,
-	width int,
-	edgeColor string,
-	hasUnfocusedBar, useStreamSpin bool,
-	spinnerText string,
-	focusedLocal int,
-	capturedSpan RowSpan,
-	nestedSpans []nestedGutterSpan,
-) string {
-	if width < 3 {
+type blockGutterOptions struct {
+	width           int
+	edgeColor       string
+	dimEdgeColor    string
+	hasUnfocusedBar bool
+	hasLine0Bar     bool
+	collapsibleRows map[int]bool
+	useStreamSpin   bool
+	spinnerText     string
+	focusedLocal    int
+	capturedSpan    RowSpan
+	nestedSpans     []nestedGutterSpan
+}
+
+// applyRowBackgroundTint paints a subtle background tint across a rendered row
+// (optionally padding with spaces to padWidth) while preserving foreground SGR
+// styles and sealing the row with a clean ANSI reset so background never bleeds.
+func applyRowBackgroundTint(text, bgColor string, padWidth int) string {
+	if lipgloss.ColorProfile() == termenv.Ascii || bgColor == "" {
+		return text
+	}
+	if padWidth > 0 {
+		if w := ansi.StringWidth(text); w < padWidth {
+			text += strings.Repeat(" ", padWidth-w)
+		}
+	}
+	background := lipgloss.NewStyle().Background(lipgloss.Color(bgColor)).Render(" ")
+	space := strings.IndexByte(background, ' ')
+	if space <= 0 {
+		return text
+	}
+	prefix, suffix := background[:space], background[space+1:]
+	if prefix == "" {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text) + len(prefix)*4 + len(suffix))
+	out.WriteString(prefix)
+	segmentStart := 0
+	reverseVideo := false
+	for index := 0; index+1 < len(text); index++ {
+		if text[index] != '\x1b' || text[index+1] != '[' {
+			continue
+		}
+		end := strings.IndexByte(text[index+2:], 'm')
+		if end < 0 {
+			break
+		}
+		end += index + 2
+		sequence := text[index : end+1]
+		if segmentStart < index {
+			out.WriteString(text[segmentStart:index])
+		}
+		out.WriteString(sequence)
+		reverseVideo = reverseVideoAfterSGR(sequence, reverseVideo)
+		if !reverseVideo {
+			out.WriteString(prefix)
+		}
+		segmentStart = end + 1
+		index = end
+	}
+	if segmentStart < len(text) {
+		out.WriteString(text[segmentStart:])
+	}
+	out.WriteString(suffix)
+	return out.String()
+}
+
+func applyBlockGutter(lines []string, opt blockGutterOptions) string {
+	if opt.width < 3 {
 		return strings.Join(lines, "\n")
 	}
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
-	unfocusedCell := " "
-	if hasUnfocusedBar && !ascii {
-		unfocusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Render("▎")
+	dimColor := opt.dimEdgeColor
+	if dimColor == "" {
+		dimColor = opt.edgeColor
+	}
+	brightUnfocusedCell := " "
+	if opt.hasLine0Bar && !ascii && opt.edgeColor != "" {
+		brightUnfocusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(opt.edgeColor)).Render("▎")
+	}
+	dimUnfocusedCell := " "
+	if opt.hasUnfocusedBar && !ascii && dimColor != "" {
+		dimUnfocusedCell = lipgloss.NewStyle().Foreground(lipgloss.Color(dimColor)).Render("▎")
 	}
 	mediumCell := " "
 	strongCell := " "
-	if !ascii && edgeColor != "" {
-		style := lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor))
+	focusedTintCell := " "
+	if !ascii && opt.edgeColor != "" {
+		style := lipgloss.NewStyle().Foreground(lipgloss.Color(opt.edgeColor))
 		mediumCell = style.Render("▌")
 		strongCell = style.Render("█")
+		focusedTintCell = style.Background(lipgloss.Color(focusLineTintBg)).Render("▌")
 	}
-	spinCell := spinnerText
-	if useStreamSpin && !ascii {
-		spinCell = spinnerStyle.Render(spinnerText)
+	spinCell := opt.spinnerText
+	if opt.useStreamSpin && !ascii {
+		spinCell = spinnerStyle.Render(opt.spinnerText)
 	}
 	const mutedNestedColor = "#64748B"
 	out := make([]string, len(lines))
 	for i, line := range lines {
-		isFocused := i == focusedLocal
-		if ns, ok := findNestedGutterSpan(nestedSpans, i); ok {
+		isFocused := i == opt.focusedLocal
+		if ns, ok := findNestedGutterSpan(opt.nestedSpans, i); ok {
 			if ascii {
 				out[i] = "   " + line
 				continue
 			}
+			isSubLine0 := i == ns.Start
 			outerGlyph := "▎"
-			lit := ns.Expanded || isFocused
 			bridgeBg := mutedNestedColor
 			innerColor := mutedNestedColor
 			innerGlyph := "▎"
-			if lit {
-				bridgeBg = edgeColor
-				innerColor = edgeColor
-				if isFocused {
-					innerGlyph = "▌"
+			tintRow := false
+			if isFocused {
+				bridgeBg = opt.edgeColor
+				innerColor = opt.edgeColor
+				innerGlyph = "▌"
+				tintRow = isSubLine0
+			} else if ns.Expanded {
+				if isSubLine0 {
+					bridgeBg = opt.edgeColor
+					innerColor = opt.edgeColor
 				} else {
-					innerGlyph = "▎"
+					bridgeBg = dimColor
+					innerColor = dimColor
 				}
 			}
-			col0 := lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Background(lipgloss.Color(bridgeBg)).Render(outerGlyph)
-			col1 := lipgloss.NewStyle().Foreground(lipgloss.Color(innerColor)).Render(innerGlyph)
-			out[i] = col0 + col1 + " " + line
+			col0 := lipgloss.NewStyle().Foreground(lipgloss.Color(dimColor)).Background(lipgloss.Color(bridgeBg)).Render(outerGlyph)
+			if tintRow {
+				col1 := lipgloss.NewStyle().Foreground(lipgloss.Color(innerColor)).Background(lipgloss.Color(focusLineTintBg)).Render(innerGlyph)
+				tinted := applyRowBackgroundTint(" "+line, focusLineTintBg, max(0, opt.width-2))
+				out[i] = col0 + col1 + tinted
+			} else {
+				col1 := lipgloss.NewStyle().Foreground(lipgloss.Color(innerColor)).Render(innerGlyph)
+				out[i] = col0 + col1 + " " + line
+			}
 			continue
 		}
-		isCaptured := i >= capturedSpan.Start && i < capturedSpan.End
+		isCaptured := i >= opt.capturedSpan.Start && i < opt.capturedSpan.End
 		if isCaptured {
 			out[i] = strongCell + " " + line
 		} else if isFocused {
-			out[i] = mediumCell + " " + line
-		} else if i == 0 && useStreamSpin {
-			pad := max(1, 2-ansi.StringWidth(spinnerText))
+			if opt.collapsibleRows[i] && !ascii && opt.edgeColor != "" {
+				tinted := applyRowBackgroundTint(" "+line, focusLineTintBg, max(0, opt.width-1))
+				out[i] = focusedTintCell + tinted
+			} else {
+				out[i] = mediumCell + " " + line
+			}
+		} else if i == 0 && opt.useStreamSpin {
+			pad := max(1, 2-ansi.StringWidth(opt.spinnerText))
 			out[i] = spinCell + strings.Repeat(" ", pad) + line
-		} else if hasUnfocusedBar {
-			out[i] = unfocusedCell + " " + line
+		} else if i == 0 && opt.hasLine0Bar {
+			out[i] = brightUnfocusedCell + " " + line
+		} else if i > 0 && opt.hasUnfocusedBar {
+			out[i] = dimUnfocusedCell + " " + line
 		} else {
 			out[i] = "  " + line
 		}
@@ -1045,26 +1301,41 @@ func findNestedGutterSpan(spans []nestedGutterSpan, row int) (nestedGutterSpan, 
 	return nestedGutterSpan{}, false
 }
 
-func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor string, focusedLocal int) string {
+func applyUserMessageGutter(bodyRows []string, accentWidth int, accentColor, dimColor string, focusedLocal int) string {
 	if accentWidth <= 0 {
 		return strings.Join(bodyRows, "\n")
 	}
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	if dimColor == "" {
+		dimColor = accentColor
+	}
 	unfocusedGlyph := "▎"
 	mediumGlyph := "▌"
 	if ascii {
 		unfocusedGlyph = " "
 		mediumGlyph = " "
 	}
-	edgeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground))
-	unfocusedEdge := edgeStyle.Render(unfocusedGlyph)
-	mediumEdge := edgeStyle.Render(mediumGlyph)
+	brightEdgeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(inputBackground))
+	dimEdgeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(dimColor)).Background(lipgloss.Color(inputBackground))
+	focusedLine0EdgeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Background(lipgloss.Color(userFocusLineTintBg))
+
+	brightUnfocusedEdge := brightEdgeStyle.Render(unfocusedGlyph)
+	dimUnfocusedEdge := dimEdgeStyle.Render(unfocusedGlyph)
+	mediumEdge := brightEdgeStyle.Render(mediumGlyph)
+	focusedLine0Edge := focusedLine0EdgeStyle.Render(mediumGlyph)
+
 	out := make([]string, len(bodyRows))
 	for i, body := range bodyRows {
 		if i == focusedLocal {
-			out[i] = mediumEdge + body
+			if i == 0 && !ascii {
+				out[i] = focusedLine0Edge + applyRowBackgroundTint(body, userFocusLineTintBg, 0)
+			} else {
+				out[i] = mediumEdge + body
+			}
+		} else if i == 0 {
+			out[i] = brightUnfocusedEdge + body
 		} else {
-			out[i] = unfocusedEdge + body
+			out[i] = dimUnfocusedEdge + body
 		}
 	}
 	return strings.Join(out, "\n")
@@ -1394,10 +1665,12 @@ func userMessageSurfaceBody(padding, contentWidth int, content string) string {
 func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) string {
 	rows, accentWidth := renderUserMessageBodyRows(item, width, highlighted)
 	accentColor := widgetColorPrompt
+	dimColor := widgetColorPromptDim
 	if highlighted {
 		accentColor = widgetColorRewindTarget
+		dimColor = widgetColorRewindTargetDim
 	}
-	return applyUserMessageGutter(rows, accentWidth, accentColor, -1)
+	return applyUserMessageGutter(rows, accentWidth, accentColor, dimColor, -1)
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {

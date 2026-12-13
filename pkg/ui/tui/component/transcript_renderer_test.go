@@ -48,8 +48,12 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 		if !strings.Contains(line, "48;2;38;38;38") {
 			t.Errorf("block row %d lacks #262626 background: %q", index, line)
 		}
-		if !strings.Contains(line, "38;2;94;234;211") || !strings.Contains(ansi.Strip(line), "▎") {
-			t.Errorf("block row %d lacks teal bar edge: %q", index, line)
+		wantFg := "38;2;43;107;99"
+		if index == 0 {
+			wantFg = "38;2;94;234;211"
+		}
+		if !strings.Contains(line, wantFg) || !strings.Contains(ansi.Strip(line), "▎") {
+			t.Errorf("block row %d lacks expected teal bar edge (%s): %q", index, wantFg, line)
 		}
 	}
 	if !strings.Contains(strings.Join(block, "\n"), "38;2;226;232;240") {
@@ -184,7 +188,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 	if !strings.HasPrefix(visible, "\n▎") || !strings.Contains(visible, "\n▎  question") || !strings.Contains(visible, "\n▎  - · -") {
 		t.Fatalf("user input-box block missing: %q", visible)
 	}
-	for _, expected := range []string{"▎ ○ Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "  answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
+	for _, expected := range []string{"▎ ○ Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "▎ answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
 		if !strings.Contains(visible, expected) {
 			t.Errorf("rendered transcript missing %q in %q", expected, visible)
 		}
@@ -242,18 +246,18 @@ func TestRenderTranscriptMarkdownKeepsReasoningBaseStyleAndUsesSelectedEdge(t *t
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(reasoning.Content)
-	if !strings.Contains(visible, "▌ ⠋ Thinking... (~5 tokens)\n▎ \n▎ plain bold tail") {
+	if !strings.Contains(visible, "▌ ⠋ Thinking... (~5 tokens)") || !strings.Contains(visible, "\n▎ \n▎ plain bold tail") {
 		t.Fatalf("focused reasoning = %q", visible)
 	}
-	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▌") + " "
-	unfocusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
+	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Background(lipgloss.Color(focusLineTintBg)).Render("▌")
+	unfocusedDimEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinkingDim)).Render("▎") + " "
 	rLines := strings.Split(strings.TrimPrefix(reasoning.Content, "\n"), "\n")
 	if !strings.HasPrefix(rLines[0], focusedEdge) {
-		t.Errorf("focused reasoning row 0 lacks slate focused bar: %q", rLines[0])
+		t.Errorf("focused reasoning row 0 lacks slate focused tinted bar: %q", rLines[0])
 	}
 	for row := 1; row < len(rLines); row++ {
-		if !strings.HasPrefix(rLines[row], unfocusedEdge) {
-			t.Errorf("unfocused reasoning row %d lacks slate unfocused bar: %q", row, rLines[row])
+		if !strings.HasPrefix(rLines[row], unfocusedDimEdge) {
+			t.Errorf("unfocused reasoning row %d lacks dimmed slate unfocused bar: %q", row, rLines[row])
 		}
 	}
 	if !strings.Contains(reasoning.Content, "\x1b[38;5;245mplain ") || !strings.Contains(reasoning.Content, "\x1b[38;5;245m tail\x1b[0m") {
@@ -294,13 +298,18 @@ func TestRenderTranscriptSelectedAssistantKeepsMarkdownBlocksIntact(t *testing.T
 		t.Fatal(err)
 	}
 	focusedEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▌") + " "
+	line0Edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▎") + " "
 	lines := strings.Split(rendered.Content, "\n")
 	lines = lines[1:]
 	if len(lines) != 4 {
 		t.Fatalf("assistant has %d rows, want box + ruler: %q", len(lines), rendered.Content)
 	}
 	for row, line := range lines {
-		if row == 1 {
+		if row == 0 {
+			if !strings.HasPrefix(line, line0Edge) {
+				t.Errorf("unfocused assistant row 0 lacks single teal ▎ toggle handle: %q", line)
+			}
+		} else if row == 1 {
 			if !strings.HasPrefix(line, focusedEdge) {
 				t.Errorf("focused assistant row %d lacks teal block edge: %q", row, line)
 			}
@@ -328,9 +337,9 @@ func TestRenderTranscriptSelectedToolUsesTealBlockEdge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▌") + " "
+	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Background(lipgloss.Color(focusLineTintBg)).Render("▌")
 	if !strings.HasPrefix(strings.TrimPrefix(rendered.Content, "\n"), wantEdge) {
-		t.Fatalf("focused tool edge = %q, want blue block prefix %q", rendered.Content, wantEdge)
+		t.Fatalf("focused tool edge = %q, want blue tinted block prefix %q", rendered.Content, wantEdge)
 	}
 	if strings.Contains(ansi.Strip(rendered.Content), "* ") {
 		t.Fatalf("focused tool retained selection prefix: %q", ansi.Strip(rendered.Content))
@@ -390,12 +399,18 @@ func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
 			if span.End-span.Start != wantRows {
 				t.Fatalf("markdown rows = %+v, want %d rows (prose + box + ruler + label + blank)", span, wantRows)
 			}
-			edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
+			line0Edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
+			bodyEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinkingDim)).Render("▎") + " "
 			if kind == transcript.KindAssistantText {
-				edge = "  "
+				line0Edge = lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▎") + " "
+				bodyEdge = "  "
 			}
 			for row := span.Start; row < span.End; row++ {
-				if !strings.HasPrefix(lines[row], edge) {
+				want := bodyEdge
+				if row == span.Start {
+					want = line0Edge
+				}
+				if !strings.HasPrefix(lines[row], want) {
 					t.Errorf("row %d lacks expected gutter: %q", row-span.Start, lines[row])
 				}
 			}
@@ -421,11 +436,12 @@ func TestRenderTranscriptMarkdownFallbackAndEdgeComposition(t *testing.T) {
 func TestRenderTranscriptMarkdownUnclosedMarkersAndFences(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	inline := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "unclosed **bold *italic `code", 80, false, false)
-	if got := strings.TrimPrefix(ansi.Strip(inline.Content), "\n"); got != "  unclosed **bold *italic `code" {
+	if got := strings.TrimPrefix(ansi.Strip(inline.Content), "\n"); got != "▎ unclosed **bold *italic `code" {
 		t.Fatalf("unclosed inline markers changed: %q", got)
 	}
-	if strings.Contains(inline.Content, "\x1b[") {
-		t.Fatalf("unclosed inline markers were styled: %q", inline.Content)
+	wantLine0Prefix := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▎") + " "
+	if body := strings.TrimPrefix(strings.TrimPrefix(inline.Content, "\n"), wantLine0Prefix); strings.Contains(body, "\x1b[") {
+		t.Fatalf("unclosed inline markers were styled: %q", body)
 	}
 
 	block := renderMarkdownTranscriptItem(t, transcript.KindAssistantText, "```go\n**not markdown**", 22, false, false)
@@ -546,7 +562,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	want := "\n▎       \n▎  abc  \n▎       \n▎  " + inputFooterText("", "", 3) + "  \n▎       \n\n  123456\n  789"
+	want := "\n▎       \n▎  abc  \n▎       \n▎  " + inputFooterText("", "", 3) + "  \n▎       \n\n▎ 123456\n  789"
 	if got := ansi.Strip(rendered.Content); got != want {
 		t.Fatalf("wrapped output = %q", got)
 	}
@@ -800,9 +816,13 @@ func TestRenderTranscriptUsesReasoningEdgeAndLeavesOtherKindsUnmarked(t *testing
 		t.Fatalf("collapsed reasoning span = %+v, want single title row", span)
 	}
 	answerSpan := rendered.ItemRows["answer"]
-	for row := answerSpan.Start; row < answerSpan.End; row++ {
+	wantAnswerLine0Edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▎") + " "
+	if !strings.HasPrefix(lines[answerSpan.Start], wantAnswerLine0Edge) {
+		t.Errorf("expanded answer row 0 lacks single teal ▎ toggle handle: %q", lines[answerSpan.Start])
+	}
+	for row := answerSpan.Start + 1; row < answerSpan.End; row++ {
 		if strings.Contains(lines[row], "▎") {
-			t.Errorf("non-edged answer row %d contains edge glyph: %q", row, lines[row])
+			t.Errorf("non-edged answer body row %d contains edge glyph: %q", row, lines[row])
 		}
 	}
 	noticeLine := lines[rendered.ItemRows["notice"].Start]
@@ -981,10 +1001,15 @@ func TestRenderTranscriptEdgesEveryLineOfExpandedToolBlock(t *testing.T) {
 		t.Fatalf("expanded tool block has %d rows, want multiple summary/argument/result/error rows: %+v", span.End-span.Start, span)
 	}
 	lines := strings.Split(rendered.Content, "\n")
-	wantEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
+	wantLine0Edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorTool)).Render("▎") + " "
+	wantBodyEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorToolDim)).Render("▎") + " "
 	for row := span.Start; row < span.End; row++ {
-		if !strings.HasPrefix(lines[row], wantEdge) {
-			t.Errorf("expanded tool row %d lacks tool blue edge %q: %q", row-span.Start, wantEdge, lines[row])
+		want := wantBodyEdge
+		if row == span.Start {
+			want = wantLine0Edge
+		}
+		if !strings.HasPrefix(lines[row], want) {
+			t.Errorf("expanded tool row %d lacks expected tool edge %q: %q", row-span.Start, want, lines[row])
 		}
 	}
 }
@@ -1213,11 +1238,16 @@ func TestRenderTranscriptSealsMultilineANSISpansAcrossWrappedAndBlankLines(t *te
 	if reasoningSpan.End-reasoningSpan.Start < 5 {
 		t.Fatalf("expected reasoning to span at least 5 rows, got %+v", reasoningSpan)
 	}
-	reasoningEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
+	reasoningLine0Edge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinking)).Render("▎") + " "
+	reasoningBodyEdge := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorThinkingDim)).Render("▎") + " "
 	for row := reasoningSpan.Start; row < reasoningSpan.End; row++ {
 		line := lines[row]
-		if !strings.HasPrefix(line, reasoningEdge) {
-			t.Fatalf("reasoning row %d lacks slate edge and gap %q: %q", row, reasoningEdge, line)
+		wantEdge := reasoningBodyEdge
+		if row == reasoningSpan.Start {
+			wantEdge = reasoningLine0Edge
+		}
+		if !strings.HasPrefix(line, wantEdge) {
+			t.Fatalf("reasoning row %d lacks slate edge and gap %q: %q", row, wantEdge, line)
 		}
 		if strings.Contains(ansi.Strip(line), "Thought") {
 			if !strings.Contains(line, "\x1b[38;2;226;232;240m") || !strings.HasSuffix(line, "\x1b[0m") {
@@ -1521,7 +1551,7 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 	stalledRows := strings.Split(ansi.Strip(renderedStalled.Content), "\n")
 	tSpan = renderedStalled.ItemRows["text-1"]
-	if stalledRows[tSpan.Start] != "  hello world" {
+	if stalledRows[tSpan.Start] != "▎ hello world" {
 		t.Fatalf("stalled assistant text should not double-spin: %q", stalledRows[tSpan.Start])
 	}
 	if !strings.Contains(stalledRows[len(stalledRows)-1], "⠸ Waiting for provider...10s") {
@@ -1541,8 +1571,8 @@ func TestRenderTranscriptTopLeftSpinnerOnLatestStreamingWidget(t *testing.T) {
 	}
 	doneRows := strings.Split(ansi.Strip(renderedDone.Content), "\n")
 	tSpan = renderedDone.ItemRows["text-1"]
-	if doneRows[tSpan.Start] != "  hello world" || doneRows[tSpan.Start+1] != "  second line" {
-		t.Fatalf("finished assistant text should keep 2-cell blank gutter: %q", doneRows[tSpan.Start:tSpan.End])
+	if doneRows[tSpan.Start] != "▎ hello world" || doneRows[tSpan.Start+1] != "  second line" {
+		t.Fatalf("finished assistant text should have single ▎ on line 0 and blank body gutter: %q", doneRows[tSpan.Start:tSpan.End])
 	}
 
 	// 6. Narrow width (< 3) does not panic or overflow.
@@ -1850,8 +1880,9 @@ func TestRenderTranscriptStandardizedBarsCirclesGapsAndLineFocus(t *testing.T) {
 		t.Fatal(err)
 	}
 	fLines := strings.Split(focusedRender.Content, "\n")
-	if !strings.HasPrefix(fLines[a1Span.Start], "  ") {
-		t.Fatalf("unfocused assistant line 0 should have 2-cell blank gutter: %q", fLines[a1Span.Start])
+	wantLine0Bar := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▎") + " "
+	if !strings.HasPrefix(fLines[a1Span.Start], wantLine0Bar) {
+		t.Fatalf("unfocused assistant line 0 should have single teal ▎ handle: %q", fLines[a1Span.Start])
 	}
 	wantFocusBar := lipgloss.NewStyle().Foreground(lipgloss.Color(widgetColorAssistant)).Render("▌") + " "
 	if !strings.HasPrefix(fLines[a1Span.Start+1], wantFocusBar) {
@@ -1954,7 +1985,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 		t.Fatalf("streaming collapsed assistant text mismatch: %q", sayingLine)
 	}
 
-	// Expanded assistant text must NOT have an unfocused leading ▎ bar.
+	// Expanded assistant text has a single teal ▎ handle on Line 0, while body lines remain gutterless.
 	expandedSay, err := renderTranscriptWithOptions(snap, 48, "", nil, nil, nil, transcriptRenderOptions{
 		runner: "⠋",
 		now:    t1,
@@ -1964,8 +1995,13 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 	}
 	expLines := strings.Split(expandedSay.Content, "\n")
 	expSaySpan := expandedSay.ItemRows["say-1"]
-	if strings.Contains(ansi.Strip(expLines[expSaySpan.Start]), "▎") {
-		t.Fatalf("expanded assistant text should not have unfocused ▎ bar: %q", expLines[expSaySpan.Start])
+	if !strings.HasPrefix(ansi.Strip(expLines[expSaySpan.Start]), "▎ ") {
+		t.Fatalf("expanded assistant text line 0 lacks single ▎ toggle handle: %q", expLines[expSaySpan.Start])
+	}
+	for r := expSaySpan.Start + 1; r < expSaySpan.End; r++ {
+		if strings.Contains(ansi.Strip(expLines[r]), "▎") {
+			t.Fatalf("expanded assistant text body row %d should stay gutterless: %q", r, expLines[r])
+		}
 	}
 
 	// Legacy collapsed assistant text omits duration cleanly.
@@ -2203,10 +2239,13 @@ func TestSelectedWidgetGutterRail(t *testing.T) {
 		t.Fatalf("focused reasoning rows = %q / %q, want ▌ then ▎", rfLines[rSpan.Start], rfLines[rSpan.Start+1])
 	}
 
-	// 2. Expanded KindAssistantText: blank unfocused, ▌ on focused line only.
+	// 2. Expanded KindAssistantText: single teal ▎ on Line 0, blank body, ▌ on focused line only.
 	aSpan := base.ItemRows["text-1"]
-	if !strings.HasPrefix(baseLines[aSpan.Start], "  ") {
-		t.Fatalf("unfocused assistant row = %q, want blank gutter", baseLines[aSpan.Start])
+	if !strings.HasPrefix(baseLines[aSpan.Start], "▎ ") {
+		t.Fatalf("unfocused assistant line 0 = %q, want ▎ prefix", baseLines[aSpan.Start])
+	}
+	if !strings.HasPrefix(baseLines[aSpan.End-1], "  ") {
+		t.Fatalf("unfocused assistant body row = %q, want blank gutter", baseLines[aSpan.End-1])
 	}
 	aFocused, err := renderTranscriptWithOptions(snap, 64, "", expanded, nil, nil, transcriptRenderOptions{
 		now:        now,
@@ -2257,8 +2296,8 @@ func TestSelectedWidgetGutterRail(t *testing.T) {
 	tsLines := strings.Split(ansi.Strip(tCaptured.Content), "\n")
 	tsTableSpan := tCaptured.ItemRows[tableSubID]
 	tsTextSpan := tCaptured.ItemRows["text-1"]
-	if !strings.HasPrefix(tsLines[tsTextSpan.Start], "  ") {
-		t.Fatalf("non-table assistant row while table captured = %q, want blank gutter", tsLines[tsTextSpan.Start])
+	if !strings.HasPrefix(tsLines[tsTextSpan.Start], "▎ ") {
+		t.Fatalf("non-table assistant line 0 while table captured = %q, want single ▎ handle", tsLines[tsTextSpan.Start])
 	}
 	if !strings.HasPrefix(tsLines[tsTableSpan.Start], "█ ") || !strings.HasPrefix(tsLines[tsTableSpan.Start+1], "█ ") {
 		t.Fatalf("captured table rows = %q / %q, want █ prefix on all captured table rows", tsLines[tsTableSpan.Start], tsLines[tsTableSpan.Start+1])
@@ -2474,7 +2513,7 @@ func TestActionBarButtonsAndTightNestedSubfieldGutter(t *testing.T) {
 		t.Fatalf("focused Prompt missing parentColor (#60A5FA) bridge bg: %q", pFocusedRaw)
 	}
 
-	// 6. Expanded & unfocused Prompt: parentColor bridge stays lit on ALL rows of Prompt, inner glyph is ▎, no line overflows width 72.
+	// 6. Expanded & unfocused Prompt: Line 0 has bright parentColor bridge bg (#60A5FA), body rows use dimmed bridge bg (#2E4D78), inner glyph is ▎, no line overflows width 72.
 	expandedWithPrompt := map[string]bool{"bash-1": true, "spawn-1": true, promptID: true}
 	pExpanded, err := renderTranscriptWithOptions(snap, 72, "", expandedWithPrompt, nil, &cache, transcriptRenderOptions{
 		inlineBash: bashState,
@@ -2490,8 +2529,12 @@ func TestActionBarButtonsAndTightNestedSubfieldGutter(t *testing.T) {
 		if !strings.HasPrefix(ansi.Strip(pExpLines[r]), "▎▎ ") {
 			t.Fatalf("expanded unfocused Prompt row %d = %q, want ▎▎ prefix", r, ansi.Strip(pExpLines[r]))
 		}
-		if !strings.Contains(pExpLines[r], "48;2;96;165;250") {
-			t.Fatalf("expanded unfocused Prompt row %d missing parentColor bridge bg: %q", r, pExpLines[r])
+		wantBridge := "48;2;46;77;120"
+		if r == pExpSpan.Start {
+			wantBridge = "48;2;96;165;250"
+		}
+		if !strings.Contains(pExpLines[r], wantBridge) {
+			t.Fatalf("expanded unfocused Prompt row %d missing expected bridge bg %s: %q", r, wantBridge, pExpLines[r])
 		}
 		if w := ansi.StringWidth(pExpLines[r]); w > 72 {
 			t.Fatalf("expanded Prompt row %d width = %d, exceeds 72", r, w)
@@ -2513,5 +2556,182 @@ func TestActionBarButtonsAndTightNestedSubfieldGutter(t *testing.T) {
 	}
 	if strings.ContainsAny(asciiRendered.Content, "▎▌█") {
 		t.Fatalf("ASCII render should not contain Unicode block rail glyphs:\n%s", asciiRendered.Content)
+	}
+}
+
+func TestOptionALine0HandlesAndFocusTint(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+
+	snap := transcript.Snapshot{
+		Version:     transcript.SnapshotVersion,
+		Turns:       []transcript.Turn{{ID: "turn-1", State: transcript.StateSucceeded}},
+		Generations: []transcript.Generation{{ID: "gen-1", TurnID: "turn-1", State: transcript.StateSucceeded}},
+		Items: []transcript.Item{
+			{
+				ID:     "user-1",
+				TurnID: "turn-1",
+				Kind:   transcript.KindUserMessage,
+				State:  transcript.StateSucceeded,
+				Text:   "User line one\nUser line two",
+			},
+			{
+				ID:           "reason-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindReasoning,
+				State:        transcript.StateSucceeded,
+				Text:         "Thinking body line",
+			},
+			{
+				ID:           "say-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindAssistantText,
+				State:        transcript.StateSucceeded,
+				Text:         "Assistant line one\nAssistant line two",
+			},
+			{
+				ID:           "tool-1",
+				TurnID:       "turn-1",
+				GenerationID: "gen-1",
+				Kind:         transcript.KindToolInvocation,
+				State:        transcript.StateSucceeded,
+				Tool: &transcript.ToolInvocation{
+					CallID:    "c1",
+					Name:      "read_file",
+					Intent:    "Read main.go",
+					Arguments: `{"path":"main.go"}`,
+					Result:    "package main",
+				},
+			},
+			{
+				ID:     "notice-1",
+				TurnID: "turn-1",
+				Kind:   transcript.KindNotice,
+				State:  transcript.StateSucceeded,
+				Text:   "[Conversation compacted]",
+			},
+		},
+	}
+
+	focusTintSGR := strings.Split(lipgloss.NewStyle().Background(lipgloss.Color(focusLineTintBg)).Render(" "), " ")[0]
+	userFocusTintSGR := strings.Split(lipgloss.NewStyle().Background(lipgloss.Color(userFocusLineTintBg)).Render(" "), " ")[0]
+
+	// 1. Unfocused baseline: expanded Line 0 bright, expanded body dimmed, Said Line 0 single teal ▎ + gutterless body.
+	base, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseLines := strings.Split(base.Content, "\n")
+	uSpan := base.ItemRows["user-1"]
+	if !strings.Contains(baseLines[uSpan.Start], "38;2;94;234;211") {
+		t.Fatalf("unfocused user Line 0 missing bright #5EEAD4: %q", baseLines[uSpan.Start])
+	}
+	if !strings.Contains(baseLines[uSpan.Start+1], "38;2;43;107;99") {
+		t.Fatalf("unfocused user body line missing dimmed #2B6B63: %q", baseLines[uSpan.Start+1])
+	}
+	aSpan := base.ItemRows["say-1"]
+	if !strings.Contains(baseLines[aSpan.Start], "38;2;94;234;211") || !strings.HasPrefix(ansi.Strip(baseLines[aSpan.Start]), "▎ ") {
+		t.Fatalf("unfocused expanded Said Line 0 missing single teal ▎: %q", baseLines[aSpan.Start])
+	}
+	if !strings.HasPrefix(ansi.Strip(baseLines[aSpan.Start+1]), "  ") {
+		t.Fatalf("unfocused expanded Said body line should remain gutterless: %q", baseLines[aSpan.Start+1])
+	}
+
+	// 2. Focused Line 0 of collapsed tool -> ▌ + #161E2E tint + clean ANSI seal.
+	tSpan := base.ItemRows["tool-1"]
+	toolFocused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: tSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tfLine := strings.Split(toolFocused.Content, "\n")[tSpan.Start]
+	if !strings.HasPrefix(ansi.Strip(tfLine), "▌ ") || !strings.Contains(tfLine, focusTintSGR) || !strings.HasSuffix(tfLine, "\x1b[0m") {
+		t.Fatalf("focused collapsed tool Line 0 missing ▌ + #161E2E tint + ANSI seal: %q", tfLine)
+	}
+
+	// 3. Focused Line 0 of expanded Said -> ▌ + #161E2E tint; focused body line of expanded Said -> ▌ ONLY (NO tint).
+	sayLine0Focused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: aSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf0 := strings.Split(sayLine0Focused.Content, "\n")[aSpan.Start]
+	if !strings.HasPrefix(ansi.Strip(sf0), "▌ ") || !strings.Contains(sf0, focusTintSGR) || !strings.HasSuffix(sf0, "\x1b[0m") {
+		t.Fatalf("focused expanded Said Line 0 missing ▌ + #161E2E tint: %q", sf0)
+	}
+	sayBodyFocused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: aSpan.Start + 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf1 := strings.Split(sayBodyFocused.Content, "\n")[aSpan.Start+1]
+	if !strings.HasPrefix(ansi.Strip(sf1), "▌ ") || strings.Contains(sf1, focusTintSGR) {
+		t.Fatalf("focused expanded Said body line should have ▌ without row tint: %q", sf1)
+	}
+
+	// 4. Focused Line 0 of expanded KindUserMessage -> ▌ + elevated #1B283D tint; focused body line -> ▌ + normal #262626 only.
+	userLine0Focused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: uSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uf0 := strings.Split(userLine0Focused.Content, "\n")[uSpan.Start]
+	if !strings.HasPrefix(ansi.Strip(uf0), "▌") || !strings.Contains(uf0, userFocusTintSGR) || !strings.HasSuffix(uf0, "\x1b[0m") {
+		t.Fatalf("focused expanded KindUserMessage Line 0 missing ▌ + #1B283D tint: %q", uf0)
+	}
+	userBodyFocused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: uSpan.Start + 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uf1 := strings.Split(userBodyFocused.Content, "\n")[uSpan.Start+1]
+	if !strings.HasPrefix(ansi.Strip(uf1), "▌") || strings.Contains(uf1, userFocusTintSGR) {
+		t.Fatalf("focused expanded KindUserMessage body line should not have #1B283D tint: %q", uf1)
+	}
+
+	// 5. Focused 1-line non-collapsible notice -> ▌ only (NO #161E2E tint).
+	nSpan := base.ItemRows["notice-1"]
+	noticeFocused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: nSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nf := strings.Split(noticeFocused.Content, "\n")[nSpan.Start]
+	if !strings.HasPrefix(ansi.Strip(nf), "▌ ") || strings.Contains(nf, focusTintSGR) {
+		t.Fatalf("focused 1-line non-collapsible notice should have ▌ without row tint: %q", nf)
+	}
+
+	// 6. ASCII fallback emits zero ANSI tint or Unicode rail glyphs.
+	setTranscriptTestColorProfile(t, termenv.Ascii)
+	asciiFocused, err := renderTranscriptWithOptions(snap, 60, "", nil, nil, nil, transcriptRenderOptions{
+		now:        now,
+		showFocus:  true,
+		focusedRow: tSpan.Start,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(asciiFocused.Content, "▎▌█") || strings.Contains(asciiFocused.Content, focusTintSGR) {
+		t.Fatalf("ASCII fallback leaked Unicode rail glyphs or tint: %q", asciiFocused.Content)
 	}
 }

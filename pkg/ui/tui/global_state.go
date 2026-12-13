@@ -127,6 +127,11 @@ type GlobalState struct {
 	// via tea.Println to the terminal's native main buffer.
 	FlushedBlockKeys map[string]bool
 
+	// HasFlushedBlock and LastFlushedBlockExpanded track blank-line spacing
+	// between finalized scrollback blocks emitted to the main buffer.
+	HasFlushedBlock          bool
+	LastFlushedBlockExpanded bool
+
 	// WelcomeBannerPrinted records whether the per-session Go Lemmus mascot
 	// welcome banner has already been emitted to the main buffer for the
 	// current session. Reset on session switch / rewind / clear.

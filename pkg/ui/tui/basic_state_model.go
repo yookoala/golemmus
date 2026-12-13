@@ -63,9 +63,13 @@ type BasicStateModel struct {
 	PromptHistoryDraft        string
 	paletteSavedDraft         string
 	paletteSaveActive         bool
+	quitConfirmShortcut       string
+	quitConfirmUntil          time.Time
+	nowFunc                   func() time.Time
 }
 
 const stopConfirmationWindow = 2 * time.Second
+const quitConfirmWindow = 2 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
@@ -140,6 +144,10 @@ type promptHistoryRecordMsg struct {
 }
 
 type activityTickMsg time.Time
+
+// quitConfirmExpiredMsg fires when the double-Ctrl+C / double-Ctrl+D exit
+// confirmation window elapses so the footer bar restores automatically.
+type quitConfirmExpiredMsg struct{}
 
 // spinnerTickMsg animates spinners at the spinner's own frame rate, faster
 // than the 1 Hz activityTickMsg that refreshes the elapsed-time status.
@@ -609,6 +617,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	switch msg := msg.(type) {
+	case quitConfirmExpiredMsg:
+		if !m.quitConfirmActive(m.now()) {
+			m.clearQuitConfirm()
+		}
+		return m, nil
 	case sessionRenamedMsg:
 		if msg.err != nil {
 			m.OutputBox.AppendError(fmt.Errorf("rename session failed: %w", msg.err))
@@ -749,6 +762,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	if m.ExecutorsPopupVisible {
 		if _, ok := msg.(tea.KeyMsg); ok {
+			m.clearQuitConfirm()
 			var cmd tea.Cmd
 			m.ExecutorsPopup, cmd = m.ExecutorsPopup.Update(msg)
 			return m, cmd
@@ -861,6 +875,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
 	case tea.KeyMsg:
+		if msg.String() != "ctrl+c" && msg.String() != "ctrl+d" {
+			m.clearQuitConfirm()
+		}
 		if msg.String() == "ctrl+g" {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
@@ -913,11 +930,39 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+c" {
 			if m.Receiving {
+				m.clearQuitConfirm()
 				m.GlobalState.requestCancellation()
-				m.updateTurnStatus(time.Now())
+				m.updateTurnStatus(m.now())
 				return m, nil
 			}
-			return m, tea.Quit
+			if m.Focus == FocusInputBox &&
+				!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
+				!m.ExecutorsPopupVisible && !m.SessionBrowserVisible &&
+				!m.RewindPickerVisible && !m.BackgroundDrawerOpen &&
+				m.InputBox.Value() != "" {
+				m.clearQuitConfirm()
+				m.resetPromptHistoryNavigation()
+				m.paletteSaveActive = false
+				m.paletteSavedDraft = ""
+				m.InputBox.SetValue("")
+				m.PromptDraft = ""
+				m.resize(m.ViewWidth, m.ViewHeight)
+				return m, nil
+			}
+			now := m.now()
+			if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+C" {
+				m.clearQuitConfirm()
+				return m, tea.Quit
+			}
+			return m, m.armQuitConfirm("Ctrl+C", now)
+		}
+		if msg.String() == "ctrl+d" {
+			now := m.now()
+			if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+D" {
+				m.clearQuitConfirm()
+				return m, tea.Quit
+			}
+			return m, m.armQuitConfirm("Ctrl+D", now)
 		}
 		if !m.ModelSelectorVisible && m.tailPaging != nil {
 			// In-conversation transcript_tail paging; a session without
@@ -1374,6 +1419,28 @@ func (m BasicStateModel) stopConfirmationActive(now time.Time) bool {
 	return !m.StopConfirmationUntil.IsZero() && now.Before(m.StopConfirmationUntil)
 }
 
+func (m BasicStateModel) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+func (m BasicStateModel) quitConfirmActive(now time.Time) bool {
+	return m.quitConfirmShortcut != "" && !m.quitConfirmUntil.IsZero() && now.Before(m.quitConfirmUntil)
+}
+
+func (m *BasicStateModel) clearQuitConfirm() {
+	m.quitConfirmShortcut = ""
+	m.quitConfirmUntil = time.Time{}
+}
+
+func (m *BasicStateModel) armQuitConfirm(shortcut string, now time.Time) tea.Cmd {
+	m.quitConfirmShortcut = shortcut
+	m.quitConfirmUntil = now.Add(quitConfirmWindow)
+	return tea.Tick(quitConfirmWindow, func(time.Time) tea.Msg { return quitConfirmExpiredMsg{} })
+}
+
 func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Model, tea.Cmd) {
 	selection := m.Selection
 	m.Selection = nil
@@ -1539,7 +1606,7 @@ func (m *BasicStateModel) resize(width, height int) {
 			paletteRows = 0
 		}
 	} else {
-		inputHeight = min(max(1, available-1), max(5, available/4))
+		inputHeight = min(max(1, available-1), max(3, available/4))
 		if available <= 1 {
 			inputHeight = 1
 		}
@@ -1602,7 +1669,7 @@ func (m *BasicStateModel) renameCurrentSession(title string) (BasicStateModel, t
 }
 
 func dynamicInputBoxHeight(available, draftLines int) int {
-	return min(available/2, draftLines+4)
+	return min(available/2, draftLines+2)
 }
 
 func basicOutputMargin(outputHeight int) int {
@@ -1669,6 +1736,11 @@ func (m BasicStateModel) activeStatusBarView(width int) string {
 func (m BasicStateModel) footerBarView(width int) string {
 	if width <= 0 {
 		return ""
+	}
+	if m.quitConfirmActive(m.now()) {
+		prompt := fmt.Sprintf("Press %s again to exit", m.quitConfirmShortcut)
+		innerWidth := max(1, width-quitConfirmFooterStyle.GetHorizontalFrameSize())
+		return quitConfirmFooterStyle.Render(ansi.Truncate(prompt, innerWidth, "…"))
 	}
 	modelID := flattenSingleLine(m.ModelID)
 	if modelID == "" {
@@ -1737,6 +1809,10 @@ var (
 	footerBarStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#94A3B8"}).
 			Padding(0, 1)
+	quitConfirmFooterStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}).
+				Padding(0, 1)
 	footerMutedStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"})
 )

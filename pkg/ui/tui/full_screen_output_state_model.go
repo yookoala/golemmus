@@ -62,6 +62,7 @@ func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBo
 		peekActive:  global.LatestToken != "",
 	}
 	model.OutputBox.Title = activeOutputTitle(model.GlobalState)
+	model.syncHeaderBanner(global.ViewWidth)
 	model.syncLiveStatus(time.Now())
 	model.resize(global.ViewWidth, global.ViewHeight)
 	model.OutputBox.FocusLastRow()
@@ -75,6 +76,7 @@ func NewRewindPreviewFullScreenModel(global GlobalState, previewConv *component.
 	output := component.NewOutputBoxModelWithConversation(previewConv)
 	output.HighlightItemID = targetItemID
 	output.Title = global.SessionTitle
+	output.HeaderBanner = ""
 	model := FullScreenOutputStateModel{
 		GlobalState: global,
 		OutputBox:   output,
@@ -490,10 +492,22 @@ func (m FullScreenOutputStateModel) View() string {
 	return view
 }
 
+func (m *FullScreenOutputStateModel) syncHeaderBanner(width int) {
+	if width <= 0 {
+		width = m.ViewWidth
+	}
+	if m.rewindPreview == nil && m.ActiveSubagentTab() == nil && width > 0 {
+		m.OutputBox.HeaderBanner = renderWelcomeBanner(AppVersion(), m.welcomeDirectory(), width)
+		return
+	}
+	m.OutputBox.HeaderBanner = ""
+}
+
 func (m *FullScreenOutputStateModel) resize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
 	}
+	m.syncHeaderBanner(width)
 	m.OutputBox.SetSize(width, height)
 	if m.TableModalVisible {
 		m.TableModal.SetSize(width, height)
@@ -515,6 +529,7 @@ func (m *FullScreenOutputStateModel) syncTableModalLive() {
 }
 
 func (m *FullScreenOutputStateModel) bindActiveConversation() {
+	m.syncHeaderBanner(m.ViewWidth)
 	if conversation := m.ActiveConversation(); conversation != nil {
 		m.OutputBox.Conversation = conversation
 		m.OutputBox.Transcript = conversation.Transcript
@@ -558,7 +573,7 @@ func (m FullScreenOutputStateModel) statusBar() string {
 	if m.OutputBox.CapturedItemID != "" {
 		return m.renderActionHintBar(m.OutputBox.CapturedItemHints(), "")
 	}
-	if m.OutputBox.IsBashConfirmActive() || m.OutputBox.IsOnJumpNoticeRow() {
+	if m.OutputBox.IsBashConfirmActive() || m.OutputBox.IsOnJumpNoticeRow() || m.OutputBox.IsOnCapturableTableRow() {
 		return m.renderActionHintBar(m.OutputBox.FocusedLineHints(), "")
 	}
 	if tab := m.ActiveSubagentTab(); tab != nil {
@@ -666,15 +681,20 @@ func (m FullScreenOutputStateModel) handleBottomBarClick(x int) (tea.Model, tea.
 		}
 		return m, nil
 	}
-	// 2. Active Bash termination confirmation bar or jump-back completion notice hint.
-	if m.OutputBox.IsBashConfirmActive() || m.OutputBox.IsOnJumpNoticeRow() {
+	// 2. Active Bash termination confirmation bar, jump-back completion notice, or capturable table hint.
+	if m.OutputBox.IsBashConfirmActive() || m.OutputBox.IsOnJumpNoticeRow() || m.OutputBox.IsOnCapturableTableRow() {
 		_, hits := buildActionHintBar(m.OutputBox.FocusedLineHints(), "")
 		for _, h := range hits {
 			if x >= h.StartX && x < h.EndX {
-				if h.Action == "activate_line" {
+				switch h.Action {
+				case "activate_line":
 					return m, m.OutputBox.ActivateFocusedLine()
+				case "toggle_expand":
+					m.OutputBox.ToggleFocusedWidgetExpansion()
+					return m, nil
+				default:
+					return m, m.OutputBox.HandleInlineAction(m.OutputBox.FocusedItemID(), h.Action)
 				}
-				return m, m.OutputBox.HandleInlineAction(m.OutputBox.FocusedItemID(), h.Action)
 			}
 		}
 		return m, nil

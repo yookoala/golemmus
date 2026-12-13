@@ -592,3 +592,109 @@ func TestMainUIBreathingRoomWithFlushedScrollbackAndTruncatedActiveTail(t *testi
 		}
 	}
 }
+
+func TestMainBufferCollapsedVsExpandedGapsAndRewriteReset(t *testing.T) {
+	log := installScrollbackRecorder(t)
+
+	m := NewBasicStateModel()
+	updated, cmd := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+
+	// Welcome banner was printed first.
+	if len(*log) != 1 || (*log)[0].kind != "print" || !strings.Contains(ansi.Strip((*log)[0].text), "Go Lemmus") {
+		t.Fatalf("expected welcome banner println first, got %+v", *log)
+	}
+	*log = nil
+
+	// Build a transcript with:
+	// 1. Collapsed notice ("n1") -> first block after banner: gets leading "\n"
+	// 2. Collapsed notice ("n2") -> consecutive collapsed after collapsed: NO leading "\n" (0 blank rows!)
+	// 3. Expanded user message ("u1") -> expanded after collapsed: gets leading "\n" (1 blank row)
+	// 4. Collapsed tool ("t1") -> collapsed after expanded: gets leading "\n" (1 blank row)
+	// 5. Collapsed notice ("n3") -> consecutive collapsed after collapsed tool: NO leading "\n" (0 blank rows!)
+	if err := m.Conversation.Transcript.StartTurn("turn-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.AddNotice("n1", "turn-1", "[Notice one]"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.AddNotice("n2", "turn-1", "[Notice two]"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.FinishTurn("turn-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.AppendUserMessageForTurn("u1", "turn-2", "hello world", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.StartGeneration("turn-2", "gen-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.StartTool("t1", "turn-2", "gen-2", "c1", "read_file", `{"path":"a.go"}`, "Read a.go"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.FinishTool("t1", "ok", "", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.AddNotice("n3", "turn-2", "[Notice three]"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.FinishGeneration("turn-2", "gen-2", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.FinishTurn("turn-2", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	runCmdRecording(m.flushFinalizedScrollbackCmd())
+
+	if len(*log) != 5 {
+		t.Fatalf("expected 5 flushed block printlns, got %d: %+v", len(*log), *log)
+	}
+	// 1. n1 (first block after banner): leading "\n"
+	if !strings.HasPrefix((*log)[0].text, "\n") {
+		t.Fatalf("first block after banner should start with leading newline, got %q", (*log)[0].text)
+	}
+	// 2. n2 (collapsed after collapsed n1): NO leading "\n"
+	if strings.HasPrefix((*log)[1].text, "\n") {
+		t.Fatalf("consecutive collapsed block n2 should have 0 blank lines before it, got %q", (*log)[1].text)
+	}
+	// 3. u1 (expanded after collapsed n2): leading "\n"
+	if !strings.HasPrefix((*log)[2].text, "\n") {
+		t.Fatalf("expanded user block u1 should have 1 blank line before it, got %q", (*log)[2].text)
+	}
+	// 4. t1 (collapsed after expanded u1): leading "\n"
+	if !strings.HasPrefix((*log)[3].text, "\n") {
+		t.Fatalf("collapsed tool t1 after expanded u1 should have 1 blank line before it, got %q", (*log)[3].text)
+	}
+	// 5. n3 (collapsed after collapsed t1): NO leading "\n"
+	if strings.HasPrefix((*log)[4].text, "\n") {
+		t.Fatalf("consecutive collapsed block n3 after collapsed t1 should have 0 blank lines before it, got %q", (*log)[4].text)
+	}
+
+	// Active tail alignment: a running tool right after collapsed n3 has NO leading blank line.
+	if err := m.Conversation.Transcript.StartTurn("turn-3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.StartGeneration("turn-3", "gen-3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Conversation.Transcript.StartTool("t-live", "turn-3", "gen-3", "c2", "bash", `{"command":"sleep 1"}`, "Sleep"); err != nil {
+		t.Fatal(err)
+	}
+	m.Receiving = true
+	tail := m.activeTailView(80, 10)
+	if strings.HasPrefix(tail, "\n") {
+		t.Fatalf("collapsed active tail following collapsed finalized block should have 0 leading blank rows, got %q", tail)
+	}
+
+	// rewriteMainBufferCmd resets HasFlushedBlock / LastFlushedBlockExpanded and re-flushes cleanly.
+	m.Receiving = false
+	*log = nil
+	m.InAltScreenOverlay = true
+	_ = m.rewriteMainBufferCmd()
+	if m.HasFlushedBlock || m.LastFlushedBlockExpanded || m.FlushedBlockKeys != nil {
+		t.Fatalf("rewriteMainBufferCmd did not reset flush gap state: has=%v lastExp=%v keys=%v", m.HasFlushedBlock, m.LastFlushedBlockExpanded, m.FlushedBlockKeys)
+	}
+}

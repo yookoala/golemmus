@@ -1048,8 +1048,15 @@ func TestSimAgentClientFeedsBasicAndFullScreenViews(t *testing.T) {
 	}
 	updated, _ = full.Update(tea.WindowSizeMsg{Width: 10, Height: 4})
 	full = updated.(FullScreenOutputStateModel)
-	if full.OutputBox.Viewport.YOffset != 1 {
-		t.Fatalf("resize moved the paused logical anchor to offset %d, want the one-row transcript margin", full.OutputBox.Viewport.YOffset)
+	wantAnchorRow := -1
+	for r, owner := range full.OutputBox.RowOwners {
+		if owner != "" {
+			wantAnchorRow = r
+			break
+		}
+	}
+	if wantAnchorRow < 0 || full.OutputBox.Viewport.YOffset != wantAnchorRow {
+		t.Fatalf("resize moved the paused logical anchor to offset %d, want first transcript row %d", full.OutputBox.Viewport.YOffset, wantAnchorRow)
 	}
 	for row, line := range strings.Split(ansi.Strip(full.View()), "\n") {
 		if width := ansi.StringWidth(line); width > 10 {

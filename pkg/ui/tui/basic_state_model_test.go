@@ -232,7 +232,7 @@ func TestBasicStateModelCommandPaletteKeepsSmallTerminalLayout(t *testing.T) {
 	model = updated.(BasicStateModel)
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	model = updated.(BasicStateModel)
-	wantHeight := min(9-1, max(5, 9/4))
+	wantHeight := min(9-1, max(3, 9/4))
 	if model.InputBox.PaletteRows() != 0 || model.InputBox.Height != wantHeight {
 		t.Fatalf("small terminal palette rows=%d input height=%d, want 0 and %d", model.InputBox.PaletteRows(), model.InputBox.Height, wantHeight)
 	}
@@ -798,17 +798,31 @@ func TestBasicStateModel_Update(t *testing.T) {
 		t.Fatalf("expected rendered UI view, got %q", view)
 	}
 
-	// Test Ctrl+C returns Quit command
+	// Test Ctrl+C clears non-empty input first, then double Ctrl+C returns Quit command.
 	ctrlCMsg := tea.KeyMsg{Type: tea.KeyCtrlC}
+	updated, clearCmd := model.Update(ctrlCMsg)
+	model = updated.(BasicStateModel)
+	if clearCmd != nil || model.InputBox.Value() != "" {
+		t.Fatalf("expected first ctrl+c to clear non-empty input, got cmd=%v value=%q", clearCmd, model.InputBox.Value())
+	}
+	updated, armCmd := model.Update(ctrlCMsg)
+	model = updated.(BasicStateModel)
+	if armCmd == nil || !model.quitConfirmActive(model.now()) {
+		t.Fatalf("expected second ctrl+c on empty input to arm quit confirm, got cmd=%v shortcut=%q", armCmd, model.quitConfirmShortcut)
+	}
 	_, quitCmd := model.Update(ctrlCMsg)
 	if quitCmd == nil {
-		t.Fatalf("expected quitCmd on ctrl+c, got nil")
+		t.Fatalf("expected quitCmd on confirmed ctrl+c, got nil")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg on confirmed ctrl+c, got %T", quitCmd())
 	}
 }
 
 func TestOutputBoxFillsAllocationWithConditionalMargin(t *testing.T) {
 	// 1-line Footer Bar is always shown when height >= 2, reducing output allocation by 1 row.
-	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 31}, {100, 40, 33}} {
+	// Compact InputBox is 3 rows for 1-line input (top pad + text + bottom half-block).
+	for _, size := range []struct{ width, height, outputRows int }{{162, 38, 33}, {100, 40, 35}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -832,7 +846,7 @@ func TestBasicOutputMarginFillsOneRowOnlyWhenPaneCanSpareIt(t *testing.T) {
 	for _, size := range []struct {
 		width, height, outputHeight, outputRows int
 		margin                                  bool
-	}{{100, 24, 18, 17, true}, {100, 10, 4, 3, true}, {100, 9, 3, 3, false}} {
+	}{{100, 24, 20, 19, true}, {100, 10, 6, 5, true}, {100, 9, 5, 4, true}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewBasicStateModel()
 			updated, _ := model.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
@@ -900,16 +914,16 @@ func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
 		draftLines int
 		wantInput  int
 	}{
-		{name: "compact on tall terminal", height: 40, draftLines: 1, wantInput: 5},
-		{name: "dynamic threshold cap", height: 11, draftLines: 2, wantInput: 5},
-		{name: "half-cap still compact", height: 12, draftLines: 2, wantInput: 5},
-		{name: "first growable height", height: 13, draftLines: 2, wantInput: 6},
-		{name: "dynamic threshold cap with tabs", height: 11, tabs: true, draftLines: 2, wantInput: 5},
-		{name: "half-cap compact with tabs", height: 12, tabs: true, draftLines: 2, wantInput: 5},
-		{name: "first growable height with tabs", height: 13, tabs: true, draftLines: 2, wantInput: 6},
-		{name: "one row per draft line", height: 40, draftLines: 6, wantInput: 10},
-		{name: "cap boundary", height: 41, draftLines: 16, wantInput: 20},
-		{name: "one past cap boundary", height: 41, draftLines: 17, wantInput: 20},
+		{name: "compact on tall terminal", height: 40, draftLines: 1, wantInput: 3},
+		{name: "dynamic threshold cap", height: 11, draftLines: 2, wantInput: 4},
+		{name: "half-cap still compact", height: 12, draftLines: 2, wantInput: 4},
+		{name: "first growable height", height: 13, draftLines: 2, wantInput: 4},
+		{name: "dynamic threshold cap with tabs", height: 11, tabs: true, draftLines: 2, wantInput: 4},
+		{name: "half-cap compact with tabs", height: 12, tabs: true, draftLines: 2, wantInput: 4},
+		{name: "first growable height with tabs", height: 13, tabs: true, draftLines: 2, wantInput: 4},
+		{name: "one row per draft line", height: 40, draftLines: 6, wantInput: 8},
+		{name: "cap boundary", height: 41, draftLines: 18, wantInput: 20},
+		{name: "one past cap boundary", height: 41, draftLines: 19, wantInput: 20},
 		{name: "footer odd-height cap rounds down", height: 40, tabs: true, draftLines: 20, wantInput: 19},
 	}
 	for height := 1; height <= 9; height++ {
@@ -918,7 +932,7 @@ func TestBasicInputAllocationTracksDraftAndSmallTerminalFormula(t *testing.T) {
 			if height >= 2 {
 				avail = height - 1 // 1-line Footer Bar
 			}
-			wantInput := min(avail-1, max(5, avail/4))
+			wantInput := min(avail-1, max(3, avail/4))
 			if avail <= 1 {
 				wantInput = 1
 			}
@@ -981,46 +995,46 @@ func TestBasicInputBoxGrowsShrinksCapsAndClearsWithDraft(t *testing.T) {
 		if model.OutputBox.Height != wantOutput {
 			t.Fatalf("output height = %d, want %d at input height %d", model.OutputBox.Height, wantOutput, wantInput)
 		}
-		wantViewport := wantInput - 4
+		wantViewport := wantInput - 2
 		if model.InputBox.TextArea.Height() != wantViewport {
 			t.Fatalf("textarea height = %d, want %d at input height %d", model.InputBox.TextArea.Height(), wantViewport, wantInput)
 		}
 	}
 
 	update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	assertAllocation(1, 5)
-	for lines := 2; lines <= 8; lines++ {
+	assertAllocation(1, 3)
+	for lines := 2; lines <= 10; lines++ {
 		update(tea.KeyMsg{Type: tea.KeyEnter})
-		assertAllocation(lines, min(10, lines+4))
-		if lines <= 6 {
+		assertAllocation(lines, min(10, lines+2))
+		if lines <= 8 {
 			rows := strings.Split(ansi.Strip(model.InputBox.View()), "\n")
 			visibleTypeArea := strings.Join(rows[1:1+model.InputBox.TextArea.Height()], "\n")
 			if !strings.Contains(visibleTypeArea, "a") {
 				t.Fatalf("previously typed line is not visible after growing to %d lines: %q", lines, visibleTypeArea)
 			}
 		}
-		if lines <= 6 && model.OutputBox.Height != 12-(lines-1) {
-			t.Fatalf("output height = %d after growing to %d lines, want %d", model.OutputBox.Height, lines, 12-(lines-1))
+		if lines <= 8 && model.OutputBox.Height != 14-(lines-1) {
+			t.Fatalf("output height = %d after growing to %d lines, want %d", model.OutputBox.Height, lines, 14-(lines-1))
 		}
 	}
-	assertAllocation(8, 10)
-	for lines := 7; lines >= 1; lines-- {
+	assertAllocation(10, 10)
+	for lines := 9; lines >= 1; lines-- {
 		update(tea.KeyMsg{Type: tea.KeyBackspace})
-		assertAllocation(lines, min(10, lines+4))
+		assertAllocation(lines, min(10, lines+2))
 	}
 
 	for model.InputBox.Value() != "" {
 		update(tea.KeyMsg{Type: tea.KeyBackspace})
 	}
-	assertAllocation(1, 5)
-	model.SetInput("a\nb\nc\nd\ne\nf")
+	assertAllocation(1, 3)
+	model.SetInput("a\nb\nc\nd\ne\nf\ng\nh")
 	if model.InputBox.Height != 10 {
 		t.Fatalf("SetInput did not resize to capped height: got %d, want 10", model.InputBox.Height)
 	}
 	model.Agent = &testAgentClient{}
 	updated, _ = model.Update(component.InputSubmitMsg{Value: model.InputBox.Value()})
 	model = updated.(BasicStateModel)
-	assertAllocation(1, 5)
+	assertAllocation(1, 3)
 }
 
 func TestBasicInputBoxNewlineAtCapKeepsCursorVisible(t *testing.T) {
@@ -1028,7 +1042,7 @@ func TestBasicInputBoxNewlineAtCapKeepsCursorVisible(t *testing.T) {
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 21})
 	model = updated.(BasicStateModel)
 	model.InputBox.SetEnterKeyMode(component.EnterKeyModeNewline)
-	model.SetInput("one\ntwo\nthree\nfour\nfive\nsix")
+	model.SetInput("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight")
 
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
@@ -1036,17 +1050,17 @@ func TestBasicInputBoxNewlineAtCapKeepsCursorVisible(t *testing.T) {
 	if model.InputBox.Height != 10 {
 		t.Fatalf("input height = %d, want capped height 10", model.InputBox.Height)
 	}
-	if model.InputBox.TextArea.Line() != 6 {
-		t.Fatalf("cursor line = %d, want new line 6", model.InputBox.TextArea.Line())
+	if model.InputBox.TextArea.Line() != 8 {
+		t.Fatalf("cursor line = %d, want new line 8", model.InputBox.TextArea.Line())
 	}
 	rows := strings.Split(ansi.Strip(model.InputBox.View()), "\n")
-	for index, line := range []string{"two", "three", "four", "five", "six"} {
+	for index, line := range []string{"two", "three", "four", "five", "six", "seven", "eight"} {
 		if !strings.Contains(rows[index+1], line) {
 			t.Fatalf("visible type row %d = %q, want line %q; view:\n%s", index, rows[index+1], line, strings.Join(rows, "\n"))
 		}
 	}
-	if strings.TrimSpace(rows[model.InputBox.Height-4]) != "" {
-		t.Fatalf("new line should occupy the last visible type row, got %q; view:\n%s", rows[model.InputBox.Height-4], strings.Join(rows, "\n"))
+	if strings.TrimSpace(rows[model.InputBox.Height-2]) != "" {
+		t.Fatalf("new line should occupy the last visible type row, got %q; view:\n%s", rows[model.InputBox.Height-2], strings.Join(rows, "\n"))
 	}
 }
 
@@ -1060,8 +1074,8 @@ func TestBasicInputBoxKeepsPreviousLineVisibleWhenGrowing(t *testing.T) {
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = updated.(BasicStateModel)
 
-	if model.InputBox.Height != 6 {
-		t.Fatalf("input height = %d, want 6 after newline", model.InputBox.Height)
+	if model.InputBox.Height != 4 {
+		t.Fatalf("input height = %d, want 4 after newline", model.InputBox.Height)
 	}
 	if model.InputBox.TextArea.Line() != 1 {
 		t.Fatalf("cursor line = %d, want 1 after newline", model.InputBox.TextArea.Line())
@@ -1073,16 +1087,19 @@ func TestBasicInputBoxKeepsPreviousLineVisibleWhenGrowing(t *testing.T) {
 }
 
 func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
-	if got := ansi.Strip(NewBasicStateModel().InputBox.View()); !strings.Contains(got, "- · -") {
-		t.Fatalf("startup footer missing fallback identity: %q", got)
+	if got := ansi.Strip(NewBasicStateModel().footerBarView(100)); !strings.Contains(got, "-") {
+		t.Fatalf("startup footer bar missing fallback identity: %q", got)
 	}
 
 	model := NewBasicStateModelFromGlobalState(GlobalState{
 		ModelID: "main-model", ProviderName: "main-provider",
 	})
 	model.resize(100, 30)
-	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "main-model · main-provider") {
-		t.Fatalf("initial prompt footer does not use submission identity: %q", got)
+	if got := ansi.Strip(model.footerBarView(100)); !strings.Contains(got, "main-model (main-provider)") {
+		t.Fatalf("initial footer bar does not use submission identity: %q", got)
+	}
+	if got := ansi.Strip(model.InputBox.View()); strings.Contains(got, "main-model · main-provider") {
+		t.Fatalf("compact InputBox should not duplicate model/provider footer: %q", got)
 	}
 
 	updated, _ := model.Update(agentEventMsg{event: &agent.Event{
@@ -1090,8 +1107,8 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 		ModelState: &agent.ModelState{ModelID: "updated-model", ProviderName: "updated-provider"},
 	}})
 	model = updated.(BasicStateModel)
-	if got := ansi.Strip(model.InputBox.View()); !strings.Contains(got, "updated-model · updated-provider") {
-		t.Fatalf("model/provider update did not refresh prompt footer: %q", got)
+	if model.InputBox.Model != "updated-model" || model.InputBox.Provider != "updated-provider" {
+		t.Fatalf("model/provider update did not sync InputBox identity: model=%q provider=%q", model.InputBox.Model, model.InputBox.Provider)
 	}
 	if got := ansi.Strip(model.footerBarView(100)); !strings.Contains(got, "updated-model (updated-provider)") {
 		t.Fatalf("compact footer bar did not refresh model/provider: %q", got)
@@ -2294,9 +2311,17 @@ func TestBasicStateModelCtrlCInterruptsOrQuits(t *testing.T) {
 	}
 
 	model.Receiving = false
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	model = updated.(BasicStateModel)
+	if cmd == nil || !model.quitConfirmActive(model.now()) {
+		t.Fatal("first idle Ctrl+C should arm quit confirmation")
+	}
+	if got := ansi.Strip(model.footerBarView(80)); !strings.Contains(got, "Press Ctrl+C again to exit") {
+		t.Fatalf("footer during quit confirm = %q, want Press Ctrl+C again to exit", got)
+	}
 	_, cmd = model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	if cmd == nil {
-		t.Fatal("idle Ctrl+C should return a quit command")
+		t.Fatal("second idle Ctrl+C should return a quit command")
 	}
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatalf("expected tea.QuitMsg, got %T", cmd())
@@ -4067,8 +4092,8 @@ func TestBasicStateModelInputBoxAutoGrowsOnSoftWrapAndShrinksBack(t *testing.T) 
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
 	m = updated.(BasicStateModel)
 	initialHeight := m.InputBox.Height
-	if initialHeight != 5 {
-		t.Fatalf("initial InputBox.Height = %d, want 5", initialHeight)
+	if initialHeight != 3 {
+		t.Fatalf("initial InputBox.Height = %d, want 3", initialHeight)
 	}
 
 	// Type a long single-line prompt (no \n / Ctrl+J) that wraps across multiple visual rows.
@@ -4993,5 +5018,81 @@ func TestCompactChromeFlattensNewlinesToSingleLine(t *testing.T) {
 		if strings.ContainsAny(rendered, "\r\n") {
 			t.Fatalf("%s must flatten newlines to 1 line, got: %q", name, ansi.Strip(rendered))
 		}
+	}
+}
+
+func TestBasicStateModelDoubleCtrlCDQuitAndSingleCtrlCClearInput(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	m := NewBasicStateModel("draft line 1\ndraft line 2")
+	m.nowFunc = func() time.Time { return now }
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+	m.paletteSaveActive = true
+	m.paletteSavedDraft = "saved"
+
+	// 1. Single Ctrl+C when idle with non-empty InputBox clears InputBox without arming quit.
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if cmd != nil {
+		t.Fatalf("single Ctrl+C on non-empty input should return nil cmd, got %v", cmd)
+	}
+	if m.InputBox.Value() != "" || m.PromptDraft != "" || m.paletteSaveActive {
+		t.Fatalf("single Ctrl+C did not clear InputBox/palette state: val=%q draft=%q palette=%v", m.InputBox.Value(), m.PromptDraft, m.paletteSaveActive)
+	}
+	if m.quitConfirmActive(now) {
+		t.Fatal("single Ctrl+C clearing input should not arm quit confirmation")
+	}
+	if m.InputBox.Height != 3 {
+		t.Fatalf("clearing multiline draft did not shrink InputBox back to 3, got %d", m.InputBox.Height)
+	}
+
+	// 2. First Ctrl+C on empty InputBox arms Ctrl+C quit confirmation and updates footer.
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if cmd == nil || !m.quitConfirmActive(now) || m.quitConfirmShortcut != "Ctrl+C" {
+		t.Fatalf("first Ctrl+C on empty input did not arm Ctrl+C confirm: cmd=%v shortcut=%q", cmd, m.quitConfirmShortcut)
+	}
+	if got := ansi.Strip(m.footerBarView(100)); !strings.Contains(got, "Press Ctrl+C again to exit") {
+		t.Fatalf("footer bar = %q, want Press Ctrl+C again to exit", got)
+	}
+
+	// 3. Pressing any other key clears pending quit confirmation and restores footer.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	m = updated.(BasicStateModel)
+	if m.quitConfirmActive(now) || strings.Contains(ansi.Strip(m.footerBarView(100)), "again to exit") {
+		t.Fatalf("typing another key did not clear quit confirm: shortcut=%q footer=%q", m.quitConfirmShortcut, ansi.Strip(m.footerBarView(100)))
+	}
+
+	// Clear 'x', arm Ctrl+C, then expire via quitConfirmExpiredMsg after 2s.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	now = now.Add(quitConfirmWindow + time.Millisecond)
+	updated, _ = m.Update(quitConfirmExpiredMsg{})
+	m = updated.(BasicStateModel)
+	if m.quitConfirmActive(now) || m.quitConfirmShortcut != "" {
+		t.Fatalf("quitConfirmExpiredMsg did not clear expired confirmation: shortcut=%q", m.quitConfirmShortcut)
+	}
+
+	// 4. Arm Ctrl+C, then press Ctrl+D -> switches to Ctrl+D confirmation without quitting.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	m = updated.(BasicStateModel)
+	if cmd == nil || m.quitConfirmShortcut != "Ctrl+D" {
+		t.Fatalf("Ctrl+D after Ctrl+C should arm Ctrl+D, got cmd=%v shortcut=%q", cmd, m.quitConfirmShortcut)
+	}
+	if got := ansi.Strip(m.footerBarView(100)); !strings.Contains(got, "Press Ctrl+D again to exit") {
+		t.Fatalf("footer bar = %q, want Press Ctrl+D again to exit", got)
+	}
+
+	// 5. Second Ctrl+D within window quits.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if cmd == nil {
+		t.Fatal("second Ctrl+D within window should return tea.Quit")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg on second Ctrl+D, got %T", cmd())
 	}
 }

@@ -495,10 +495,17 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 	model.resize(model.ViewWidth, model.ViewHeight)
 	full := NewFullScreenOutputStateModel(model.GlobalState, model.OutputBox)
 	gotLines := strings.Split(ansi.Strip(full.OutputBox.Content), "\n")
-	if len(gotLines) < 4 || !strings.Contains(gotLines[1], "Thinking...") || gotLines[2] != "▎ " || gotLines[3] != "▎ first thinking row" {
+	var rStart int
+	found := false
+	for _, span := range full.OutputBox.ItemRows {
+		rStart = span.Start
+		found = true
+		break
+	}
+	if !found || len(gotLines) < rStart+3 || !strings.Contains(gotLines[rStart], "Thinking...") || gotLines[rStart+1] != "▎ " || gotLines[rStart+2] != "▎ first thinking row" {
 		t.Fatalf("full-screen reasoning label + blank bar line mismatch: %q", ansi.Strip(full.OutputBox.Content))
 	}
-	full.OutputBox.Viewport.SetYOffset(3)
+	full.OutputBox.Viewport.SetYOffset(rStart + 2)
 
 	viewLines := strings.Split(full.View(), "\n")
 	contentLines := viewLines[:len(viewLines)-1]
@@ -831,11 +838,21 @@ func TestMouseHoverClickInlineControlsAndFocusModeBottomBar(t *testing.T) {
 	fs := updated.(FullScreenOutputStateModel)
 	fs.MouseMode = true
 
-	// Hover over user message row 1.
-	updated, _ = fs.Update(tea.MouseMsg{X: 3, Y: 1, Action: tea.MouseActionMotion})
+	// Hover over the first real transcript row (user message Line 0, below the welcome banner).
+	firstTranscriptRow := -1
+	for r, owner := range fs.OutputBox.RowOwners {
+		if owner != "" {
+			firstTranscriptRow = r
+			break
+		}
+	}
+	if firstTranscriptRow <= 0 {
+		t.Fatalf("expected non-empty transcript row below welcome banner, got %d", firstTranscriptRow)
+	}
+	updated, _ = fs.Update(tea.MouseMsg{X: 3, Y: firstTranscriptRow - fs.OutputBox.Viewport.YOffset, Action: tea.MouseActionMotion})
 	fs = updated.(FullScreenOutputStateModel)
-	if fs.OutputBox.FocusedRow != 1 {
-		t.Fatalf("Focus Mode hover row = %d, want 1", fs.OutputBox.FocusedRow)
+	if fs.OutputBox.FocusedRow != firstTranscriptRow {
+		t.Fatalf("Focus Mode hover row = %d, want %d", fs.OutputBox.FocusedRow, firstTranscriptRow)
 	}
 
 	// Click collapsed bash Line 0 -> expands it without capturing.
@@ -1706,5 +1723,119 @@ func TestFocusModeBottomBreathingRoomAndMidTranscriptFullHeight(t *testing.T) {
 	_ = fs.OutputBox.ClickAt(4, trailingRow)
 	if fs.OutputBox.FocusedRow != prevFocus {
 		t.Fatalf("hover/click on trailing blank line changed FocusedRow from %d to %d", prevFocus, fs.OutputBox.FocusedRow)
+	}
+}
+
+func TestFullScreenWelcomeBannerAndPrimaryTableHint(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	SetAppVersion("v1.2.3-test")
+	t.Cleanup(func() { SetAppVersion(defaultAppVersion) })
+
+	conv := component.NewConversationModel()
+	if err := conv.AppendUserMessageForTurn("u1", "turn-1", "show wide table", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.StartTextRun("a1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	wideTable := "Summary:\n\n| ColumnAlpha | ColumnBeta | ColumnGamma | ColumnDelta | ColumnEpsilon |\n|---|---|---|---|---|\n| value-11111 | value-22222 | value-33333 | value-44444 | value-55555 |"
+	if err := conv.Transcript.AppendText("a1", wideTable); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.Transcript.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+
+	subConv := component.NewConversationModel()
+	if err := subConv.AppendUserMessageForTurn("su1", "sturn-1", "subagent task", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	global := GlobalState{
+		Initialized:      true,
+		ViewWidth:        50,
+		ViewHeight:       24,
+		SessionDirectory: "/tmp/demo-project",
+		Conversation:     conv,
+		Subagents: []*SubagentTabState{{
+			ID:           "sub-1",
+			Name:         "researcher",
+			Status:       agent.SubagentStatusRunning,
+			Conversation: subConv,
+		}},
+	}
+	fs := NewFullScreenOutputStateModel(global, component.NewOutputBoxModelWithConversation(conv))
+
+	// 1. Primary Focus Mode includes Go Lemmus welcome banner at top with non-focusable RowOwners == "".
+	if fs.OutputBox.HeaderBanner == "" {
+		t.Fatal("expected primary Focus Mode to populate HeaderBanner")
+	}
+	bannerLines := strings.Split(fs.OutputBox.HeaderBanner, "\n")
+	if !strings.Contains(ansi.Strip(fs.OutputBox.Content), "Go Lemmus") || !strings.Contains(ansi.Strip(fs.OutputBox.Content), "v1.2.3-test") {
+		t.Fatalf("Focus Mode content missing welcome banner text:\n%s", ansi.Strip(fs.OutputBox.Content))
+	}
+	for r := 0; r <= len(bannerLines); r++ {
+		if r >= len(fs.OutputBox.RowOwners) || fs.OutputBox.RowOwners[r] != "" {
+			t.Fatalf("banner/separator row %d should have empty RowOwner, got %q", r, fs.OutputBox.RowOwners[r])
+		}
+	}
+
+	// 2. FocusFirstRow skips banner rows and lands on first real transcript row; clicking banner is a no-op.
+	fs.OutputBox.FocusFirstRow()
+	firstWidgetRow := len(bannerLines) + 1
+	if fs.OutputBox.FocusedRow != firstWidgetRow {
+		t.Fatalf("FocusFirstRow() = %d, want first transcript row %d", fs.OutputBox.FocusedRow, firstWidgetRow)
+	}
+	_ = fs.OutputBox.ClickAt(4, 2)
+	if fs.OutputBox.FocusedRow != firstWidgetRow {
+		t.Fatalf("clicking banner row moved FocusedRow to %d, want %d", fs.OutputBox.FocusedRow, firstWidgetRow)
+	}
+
+	// 3. Focusing an overflowing Markdown Table row in Primary Focus Mode surfaces [Enter] Pan Table in statusBar().
+	tableID := component.TableSubwidgetID("a1", 0)
+	tableSpan, ok := fs.OutputBox.ItemRows[tableID]
+	if !ok || !fs.OutputBox.IsTableCapturable(tableID) {
+		t.Fatalf("expected overflowing table %q to be capturable at width 50", tableID)
+	}
+	fs.OutputBox.FocusedRow = tableSpan.Start
+	fs.OutputBox.Refresh()
+	if !fs.OutputBox.IsOnCapturableTableRow() {
+		t.Fatal("expected IsOnCapturableTableRow() == true on overflowing table row")
+	}
+	barPlain := ansi.Strip(fs.statusBar())
+	if !strings.Contains(barPlain, "[Enter] Pan Table") {
+		t.Fatalf("Primary Focus Mode statusBar() = %q, want [Enter] Pan Table", barPlain)
+	}
+	// Clicking [Enter] Pan Table on the bottom bar enters table capture.
+	panX := strings.Index(barPlain, "[Enter] Pan Table")
+	updated, _ := fs.handleBottomBarClick(panX + 1)
+	fs = updated.(FullScreenOutputStateModel)
+	if fs.OutputBox.CapturedItemID != tableID {
+		t.Fatalf("clicking [Enter] Pan Table did not capture table %q, got %q", tableID, fs.OutputBox.CapturedItemID)
+	}
+	fs.OutputBox.ClearCapture()
+
+	// 4. Switching to a subagent tab hides HeaderBanner; switching back restores it.
+	fs.SelectTab("sub-1")
+	fs.bindActiveConversation()
+	if fs.OutputBox.HeaderBanner != "" || strings.Contains(ansi.Strip(fs.OutputBox.Content), "Go Lemmus") {
+		t.Fatalf("subagent Focus Mode should hide HeaderBanner, got %q", fs.OutputBox.HeaderBanner)
+	}
+	fs.SelectTab("")
+	fs.bindActiveConversation()
+	if fs.OutputBox.HeaderBanner == "" || !strings.Contains(ansi.Strip(fs.OutputBox.Content), "Go Lemmus") {
+		t.Fatal("returning to primary Focus Mode did not restore HeaderBanner")
+	}
+
+	// 5. Rewind preview hides HeaderBanner.
+	preview := NewRewindPreviewFullScreenModel(global, conv, "u1", component.RewindPickerModel{})
+	if preview.OutputBox.HeaderBanner != "" || strings.Contains(ansi.Strip(preview.OutputBox.Content), "Go Lemmus") {
+		t.Fatalf("rewind preview should hide HeaderBanner, got %q", preview.OutputBox.HeaderBanner)
 	}
 }

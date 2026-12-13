@@ -50,7 +50,13 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 				continue
 			}
 			m.FlushedBlockKeys[block.Key] = true
-			cmds = append(cmds, mainBufferPrintln(block.Content))
+			payload := block.Content
+			if !m.HasFlushedBlock || m.LastFlushedBlockExpanded || block.Expanded {
+				payload = "\n" + payload
+			}
+			m.HasFlushedBlock = true
+			m.LastFlushedBlockExpanded = block.Expanded
+			cmds = append(cmds, mainBufferPrintln(payload))
 		}
 	}
 	switch len(cmds) {
@@ -65,6 +71,8 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 
 func (m *BasicStateModel) rewriteMainBufferCmd() tea.Cmd {
 	m.FlushedBlockKeys = nil
+	m.HasFlushedBlock = false
+	m.LastFlushedBlockExpanded = false
 	m.WelcomeBannerPrinted = false
 	if m.InAltScreenOverlay {
 		m.PendingMainBufferClear = true
@@ -83,21 +91,35 @@ func (m BasicStateModel) activeTailView(width, maxHeight int) string {
 	if width <= 0 || maxHeight <= 0 || m.Conversation == nil || m.Conversation.Transcript == nil {
 		return ""
 	}
+	snap := m.Conversation.Transcript.Snapshot()
+	bashStates := m.bashWidgetStatuses()
+	subagentInfos := m.subagentWidgetInfos()
 	_, activeTail := component.PartitionTranscriptForMainBuffer(
-		m.Conversation.Transcript.Snapshot(),
+		snap,
 		max(1, width-2),
 		m.Receiving,
 		m.ReasoningCollapsed,
-		m.bashWidgetStatuses(),
-		m.subagentWidgetInfos(),
+		bashStates,
+		subagentInfos,
 		m.OutputBox.SpinnerView(),
 		time.Now(),
 	)
+	activeTail = strings.TrimPrefix(activeTail, "\n")
 	activeTail = strings.TrimRight(activeTail, "\n")
 	if strings.TrimSpace(ansi.Strip(activeTail)) == "" {
 		return ""
 	}
 	lines := strings.Split(activeTail, "\n")
+	needTopGap := !m.HasFlushedBlock || m.LastFlushedBlockExpanded || component.ActiveTailStartsExpanded(
+		snap,
+		m.Receiving,
+		m.ReasoningCollapsed,
+		bashStates,
+		subagentInfos,
+	)
+	if needTopGap && maxHeight > 1 {
+		lines = append([]string{""}, lines...)
+	}
 	if len(lines) > maxHeight {
 		hint := footerMutedStyle.Render(ansi.Truncate("… (Ctrl+F for full view)", max(1, width-footerMutedStyle.GetHorizontalFrameSize()), "…"))
 		if maxHeight == 1 {

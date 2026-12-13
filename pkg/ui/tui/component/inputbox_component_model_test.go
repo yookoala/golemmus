@@ -24,7 +24,7 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 		lipgloss.SetHasDarkBackground(previousBackground)
 	})
 
-	for _, size := range []struct{ width, height, viewport int }{{60, 5, 1}, {60, 10, 6}} {
+	for _, size := range []struct{ width, height, viewport int }{{60, 3, 1}, {60, 10, 8}} {
 		t.Run(fmt.Sprintf("%dx%d", size.width, size.height), func(t *testing.T) {
 			model := NewInputBoxModel()
 			model.SetSize(size.width, size.height)
@@ -65,14 +65,9 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 					t.Fatalf("placeholder cell %d foreground = %q, want rendered grey %q", column, cells[column].foreground, placeholderFG)
 				}
 			}
-			separator := size.height - 3
-			footer := size.height - 2
 			bottom := size.height - 1
-			if strings.TrimSpace(plainRows[separator]) != "" {
-				t.Fatalf("separator row is not blank: %q", plainRows[separator])
-			}
-			if !strings.Contains(plainRows[footer], "- · -") {
-				t.Fatalf("footer missing fallback identity: %q", plainRows[footer])
+			if strings.Contains(plain, "- · -") {
+				t.Fatalf("compact InputBox should not render duplicate internal model/provider footer: %q", plain)
 			}
 			if !strings.Contains(rows[bottom], "▀") {
 				t.Fatalf("bottom row has no half-painted surface: %q", rows[bottom])
@@ -84,7 +79,7 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 	}
 
 	focused := NewInputBoxModel()
-	focused.SetSize(60, 5)
+	focused.SetSize(60, 3)
 	blurred := focused
 	blurred.Blur()
 	focusedAccent := lipgloss.NewStyle().Background(lipgloss.Color("#5EEAD4")).Render(" ")
@@ -97,7 +92,7 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 	}
 
 	multiline := NewInputBoxModel("first\nsecond\nthird\nfourth")
-	multiline.SetSize(60, 5)
+	multiline.SetSize(60, 3)
 	if multiline.TextArea.Height() != 1 || multiline.TextArea.Line() != 3 {
 		t.Fatalf("multiline viewport did not keep one visible row at the cursor: height=%d line=%d", multiline.TextArea.Height(), multiline.TextArea.Line())
 	}
@@ -136,30 +131,27 @@ func TestInputBoxScrollableTypeAreaKeepsFixedFrameRows(t *testing.T) {
 		if strings.TrimSpace(rows[0]) != "" {
 			t.Errorf("%s: first row is not top padding: %q", state, rows[0])
 		}
-		if strings.TrimSpace(rows[5]) != "" {
-			t.Errorf("%s: row 5 is not bottom padding: %q", state, rows[5])
-		}
-		if !strings.Contains(rows[6], "model-name · provider-name") {
-			t.Errorf("%s: footer is not fixed at row 6: %q", state, rows[6])
+		if strings.Contains(strings.Join(rows, "\n"), "model-name · provider-name") {
+			t.Errorf("%s: compact InputBox should not render duplicate model/provider footer: %q", state, rows)
 		}
 	}
 	if !strings.Contains(model.View(), "▀") {
 		t.Fatal("half-row is missing from final row")
 	}
-	if !strings.Contains(strings.Join(bottomCursor[1:5], "\n"), "eighth") {
-		t.Fatalf("shrinking the viewport scrolled the cursor line out of view: %q", bottomCursor[1:5])
+	if !strings.Contains(strings.Join(bottomCursor[1:7], "\n"), "eighth") {
+		t.Fatalf("shrinking the viewport scrolled the cursor line out of view: %q", bottomCursor[1:7])
 	}
 	if bottomCursor[7] != topCursor[7] {
 		t.Fatalf("bottom half-row moved or changed while scrolling: bottom=%q top=%q", bottomCursor[7], topCursor[7])
 	}
 	areaChanged := false
-	for row := 1; row <= 4; row++ {
+	for row := 1; row <= 6; row++ {
 		areaChanged = areaChanged || bottomCursor[row] != topCursor[row]
 	}
 	if !areaChanged {
-		t.Fatalf("scrolling cursor did not change any type-area row: %q", bottomCursor[1:5])
+		t.Fatalf("scrolling cursor did not change any type-area row: %q", bottomCursor[1:7])
 	}
-	for _, row := range []int{0, 5, 6, 7} {
+	for _, row := range []int{0, 7} {
 		if bottomCursor[row] != topCursor[row] {
 			t.Fatalf("frame row %d changed while scrolling: bottom=%q top=%q", row, bottomCursor[row], topCursor[row])
 		}
@@ -186,7 +178,7 @@ func TestInputBoxViewFitsSmallSizesAndMetadata(t *testing.T) {
 				if model.TextArea.Width() < 1 || model.TextArea.Height() < 1 {
 					t.Fatalf("positive allocation left no editable cell: %dx%d", model.TextArea.Width(), model.TextArea.Height())
 				}
-				if height >= 4 {
+				if height >= 2 {
 					lastRow := rows[len(rows)-1]
 					if lipgloss.ColorProfile() != termenv.Ascii && !strings.Contains(lastRow, "▀") {
 						t.Fatalf("height %d should retain the half-painted bottom row: %q", height, lastRow)
@@ -195,17 +187,14 @@ func TestInputBoxViewFitsSmallSizesAndMetadata(t *testing.T) {
 						t.Fatalf("Ascii height %d has a half-block artifact: %q", height, lastRow)
 					}
 				}
-				if height == 3 && strings.Contains(view, "▀") {
-					t.Fatalf("height 3 must omit bottom treatment: %q", view)
+				if height == 1 && strings.Contains(view, "▀") {
+					t.Fatalf("height 1 must omit bottom treatment: %q", view)
 				}
 			})
 		}
 	}
 
-	model := NewInputBoxModel()
-	model.SetSize(60, 10)
-	model.Model, model.Provider = strings.Repeat("m", 40), strings.Repeat("p", 40)
-	footer := strings.Split(ansi.Strip(model.View()), "\n")[8]
+	footer := inputFooterText(strings.Repeat("m", 40), strings.Repeat("p", 40), 55)
 	if !strings.Contains(footer, "…") || !strings.Contains(footer, " · ") {
 		t.Fatalf("long names were not independently truncated around a separator: %q", footer)
 	}
@@ -213,19 +202,16 @@ func TestInputBoxViewFitsSmallSizesAndMetadata(t *testing.T) {
 	if len(parts) != 2 || !strings.HasPrefix(parts[0], "m") || !strings.HasSuffix(parts[0], "…") || !strings.HasPrefix(parts[1], "p") || !strings.HasSuffix(parts[1], "…") {
 		t.Fatalf("model and provider were not independently allocated/truncated: %q", footer)
 	}
-	if ansi.StringWidth(footer) != 60 {
-		t.Fatalf("long-name footer width = %d, want 60: %q", ansi.StringWidth(footer), footer)
+	if ansi.StringWidth(footer) > 55 {
+		t.Fatalf("long-name footer width = %d, want <= 55: %q", ansi.StringWidth(footer), footer)
 	}
 
-	model.Model, model.Provider = "模型e\u0301🙂", "提供者"
-	footer = strings.Split(ansi.Strip(model.View()), "\n")[8]
-	if ansi.StringWidth(footer) > 60 || !strings.Contains(footer, "模型") || !strings.Contains(footer, "提供者") || !strings.Contains(footer, " · ") {
+	footer = inputFooterText("模型e\u0301🙂", "提供者", 55)
+	if ansi.StringWidth(footer) > 55 || !strings.Contains(footer, "模型") || !strings.Contains(footer, "提供者") || !strings.Contains(footer, " · ") {
 		t.Fatalf("wide/combining footer text overflowed or lost separator: %q", footer)
 	}
 
-	model.SetSize(6, 5)
-	model.Model, model.Provider = "very-long-model-name", "very-long-provider-name"
-	footer = strings.Split(ansi.Strip(model.View()), "\n")[3]
+	footer = inputFooterText("very-long-model-name", "very-long-provider-name", 6)
 	if ansi.StringWidth(footer) > 6 {
 		t.Fatalf("narrow fallback footer exceeds six cells: %q", footer)
 	}
@@ -668,8 +654,8 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
 	}
 	rows := strings.Split(model.View(), "\n")
-	if len(rows) != 10 {
-		t.Fatalf("palette view has %d rows, want 10", len(rows))
+	if len(rows) != 8 {
+		t.Fatalf("palette view has %d rows, want 8", len(rows))
 	}
 	plainRows := strings.Split(ansi.Strip(model.View()), "\n")
 	for index, expected := range []string{"/sessions", "/compact", "/compact:flush", "/agents"} {
@@ -762,14 +748,14 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 
 	closed := NewInputBoxModel("/z")
 	closed.SetCommands(commands)
-	closed.SetSize(50, 5)
+	closed.SetSize(50, 3)
 	baseline := NewInputBoxModel("/z")
-	baseline.SetSize(50, 5)
+	baseline.SetSize(50, 3)
 	if closed.View() != baseline.View() {
 		t.Fatal("closed command palette changed the input-box rendering")
 	}
-	if strings.Join(rows[len(rows)-3:], "\n") != strings.Join(strings.Split(baseline.View(), "\n")[2:], "\n") {
-		t.Fatal("palette changed the bottom frame rows")
+	if rows[len(rows)-1] != strings.Split(baseline.View(), "\n")[2] {
+		t.Fatal("palette changed the bottom frame row")
 	}
 }
 
