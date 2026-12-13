@@ -1838,4 +1838,10 @@ func TestFullScreenWelcomeBannerAndPrimaryTableHint(t *testing.T) {
 	if preview.OutputBox.HeaderBanner != "" || strings.Contains(ansi.Strip(preview.OutputBox.Content), "Go Lemmus") {
 		t.Fatalf("rewind preview should hide HeaderBanner, got %q", preview.OutputBox.HeaderBanner)
 	}
+
+	// 6. Returning to BasicStateModel clears OutputBox.HeaderBanner so it does not leak back into BasicStateModel.
+	basic := fs.returnToBasic(nil)
+	if basic.OutputBox.HeaderBanner != "" || strings.Contains(ansi.Strip(basic.OutputBox.Content), "Go Lemmus") {
+		t.Fatalf("returnToBasic did not clear HeaderBanner: banner=%q", basic.OutputBox.HeaderBanner)
+	}
 }

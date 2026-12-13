@@ -239,7 +239,16 @@ func ActiveTailStartsExpanded(
 		return toolGroupIsExpandedWithBash(*first.Group, nil, bashStates)
 	}
 	if first.Item != nil {
-		return isFinalizedItemExpanded(*first.Item, first.Item.Text, reasoningCollapsed)
+		switch first.Item.Kind {
+		case transcript.KindUserMessage, transcript.KindAssistantText, transcript.KindSubagentSetup:
+			return true
+		case transcript.KindReasoning:
+			return !reasoningCollapsed
+		case transcript.KindToolInvocation:
+			return false
+		default:
+			return strings.Contains(first.Item.Text, "\n")
+		}
 	}
 	return false
 }

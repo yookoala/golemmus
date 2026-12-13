@@ -1073,6 +1073,7 @@ func (m FullScreenOutputStateModel) returnToBasic(selection *agent.SelectionRequ
 		return model
 	}
 	model.OutputBox = m.OutputBox
+	model.OutputBox.HeaderBanner = ""
 	model.OutputBox.ShowFocusIndicator = false
 	model.OutputBox.Hovered = false
 	model.OutputBox.ResetCapture()

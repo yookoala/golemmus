@@ -689,6 +689,45 @@ func TestMainBufferCollapsedVsExpandedGapsAndRewriteReset(t *testing.T) {
 		t.Fatalf("collapsed active tail following collapsed finalized block should have 0 leading blank rows, got %q", tail)
 	}
 
+	// Collapsed multi-line streaming KindReasoning following a collapsed finalized block must also have 0 leading blank rows.
+	mReason := NewBasicStateModel()
+	mReason.ReasoningCollapsed = true
+	updated, cmd = mReason.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mReason = updated.(BasicStateModel)
+	runCmdRecording(cmd)
+	if err := mReason.Conversation.Transcript.StartTurn("t-r1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mReason.Conversation.Transcript.AddNotice("n-r1", "t-r1", "[Notice before reasoning]"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mReason.Conversation.Transcript.FinishTurn("t-r1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	runCmdRecording(mReason.flushFinalizedScrollbackCmd())
+	if err := mReason.Conversation.Transcript.StartTurn("t-r2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mReason.Conversation.Transcript.StartGeneration("t-r2", "g-r2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := mReason.Conversation.Transcript.StartTextRun("r-live", "t-r2", "g-r2", transcript.KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	if err := mReason.Conversation.Transcript.AppendText("r-live", "line one\nline two\nline three"); err != nil {
+		t.Fatal(err)
+	}
+	mReason.Receiving = true
+	collapsedReasonTail := mReason.activeTailView(80, 10)
+	if strings.HasPrefix(collapsedReasonTail, "\n") {
+		t.Fatalf("collapsed multi-line reasoning active tail after collapsed block should have 0 leading blank rows, got %q", collapsedReasonTail)
+	}
+	mReason.ReasoningCollapsed = false
+	expandedReasonTail := mReason.activeTailView(80, 10)
+	if !strings.HasPrefix(expandedReasonTail, "\n") {
+		t.Fatalf("expanded multi-line reasoning active tail should have 1 leading blank row, got %q", expandedReasonTail)
+	}
+
 	// rewriteMainBufferCmd resets HasFlushedBlock / LastFlushedBlockExpanded and re-flushes cleanly.
 	m.Receiving = false
 	*log = nil
