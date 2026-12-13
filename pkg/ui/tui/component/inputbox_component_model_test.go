@@ -668,19 +668,25 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 		t.Fatalf("palette view has %d rows, want 8", len(rows))
 	}
 	plainRows := strings.Split(ansi.Strip(model.View()), "\n")
+	// Rows 0..2 are the 3-row InputBox (top half-row, text row, bottom half-row);
+	// rows 3..7 are the 5 '/' autosuggestion rows directly below InputBox.
+	if plainRows[0] != strings.Repeat("▄", 50) || !strings.Contains(plainRows[1], "/") || plainRows[2] != strings.Repeat("▀", 50) {
+		t.Fatalf("input box rows should precede palette rows, got %v", plainRows[:3])
+	}
+	palettePlain := plainRows[3:]
 	for index, expected := range []string{"/sessions", "/compact", "/compact:flush", "/agents"} {
-		if !strings.Contains(plainRows[index], expected) {
-			t.Errorf("palette row %d = %q, want %q", index, plainRows[index], expected)
+		if !strings.Contains(palettePlain[index], expected) {
+			t.Errorf("palette row %d = %q, want %q", index, palettePlain[index], expected)
 		}
 	}
-	if !strings.Contains(plainRows[0], "/sessions") || strings.Contains(plainRows[0], "/models") {
-		t.Fatalf("palette window did not follow highlight: %v", plainRows[:5])
+	if !strings.Contains(palettePlain[0], "/sessions") || strings.Contains(palettePlain[0], "/models") {
+		t.Fatalf("palette window did not follow highlight: %v", palettePlain)
 	}
-	if ansi.StringWidth(rows[0]) != 50 {
-		t.Fatalf("palette row width = %d, want 50", ansi.StringWidth(rows[0]))
+	if ansi.StringWidth(rows[3]) != 50 {
+		t.Fatalf("palette row width = %d, want 50", ansi.StringWidth(rows[3]))
 	}
-	if ansi.StringWidth(rows[4]) != 50 || strings.Contains(plainRows[4], longDescription) {
-		t.Fatalf("long palette description was not truncated to the row: %q", plainRows[4])
+	if ansi.StringWidth(rows[7]) != 50 || strings.Contains(palettePlain[4], longDescription) {
+		t.Fatalf("long palette description was not truncated to the row: %q", palettePlain[4])
 	}
 	blockSample := terminalCellColors(lipgloss.NewStyle().
 		Foreground(lipgloss.Color(inputBackground)).
@@ -723,7 +729,7 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 			}
 		}
 	}
-	assertHighlightedRow(rows[4], "/external", longDescription)
+	assertHighlightedRow(rows[7], "/external", longDescription)
 
 	agents := NewInputBoxModel("/")
 	agents.SetCommands(commands)
@@ -732,7 +738,7 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 	for range 4 {
 		agents, _ = agents.Update(tea.KeyMsg{Type: tea.KeyDown})
 	}
-	agentsRow := strings.Split(agents.View(), "\n")[4]
+	agentsRow := strings.Split(agents.View(), "\n")[7]
 	assertHighlightedRow(agentsRow, "/agents", "Switch the active agent")
 	agentsCells := terminalCellColors(agentsRow)
 	if agentsCells[0].background != inputBG {
@@ -744,19 +750,19 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 		}
 	}
 
-	firstRowCells := terminalCellColors(rows[0])
-	if firstRowCells[0].background != inputBG {
-		t.Fatalf("unhighlighted row edge background = %q, want input background %q", firstRowCells[0].background, inputBG)
+	firstPaletteCells := terminalCellColors(rows[3])
+	if firstPaletteCells[0].background != inputBG {
+		t.Fatalf("unhighlighted palette row edge background = %q, want input background %q", firstPaletteCells[0].background, inputBG)
 	}
-	if firstRowCells[19].foreground != placeholderFG {
-		t.Fatalf("unhighlighted description foreground = %q, want %q", firstRowCells[19].foreground, placeholderFG)
+	if firstPaletteCells[19].foreground != placeholderFG {
+		t.Fatalf("unhighlighted description foreground = %q, want %q", firstPaletteCells[19].foreground, placeholderFG)
 	}
-	inputBoxFirstRowCells := terminalCellColors(rows[5])
+	inputBoxFirstRowCells := terminalCellColors(rows[0])
 	accentFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▄"))[0].foreground
-	if inputBoxFirstRowCells[0].foreground != accentFG || !strings.Contains(rows[5], "▄") {
+	if inputBoxFirstRowCells[0].foreground != accentFG || !strings.Contains(rows[0], "▄") {
 		t.Fatalf("first input-box half-row edge foreground = %q, want focus accent %q with ▄", inputBoxFirstRowCells[0].foreground, accentFG)
 	}
-	inputBoxTextRowCells := terminalCellColors(rows[6])
+	inputBoxTextRowCells := terminalCellColors(rows[1])
 	if inputBoxTextRowCells[0].background != accentBG {
 		t.Fatalf("input-box text row edge background = %q, want focus accent %q", inputBoxTextRowCells[0].background, accentBG)
 	}
@@ -769,8 +775,8 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 	if closed.View() != baseline.View() {
 		t.Fatal("closed command palette changed the input-box rendering")
 	}
-	if rows[len(rows)-1] != strings.Split(baseline.View(), "\n")[2] {
-		t.Fatal("palette changed the bottom frame row")
+	if rows[2] != strings.Split(baseline.View(), "\n")[2] {
+		t.Fatal("palette changed the input-box bottom half-row")
 	}
 }
 

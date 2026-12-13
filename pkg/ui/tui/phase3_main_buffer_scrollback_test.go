@@ -243,11 +243,11 @@ func TestMainBufferSuppressesPrintlnInAltScreenAndCatchesUpOnReturn(t *testing.T
 		t.Fatalf("Focus Mode exit did not catch up in exact order: %+v", *log)
 	}
 
-	// 2. Open alt-screen overlay (SessionBrowser): finalized items MUST NOT print until overlay closes.
+	// 2. Open alt-screen overlay (ExecutorsPopup): finalized items MUST NOT print until overlay closes.
 	beforeCount := len(*log)
-	m, _ = m.openSessionBrowser()
+	m, _ = m.openExecutorsPopup()
 	if !m.InAltScreenOverlay {
-		t.Fatal("expected InAltScreenOverlay=true while SessionBrowser is open")
+		t.Fatal("expected InAltScreenOverlay=true while ExecutorsPopup is open")
 	}
 	if err := m.Conversation.AppendUserMessageForTurn("u-ov", "turn-ov", "arrived during overlay", "", ""); err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestMainBufferSuppressesPrintlnInAltScreenAndCatchesUpOnReturn(t *testing.T
 	}
 
 	// Closing overlay exits alt-screen and catches up immediately.
-	m, closeCmd := m.closeSessionBrowser()
+	m, closeCmd := m.closeExecutorsPopup()
 	runCmdRecording(closeCmd)
 	if len(*log) != beforeCount+1 || !strings.Contains(ansi.Strip((*log)[beforeCount].text), "arrived during overlay") {
 		t.Fatalf("closing alt-screen overlay did not catch up scrollback: %+v", (*log)[beforeCount:])

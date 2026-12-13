@@ -358,9 +358,18 @@ func (m InputBoxCompModel) View() string {
 	}
 
 	rows := make([]string, 0, height)
+	if surfaceHeight >= 3 {
+		rows = append(rows, inputTopHalfRow(width, accentWidth, accentColor))
+	}
+	for _, line := range textRows {
+		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, line, accentColor))
+	}
+	if surfaceHeight >= 2 {
+		rows = append(rows, inputHalfRow(width, accentWidth, accentColor))
+	}
 	if visible > 0 {
 		matches := m.paletteMatches()
-		// Palette rows are a selection list, not part of the input box, so they carry no focus accent edge.
+		// Palette rows are a selection list directly below the input box, so they carry no focus accent edge.
 		start := min(max(0, m.paletteHighlight(matches)-(visible-1)), len(matches)-visible)
 		maxNameWidth := 0
 		for _, match := range matches {
@@ -394,15 +403,6 @@ func (m InputBoxCompModel) View() string {
 			content := nameStyle.Render(name) + gapStyle.Render(gap) + descriptionStyle.Render(match.Description)
 			rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, content, inputBackground))
 		}
-	}
-	if surfaceHeight >= 3 {
-		rows = append(rows, inputTopHalfRow(width, accentWidth, accentColor))
-	}
-	for _, line := range textRows {
-		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, line, accentColor))
-	}
-	if surfaceHeight >= 2 {
-		rows = append(rows, inputHalfRow(width, accentWidth, accentColor))
 	}
 	return strings.Join(rows, "\n")
 }

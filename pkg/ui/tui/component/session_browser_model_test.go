@@ -405,3 +405,39 @@ func selectBrowserRow(t *testing.T, m *SessionBrowserModel, id string) {
 	}
 	t.Fatalf("the browser does not list row %s: %+v", id, m.Rows)
 }
+
+func TestSessionBrowserModelStrictHeightCap(t *testing.T) {
+	empty := NewSessionBrowserModel(nil, "/work/a")
+	empty.Width = 60
+	for _, h := range []int{1, 2, 3, 4, 6} {
+		empty.Height = h
+		lines := strings.Split(empty.View(), "\n")
+		if len(lines) > h {
+			t.Fatalf("empty browser Height=%d emitted %d lines > %d:\n%s", h, len(lines), h, empty.View())
+		}
+		if !strings.Contains(empty.View(), "+ New session") {
+			t.Fatalf("empty browser Height=%d hid + New session strip:\n%s", h, empty.View())
+		}
+	}
+
+	populated := NewSessionBrowserModel(nil, "/work/a")
+	populated.Width = 60
+	populated.Rows = []SessionBrowserRow{
+		browserRow("s1", "/work/a", "first", "idle", false),
+		browserRow("s2", "/work/a", "second", "idle", false),
+		browserRow("s3", "/work/a", "third", "idle", false),
+		browserRow("s4", "/work/a", "fourth", "idle", false),
+	}
+	populated.Selected = 3 // "third"
+	for _, h := range []int{1, 2, 3, 4, 6} {
+		populated.Height = h
+		view := populated.View()
+		lines := strings.Split(view, "\n")
+		if len(lines) > h {
+			t.Fatalf("populated browser Height=%d emitted %d lines > %d:\n%s", h, len(lines), h, view)
+		}
+		if !strings.Contains(view, "third") {
+			t.Fatalf("populated browser Height=%d hid selected row 'third':\n%s", h, view)
+		}
+	}
+}

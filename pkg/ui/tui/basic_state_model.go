@@ -355,6 +355,10 @@ func (m *BasicStateModel) closeSettingsPalette() (BasicStateModel, tea.Cmd) {
 }
 
 func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
+	m.ModelSelectorVisible = false
+	m.Selection = nil
+	m.SessionBrowserVisible = false
+	m.BackgroundDrawerOpen = false
 	m.SettingsPaletteVisible = true
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
@@ -1514,7 +1518,7 @@ func (m BasicStateModel) restoreInputFocus() (tea.Model, tea.Cmd) {
 }
 
 func (m BasicStateModel) hasAltScreenOverlayOpen() bool {
-	return m.SessionBrowserVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible
+	return m.ExecutorsPopupVisible || m.RewindPickerVisible
 }
 
 func (m *BasicStateModel) enterAltScreenOverlayCmd() tea.Cmd {
@@ -1576,6 +1580,18 @@ func (m BasicStateModel) inlineSettingsPaletteHeight(viewHeight int) int {
 	return min(len(m.SettingsPalette.Items)+2, maxH)
 }
 
+func (m BasicStateModel) inlineSessionBrowserHeight(viewHeight int) int {
+	if !m.SessionBrowserVisible {
+		return 0
+	}
+	maxH := m.inlinePickerMaxHeight(viewHeight)
+	if maxH <= 0 {
+		return 0
+	}
+	desired := max(4, len(m.SessionBrowser.Rows)+3)
+	return min(desired, maxH)
+}
+
 func (m *BasicStateModel) resize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
@@ -1592,7 +1608,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height)
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height)
 	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
@@ -1622,8 +1638,8 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.ExecutorsPopup.Width = min(64, width)
 	m.ExecutorsPopup.Height = min(max(1, height-2), 20)
 	if m.SessionBrowserVisible {
-		m.SessionBrowser.Width = min(80, max(24, width-2))
-		m.SessionBrowser.Height = min(max(4, height-4), 24)
+		m.SessionBrowser.Width = max(1, width)
+		m.SessionBrowser.Height = max(1, m.inlineSessionBrowserHeight(height))
 	}
 	if m.RewindPickerVisible {
 		m.RewindPicker.SetSize(width, height)
@@ -1833,9 +1849,6 @@ func (m BasicStateModel) View() string {
 	if m.RewindPickerVisible {
 		return truncateLayoutWidth(strings.TrimRight(m.RewindPicker.View(), "\n"), width)
 	}
-	if m.SessionBrowserVisible {
-		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.SessionBrowser.View()), width)
-	}
 	if m.ExecutorsPopupVisible {
 		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.ExecutorsPopup.View()), width)
 	}
@@ -1845,7 +1858,8 @@ func (m BasicStateModel) View() string {
 	bgBarHeight := m.backgroundBarHeight()
 	modelSelectorHeight := m.inlineModelSelectorHeight(height)
 	settingsHeight := m.inlineSettingsPaletteHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight)
+	sessionBrowserHeight := m.inlineSessionBrowserHeight(height)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -1865,13 +1879,16 @@ func (m BasicStateModel) View() string {
 	if statusHeight > 0 {
 		parts = append(parts, m.activeStatusBarView(width))
 	}
+	parts = append(parts, m.InputBox.View())
 	if m.ModelSelectorVisible && modelSelectorHeight > 0 {
 		parts = append(parts, m.ModelSelector.View())
+	}
+	if m.SessionBrowserVisible && sessionBrowserHeight > 0 {
+		parts = append(parts, m.SessionBrowser.View())
 	}
 	if m.SettingsPaletteVisible && settingsHeight > 0 {
 		parts = append(parts, m.SettingsPalette.View())
 	}
-	parts = append(parts, m.InputBox.View())
 	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
 		parts = append(parts, m.backgroundDrawerView(width))
 	}

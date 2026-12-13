@@ -102,6 +102,10 @@ func (m BasicStateModel) defaultBackgroundDrawerTab() backgroundDrawerTab {
 }
 
 func (m *BasicStateModel) openBackgroundDrawer() {
+	m.ModelSelectorVisible = false
+	m.Selection = nil
+	m.SettingsPaletteVisible = false
+	m.SessionBrowserVisible = false
 	m.BackgroundDrawerOpen = true
 	m.BackgroundDrawerTab = m.defaultBackgroundDrawerTab()
 	m.BackgroundDrawerIndex = 0

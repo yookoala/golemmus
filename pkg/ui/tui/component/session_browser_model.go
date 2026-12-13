@@ -407,22 +407,49 @@ func (m SessionBrowserModel) View() string {
 		inner = width - sessionBrowserHorizontalPadding*2
 	}
 	total := m.selectableCount()
+	showHeader := true
+	showFooter := true
+	showEmptyLine := len(m.Rows) == 0
 	visible := total
 	if m.Height > 0 {
-		visible = min(total, max(1, m.Height-4))
+		switch m.Height {
+		case 1:
+			showHeader = false
+			showFooter = false
+			showEmptyLine = false
+			visible = 1
+		case 2:
+			showFooter = false
+			showEmptyLine = false
+			visible = 1
+		case 3:
+			showEmptyLine = false
+			visible = 1
+		default:
+			bodyBudget := m.Height - 2
+			if len(m.Rows) == 0 {
+				visible = 1
+				showEmptyLine = bodyBudget >= 2
+			} else {
+				visible = min(total, bodyBudget)
+			}
+		}
 	}
 	start := 0
 	if visible < total {
-		start = min(max(0, m.Selected), max(0, total-visible))
+		selected := min(max(0, m.Selected), total-1)
+		start = min(selected, max(0, total-visible))
 	}
 	end := min(total, start+visible)
 
 	lines := make([]string, 0, visible+3)
-	header := fmt.Sprintf("Sessions — %s", m.ScopeLabel())
-	if m.Loading {
-		header += "  (loading…)"
+	if showHeader {
+		header := fmt.Sprintf("Sessions — %s", m.ScopeLabel())
+		if m.Loading {
+			header += "  (loading…)"
+		}
+		lines = append(lines, browserStyledRow(header, width, browserHeaderStyle()))
 	}
-	lines = append(lines, browserStyledRow(header, width, browserHeaderStyle()))
 	for index := start; index < end; index++ {
 		if index == 0 {
 			lines = append(lines, browserStyledRow(renderSessionBrowserCreateRow(m.createDirectory(), inner), width, browserStripStyle(m.createSelected())))
@@ -430,17 +457,19 @@ func (m SessionBrowserModel) View() string {
 		}
 		lines = append(lines, browserStyledRow(renderSessionBrowserRow(m.Rows[index-1], inner), width, browserRowStyle(index == m.Selected)))
 	}
-	if len(m.Rows) == 0 {
+	if showEmptyLine {
 		lines = append(lines, browserStyledRow("no sessions", width, browserRowStyle(false)))
 	}
-	footer := "n new · enter attach · v view · d delete · tab scope · esc close"
-	if m.createSelected() {
-		footer = "n new · enter create · v view · d delete · tab scope · esc close"
+	if showFooter {
+		footer := "n new · enter attach · v view · d delete · tab scope · esc close"
+		if m.createSelected() {
+			footer = "n new · enter create · v view · d delete · tab scope · esc close"
+		}
+		if m.Status != "" {
+			footer = m.Status
+		}
+		lines = append(lines, browserStyledRow(footer, width, browserFooterStyle()))
 	}
-	if m.Status != "" {
-		footer = m.Status
-	}
-	lines = append(lines, browserStyledRow(footer, width, browserFooterStyle()))
 	return strings.Join(lines, "\n")
 }
 

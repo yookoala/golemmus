@@ -102,25 +102,19 @@ func TestInlinePickersRenderInlineAndRespectHeightCap(t *testing.T) {
 }
 
 func TestAltScreenHeavyFlowsEnterExitAndNestedRewindPreview(t *testing.T) {
-	// 1. SessionBrowser enters/exits alt-screen cleanly.
+	// 1. SessionBrowser renders inline below InputBox (does NOT enter alt-screen).
 	m := NewBasicStateModel()
 	m.Agent = &browserFlowTestClient{}
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	m = updated.(BasicStateModel)
 
-	m, openCmd := m.openSessionBrowser()
-	if !m.InAltScreenOverlay {
-		t.Fatal("openSessionBrowser did not set InAltScreenOverlay=true")
+	m, _ = m.openSessionBrowser()
+	if !m.SessionBrowserVisible || m.InAltScreenOverlay {
+		t.Fatalf("openSessionBrowser state = visible:%t alt:%t, want true/false (inline)", m.SessionBrowserVisible, m.InAltScreenOverlay)
 	}
-	if openCmd == nil {
-		t.Fatal("openSessionBrowser returned nil cmd; expected tea.EnterAltScreen")
-	}
-	m, closeCmd := m.closeSessionBrowser()
-	if m.InAltScreenOverlay {
-		t.Fatal("closeSessionBrowser did not clear InAltScreenOverlay")
-	}
-	if closeCmd == nil {
-		t.Fatal("closeSessionBrowser returned nil cmd; expected tea.ExitAltScreen")
+	m, _ = m.closeSessionBrowser()
+	if m.SessionBrowserVisible || m.InAltScreenOverlay {
+		t.Fatalf("closeSessionBrowser state = visible:%t alt:%t, want false/false", m.SessionBrowserVisible, m.InAltScreenOverlay)
 	}
 
 	// 2. ExecutorsPopup enters/exits alt-screen cleanly.
@@ -307,13 +301,13 @@ func TestSelectionRequestDismissesAltScreenOverlaysAndInlinePickers(t *testing.T
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	m = updated.(BasicStateModel)
 
-	// Open SessionBrowser (alt-screen overlay) and also verify ctrl+g is blocked during RewindPicker.
-	m, _ = m.openSessionBrowser()
-	if !m.SessionBrowserVisible || !m.InAltScreenOverlay {
-		t.Fatalf("expected SessionBrowser open in alt-screen, got visible=%t alt=%t", m.SessionBrowserVisible, m.InAltScreenOverlay)
+	// Open ExecutorsPopup (alt-screen overlay) and verify SelectionRequest dismisses it and exits alt-screen.
+	m, _ = m.openExecutorsPopup()
+	if !m.ExecutorsPopupVisible || !m.InAltScreenOverlay {
+		t.Fatalf("expected ExecutorsPopup open in alt-screen, got visible=%t alt=%t", m.ExecutorsPopupVisible, m.InAltScreenOverlay)
 	}
 
-	// Incoming SelectionRequest must dismiss SessionBrowser, exit alt-screen, and open ModelSelector inline.
+	// Incoming SelectionRequest must dismiss ExecutorsPopup, exit alt-screen, and open ModelSelector inline.
 	updated, cmd := m.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindSelection,
 		Selection: &agent.SelectionRequest{
@@ -325,12 +319,33 @@ func TestSelectionRequestDismissesAltScreenOverlaysAndInlinePickers(t *testing.T
 		},
 	}})
 	m = updated.(BasicStateModel)
-	if m.SessionBrowserVisible || m.InAltScreenOverlay || !m.ModelSelectorVisible || m.Focus != FocusModelSelector {
-		t.Fatalf("SelectionRequest did not cleanly dismiss alt-screen overlay: browser=%t alt=%t selector=%t focus=%v",
-			m.SessionBrowserVisible, m.InAltScreenOverlay, m.ModelSelectorVisible, m.Focus)
+	if m.ExecutorsPopupVisible || m.InAltScreenOverlay || !m.ModelSelectorVisible || m.Focus != FocusModelSelector {
+		t.Fatalf("SelectionRequest did not cleanly dismiss alt-screen overlay: exec=%t alt=%t selector=%t focus=%v",
+			m.ExecutorsPopupVisible, m.InAltScreenOverlay, m.ModelSelectorVisible, m.Focus)
 	}
 	if cmd == nil {
 		t.Fatal("expected tea.ExitAltScreen command when SelectionRequest dismissed alt-screen overlay")
+	}
+
+	// SelectionRequest also dismisses inline SessionBrowser cleanly.
+	m.ModelSelectorVisible = false
+	m, _ = m.openSessionBrowser()
+	if !m.SessionBrowserVisible || m.InAltScreenOverlay {
+		t.Fatalf("expected inline SessionBrowser open, got visible=%t alt=%t", m.SessionBrowserVisible, m.InAltScreenOverlay)
+	}
+	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
+		Kind: agent.EventKindSelection,
+		Selection: &agent.SelectionRequest{
+			CommandID:   "sel-2",
+			Name:        "models",
+			Title:       "Select model",
+			Cancellable: true,
+			Options:     []agent.SelectionOption{{ID: "m1", Label: "gpt-5"}},
+		},
+	}})
+	m = updated.(BasicStateModel)
+	if m.SessionBrowserVisible || !m.ModelSelectorVisible {
+		t.Fatalf("SelectionRequest did not dismiss inline SessionBrowser: browser=%t selector=%t", m.SessionBrowserVisible, m.ModelSelectorVisible)
 	}
 
 	// ctrl+g must be ignored while RewindPicker is open, and must close BackgroundDrawer when opening SessionBrowser.
@@ -385,6 +400,87 @@ func TestInlinePickersNeverOverflowShortTerminalsWithActiveStatusBar(t *testing.
 			if lines := len(strings.Split(m.View(), "\n")); lines > height {
 				t.Fatalf("height=%d active=%t BackgroundDrawer overflowed: %d > %d (barH=%d)", height, active, lines, height, m.backgroundBarHeight())
 			}
+			m.BackgroundDrawerOpen = false
+
+			// 4. SessionBrowser (inline below InputBox)
+			m.Agent = &browserFlowTestClient{}
+			m, _ = m.openSessionBrowser()
+			if lines := len(strings.Split(m.View(), "\n")); lines > height {
+				t.Fatalf("height=%d active=%t SessionBrowser overflowed: %d > %d", height, active, lines, height)
+			}
 		}
 	}
+}
+
+func TestCommandUIsRenderBelowInputBoxAndAboveFooter(t *testing.T) {
+	assertBelowInputAboveFooter := func(t *testing.T, label, view, inputNeedle, pickerNeedle string) {
+		t.Helper()
+		plain := ansi.Strip(view)
+		inputIdx := strings.Index(plain, inputNeedle)
+		pickerIdx := strings.Index(plain, pickerNeedle)
+		footerIdx := strings.Index(plain, "Ctrl+F Focus")
+		if inputIdx < 0 || pickerIdx < 0 || footerIdx < 0 {
+			t.Fatalf("%s missing expected sections (input=%d picker=%d footer=%d):\n%s", label, inputIdx, pickerIdx, footerIdx, plain)
+		}
+		if !(inputIdx < pickerIdx && pickerIdx < footerIdx) {
+			t.Fatalf("%s order mismatch: want input(%d) < picker(%d) < footer(%d):\n%s", label, inputIdx, pickerIdx, footerIdx, plain)
+		}
+	}
+
+	m := NewBasicStateModel()
+	m.Agent = &browserFlowTestClient{}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+
+	// 1. '/' autosuggestions directly below InputBox and above footer.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m = updated.(BasicStateModel)
+	assertBelowInputAboveFooter(t, "/ palette", m.View(), "/", "/sessions")
+
+	// Clear '/' draft.
+	m.SetInput("")
+
+	// 2. '/models' (ModelSelector) below InputBox and above footer, with live filtering.
+	m.openModelSelector(&agent.SelectionRequest{
+		CommandID:   "cmd-m",
+		Name:        agent.CommandModel,
+		Title:       "Select model",
+		Cancellable: true,
+		Options: []agent.SelectionOption{
+			{ID: "gpt-5", Label: "gpt-5", Description: "openai"},
+			{ID: "claude-sonnet", Label: "claude-sonnet", Description: "anthropic"},
+		},
+	})
+	assertBelowInputAboveFooter(t, "/models", m.View(), "Type a prompt", "Select model")
+	// Type 'c','l' to filter live.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	m = updated.(BasicStateModel)
+	filteredView := ansi.Strip(m.View())
+	if !strings.Contains(filteredView, "claude-sonnet") || strings.Contains(filteredView, "gpt-5") {
+		t.Fatalf("/models live filtering did not narrow options:\n%s", filteredView)
+	}
+	assertBelowInputAboveFooter(t, "/models filtered", m.View(), "Type a prompt", "claude-sonnet")
+
+	// 3. '/sessions' (SessionBrowser) inline below InputBox and above footer (no alt-screen).
+	m, _ = m.openSessionBrowser()
+	if m.InAltScreenOverlay || m.ModelSelectorVisible {
+		t.Fatalf("openSessionBrowser should stay inline and dismiss ModelSelector: alt=%t modelSel=%t", m.InAltScreenOverlay, m.ModelSelectorVisible)
+	}
+	m, _ = m.routeSessionBrowserMsg(component.SessionBrowserRowsMsg{
+		Request: 1,
+		Rows: []component.SessionBrowserRow{
+			{ID: "s-1", Directory: "/work/demo", Title: "Demo session", State: wire.SessionStateIdle},
+		},
+	})
+	assertBelowInputAboveFooter(t, "/sessions", m.View(), "Type a prompt", "+ New session")
+	assertBelowInputAboveFooter(t, "/sessions row", m.View(), "+ New session", "Demo session")
+
+	// 4. SettingsPalette below InputBox and above footer (dismissing SessionBrowser).
+	m, _ = m.openSettingsPalette()
+	if m.SessionBrowserVisible || !m.SettingsPaletteVisible {
+		t.Fatalf("openSettingsPalette should dismiss SessionBrowser: browser=%t settings=%t", m.SessionBrowserVisible, m.SettingsPaletteVisible)
+	}
+	assertBelowInputAboveFooter(t, "/settings", m.View(), "Type a prompt", "Enter Key Mode")
 }
