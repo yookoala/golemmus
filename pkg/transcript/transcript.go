@@ -84,6 +84,36 @@ type OutputChunk struct {
 
 const maxPersistedBashOutputBytes = 256 * 1024
 
+type ToolDisplay struct {
+	Kind      string           `json:"kind"`
+	Diff      *ToolDiffDisplay `json:"diff,omitempty"`
+	File      *ToolFileDisplay `json:"file,omitempty"`
+	Truncated bool             `json:"truncated,omitempty"`
+}
+
+type ToolDiffDisplay struct {
+	Path          string   `json:"path"`
+	Operation     string   `json:"operation"`
+	OldStartLine  int      `json:"old_start_line,omitempty"`
+	NewStartLine  int      `json:"new_start_line,omitempty"`
+	BeforeContext []string `json:"before_context,omitempty"`
+	AfterContext  []string `json:"after_context,omitempty"`
+	OldText       string   `json:"old_text,omitempty"`
+	NewText       string   `json:"new_text,omitempty"`
+	LinesAdded    int      `json:"lines_added,omitempty"`
+	LinesRemoved  int      `json:"lines_removed,omitempty"`
+}
+
+type ToolFileDisplay struct {
+	Path       string `json:"path"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+	TotalLines int    `json:"total_lines,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	IsDir      bool   `json:"is_dir,omitempty"`
+	EntryCount int    `json:"entry_count,omitempty"`
+}
+
 type ToolInvocation struct {
 	CallID       string        `json:"call_id"`
 	Name         string        `json:"name"`
@@ -95,6 +125,7 @@ type ToolInvocation struct {
 	BashState    string        `json:"bash_state,omitempty"`
 	BashExitCode *int          `json:"bash_exit_code,omitempty"`
 	OutputChunks []OutputChunk `json:"output_chunks,omitempty"`
+	Display      *ToolDisplay  `json:"display,omitempty"`
 }
 
 type Turn struct {
@@ -435,6 +466,23 @@ func (t *Transcript) finishToolLocked(itemID ItemID, result, toolError string, o
 	item.Tool.Error = toolError
 	item.State = outcome
 	return nil
+}
+
+// UpdateToolDisplay persists structured display metadata on an existing tool
+// invocation item.
+func (t *Transcript) UpdateToolDisplay(id ItemID, display *ToolDisplay) error {
+	return t.mutate(func() error {
+		index, ok := t.itemIndex[id]
+		if !ok {
+			return fmt.Errorf("item %q does not exist", id)
+		}
+		item := &t.items[index]
+		if item.Kind != KindToolInvocation || item.Tool == nil {
+			return fmt.Errorf("item %q is not a tool invocation", id)
+		}
+		item.Tool.Display = cloneToolDisplay(display)
+		return nil
+	})
 }
 
 // UpdateToolBashOutcome persists bash job metadata and chronologically ordered
@@ -900,6 +948,9 @@ func cloneItem(item Item) Item {
 			tool.OutputChunks = make([]OutputChunk, len(item.Tool.OutputChunks))
 			copy(tool.OutputChunks, item.Tool.OutputChunks)
 		}
+		if item.Tool.Display != nil {
+			tool.Display = cloneToolDisplay(item.Tool.Display)
+		}
 		item.Tool = &tool
 	}
 	if item.SubagentSetup != nil {
@@ -914,6 +965,28 @@ func cloneItem(item Item) Item {
 		item.FinishedAt = &finished
 	}
 	return item
+}
+
+func cloneToolDisplay(d *ToolDisplay) *ToolDisplay {
+	if d == nil {
+		return nil
+	}
+	copied := *d
+	if d.Diff != nil {
+		diffCopy := *d.Diff
+		if len(d.Diff.BeforeContext) > 0 {
+			diffCopy.BeforeContext = append([]string(nil), d.Diff.BeforeContext...)
+		}
+		if len(d.Diff.AfterContext) > 0 {
+			diffCopy.AfterContext = append([]string(nil), d.Diff.AfterContext...)
+		}
+		copied.Diff = &diffCopy
+	}
+	if d.File != nil {
+		fileCopy := *d.File
+		copied.File = &fileCopy
+	}
+	return &copied
 }
 
 func cloneSubagentSetupInfo(info *SubagentSetupInfo) *SubagentSetupInfo {

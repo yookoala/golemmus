@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -648,10 +649,56 @@ func (p *Projector) applyToolEvent(turnID, generationID string, call *agent.Tool
 	if err := p.transcript.FinishTool(itemID, call.Result, call.Error, transcriptStateForTool(call.State)); err != nil {
 		return err
 	}
+	if call.Display != nil {
+		if err := p.transcript.UpdateToolDisplay(itemID, convertToolDisplay(call.Display)); err != nil {
+			return err
+		}
+	}
 	if call.BashJobID != "" || call.BashState != "" || call.BashExitCode != nil || len(call.OutputChunks) > 0 {
 		return p.transcript.UpdateToolBashOutcome(itemID, call.BashJobID, call.BashState, call.BashExitCode, convertBashEventChunks(call.OutputChunks))
 	}
 	return nil
+}
+
+func convertToolDisplay(d *tool.DisplayData) *transcript.ToolDisplay {
+	if d == nil {
+		return nil
+	}
+	out := &transcript.ToolDisplay{
+		Kind:      d.Kind,
+		Truncated: d.Truncated,
+	}
+	if d.Diff != nil {
+		diff := &transcript.ToolDiffDisplay{
+			Path:         d.Diff.Path,
+			Operation:    d.Diff.Operation,
+			OldStartLine: d.Diff.OldStartLine,
+			NewStartLine: d.Diff.NewStartLine,
+			OldText:      d.Diff.OldText,
+			NewText:      d.Diff.NewText,
+			LinesAdded:   d.Diff.LinesAdded,
+			LinesRemoved: d.Diff.LinesRemoved,
+		}
+		if len(d.Diff.BeforeContext) > 0 {
+			diff.BeforeContext = append([]string(nil), d.Diff.BeforeContext...)
+		}
+		if len(d.Diff.AfterContext) > 0 {
+			diff.AfterContext = append([]string(nil), d.Diff.AfterContext...)
+		}
+		out.Diff = diff
+	}
+	if d.File != nil {
+		out.File = &transcript.ToolFileDisplay{
+			Path:       d.File.Path,
+			StartLine:  d.File.StartLine,
+			EndLine:    d.File.EndLine,
+			TotalLines: d.File.TotalLines,
+			SizeBytes:  d.File.SizeBytes,
+			IsDir:      d.File.IsDir,
+			EntryCount: d.File.EntryCount,
+		}
+	}
+	return out
 }
 
 func (p *Projector) applyBashEvent(ev *agent.BashEvent) error {

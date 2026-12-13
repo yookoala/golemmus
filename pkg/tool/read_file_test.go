@@ -48,8 +48,9 @@ func TestReadFile_LineBounds(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := tool.NewReadFile().Use(context.Background(), fmt.Sprintf(`{"filename":%q%s}`, filename, test.bounds))
-			if (err != nil) != test.wantError || got != test.want {
-				t.Fatalf("read = %q, %v; want %q, error=%v", got, err, test.want, test.wantError)
+			rawGot, _ := tool.UnwrapRichResult(got)
+			if (err != nil) != test.wantError || rawGot != test.want {
+				t.Fatalf("read = %q, %v; want %q, error=%v", rawGot, err, test.want, test.wantError)
 			}
 		})
 	}
@@ -72,8 +73,9 @@ func TestReadFile_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rf.Use failed: %v", err)
 	}
-	if content != "hello world" {
-		t.Errorf("rf.Use content = %q, want 'hello world'", content)
+	rawContent, _ := tool.UnwrapRichResult(content)
+	if rawContent != "hello world" {
+		t.Errorf("rf.Use content = %q, want 'hello world'", rawContent)
 	}
 }
 

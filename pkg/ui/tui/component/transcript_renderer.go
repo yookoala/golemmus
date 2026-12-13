@@ -117,6 +117,7 @@ type transcriptRenderCacheKey struct {
 	inlineTableKey      string
 	subagentInfoKey     string
 	subfieldKey         string
+	displayKey          string
 }
 
 type transcriptRenderCacheEntry struct {
@@ -787,8 +788,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 						}
 						isExpanded = true
 					} else {
-						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
-						lines = strings.Split(wrapped, "\n")
+						lines = renderExpandedToolLines(item, runner, wrapWidth)
 						isExpanded = true
 					}
 				} else if item.Kind == transcript.KindSubagentSetup {
@@ -1622,6 +1622,7 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, capturedTableI
 		key.intent = item.Tool.Intent
 		key.result = item.Tool.Result
 		key.error = item.Tool.Error
+		key.displayKey = toolDisplayCacheFingerprint(item.Tool.Display)
 		if bashStatus != nil {
 			key.bashState = bashStatus.State
 			key.bashBackground = bashStatus.Background
@@ -2001,6 +2002,9 @@ func renderStatefulNotice(text string, state transcript.State, runner string) st
 }
 
 func toolSummary(item transcript.Item, runner string) string {
+	if summary, ok := renderRichToolSummary(item, runner); ok {
+		return summary
+	}
 	intent := safeTranscriptText(item.Tool.Intent)
 	if strings.TrimSpace(intent) == "" {
 		name := safeTranscriptText(item.Tool.Name)

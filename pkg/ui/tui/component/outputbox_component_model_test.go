@@ -748,7 +748,7 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 
 	// Press Enter to expand the group.
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 2 files (a.go, b.go)") || !strings.Contains(visible, `Read file "a.go"`) {
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "● Explored 2 files (a.go, b.go)") || !strings.Contains(visible, `Read a.go`) {
 		t.Fatalf("group did not expand on Enter:\n%s", visible)
 	}
 
@@ -776,7 +776,7 @@ func TestOutputBoxToolGroupNavigationExpandDrilldownAndLiveGrowth(t *testing.T) 
 		t.Fatalf("expected 'j' to step into child tool, got %q", model.FocusedItemID())
 	}
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "Arguments:") || !strings.Contains(visible, "package a") {
+	if visible := ansi.Strip(model.Content); !strings.Contains(visible, "package a") || (!strings.Contains(visible, "1 | package a") && !strings.Contains(visible, "1 │ package a")) {
 		t.Fatalf("expected expanded child tool details:\n%s", visible)
 	}
 

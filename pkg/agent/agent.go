@@ -233,10 +233,11 @@ type ToolCallEvent struct {
 	Result       string
 	Error        string
 	State        ToolCallState
-	BashJobID    string           `json:"bash_job_id,omitempty"`
-	BashState    string           `json:"bash_state,omitempty"`
-	BashExitCode *int             `json:"bash_exit_code,omitempty"`
-	OutputChunks []BashEventChunk `json:"output_chunks,omitempty"`
+	BashJobID    string            `json:"bash_job_id,omitempty"`
+	BashState    string            `json:"bash_state,omitempty"`
+	BashExitCode *int              `json:"bash_exit_code,omitempty"`
+	OutputChunks []BashEventChunk  `json:"output_chunks,omitempty"`
+	Display      *tool.DisplayData `json:"display,omitempty"`
 }
 
 // NewAgent creates a new Agent instance with the provided context, configuration,

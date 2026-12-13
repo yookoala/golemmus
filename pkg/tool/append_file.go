@@ -72,7 +72,25 @@ func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "append_file", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	rawFilename := filename
 	filename = resolveToolPath(ctx, filename)
+
+	newStartLine := 1
+	var beforeContext []string
+	if existingInfo, statErr := os.Lstat(filename); statErr == nil && existingInfo.Mode().IsRegular() {
+		if existingData, readErr := os.ReadFile(filename); readErr == nil && !isBinaryBytes(existingData) {
+			existingStr := string(existingData)
+			existingLines := splitLogicalLines(existingStr)
+			newStartLine = len(existingLines) + 1
+			if len(existingLines) > 0 {
+				start := len(existingLines) - defaultDiffContext
+				if start < 0 {
+					start = 0
+				}
+				beforeContext = append([]string(nil), existingLines[start:]...)
+			}
+		}
+	}
 
 	if err = os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error creating directory: %s", err)}
@@ -85,5 +103,16 @@ func (t *AppendFile) Use(ctx context.Context, input string) (any, error) {
 	if _, err = file.WriteString(text); err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error appending file: %s", err)}
 	}
-	return SuccessResponse{Message: "file appended"}, nil
+	display := newDiffDisplayData(DiffDisplay{
+		Path:          rawFilename,
+		Operation:     "append",
+		NewStartLine:  newStartLine,
+		BeforeContext: beforeContext,
+		NewText:       text,
+		LinesAdded:    countTextLines(text),
+	}, nil)
+	return RichResult{
+		Output:  SuccessResponse{Message: "file appended"},
+		Display: display,
+	}, nil
 }

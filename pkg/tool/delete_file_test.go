@@ -41,8 +41,9 @@ func TestDeleteFile_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("df.Use failed: %v", err)
 	}
-	if !strings.Contains(res.(string), "Successfully deleted") {
-		t.Errorf("expected success message, got: %q", res)
+	rawRes, _ := tool.UnwrapRichResult(res)
+	if !strings.Contains(rawRes.(string), "Successfully deleted") {
+		t.Errorf("expected success message, got: %q", rawRes)
 	}
 
 	if _, statErr := os.Stat(filePath); !os.IsNotExist(statErr) {

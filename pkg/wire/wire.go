@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -106,6 +107,7 @@ type ToolCallFrame struct {
 	BashState    string                 `json:"bash_state,omitempty"`
 	BashExitCode *int                   `json:"bash_exit_code,omitempty"`
 	OutputChunks []agent.BashEventChunk `json:"output_chunks,omitempty"`
+	Display      *tool.DisplayData      `json:"display,omitempty"`
 }
 
 // EventFrame is an agent.Event flattened for the wire.
@@ -179,6 +181,9 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		}
 		if len(event.ToolCall.OutputChunks) > 0 {
 			tc.OutputChunks = append([]agent.BashEventChunk(nil), event.ToolCall.OutputChunks...)
+		}
+		if event.ToolCall.Display != nil {
+			tc.Display = tool.CloneDisplayData(event.ToolCall.Display)
 		}
 		frame.ToolCall = tc
 	}
@@ -265,6 +270,7 @@ func EventOf(frame EventFrame) *agent.Event {
 			Intent: frame.ToolCall.Intent, Result: frame.ToolCall.Result, Error: frame.ToolCall.Error,
 			State: frame.ToolCall.State, BashJobID: frame.ToolCall.BashJobID, BashState: frame.ToolCall.BashState,
 			BashExitCode: frame.ToolCall.BashExitCode, OutputChunks: frame.ToolCall.OutputChunks,
+			Display: tool.CloneDisplayData(frame.ToolCall.Display),
 		}
 	}
 	if actorID, err := uuid.Parse(frame.ActorID); err == nil {

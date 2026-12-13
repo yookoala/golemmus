@@ -79,6 +79,7 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "read", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	rawFilename := filename
 	filename = resolveToolPath(ctx, filename)
 	startLine, endLine := 1, 0
 	for _, bound := range []struct {
@@ -101,10 +102,30 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error reading file: %s", err)}
 	}
+	text := string(data)
+	totalLines := countTextLines(text)
+	sizeBytes := int64(len(data))
+
 	if _, hasStart := args["start_line"]; !hasStart && endLine == 0 {
-		return string(data), nil
+		effectiveStart, effectiveEnd := 1, totalLines
+		if totalLines == 0 {
+			effectiveStart, effectiveEnd = 0, 0
+		}
+		return RichResult{
+			Output: text,
+			Display: &DisplayData{
+				Kind: DisplayKindFile,
+				File: &FileDisplay{
+					Path:       rawFilename,
+					StartLine:  effectiveStart,
+					EndLine:    effectiveEnd,
+					TotalLines: totalLines,
+					SizeBytes:  sizeBytes,
+				},
+			},
+		}, nil
 	}
-	lines := strings.SplitAfter(string(data), "\n")
+	lines := strings.SplitAfter(text, "\n")
 	if lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
@@ -114,5 +135,17 @@ func (t *ReadFile) Use(ctx context.Context, input string) (any, error) {
 	if endLine == 0 || endLine > len(lines) {
 		endLine = len(lines)
 	}
-	return strings.Join(lines[startLine-1:endLine], ""), nil
+	return RichResult{
+		Output: strings.Join(lines[startLine-1:endLine], ""),
+		Display: &DisplayData{
+			Kind: DisplayKindFile,
+			File: &FileDisplay{
+				Path:       rawFilename,
+				StartLine:  startLine,
+				EndLine:    endLine,
+				TotalLines: len(lines),
+				SizeBytes:  sizeBytes,
+			},
+		},
+	}, nil
 }

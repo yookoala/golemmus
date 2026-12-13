@@ -104,6 +104,7 @@ func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "write_file", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	rawFilename := filename
 	filename = resolveToolPath(ctx, filename)
 
 	var info os.FileInfo
@@ -120,9 +121,52 @@ func (t *WriteFile) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: fmt.Sprintf("error: %s is not a directory", dir)}
 	}
 
+	var (
+		existed    bool
+		priorBytes []byte
+	)
+	if existingInfo, statErr := os.Lstat(filename); statErr == nil && existingInfo.Mode().IsRegular() {
+		existed = true
+		if existingData, readErr := os.ReadFile(filename); readErr == nil {
+			priorBytes = existingData
+		}
+	}
+
 	err = os.WriteFile(filename, []byte(content), 0644)
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error writing file: %s", err)}
 	}
-	return SuccessResponse{Message: "file created"}, nil
+
+	var diff DiffDisplay
+	if existed {
+		diff = DiffDisplay{
+			Path:         rawFilename,
+			Operation:    "overwrite",
+			OldStartLine: 1,
+			NewStartLine: 1,
+		}
+		if !isBinaryBytes(priorBytes) {
+			oldStr := string(priorBytes)
+			added, removed := diffLineCounts(oldStr, content)
+			diff.OldText = oldStr
+			diff.NewText = content
+			diff.LinesAdded = added
+			diff.LinesRemoved = removed
+		} else {
+			diff.NewText = content
+			diff.LinesAdded = countTextLines(content)
+		}
+	} else {
+		diff = DiffDisplay{
+			Path:         rawFilename,
+			Operation:    "create",
+			NewStartLine: 1,
+			NewText:      content,
+			LinesAdded:   countTextLines(content),
+		}
+	}
+	return RichResult{
+		Output:  SuccessResponse{Message: "file created"},
+		Display: newDiffDisplayData(diff, nil),
+	}, nil
 }

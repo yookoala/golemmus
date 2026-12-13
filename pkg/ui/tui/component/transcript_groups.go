@@ -373,6 +373,10 @@ func toolGroupCacheKey(group toolGroupBlock, width int, expanded bool, expandedI
 			b.WriteString(item.Tool.Result)
 			b.WriteByte('|')
 			b.WriteString(item.Tool.Error)
+			if fp := toolDisplayCacheFingerprint(item.Tool.Display); fp != "" {
+				b.WriteByte('|')
+				b.WriteString(fp)
+			}
 			if st := effectiveBashStatus(item, bashStates); st != nil {
 				b.WriteByte('|')
 				b.WriteString(st.State)
@@ -489,8 +493,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, expandedItems map[st
 			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
 				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth)
 			} else {
-				wrappedChild := sealANSILines(ansi.Wrap(childText, childWrapWidth, " "))
-				childLines = strings.Split(wrappedChild, "\n")
+				childLines = renderExpandedToolLines(child, runner, childWrapWidth)
 			}
 			if hasIndent {
 				for index := range childLines {

@@ -65,9 +65,54 @@ func (t *DeleteFile) Use(ctx context.Context, input string) (any, error) {
 		return "", ErrorResponse{Message: err.Error()}
 	}
 
-	err = os.RemoveAll(resolveToolPath(ctx, target))
+	resolved := resolveToolPath(ctx, target)
+	var display *DisplayData
+	if info, statErr := os.Lstat(resolved); statErr == nil {
+		if info.IsDir() {
+			entries, _ := os.ReadDir(resolved)
+			display = &DisplayData{
+				Kind: DisplayKindFile,
+				File: &FileDisplay{
+					Path:       target,
+					IsDir:      true,
+					EntryCount: len(entries),
+				},
+			}
+		} else if info.Mode().IsRegular() {
+			fileMeta := &FileDisplay{
+				Path:      target,
+				SizeBytes: info.Size(),
+			}
+			diff := DiffDisplay{
+				Path:         target,
+				Operation:    "delete",
+				OldStartLine: 1,
+			}
+			if data, readErr := os.ReadFile(resolved); readErr == nil && !isBinaryBytes(data) {
+				text := string(data)
+				lines := countTextLines(text)
+				diff.OldText = text
+				diff.LinesRemoved = lines
+				fileMeta.TotalLines = lines
+			}
+			display = newDiffDisplayData(diff, fileMeta)
+		} else {
+			display = &DisplayData{
+				Kind: DisplayKindFile,
+				File: &FileDisplay{
+					Path:      target,
+					SizeBytes: info.Size(),
+				},
+			}
+		}
+	}
+
+	err = os.RemoveAll(resolved)
 	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error deleting file/directory: %s", err)}
 	}
-	return "Successfully deleted: " + target, nil
+	return RichResult{
+		Output:  "Successfully deleted: " + target,
+		Display: display,
+	}, nil
 }

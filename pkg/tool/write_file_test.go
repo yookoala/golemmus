@@ -34,9 +34,10 @@ func TestWriteFile_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wf.Use failed: %v", err)
 	}
-	response, ok := out.(tool.SuccessResponse)
+	rawOut, _ := tool.UnwrapRichResult(out)
+	response, ok := rawOut.(tool.SuccessResponse)
 	if !ok {
-		t.Fatalf("expected SuccessResponse on success, got %T", out)
+		t.Fatalf("expected SuccessResponse on success, got %T", rawOut)
 	}
 	if response.Message == "" {
 		t.Error("expected non-empty success message")
@@ -46,8 +47,9 @@ func TestWriteFile_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rf.Use failed: %v", err)
 	}
-	if content != "write content" {
-		t.Errorf("read content = %q, want 'write content'", content)
+	rawContent, _ := tool.UnwrapRichResult(content)
+	if rawContent != "write content" {
+		t.Errorf("read content = %q, want 'write content'", rawContent)
 	}
 }
 

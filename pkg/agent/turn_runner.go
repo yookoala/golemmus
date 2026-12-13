@@ -405,11 +405,12 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			callEvent := &ToolCallEvent{CallID: call.ID, Name: toolName, Arguments: call.FunctionCall.Arguments, Intent: intent, State: ToolCallStateStarted}
 			r.events.Emit(&Event{Type: EventTypeToolCallResponse, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: callEvent})
 			var toolResult string
+			var toolDisplay *tool.DisplayData
 			meta := &toolOutcomeMeta{}
 			toolErr := ctx.Err()
 			if toolErr == nil {
 				toolCtx := WithToolOutcomeMeta(WithToolCallID(ctx, call.ID), meta)
-				toolResult, toolErr = r.tools.UseWithDiagnostics(toolCtx, toolName, call.FunctionCall.Arguments)
+				toolResult, toolDisplay, toolErr = r.tools.UseWithOutcome(toolCtx, toolName, call.FunctionCall.Arguments)
 			} else {
 				encoded, _ := json.Marshal(map[string]string{"status": "error", "error": "tool skipped: " + toolErr.Error()})
 				toolResult = string(encoded)
@@ -424,12 +425,14 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				}
 				toolOutcome.Result = toolResult
 				toolOutcome.Error = toolErr.Error()
+				toolOutcome.Display = toolDisplay
 				meta.applyTo(&toolOutcome)
 				r.events.Emit(&Event{Type: EventTypeError, Phase: TurnPhaseExecutingTool, Detail: toolErr.Error(), ToolCall: &toolOutcome})
 			} else {
 				toolOutcome := *callEvent
 				toolOutcome.State = ToolCallStateSucceeded
 				toolOutcome.Result = toolResult
+				toolOutcome.Display = toolDisplay
 				meta.applyTo(&toolOutcome)
 				r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseExecutingTool, Detail: toolName, ToolCall: &toolOutcome})
 			}

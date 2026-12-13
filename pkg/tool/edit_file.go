@@ -68,67 +68,89 @@ func (t *EditFile) Use(ctx context.Context, input string) (any, error) {
 	if err := CheckPathPermission(ctx, "edit_file", filename); err != nil {
 		return "", ErrorResponse{Message: err.Error()}
 	}
+	rawFilename := filename
 	filename = resolveToolPath(ctx, filename)
-	if err := editFile(ctx, filename, oldText, newText); err != nil {
+	original, err := editFile(ctx, filename, oldText, newText)
+	if err != nil {
 		return "", ErrorResponse{Message: fmt.Sprintf("error editing file: %s", err)}
 	}
-	return SuccessResponse{Message: "file edited"}, nil
+	startLine, before, after, fullOld, fullNew := extractEditDiff(original, oldText, newText, defaultDiffContext)
+	added, removed := diffLineCounts(fullOld, fullNew)
+	display := newDiffDisplayData(DiffDisplay{
+		Path:          rawFilename,
+		Operation:     "edit",
+		OldStartLine:  startLine,
+		NewStartLine:  startLine,
+		BeforeContext: before,
+		AfterContext:  after,
+		OldText:       fullOld,
+		NewText:       fullNew,
+		LinesAdded:    added,
+		LinesRemoved:  removed,
+	}, nil)
+	return RichResult{
+		Output:  SuccessResponse{Message: "file edited"},
+		Display: display,
+	}, nil
 }
 
-func editFile(ctx context.Context, filename, oldText, newText string) error {
+func editFile(ctx context.Context, filename, oldText, newText string) (string, error) {
 	filename, err := filepath.Abs(filename)
 	if err != nil {
-		return err
+		return "", err
 	}
 	info, err := os.Lstat(filename)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("target must be a regular file, not a directory or symlink")
+		return "", fmt.Errorf("target must be a regular file, not a directory or symlink")
 	}
 	original, err := os.ReadFile(filename)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if count := countLiteralMatches(string(original), oldText); count != 1 {
-		return fmt.Errorf("old_text must occur exactly once; found %d matches", count)
+		return "", fmt.Errorf("old_text must occur exactly once; found %d matches", count)
 	}
 	updated := []byte(strings.Replace(string(original), oldText, newText, 1))
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
 	staged, err := os.CreateTemp(filepath.Dir(filename), ".golemmus-edit-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.Remove(staged.Name())
 	if _, err = staged.Write(updated); err != nil {
 		staged.Close()
-		return err
+		return "", err
 	}
 	if err = staged.Chmod(info.Mode().Perm()); err != nil {
 		staged.Close()
-		return err
+		return "", err
 	}
 	if err = staged.Close(); err != nil {
-		return err
+		return "", err
 	}
 	currentInfo, err := os.Lstat(filename)
 	if err != nil {
-		return err
+		return "", err
 	}
 	current, err := os.ReadFile(filename)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !os.SameFile(info, currentInfo) || !bytes.Equal(current, original) {
-		return fmt.Errorf("target changed while editing file")
+		return "", fmt.Errorf("target changed while editing file")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(staged.Name(), filename)
+	if err := os.Rename(staged.Name(), filename); err != nil {
+		return "", err
+	}
+	return string(original), nil
 }
 
 func countLiteralMatches(text, search string) int {

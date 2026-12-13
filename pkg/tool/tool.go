@@ -134,6 +134,7 @@ type ToolExecutionResult struct {
 	Stdout  string
 	Stderr  string
 	Raw     string
+	Display *DisplayData `json:"display,omitempty"`
 }
 
 // ToolExecutor executes workspace tools outside the local tool registry.
@@ -228,14 +229,22 @@ func (r *Registry) Use(ctx context.Context, name string, input string) (string, 
 }
 
 func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input string) (string, error) {
+	output, _, err := r.UseWithOutcome(ctx, name, input)
+	return output, err
+}
+
+// UseWithOutcome executes the registered tool by name and returns the
+// LLM-facing serialized output, optional structured DisplayData for the UI,
+// and any execution error.
+func (r *Registry) UseWithOutcome(ctx context.Context, name string, input string) (string, *DisplayData, error) {
 	t, ok := r.tools[name]
 	if !ok {
 		err := fmt.Errorf("Unknown tool: %s", name)
-		return formatErrorResponse(err), err
+		return formatErrorResponse(err), nil, err
 	}
 	if !CanUseTool(ctx, name) {
 		err := fmt.Errorf("agent is not permitted to use tool %q", name)
-		return formatErrorResponse(err), err
+		return formatErrorResponse(err), nil, err
 	}
 	bypassExecutor := false
 	if aware, ok := t.(interface{ HandlesExecutor() bool }); ok && aware.HandlesExecutor() {
@@ -245,22 +254,22 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 		if executor := r.Executor(); executor != nil && IsWorkspaceTool(name) {
 			result, err := executor.ExecuteWorkspaceTool(ctx, name, input)
 			if err != nil {
-				return formatErrorResponse(err), err
+				return formatErrorResponse(err), nil, err
 			}
 			if result.Status == "error" {
 				response := ErrorResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr}
 				encoded, _ := json.Marshal(response)
-				return string(encoded), response
+				return string(encoded), result.Display, response
 			}
 			if name == "read" || name == "glob_search" || name == "delete_file" {
-				return result.Raw, nil
+				return result.Raw, result.Display, nil
 			}
 			encoded, err := json.Marshal(SuccessResponse{Message: result.Message, Stdout: result.Stdout, Stderr: result.Stderr})
 			if err != nil {
 				err = fmt.Errorf("encode output of tool %q as JSON: %w", name, err)
-				return formatErrorResponse(err), err
+				return formatErrorResponse(err), nil, err
 			}
-			return string(encoded), nil
+			return string(encoded), result.Display, nil
 		}
 	}
 	output, err := t.Use(ctx, input)
@@ -268,22 +277,23 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 		var response ErrorResponse
 		if errors.As(err, &response) {
 			encoded, _ := json.Marshal(response)
-			return string(encoded), response
+			return string(encoded), nil, response
 		}
 		var responsePointer *ErrorResponse
 		if errors.As(err, &responsePointer) && responsePointer != nil {
 			encoded, _ := json.Marshal(responsePointer)
-			return string(encoded), responsePointer
+			return string(encoded), nil, responsePointer
 		}
-		return formatErrorResponse(err), err
+		return formatErrorResponse(err), nil, err
 	}
+	output, display := UnwrapRichResult(output)
 	if text, ok := output.(string); ok {
-		return text, nil
+		return text, display, nil
 	}
 	encoded, err := json.Marshal(output)
 	if err != nil {
 		err = fmt.Errorf("encode output of tool %q as JSON: %w", name, err)
-		return formatErrorResponse(err), err
+		return formatErrorResponse(err), nil, err
 	}
-	return string(encoded), nil
+	return string(encoded), display, nil
 }

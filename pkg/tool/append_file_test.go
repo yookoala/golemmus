@@ -35,9 +35,10 @@ func TestAppendFile_Use(t *testing.T) {
 		if err != nil {
 			t.Fatalf("af.Use failed: %v", err)
 		}
-		response, ok := out.(tool.SuccessResponse)
+		rawOut, _ := tool.UnwrapRichResult(out)
+		response, ok := rawOut.(tool.SuccessResponse)
 		if !ok {
-			t.Fatalf("expected SuccessResponse on success, got %T", out)
+			t.Fatalf("expected SuccessResponse on success, got %T", rawOut)
 		}
 		if response.Message == "" {
 			t.Error("expected non-empty success message")
@@ -48,8 +49,9 @@ func TestAppendFile_Use(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read appended file: %v", err)
 	}
-	if result != "first\nsecond\n" {
-		t.Errorf("appended content = %q, want %q", result, "first\nsecond\n")
+	rawResult, _ := tool.UnwrapRichResult(result)
+	if rawResult != "first\nsecond\n" {
+		t.Errorf("appended content = %q, want %q", rawResult, "first\nsecond\n")
 	}
 }
 

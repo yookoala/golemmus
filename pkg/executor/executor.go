@@ -74,11 +74,12 @@ type ToolRequest struct {
 
 // ToolResult is the executor-neutral result of a workspace tool invocation.
 type ToolResult struct {
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
-	Stdout  string `json:"stdout,omitempty"`
-	Stderr  string `json:"stderr,omitempty"`
-	Raw     string `json:"raw,omitempty"`
+	Status  string            `json:"status"`
+	Message string            `json:"message,omitempty"`
+	Stdout  string            `json:"stdout,omitempty"`
+	Stderr  string            `json:"stderr,omitempty"`
+	Raw     string            `json:"raw,omitempty"`
+	Display *tool.DisplayData `json:"display,omitempty"`
 }
 
 // SessionSummary deliberately contains no credential material.
@@ -200,20 +201,20 @@ func (e *LocalExecutor) TerminateBash(ctx context.Context, jobID string) error {
 
 func executeLocalWorkspaceTool(ctx context.Context, name, input string) (ToolResult, error) {
 	registry := tool.NewRegistry(tool.AllTools()...)
-	output, err := registry.UseWithDiagnostics(ctx, name, input)
+	output, display, err := registry.UseWithOutcome(ctx, name, input)
 	if err != nil {
 		var response tool.ErrorResponse
 		if errors.As(err, &response) {
-			return ToolResult{Status: "error", Message: response.Message, Stdout: response.Stdout, Stderr: response.Stderr}, nil
+			return ToolResult{Status: "error", Message: response.Message, Stdout: response.Stdout, Stderr: response.Stderr, Display: display}, nil
 		}
 		var responsePointer *tool.ErrorResponse
 		if errors.As(err, &responsePointer) && responsePointer != nil {
-			return ToolResult{Status: "error", Message: responsePointer.Message, Stdout: responsePointer.Stdout, Stderr: responsePointer.Stderr}, nil
+			return ToolResult{Status: "error", Message: responsePointer.Message, Stdout: responsePointer.Stdout, Stderr: responsePointer.Stderr, Display: display}, nil
 		}
 		return ToolResult{}, err
 	}
 	if isRawTool(name) {
-		return ToolResult{Status: "success", Raw: output}, nil
+		return ToolResult{Status: "success", Raw: output, Display: display}, nil
 	}
 	var response struct {
 		Status  string `json:"status"`
@@ -224,7 +225,7 @@ func executeLocalWorkspaceTool(ctx context.Context, name, input string) (ToolRes
 	if err := json.Unmarshal([]byte(output), &response); err != nil {
 		return ToolResult{}, fmt.Errorf("decode local tool result: %w", err)
 	}
-	return ToolResult{Status: response.Status, Message: response.Message, Stdout: response.Stdout, Stderr: response.Stderr}, nil
+	return ToolResult{Status: response.Status, Message: response.Message, Stdout: response.Stdout, Stderr: response.Stderr, Display: display}, nil
 }
 
 func isRawTool(name string) bool {
