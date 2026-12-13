@@ -396,7 +396,7 @@ func (m InputBoxCompModel) View() string {
 		}
 	}
 	if surfaceHeight >= 3 {
-		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, "", accentColor))
+		rows = append(rows, inputTopHalfRow(width, accentWidth, accentColor))
 	}
 	for _, line := range textRows {
 		rows = append(rows, inputSurfaceRow(width, accentWidth, padding, contentWidth, line, accentColor))
@@ -542,16 +542,24 @@ func reverseVideoAfterSGR(sequence string, reverseVideo bool) bool {
 	return reverseVideo
 }
 
+func inputTopHalfRow(width, accentWidth int, accentColor string) string {
+	return inputHalfRowGlyph(width, accentWidth, accentColor, "▄")
+}
+
 func inputHalfRow(width, accentWidth int, accentColor string) string {
+	return inputHalfRowGlyph(width, accentWidth, accentColor, "▀")
+}
+
+func inputHalfRowGlyph(width, accentWidth int, accentColor, glyph string) string {
 	if lipgloss.ColorProfile() == termenv.Ascii {
 		return strings.Repeat(" ", width)
 	}
 	var row strings.Builder
 	if accentWidth > 0 {
-		row.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Render("▀"))
+		row.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(accentColor)).Render(glyph))
 	}
 	if remaining := width - accentWidth; remaining > 0 {
-		row.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render(strings.Repeat("▀", remaining)))
+		row.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(inputBackground)).Render(strings.Repeat(glyph, remaining)))
 	}
 	return row.String()
 }

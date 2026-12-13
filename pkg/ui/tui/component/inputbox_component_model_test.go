@@ -43,8 +43,8 @@ func TestInputBoxViewHasAccentBackgroundAndFooter(t *testing.T) {
 				t.Fatalf("input retains a heading, editor prefix, or outline: %q", plain)
 			}
 			plainRows := strings.Split(plain, "\n")
-			if strings.TrimSpace(plainRows[0]) != "" {
-				t.Fatalf("top padding row is not blank: %q", plainRows[0])
+			if plainRows[0] != strings.Repeat("▄", size.width) {
+				t.Fatalf("top half-row padding mismatch: %q", plainRows[0])
 			}
 			if got := strings.Index(plainRows[1], "Type a prompt or command"); got != 4 {
 				t.Fatalf("placeholder starts at column %d, want accent + two padding cells + caret: %q", got, plainRows[1])
@@ -128,8 +128,8 @@ func TestInputBoxScrollableTypeAreaKeepsFixedFrameRows(t *testing.T) {
 		t.Fatalf("capped input render lengths = %d and %d, want 8", len(bottomCursor), len(topCursor))
 	}
 	for state, rows := range map[string][]string{"bottom cursor": bottomCursor, "top cursor": topCursor} {
-		if strings.TrimSpace(rows[0]) != "" {
-			t.Errorf("%s: first row is not top padding: %q", state, rows[0])
+		if rows[0] != strings.Repeat("▄", 60) {
+			t.Errorf("%s: first row is not top half-row padding: %q", state, rows[0])
 		}
 		if strings.Contains(strings.Join(rows, "\n"), "model-name · provider-name") {
 			t.Errorf("%s: compact InputBox should not render duplicate model/provider footer: %q", state, rows)
@@ -253,9 +253,11 @@ func TestInputBoxViewHonorsColorProfiles(t *testing.T) {
 		if !strings.Contains(view, prefix) {
 			t.Fatalf("profile %v output omitted its renderer-generated background %q: %q", profile, prefix, view)
 		}
+		allRows := strings.Split(view, "\n")
 		inputBG := terminalCellColors(backgroundSegment)[0].background
 		accentBG := terminalCellColors(lipgloss.NewStyle().Background(lipgloss.Color("#5EEAD4")).Render(" "))[0].background
-		for rowIndex, row := range strings.Split(view, "\n")[:4] {
+		for rowIndex := 1; rowIndex <= 3; rowIndex++ {
+			row := allRows[rowIndex]
 			cells := terminalCellColors(row)
 			if len(cells) != 60 {
 				t.Fatalf("profile %v row %d has %d styled cells, want 60: %q", profile, rowIndex, len(cells), row)
@@ -272,20 +274,28 @@ func TestInputBoxViewHonorsColorProfiles(t *testing.T) {
 				}
 			}
 		}
-		bottom := strings.Split(view, "\n")[4]
-		if strings.Contains(bottom, "48;") || !strings.Contains(bottom, "▀") {
-			t.Fatalf("profile %v bottom row must use an input-colored upper half and default parent lower half: %q", profile, bottom)
-		}
-		bottomCells := terminalCellColors(bottom)
 		accentFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color("#5EEAD4")).Render("▀"))[0].foreground
 		inputFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color("#262626")).Render("▀"))[0].foreground
-		for column, cell := range bottomCells {
-			wantFG := inputFG
-			if column == 0 {
-				wantFG = accentFG
+		for _, half := range []struct {
+			name  string
+			row   string
+			glyph string
+		}{
+			{name: "top", row: allRows[0], glyph: "▄"},
+			{name: "bottom", row: allRows[4], glyph: "▀"},
+		} {
+			if strings.Contains(half.row, "48;") || !strings.Contains(half.row, half.glyph) {
+				t.Fatalf("profile %v %s row must use an input-colored %s half and default parent half: %q", profile, half.name, half.glyph, half.row)
 			}
-			if cell.foreground != wantFG || cell.background != "default" {
-				t.Fatalf("profile %v half-row cell %d = fg %q/bg %q, want fg %q/default", profile, column, cell.foreground, cell.background, wantFG)
+			halfCells := terminalCellColors(half.row)
+			for column, cell := range halfCells {
+				wantFG := inputFG
+				if column == 0 {
+					wantFG = accentFG
+				}
+				if cell.foreground != wantFG || cell.background != "default" {
+					t.Fatalf("profile %v %s half-row cell %d = fg %q/bg %q, want fg %q/default", profile, half.name, column, cell.foreground, cell.background, wantFG)
+				}
 			}
 		}
 		if strings.Contains(view, "#0B1014") {
@@ -742,8 +752,13 @@ func TestInputBoxCommandPaletteWindowAndRendering(t *testing.T) {
 		t.Fatalf("unhighlighted description foreground = %q, want %q", firstRowCells[19].foreground, placeholderFG)
 	}
 	inputBoxFirstRowCells := terminalCellColors(rows[5])
-	if inputBoxFirstRowCells[0].background != accentBG {
-		t.Fatalf("first input-box row edge background = %q, want focus accent %q", inputBoxFirstRowCells[0].background, accentBG)
+	accentFG := terminalCellColors(lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▄"))[0].foreground
+	if inputBoxFirstRowCells[0].foreground != accentFG || !strings.Contains(rows[5], "▄") {
+		t.Fatalf("first input-box half-row edge foreground = %q, want focus accent %q with ▄", inputBoxFirstRowCells[0].foreground, accentFG)
+	}
+	inputBoxTextRowCells := terminalCellColors(rows[6])
+	if inputBoxTextRowCells[0].background != accentBG {
+		t.Fatalf("input-box text row edge background = %q, want focus accent %q", inputBoxTextRowCells[0].background, accentBG)
 	}
 
 	closed := NewInputBoxModel("/z")
@@ -861,5 +876,48 @@ func TestInputBoxSetSizeGrowthKeepsFirstWrappedLineVisibleAndCursorPosition(t *t
 	afterCol := afterInfo.StartColumn + afterInfo.ColumnOffset
 	if multi.TextArea.Line() != beforeLine || afterCol != beforeCol {
 		t.Fatalf("cursor moved across SetSize: got (line=%d, col=%d), want (line=%d, col=%d)", multi.TextArea.Line(), afterCol, beforeLine, beforeCol)
+	}
+}
+
+func TestInputBoxSymmetricHalfRowPadding(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	model := NewInputBoxModel("hello")
+	model.SetSize(40, 3)
+
+	rows := strings.Split(model.View(), "\n")
+	if len(rows) != 3 {
+		t.Fatalf("1-line InputBox height = %d, want 3", len(rows))
+	}
+	if ansi.Strip(rows[0]) != strings.Repeat("▄", 40) {
+		t.Fatalf("top row = %q, want 40x ▄", ansi.Strip(rows[0]))
+	}
+	if ansi.Strip(rows[2]) != strings.Repeat("▀", 40) {
+		t.Fatalf("bottom row = %q, want 40x ▀", ansi.Strip(rows[2]))
+	}
+	wantAccentTop := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▄")
+	wantAccentBottom := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentFocused)).Render("▀")
+	if !strings.HasPrefix(rows[0], wantAccentTop) || !strings.HasPrefix(rows[2], wantAccentBottom) {
+		t.Fatalf("focused half-row accents mismatch:\ntop=%q\nbottom=%q", rows[0], rows[2])
+	}
+
+	model.Blur()
+	blurredRows := strings.Split(model.View(), "\n")
+	wantBlurredTop := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentBlurred)).Render("▄")
+	wantBlurredBottom := lipgloss.NewStyle().Foreground(lipgloss.Color(inputAccentBlurred)).Render("▀")
+	if !strings.HasPrefix(blurredRows[0], wantBlurredTop) || !strings.HasPrefix(blurredRows[2], wantBlurredBottom) {
+		t.Fatalf("blurred half-row accents mismatch:\ntop=%q\nbottom=%q", blurredRows[0], blurredRows[2])
+	}
+
+	// ASCII fallback renders plain spaces with no ▄ or ▀ glyphs.
+	lipgloss.SetColorProfile(termenv.Ascii)
+	asciiRows := strings.Split(model.View(), "\n")
+	if len(asciiRows) != 3 || asciiRows[0] != strings.Repeat(" ", 40) || asciiRows[2] != strings.Repeat(" ", 40) {
+		t.Fatalf("ASCII half-rows should fall back to spaces, got top=%q bottom=%q", asciiRows[0], asciiRows[2])
+	}
+	if strings.ContainsAny(strings.Join(asciiRows, "\n"), "▄▀") {
+		t.Fatalf("ASCII InputBox leaked half-block glyphs: %q", asciiRows)
 	}
 }
