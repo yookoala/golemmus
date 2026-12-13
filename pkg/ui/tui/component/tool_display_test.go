@@ -434,3 +434,129 @@ func TestAll18ToolsGracefulOnMalformedAndErrorInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestSideBySideWideCharsAlignmentNoLeakAndASCIIEllipsis(t *testing.T) {
+	// CJK line long enough to trigger truncation inside a 50-col pane, with a
+	// changed ASCII suffix "Z" that must NOT leak after wide-char truncation.
+	cjkPrefix := strings.Repeat("漢", 30)
+	disp := &transcript.ToolDiffDisplay{
+		Path:         "i18n.txt",
+		Operation:    "edit",
+		OldStartLine: 1,
+		NewStartLine: 1,
+		OldText:      cjkPrefix + "OLD_LEAK_TOKEN\n" + "short\n",
+		NewText:      cjkPrefix + "NEW_LEAK_TOKEN\n" + "short\n",
+		LinesAdded:   1,
+		LinesRemoved: 1,
+	}
+
+	t.Run("TrueColor CJK alignment and no intraline leak", func(t *testing.T) {
+		setTranscriptTestColorProfile(t, termenv.TrueColor)
+		lines := renderDiffDisplay(disp, false, 100)
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 side-by-side rows, got %d", len(lines))
+		}
+		divCols := make([]int, len(lines))
+		for i, line := range lines {
+			if w := ansi.StringWidth(line); w != 100 {
+				t.Errorf("row %d width = %d, want exact 100: %q", i, w, ansi.Strip(line))
+			}
+			plain := ansi.Strip(line)
+			idx := strings.Index(plain, " │ ")
+			if idx < 0 {
+				t.Fatalf("row %d missing divider: %q", i, plain)
+			}
+			divCols[i] = ansi.StringWidth(plain[:idx])
+			if strings.Contains(plain, "OLD_LEAK_TOKEN") || strings.Contains(plain, "NEW_LEAK_TOKEN") || strings.Contains(plain, "O │") {
+				t.Errorf("row %d leaked truncated intraline segment: %q", i, plain)
+			}
+		}
+		if divCols[0] != divCols[1] {
+			t.Errorf("side-by-side divider misaligned across rows: %v", divCols)
+		}
+	})
+
+	t.Run("ASCII uses ASCII ellipsis and aligns divider", func(t *testing.T) {
+		setTranscriptTestColorProfile(t, termenv.Ascii)
+		lines := renderDiffDisplay(disp, false, 100)
+		for i, line := range lines {
+			if strings.Contains(line, "\x1b[") {
+				t.Errorf("row %d emitted ANSI in ASCII mode: %q", i, line)
+			}
+			if strings.Contains(line, "…") {
+				t.Errorf("row %d emitted Unicode ellipsis in ASCII mode: %q", i, line)
+			}
+			if w := ansi.StringWidth(line); w != 100 {
+				t.Errorf("row %d width = %d, want exact 100: %q", i, w, line)
+			}
+		}
+		if !strings.Contains(lines[0], "...") {
+			t.Errorf("expected ASCII '...' ellipsis on truncated row: %q", lines[0])
+		}
+	})
+}
+
+func TestNarrowWidthSafetyAcrossRenderers(t *testing.T) {
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.Ascii} {
+		setTranscriptTestColorProfile(t, profile)
+		for _, w := range []int{1, 2, 3, 4, 5, 8} {
+			// read
+			readSnap := makeToolSnapshot("read", `{"filename":"a.go"}`, "package main\nfunc main() {}\n", "", transcript.StateSucceeded, &transcript.ToolDisplay{
+				Kind: "file",
+				File: &transcript.ToolFileDisplay{Path: "a.go", StartLine: 1, EndLine: 2, TotalLines: 2},
+			})
+			if r, err := renderTranscriptWithState(readSnap, w, "", map[string]bool{"tool-1": true}, nil); err != nil {
+				t.Fatalf("read width=%d profile=%v: %v", w, profile, err)
+			} else {
+				assertLinesFitWidth(t, r.Content, w)
+			}
+
+			// unified diff
+			diffSnap := makeToolSnapshot("edit_file", `{"filename":"a.go"}`, `{"status":"success"}`, "", transcript.StateSucceeded, &transcript.ToolDisplay{
+				Kind: "diff",
+				Diff: &transcript.ToolDiffDisplay{Path: "a.go", Operation: "edit", OldStartLine: 1, NewStartLine: 1, OldText: "old line\n", NewText: "new line\n", LinesAdded: 1, LinesRemoved: 1},
+			})
+			if r, err := renderTranscriptWithState(diffSnap, w, "", map[string]bool{"tool-1": true}, nil); err != nil {
+				t.Fatalf("diff width=%d profile=%v: %v", w, profile, err)
+			} else {
+				assertLinesFitWidth(t, r.Content, w)
+			}
+
+			// grep
+			grepSnap := makeToolSnapshot("grep", `{"args":["foo","a.go"]}`, `{"status":"success","stdout":"a.go:12345:matching line text\n"}`, "", transcript.StateSucceeded, nil)
+			if r, err := renderTranscriptWithState(grepSnap, w, "", map[string]bool{"tool-1": true}, nil); err != nil {
+				t.Fatalf("grep width=%d profile=%v: %v", w, profile, err)
+			} else {
+				assertLinesFitWidth(t, r.Content, w)
+			}
+
+			// git status (including multi-byte UTF-8 line)
+			gitSnap := makeToolSnapshot("git", `{"args":["status","--short"]}`, `{"status":"success","stdout":" M a.go\n日本語.txt\n"}`, "", transcript.StateSucceeded, nil)
+			if r, err := renderTranscriptWithState(gitSnap, w, "", map[string]bool{"tool-1": true}, nil); err != nil {
+				t.Fatalf("git status width=%d profile=%v: %v", w, profile, err)
+			} else {
+				assertLinesFitWidth(t, r.Content, w)
+			}
+		}
+	}
+}
+
+func TestGrepMultiFileTruncationCountAccuracy(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.Ascii)
+	var sb strings.Builder
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&sb, "pkg/file_%03d.go:10:match %d\n", i, i)
+	}
+	result := fmt.Sprintf(`{"status":"success","stdout":%q}`, sb.String())
+	snap := makeToolSnapshot("grep", `{"args":["match","pkg/"]}`, result, "", transcript.StateSucceeded, nil)
+
+	rendered, err := renderTranscriptWithState(snap, 80, "", map[string]bool{"tool-1": true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLinesFitWidth(t, rendered.Content, 80)
+	// 100 files × (1 header + 1 match) = 200 lines; maxOutputDisplayLines = 120 -> 60 files (60 matches) shown, 40 remaining.
+	if !strings.Contains(rendered.Content, "+40 more matches") {
+		t.Fatalf("expected '+40 more matches' footer, got:\n%s", rendered.Content)
+	}
+}

@@ -396,7 +396,7 @@ func renderDiffPaneCell(has bool, lineNo int, kind diffOpKind, rawText string, h
 	clean := sanitizeCodeLine(rawText)
 
 	if ascii {
-		code := padOrTruncatePlain(clean, codeW)
+		code := padOrTruncatePlain(clean, codeW, true)
 		return prefixPlain + code
 	}
 
@@ -431,12 +431,12 @@ func renderDiffPaneCell(has bool, lineNo int, kind diffOpKind, rawText string, h
 	}
 
 	if bgColor == "" {
-		return prefixRendered + padOrTruncatePlain(clean, codeW)
+		return prefixRendered + padOrTruncatePlain(clean, codeW, false)
 	}
 
 	baseStyle := lipgloss.NewStyle().Background(lipgloss.Color(bgColor)).Foreground(lipgloss.Color(fgColor))
 	if !hasIntra || mid == "" {
-		return prefixRendered + baseStyle.Render(padOrTruncatePlain(clean, codeW))
+		return prefixRendered + baseStyle.Render(padOrTruncatePlain(clean, codeW, false))
 	}
 	emphStyle := lipgloss.NewStyle().Background(lipgloss.Color(emphBg)).Foreground(lipgloss.Color(fgColor)).Bold(true)
 	return prefixRendered + renderIntralineCode(pre, mid, suf, codeW, baseStyle, emphStyle)
@@ -444,19 +444,23 @@ func renderDiffPaneCell(has bool, lineNo int, kind diffOpKind, rawText string, h
 
 func renderIntralineCode(pre, mid, suf string, maxW int, baseStyle, emphStyle lipgloss.Style) string {
 	rem := maxW
+	truncated := false
 	var b strings.Builder
 
 	writeSeg := func(seg string, style lipgloss.Style) {
-		if rem <= 0 || seg == "" {
+		if truncated || rem <= 0 || seg == "" {
 			return
 		}
 		w := ansi.StringWidth(seg)
 		if w > rem {
 			seg = ansi.Truncate(seg, rem, "")
 			w = ansi.StringWidth(seg)
+			truncated = true
 		}
-		b.WriteString(style.Render(seg))
-		rem -= w
+		if seg != "" {
+			b.WriteString(style.Render(seg))
+			rem -= w
+		}
 	}
 
 	writeSeg(pre, baseStyle)
@@ -468,16 +472,22 @@ func renderIntralineCode(pre, mid, suf string, maxW int, baseStyle, emphStyle li
 	return b.String()
 }
 
-func padOrTruncatePlain(s string, w int) string {
+func padOrTruncatePlain(s string, w int, ascii bool) string {
 	if w <= 0 {
 		return ""
 	}
 	cur := ansi.StringWidth(s)
 	if cur > w {
-		if w > 1 {
-			return ansi.Truncate(s, w, "…")
+		tail := "…"
+		if ascii {
+			tail = "..."
 		}
-		return ansi.Truncate(s, w, "")
+		if w <= ansi.StringWidth(tail) {
+			s = ansi.Truncate(s, w, "")
+		} else {
+			s = ansi.Truncate(s, w, tail)
+		}
+		cur = ansi.StringWidth(s)
 	}
 	if cur < w {
 		return s + strings.Repeat(" ", w-cur)
@@ -651,7 +661,7 @@ func renderUnifiedDiffLine(oldNo, newNo int, kind diffOpKind, rawText string, ha
 	clean := sanitizeCodeLine(rawText)
 
 	if ascii {
-		return prefixPlain + ansi.Truncate(clean, codeW, "...")
+		return prefixPlain + truncateSingleLine(clean, codeW)
 	}
 
 	var bgColor, emphBg, fgColor string
@@ -688,11 +698,11 @@ func renderUnifiedDiffLine(oldNo, newNo int, kind diffOpKind, rawText string, ha
 	}
 
 	if bgColor == "" {
-		return prefixRendered + padOrTruncatePlain(clean, codeW)
+		return prefixRendered + padOrTruncatePlain(clean, codeW, false)
 	}
 	baseStyle := lipgloss.NewStyle().Background(lipgloss.Color(bgColor)).Foreground(lipgloss.Color(fgColor))
 	if !hasIntra || mid == "" {
-		return prefixRendered + baseStyle.Render(padOrTruncatePlain(clean, codeW))
+		return prefixRendered + baseStyle.Render(padOrTruncatePlain(clean, codeW, false))
 	}
 	emphStyle := lipgloss.NewStyle().Background(lipgloss.Color(emphBg)).Foreground(lipgloss.Color(fgColor)).Bold(true)
 	return prefixRendered + renderIntralineCode(pre, mid, suf, codeW, baseStyle, emphStyle)

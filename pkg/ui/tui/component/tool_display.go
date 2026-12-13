@@ -641,7 +641,6 @@ func renderExpandedReadFile(item transcript.Item, wrapWidth int) []string {
 		sep = " | "
 	}
 	gutterW := numW + ansi.StringWidth(sep)
-	codeW := max(1, wrapWidth-gutterW)
 
 	numStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(diffLineNoFg))
 	divStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(diffDividerFg))
@@ -649,13 +648,16 @@ func renderExpandedReadFile(item transcript.Item, wrapWidth int) []string {
 	out := make([]string, 0, len(rawLines)+1)
 	for i, line := range rawLines {
 		lineNo := fmt.Sprintf("%*d", numW, startLine+i)
+		if gutterW >= wrapWidth {
+			out = append(out, truncateSingleLine(lineNo+sep, wrapWidth))
+			continue
+		}
+		codeW := wrapWidth - gutterW
 		clean := sanitizeCodeLine(line)
-		var code string
+		code := truncateSingleLine(clean, codeW)
 		if ascii {
-			code = ansi.Truncate(clean, codeW, "...")
 			out = append(out, lineNo+sep+code)
 		} else {
-			code = ansi.Truncate(clean, codeW, "…")
 			out = append(out, numStyle.Render(lineNo)+divStyle.Render(sep)+code)
 		}
 	}

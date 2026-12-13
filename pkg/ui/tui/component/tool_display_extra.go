@@ -207,9 +207,10 @@ func renderExpandedGrep(item transcript.Item, wrapWidth int) []string {
 	lineNoStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(diffLineNoFg))
 	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(statusColorWarning))
 
-	shown := 0
+	shownLines := 0
+	shownMatches := 0
 	for _, g := range groups {
-		if shown >= maxOutputDisplayLines {
+		if shownLines >= maxOutputDisplayLines {
 			break
 		}
 		if g.file != "" {
@@ -218,10 +219,10 @@ func renderExpandedGrep(item transcript.Item, wrapWidth int) []string {
 				header = fileStyle.Render(header)
 			}
 			out = append(out, header)
-			shown++
+			shownLines++
 		}
 		for _, m := range g.matches {
-			if shown >= maxOutputDisplayLines {
+			if shownLines >= maxOutputDisplayLines {
 				break
 			}
 			prefix := "  "
@@ -232,18 +233,24 @@ func renderExpandedGrep(item transcript.Item, wrapWidth int) []string {
 					prefix = "  " + lineNoStyle.Render(m.lineNo+":") + " "
 				}
 			}
-			avail := max(1, wrapWidth-ansi.StringWidth(prefix))
-			body := truncateSingleLine(sanitizeCodeLine(m.text), avail)
-			out = append(out, prefix+body)
-			shown++
+			prefixW := ansi.StringWidth(prefix)
+			if prefixW >= wrapWidth {
+				out = append(out, truncateSingleLine(prefix, wrapWidth))
+			} else {
+				avail := wrapWidth - prefixW
+				body := truncateSingleLine(sanitizeCodeLine(m.text), avail)
+				out = append(out, prefix+body)
+			}
+			shownLines++
+			shownMatches++
 		}
 	}
-	if total > shown {
+	if total > shownMatches {
 		ellipsis := "…"
 		if ascii {
 			ellipsis = "..."
 		}
-		out = append(out, renderMutedDiffLine(fmt.Sprintf("%s +%d more matches", ellipsis, total-shown), wrapWidth, ascii))
+		out = append(out, renderMutedDiffLine(fmt.Sprintf("%s +%d more matches", ellipsis, total-shownMatches), wrapWidth, ascii))
 	}
 	if strings.TrimSpace(stderr) != "" {
 		wrapped := sealANSILines(ansi.Wrap(safeTranscriptText(strings.TrimRight(stderr, "\n")), wrapWidth, " "))
@@ -448,14 +455,11 @@ func styleGitDiffLine(line string, width int, ascii bool) string {
 
 func styleGitStatusLine(line string, width int, ascii bool) string {
 	trunc := truncateSingleLine(line, width)
-	if ascii || len(line) < 2 {
+	if ascii || width < 2 || len(line) < 2 || len(trunc) < 2 || line[0] >= 0x80 || line[1] >= 0x80 {
 		return trunc
 	}
 	code := line[:2]
-	rest := ""
-	if len(trunc) > 2 {
-		rest = trunc[2:]
-	}
+	rest := trunc[2:]
 	var color string
 	switch {
 	case strings.Contains(code, "D"):
