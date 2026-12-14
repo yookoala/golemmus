@@ -1,0 +1,289 @@
+package hubsetup
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/hub/remote"
+)
+
+type fakeWizardRunner struct {
+	probeCount  int
+	probeBefore string
+	probeAfter  string
+	checkOut    string
+	testOut     string
+	wroteConfig []byte
+	pinged      bool
+}
+
+func (f *fakeWizardRunner) RunSSH(_ context.Context, _ remote.Target, script string, stdin io.Reader) (remote.SSHResult, error) {
+	switch {
+	case strings.Contains(script, "uname -s"):
+		f.probeCount++
+		if f.probeCount == 1 {
+			return remote.SSHResult{Stdout: f.probeBefore}, nil
+		}
+		return remote.SSHResult{Stdout: f.probeAfter}, nil
+	case strings.Contains(script, "check-config --json"):
+		return remote.SSHResult{Stdout: f.checkOut}, nil
+	case strings.Contains(script, "test-provider --stdin --json"):
+		return remote.SSHResult{Stdout: f.testOut}, nil
+	case strings.Contains(script, "chmod 0600"):
+		if stdin != nil {
+			f.wroteConfig, _ = io.ReadAll(stdin)
+		}
+		return remote.SSHResult{}, nil
+	default:
+		return remote.SSHResult{}, nil
+	}
+}
+
+type fakePongStream struct {
+	resp *bytes.Reader
+}
+
+func (s *fakePongStream) Read(p []byte) (int, error)  { return s.resp.Read(p) }
+func (s *fakePongStream) Write(p []byte) (int, error) { return len(p), nil }
+func (s *fakePongStream) Close() error                { return nil }
+
+func (f *fakeWizardRunner) StartSSHStream(_ context.Context, _ remote.Target, _ string) (io.ReadWriteCloser, error) {
+	f.pinged = true
+	return &fakePongStream{resp: bytes.NewReader([]byte(`{"id":"setup-ping","result":{"status":"pong"}}` + "\n"))}, nil
+}
+
+func sendKey(m Model, k tea.KeyMsg) (Model, tea.Cmd) {
+	updated, cmd := m.Update(k)
+	return updated.(Model), cmd
+}
+
+func runCmd(m Model, cmd tea.Cmd) (Model, tea.Cmd) {
+	if cmd == nil {
+		return m, nil
+	}
+	msg := cmd()
+	updated, next := m.Update(msg)
+	return updated.(Model), next
+}
+
+func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
+	dir := t.TempDir()
+	localCfgPath := filepath.Join(dir, "config.yaml") // deliberately absent
+	localBin := filepath.Join(dir, "golemmus-hub")
+	if err := os.WriteFile(localBin, []byte("FAKE-HUB"), 0755); err != nil {
+		t.Fatalf("write fake hub binary: %v", err)
+	}
+
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=linux",
+			"ARCH=x86_64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=0",
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+		probeAfter: strings.Join([]string{
+			"OS=linux",
+			"ARCH=x86_64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+		testOut: `{"exists":true,"path":"<stdin>","default_provider":"default","providers":[{"name":"default","type":"openai","ok":true,"models_count":2,"sample_models":["gpt-4o"]}]}`,
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalHubPath:      localBin,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialDir:        "~/Workspace/proj",
+		InitialPresetName: "devbox",
+		CrossCompileFn: func(_ context.Context, _, _, outPath string) error {
+			return os.WriteFile(outPath, []byte("CROSS"), 0755)
+		},
+	})
+
+	// Step 1 -> Enter triggers ProbeRemote.
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepProbing {
+		t.Fatalf("step = %v, want stepProbing", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepBinaryReview || m.compatStatus != remote.CompatMissing {
+		t.Fatalf("after probe: step=%v compat=%v", m.Step(), m.compatStatus)
+	}
+
+	// Step 2 -> Enter installs binary and lands on stepConfigMissing.
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepInstalling {
+		t.Fatalf("step = %v, want stepInstalling", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepConfigMissing {
+		t.Fatalf("after install: step=%v, want stepConfigMissing", m.Step())
+	}
+	// Because local config does NOT exist, "Copy from local" must NOT appear.
+	if strings.Contains(m.View(), "Copy from local") {
+		t.Fatalf("local copy option should be hidden when local config is missing:\n%s", m.View())
+	}
+
+	// Step 3 -> Select "Configure a provider from scratch", fill URL, test remotely.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepProviderForm {
+		t.Fatalf("step = %v, want stepProviderForm", m.Step())
+	}
+	m.provURLInput.SetValue("https://api.openai.com/v1")
+	m.provKeyInput.SetValue("${OPENAI_API_KEY}")
+	m.provModelInput.SetValue("gpt-4o")
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepTestingProvider {
+		t.Fatalf("step = %v, want stepTestingProvider", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepProviderResult || m.testReport == nil || !m.testReport.Providers[0].OK {
+		t.Fatalf("after test-provider: step=%v report=%+v", m.Step(), m.testReport)
+	}
+
+	// Write remote config -> Step 4 Save & Verify -> Done!
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepWritingConfig {
+		t.Fatalf("step = %v, want stepWritingConfig", m.Step())
+	}
+	m, cmd = runCmd(m, cmd)
+	if m.Step() != stepSavingVerify {
+		t.Fatalf("step = %v, want stepSavingVerify", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepDone || m.errMsg != "" {
+		t.Fatalf("final step=%v err=%q, want stepDone with no error", m.Step(), m.errMsg)
+	}
+	if len(runner.wroteConfig) == 0 || !runner.pinged {
+		t.Fatalf("expected remote config written and bridge pinged; wrote=%d pinged=%v", len(runner.wroteConfig), runner.pinged)
+	}
+	cfg, err := config.Load(localCfgPath)
+	if err != nil {
+		t.Fatalf("load saved local config: %v", err)
+	}
+	preset, ok := cfg.Hub.Remotes["devbox"]
+	if !ok || preset.Host != "devbox" || preset.Dir != "~/Workspace/proj" {
+		t.Fatalf("saved hub.remotes.devbox = %+v (ok=%v)", preset, ok)
+	}
+}
+
+func TestHubSetupLocalCopyIsOptionalAndSkipWorks(t *testing.T) {
+	dir := t.TempDir()
+	localCfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(localCfgPath, []byte("default_provider: openai\nproviders:\n  openai:\n    type: openai\n    base_url: https://api.openai.com/v1\n"), 0600); err != nil {
+		t.Fatalf("write local config: %v", err)
+	}
+
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=linux",
+			"ARCH=x86_64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialDir:        "~/proj",
+		InitialPresetName: "devbox",
+	})
+
+	// Probe -> up-to-date -> stepConfigMissing.
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepConfigMissing {
+		t.Fatalf("step = %v, want stepConfigMissing", m.Step())
+	}
+	// Local config exists -> "Copy from local" option is shown, but user can Skip.
+	if !strings.Contains(m.View(), "Copy from local config.yaml (optional)") {
+		t.Fatalf("expected optional local copy option in view:\n%s", m.View())
+	}
+	// Move down twice to "Skip for now" and press Enter.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepSavingVerify {
+		t.Fatalf("step after Skip = %v, want stepSavingVerify", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepDone || len(runner.wroteConfig) != 0 {
+		t.Fatalf("after skip: step=%v wroteConfig=%d, want stepDone and 0 remote config writes", m.Step(), len(runner.wroteConfig))
+	}
+}
+
+func TestHubSetupExistingConfigKeepAndVerify(t *testing.T) {
+	dir := t.TempDir()
+	localCfgPath := filepath.Join(dir, "config.yaml")
+
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=linux",
+			"ARCH=x86_64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=1",
+		}, "\n"),
+		checkOut: `{"exists":true,"path":"/home/alice/.config/golemmus/config.yaml","default_provider":"openai","providers":[{"name":"openai","type":"openai","ok":true,"models_count":4}]}`,
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialDir:        "~/proj",
+		InitialPresetName: "devbox",
+	})
+
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepCheckingConfig {
+		t.Fatalf("step = %v, want stepCheckingConfig", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepConfigExisting {
+		t.Fatalf("step = %v, want stepConfigExisting", m.Step())
+	}
+	// Cursor 0 is "Keep existing config and continue".
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepDone || m.errMsg != "" {
+		t.Fatalf("final step=%v err=%q, want stepDone", m.Step(), m.errMsg)
+	}
+}

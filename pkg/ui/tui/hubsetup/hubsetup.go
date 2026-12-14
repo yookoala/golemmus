@@ -1,0 +1,949 @@
+// Package hubsetup implements the interactive `golemmus hub setup` Bubble Tea
+// wizard for installing/updating golemmus-hub on a remote SSH host, checking
+// and configuring remote providers, and saving a local hub.remotes preset.
+package hubsetup
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/hub/remote"
+	"github.com/yookoala/golemmus/pkg/provider"
+)
+
+// Options configures the hub setup wizard. Zero values fall back to production
+// defaults; tests inject a fake Runner and temporary file paths.
+type Options struct {
+	Runner            remote.SSHRunner
+	SSHConfigPath     string
+	LocalConfigPath   string
+	LocalHubPath      string
+	LocalSourceDir    string
+	LocalVersion      string
+	LocalCommit       string
+	InitialHost       string
+	InitialDir        string
+	InitialPresetName string
+	CrossCompileFn    func(ctx context.Context, goos, goarch, outPath string) error
+}
+
+type step int
+
+const (
+	stepTarget step = iota
+	stepProbing
+	stepBinaryReview
+	stepInstalling
+	stepCheckingConfig
+	stepConfigExisting
+	stepConfigMissing
+	stepProviderForm
+	stepLocalCopyReview
+	stepTestingProvider
+	stepProviderResult
+	stepWritingConfig
+	stepSavingVerify
+	stepDone
+)
+
+var (
+	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#5EEAD4"))
+	mutedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8"))
+	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#F87171"))
+	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#4ADE80"))
+	selStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#0F172A")).Background(lipgloss.Color("#E2E8F0"))
+)
+
+var providerTypes = []string{"openai", "llama-server", "ollama", "lmstudio", "strata"}
+
+// Messages returned by async setup commands.
+type probeDoneMsg struct {
+	probe *remote.RemoteProbe
+	err   error
+}
+
+type installDoneMsg struct {
+	probe *remote.RemoteProbe
+	err   error
+}
+
+type checkConfigDoneMsg struct {
+	report *remote.ConfigCheckReport
+	err    error
+}
+
+type testProviderDoneMsg struct {
+	report *remote.ConfigCheckReport
+	err    error
+}
+
+type writeConfigDoneMsg struct {
+	err error
+}
+
+type saveVerifyDoneMsg struct {
+	err error
+}
+
+// Model is the Bubble Tea state machine for `golemmus hub setup`.
+type Model struct {
+	opts      Options
+	step      step
+	spinner   spinner.Model
+	width     int
+	height    int
+	errMsg    string
+	statusMsg string
+	quitting  bool
+
+	// Step 1: Target & preset
+	sshHosts      []string
+	sshHostCursor int
+	hostInput     textinput.Model
+	dirInput      textinput.Model
+	presetInput   textinput.Model
+	targetFocus   int // 0=host, 1=dir, 2=preset, 3=sshHosts (if any)
+
+	target     remote.Target
+	remoteDir  string
+	presetName string
+
+	// Step 2: Probe & Binary
+	probe        *remote.RemoteProbe
+	compatStatus remote.CompatStatus
+	compatReason string
+
+	// Step 3: Remote Config & Provider
+	localConfigExists bool
+	localConfigBytes  []byte
+	existingReport    *remote.ConfigCheckReport
+	menuCursor        int
+
+	candidateYAML   []byte
+	providerTypeIdx int
+	provNameInput   textinput.Model
+	provURLInput    textinput.Model
+	provKeyInput    textinput.Model
+	provModelInput  textinput.Model
+	provFocus       int // 0=type, 1=name, 2=url, 3=key, 4=model
+	testReport      *remote.ConfigCheckReport
+}
+
+// NewModel constructs the wizard model with defaults filled in.
+func NewModel(opts Options) Model {
+	if opts.Runner == nil {
+		opts.Runner = remote.ExecSSHRunner{}
+	}
+	home, _ := os.UserHomeDir()
+	if opts.SSHConfigPath == "" && home != "" {
+		opts.SSHConfigPath = filepath.Join(home, ".ssh", "config")
+	}
+	if opts.LocalConfigPath == "" && home != "" {
+		opts.LocalConfigPath = filepath.Join(home, ".config", "golemmus", "config.yaml")
+	}
+
+	hostIn := textinput.New()
+	hostIn.Placeholder = "devbox or user@host:22"
+	hostIn.SetValue(strings.TrimSpace(opts.InitialHost))
+	hostIn.Focus()
+
+	dirIn := textinput.New()
+	dirIn.Placeholder = "~/Workspace/myproject"
+	dirIn.SetValue(strings.TrimSpace(opts.InitialDir))
+
+	presetIn := textinput.New()
+	presetIn.Placeholder = "auto (from host)"
+	presetIn.SetValue(strings.TrimSpace(opts.InitialPresetName))
+
+	provName := textinput.New()
+	provName.Placeholder = "openai"
+	provName.SetValue("default")
+
+	provURL := textinput.New()
+	provURL.Placeholder = "https://api.openai.com/v1"
+
+	provKey := textinput.New()
+	provKey.Placeholder = "${OPENAI_API_KEY}"
+
+	provModel := textinput.New()
+	provModel.Placeholder = "gpt-4o"
+
+	var localBytes []byte
+	localExists := false
+	if opts.LocalConfigPath != "" {
+		if data, err := os.ReadFile(opts.LocalConfigPath); err == nil && len(bytesTrimSpace(data)) > 0 {
+			localExists = true
+			localBytes = data
+		}
+	}
+
+	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
+	sp.Style = titleStyle
+
+	return Model{
+		opts:              opts,
+		step:              stepTarget,
+		spinner:           sp,
+		width:             80,
+		height:            24,
+		sshHosts:          remote.ParseSSHConfigHosts(opts.SSHConfigPath),
+		hostInput:         hostIn,
+		dirInput:          dirIn,
+		presetInput:       presetIn,
+		localConfigExists: localExists,
+		localConfigBytes:  localBytes,
+		provNameInput:     provName,
+		provURLInput:      provURL,
+		provKeyInput:      provKey,
+		provModelInput:    provModel,
+	}
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+// Run launches the interactive setup wizard in alt-screen mode.
+func Run(opts Options) error {
+	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen())
+	_, err := p.Run()
+	return err
+}
+
+func (m Model) Init() tea.Cmd {
+	return tea.Batch(textinput.Blink, m.spinner.Tick)
+}
+
+func (m Model) Step() step { return m.step }
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		return m, nil
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+	case probeDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.step = stepTarget
+			return m, nil
+		}
+		m.probe = msg.probe
+		m.compatStatus, m.compatReason = remote.CheckCompatibility(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit)
+		m.errMsg = ""
+		m.step = stepBinaryReview
+		return m, nil
+	case installDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.step = stepBinaryReview
+			return m, nil
+		}
+		m.probe = msg.probe
+		m.compatStatus, m.compatReason = remote.CheckCompatibility(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit)
+		m.errMsg = ""
+		return m.enterConfigStep()
+	case checkConfigDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.step = stepConfigMissing
+			m.menuCursor = 0
+			return m, nil
+		}
+		m.existingReport = msg.report
+		m.errMsg = ""
+		if msg.report.Exists {
+			m.step = stepConfigExisting
+		} else {
+			m.step = stepConfigMissing
+		}
+		m.menuCursor = 0
+		return m, nil
+	case testProviderDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.step = stepProviderResult
+			m.testReport = nil
+			m.menuCursor = 0
+			return m, nil
+		}
+		m.testReport = msg.report
+		m.errMsg = ""
+		m.step = stepProviderResult
+		m.menuCursor = 0
+		return m, nil
+	case writeConfigDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.step = stepProviderResult
+			return m, nil
+		}
+		m.errMsg = ""
+		return m.enterSaveVerifyStep()
+	case saveVerifyDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+		} else {
+			m.errMsg = ""
+		}
+		m.step = stepDone
+		return m, nil
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			m.quitting = true
+			return m, tea.Quit
+		}
+		return m.handleKey(msg)
+	}
+	return m, nil
+}
+
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch m.step {
+	case stepTarget:
+		return m.handleTargetKey(msg)
+	case stepBinaryReview:
+		return m.handleBinaryReviewKey(msg)
+	case stepConfigExisting:
+		return m.handleConfigExistingKey(msg)
+	case stepConfigMissing:
+		return m.handleConfigMissingKey(msg)
+	case stepProviderForm:
+		return m.handleProviderFormKey(msg)
+	case stepLocalCopyReview:
+		return m.handleLocalCopyReviewKey(msg)
+	case stepProviderResult:
+		return m.handleProviderResultKey(msg)
+	case stepDone:
+		if msg.String() == "enter" || msg.String() == "q" || msg.String() == "esc" {
+			m.quitting = true
+			return m, tea.Quit
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	maxFocus := 2
+	if len(m.sshHosts) > 0 {
+		maxFocus = 3
+	}
+	switch msg.String() {
+	case "esc":
+		m.quitting = true
+		return m, tea.Quit
+	case "tab", "down":
+		if m.targetFocus == 3 && len(m.sshHosts) > 0 && msg.String() == "down" {
+			m.sshHostCursor = (m.sshHostCursor + 1) % len(m.sshHosts)
+			return m, nil
+		}
+		m.targetFocus = (m.targetFocus + 1) % (maxFocus + 1)
+		m.syncTargetFocus()
+		return m, nil
+	case "shift+tab", "up":
+		if m.targetFocus == 3 && len(m.sshHosts) > 0 && msg.String() == "up" {
+			m.sshHostCursor = (m.sshHostCursor - 1 + len(m.sshHosts)) % len(m.sshHosts)
+			return m, nil
+		}
+		m.targetFocus = (m.targetFocus - 1 + maxFocus + 1) % (maxFocus + 1)
+		m.syncTargetFocus()
+		return m, nil
+	case "enter":
+		if m.targetFocus == 3 && len(m.sshHosts) > 0 {
+			chosen := m.sshHosts[m.sshHostCursor]
+			m.hostInput.SetValue(chosen)
+			if strings.TrimSpace(m.presetInput.Value()) == "" {
+				m.presetInput.SetValue(slugPreset(chosen))
+			}
+			m.targetFocus = 1
+			m.syncTargetFocus()
+			return m, nil
+		}
+		target, err := parseHostSpec(m.hostInput.Value())
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		if err := remote.ValidateTarget(target); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		dir := strings.TrimSpace(m.dirInput.Value())
+		if dir == "" {
+			m.errMsg = "Remote project directory is required (e.g. ~/Workspace/myproject)"
+			return m, nil
+		}
+		preset := strings.TrimSpace(m.presetInput.Value())
+		if preset == "" {
+			preset = slugPreset(target.Host)
+		}
+		m.target = target
+		m.remoteDir = dir
+		m.presetName = preset
+		m.errMsg = ""
+		m.step = stepProbing
+		return m, m.runProbeCmd()
+	}
+
+	var cmd tea.Cmd
+	switch m.targetFocus {
+	case 0:
+		m.hostInput, cmd = m.hostInput.Update(msg)
+	case 1:
+		m.dirInput, cmd = m.dirInput.Update(msg)
+	case 2:
+		m.presetInput, cmd = m.presetInput.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m *Model) syncTargetFocus() {
+	m.hostInput.Blur()
+	m.dirInput.Blur()
+	m.presetInput.Blur()
+	switch m.targetFocus {
+	case 0:
+		m.hostInput.Focus()
+	case 1:
+		m.dirInput.Focus()
+	case 2:
+		m.presetInput.Focus()
+	}
+}
+
+func (m Model) handleBinaryReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.step = stepTarget
+		m.errMsg = ""
+		return m, nil
+	case "enter":
+		if m.compatStatus == remote.CompatUpToDate {
+			return m.enterConfigStep()
+		}
+		m.step = stepInstalling
+		m.statusMsg = "Installing/updating golemmus-hub..."
+		m.errMsg = ""
+		return m, m.runInstallCmd()
+	case "s":
+		if m.compatStatus == remote.CompatOutdated || m.compatStatus == remote.CompatUpToDate {
+			return m.enterConfigStep()
+		}
+		m.errMsg = "Cannot skip install: remote golemmus-hub is missing or incompatible"
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) enterConfigStep() (tea.Model, tea.Cmd) {
+	if m.probe != nil && m.probe.ConfigExists {
+		m.step = stepCheckingConfig
+		return m, m.runCheckConfigCmd()
+	}
+	m.step = stepConfigMissing
+	m.menuCursor = 0
+	return m, nil
+}
+
+func (m Model) handleConfigExistingKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	const itemCount = 3
+	switch msg.String() {
+	case "up", "k":
+		m.menuCursor = (m.menuCursor - 1 + itemCount) % itemCount
+	case "down", "j":
+		m.menuCursor = (m.menuCursor + 1) % itemCount
+	case "esc":
+		m.step = stepBinaryReview
+	case "enter":
+		switch m.menuCursor {
+		case 0: // Keep existing config
+			return m.enterSaveVerifyStep()
+		case 1: // Add / configure a provider
+			m.step = stepProviderForm
+			m.provFocus = 0
+			m.syncProviderFocus()
+		case 2: // Re-test
+			m.step = stepCheckingConfig
+			return m, m.runCheckConfigCmd()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) missingConfigOptions() []string {
+	opts := []string{"Configure a provider from scratch"}
+	if m.localConfigExists {
+		opts = append(opts, "Copy from local config.yaml (optional)")
+	}
+	opts = append(opts, "Skip for now")
+	return opts
+}
+
+func (m Model) handleConfigMissingKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	options := m.missingConfigOptions()
+	switch msg.String() {
+	case "up", "k":
+		m.menuCursor = (m.menuCursor - 1 + len(options)) % len(options)
+	case "down", "j":
+		m.menuCursor = (m.menuCursor + 1) % len(options)
+	case "esc":
+		m.step = stepBinaryReview
+	case "enter":
+		choice := options[m.menuCursor]
+		switch {
+		case strings.HasPrefix(choice, "Configure"):
+			m.step = stepProviderForm
+			m.provFocus = 0
+			m.syncProviderFocus()
+		case strings.HasPrefix(choice, "Copy from local"):
+			m.candidateYAML = append([]byte(nil), m.localConfigBytes...)
+			m.step = stepLocalCopyReview
+		default: // Skip for now
+			return m.enterSaveVerifyStep()
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleProviderFormKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		if m.probe != nil && m.probe.ConfigExists {
+			m.step = stepConfigExisting
+		} else {
+			m.step = stepConfigMissing
+		}
+		m.errMsg = ""
+		return m, nil
+	case "tab", "down":
+		m.provFocus = (m.provFocus + 1) % 5
+		m.syncProviderFocus()
+		return m, nil
+	case "shift+tab", "up":
+		m.provFocus = (m.provFocus - 1 + 5) % 5
+		m.syncProviderFocus()
+		return m, nil
+	case "left":
+		if m.provFocus == 0 {
+			m.providerTypeIdx = (m.providerTypeIdx - 1 + len(providerTypes)) % len(providerTypes)
+			return m, nil
+		}
+	case "right":
+		if m.provFocus == 0 {
+			m.providerTypeIdx = (m.providerTypeIdx + 1) % len(providerTypes)
+			return m, nil
+		}
+	case "enter":
+		name := strings.TrimSpace(m.provNameInput.Value())
+		if name == "" {
+			m.errMsg = "Provider name is required"
+			return m, nil
+		}
+		baseURL := strings.TrimSpace(m.provURLInput.Value())
+		if baseURL == "" {
+			m.errMsg = "Base URL is required"
+			return m, nil
+		}
+		base := m.candidateYAML
+		if len(base) == 0 {
+			base = []byte("default_provider: \"\"\nproviders: {}\n")
+		}
+		updated, err := config.UpsertProviderBytes(base, name, provider.ProviderConfig{
+			Name:    name,
+			Type:    providerTypes[m.providerTypeIdx],
+			BaseURL: baseURL,
+			APIKey:  strings.TrimSpace(m.provKeyInput.Value()),
+			Model:   strings.TrimSpace(m.provModelInput.Value()),
+		})
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.candidateYAML = updated
+		m.errMsg = ""
+		m.step = stepTestingProvider
+		return m, m.runTestProviderCmd()
+	}
+
+	var cmd tea.Cmd
+	switch m.provFocus {
+	case 1:
+		m.provNameInput, cmd = m.provNameInput.Update(msg)
+	case 2:
+		m.provURLInput, cmd = m.provURLInput.Update(msg)
+	case 3:
+		m.provKeyInput, cmd = m.provKeyInput.Update(msg)
+	case 4:
+		m.provModelInput, cmd = m.provModelInput.Update(msg)
+	}
+	return m, cmd
+}
+
+func (m *Model) syncProviderFocus() {
+	m.provNameInput.Blur()
+	m.provURLInput.Blur()
+	m.provKeyInput.Blur()
+	m.provModelInput.Blur()
+	switch m.provFocus {
+	case 1:
+		m.provNameInput.Focus()
+	case 2:
+		m.provURLInput.Focus()
+	case 3:
+		m.provKeyInput.Focus()
+	case 4:
+		m.provModelInput.Focus()
+	}
+}
+
+func (m Model) handleLocalCopyReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.step = stepConfigMissing
+		m.candidateYAML = nil
+		return m, nil
+	case "enter":
+		m.step = stepTestingProvider
+		return m, m.runTestProviderCmd()
+	}
+	return m, nil
+}
+
+func (m Model) handleProviderResultKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "enter":
+		m.step = stepWritingConfig
+		return m, m.runWriteConfigCmd()
+	case "e":
+		m.step = stepProviderForm
+		m.provFocus = 1
+		m.syncProviderFocus()
+		return m, nil
+	case "s":
+		return m.enterSaveVerifyStep()
+	case "esc":
+		m.step = stepConfigMissing
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) enterSaveVerifyStep() (tea.Model, tea.Cmd) {
+	m.step = stepSavingVerify
+	return m, m.runSaveVerifyCmd()
+}
+
+func (m Model) runProbeCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		probe, err := remote.ProbeRemote(ctx, runner, target)
+		return probeDoneMsg{probe: probe, err: err}
+	}
+}
+
+func (m Model) runInstallCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	probe := m.probe
+	opts := remote.InstallOptions{
+		LocalHubPath:   m.opts.LocalHubPath,
+		LocalSourceDir: m.opts.LocalSourceDir,
+		LocalVersion:   m.opts.LocalVersion,
+		CrossCompileFn: m.opts.CrossCompileFn,
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		after, err := remote.InstallOrUpdateHubBinary(ctx, runner, target, probe, opts)
+		return installDoneMsg{probe: after, err: err}
+	}
+}
+
+func (m Model) runCheckConfigCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	binPath := ""
+	if m.probe != nil {
+		binPath = m.probe.BinaryPath
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rep, err := remote.CheckRemoteConfig(ctx, runner, target, binPath)
+		return checkConfigDoneMsg{report: rep, err: err}
+	}
+}
+
+func (m Model) runTestProviderCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	binPath := ""
+	if m.probe != nil {
+		binPath = m.probe.BinaryPath
+	}
+	yamlBytes := append([]byte(nil), m.candidateYAML...)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		rep, err := remote.TestRemoteProvider(ctx, runner, target, binPath, yamlBytes)
+		return testProviderDoneMsg{report: rep, err: err}
+	}
+}
+
+func (m Model) runWriteConfigCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	cfgPath := ""
+	if m.probe != nil {
+		cfgPath = m.probe.ConfigPath
+	}
+	yamlBytes := append([]byte(nil), m.candidateYAML...)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := remote.WriteRemoteConfig(ctx, runner, target, cfgPath, yamlBytes)
+		return writeConfigDoneMsg{err: err}
+	}
+}
+
+func (m Model) runSaveVerifyCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	dir := m.remoteDir
+	preset := m.presetName
+	localCfgPath := m.opts.LocalConfigPath
+	binPath := ""
+	if m.probe != nil {
+		binPath = m.probe.BinaryPath
+	}
+	return func() tea.Msg {
+		err := config.UpsertHubRemoteFile(localCfgPath, preset, config.HubRemoteConfig{
+			Host:    target.Host,
+			Dir:     dir,
+			User:    target.User,
+			Port:    target.Port,
+			KeyFile: target.KeyFile,
+		})
+		if err != nil {
+			return saveVerifyDoneMsg{err: fmt.Errorf("save local preset: %w", err)}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := remote.VerifyBridgePing(ctx, runner, target, binPath); err != nil {
+			return saveVerifyDoneMsg{err: fmt.Errorf("preset saved, but bridge verification failed: %w", err)}
+		}
+		return saveVerifyDoneMsg{}
+	}
+}
+
+func (m Model) View() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("Go Lemmus — Remote Hub Setup"))
+	b.WriteString("\n\n")
+
+	if m.errMsg != "" {
+		b.WriteString(errStyle.Render("Error: " + m.errMsg))
+		b.WriteString("\n\n")
+	}
+
+	switch m.step {
+	case stepTarget:
+		b.WriteString("Step 1/4 — Target Host & Preset\n\n")
+		b.WriteString("SSH Host:     " + m.hostInput.View() + "\n")
+		b.WriteString("Remote Dir:   " + m.dirInput.View() + "\n")
+		b.WriteString("Preset Name:  " + m.presetInput.View() + "\n")
+		if len(m.sshHosts) > 0 {
+			b.WriteString("\n" + mutedStyle.Render("Hosts from ~/.ssh/config (Tab to pick):") + "\n")
+			limit := min(len(m.sshHosts), 6)
+			for i := 0; i < limit; i++ {
+				line := "  " + m.sshHosts[i]
+				if m.targetFocus == 3 && i == m.sshHostCursor {
+					line = selStyle.Render("> " + m.sshHosts[i])
+				}
+				b.WriteString(line + "\n")
+			}
+		}
+		b.WriteString("\n" + mutedStyle.Render("Tab switch field · Enter continue · Esc quit"))
+
+	case stepProbing:
+		b.WriteString(fmt.Sprintf("%s Probing remote host %s...\n", m.spinner.View(), m.target.Host))
+
+	case stepBinaryReview:
+		b.WriteString("Step 2/4 — Remote Binary Check\n\n")
+		if m.probe != nil {
+			b.WriteString(fmt.Sprintf("Host:         %s (%s/%s)\n", m.target.Host, m.probe.OS, m.probe.GoArch))
+			b.WriteString(fmt.Sprintf("Install Dir:  %s\n", m.probe.BinDir))
+			b.WriteString(fmt.Sprintf("Status:       %s — %s\n", m.compatStatus, m.compatReason))
+		}
+		b.WriteString("\n")
+		if m.compatStatus == remote.CompatUpToDate {
+			b.WriteString(okStyle.Render("Enter continue to config check"))
+		} else {
+			b.WriteString(mutedStyle.Render("Enter install/update golemmus-hub · Esc back"))
+		}
+
+	case stepInstalling:
+		b.WriteString(fmt.Sprintf("%s %s\n", m.spinner.View(), m.statusMsg))
+
+	case stepCheckingConfig:
+		b.WriteString(fmt.Sprintf("%s Checking remote config and testing providers on %s...\n", m.spinner.View(), m.target.Host))
+
+	case stepConfigExisting:
+		b.WriteString("Step 3/4 — Remote Config Found\n\n")
+		if m.existingReport != nil {
+			b.WriteString(fmt.Sprintf("Path: %s\n\n", m.existingReport.Path))
+			renderProviderResults(&b, m.existingReport)
+		}
+		b.WriteString("\n")
+		items := []string{"Keep existing config and continue", "Add / configure a provider", "Re-test remote config"}
+		for i, item := range items {
+			if i == m.menuCursor {
+				b.WriteString(selStyle.Render("> "+item) + "\n")
+			} else {
+				b.WriteString("  " + item + "\n")
+			}
+		}
+		b.WriteString("\n" + mutedStyle.Render("↑/↓ select · Enter confirm · Esc back"))
+
+	case stepConfigMissing:
+		b.WriteString("Step 3/4 — Remote Config Not Found\n\n")
+		if m.probe != nil {
+			b.WriteString(fmt.Sprintf("No config found at %s\n\n", m.probe.ConfigPath))
+		}
+		for i, item := range m.missingConfigOptions() {
+			if i == m.menuCursor {
+				b.WriteString(selStyle.Render("> "+item) + "\n")
+			} else {
+				b.WriteString("  " + item + "\n")
+			}
+		}
+		b.WriteString("\n" + mutedStyle.Render("↑/↓ select · Enter confirm · Esc back"))
+
+	case stepProviderForm:
+		b.WriteString("Step 3/4 — Configure Provider (tested on remote host)\n\n")
+		typeLine := fmt.Sprintf("< %s >", providerTypes[m.providerTypeIdx])
+		if m.provFocus == 0 {
+			typeLine = selStyle.Render(typeLine)
+		}
+		b.WriteString("Provider Type: " + typeLine + "\n")
+		b.WriteString("Name:          " + m.provNameInput.View() + "\n")
+		b.WriteString("Base URL:      " + m.provURLInput.View() + "\n")
+		b.WriteString("API Key:       " + m.provKeyInput.View() + "\n")
+		b.WriteString("Default Model: " + m.provModelInput.View() + "\n")
+		b.WriteString("\n" + mutedStyle.Render("←/→ type · Tab next field · Enter test remotely · Esc back"))
+
+	case stepLocalCopyReview:
+		b.WriteString("Step 3/4 — Review Optional Copy from Local config.yaml\n\n")
+		if cfg, err := config.ParseBytes(m.localConfigBytes); err == nil {
+			keys := make([]string, 0, len(cfg.Providers))
+			for k := range cfg.Providers {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			b.WriteString(fmt.Sprintf("Local config (%s) defines %d provider(s): %s\n", m.opts.LocalConfigPath, len(keys), strings.Join(keys, ", ")))
+		}
+		b.WriteString("\n" + mutedStyle.Render("Enter test these providers from the remote host · Esc back"))
+
+	case stepTestingProvider:
+		b.WriteString(fmt.Sprintf("%s Testing provider connectivity from %s...\n", m.spinner.View(), m.target.Host))
+
+	case stepProviderResult:
+		b.WriteString("Step 3/4 — Remote Provider Test Results\n\n")
+		if m.testReport != nil {
+			renderProviderResults(&b, m.testReport)
+		}
+		b.WriteString("\n" + mutedStyle.Render("Enter write config to remote & continue · e edit & re-test · s skip writing"))
+
+	case stepWritingConfig:
+		b.WriteString(fmt.Sprintf("%s Writing remote config (0600)...\n", m.spinner.View()))
+
+	case stepSavingVerify:
+		b.WriteString(fmt.Sprintf("%s Saving preset %q and verifying SSH bridge...\n", m.spinner.View(), m.presetName))
+
+	case stepDone:
+		b.WriteString("Step 4/4 — Setup Complete\n\n")
+		if m.errMsg == "" {
+			b.WriteString(okStyle.Render("Remote hub is configured and verified!") + "\n\n")
+		}
+		b.WriteString(fmt.Sprintf("Connect anytime with:\n  golemmus tui --hub %s\n", m.presetName))
+		b.WriteString("\n" + mutedStyle.Render("Press Enter or q to exit"))
+	}
+
+	return b.String()
+}
+
+func renderProviderResults(b *strings.Builder, rep *remote.ConfigCheckReport) {
+	if rep.Error != "" {
+		b.WriteString(errStyle.Render("Config error: "+rep.Error) + "\n")
+		return
+	}
+	for _, p := range rep.Providers {
+		if p.OK {
+			sample := ""
+			if len(p.SampleModels) > 0 {
+				sample = " (" + strings.Join(p.SampleModels, ", ") + ")"
+			}
+			b.WriteString(okStyle.Render(fmt.Sprintf("  ✓ %s [%s]: %d models%s", p.Name, p.Type, p.ModelsCount, sample)) + "\n")
+		} else {
+			b.WriteString(errStyle.Render(fmt.Sprintf("  ✗ %s [%s]: %s", p.Name, p.Type, p.Error)) + "\n")
+		}
+	}
+}
+
+func parseHostSpec(raw string) (remote.Target, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return remote.Target{}, fmt.Errorf("SSH host is required")
+	}
+	var user string
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		user = s[:at]
+		s = s[at+1:]
+	}
+	var port int
+	if colon := strings.LastIndexByte(s, ':'); colon >= 0 {
+		portStr := s[colon+1:]
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return remote.Target{}, fmt.Errorf("invalid SSH port %q", portStr)
+		}
+		port = p
+		s = s[:colon]
+	}
+	return remote.Target{Host: s, User: user, Port: port}, nil
+}
+
+func slugPreset(host string) string {
+	s := strings.ToLower(strings.TrimSpace(host))
+	if dot := strings.IndexByte(s, '.'); dot > 0 {
+		s = s[:dot]
+	}
+	s = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, s)
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return "remote"
+	}
+	return s
+}

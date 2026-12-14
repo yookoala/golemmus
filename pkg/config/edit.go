@@ -234,7 +234,7 @@ func UpsertHubRemoteFile(path, name string, remote HubRemoteConfig) error {
 		return err
 	}
 	if os.IsNotExist(err) {
-		data = []byte("default_provider: \"\"\nproviders:\n")
+		data = []byte("default_provider: \"\"\nproviders: {}\n")
 	}
 	updated, err := UpsertHubRemoteBytes(data, name, remote)
 	if err != nil {
