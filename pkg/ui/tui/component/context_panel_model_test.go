@@ -188,3 +188,51 @@ func TestContextPanelKeyHandling(t *testing.T) {
 		t.Fatalf("key 'c' with CanCompact=false should be no-op, got %T", cmd())
 	}
 }
+
+func TestContextPanelSpeedTelemetryRowAndCaps(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	m := NewContextPanelModel(sampleContextUsage(200000, 160000, 84600))
+	m.SpeedStats = ContextSpeedStats{
+		LastTPS:          52.1,
+		AvgTPS:           46.8,
+		Generations:      3,
+		StreamingSeconds: 12.4,
+	}
+	m.SetSize(80, 12)
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Speed: 52.1 tok/s last · 46.8 tok/s avg (3 generations · 12.4s streaming)") {
+		t.Fatalf("context panel missing Speed telemetry row:\n%s", view)
+	}
+	if rows := strings.Split(view, "\n"); len(rows) > 12 {
+		t.Fatalf("context panel with SpeedStats exceeded MaxHeight 12: got %d rows", len(rows))
+	}
+
+	// Short terminal MaxHeight clamps cleanly without overflow.
+	for _, maxH := range []int{2, 4, 6, 8} {
+		m.SetSize(40, maxH)
+		v := m.View()
+		rows := strings.Split(v, "\n")
+		if len(rows) > maxH {
+			t.Fatalf("maxH=%d rendered %d rows", maxH, len(rows))
+		}
+		for i, r := range rows {
+			if w := ansi.StringWidth(r); w > 40 {
+				t.Fatalf("maxH=%d row %d width=%d > 40: %q", maxH, i, w, r)
+			}
+		}
+	}
+
+	// ASCII fallback emits zero ANSI sequences.
+	lipgloss.SetColorProfile(termenv.Ascii)
+	m.SetSize(80, 12)
+	asciiView := m.View()
+	if strings.Contains(asciiView, "\x1b[") {
+		t.Fatalf("ASCII speed telemetry leaked ANSI: %q", asciiView)
+	}
+	if !strings.Contains(asciiView, "Speed: 52.1 tok/s last") {
+		t.Fatalf("ASCII speed telemetry missing Speed line:\n%s", asciiView)
+	}
+}

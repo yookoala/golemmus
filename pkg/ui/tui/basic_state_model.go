@@ -944,6 +944,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.SessionBrowserVisible = false
 		m.BackgroundDrawerOpen = false
 		m.ContextPanel = component.NewContextPanelModel(msg.usage)
+		m.ContextPanel.SpeedStats = m.RateTracker.Summary()
 		m.ContextPanel.CanCompact = !m.Receiving && m.SessionRole != "viewer"
 		m.ContextPanelVisible = true
 		m.Focus = FocusContextPanel
@@ -1833,6 +1834,9 @@ func (m BasicStateModel) activeStatusBarView(width int) string {
 	} else {
 		parts = append(parts, activeStatusTextStyle.Render(status))
 	}
+	if liveTPS, ok := m.RateTracker.LiveTPS(m.now()); ok {
+		parts = append(parts, activeStatusRateStyle.Render(fmt.Sprintf("%.1f tok/s", liveTPS)))
+	}
 	if peek := flattenSingleLine(m.peekToken); m.TokenPeekVisible && peek != "" {
 		peekStyle := lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#FFFFFF")).
@@ -1873,6 +1877,13 @@ func (m BasicStateModel) footerBarView(width int) string {
 		executor = "local"
 	}
 	parts := []string{modelPart, executor}
+	if avgTPS, ok := m.RateTracker.AvgTPS(); ok {
+		if width < 80 {
+			parts = append(parts, fmt.Sprintf("%.1f t/s", avgTPS))
+		} else {
+			parts = append(parts, fmt.Sprintf("%.1f tok/s avg", avgTPS))
+		}
+	}
 
 	apiStatus := flattenSingleLine(m.APIStatusText)
 	status := flattenSingleLine(m.StatusText)
@@ -1923,6 +1934,8 @@ var (
 	activeStatusTextStyle = lipgloss.NewStyle().
 				Bold(true).
 				Foreground(lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#E2E8F0"})
+	activeStatusRateStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#5EEAD4"))
 	footerBarStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.AdaptiveColor{Light: "#475569", Dark: "#94A3B8"}).
 			Padding(0, 1)

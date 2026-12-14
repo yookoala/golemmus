@@ -188,6 +188,7 @@ func (m *BasicStateModel) handleRewindExecuted(msg rewindExecutedMsg) (BasicStat
 	m.Subagents = nil
 	m.ActiveTabID = ""
 	m.resetBackgroundNotices()
+	m.RateTracker.Reset()
 	m.Receiving = false
 	m.CancelRequested = false
 	m.TurnPhase = ""
@@ -237,6 +238,7 @@ func (m *BasicStateModel) handleViewerTranscriptResynced(msg viewerTranscriptRes
 	m.Subagents = nil
 	m.ActiveTabID = ""
 	m.resetBackgroundNotices()
+	m.RateTracker.Reset()
 	m.Receiving = false
 	m.CancelRequested = false
 	if m.tailPaging != nil {

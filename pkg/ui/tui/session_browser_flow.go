@@ -350,6 +350,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 		return *m, nil
 	}
 	m.resetBackgroundNotices()
+	m.RateTracker.Reset()
 	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(msg.Window))
 	if err != nil {
 		m.SessionError = "Conversation session switch failed"

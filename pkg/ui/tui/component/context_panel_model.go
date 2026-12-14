@@ -31,10 +31,20 @@ type ContextPanelCloseMsg struct{}
 // ContextPanelCompactMsg signals BasicStateModel to close the panel and submit /compact.
 type ContextPanelCompactMsg struct{}
 
+// ContextSpeedStats carries conversation generation speed telemetry displayed
+// inside the /context panel.
+type ContextSpeedStats struct {
+	LastTPS          float64
+	AvgTPS           float64
+	Generations      int
+	StreamingSeconds float64
+}
+
 // ContextPanelCompModel renders an inline adaptive-scale context window usage
 // visualization panel below InputBox.
 type ContextPanelCompModel struct {
 	Usage      agent.ContextUsageSnapshot
+	SpeedStats ContextSpeedStats
 	Width      int
 	MaxHeight  int
 	CanCompact bool
@@ -120,16 +130,21 @@ func (m ContextPanelCompModel) View() string {
 		budget = 14
 	}
 
+	headerLine := m.renderHeader(innerWidth, ascii)
+	footerLine := m.renderFooter(innerWidth, ascii)
+	compactionLine := m.renderCompaction(innerWidth, ascii)
+	speedLine := m.renderSpeed(innerWidth, ascii)
+
 	// Determine whether we can afford top+bottom 1-line padding.
-	verticalPad := budget >= 11
+	minPadBudget := 11
+	if speedLine != "" {
+		minPadBudget = 12
+	}
+	verticalPad := budget >= minPadBudget
 	contentBudget := budget
 	if verticalPad {
 		contentBudget -= 2
 	}
-
-	headerLine := m.renderHeader(innerWidth, ascii)
-	footerLine := m.renderFooter(innerWidth, ascii)
-	compactionLine := m.renderCompaction(innerWidth, ascii)
 
 	// Build adaptive grid rows based on remaining budget.
 	maxGridRows := 4
@@ -193,6 +208,10 @@ func (m ContextPanelCompModel) View() string {
 				content = append(content, compactBreakdown)
 				remaining--
 			}
+		}
+		if speedLine != "" && remaining >= 1 {
+			content = append(content, speedLine)
+			remaining--
 		}
 		content = append(content, footerLine)
 	}
@@ -634,6 +653,36 @@ func (m ContextPanelCompModel) renderCompaction(innerWidth int, ascii bool) stri
 		contextStyle(contextColorCompact, true).Render(glyph)+
 			contextStyle("#E2E8F0", false).Render(" Auto-compact at "+formatCompactTokenCount(u.TriggerTokens)+pctPart)+
 			contextStyle("#94A3B8", false).Render(tail),
+		innerWidth,
+		"",
+	)
+}
+
+func (m ContextPanelCompModel) renderSpeed(innerWidth int, ascii bool) string {
+	s := m.SpeedStats
+	if s.AvgTPS <= 0 && s.LastTPS <= 0 {
+		return ""
+	}
+	var rateParts []string
+	if s.LastTPS > 0 {
+		rateParts = append(rateParts, fmt.Sprintf("%.1f tok/s last", s.LastTPS))
+	}
+	if s.AvgTPS > 0 {
+		rateParts = append(rateParts, fmt.Sprintf("%.1f tok/s avg", s.AvgTPS))
+	}
+	var meta string
+	if s.Generations > 0 && s.StreamingSeconds > 0 {
+		genLabel := pluralizeCount(s.Generations, "generation", "generations")
+		meta = fmt.Sprintf(" (%s · %.1fs streaming)", genLabel, s.StreamingSeconds)
+	}
+	plain := "Speed: " + strings.Join(rateParts, " · ") + meta
+	if ascii {
+		return ansi.Truncate(plain, innerWidth, "")
+	}
+	return ansi.Truncate(
+		contextStyle(contextColorAssistant, true).Render("Speed: ")+
+			contextStyle("#E2E8F0", false).Render(strings.Join(rateParts, " · "))+
+			contextStyle("#94A3B8", false).Render(meta),
 		innerWidth,
 		"",
 	)

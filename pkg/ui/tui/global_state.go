@@ -88,6 +88,9 @@ type GlobalState struct {
 	// LatestToken is the most recent nonempty streaming chunk for view status displays.
 	LatestToken string
 
+	// RateTracker tracks active streaming token generation speed (tok/s) for the conversation.
+	RateTracker TokenRateTracker
+
 	// Conversation stores transcript data and event-assembly state across views.
 	Conversation *component.ConversationModel
 
@@ -393,6 +396,7 @@ type SubagentTabState struct {
 	TranscriptLoaded bool
 	Error            string
 	LatestToken  string
+	RateTracker  TokenRateTracker
 	Conversation *component.ConversationModel
 	TurnState
 }

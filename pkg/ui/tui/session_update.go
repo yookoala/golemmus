@@ -309,6 +309,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				tab.ModelID = subagent.ModelID
 				tab.Status = subagent.Status
 				tab.Background = subagent.Background
+				if !prevBackground && tab.Background && strings.HasPrefix(g.RateTracker.activeGenID, "sub:"+tab.ID+":") {
+					g.RateTracker.FinishGeneration(msg.event.OccurredAt)
+				}
 				if subagent.Setup != nil {
 					setupCopy := *subagent.Setup
 					if setupCopy.SessionID == "" {
@@ -352,8 +355,22 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			}
 			applyTurnPhaseProgress(&tab.TurnState, msg.event)
 			streamingToken := (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != ""
+			eventTime := msg.event.OccurredAt
+			if eventTime.IsZero() {
+				eventTime = time.Now()
+			}
+			isFgPrimary := g.isForegroundDescendantOf(tab, "")
 			if streamingToken {
 				tab.LatestToken = msg.event.Content
+				tab.RateTracker.RecordChunk(msg.event.GenerationID, msg.event.Content, eventTime)
+				if isFgPrimary {
+					g.RateTracker.RecordChunk("sub:"+tab.ID+":"+msg.event.GenerationID, msg.event.Content, eventTime)
+				}
+			} else if isTokenRateFinishEvent(msg.event) {
+				tab.RateTracker.FinishGeneration(eventTime)
+				if isFgPrimary {
+					g.RateTracker.FinishGeneration(eventTime)
+				}
 			}
 			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
 				tab.LastActivity = msg.event.OccurredAt
@@ -477,9 +494,16 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		activeEvent := g.ActiveTurnID == "" || msg.event.TurnID == "" || msg.event.TurnID == g.ActiveTurnID
 		if activeEvent {
 			applyTurnPhaseProgress(&g.TurnState, msg.event)
+			eventTime := msg.event.OccurredAt
+			if eventTime.IsZero() {
+				eventTime = time.Now()
+			}
 			if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
 				g.LatestToken = msg.event.Content
 				effect.TokenPeek = msg.event.Content
+				g.RateTracker.RecordChunk(msg.event.GenerationID, msg.event.Content, eventTime)
+			} else if isTokenRateFinishEvent(msg.event) {
+				g.RateTracker.FinishGeneration(eventTime)
 			}
 			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
 				g.LastActivity = msg.event.OccurredAt
