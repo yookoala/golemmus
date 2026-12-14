@@ -416,6 +416,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleRewindExecute(c, request)
 	case wire.MethodContextUsage:
 		result, response.Error = h.handleContextUsage(c, request)
+	case wire.MethodModelInfo:
+		result, response.Error = h.handleModelInfo(c, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
@@ -593,6 +595,31 @@ func (h *Hub) handleContextUsage(c *conn, request wire.Request) (any, string) {
 	}
 	return wire.ContextUsageResult{
 		Usage: runtime.Agent.ContextUsage(context.Background()),
+	}, ""
+}
+
+func (h *Hub) handleModelInfo(c *conn, request wire.Request) (any, string) {
+	var params wire.ModelInfoParams
+	if len(request.Params) > 0 {
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+		}
+	}
+	runtime, reason := h.executorTargetRuntime(c, params.SessionID)
+	if reason != "" {
+		return nil, fmt.Sprintf("%s: %s", request.Method, reason)
+	}
+	if runtime == nil || runtime.Agent == nil {
+		return wire.ModelInfoResult{
+			Details: agent.ModelDetails{
+				ProviderKey: params.ProviderKey,
+				ModelID:     params.ModelID,
+				Error:       "agent unavailable",
+			},
+		}, ""
+	}
+	return wire.ModelInfoResult{
+		Details: runtime.Agent.InspectModel(context.Background(), params.ProviderKey, params.ModelID),
 	}, ""
 }
 

@@ -415,6 +415,19 @@ func (a *Agent) ActiveModelState() ModelState {
 	return a.modelRegistry.ActiveModelState()
 }
 
+// InspectModel returns live or configured metadata for a specific provider/model
+// pair without exposing secrets. Safe to call concurrently.
+func (a *Agent) InspectModel(ctx context.Context, providerKey, modelID string) ModelDetails {
+	if a == nil || a.modelRegistry == nil {
+		return ModelDetails{
+			ProviderKey: providerKey,
+			ModelID:     modelID,
+			Error:       "model registry unavailable",
+		}
+	}
+	return a.modelRegistry.InspectModel(ctx, providerKey, modelID)
+}
+
 // ContextUsage returns a point-in-time estimate of the session's context window
 // usage. Safe to call concurrently while a turn is running.
 func (a *Agent) ContextUsage(ctx context.Context) ContextUsageSnapshot {

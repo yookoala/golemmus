@@ -362,6 +362,35 @@ func (c *SimAgentClient) ContextUsage(_ context.Context) (agent.ContextUsageSnap
 	}, nil
 }
 
+func (c *SimAgentClient) ModelInfo(_ context.Context, providerKey, modelID string) (agent.ModelDetails, error) {
+	c.mu.Lock()
+	providerName := c.config.ProviderName
+	if providerName == "" {
+		providerName = providerKey
+	}
+	if modelID == "" {
+		modelID = c.config.ModelName
+	}
+	c.mu.Unlock()
+	if providerKey == "" {
+		providerKey = "sim"
+	}
+	if providerName == "" {
+		providerName = "sim"
+	}
+	return agent.ModelDetails{
+		ProviderKey:  providerKey,
+		ProviderName: providerName,
+		ProviderType: "sim",
+		ModelID:      modelID,
+		ContextSize:  200000,
+		Attributes: map[string]any{
+			"status":      "loaded",
+			"total_slots": 4,
+		},
+	}, nil
+}
+
 func (c *SimAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	c.mu.Lock()
 	if c.events != nil {

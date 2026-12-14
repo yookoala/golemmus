@@ -426,6 +426,14 @@ func (c *RemoteAgentClient) ContextUsage(_ context.Context) (agent.ContextUsageS
 	return result.Usage, nil
 }
 
+func (c *RemoteAgentClient) ModelInfo(_ context.Context, providerKey, modelID string) (agent.ModelDetails, error) {
+	var result wire.ModelInfoResult
+	if err := c.call(wire.MethodModelInfo, wire.ModelInfoParams{ProviderKey: providerKey, ModelID: modelID}, &result); err != nil {
+		return agent.ModelDetails{}, err
+	}
+	return result.Details, nil
+}
+
 // SessionState reports the latest session_state notification the hub sent for
 // one conversation session, if any.
 func (c *RemoteAgentClient) SessionState(sessionID string) (wire.SessionStateParams, bool) {

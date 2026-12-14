@@ -66,6 +66,7 @@ const (
 	MethodRewindPreview           = "rewind_preview"
 	MethodRewindExecute           = "rewind_execute"
 	MethodContextUsage            = "context_usage"
+	MethodModelInfo               = "model_info"
 )
 
 // Notification method names (hub → client, no request id).
@@ -978,4 +979,16 @@ type ContextUsageParams struct {
 // ContextUsageResult carries the estimated context window usage snapshot.
 type ContextUsageResult struct {
 	Usage agent.ContextUsageSnapshot `json:"usage"`
+}
+
+// ModelInfoParams requests metadata for a specific provider/model pair.
+type ModelInfoParams struct {
+	SessionID   string `json:"session_id,omitempty"`
+	ProviderKey string `json:"provider_key,omitempty"`
+	ModelID     string `json:"model_id"`
+}
+
+// ModelInfoResult carries the inspected model metadata.
+type ModelInfoResult struct {
+	Details agent.ModelDetails `json:"details"`
 }

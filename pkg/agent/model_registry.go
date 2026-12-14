@@ -218,6 +218,103 @@ func (r *modelRegistry) ResolveContextAndTrigger(ctx context.Context, logger *sl
 	return contextSize, policy.TriggerTokens(contextSize)
 }
 
+// ModelDetails carries live or configured metadata for a specific provider/model
+// pair without exposing provider secrets (APIKey, etc.).
+type ModelDetails struct {
+	ProviderKey  string         `json:"provider_key"`
+	ProviderName string         `json:"provider_name,omitempty"`
+	ProviderType string         `json:"provider_type,omitempty"`
+	ModelID      string         `json:"model_id"`
+	ContextSize  int            `json:"context_size,omitempty"`
+	Attributes   map[string]any `json:"attributes,omitempty"`
+	Error        string         `json:"error,omitempty"`
+}
+
+// InspectModel fetches metadata for a specific providerKey/modelID pair with a
+// bounded timeout (3s or ctx.Done()). Never exposes APIKey or secrets.
+func (r *modelRegistry) InspectModel(ctx context.Context, providerKey, modelID string) ModelDetails {
+	details := ModelDetails{
+		ProviderKey: providerKey,
+		ModelID:     modelID,
+	}
+	r.ioLock.RLock()
+	appConfig := r.appConfig
+	activeKey := r.activeProviderKey
+	var activeCfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		activeCfg = &copyCfg
+	}
+	r.ioLock.RUnlock()
+
+	if providerKey == "" {
+		providerKey = activeKey
+		details.ProviderKey = providerKey
+	}
+	var providerCfg *provider.ProviderConfig
+	if appConfig != nil && appConfig.Providers != nil {
+		if cfg, ok := appConfig.Providers[providerKey]; ok {
+			copyCfg := cfg
+			providerCfg = &copyCfg
+		}
+	}
+	if providerCfg == nil && activeCfg != nil && (providerKey == "" || providerKey == activeKey) {
+		providerCfg = activeCfg
+	}
+	if providerCfg == nil {
+		details.Error = fmt.Sprintf("provider %q not found", providerKey)
+		return details
+	}
+	details.ProviderName = providerCfg.Name
+	if details.ProviderName == "" {
+		details.ProviderName = providerKey
+	}
+	details.ProviderType = providerCfg.Type
+
+	providerType, ok := provider.Index.Get(providerCfg.Type)
+	if !ok {
+		details.Error = fmt.Sprintf("unsupported provider type %q", providerCfg.Type)
+		return details
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	type inspectRes struct {
+		info *provider.ProviderModelInfo
+		err  error
+	}
+	done := make(chan inspectRes, 1)
+	go func() {
+		info, err := providerType.GetModelInfo(providerCfg, modelID)
+		done <- inspectRes{info: info, err: err}
+	}()
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			details.Error = res.err.Error()
+			return details
+		}
+		if res.info != nil {
+			details.ContextSize = res.info.ContextSize
+			if len(res.info.Attributes) > 0 {
+				attrs := make(map[string]any, len(res.info.Attributes))
+				for k, v := range res.info.Attributes {
+					attrs[k] = v
+				}
+				details.Attributes = attrs
+			}
+		}
+	case <-lookupCtx.Done():
+		details.Error = fmt.Sprintf("model info lookup timed out: %v", lookupCtx.Err())
+	}
+	return details
+}
+
 func (r *modelRegistry) FlushContextSizeCache() {
 	r.contextSizeMu.Lock()
 	r.contextSizeCache = make(map[string]cachedContextSize)

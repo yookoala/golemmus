@@ -58,6 +58,8 @@ type SelectionOption struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
+	ProviderKey string `json:"provider_key,omitempty"`
+	ModelID     string `json:"model_id,omitempty"`
 	Selected    bool   `json:"selected,omitempty"`
 	Disabled    bool   `json:"disabled,omitempty"`
 }

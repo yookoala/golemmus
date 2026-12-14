@@ -267,6 +267,8 @@ func (mc *modelCommand) discoverModelsForCommand(request *Request) {
 			ID:          optionID,
 			Label:       model.ID,
 			Description: modelProviderDisplayName(model),
+			ProviderKey: model.ProviderKey,
+			ModelID:     model.ID,
 			Selected:    model.IsActive,
 		})
 	}
