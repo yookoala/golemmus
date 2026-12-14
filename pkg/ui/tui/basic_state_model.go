@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -39,6 +40,7 @@ type BasicStateModel struct {
 	ExecutorsPopup            component.ExecutorsPopupModel
 	SessionBrowser            component.SessionBrowserModel
 	RewindPicker              component.RewindPickerModel
+	ContextPanel              component.ContextPanelCompModel
 	StatusText                string
 	APIStatusText             string
 	statusActive              bool
@@ -55,6 +57,7 @@ type BasicStateModel struct {
 	ExecutorsPopupVisible     bool
 	SessionBrowserVisible     bool
 	RewindPickerVisible       bool
+	ContextPanelVisible       bool
 	executorFlow              *executorFlowState
 	sessionSandbox            *wire.SandboxSessionStateInfo
 	CommandsLoaded            bool
@@ -76,6 +79,7 @@ const tuiSessionsCommand = agent.CommandName("sessions")
 const tuiRewindCommand = agent.CommandName("rewind")
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
 const tuiRenameCommand = agent.CommandName("rename")
+const tuiContextCommand = agent.CommandName("context")
 
 type BasicStateFocus int
 
@@ -88,7 +92,17 @@ const (
 	FocusSessionBrowser
 	FocusRewindPicker
 	FocusBackgroundDrawer
+	FocusContextPanel
 )
+
+type contextUsageClient interface {
+	ContextUsage(ctx context.Context) (agent.ContextUsageSnapshot, error)
+}
+
+type contextUsageLoadedMsg struct {
+	usage agent.ContextUsageSnapshot
+	err   error
+}
 
 var (
 	defaultEnterKeyModeMu sync.RWMutex
@@ -314,6 +328,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	m.SettingsPaletteVisible = false
 	m.BackgroundDrawerOpen = false
 	m.SessionBrowserVisible = false
+	m.ContextPanelVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
 	m.executorFlow = nil
@@ -359,6 +374,7 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.Selection = nil
 	m.SessionBrowserVisible = false
 	m.BackgroundDrawerOpen = false
+	m.ContextPanelVisible = false
 	m.SettingsPaletteVisible = true
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
@@ -368,6 +384,35 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 		return *m, loadTUISettings(data)
 	}
 	return *m, nil
+}
+
+func (m *BasicStateModel) closeContextPanel() (BasicStateModel, tea.Cmd) {
+	m.ContextPanelVisible = false
+	m.Focus = FocusInputBox
+	m.resize(m.ViewWidth, m.ViewHeight)
+	return *m, m.InputBox.Focus()
+}
+
+func (m *BasicStateModel) openContextPanel() (BasicStateModel, tea.Cmd) {
+	if client, ok := m.Agent.(contextUsageClient); ok {
+		return *m, func() tea.Msg {
+			usage, err := client.ContextUsage(context.Background())
+			return contextUsageLoadedMsg{usage: usage, err: err}
+		}
+	}
+	if direct, ok := m.Agent.(interface {
+		ContextUsage(context.Context) agent.ContextUsageSnapshot
+	}); ok {
+		return *m, func() tea.Msg {
+			return contextUsageLoadedMsg{usage: direct.ContextUsage(context.Background())}
+		}
+	}
+	usage := agent.ContextUsageSnapshot{
+		ProviderName: m.ProviderName,
+		ModelID:      m.ModelID,
+		Estimated:    true,
+	}
+	return *m, func() tea.Msg { return contextUsageLoadedMsg{usage: usage} }
 }
 
 // restoreCtrlPPaletteDraft ends the Ctrl+P palette session and returns the saved draft.
@@ -565,6 +610,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !m.CommandsLoaded {
 		m.CommandsLoaded = true
 		m.syncAgentCommands()
+	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok &&
+		strings.TrimSpace(submit.Value) == "/"+string(tuiContextCommand) {
+		m.InputBox.SetValue("")
+		m.PromptDraft = ""
+		m.resetPromptHistoryNavigation()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
+		updated, cmd := m.openContextPanel()
+		return updated, cmd
 	}
 	if submit, ok := msg.(component.InputSubmitMsg); ok &&
 		strings.TrimSpace(submit.Value) == "/"+string(tuiSettingsCommand) {
@@ -878,6 +933,32 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.toggleSetting(msg.Key)
 	case component.SettingsPaletteCloseMsg:
 		return m.closeSettingsPalette()
+	case contextUsageLoadedMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		m.ModelSelectorVisible = false
+		m.Selection = nil
+		m.SettingsPaletteVisible = false
+		m.SessionBrowserVisible = false
+		m.BackgroundDrawerOpen = false
+		m.ContextPanel = component.NewContextPanelModel(msg.usage)
+		m.ContextPanel.CanCompact = !m.Receiving && m.SessionRole != "viewer"
+		m.ContextPanelVisible = true
+		m.Focus = FocusContextPanel
+		m.InputBox.Blur()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return m, nil
+	case component.ContextPanelCloseMsg:
+		return m.closeContextPanel()
+	case component.ContextPanelCompactMsg:
+		updated, focusCmd := m.closeContextPanel()
+		if updated.Receiving || updated.SessionRole == "viewer" {
+			return updated, focusCmd
+		}
+		nextModel, compactCmd := updated.Update(component.InputSubmitMsg{Value: "/" + string(agent.CommandCompact)})
+		return nextModel, tea.Batch(focusCmd, compactCmd)
 	case tea.KeyMsg:
 		if msg.String() != "ctrl+c" && msg.String() != "ctrl+d" {
 			m.clearQuitConfirm()
@@ -886,7 +967,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
 			}
-			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible {
+			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible || m.ContextPanelVisible {
 				return m, nil
 			}
 			m.BackgroundDrawerOpen = false
@@ -942,7 +1023,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.Focus == FocusInputBox &&
 				!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
 				!m.ExecutorsPopupVisible && !m.SessionBrowserVisible &&
-				!m.RewindPickerVisible && !m.BackgroundDrawerOpen &&
+				!m.RewindPickerVisible && !m.BackgroundDrawerOpen && !m.ContextPanelVisible &&
 				m.InputBox.Value() != "" {
 				m.clearQuitConfirm()
 				m.resetPromptHistoryNavigation()
@@ -990,7 +1071,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m.handleBackgroundDrawerKey(msg)
 		}
-		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible && m.hasAnyBackgroundEntries() {
+		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible && !m.ContextPanelVisible && m.hasAnyBackgroundEntries() {
 			m.openBackgroundDrawer()
 			return m, nil
 		}
@@ -1013,6 +1094,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			m.SettingsPalette, cmd = m.SettingsPalette.Update(msg)
+			return m, cmd
+		}
+		if m.ContextPanelVisible {
+			var cmd tea.Cmd
+			m.ContextPanel, cmd = m.ContextPanel.Update(msg)
 			return m, cmd
 		}
 		if m.ExecutorsPopupVisible {
@@ -1592,6 +1678,19 @@ func (m BasicStateModel) inlineSessionBrowserHeight(viewHeight int) int {
 	return min(desired, maxH)
 }
 
+func (m BasicStateModel) inlineContextPanelHeight(viewHeight int) int {
+	if !m.ContextPanelVisible {
+		return 0
+	}
+	maxH := m.inlinePickerMaxHeight(viewHeight)
+	if maxH <= 0 {
+		return 0
+	}
+	panel := m.ContextPanel
+	panel.SetSize(max(1, m.ViewWidth), maxH)
+	return min(panel.Height(), maxH)
+}
+
 func (m *BasicStateModel) resize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
@@ -1604,11 +1703,12 @@ func (m *BasicStateModel) resize(width, height int) {
 	}
 	m.SettingsPalette.Width = min(52, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, max(1, maxPickerH))
+	m.ContextPanel.SetSize(max(1, width), max(1, maxPickerH))
 
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height)
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineContextPanelHeight(height)
 	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
@@ -1658,6 +1758,7 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiRewindCommand, Description: "Rewind conversation history to an earlier prompt"},
 		agent.CommandInfo{Name: tuiFastForwardCommand, Description: "Fast-forward conversation history after a rewind"},
 		agent.CommandInfo{Name: tuiRenameCommand, Description: "Rename the current conversation session"},
+		agent.CommandInfo{Name: tuiContextCommand, Description: "Visualize current context window usage"},
 	)
 	m.InputBox.SetCommands(commands)
 }
@@ -1859,7 +1960,8 @@ func (m BasicStateModel) View() string {
 	modelSelectorHeight := m.inlineModelSelectorHeight(height)
 	settingsHeight := m.inlineSettingsPaletteHeight(height)
 	sessionBrowserHeight := m.inlineSessionBrowserHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight)
+	contextPanelHeight := m.inlineContextPanelHeight(height)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-contextPanelHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -1888,6 +1990,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.SettingsPaletteVisible && settingsHeight > 0 {
 		parts = append(parts, m.SettingsPalette.View())
+	}
+	if m.ContextPanelVisible && contextPanelHeight > 0 {
+		parts = append(parts, m.ContextPanel.View())
 	}
 	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
 		parts = append(parts, m.backgroundDrawerView(width))
