@@ -1,6 +1,8 @@
 package component
 
 import (
+	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -14,9 +16,7 @@ import (
 const (
 	modelSelectorDefaultWidth        = 64
 	modelSelectorDefaultHeight       = 16
-	modelSelectorMaxWidth            = 72
 	modelSelectorMaxHeight           = 18
-	modelSelectorDiagnosticMaxWidth  = 88
 	modelSelectorDiagnosticMaxHeight = 22
 	modelSelectorHorizontalPadding   = 2
 	modelSelectorSearchBg            = "#2A2E38"
@@ -32,6 +32,12 @@ type ModelSelectorDeleteMsg struct {
 	OptionID string
 }
 
+type ModelSelectorInspectMsg struct {
+	OptionID    string
+	ProviderKey string
+	ModelID     string
+}
+
 type ModelSelectorModel struct {
 	Options        []agent.SelectionOption
 	Width          int
@@ -41,11 +47,17 @@ type ModelSelectorModel struct {
 	Title          string
 	Description    string
 	Cancellable    bool
+	InspectEnabled bool
 
-	searchInput textinput.Model
-	filtered    []int
-	selected    int
-	first       int
+	searchInput    textinput.Model
+	filtered       []int
+	selected       int
+	first          int
+	inspecting     bool
+	inspectLoading bool
+	inspectOption  agent.SelectionOption
+	inspectDetails *agent.ModelDetails
+	inspectScroll  int
 }
 
 func newModelSelectorSearchInput() textinput.Model {
@@ -106,6 +118,28 @@ func (m ModelSelectorModel) searchEnabled() bool {
 	return m.Description == "" && m.LoadingMessage == ""
 }
 
+func (m ModelSelectorModel) searchVisible() bool {
+	return m.searchEnabled() && m.searchInput.Value() != ""
+}
+
+// IsInspecting reports whether the selector is currently displaying the model
+// information detail page.
+func (m ModelSelectorModel) IsInspecting() bool {
+	return m.inspecting
+}
+
+// SetInspectDetails populates the detail page when the response matches the
+// currently inspected option.
+func (m *ModelSelectorModel) SetInspectDetails(optionID string, details agent.ModelDetails) {
+	if !m.inspecting || m.inspectOption.ID != optionID {
+		return
+	}
+	copyDetails := details
+	m.inspectDetails = &copyDetails
+	m.inspectLoading = false
+	m.inspectScroll = 0
+}
+
 func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
 	if !m.Focused {
 		return m, nil
@@ -113,6 +147,38 @@ func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
 	keyMsg, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return m, nil
+	}
+
+	if m.inspecting {
+		switch keyMsg.String() {
+		case "left", "esc":
+			m.inspecting = false
+			m.inspectLoading = false
+			m.inspectDetails = nil
+			m.inspectScroll = 0
+			m.keepSelectionVisible()
+			return m, nil
+		case "up":
+			m.scrollInspect(-1)
+			return m, nil
+		case "down":
+			m.scrollInspect(1)
+			return m, nil
+		case "pgup":
+			m.scrollInspect(-max(1, m.visibleInspectRows()))
+			return m, nil
+		case "pgdown":
+			m.scrollInspect(max(1, m.visibleInspectRows()))
+			return m, nil
+		case "enter":
+			if !m.inspectOption.Disabled && m.inspectOption.ID != "" {
+				optionID := m.inspectOption.ID
+				return m, func() tea.Msg { return ModelSelectorSelectedMsg{OptionID: optionID} }
+			}
+			return m, nil
+		default:
+			return m, nil
+		}
 	}
 
 	switch keyMsg.String() {
@@ -128,6 +194,29 @@ func (m ModelSelectorModel) Update(msg tea.Msg) (ModelSelectorModel, tea.Cmd) {
 	case "pgdown":
 		m.movePage(1)
 		return m, nil
+	case "right":
+		atEnd := !m.searchEnabled() || m.searchInput.Position() >= len([]rune(m.searchInput.Value()))
+		if m.InspectEnabled && atEnd && m.selected >= 0 && m.selected < len(m.filtered) {
+			entry := m.Options[m.filtered[m.selected]]
+			if !entry.Disabled {
+				m.inspecting = true
+				m.inspectLoading = true
+				m.inspectOption = entry
+				m.inspectDetails = nil
+				m.inspectScroll = 0
+				modelID := entry.ModelID
+				if modelID == "" {
+					modelID = entry.Label
+				}
+				return m, func() tea.Msg {
+					return ModelSelectorInspectMsg{
+						OptionID:    entry.ID,
+						ProviderKey: entry.ProviderKey,
+						ModelID:     modelID,
+					}
+				}
+			}
+		}
 	case "enter":
 		if m.selected < 0 || m.selected >= len(m.filtered) {
 			return m, nil
@@ -170,12 +259,12 @@ func (m *ModelSelectorModel) Blur() {
 
 func (m *ModelSelectorModel) SetSize(width, height int) {
 	if m.Description != "" {
-		m.Width = min(max(1, width-2), modelSelectorDiagnosticMaxWidth)
+		m.Width = max(1, width)
 		m.Height = min(max(1, height-2), modelSelectorDiagnosticMaxHeight)
 		m.keepSelectionVisible()
 		return
 	}
-	m.Width = min(max(1, width), modelSelectorMaxWidth)
+	m.Width = max(1, width)
 	m.Height = min(max(1, height), modelSelectorMaxHeight)
 	m.keepSelectionVisible()
 }
@@ -274,7 +363,7 @@ func (m ModelSelectorModel) computeLayout() modelSelectorLayout {
 		layout.hasTitle = true
 		remaining--
 	}
-	if m.searchEnabled() && remaining >= 2 {
+	if !m.inspecting && m.searchVisible() && remaining >= 2 {
 		layout.hasSearch = true
 		remaining--
 	}
@@ -326,14 +415,15 @@ func (m ModelSelectorModel) View() string {
 	if layout.width <= 0 || layout.height <= 0 {
 		return ""
 	}
+	if m.inspecting {
+		return m.renderInspectView(layout)
+	}
 
-	surfaceBg := lipgloss.Color("#1C1E24")
-	surfaceStyle := lipgloss.NewStyle().Background(surfaceBg)
 	pad := ""
 	if layout.hasHorizPad {
-		pad = surfaceStyle.Render(strings.Repeat(" ", modelSelectorHorizontalPadding))
+		pad = strings.Repeat(" ", modelSelectorHorizontalPadding)
 	}
-	blankRow := surfaceStyle.Render(strings.Repeat(" ", layout.width))
+	blankRow := strings.Repeat(" ", layout.width)
 	wrapRow := func(inner string) string {
 		if pad != "" {
 			return pad + inner + pad
@@ -352,7 +442,6 @@ func (m ModelSelectorModel) View() string {
 			title = "Select an option"
 		}
 		titleStyle := lipgloss.NewStyle().
-			Background(surfaceBg).
 			Foreground(lipgloss.Color("#94A3B8")).
 			Bold(true)
 		lines = append(lines, wrapRow(renderPaddedText(title, layout.innerWidth, titleStyle)))
@@ -370,7 +459,6 @@ func (m ModelSelectorModel) View() string {
 
 	if len(layout.descLines) > 0 {
 		descStyle := lipgloss.NewStyle().
-			Background(surfaceBg).
 			Foreground(lipgloss.Color("#E2E8F0"))
 		for _, descLine := range layout.descLines {
 			lines = append(lines, wrapRow(renderPaddedText(descLine, layout.innerWidth, descStyle)))
@@ -380,14 +468,12 @@ func (m ModelSelectorModel) View() string {
 	if layout.optionRows > 0 {
 		if m.LoadingMessage != "" {
 			loadingStyle := lipgloss.NewStyle().
-				Background(surfaceBg).
 				Foreground(lipgloss.Color("#94A3B8"))
 			lines = append(lines, wrapRow(renderPaddedText(m.LoadingMessage, layout.innerWidth, loadingStyle)))
 		} else {
 			slotRows := min(layout.optionRows, max(1, len(m.Options)))
 			if len(m.filtered) == 0 {
 				emptyStyle := lipgloss.NewStyle().
-					Background(surfaceBg).
 					Foreground(lipgloss.Color("#94A3B8"))
 				lines = append(lines, wrapRow(renderPaddedText("No matching options", layout.innerWidth, emptyStyle)))
 				for i := 1; i < slotRows; i++ {
@@ -423,11 +509,14 @@ func (m ModelSelectorModel) View() string {
 
 	if layout.hasFooter {
 		footer := "↑/↓ move · enter select"
-		if m.Cancellable {
+		if m.InspectEnabled && m.Cancellable {
+			footer = "↑/↓ move · → info · enter select · esc close"
+		} else if m.InspectEnabled {
+			footer = "↑/↓ move · → info · enter select"
+		} else if m.Cancellable {
 			footer = "↑/↓ move · enter select · esc close"
 		}
 		footerStyle := lipgloss.NewStyle().
-			Background(surfaceBg).
 			Foreground(lipgloss.Color("#94A3B8"))
 		lines = append(lines, wrapRow(renderPaddedText(footer, layout.innerWidth, footerStyle)))
 	}
@@ -440,6 +529,196 @@ func (m ModelSelectorModel) View() string {
 		lines = lines[:layout.height]
 	}
 	return strings.Join(lines, "\n")
+}
+
+func (m ModelSelectorModel) visibleInspectRows() int {
+	return max(1, m.computeLayout().optionRows)
+}
+
+func (m *ModelSelectorModel) scrollInspect(delta int) {
+	layout := m.computeLayout()
+	body := m.inspectBodyLines(layout.innerWidth)
+	visible := max(1, layout.optionRows)
+	maxScroll := max(0, len(body)-visible)
+	m.inspectScroll += delta
+	if m.inspectScroll < 0 {
+		m.inspectScroll = 0
+	}
+	if m.inspectScroll > maxScroll {
+		m.inspectScroll = maxScroll
+	}
+}
+
+func (m ModelSelectorModel) renderInspectView(layout modelSelectorLayout) string {
+	pad := ""
+	if layout.hasHorizPad {
+		pad = strings.Repeat(" ", modelSelectorHorizontalPadding)
+	}
+	blankRow := strings.Repeat(" ", layout.width)
+	wrapRow := func(inner string) string {
+		if pad != "" {
+			return pad + inner + pad
+		}
+		return inner
+	}
+
+	lines := make([]string, 0, layout.height)
+	if layout.hasVertPad {
+		lines = append(lines, blankRow)
+	}
+
+	if layout.hasTitle {
+		modelID := m.inspectOption.ModelID
+		if modelID == "" {
+			modelID = m.inspectOption.Label
+		}
+		title := "Model info · " + modelID
+		if m.inspectOption.Selected {
+			title += " *"
+		}
+		titleStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#94A3B8")).
+			Bold(true)
+		lines = append(lines, wrapRow(renderPaddedText(title, layout.innerWidth, titleStyle)))
+	}
+
+	if layout.optionRows > 0 {
+		body := m.inspectBodyLines(layout.innerWidth)
+		scroll := m.inspectScroll
+		maxScroll := max(0, len(body)-layout.optionRows)
+		if scroll > maxScroll {
+			scroll = maxScroll
+		}
+		if scroll < 0 {
+			scroll = 0
+		}
+		end := min(len(body), scroll+layout.optionRows)
+		for i := scroll; i < end; i++ {
+			lines = append(lines, wrapRow(body[i]))
+		}
+		for i := end - scroll; i < layout.optionRows; i++ {
+			lines = append(lines, blankRow)
+		}
+	}
+
+	if layout.hasFooter {
+		footer := "←/esc back · ↑/↓ scroll · enter select"
+		footerStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#94A3B8"))
+		lines = append(lines, wrapRow(renderPaddedText(footer, layout.innerWidth, footerStyle)))
+	}
+
+	if layout.hasVertPad {
+		lines = append(lines, blankRow)
+	}
+
+	if len(lines) > layout.height {
+		lines = lines[:layout.height]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m ModelSelectorModel) inspectBodyLines(innerWidth int) []string {
+	if innerWidth <= 0 {
+		return nil
+	}
+	if m.inspectLoading || m.inspectDetails == nil {
+		loadingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8"))
+		return []string{renderPaddedText("Loading model information...", innerWidth, loadingStyle)}
+	}
+	d := *m.inspectDetails
+	keyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8")).Bold(true)
+	valStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0"))
+	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B"))
+
+	formatKV := func(key, value string, vStyle lipgloss.Style) string {
+		prefix := key + ": "
+		prefixW := ansi.StringWidth(prefix)
+		if prefixW >= innerWidth {
+			return renderPaddedText(prefix, innerWidth, keyStyle)
+		}
+		valW := innerWidth - prefixW
+		truncVal := ansi.Truncate(value, valW, "…")
+		pad := max(0, valW-ansi.StringWidth(truncVal))
+		return keyStyle.Render(prefix) + vStyle.Render(truncVal+strings.Repeat(" ", pad))
+	}
+
+	modelID := d.ModelID
+	if modelID == "" {
+		modelID = m.inspectOption.Label
+	}
+	providerText := d.ProviderName
+	if providerText == "" {
+		providerText = d.ProviderKey
+	}
+	if d.ProviderType != "" {
+		if providerText != "" {
+			providerText = fmt.Sprintf("%s (%s)", providerText, d.ProviderType)
+		} else {
+			providerText = d.ProviderType
+		}
+	}
+	contextText := "Unknown"
+	if d.ContextSize > 0 {
+		contextText = fmt.Sprintf("%s tokens (%s)", formatIntWithCommas(d.ContextSize), formatCompactTokenCount(d.ContextSize))
+	}
+
+	rows := []string{
+		formatKV("Model", modelID, valStyle),
+		formatKV("Provider", providerText, valStyle),
+		formatKV("Context", contextText, valStyle),
+	}
+	if d.Error != "" {
+		rows = append(rows, formatKV("Error", d.Error, warnStyle))
+	}
+	if len(d.Attributes) > 0 {
+		keys := make([]string, 0, len(d.Attributes))
+		for k := range d.Attributes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			rows = append(rows, formatKV(k, formatModelAttrValue(d.Attributes[k]), valStyle))
+		}
+	}
+	return rows
+}
+
+func formatIntWithCommas(n int) string {
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	var b strings.Builder
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func formatModelAttrValue(v any) string {
+	switch val := v.(type) {
+	case []string:
+		return strings.Join(val, " ")
+	case []any:
+		parts := make([]string, 0, len(val))
+		for _, item := range val {
+			parts = append(parts, fmt.Sprint(item))
+		}
+		return strings.Join(parts, " ")
+	default:
+		return fmt.Sprint(val)
+	}
 }
 
 func (m ModelSelectorModel) renderSearchRow(innerWidth int) string {
@@ -505,7 +784,6 @@ func renderModelSelectorOptionRow(entry agent.SelectionOption, labelCol, descCol
 	if innerWidth <= 0 {
 		return ""
 	}
-	bg := lipgloss.Color("#1C1E24")
 	labelFg := lipgloss.Color("#E2E8F0")
 	descFg := lipgloss.Color("#94A3B8")
 	matchFg := lipgloss.Color("#5EEAD4")
@@ -513,16 +791,16 @@ func renderModelSelectorOptionRow(entry agent.SelectionOption, labelCol, descCol
 		labelFg = lipgloss.Color("#64748B")
 		descFg = lipgloss.Color("#64748B")
 	}
-	if highlighted {
-		bg = lipgloss.Color("#E2E8F0")
-		labelFg = lipgloss.Color("#0F172A")
-		descFg = lipgloss.Color("#475569")
-		matchFg = lipgloss.Color("#0F766E")
-	}
 
-	labelStyle := lipgloss.NewStyle().Background(bg).Foreground(labelFg).Bold(highlighted)
-	descStyle := lipgloss.NewStyle().Background(bg).Foreground(descFg)
-	matchStyle := lipgloss.NewStyle().Background(bg).Foreground(matchFg).Bold(true)
+	labelStyle := lipgloss.NewStyle().Foreground(labelFg).Bold(highlighted)
+	descStyle := lipgloss.NewStyle().Foreground(descFg)
+	matchStyle := lipgloss.NewStyle().Foreground(matchFg).Bold(true)
+	if highlighted {
+		bg := lipgloss.Color("#E2E8F0")
+		labelStyle = lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color("#0F172A")).Bold(true)
+		descStyle = lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color("#475569"))
+		matchStyle = lipgloss.NewStyle().Background(bg).Foreground(lipgloss.Color("#0F766E")).Bold(true)
+	}
 
 	renderLabelColumn := func(maxTextWidth, colWidth int) string {
 		fullLabel := optionDisplayLabel(entry)

@@ -69,6 +69,7 @@ type BasicStateModel struct {
 	quitConfirmShortcut       string
 	quitConfirmUntil          time.Time
 	nowFunc                   func() time.Time
+	modelInspectSeq           uint64
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -102,6 +103,16 @@ type contextUsageClient interface {
 type contextUsageLoadedMsg struct {
 	usage agent.ContextUsageSnapshot
 	err   error
+}
+
+type modelInfoClient interface {
+	ModelInfo(ctx context.Context, providerKey, modelID string) (agent.ModelDetails, error)
+}
+
+type modelInfoLoadedMsg struct {
+	seq      uint64
+	optionID string
+	details  agent.ModelDetails
 }
 
 var (
@@ -352,10 +363,12 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	}
 	m.Selection = selection
 	m.InputBox.Blur()
+	m.modelInspectSeq++
 	m.ModelSelector = component.NewModelSelectorModel(options)
 	m.ModelSelector.Title = selection.Title
 	m.ModelSelector.Description = selection.Description
 	m.ModelSelector.Cancellable = selection.Cancellable
+	m.ModelSelector.InspectEnabled = selection.Name == agent.CommandModel
 	m.ModelSelectorVisible = true
 	m.Focus = FocusModelSelector
 	m.resize(m.ViewWidth, m.ViewHeight)
@@ -923,12 +936,59 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
+		m.modelInspectSeq++
 		return m.submitSelection(&agent.CommandUIResult{OptionID: msg.OptionID})
 	case component.ModelSelectorCanceledMsg:
 		if !m.ModelSelectorVisible || m.Selection == nil {
 			return m, nil
 		}
+		m.modelInspectSeq++
 		return m.submitSelection(&agent.CommandUIResult{Cancelled: true})
+	case component.ModelSelectorInspectMsg:
+		if !m.ModelSelectorVisible {
+			return m, nil
+		}
+		m.modelInspectSeq++
+		seq := m.modelInspectSeq
+		optionID := msg.OptionID
+		providerKey := msg.ProviderKey
+		modelID := msg.ModelID
+		if client, ok := m.Agent.(modelInfoClient); ok {
+			return m, func() tea.Msg {
+				details, err := client.ModelInfo(context.Background(), providerKey, modelID)
+				if err != nil && details.Error == "" {
+					details.ProviderKey = providerKey
+					details.ModelID = modelID
+					details.Error = err.Error()
+				}
+				return modelInfoLoadedMsg{seq: seq, optionID: optionID, details: details}
+			}
+		}
+		if direct, ok := m.Agent.(interface {
+			InspectModel(context.Context, string, string) agent.ModelDetails
+		}); ok {
+			return m, func() tea.Msg {
+				details := direct.InspectModel(context.Background(), providerKey, modelID)
+				return modelInfoLoadedMsg{seq: seq, optionID: optionID, details: details}
+			}
+		}
+		return m, func() tea.Msg {
+			return modelInfoLoadedMsg{
+				seq:      seq,
+				optionID: optionID,
+				details: agent.ModelDetails{
+					ProviderKey: providerKey,
+					ModelID:     modelID,
+					Error:       "model inspection unavailable",
+				},
+			}
+		}
+	case modelInfoLoadedMsg:
+		if !m.ModelSelectorVisible || msg.seq != m.modelInspectSeq {
+			return m, nil
+		}
+		m.ModelSelector.SetInspectDetails(msg.optionID, msg.details)
+		return m, nil
 	case component.SettingsPaletteToggleMsg:
 		return m.toggleSetting(msg.Key)
 	case component.SettingsPaletteCloseMsg:

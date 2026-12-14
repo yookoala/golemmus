@@ -151,24 +151,30 @@ func TestModelSelectorRendersBorderlessSurfaceHighlightAndGreyProvider(t *testin
 	if len(lines) > model.Height {
 		t.Fatalf("rendered height %d exceeds model height %d", len(lines), model.Height)
 	}
-	darkPad := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render("  ")
-	// Top and bottom vertical padding rows in #1C1E24 (48;2;28;30;36).
+	// Container surface is transparent (no #1C1E24 background anywhere).
+	if strings.Contains(view, "48;2;28;30;36") {
+		t.Fatalf("model selector must not paint #1C1E24 container background: %q", view)
+	}
+	// Search bar is hidden while search input is empty.
+	if strings.Contains(stripped, "Type to filter...") || strings.Contains(view, "48;2;42;46;56") {
+		t.Fatalf("search row should be hidden when query is empty:\n%s", stripped)
+	}
+
+	plainPad := "  "
+	blankRow := strings.Repeat(" ", model.Width)
 	for _, padLine := range []string{lines[0], lines[len(lines)-1]} {
-		if ansi.Strip(padLine) != strings.Repeat(" ", model.Width) || !strings.Contains(padLine, "48;2;28;30;36") {
-			t.Fatalf("expected full-width #1C1E24 vertical padding row, got %q", padLine)
+		if padLine != blankRow {
+			t.Fatalf("expected plain transparent vertical padding row, got %q", padLine)
 		}
 	}
 
-	unfocusedDescStyle := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Foreground(lipgloss.Color("#94A3B8"))
+	unfocusedDescStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#94A3B8"))
 	highlightedDescStyle := lipgloss.NewStyle().Background(lipgloss.Color("#E2E8F0")).Foreground(lipgloss.Color("#475569"))
 	unfocusedDescSample := unfocusedDescStyle.Render("Local")
 	highlightedDescSample := highlightedDescStyle.Render("Remote")
 
-	foundSearch := false
 	foundUnfocusedOption := false
 	foundHighlightedOption := false
-	blankRow := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", model.Width))
-	searchIdx := -1
 	for idx, line := range lines[1 : len(lines)-1] {
 		lineIdx := idx + 1
 		if w := ansi.StringWidth(line); w != model.Width {
@@ -177,23 +183,12 @@ func TestModelSelectorRendersBorderlessSurfaceHighlightAndGreyProvider(t *testin
 		if line == blankRow {
 			continue
 		}
-		if !strings.HasPrefix(line, darkPad) || !strings.HasSuffix(line, darkPad) {
-			t.Fatalf("expected 2-char #1C1E24 horizontal padding on row %q", line)
+		if !strings.HasPrefix(line, plainPad) || !strings.HasSuffix(line, plainPad) {
+			t.Fatalf("expected 2-char transparent horizontal padding on row %q", line)
 		}
 		plain := ansi.Strip(line)
-		if strings.Contains(plain, "Type to filter...") {
-			foundSearch = true
-			searchIdx = lineIdx
-			if !strings.Contains(line, "48;2;42;46;56") {
-				t.Fatalf("search row missing #2A2E38 background: %q", line)
-			}
-		}
 		if strings.Contains(plain, "alpha") && strings.Contains(plain, "Local") {
 			foundUnfocusedOption = true
-			if !strings.Contains(line, "48;2;28;30;36") {
-				t.Fatalf("unfocused option row missing #1C1E24 background: %q", line)
-			}
-			// Check the exact #94A3B8 on #1C1E24 SGR prefix produced by lipgloss.
 			if prefix := strings.Split(unfocusedDescSample, "Local")[0]; !strings.Contains(line, prefix) {
 				t.Fatalf("unfocused option row missing #94A3B8 grey provider text (%q): %q", prefix, line)
 			}
@@ -213,14 +208,30 @@ func TestModelSelectorRendersBorderlessSurfaceHighlightAndGreyProvider(t *testin
 			}
 		}
 	}
-	if !foundSearch || !foundUnfocusedOption || !foundHighlightedOption {
-		t.Fatalf("missing expected rows: search=%t unfocused=%t highlighted=%t\n%s", foundSearch, foundUnfocusedOption, foundHighlightedOption, stripped)
+	if !foundUnfocusedOption || !foundHighlightedOption {
+		t.Fatalf("missing expected rows: unfocused=%t highlighted=%t\n%s", foundUnfocusedOption, foundHighlightedOption, stripped)
 	}
-	if searchIdx <= 1 || searchIdx >= len(lines)-2 {
-		t.Fatalf("unexpected search row index %d in %d lines", searchIdx, len(lines))
+
+	// Typing reveals the search row with #2A2E38 background and transparent separator rows; Backspace hides it again.
+	typed := typeKeys(model, "a")
+	typedView := typed.View()
+	typedLines := strings.Split(typedView, "\n")
+	searchIdx := -1
+	for i, line := range typedLines {
+		if strings.Contains(line, "48;2;42;46;56") {
+			searchIdx = i
+			break
+		}
 	}
-	if lines[searchIdx-1] != blankRow || lines[searchIdx+1] != blankRow {
-		t.Fatalf("expected #1C1E24 blank separator rows immediately before and after search row (idx=%d):\nbefore=%q\nafter=%q", searchIdx, lines[searchIdx-1], lines[searchIdx+1])
+	if searchIdx <= 1 || searchIdx >= len(typedLines)-2 {
+		t.Fatalf("typed search row not found at expected position (idx=%d) in:\n%s", searchIdx, ansi.Strip(typedView))
+	}
+	if typedLines[searchIdx-1] != blankRow || typedLines[searchIdx+1] != blankRow {
+		t.Fatalf("expected transparent blank separator rows around search row (idx=%d):\nbefore=%q\nafter=%q", searchIdx, typedLines[searchIdx-1], typedLines[searchIdx+1])
+	}
+	cleared, _ := typed.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	if strings.Contains(cleared.View(), "48;2;42;46;56") {
+		t.Fatalf("search row should hide again after query is cleared")
 	}
 }
 
@@ -291,8 +302,8 @@ func TestModelSelectorRendersDiagnosticDescriptionAndExpands(t *testing.T) {
 	model := NewModelSelectorModel([]agent.SelectionOption{{ID: "back", Label: "Back"}})
 	model.Description = "broken.md:2:1: unknown field\n2 | unknown: true\n  | ^"
 	model.SetSize(120, 40)
-	if model.Width != 88 || model.Height != 22 {
-		t.Fatalf("expanded selector size = %dx%d, want 88x22", model.Width, model.Height)
+	if model.Width != 120 || model.Height != 22 {
+		t.Fatalf("expanded selector size = %dx%d, want 120x22", model.Width, model.Height)
 	}
 	view := ansi.Strip(model.View())
 	for _, text := range []string{"broken.md:2:1: unknown field", "2 | unknown: true", "^", "Back"} {
@@ -441,37 +452,38 @@ func TestModelSelectorSearchRowHasNoUnstyledCells(t *testing.T) {
 		"48;2;42;46;56":    true, // #2A2E38 search field bg
 		"48;2;226;232;240": true, // #E2E8F0 cursor bg
 	}
-	fullRowAllowed := map[string]bool{
-		"48;2;28;30;36":    true, // #1C1E24 outer surface padding
-		"48;2;42;46;56":    true, // #2A2E38 search field bg
-		"48;2;226;232;240": true, // #E2E8F0 cursor bg
-	}
 
 	options := []agent.SelectionOption{
 		{ID: "anth-sonnet", Label: "claude-sonnet-4", Description: "Anthropic"},
 		{ID: "oai-gpt4", Label: "gpt-4o", Description: "OpenAI"},
 	}
 
-	t.Run("placeholder state", func(t *testing.T) {
+	t.Run("search hidden when empty and styled when typed", func(t *testing.T) {
 		model := NewModelSelectorModel(options)
 		innerWidth := model.Width - modelSelectorHorizontalPadding*2
 		innerRow := model.renderSearchRow(innerWidth)
 		assertEveryCellHasBackground(t, innerRow, innerWidth, searchAllowed)
 
+		// Empty query hides the search row.
+		if strings.Contains(model.View(), "48;2;42;46;56") {
+			t.Fatalf("expected empty search row to be hidden in View()")
+		}
+
+		// Typing reveals the search row with transparent separator rows.
+		model = typeKeys(model, "c")
 		lines := strings.Split(model.View(), "\n")
-		blankRow := lipgloss.NewStyle().Background(lipgloss.Color("#1C1E24")).Render(strings.Repeat(" ", model.Width))
+		blankRow := strings.Repeat(" ", model.Width)
 		searchIdx := -1
 		for i, line := range lines {
-			if strings.Contains(ansi.Strip(line), "Type to filter...") {
+			if strings.Contains(line, "48;2;42;46;56") {
 				searchIdx = i
-				assertEveryCellHasBackground(t, line, model.Width, fullRowAllowed)
 			}
 		}
 		if searchIdx <= 0 || searchIdx >= len(lines)-1 {
 			t.Fatalf("search row not found at expected position (idx=%d)", searchIdx)
 		}
 		if lines[searchIdx-1] != blankRow || lines[searchIdx+1] != blankRow {
-			t.Fatalf("expected #1C1E24 separator rows around search row")
+			t.Fatalf("expected transparent separator rows around search row")
 		}
 	})
 
@@ -509,7 +521,6 @@ func TestModelSelectorSearchMatchHighlighting(t *testing.T) {
 	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
 
 	unfocusedMatchStyle := lipgloss.NewStyle().
-		Background(lipgloss.Color("#1C1E24")).
 		Foreground(lipgloss.Color("#5EEAD4")).
 		Bold(true)
 	highlightedMatchStyle := lipgloss.NewStyle().
@@ -605,8 +616,119 @@ func TestModelSelectorHandlesEmptyAndSingleItemLists(t *testing.T) {
 	if single.selected != 0 {
 		t.Fatalf("expected single-item selection to remain at index 0, got %d", single.selected)
 	}
-	single.SetSize(500, 500)
-	if single.Width != modelSelectorMaxWidth || single.Height != modelSelectorMaxHeight {
-		t.Fatalf("expected size capped at %dx%d, got %dx%d", modelSelectorMaxWidth, modelSelectorMaxHeight, single.Width, single.Height)
+	single.SetSize(160, 500)
+	if single.Width != 160 || single.Height != modelSelectorMaxHeight {
+		t.Fatalf("expected full width 160 and height capped at %d, got %dx%d", modelSelectorMaxHeight, single.Width, single.Height)
+	}
+}
+
+func TestModelSelectorInspectDetailPage(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+
+	options := []agent.SelectionOption{
+		{ID: "opt-1", Label: "qwen3-1m", Description: "Local Router", ProviderKey: "llama", ModelID: "qwen3-1m", Selected: true},
+		{ID: "opt-2", Label: "gpt-5", Description: "OpenAI", ProviderKey: "openai", ModelID: "gpt-5"},
+	}
+	model := NewModelSelectorModel(options)
+	model.Title = "Select model"
+	model.InspectEnabled = true
+	model.SetSize(120, 12)
+
+	// List footer advertises → info.
+	if got := ansi.Strip(model.View()); !strings.Contains(got, "→ info") {
+		t.Fatalf("list footer missing → info:\n%s", got)
+	}
+
+	// Typing filter text, moving cursor left inside query -> right arrow moves cursor instead of opening detail view.
+	model = typeKeys(model, "qwen")
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	model, midCmd := model.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if model.IsInspecting() {
+		t.Fatalf("right arrow mid-search should move cursor, not open inspect view")
+	}
+	if midCmd != nil {
+		if _, isInspect := midCmd().(ModelSelectorInspectMsg); isInspect {
+			t.Fatalf("right arrow mid-search should not emit ModelSelectorInspectMsg")
+		}
+	}
+
+	// Now cursor is at end of search text -> right arrow opens detail view and emits ModelSelectorInspectMsg.
+	model, inspectCmd := model.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if !model.IsInspecting() || inspectCmd == nil {
+		t.Fatal("right arrow at end of search did not open inspect view")
+	}
+	inspectMsg, ok := inspectCmd().(ModelSelectorInspectMsg)
+	if !ok || inspectMsg.OptionID != "opt-1" || inspectMsg.ProviderKey != "llama" || inspectMsg.ModelID != "qwen3-1m" {
+		t.Fatalf("unexpected inspect msg: %+v", inspectMsg)
+	}
+
+	// Loading view renders loading message and back footer.
+	loadingView := ansi.Strip(model.View())
+	if !strings.Contains(loadingView, "Model info · qwen3-1m *") || !strings.Contains(loadingView, "Loading model information...") || !strings.Contains(loadingView, "←/esc back") {
+		t.Fatalf("unexpected loading inspect view:\n%s", loadingView)
+	}
+
+	// Populate details and verify formatted metadata, scrolling, and width safety.
+	model.SetInspectDetails("opt-1", agent.ModelDetails{
+		ProviderKey:  "llama",
+		ProviderName: "Local Router",
+		ProviderType: "llama-server",
+		ModelID:      "qwen3-1m",
+		ContextSize:  1048576,
+		Attributes: map[string]any{
+			"status":      "loaded",
+			"model_path":  "/models/qwen3.gguf",
+			"total_slots": 4,
+			"args":        []string{"--ctx-size", "1048576"},
+		},
+	})
+	loadedView := ansi.Strip(model.View())
+	for _, want := range []string{"Model: qwen3-1m", "Provider: Local Router (llama-server)", "Context: 1,048,576 tokens (1.0M)", "status: loaded", "total_slots: 4"} {
+		if !strings.Contains(loadedView, want) {
+			t.Errorf("detail view missing %q:\n%s", want, loadedView)
+		}
+	}
+
+	// Width safety across narrow (40) and wide (160) terminals.
+	for _, w := range []int{40, 160} {
+		model.SetSize(w, 10)
+		for i, line := range strings.Split(model.View(), "\n") {
+			if lw := ansi.StringWidth(line); lw > w {
+				t.Fatalf("detail view width=%d row %d exceeded width (%d): %q", w, i, lw, line)
+			}
+		}
+	}
+
+	// Typing keys in detail view does NOT mutate search text.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	// Scrolling works without panic.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyUp})
+
+	// Enter from detail view selects the inspected model.
+	_, enterCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if enterCmd == nil {
+		t.Fatal("enter in detail view returned nil cmd")
+	}
+	if sel, ok := enterCmd().(ModelSelectorSelectedMsg); !ok || sel.OptionID != "opt-1" {
+		t.Fatalf("enter in detail view returned %T %+v, want opt-1", enterCmd(), sel)
+	}
+
+	// Left / Esc exits detail view back to list preserving filter "qwen".
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if model.IsInspecting() {
+		t.Fatal("left arrow did not exit detail view")
+	}
+	if model.searchInput.Value() != "qwen" {
+		t.Fatalf("filter text changed after returning from detail view: %q", model.searchInput.Value())
+	}
+
+	// Re-open and exit with Esc (must return to list, NOT close selector).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
+	model, escCmd := model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.IsInspecting() || escCmd != nil {
+		t.Fatalf("esc in detail view should return to list without canceling selector: inspecting=%t cmd=%v", model.IsInspecting(), escCmd)
 	}
 }
