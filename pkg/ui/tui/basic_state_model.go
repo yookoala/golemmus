@@ -17,6 +17,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -74,6 +75,7 @@ type BasicStateModel struct {
 
 const stopConfirmationWindow = 2 * time.Second
 const quitConfirmWindow = 2 * time.Second
+const quitConfirmRunningWindow = 5 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
@@ -113,6 +115,11 @@ type modelInfoLoadedMsg struct {
 	seq      uint64
 	optionID string
 	details  agent.ModelDetails
+}
+
+type hubModeSavedMsg struct {
+	mode string
+	err  error
 }
 
 var (
@@ -317,16 +324,21 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 	if m.MouseMode {
 		mouseMode = "On"
 	}
+	hubMode := "Semi-persistent (until idle)"
+	if m.effectiveHubMode() == config.HubModeEphemeral {
+		hubMode = "Ephemeral (terminate on exit)"
+	}
 	m.SettingsPalette.Items = []component.SettingsPaletteItem{
 		{Key: component.SettingKeyEnterMode, Label: "Enter Key Mode", Value: enterMode},
 		{Key: component.SettingKeyReasoningOutput, Label: "Reasoning Output", Value: reasoning},
 		{Key: component.SettingKeyTokenPeek, Label: "Token Peek", Value: tokenPeek},
 		{Key: component.SettingKeyMouseMode, Label: "Mouse Mode", Value: mouseMode},
+		{Key: component.SettingKeyHubMode, Label: "Hub Mode", Value: hubMode},
 	}
 	if m.SettingsPalette.Selected >= len(m.SettingsPalette.Items) {
 		m.SettingsPalette.Selected = max(0, len(m.SettingsPalette.Items)-1)
 	}
-	m.SettingsPalette.Width = min(52, m.ViewWidth)
+	m.SettingsPalette.Width = min(56, m.ViewWidth)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, m.ViewHeight)
 }
 
@@ -469,6 +481,21 @@ func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
 		// tracking while in the Main UI.
 		m.MouseMode = !m.MouseMode
 		value = strconv.FormatBool(m.MouseMode)
+	case component.SettingKeyHubMode:
+		if m.effectiveHubMode() == config.HubModeEphemeral {
+			m.HubMode = config.HubModeSemiPersistent
+		} else {
+			m.HubMode = config.HubModeEphemeral
+		}
+		newMode := m.HubMode
+		m.refreshSettingsPalette()
+		if m.SaveHubMode != nil {
+			saveFn := m.SaveHubMode
+			return *m, func() tea.Msg {
+				return hubModeSavedMsg{mode: newMode, err: saveFn(newMode)}
+			}
+		}
+		return *m, nil
 	default:
 		return *m, nil
 	}
@@ -692,6 +719,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case quitConfirmExpiredMsg:
 		if !m.quitConfirmActive(m.now()) {
 			m.clearQuitConfirm()
+		}
+		return m, nil
+	case hubModeSavedMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(fmt.Errorf("save hub mode failed: %w", msg.err))
 		}
 		return m, nil
 	case sessionRenamedMsg:
@@ -1577,6 +1609,10 @@ func (m BasicStateModel) now() time.Time {
 	return time.Now()
 }
 
+func (m BasicStateModel) hasRunningSession() bool {
+	return m.Receiving || m.HasRunningSubagents() || m.runningBackgroundBashCount() > 0
+}
+
 func (m BasicStateModel) quitConfirmActive(now time.Time) bool {
 	return m.quitConfirmShortcut != "" && !m.quitConfirmUntil.IsZero() && now.Before(m.quitConfirmUntil)
 }
@@ -1587,9 +1623,13 @@ func (m *BasicStateModel) clearQuitConfirm() {
 }
 
 func (m *BasicStateModel) armQuitConfirm(shortcut string, now time.Time) tea.Cmd {
+	window := quitConfirmWindow
+	if m.hasRunningSession() {
+		window = quitConfirmRunningWindow
+	}
 	m.quitConfirmShortcut = shortcut
-	m.quitConfirmUntil = now.Add(quitConfirmWindow)
-	return tea.Tick(quitConfirmWindow, func(time.Time) tea.Msg { return quitConfirmExpiredMsg{} })
+	m.quitConfirmUntil = now.Add(window)
+	return tea.Tick(window, func(time.Time) tea.Msg { return quitConfirmExpiredMsg{} })
 }
 
 func (m BasicStateModel) submitSelection(result *agent.CommandUIResult) (tea.Model, tea.Cmd) {
@@ -1762,7 +1802,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	if m.ModelSelector.Height > maxPickerH && maxPickerH > 0 {
 		m.ModelSelector.Height = maxPickerH
 	}
-	m.SettingsPalette.Width = min(52, width)
+	m.SettingsPalette.Width = min(56, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, max(1, maxPickerH))
 	m.ContextPanel.SetSize(max(1, width), max(1, maxPickerH))
 
@@ -1919,9 +1959,21 @@ func (m BasicStateModel) footerBarView(width int) string {
 		return ""
 	}
 	if m.quitConfirmActive(m.now()) {
-		prompt := fmt.Sprintf("Press %s again to exit", m.quitConfirmShortcut)
-		innerWidth := max(1, width-quitConfirmFooterStyle.GetHorizontalFrameSize())
-		return quitConfirmFooterStyle.Render(ansi.Truncate(prompt, innerWidth, "…"))
+		var prompt string
+		style := quitConfirmFooterStyle
+		if m.hasRunningSession() {
+			if !m.HubExternal && m.effectiveHubMode() == config.HubModeEphemeral {
+				prompt = fmt.Sprintf("Session is running — will be terminated! Press %s again to exit", m.quitConfirmShortcut)
+				style = quitConfirmDangerFooterStyle
+			} else {
+				prompt = fmt.Sprintf("Session is running — will continue in background. Press %s again to exit", m.quitConfirmShortcut)
+				style = quitConfirmBgFooterStyle
+			}
+		} else {
+			prompt = fmt.Sprintf("Press %s again to exit", m.quitConfirmShortcut)
+		}
+		innerWidth := max(1, width-style.GetHorizontalFrameSize())
+		return style.Render(ansi.Truncate(prompt, innerWidth, "…"))
 	}
 	modelID := flattenSingleLine(m.ModelID)
 	if modelID == "" {
@@ -2003,6 +2055,14 @@ var (
 				Bold(true).
 				Foreground(lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}).
 				Padding(0, 1)
+	quitConfirmBgFooterStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#5EEAD4"}).
+					Padding(0, 1)
+	quitConfirmDangerFooterStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}).
+					Padding(0, 1)
 	footerMutedStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"})
 )

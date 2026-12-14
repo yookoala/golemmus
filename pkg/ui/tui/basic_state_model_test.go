@@ -83,13 +83,13 @@ func TestSettingsPaletteSizingIncludesPadding(t *testing.T) {
 	model.ViewWidth = 120
 	model.ViewHeight = 20
 	model.refreshSettingsPalette()
-	if model.SettingsPalette.Width != 52 || model.SettingsPalette.Height != 6 {
-		t.Fatalf("expected refreshed settings palette size 52x6, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
+	if model.SettingsPalette.Width != 56 || model.SettingsPalette.Height != 7 {
+		t.Fatalf("expected refreshed settings palette size 56x7, got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
 	}
 
 	model.resize(120, 8)
-	if model.SettingsPalette.Width != 52 || model.SettingsPalette.Height != 4 {
-		t.Fatalf("expected resized settings palette size 52x4 (inline cap at height 8), got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
+	if model.SettingsPalette.Width != 56 || model.SettingsPalette.Height != 4 {
+		t.Fatalf("expected resized settings palette size 56x4 (inline cap at height 8), got %dx%d", model.SettingsPalette.Width, model.SettingsPalette.Height)
 	}
 
 	model.resize(40, 8)

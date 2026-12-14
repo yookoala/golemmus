@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
@@ -58,6 +59,17 @@ type GlobalState struct {
 
 	// TokenPeekVisible indicates whether views should present latest-token activity.
 	TokenPeekVisible bool
+
+	// HubMode tracks the local hub lifecycle mode ("semi-persistent" or "ephemeral").
+	// Empty defaults to "semi-persistent".
+	HubMode string
+
+	// HubExternal reports whether the client is connected to an explicit external
+	// --hub daemon (which is never shut down when the client exits).
+	HubExternal bool
+
+	// SaveHubMode persists hub.mode changes toggled in /settings.
+	SaveHubMode func(mode string) error
 
 	// ProviderName is the provider currently reported by the agent.
 	ProviderName string
@@ -666,6 +678,13 @@ func (g *GlobalState) HasRunningSubagents() bool {
 		}
 	}
 	return false
+}
+
+func (g GlobalState) effectiveHubMode() string {
+	if strings.TrimSpace(g.HubMode) == config.HubModeEphemeral {
+		return config.HubModeEphemeral
+	}
+	return config.HubModeSemiPersistent
 }
 
 func (g *GlobalState) effectiveExecutorID() string {

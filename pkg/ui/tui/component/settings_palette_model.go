@@ -13,6 +13,7 @@ const (
 	SettingKeyReasoningOutput = "reasoning_output"
 	SettingKeyTokenPeek       = "token_peek_visible"
 	SettingKeyMouseMode       = "mouse_mode"
+	SettingKeyHubMode         = "hub_mode"
 
 	settingsPaletteHorizontalPadding = 2
 )
