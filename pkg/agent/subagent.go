@@ -387,6 +387,12 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	}
 	watchdogOptions := m.watchdog
 	options = append(options, WithSubagentWatchdogOptions(watchdogOptions))
+	if m.parent != nil && m.parent.stallPolicies != nil {
+		options = append(options, WithStallPolicies(m.parent.stallPolicies))
+	}
+	if m.parent != nil && m.parent.toolStallChecker != nil {
+		options = append(options, WithToolStallChecker(m.parent.toolStallChecker))
+	}
 	if appConfig := m.parent.modelRegistry.AppConfig(); appConfig != nil {
 		options = append(options, WithAppConfig(appConfig))
 	}
@@ -814,6 +820,14 @@ func removeWarning(values []string, warning string) []string {
 	return filtered
 }
 
+func (m *SubagentManager) stallPolicyFor(phase TurnPhase) StallPolicy {
+	var policies map[StallClass]StallPolicy
+	if m != nil && m.parent != nil {
+		policies = m.parent.stallPolicies
+	}
+	return stallPolicyFor(policies, ClassifyTurnPhase(phase))
+}
+
 func (m *SubagentManager) watchSubagent(record *subagentRecord) {
 	if m == nil || record == nil || (m.watchdog.StallWarningAfter <= 0 && m.watchdog.StallTerminateAfter <= 0) {
 		return
@@ -841,20 +855,33 @@ func (m *SubagentManager) watchSubagent(record *subagentRecord) {
 		if !active {
 			return
 		}
+		record.activityMu.Lock()
+		phase := record.phase
+		record.activityMu.Unlock()
+		policy := m.stallPolicyFor(phase)
+		if policy.Action == StallActionDelegateChild || policy.Action == StallActionNone {
+			continue
+		}
+
 		lastActivity := record.EffectiveLastActivityAt()
 		if lastActivity.IsZero() {
 			continue
 		}
 		idle := time.Since(lastActivity)
-		if m.watchdog.StallWarningAfter > 0 && idle >= m.watchdog.StallWarningAfter {
+		warnAfter := m.watchdog.StallWarningAfter
+		if warnAfter <= 0 {
+			warnAfter = policy.WarnAfter
+		}
+		if warnAfter > 0 && idle >= warnAfter {
 			lastActivity = record.EffectiveLastActivityAt()
 			idle = time.Since(lastActivity)
-			if idle < m.watchdog.StallWarningAfter {
+			if idle < warnAfter {
 				continue
 			}
 			record.activityMu.Lock()
 			record.healthWarnings = appendUnique(record.healthWarnings, "no_recent_activity")
-			shouldSend := !record.warningSent && m.parent != nil && !m.parent.gate.IsBusy()
+			notifyAllowed := policy.NotifyParent || m.watchdog.StallTerminateAfter > 0
+			shouldSend := notifyAllowed && !record.warningSent && m.parent != nil && !m.parent.gate.IsBusy()
 			if shouldSend && m.parent.spec.ActorType() != ActorTypeSubAgent {
 				record.warningSent = true
 			} else {
@@ -866,6 +893,8 @@ func (m *SubagentManager) watchSubagent(record *subagentRecord) {
 				go func() { _ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: content}) }()
 			}
 		}
+		// Only terminate when an explicit StallTerminateAfter > 0 was configured;
+		// default is 0 so prefill, tool execution, and waiting_child are never auto-killed.
 		if m.watchdog.StallTerminateAfter > 0 && idle >= m.watchdog.StallTerminateAfter {
 			lastActivity = record.EffectiveLastActivityAt()
 			if time.Since(lastActivity) < m.watchdog.StallTerminateAfter {

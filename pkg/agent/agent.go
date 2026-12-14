@@ -44,6 +44,8 @@ type Agent struct {
 	subagentWatchdogOptions *SubagentWatchdogOptions
 	subagentParent          *SubagentManager
 	subagentRecord          *subagentRecord
+	stallPolicies           map[StallClass]StallPolicy
+	toolStallChecker        ToolStallChecker
 }
 
 type TurnPhase string
@@ -314,6 +316,14 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 			a.tools = tool.NewRegistry(tool.AllTools()...)
 		}
 	}
+	if a.stallPolicies == nil {
+		a.stallPolicies = DefaultStallPolicies()
+	}
+	if a.toolStallChecker == nil {
+		toolPolicy := stallPolicyFor(a.stallPolicies, StallClassTool)
+		a.toolStallChecker = NewLLMToolStallChecker(a.resolveActiveLLM, toolPolicy.MaxCheckInterval)
+	}
+	a.runner.stallPolicies = a.stallPolicies
 	maxDepth := a.subagentMaxDepth
 	if maxDepth <= 0 {
 		maxDepth = defaultSubagentMaxDepth
@@ -413,6 +423,25 @@ func (a *Agent) RestoreLastModel() {
 // ActiveModelState returns the current provider/model binding.
 func (a *Agent) ActiveModelState() ModelState {
 	return a.modelRegistry.ActiveModelState()
+}
+
+func (a *Agent) resolveActiveLLM(_ context.Context) (llms.Model, error) {
+	if a == nil || a.modelRegistry == nil {
+		return nil, fmt.Errorf("model registry unavailable")
+	}
+	providerCfg, activeModel, unlockRoute := a.modelRegistry.SnapshotActiveRoute()
+	if providerCfg == nil {
+		unlockRoute()
+		return nil, fmt.Errorf("active provider is not configured")
+	}
+	cfgCopy := *providerCfg
+	unlockRoute()
+	providerType, _ := provider.Index.Get(cfgCopy.Type)
+	apiKey, baseURL, headers, err := provider.ResolveInferenceRoute(providerType, &cfgCopy)
+	if err != nil {
+		return nil, err
+	}
+	return provider.NewCustomOpenAILLM(apiKey, baseURL, activeModel, headers), nil
 }
 
 // InspectModel returns live or configured metadata for a specific provider/model

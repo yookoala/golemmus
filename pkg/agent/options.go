@@ -342,11 +342,14 @@ type SubagentWatchdogOptions struct {
 }
 
 // DefaultSubagentWatchdogOptions returns the standard nesting and stall limits.
+// StallTerminateAfter defaults to 0 (disabled) so phase-aware stall policies
+// govern long quiet bash commands and slow large-context prefills without
+// false-positive subagent kills.
 func DefaultSubagentWatchdogOptions() SubagentWatchdogOptions {
 	return SubagentWatchdogOptions{
 		MaxDepth:            defaultSubagentMaxDepth,
 		StallWarningAfter:   30 * time.Second,
-		StallTerminateAfter: 90 * time.Second,
+		StallTerminateAfter: 0,
 	}
 }
 
@@ -420,6 +423,23 @@ func WithSubagentWatchdogOptions(options SubagentWatchdogOptions) AgentOption {
 		copy := options
 		a.subagentWatchdogOptions = &copy
 		a.subagentMaxDepth = options.MaxDepth
+		return nil
+	})
+}
+
+// WithToolStallChecker configures the stateless judge used to classify quiet
+// long-running foreground bash commands.
+func WithToolStallChecker(checker ToolStallChecker) AgentOption {
+	return newAgentOption("set tool stall checker", func(a *Agent) error {
+		a.toolStallChecker = checker
+		return nil
+	})
+}
+
+// WithStallPolicies overrides one or more phase-aware StallPolicy entries.
+func WithStallPolicies(policies map[StallClass]StallPolicy) AgentOption {
+	return newAgentOption("set stall policies", func(a *Agent) error {
+		a.stallPolicies = mergeStallPolicies(policies)
 		return nil
 	})
 }

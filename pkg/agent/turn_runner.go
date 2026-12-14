@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
@@ -27,6 +28,7 @@ type turnRunner struct {
 	compactor          session.ConversationCompactor
 	tokenEstimator     func([]llms.MessageContent, []llms.Tool) int
 	maxToolGenerations int
+	stallPolicies      map[StallClass]StallPolicy
 
 	noticesMu            sync.Mutex
 	inToolBatch          bool
@@ -266,7 +268,49 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				})
 			}
 		})
-		completion, err := llm.GenerateContent(reqProgressCtx, history,
+		genCtx, cancelGen := context.WithCancelCause(reqProgressCtx)
+		var streamMu sync.Mutex
+		streamingStarted := false
+		var lastTokenAt time.Time
+		streamPolicy := stallPolicyFor(r.stallPolicies, StallClassStreaming)
+		streamWatchStop := make(chan struct{})
+		streamWatchDone := make(chan struct{})
+		if streamPolicy.Action == StallActionCancelRequest && streamPolicy.CheckAfter > 0 {
+			streamTimeout := streamPolicy.CheckAfter
+			go func() {
+				defer close(streamWatchDone)
+				checkInterval := streamTimeout / 4
+				if checkInterval > 250*time.Millisecond {
+					checkInterval = 250 * time.Millisecond
+				}
+				if checkInterval < 10*time.Millisecond {
+					checkInterval = 10 * time.Millisecond
+				}
+				ticker := time.NewTicker(checkInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-streamWatchStop:
+						return
+					case <-genCtx.Done():
+						return
+					case <-ticker.C:
+						streamMu.Lock()
+						started := streamingStarted
+						last := lastTokenAt
+						streamMu.Unlock()
+						if started && !last.IsZero() && time.Since(last) >= streamTimeout {
+							cancelGen(fmt.Errorf("model stream stalled with no tokens for %s", streamTimeout.Round(time.Millisecond)))
+							return
+						}
+					}
+				}
+			}()
+		} else {
+			close(streamWatchDone)
+		}
+
+		completion, err := llm.GenerateContent(genCtx, history,
 			llms.WithTools(toolsInfo),
 			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 				text := string(chunk)
@@ -288,20 +332,34 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 					eventType = EventTypeReasoning
 					phase = TurnPhaseStreamingReasoning
 				}
+				if len(chunk) > 0 {
+					streamMu.Lock()
+					streamingStarted = true
+					lastTokenAt = time.Now()
+					streamMu.Unlock()
+				}
 				activity.touch()
 				r.events.Emit(&Event{Type: eventType, Content: text, Phase: phase, Detail: detail})
 				return nil
 			}),
 		)
+		close(streamWatchStop)
+		<-streamWatchDone
+		streamStallCause := context.Cause(genCtx)
+		cancelGen(nil)
 		close(monitorStop)
 		<-monitorExited
 
 		if err != nil {
+			streamStalled := streamStallCause != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, streamStallCause))
+			if streamStalled {
+				err = streamStallCause
+			}
 			logger.Error("Model generation failed", "model", activeModel, "error", err)
 			phase := TurnPhaseFailed
 			content := fmt.Sprintf("[Error: %s]", err)
 			detail := err.Error()
-			if errors.Is(err, context.Canceled) {
+			if !streamStalled && errors.Is(err, context.Canceled) {
 				phase = TurnPhaseCanceled
 				content = "[Turn canceled]"
 				detail = "context canceled"
@@ -312,7 +370,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			}
 			generationState := GenerationStateFailed
 			failureCode := "generation_failed"
-			if phase == TurnPhaseCanceled {
+			if streamStalled {
+				failureCode = "stream_stalled"
+			} else if phase == TurnPhaseCanceled {
 				generationState, failureCode = GenerationStateCanceled, "canceled"
 			} else if isContextWindowDepletion(detail) {
 				failureCode = "context_window_deplete"

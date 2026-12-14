@@ -613,7 +613,7 @@ func TestSubagentInspectionAndTerminationToolsAreRegistered(t *testing.T) {
 		}
 	}
 	defaults := DefaultSubagentWatchdogOptions()
-	if defaults.MaxDepth != 3 || defaults.StallWarningAfter != 30*time.Second || defaults.StallTerminateAfter != 90*time.Second {
+	if defaults.MaxDepth != 3 || defaults.StallWarningAfter != 30*time.Second || defaults.StallTerminateAfter != 0 {
 		t.Fatalf("default watchdog options = %+v", defaults)
 	}
 }
