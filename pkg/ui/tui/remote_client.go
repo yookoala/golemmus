@@ -29,9 +29,10 @@ type RemoteAgentClient struct {
 	pendingMu sync.Mutex
 	pending   map[string]chan remoteOutcome
 	nextID    atomic.Uint64
-	closed    chan struct{}
-	closeOnce sync.Once
-	terminal  error
+	closed          chan struct{}
+	closeOnce       sync.Once
+	closingByClient atomic.Bool
+	terminal        error
 
 	eventMu       sync.Mutex
 	eventSubs     map[chan *agent.Event]struct{}
@@ -244,12 +245,21 @@ func (c *RemoteAgentClient) terminate(err error) {
 			waiter <- remoteOutcome{err: err}
 		}
 		c.pendingMu.Unlock()
+		if !c.closingByClient.Load() {
+			c.statusMu.Lock()
+			handler := c.statusHandler
+			c.statusMu.Unlock()
+			if handler != nil {
+				go handler(wire.SessionStatus{Error: "hub_disconnected"})
+			}
+		}
 	})
 }
 
 // Close ends the client session: the hub drops this connection's
 // subscriptions when the stream closes.
 func (c *RemoteAgentClient) Close() error {
+	c.closingByClient.Store(true)
 	err := c.conn.Close()
 	c.terminate(io.ErrClosedPipe)
 	return err

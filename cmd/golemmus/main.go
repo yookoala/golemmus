@@ -44,6 +44,10 @@ var tuiHubAddress string
 // tuiHubMode optionally overrides config hub.mode ("semi-persistent" or "ephemeral").
 var tuiHubMode string
 
+// tuiDir optionally overrides the session working directory (required or
+// used as override for remote SSH hubs; overrides cwd for local hubs).
+var tuiDir string
+
 // runHubTUI is the hub-backed TUI launcher seam; production defaults to
 // tui.RunWithHub and tests can stub it to avoid opening /dev/tty.
 var runHubTUI = tui.RunWithHub
@@ -454,8 +458,9 @@ func newTUICommand() *cobra.Command {
 	command.Flags().StringVar(&systemPrompt, "system-prompt", "", "System prompt for the agent")
 	command.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
 	command.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
-	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to an existing hub daemon at a unix socket path or host:port address instead of autostarting a private hub")
+	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to a hub preset name, ssh://[user@]host[:port][/path] URI, unix socket path, or host:port address")
 	command.Flags().StringVar(&tuiHubMode, "hub-mode", "", "Local hub lifecycle mode: semi-persistent (default) or ephemeral")
+	command.Flags().StringVar(&tuiDir, "dir", "", "Working directory for the session (remote project directory for SSH hubs)")
 	command.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	command.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 	command.AddCommand(newTUICommandMock())
@@ -613,16 +618,36 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		hubMode = trimmed
 	}
 	tui.SetDefaultEnterKeyMode(enterKeyMode)
-	directory, err := db.CanonicalDirectory(".")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
+	tui.SetHubRemoteHost("")
+
+	sshTarget, localHubAddr, resolvedDir, resolveErr := resolveHubTarget(tuiHubAddress, tuiDir, cfg)
+	if resolveErr != nil {
+		fmt.Fprintf(os.Stderr, "Error resolving hub target: %v\n", resolveErr)
 		return
 	}
+
+	var directory string
 	var transport *hubTransport
-	if tuiHubAddress != "" {
-		transport, err = connectHubTransport(context.Background(), l, tuiHubAddress, directory)
+	if sshTarget != nil {
+		directory = resolvedDir
+		tui.SetHubRemoteHost(sshTarget.Host)
+		defer tui.SetHubRemoteHost("")
+		transport, err = connectSSHHubTransport(context.Background(), l, *sshTarget)
 	} else {
-		transport, err = startOrConnectLocalHub(context.Background(), l, directory, proxyURL, proxyAPIKey, hubMode)
+		dirInput := "."
+		if resolvedDir != "" {
+			dirInput = resolvedDir
+		}
+		directory, err = db.CanonicalDirectory(dirInput)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error resolving working directory: %v\n", err)
+			return
+		}
+		if localHubAddr != "" {
+			transport, err = connectHubTransport(context.Background(), l, localHubAddr, directory)
+		} else {
+			transport, err = startOrConnectLocalHub(context.Background(), l, directory, proxyURL, proxyAPIKey, hubMode)
+		}
 	}
 	if err != nil {
 		l.Error("Hub connection failed", "error", err)

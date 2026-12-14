@@ -37,10 +37,19 @@ const (
 	HubModeEphemeral = "ephemeral"
 )
 
+type HubRemoteConfig struct {
+	Host    string `yaml:"host"`
+	Dir     string `yaml:"dir"`
+	User    string `yaml:"user,omitempty"`
+	Port    int    `yaml:"port,omitempty"`
+	KeyFile string `yaml:"key_file,omitempty"`
+}
+
 type HubConfig struct {
-	Token   string `yaml:"token,omitempty"`
-	WorkDir string `yaml:"work_dir,omitempty"`
-	Mode    string `yaml:"mode,omitempty"`
+	Token   string                     `yaml:"token,omitempty"`
+	WorkDir string                     `yaml:"work_dir,omitempty"`
+	Mode    string                     `yaml:"mode,omitempty"`
+	Remotes map[string]HubRemoteConfig `yaml:"remotes,omitempty"`
 }
 
 func (cfg Config) HubMode() (string, error) {

@@ -17,9 +17,27 @@ const (
 )
 
 var (
-	appVersionMu sync.RWMutex
-	appVersion   = defaultAppVersion
+	appVersionMu   sync.RWMutex
+	appVersion     = defaultAppVersion
+	hubRemoteMu    sync.RWMutex
+	hubRemoteHost  string
 )
+
+// SetHubRemoteHost sets the remote hub host label displayed in the session
+// welcome banner (e.g. "<host>:<remoteDir>"). Empty clears the remote label.
+func SetHubRemoteHost(host string) {
+	hubRemoteMu.Lock()
+	hubRemoteHost = strings.TrimSpace(host)
+	hubRemoteMu.Unlock()
+}
+
+// HubRemoteHost returns the configured remote hub host label, or empty for
+// local hubs.
+func HubRemoteHost() string {
+	hubRemoteMu.RLock()
+	defer hubRemoteMu.RUnlock()
+	return hubRemoteHost
+}
 
 // SetAppVersion configures the application version string displayed in the
 // session welcome banner. Empty values fall back to "dev".
@@ -57,6 +75,17 @@ var (
 	welcomeDirStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("#64748B"))
 )
 
+func formatWelcomeDirectory(dir, remoteHost string) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		trimmed = "."
+	}
+	if host := strings.TrimSpace(remoteHost); host != "" {
+		return host + ":" + trimmed
+	}
+	return shortenWelcomeDirectory(trimmed)
+}
+
 func shortenWelcomeDirectory(dir string) string {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
@@ -89,7 +118,7 @@ func renderWelcomeBanner(version, directory string, width int) string {
 	if ver == "" {
 		ver = defaultAppVersion
 	}
-	dir := shortenWelcomeDirectory(directory)
+	dir := formatWelcomeDirectory(directory, HubRemoteHost())
 	if width <= 0 {
 		width = 80
 	}

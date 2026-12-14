@@ -157,6 +157,13 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		effect.Handled = true
 		if msg.OwnershipLost {
 			g.SessionError = "Conversation session lease ownership lost"
+		} else if msg.Error == "hub_disconnected" {
+			g.Receiving = false
+			if g.HubExternal || HubRemoteHost() != "" {
+				g.SessionError = "Connection to remote hub dropped — sessions remain running on the hub"
+			} else {
+				g.SessionError = "Connection to hub dropped"
+			}
 		} else if msg.Error != "" {
 			g.SessionError = "Conversation autosave failed"
 		}

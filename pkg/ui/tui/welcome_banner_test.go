@@ -187,3 +187,42 @@ func TestWelcomeBannerEmittedOncePerSessionAndReEmittedOnRewrite(t *testing.T) {
 		t.Fatalf("record 2 = %+v, want target prompt", (*log)[2])
 	}
 }
+
+func TestWelcomeBannerRemoteHostSkipsLocalHomeShortening(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Skip("no home directory available")
+	}
+	origHost := HubRemoteHost()
+	t.Cleanup(func() { SetHubRemoteHost(origHost) })
+
+	SetHubRemoteHost("devbox")
+	// Even if the remote directory happens to match local $HOME prefix,
+	// remote banner must render <host>:<dir> verbatim without local ~ shortening.
+	remoteDir := filepath.Join(home, "Workspace", "remote-proj")
+	rendered := ansi.Strip(renderWelcomeBanner("v1.2.3", remoteDir, 100))
+	want := "devbox:" + remoteDir
+	if !strings.Contains(rendered, want) {
+		t.Fatalf("remote welcome banner missing %q:\n%s", want, rendered)
+	}
+	if strings.Contains(rendered, "devbox:~/") {
+		t.Fatalf("remote welcome banner wrongly applied local $HOME shortening:\n%s", rendered)
+	}
+}
+
+func TestRemoteHubDisconnectSurfacesClearNotice(t *testing.T) {
+	m := NewBasicStateModel()
+	m.Initialized = true
+	m.HubExternal = true
+	m.Receiving = true
+	m.ViewWidth, m.ViewHeight = 100, 30
+
+	updated, _ := m.Update(hubSessionStatusMsg{Error: "hub_disconnected"})
+	m = updated.(BasicStateModel)
+	if m.Receiving {
+		t.Fatal("expected Receiving=false after hub_disconnected")
+	}
+	if !strings.Contains(m.SessionError, "remote hub dropped") || !strings.Contains(m.SessionError, "remain running") {
+		t.Fatalf("SessionError = %q, want clear remote disconnect notice", m.SessionError)
+	}
+}

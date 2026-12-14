@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -171,6 +172,78 @@ func UpdateHubModeFile(path, mode string) error {
 		return err
 	}
 	return os.WriteFile(path, updated, 0644)
+}
+
+// UpsertHubRemoteBytes adds or updates hub.remotes.<name> in a YAML config
+// document while preserving surrounding comments and formatting.
+func UpsertHubRemoteBytes(data []byte, name string, remote HubRemoteConfig) ([]byte, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, fmt.Errorf("remote preset name must not be empty")
+	}
+	if strings.TrimSpace(remote.Host) == "" {
+		return nil, fmt.Errorf("remote preset %q requires a host", name)
+	}
+	if strings.TrimSpace(remote.Dir) == "" {
+		return nil, fmt.Errorf("remote preset %q requires a dir", name)
+	}
+	doc, root, err := parseMappingDocument(data)
+	if err != nil {
+		return nil, err
+	}
+	hubNode, err := ensureMapping(root, "hub")
+	if err != nil {
+		return nil, err
+	}
+	remotesNode, err := ensureMapping(hubNode, "remotes")
+	if err != nil {
+		return nil, err
+	}
+	entry := mappingValue(remotesNode, name)
+	if entry == nil {
+		entry = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		appendMapping(remotesNode, scalarNode(name), entry)
+	} else if entry.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("hub.remotes.%s must be a mapping", name)
+	}
+	setString(entry, "host", strings.TrimSpace(remote.Host))
+	setString(entry, "dir", strings.TrimSpace(remote.Dir))
+	if user := strings.TrimSpace(remote.User); user != "" {
+		setString(entry, "user", user)
+	} else {
+		removeMapping(entry, "user")
+	}
+	if remote.Port > 0 {
+		setMapping(entry, "port", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(remote.Port)})
+	} else {
+		removeMapping(entry, "port")
+	}
+	if keyFile := strings.TrimSpace(remote.KeyFile); keyFile != "" {
+		setString(entry, "key_file", keyFile)
+	} else {
+		removeMapping(entry, "key_file")
+	}
+	return encodeValidatedDocument(doc)
+}
+
+// UpsertHubRemoteFile adds or updates hub.remotes.<name> in config.yaml,
+// creating the file and parent directories if they do not exist yet.
+func UpsertHubRemoteFile(path, name string, remote HubRemoteConfig) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if os.IsNotExist(err) {
+		data = []byte("default_provider: \"\"\nproviders:\n")
+	}
+	updated, err := UpsertHubRemoteBytes(data, name, remote)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, updated, 0600)
 }
 
 // UpdateTopLevelBytes sets or clears the top-level proxy and provider settings.

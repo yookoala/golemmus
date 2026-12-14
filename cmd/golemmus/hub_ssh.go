@@ -1,0 +1,349 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/ui/tui"
+)
+
+const (
+	sshBridgeRemoteCmd = `sh -lc 'BIN="${XDG_USER_BIN:-$HOME/.local/bin}/golemmus-hub"; if [ -x "$BIN" ]; then exec "$BIN" bridge; fi; exec golemmus-hub bridge'`
+	sshStderrCapBytes  = 4096
+	sshCloseWait       = 2 * time.Second
+)
+
+type sshHubTarget struct {
+	PresetName string
+	Host       string
+	User       string
+	Port       int
+	KeyFile    string
+	Dir        string
+}
+
+func validateSSHField(label, value string, required bool) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		if required {
+			return fmt.Errorf("SSH %s must not be empty", label)
+		}
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("SSH %s %q must not start with '-'", label, trimmed)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return fmt.Errorf("SSH %s %q must not contain whitespace or control characters", label, trimmed)
+	}
+	return nil
+}
+
+func validateSSHHubTarget(target sshHubTarget) error {
+	if err := validateSSHField("host", target.Host, true); err != nil {
+		return err
+	}
+	if err := validateSSHField("user", target.User, false); err != nil {
+		return err
+	}
+	if target.KeyFile != "" {
+		trimmed := strings.TrimSpace(target.KeyFile)
+		if strings.HasPrefix(trimmed, "-") {
+			return fmt.Errorf("SSH key_file %q must not start with '-'", trimmed)
+		}
+		if strings.ContainsAny(trimmed, "\r\n\x00") {
+			return fmt.Errorf("SSH key_file %q contains invalid control characters", trimmed)
+		}
+	}
+	if target.Port < 0 || target.Port > 65535 {
+		return fmt.Errorf("SSH port %d out of valid range (1-65535)", target.Port)
+	}
+	if strings.TrimSpace(target.Dir) == "" {
+		return errors.New("remote SSH hub requires a remote project directory (pass --dir <remote-path>, include a path in ssh://host/path, or configure dir in hub.remotes)")
+	}
+	return nil
+}
+
+// parseSSHHubURI parses ssh://[user@]host[:port][/path] (supporting
+// /~/rel/path -> ~/rel/path and /abs/path).
+func parseSSHHubURI(raw string) (sshHubTarget, bool, error) {
+	if !strings.HasPrefix(raw, "ssh://") {
+		return sshHubTarget{}, false, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return sshHubTarget{}, true, fmt.Errorf("parse SSH hub URI %q: %w", raw, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return sshHubTarget{}, true, fmt.Errorf("SSH hub URI %q is missing a host", raw)
+	}
+	var user string
+	if u.User != nil {
+		user = u.User.Username()
+	}
+	var port int
+	if rawPort := u.Port(); rawPort != "" {
+		parsedPort, convErr := strconv.Atoi(rawPort)
+		if convErr != nil || parsedPort < 1 || parsedPort > 65535 {
+			return sshHubTarget{}, true, fmt.Errorf("SSH hub URI %q has invalid port %q", raw, rawPort)
+		}
+		port = parsedPort
+	}
+	dir := ""
+	switch {
+	case u.Path == "/~":
+		dir = "~"
+	case strings.HasPrefix(u.Path, "/~/"):
+		dir = "~/" + strings.TrimPrefix(u.Path, "/~/")
+	case u.Path != "" && u.Path != "/":
+		dir = u.Path
+	}
+	target := sshHubTarget{
+		Host: host,
+		User: user,
+		Port: port,
+		Dir:  dir,
+	}
+	return target, true, nil
+}
+
+// resolveHubTarget resolves --hub <rawHub> in order:
+//  1. Named preset in cfg.Hub.Remotes[rawHub]
+//  2. ssh://[user@]host[:port][/path] URI
+//  3. Local Unix socket path or host:port TCP address
+func resolveHubTarget(rawHub, flagDir string, cfg *config.Config) (sshTarget *sshHubTarget, localAddr string, resolvedDir string, err error) {
+	rawHub = strings.TrimSpace(rawHub)
+	flagDir = strings.TrimSpace(flagDir)
+	if rawHub == "" {
+		return nil, "", flagDir, nil
+	}
+	if cfg != nil && cfg.Hub.Remotes != nil {
+		if preset, ok := cfg.Hub.Remotes[rawHub]; ok {
+			t := sshHubTarget{
+				PresetName: rawHub,
+				Host:       strings.TrimSpace(preset.Host),
+				User:       strings.TrimSpace(preset.User),
+				Port:       preset.Port,
+				KeyFile:    strings.TrimSpace(preset.KeyFile),
+				Dir:        strings.TrimSpace(preset.Dir),
+			}
+			if flagDir != "" {
+				t.Dir = flagDir
+			}
+			if err := validateSSHHubTarget(t); err != nil {
+				return nil, "", "", err
+			}
+			return &t, "", t.Dir, nil
+		}
+	}
+	if parsed, isSSH, parseErr := parseSSHHubURI(rawHub); isSSH {
+		if parseErr != nil {
+			return nil, "", "", parseErr
+		}
+		if flagDir != "" {
+			parsed.Dir = flagDir
+		}
+		if err := validateSSHHubTarget(parsed); err != nil {
+			return nil, "", "", err
+		}
+		return &parsed, "", parsed.Dir, nil
+	}
+	return nil, rawHub, flagDir, nil
+}
+
+func buildSSHBridgeArgs(target sshHubTarget) []string {
+	args := []string{
+		"-T",
+		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveCountMax=3",
+		"-o", "ExitOnForwardFailure=yes",
+	}
+	if target.User != "" {
+		args = append(args, "-l", target.User)
+	}
+	if target.Port > 0 {
+		args = append(args, "-p", strconv.Itoa(target.Port))
+	}
+	if target.KeyFile != "" {
+		args = append(args, "-i", target.KeyFile)
+	}
+	args = append(args, "--", target.Host, sshBridgeRemoteCmd)
+	return args
+}
+
+// switchableStderrWriter forwards SSH stderr directly to interactive os.Stderr
+// during pre-TUI connection setup (so host-key prompts, passphrases, and 2FA
+// work cleanly), then switches to a bounded buffer once Ping() succeeds so SSH
+// warnings never corrupt the raw-mode TUI.
+type switchableStderrWriter struct {
+	mu          sync.Mutex
+	interactive bool
+	passthrough io.Writer
+	buf         bytes.Buffer
+	logger      *slog.Logger
+}
+
+func newSwitchableStderrWriter(passthrough io.Writer, logger *slog.Logger) *switchableStderrWriter {
+	return &switchableStderrWriter{
+		interactive: true,
+		passthrough: passthrough,
+		logger:      logger,
+	}
+}
+
+func (w *switchableStderrWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	interactive := w.interactive
+	passthrough := w.passthrough
+	if w.buf.Len() < sshStderrCapBytes {
+		rem := sshStderrCapBytes - w.buf.Len()
+		if len(p) <= rem {
+			w.buf.Write(p)
+		} else {
+			w.buf.Write(p[:rem])
+		}
+	}
+	logger := w.logger
+	w.mu.Unlock()
+
+	if interactive && passthrough != nil {
+		return passthrough.Write(p)
+	}
+	if logger != nil {
+		if msg := strings.TrimSpace(string(p)); msg != "" {
+			logger.Debug("ssh hub stderr", "message", msg)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *switchableStderrWriter) SetQuiet() {
+	w.mu.Lock()
+	w.interactive = false
+	w.mu.Unlock()
+}
+
+func (w *switchableStderrWriter) Captured() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return strings.TrimSpace(w.buf.String())
+}
+
+// stdioConn adapts an SSH child's stdin/stdout pipes into an io.ReadWriteCloser
+// for tui.NewRemoteAgentClient.
+type stdioConn struct {
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	closeOnce sync.Once
+	onClose   func() error
+}
+
+func (c *stdioConn) Read(p []byte) (int, error)  { return c.stdout.Read(p) }
+func (c *stdioConn) Write(p []byte) (int, error) { return c.stdin.Write(p) }
+func (c *stdioConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		err = errors.Join(c.stdin.Close(), c.stdout.Close())
+		if c.onClose != nil {
+			err = errors.Join(err, c.onClose())
+		}
+	})
+	return err
+}
+
+// sshCommandFactory is overridden in tests to avoid spawning a real ssh binary.
+var sshCommandFactory = func(args []string) *exec.Cmd {
+	return exec.Command("ssh", args...)
+}
+
+func connectSSHHubTransport(ctx context.Context, l *slog.Logger, target sshHubTarget) (*hubTransport, error) {
+	if err := validateSSHHubTarget(target); err != nil {
+		return nil, err
+	}
+	args := buildSSHBridgeArgs(target)
+	cmd := sshCommandFactory(args)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("ssh hub stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("ssh hub stdout pipe: %w", err)
+	}
+	stderrWriter := newSwitchableStderrWriter(os.Stderr, l)
+	cmd.Stderr = stderrWriter
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("start ssh to %s: %w", target.Host, err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	conn := &stdioConn{
+		stdin:  stdin,
+		stdout: stdout,
+		onClose: func() error {
+			select {
+			case <-waitDone:
+				return nil
+			case <-time.After(sshCloseWait):
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				<-waitDone
+				return nil
+			}
+		},
+	}
+
+	client := tui.NewRemoteAgentClient(conn)
+	pingErrCh := make(chan error, 1)
+	go func() {
+		pingErrCh <- client.Ping()
+	}()
+
+	var pingErr error
+	select {
+	case pingErr = <-pingErrCh:
+	case <-ctx.Done():
+		pingErr = ctx.Err()
+	}
+	if pingErr != nil {
+		_ = client.Close()
+		detail := stderrWriter.Captured()
+		if detail != "" {
+			return nil, fmt.Errorf("connect remote hub %s via SSH: %w (ssh stderr: %s)", target.Host, pingErr, detail)
+		}
+		return nil, fmt.Errorf("connect remote hub %s via SSH: %w", target.Host, pingErr)
+	}
+
+	stderrWriter.SetQuiet()
+	l.Debug("connected to remote SSH hub", "host", target.Host, "dir", target.Dir)
+	return &hubTransport{
+		client:   client,
+		address:  "ssh://" + target.Host,
+		mode:     config.HubModeSemiPersistent,
+		external: true,
+		child:    cmd,
+		waitDone: waitDone,
+	}, nil
+}
