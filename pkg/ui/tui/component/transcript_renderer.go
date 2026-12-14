@@ -689,7 +689,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			if visible {
 				edgeColor, hasUnfocusedBar := widgetBarColor(item.Kind, highlighted)
 				dimEdgeColor := widgetBarDimColor(item.Kind, highlighted)
-				hasLine0Bar := hasUnfocusedBar || item.Kind == transcript.KindAssistantText
+				hasLine0Bar := hasUnfocusedBar
 				line0Collapsible := item.Kind != transcript.KindNotice
 				gutterWidth := 0
 				if width >= 3 {
@@ -732,6 +732,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 					if collapsed {
 						lines = []string{renderCollapsedAssistantText(item, text, runner, now, wrapWidth)}
 						hasUnfocusedBar = true
+						hasLine0Bar = true
 						isExpanded = false
 					} else {
 						wrapped, spans, hits := renderMarkdownWithTablesAndState(text, wrapWidth, lipgloss.NewStyle(), false, itemID, capturedTableIndex, focusedTableIndex, opts.inlineTables, true)
