@@ -57,6 +57,7 @@ type RemoteAgentClient struct {
 	transcriptResetHandler func(wire.TranscriptResetParams)
 	sessionDirMu           sync.Mutex
 	sessionDirectory       string
+	sessionID              string
 }
 
 type remoteOutcome struct {
@@ -366,6 +367,23 @@ func (c *RemoteAgentClient) setSessionDirectory(directory string) {
 	c.sessionDirMu.Unlock()
 }
 
+// SessionID reports the conversation session ID this client most recently
+// created, attached to, viewed, or restored.
+func (c *RemoteAgentClient) SessionID() string {
+	c.sessionDirMu.Lock()
+	defer c.sessionDirMu.Unlock()
+	return c.sessionID
+}
+
+func (c *RemoteAgentClient) setSessionID(id string) {
+	if id == "" {
+		return
+	}
+	c.sessionDirMu.Lock()
+	c.sessionID = id
+	c.sessionDirMu.Unlock()
+}
+
 // SetAttachParams stores the TUI-side agent configuration forwarded with
 // every sessions_attach (the hub-path --system-prompt/--agent flags). The
 // hub applies it only when it constructs the attached session's runtime.
@@ -454,6 +472,11 @@ func (c *RemoteAgentClient) CreateSession(directory string) (wire.SessionsAttach
 	}, &result); err != nil {
 		return wire.SessionsAttachResult{}, err
 	}
+	if result.SessionID != "" {
+		c.setSessionID(result.SessionID)
+	} else if result.Session != nil && result.Session.ID != "" {
+		c.setSessionID(result.Session.ID)
+	}
 	if result.Session != nil && result.Session.Directory != "" {
 		c.setSessionDirectory(result.Session.Directory)
 	} else if directory != "" {
@@ -475,6 +498,11 @@ func (c *RemoteAgentClient) AttachSession(sessionID string) (wire.SessionsAttach
 	}, &result); err != nil {
 		return wire.SessionsAttachResult{}, err
 	}
+	if result.SessionID != "" {
+		c.setSessionID(result.SessionID)
+	} else if sessionID != "" {
+		c.setSessionID(sessionID)
+	}
 	if result.Session != nil && result.Session.Directory != "" {
 		c.setSessionDirectory(result.Session.Directory)
 	}
@@ -495,6 +523,11 @@ func (c *RemoteAgentClient) ViewSession(sessionID string) (wire.SessionsAttachRe
 	var result wire.SessionsAttachResult
 	if err := c.call(wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID}, &result); err != nil {
 		return wire.SessionsAttachResult{}, err
+	}
+	if result.SessionID != "" {
+		c.setSessionID(result.SessionID)
+	} else if sessionID != "" {
+		c.setSessionID(sessionID)
 	}
 	if result.Session != nil && result.Session.Directory != "" {
 		c.setSessionDirectory(result.Session.Directory)
@@ -787,6 +820,9 @@ func (c *RemoteAgentClient) RestoreCommit(attachID string) (wire.PrepareRestoreR
 	if err := c.call(wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachID}, &result); err != nil {
 		return wire.PrepareRestoreResult{}, err
 	}
+	if result.Session.ID != "" {
+		c.setSessionID(result.Session.ID)
+	}
 	if result.Session.Directory != "" {
 		c.setSessionDirectory(result.Session.Directory)
 	}
@@ -811,6 +847,9 @@ func (c *RemoteAgentClient) SetRestoredBaseline(committed wire.PrepareRestoreRes
 	copyResult := committed
 	c.baseline = &copyResult
 	c.baselineMu.Unlock()
+	if committed.Session.ID != "" {
+		c.setSessionID(committed.Session.ID)
+	}
 	if committed.Session.Directory != "" {
 		c.setSessionDirectory(committed.Session.Directory)
 	}

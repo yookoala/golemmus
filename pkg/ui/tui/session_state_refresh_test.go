@@ -160,3 +160,41 @@ func TestSessionBrowserSpinnerTicksWhileCurrentSessionIdle(t *testing.T) {
 		t.Fatalf("expected advanced spinner frame in browser view:\n%s", viewAfter)
 	}
 }
+
+func TestBroadcastSessionStateForOtherSessionDoesNotOverwriteCurrentSessionState(t *testing.T) {
+	model := NewBasicStateModel()
+	model.Initialized = true
+	model.ViewWidth, model.ViewHeight = 100, 30
+	model.SessionID = "session-current"
+	model.SessionRole = "controller"
+	model.SessionState = wire.SessionStateAttached
+
+	// Broadcast state for another session enters running: must NOT clobber current SessionState,
+	// but MUST record the other session in RunningSessions.
+	updated, _ := model.Update(hubSessionStateMsg{
+		SessionID: "session-other",
+		State:     wire.SessionStateRunning,
+	})
+	model = updated.(BasicStateModel)
+	if model.SessionState != wire.SessionStateAttached {
+		t.Fatalf("SessionState overwritten by other session broadcast: got %q, want %q", model.SessionState, wire.SessionStateAttached)
+	}
+	if !model.RunningSessions["session-other"] || !model.hasRunningSession() {
+		t.Fatalf("RunningSessions = %+v, want session-other tracked as running", model.RunningSessions)
+	}
+
+	// Broadcast state for another session finishing as idle+unread: still does not clobber
+	// current SessionState, and clears session-other from RunningSessions.
+	updated, _ = model.Update(hubSessionStateMsg{
+		SessionID: "session-other",
+		State:     wire.SessionStateIdle,
+		Unread:    true,
+	})
+	model = updated.(BasicStateModel)
+	if model.SessionState != wire.SessionStateAttached {
+		t.Fatalf("SessionState overwritten by other session idle broadcast: got %q, want %q", model.SessionState, wire.SessionStateAttached)
+	}
+	if model.hasRunningSession() {
+		t.Fatalf("hasRunningSession() = true after other session went idle: RunningSessions=%+v", model.RunningSessions)
+	}
+}

@@ -441,3 +441,94 @@ func TestRemoteClientDataRPCMethods(t *testing.T) {
 		t.Fatalf("newest available = %+v available=%v, want session-7", summary, available)
 	}
 }
+
+func TestRemoteClientSessionIDTrackedAcrossLifecycle(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	if got := client.SessionID(); got != "" {
+		t.Fatalf("initial SessionID() = %q, want empty", got)
+	}
+
+	// CreateSession seeds SessionID.
+	createErr := make(chan error, 1)
+	go func() {
+		_, err := client.CreateSession("/work/a")
+		createErr <- err
+	}()
+	req := fake.awaitRequest(t)
+	fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.SessionsAttachResult{
+		SessionID: "sess-created",
+		Role:      "controller",
+		Session:   &wire.SessionSummary{ID: "sess-created", Directory: "/work/a"},
+	})})
+	if err := <-createErr; err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if got := client.SessionID(); got != "sess-created" {
+		t.Fatalf("SessionID after CreateSession = %q, want sess-created", got)
+	}
+
+	// AttachSession updates SessionID.
+	attachErr := make(chan error, 1)
+	go func() {
+		_, err := client.AttachSession("sess-attached")
+		attachErr <- err
+	}()
+	req = fake.awaitRequest(t)
+	fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.SessionsAttachResult{
+		SessionID: "sess-attached",
+		Role:      "controller",
+	})})
+	if err := <-attachErr; err != nil {
+		t.Fatalf("AttachSession: %v", err)
+	}
+	if got := client.SessionID(); got != "sess-attached" {
+		t.Fatalf("SessionID after AttachSession = %q, want sess-attached", got)
+	}
+
+	// ViewSession updates SessionID.
+	viewErr := make(chan error, 1)
+	go func() {
+		_, err := client.ViewSession("sess-viewed")
+		viewErr <- err
+	}()
+	req = fake.awaitRequest(t)
+	fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.SessionsAttachResult{
+		SessionID: "sess-viewed",
+		Role:      "viewer",
+	})})
+	if err := <-viewErr; err != nil {
+		t.Fatalf("ViewSession: %v", err)
+	}
+	if got := client.SessionID(); got != "sess-viewed" {
+		t.Fatalf("SessionID after ViewSession = %q, want sess-viewed", got)
+	}
+
+	// RestoreCommit updates SessionID.
+	restoreErr := make(chan error, 1)
+	go func() {
+		_, err := client.RestoreCommit("attach-1")
+		restoreErr <- err
+	}()
+	req = fake.awaitRequest(t)
+	fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.PrepareRestoreResult{
+		AttachID: "attach-1",
+		Session:  wire.SessionSummary{ID: "sess-restored", Directory: "/work/b"},
+	})})
+	if err := <-restoreErr; err != nil {
+		t.Fatalf("RestoreCommit: %v", err)
+	}
+	if got := client.SessionID(); got != "sess-restored" {
+		t.Fatalf("SessionID after RestoreCommit = %q, want sess-restored", got)
+	}
+
+	// SetRestoredBaseline updates SessionID.
+	client.SetRestoredBaseline(wire.PrepareRestoreResult{
+		Session: wire.SessionSummary{ID: "sess-baseline", Directory: "/work/c"},
+	})
+	if got := client.SessionID(); got != "sess-baseline" {
+		t.Fatalf("SessionID after SetRestoredBaseline = %q, want sess-baseline", got)
+	}
+}

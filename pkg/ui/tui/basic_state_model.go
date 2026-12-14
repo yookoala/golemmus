@@ -621,6 +621,9 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 	if dirProvider, ok := client.(interface{ SessionDirectory() string }); ok {
 		m.SessionDirectory = dirProvider.SessionDirectory()
 	}
+	if idProvider, ok := client.(interface{ SessionID() string }); ok {
+		m.SessionID = idProvider.SessionID()
+	}
 	m.setInitialSessionTitle(initialTitle)
 	m.OutputBox.Title = m.SessionTitle
 	m.Agent = client
@@ -868,20 +871,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// its session; the global handler below still applies the view-level
 		// role/state effects.
 		m.refreshBrowserRowFromSessionState(wire.SessionStateParams(msg))
-		if m.SessionBrowserVisible && m.SessionBrowser.HasRunningRow() {
-			if spinCmd := m.ensureBrowserSpinnerTick(); spinCmd != nil {
-				// Let the global handler below also run on hubSessionStateMsg;
-				// attach spinCmd after GlobalState.Update via a local batch.
-				previousGlobalState := m.GlobalState
-				_ = previousGlobalState
-				sessionUpdate := (&m.GlobalState).Update(msg)
-				m.syncSessionTitle()
-				if sessionUpdate.Command != nil {
-					return m, tea.Batch(sessionUpdate.Command, spinCmd)
-				}
-				return m, spinCmd
-			}
-		}
 	case subagentControlResultMsg:
 		if msg.err != nil {
 			m.SessionError = msg.err.Error()
@@ -974,6 +963,15 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if _, isSpin := msg.(spinnerTickMsg); isSpin && m.SessionBrowserVisible && m.SessionBrowser.HasRunningRow() {
 			m.SessionBrowser.AdvanceSpinner()
+			if nextTick := m.ensureBrowserSpinnerTick(); nextTick != nil {
+				if sessionUpdate.Command == nil {
+					sessionUpdate.Command = nextTick
+				} else {
+					sessionUpdate.Command = tea.Batch(sessionUpdate.Command, nextTick)
+				}
+			}
+		}
+		if _, isHubState := msg.(hubSessionStateMsg); isHubState && m.SessionBrowserVisible && m.SessionBrowser.HasRunningRow() {
 			if nextTick := m.ensureBrowserSpinnerTick(); nextTick != nil {
 				if sessionUpdate.Command == nil {
 					sessionUpdate.Command = nextTick
