@@ -682,3 +682,37 @@ func discoverProvider(t *testing.T, key string, providerConfig provider.Provider
 	}
 	return cfg, server
 }
+
+func TestProxyForwardsLlamaServerPropsQueryParams(t *testing.T) {
+	modelID := "org/model:q4 k"
+	var gotModel, gotAutoload string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/props" {
+			http.NotFound(w, r)
+			return
+		}
+		gotModel = r.URL.Query().Get("model")
+		gotAutoload = r.URL.Query().Get("autoload")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"role":"model","default_generation_settings":{"n_ctx":524288},"model_path":"/models/m.gguf","total_slots":1}`)
+	}))
+	defer upstream.Close()
+
+	cfg, proxyServer := discoverProvider(t, "llama", provider.ProviderConfig{
+		Type:    "llama-server",
+		BaseURL: upstream.URL,
+	})
+	defer proxyServer.Close()
+
+	pCfg := cfg.Providers["llama"]
+	info, err := provider.LlamaServerGetModelInfo(proxyServer.Client(), &pCfg, modelID)
+	if err != nil {
+		t.Fatalf("LlamaServerGetModelInfo via proxy: %v", err)
+	}
+	if gotModel != modelID || gotAutoload != "false" {
+		t.Fatalf("proxied /props query = model:%q autoload:%q, want %q / false", gotModel, gotAutoload, modelID)
+	}
+	if info.ContextSize != 524288 {
+		t.Fatalf("ContextSize = %d, want 524288", info.ContextSize)
+	}
+}

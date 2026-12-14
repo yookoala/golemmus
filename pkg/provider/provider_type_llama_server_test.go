@@ -124,3 +124,141 @@ func TestLlamaServerPingRejectsUnavailableStatus(t *testing.T) {
 		t.Fatal("expected unavailable health response to fail")
 	}
 }
+
+func TestParseLlamaServerCtxSizeArg(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{name: "empty", args: nil, want: 0},
+		{name: "long_space", args: []string{"--ctx-size", "1048576"}, want: 1048576},
+		{name: "long_equals", args: []string{"--ctx-size=65536"}, want: 65536},
+		{name: "short_space", args: []string{"-c", "32768"}, want: 32768},
+		{name: "short_equals", args: []string{"-c=16384"}, want: 16384},
+		{name: "last_wins", args: []string{"--ctx-size", "32768", "-c=131072", "--ctx-size=262144"}, want: 262144},
+		{name: "zero_native_gguf", args: []string{"--ctx-size", "0"}, want: 0},
+		{name: "zero_overrides_earlier", args: []string{"--ctx-size", "32768", "--ctx-size=0"}, want: 0},
+		{name: "negative_ignored", args: []string{"--ctx-size", "65536", "-c", "-100"}, want: 65536},
+		{name: "malformed_ignored", args: []string{"--ctx-size=abc", "-c", "notanint"}, want: 0},
+		{name: "trailing_flag_no_value", args: []string{"--threads", "8", "--ctx-size"}, want: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseLlamaServerCtxSizeArg(tc.args); got != tc.want {
+				t.Fatalf("parseLlamaServerCtxSizeArg(%v) = %d, want %d", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLlamaServerRouterModeLoadedWithURLEncodedModelID(t *testing.T) {
+	modelID := "org/qwen3:32b q4_k"
+	var gotModel, gotAutoload string
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/props" {
+			t.Fatalf("unexpected path %q (should resolve in 1 round trip)", r.URL.Path)
+		}
+		gotModel = r.URL.Query().Get("model")
+		gotAutoload = r.URL.Query().Get("autoload")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"role":"model","default_generation_settings":{"n_ctx":1048576},"model_path":"/models/qwen3.gguf","total_slots":4}`)
+	}))
+	defer server.Close()
+
+	info, err := LlamaServerGetModelInfo(server.Client(), &ProviderConfig{BaseURL: server.URL}, modelID)
+	if err != nil {
+		t.Fatalf("LlamaServerGetModelInfo: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("HTTP calls = %d, want 1", calls)
+	}
+	if gotModel != modelID || gotAutoload != "false" {
+		t.Fatalf("query params = model:%q autoload:%q, want %q / false", gotModel, gotAutoload, modelID)
+	}
+	if info.ContextSize != 1048576 {
+		t.Fatalf("ContextSize = %d, want 1048576", info.ContextSize)
+	}
+}
+
+func TestLlamaServerRouterModeUnloadedFallbackAndRouterRejection(t *testing.T) {
+	t.Run("unloaded_uses_status_args", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/props":
+				// Router rejects unloaded model when autoload=false.
+				http.Error(w, `{"error":"model not loaded"}`, http.StatusServiceUnavailable)
+			case "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"data":[{"id":"qwen-1m","status":{"value":"unloaded","args":["llama-server","--ctx-size","1048576","-ngl","99"]}}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		info, err := LlamaServerGetModelInfo(server.Client(), &ProviderConfig{BaseURL: server.URL}, "qwen-1m")
+		if err != nil {
+			t.Fatalf("LlamaServerGetModelInfo: %v", err)
+		}
+		if info.ContextSize != 1048576 {
+			t.Fatalf("ContextSize = %d, want 1048576", info.ContextSize)
+		}
+		if info.Attributes["status"] != "unloaded" {
+			t.Fatalf("status attr = %v, want unloaded", info.Attributes["status"])
+		}
+		if args, ok := info.Attributes["args"].([]string); !ok || len(args) == 0 {
+			t.Fatalf("args attr = %v, want non-empty []string", info.Attributes["args"])
+		}
+	})
+
+	t.Run("rejects_role_router_props_and_falls_back_to_v1_models", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/props":
+				w.Header().Set("Content-Type", "application/json")
+				// Router process returns its own role:"router" with bogus n_ctx 4096.
+				fmt.Fprint(w, `{"role":"router","default_generation_settings":{"n_ctx":4096}}`)
+			case "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"data":[{"id":"big-model","status":{"value":"unloaded","args":["--ctx-size=262144"]}}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		info, err := LlamaServerGetModelInfo(server.Client(), &ProviderConfig{BaseURL: server.URL}, "big-model")
+		if err != nil {
+			t.Fatalf("LlamaServerGetModelInfo: %v", err)
+		}
+		if info.ContextSize != 262144 {
+			t.Fatalf("ContextSize = %d, want 262144 (must reject role:router n_ctx 4096)", info.ContextSize)
+		}
+	})
+
+	t.Run("unloaded_native_gguf_ctx_size_0", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/props":
+				http.Error(w, "not loaded", http.StatusBadRequest)
+			case "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"data":[{"id":"native-model","status":{"value":"unloaded","args":["--ctx-size","0"]}}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		info, err := LlamaServerGetModelInfo(server.Client(), &ProviderConfig{BaseURL: server.URL}, "native-model")
+		if err != nil {
+			t.Fatalf("LlamaServerGetModelInfo: %v", err)
+		}
+		if info.ContextSize != 0 || info.Attributes["status"] != "unloaded" {
+			t.Fatalf("info = %+v, want ContextSize=0 status=unloaded", info)
+		}
+	})
+}

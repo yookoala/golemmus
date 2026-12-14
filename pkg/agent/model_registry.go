@@ -191,9 +191,11 @@ func (r *modelRegistry) ResolveContextAndTrigger(ctx context.Context, logger *sl
 		case res := <-done:
 			if res.ok {
 				contextSize = res.size
-				r.contextSizeMu.Lock()
-				r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh}
-				r.contextSizeMu.Unlock()
+				if contextSize > 0 {
+					r.contextSizeMu.Lock()
+					r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh}
+					r.contextSizeMu.Unlock()
+				}
 			}
 		case <-lookupCtx.Done():
 			if ok {
