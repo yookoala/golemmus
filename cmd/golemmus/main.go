@@ -44,6 +44,10 @@ var tuiHubAddress string
 // tuiHubMode optionally overrides config hub.mode ("semi-persistent" or "ephemeral").
 var tuiHubMode string
 
+// runHubTUI is the hub-backed TUI launcher seam; production defaults to
+// tui.RunWithHub and tests can stub it to avoid opening /dev/tty.
+var runHubTUI = tui.RunWithHub
+
 func main() {
 	logFile, err := configureFileLogger()
 	if err != nil {
@@ -657,7 +661,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 			return
 		}
 	}
-	if err := tui.RunWithHub(firstMessage, transport.client); err != nil {
+	if err := runHubTUI(firstMessage, transport.client); err != nil {
 		l.Error("TUI failed", "error", err)
 		fmt.Fprintf(os.Stderr, "Error running TUI: %v\n", err)
 		return

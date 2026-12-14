@@ -2059,7 +2059,10 @@ func hubPathWarningFixture(t *testing.T) string {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go daemon.ServeListener(ctx, listener)
+	prevRunHubTUI := runHubTUI
+	runHubTUI = func(string, tui.AgentClient, ...tui.DataClient) error { return nil }
 	t.Cleanup(func() {
+		runHubTUI = prevRunHubTUI
 		daemon.Close()
 		cancel()
 		if err := a.Exit(); err != nil {
