@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/yookoala/golemmus/pkg/provider"
 	"gopkg.in/yaml.v3"
@@ -34,6 +36,9 @@ func ParseBytes(data []byte) (*Config, error) {
 		return nil, err
 	}
 	if _, err := cfg.EnterKeyMode(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.HubMode(); err != nil {
 		return nil, err
 	}
 	for key, providerConfig := range cfg.Providers {
@@ -131,6 +136,41 @@ func RemoveProviderBytes(data []byte, key string) ([]byte, error) {
 		removeMapping(providers, key)
 	}
 	return encodeDocument(doc)
+}
+
+// UpdateHubModeBytes updates hub.mode in a YAML config document while
+// preserving surrounding comments and formatting.
+func UpdateHubModeBytes(data []byte, mode string) ([]byte, error) {
+	doc, root, err := parseMappingDocument(data)
+	if err != nil {
+		return nil, err
+	}
+	hubNode, err := ensureMapping(root, "hub")
+	if err != nil {
+		return nil, err
+	}
+	setString(hubNode, "mode", strings.TrimSpace(mode))
+	return encodeValidatedDocument(doc)
+}
+
+// UpdateHubModeFile updates hub.mode in config.yaml, creating the file and
+// parent directories if they do not exist yet.
+func UpdateHubModeFile(path, mode string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if os.IsNotExist(err) {
+		data = []byte("default_provider: \"\"\nproviders:\n")
+	}
+	updated, err := UpdateHubModeBytes(data, mode)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, updated, 0644)
 }
 
 // UpdateTopLevelBytes sets or clears the top-level proxy and provider settings.

@@ -44,9 +44,10 @@ const authFailure = "authentication failed"
 // accounting, an idle close mirroring the executor daemon, and the shutdown
 // RPC's graceful exit path.
 type Daemon struct {
-	hub         *Hub
-	token       string
-	idleTimeout time.Duration
+	hub          *Hub
+	token        string
+	idleTimeout  time.Duration
+	exitWhenIdle bool
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -57,24 +58,35 @@ type Daemon struct {
 
 	mu         sync.Mutex
 	clients    int
+	hadClient  bool
 	lastActive time.Time
 }
 
 // NewDaemon wraps a hub with the authenticated transport and registers the
 // daemon's graceful close as the hub's shutdown hook.
 func NewDaemon(h *Hub, token string, idleTimeout time.Duration) *Daemon {
+	return NewDaemonWithOptions(h, token, idleTimeout, false)
+}
+
+// NewDaemonWithOptions wraps a hub with configurable idleTimeout and
+// exitWhenIdle behavior. When exitWhenIdle is true, the daemon stays alive
+// while any session runtime is running and exits cleanly shortly after zero
+// clients are connected and all sessions are idle (provided at least one client
+// has connected).
+func NewDaemonWithOptions(h *Hub, token string, idleTimeout time.Duration, exitWhenIdle bool) *Daemon {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Daemon{
-		hub:         h,
-		token:       token,
-		idleTimeout: idleTimeout,
-		ctx:         ctx,
-		cancel:      cancel,
-		done:        make(chan struct{}),
-		lastActive:  time.Now(),
+		hub:          h,
+		token:        token,
+		idleTimeout:  idleTimeout,
+		exitWhenIdle: exitWhenIdle,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		lastActive:   time.Now(),
 	}
 	h.SetShutdownHook(d.Close)
-	if idleTimeout > 0 {
+	if idleTimeout > 0 || exitWhenIdle {
 		go d.watchIdle()
 	}
 	return d
@@ -140,6 +152,7 @@ func (d *Daemon) serveConn(conn net.Conn) {
 	}
 	d.mu.Lock()
 	d.clients++
+	d.hadClient = true
 	d.mu.Unlock()
 	d.hub.serveReader(activity, activity.reader)
 	d.mu.Lock()
@@ -193,9 +206,19 @@ func (d *Daemon) writeFrame(conn net.Conn, response wire.Response) bool {
 // window that closes the daemon only while zero clients are connected and no
 // session runtime is actively running in the background.
 func (d *Daemon) watchIdle() {
-	interval := d.idleTimeout / 4
-	if interval <= 0 || interval > 250*time.Millisecond {
-		interval = 250 * time.Millisecond
+	exitGrace := time.Second
+	if d.exitWhenIdle && d.idleTimeout > 0 && d.idleTimeout < exitGrace {
+		exitGrace = d.idleTimeout
+	}
+	interval := 250 * time.Millisecond
+	if d.idleTimeout > 0 && d.idleTimeout/4 < interval {
+		interval = d.idleTimeout / 4
+	}
+	if d.exitWhenIdle && exitGrace/4 < interval {
+		interval = exitGrace / 4
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -209,9 +232,17 @@ func (d *Daemon) watchIdle() {
 			if running {
 				d.lastActive = time.Now()
 			}
-			idle := !running && d.clients == 0 && time.Since(d.lastActive) >= d.idleTimeout
+			shouldExit := false
+			if !running && d.clients == 0 {
+				elapsed := time.Since(d.lastActive)
+				if d.exitWhenIdle && d.hadClient && elapsed >= exitGrace {
+					shouldExit = true
+				} else if d.idleTimeout > 0 && elapsed >= d.idleTimeout {
+					shouldExit = true
+				}
+			}
 			d.mu.Unlock()
-			if idle {
+			if shouldExit {
 				d.Close()
 				return
 			}
@@ -304,8 +335,9 @@ type DaemonOptions struct {
 	ListenAddr  string
 	Token       string
 	ConfigToken string
-	WorkDir     string
-	IdleTimeout time.Duration
+	WorkDir      string
+	IdleTimeout  time.Duration
+	ExitWhenIdle bool
 	// DetachGrace overrides how long an unattached session runtime stays
 	// alive holding its lease (zero: hub.DefaultDetachGrace).
 	DetachGrace time.Duration
@@ -402,7 +434,7 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 	if err != nil {
 		return err
 	}
-	d := NewDaemon(h, token, opts.IdleTimeout)
+	d := NewDaemonWithOptions(h, token, opts.IdleTimeout, opts.ExitWhenIdle)
 
 	ln, err := listenDaemonTransport(opts)
 	if err != nil {

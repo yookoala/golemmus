@@ -79,6 +79,63 @@ func TestConfigEnterKeyModeValidation(t *testing.T) {
 	}
 }
 
+func TestConfigHubModeValidationAndRoundTrip(t *testing.T) {
+	// Default when unset is semi-persistent.
+	cfg, err := ParseBytes([]byte("default_provider: openai\nproviders: {}\n"))
+	if err != nil {
+		t.Fatalf("parse default config: %v", err)
+	}
+	if mode, err := cfg.HubMode(); err != nil || mode != HubModeSemiPersistent {
+		t.Fatalf("default HubMode() = %q, %v; want %q, nil", mode, err, HubModeSemiPersistent)
+	}
+
+	// Explicit ephemeral and semi-persistent succeed.
+	for _, want := range []string{HubModeEphemeral, HubModeSemiPersistent} {
+		c, err := ParseBytes([]byte("providers: {}\nhub:\n  mode: " + want + "\n"))
+		if err != nil {
+			t.Fatalf("ParseBytes(%q): %v", want, err)
+		}
+		if got, err := c.HubMode(); err != nil || got != want {
+			t.Fatalf("HubMode() = %q, %v; want %q", got, err, want)
+		}
+	}
+
+	// Invalid hub.mode fails validation.
+	if _, err := ParseBytes([]byte("providers: {}\nhub:\n  mode: bogus\n")); err == nil {
+		t.Fatal("expected invalid hub.mode to fail validation")
+	}
+
+	// UpdateHubModeBytes preserves comments and unrelated fields.
+	raw := []byte("# user comment\ndefault_provider: openai\nproviders: {}\nhub:\n  # hub comment\n  work_dir: /tmp/work\n")
+	updated, err := UpdateHubModeBytes(raw, HubModeEphemeral)
+	if err != nil {
+		t.Fatalf("UpdateHubModeBytes: %v", err)
+	}
+	if !strings.Contains(string(updated), "# user comment") || !strings.Contains(string(updated), "# hub comment") || !strings.Contains(string(updated), "work_dir: /tmp/work") {
+		t.Fatalf("UpdateHubModeBytes lost comments or fields:\n%s", string(updated))
+	}
+	parsed, err := ParseBytes(updated)
+	if err != nil {
+		t.Fatalf("ParseBytes(updated): %v", err)
+	}
+	if got, _ := parsed.HubMode(); got != HubModeEphemeral {
+		t.Fatalf("round-trip HubMode() = %q, want %q", got, HubModeEphemeral)
+	}
+
+	// UpdateHubModeFile creates missing file cleanly.
+	path := filepath.Join(t.TempDir(), "sub", "config.yaml")
+	if err := UpdateHubModeFile(path, HubModeSemiPersistent); err != nil {
+		t.Fatalf("UpdateHubModeFile: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, _ := loaded.HubMode(); got != HubModeSemiPersistent {
+		t.Fatalf("loaded HubMode() = %q, want %q", got, HubModeSemiPersistent)
+	}
+}
+
 func TestLoadSessionRetentionDefaultsAndValidation(t *testing.T) {
 	writeConfig := func(t *testing.T, content string) string {
 		t.Helper()

@@ -27,9 +27,31 @@ type Config struct {
 
 // HubConfig carries the hub daemon's persistent settings. Token overrides the
 // generated token file; WorkDir sets the hub's default session directory.
+const (
+	// HubModeSemiPersistent keeps the local hub alive while any session is
+	// running after clients disconnect, and exits cleanly once all sessions are
+	// idle. This is the default when hub.mode is unset.
+	HubModeSemiPersistent = "semi-persistent"
+	// HubModeEphemeral runs a private hub per TUI process and terminates it
+	// immediately when the client exits.
+	HubModeEphemeral = "ephemeral"
+)
+
 type HubConfig struct {
 	Token   string `yaml:"token,omitempty"`
 	WorkDir string `yaml:"work_dir,omitempty"`
+	Mode    string `yaml:"mode,omitempty"`
+}
+
+func (cfg Config) HubMode() (string, error) {
+	switch strings.TrimSpace(cfg.Hub.Mode) {
+	case "", HubModeSemiPersistent:
+		return HubModeSemiPersistent, nil
+	case HubModeEphemeral:
+		return HubModeEphemeral, nil
+	default:
+		return "", fmt.Errorf("invalid hub.mode %q: must be %q or %q", cfg.Hub.Mode, HubModeSemiPersistent, HubModeEphemeral)
+	}
 }
 
 type TUIConfig struct {
@@ -439,6 +461,9 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	if _, err := cfg.EnterKeyMode(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.HubMode(); err != nil {
 		return nil, err
 	}
 

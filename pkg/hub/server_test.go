@@ -307,3 +307,102 @@ func TestDaemonWatchIdleSkipsExitWhileSessionRunning(t *testing.T) {
 	case <-time.After(350 * time.Millisecond):
 	}
 }
+
+func TestDaemonExitWhenIdle(t *testing.T) {
+	t.Run("stays_alive_while_running_then_exits_when_idle", func(t *testing.T) {
+		server := slowStreamingMockServer(t, "finish in bg", 4, 80*time.Millisecond)
+		defer server.Close()
+		database := openTestDatabase(t)
+		dir := testSessionDirectory(t)
+		cfg := supervisorConfigFor(server.URL, database, dir)
+		cfg.DetachGrace = time.Minute
+		h, err := newSupervisedHub(cfg)
+		if err != nil {
+			t.Fatalf("supervised hub: %v", err)
+		}
+		d := NewDaemonWithOptions(h, "test-token", 80*time.Millisecond, true)
+		socketPath := filepath.Join(t.TempDir(), "hub.sock")
+		listener, err := net.Listen("unix", socketPath)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- d.ServeListener(ctx, listener) }()
+		defer func() { cancel(); d.Close() }()
+
+		client := dialHubDaemon(t, socketPath)
+		if err := client.send(authRequest("auth-1", "test-token")); err != nil {
+			t.Fatalf("auth send: %v", err)
+		}
+		if frame := awaitFrame(t, client, 5*time.Second); frame.Error != "" {
+			t.Fatalf("auth failed: %s", frame.Error)
+		}
+		created := decodeAttachResult(t, mustRPC(t, client, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+		mustRPC(t, client, "send", wire.MethodSend, wire.SendParams{
+			Request: agent.Request{Content: "run in bg", TurnID: "bg-turn"},
+		})
+		waitFor(t, "session to enter running state", func() bool {
+			rt := h.sup.runtimeFor(created.SessionID)
+			return rt != nil && h.sup.publicState(rt) == wire.SessionStateRunning
+		})
+
+		// Disconnect client while session is running: daemon stays alive.
+		client.conn.Close()
+		select {
+		case err := <-serveErr:
+			t.Fatalf("ExitWhenIdle daemon exited while session was running: %v", err)
+		case <-time.After(180 * time.Millisecond):
+		}
+
+		// Once session finishes and becomes idle, daemon exits cleanly on its own.
+		select {
+		case err := <-serveErr:
+			if err != nil {
+				t.Fatalf("daemon ServeListener error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ExitWhenIdle daemon did not exit after background session became idle")
+		}
+	})
+
+	t.Run("exits_after_idle_client_disconnects", func(t *testing.T) {
+		server := streamingMockServer(t, "quick")
+		defer server.Close()
+		database := openTestDatabase(t)
+		dir := testSessionDirectory(t)
+		cfg := supervisorConfigFor(server.URL, database, dir)
+		h, err := newSupervisedHub(cfg)
+		if err != nil {
+			t.Fatalf("supervised hub: %v", err)
+		}
+		d := NewDaemonWithOptions(h, "test-token", 60*time.Millisecond, true)
+		socketPath := filepath.Join(t.TempDir(), "hub.sock")
+		listener, err := net.Listen("unix", socketPath)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- d.ServeListener(ctx, listener) }()
+		defer func() { cancel(); d.Close() }()
+
+		client := dialHubDaemon(t, socketPath)
+		if err := client.send(authRequest("auth-1", "test-token")); err != nil {
+			t.Fatalf("auth send: %v", err)
+		}
+		if frame := awaitFrame(t, client, 5*time.Second); frame.Error != "" {
+			t.Fatalf("auth failed: %s", frame.Error)
+		}
+		client.conn.Close()
+
+		select {
+		case err := <-serveErr:
+			if err != nil {
+				t.Fatalf("daemon ServeListener error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ExitWhenIdle daemon did not exit after idle client disconnected")
+		}
+	})
+}
