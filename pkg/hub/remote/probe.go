@@ -1,0 +1,236 @@
+package remote
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// RemoteProbe captures environment, binary, and config facts from a remote host.
+type RemoteProbe struct {
+	OS                string
+	Arch              string
+	GoArch            string
+	BinDir            string
+	BinaryPath        string
+	BinaryExists      bool
+	InstalledVersion  string
+	InstalledCommit   string
+	InstalledProtocol int
+	LegacyBinary      bool
+	GoVersion         string
+	ConfigPath        string
+	ConfigExists      bool
+}
+
+// CompatStatus classifies the remote golemmus-hub binary against the local client.
+type CompatStatus string
+
+const (
+	CompatMissing      CompatStatus = "missing"
+	CompatIncompatible CompatStatus = "incompatible"
+	CompatOutdated     CompatStatus = "outdated"
+	CompatUpToDate     CompatStatus = "up_to_date"
+)
+
+const remoteProbeScript = `
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m)
+BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"
+BIN_PATH="$BIN_DIR/golemmus-hub"
+BIN_EXISTS=0
+FOUND_BIN=""
+if [ -x "$BIN_PATH" ]; then
+  BIN_EXISTS=1
+  FOUND_BIN="$BIN_PATH"
+elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then
+  BIN_EXISTS=1
+  FOUND_BIN="$FOUND_PATH"
+fi
+VER_JSON=""
+VER_PLAIN=""
+if [ "$BIN_EXISTS" = "1" ]; then
+  VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true)
+  if [ -z "$VER_JSON" ]; then
+    VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true)
+  fi
+fi
+GO_VER=$(go version 2>/dev/null || true)
+CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"
+CFG_EXISTS=0
+if [ -f "$CFG_PATH" ]; then
+  CFG_EXISTS=1
+fi
+printf 'OS=%s\n' "$OS"
+printf 'ARCH=%s\n' "$ARCH"
+printf 'BIN_DIR=%s\n' "$BIN_DIR"
+printf 'BIN_PATH=%s\n' "${FOUND_BIN:-$BIN_PATH}"
+printf 'BIN_EXISTS=%s\n' "$BIN_EXISTS"
+printf 'VER_JSON=%s\n' "$VER_JSON"
+printf 'VER_PLAIN=%s\n' "$VER_PLAIN"
+printf 'GO_VER=%s\n' "$GO_VER"
+printf 'CFG_PATH=%s\n' "$CFG_PATH"
+printf 'CFG_EXISTS=%s\n' "$CFG_EXISTS"
+`
+
+// MapGoArch translates `uname -m` values to Go GOARCH names.
+func MapGoArch(unameArch string) string {
+	switch strings.ToLower(strings.TrimSpace(unameArch)) {
+	case "x86_64", "amd64":
+		return "amd64"
+	case "aarch64", "arm64":
+		return "arm64"
+	case "armv7l", "armv6l", "arm":
+		return "arm"
+	case "i386", "i686", "386":
+		return "386"
+	case "riscv64":
+		return "riscv64"
+	default:
+		return strings.ToLower(strings.TrimSpace(unameArch))
+	}
+}
+
+// ProbeRemote gathers remote OS, arch, install dir, golemmus-hub version/protocol,
+// Go toolchain, and config existence in a single POSIX sh -lc call.
+func ProbeRemote(ctx context.Context, runner SSHRunner, target Target) (*RemoteProbe, error) {
+	res, err := runner.RunSSH(ctx, target, remoteProbeScript, nil)
+	if err != nil {
+		return nil, fmt.Errorf("probe remote %s: %w (stderr: %s)", target.Host, err, strings.TrimSpace(res.Stderr))
+	}
+	probe := &RemoteProbe{}
+	var verJSON, verPlain string
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "OS":
+			probe.OS = strings.TrimSpace(v)
+		case "ARCH":
+			probe.Arch = strings.TrimSpace(v)
+			probe.GoArch = MapGoArch(probe.Arch)
+		case "BIN_DIR":
+			probe.BinDir = strings.TrimSpace(v)
+		case "BIN_PATH":
+			probe.BinaryPath = strings.TrimSpace(v)
+		case "BIN_EXISTS":
+			probe.BinaryExists = strings.TrimSpace(v) == "1"
+		case "VER_JSON":
+			verJSON = strings.TrimSpace(v)
+		case "VER_PLAIN":
+			verPlain = strings.TrimSpace(v)
+		case "GO_VER":
+			probe.GoVersion = strings.TrimSpace(v)
+		case "CFG_PATH":
+			probe.ConfigPath = strings.TrimSpace(v)
+		case "CFG_EXISTS":
+			probe.ConfigExists = strings.TrimSpace(v) == "1"
+		}
+	}
+	if probe.BinaryExists {
+		if verJSON != "" {
+			var parsed struct {
+				Version  string `json:"version"`
+				Commit   string `json:"commit"`
+				Protocol int    `json:"protocol"`
+			}
+			if err := json.Unmarshal([]byte(verJSON), &parsed); err == nil && parsed.Protocol > 0 {
+				probe.InstalledVersion = strings.TrimSpace(parsed.Version)
+				probe.InstalledCommit = strings.TrimSpace(parsed.Commit)
+				probe.InstalledProtocol = parsed.Protocol
+			} else {
+				probe.LegacyBinary = true
+				probe.InstalledVersion = verPlain
+			}
+		} else {
+			probe.LegacyBinary = true
+			probe.InstalledVersion = verPlain
+		}
+	}
+	return probe, nil
+}
+
+// CheckCompatibility classifies the remote binary status relative to the local
+// client version, commit, and minimum supported hub protocol version.
+func CheckCompatibility(probe *RemoteProbe, localVersion, localCommit string) (CompatStatus, string) {
+	if probe == nil || !probe.BinaryExists {
+		return CompatMissing, "golemmus-hub is not installed on the remote host"
+	}
+	if probe.LegacyBinary || probe.InstalledProtocol < wire.MinHubProtocolVersion {
+		return CompatIncompatible, fmt.Sprintf("installed golemmus-hub (%s) does not support protocol v%d", nonEmpty(probe.InstalledVersion, "legacy"), wire.MinHubProtocolVersion)
+	}
+	localSem, localOK := parseSemver(localVersion)
+	remoteSem, remoteOK := parseSemver(probe.InstalledVersion)
+	if localOK && remoteOK {
+		cmp := compareSemver(remoteSem, localSem)
+		if cmp < 0 {
+			return CompatOutdated, fmt.Sprintf("installed %s is older than local %s", probe.InstalledVersion, localVersion)
+		}
+		if cmp == 0 && localCommit != "" && probe.InstalledCommit != "" && probe.InstalledCommit != localCommit {
+			return CompatOutdated, fmt.Sprintf("installed commit %s differs from local %s", probe.InstalledCommit, localCommit)
+		}
+		return CompatUpToDate, fmt.Sprintf("installed %s (protocol v%d) is up to date", probe.InstalledVersion, probe.InstalledProtocol)
+	}
+	if localCommit != "" && probe.InstalledCommit != "" && probe.InstalledCommit != localCommit {
+		return CompatOutdated, fmt.Sprintf("installed commit %s differs from local %s", probe.InstalledCommit, localCommit)
+	}
+	return CompatUpToDate, fmt.Sprintf("installed %s (protocol v%d) is compatible", nonEmpty(probe.InstalledVersion, "dev"), probe.InstalledProtocol)
+}
+
+func nonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return v
+	}
+	return fallback
+}
+
+type semver struct {
+	major, minor, patch int
+}
+
+func parseSemver(raw string) (semver, bool) {
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(s, " (-"); idx > 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimPrefix(s, "v")
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return semver{}, false
+	}
+	maj, err1 := strconv.Atoi(parts[0])
+	min, err2 := strconv.Atoi(parts[1])
+	pat, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return semver{}, false
+	}
+	return semver{major: maj, minor: min, patch: pat}, true
+}
+
+func compareSemver(a, b semver) int {
+	switch {
+	case a.major != b.major:
+		if a.major < b.major {
+			return -1
+		}
+		return 1
+	case a.minor != b.minor:
+		if a.minor < b.minor {
+			return -1
+		}
+		return 1
+	case a.patch != b.patch:
+		if a.patch < b.patch {
+			return -1
+		}
+		return 1
+	default:
+		return 0
+	}
+}
