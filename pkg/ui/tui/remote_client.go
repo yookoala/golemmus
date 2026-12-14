@@ -557,7 +557,7 @@ func (c *RemoteAgentClient) SessionsList(directory string) ([]component.SessionB
 	for _, info := range infos {
 		rows = append(rows, component.SessionBrowserRow{
 			ID: info.ID, Directory: info.Directory, Title: info.Title, Preview: info.Preview,
-			State: info.State, Live: info.Live, UpdatedAt: info.UpdatedAt,
+			State: info.State, Live: info.Live, Unread: info.Unread, UpdatedAt: info.UpdatedAt,
 		})
 	}
 	return rows, nil

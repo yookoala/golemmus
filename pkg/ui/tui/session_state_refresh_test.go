@@ -1,8 +1,12 @@
 package tui
 
 import (
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -63,14 +67,15 @@ func TestBrowserRowsRefreshFromSessionState(t *testing.T) {
 		t.Fatalf("row-a after running = %+v, want state=running live=true", row)
 	}
 
-	// Set a stale Busy offer on row-a, then transition to idle: the open row
-	// flips to idle (Live=false), clears Busy, and does NOT set a detached warning.
+	// Set a stale Busy offer on row-a, then transition to idle with Unread=true:
+	// the open row flips to idle (Live=false, Unread=true), clears Busy, and
+	// does NOT set a detached warning.
 	busyRow := browserRefreshRow(t, model, "row-a")
 	model.SessionBrowser.Busy = &busyRow
-	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", State: wire.SessionStateIdle})
+	updated, _ = model.Update(hubSessionStateMsg{SessionID: "row-a", State: wire.SessionStateIdle, Unread: true})
 	model = updated.(BasicStateModel)
-	if row := browserRefreshRow(t, model, "row-a"); row.State != wire.SessionStateIdle || row.Live {
-		t.Fatalf("row-a after idle = %+v, want state=idle live=false", row)
+	if row := browserRefreshRow(t, model, "row-a"); row.State != wire.SessionStateIdle || row.Live || !row.Unread {
+		t.Fatalf("row-a after idle+unread = %+v, want state=idle live=false unread=true", row)
 	}
 	if model.SessionBrowser.Busy != nil {
 		t.Fatalf("stale Busy offer not cleared on idle: %+v", model.SessionBrowser.Busy)
@@ -118,5 +123,40 @@ func TestSessionStateRefreshIgnoresUnmatchedNotifications(t *testing.T) {
 	after := model.SessionBrowser.Rows
 	if len(before) != len(after) {
 		t.Fatalf("rows changed for an empty-session notification: %+v", after)
+	}
+}
+
+func TestSessionBrowserSpinnerTicksWhileCurrentSessionIdle(t *testing.T) {
+	client := &listingCountingBrowserClient{browserFlowTestClient: &browserFlowTestClient{}}
+	model := NewBasicStateModel()
+	model.Agent = client
+	model.CommandsLoaded = true
+	model.ViewWidth, model.ViewHeight = 100, 30
+	model.Receiving = false
+
+	opened, loadCmd := model.openSessionBrowser()
+	model = opened
+	model = feedBrowserListing(t, model, loadCmd)
+
+	// Mark listed row-a as running via hubSessionStateMsg while current session is idle.
+	updated, tickCmd := model.Update(hubSessionStateMsg{SessionID: "row-a", State: wire.SessionStateRunning})
+	model = updated.(BasicStateModel)
+	if tickCmd == nil {
+		t.Fatal("expected spinner tick command when open browser row enters running state")
+	}
+	viewBefore := ansi.Strip(model.SessionBrowser.View())
+	if !strings.Contains(viewBefore, spinner.Dot.Frames[0]) {
+		t.Fatalf("expected initial spinner frame in browser view:\n%s", viewBefore)
+	}
+
+	// Deliver spinnerTickMsg: spinner advances and reschedules another tick.
+	updated, nextTick := model.Update(spinnerTickMsg(time.Now()))
+	model = updated.(BasicStateModel)
+	if nextTick == nil {
+		t.Fatal("expected spinnerTickMsg to reschedule next tick while browser has running row")
+	}
+	viewAfter := ansi.Strip(model.SessionBrowser.View())
+	if !strings.Contains(viewAfter, spinner.Dot.Frames[1]) {
+		t.Fatalf("expected advanced spinner frame in browser view:\n%s", viewAfter)
 	}
 }

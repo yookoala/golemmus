@@ -169,10 +169,18 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 	case hubSessionStateMsg:
 		effect.Handled = true
 		state := wire.SessionStateParams(msg)
+		if state.SessionID != "" {
+			g.setRunningSession(state.SessionID, state.State == wire.SessionStateRunning)
+		}
 		if state.Role != "" {
 			g.SessionRole = state.Role
+			if state.SessionID != "" {
+				g.SessionID = state.SessionID
+			}
+			g.SessionState = state.State
+		} else if state.SessionID == "" || g.currentSessionID() == "" || state.SessionID == g.currentSessionID() {
+			g.SessionState = state.State
 		}
-		g.SessionState = state.State
 	case initialPromptMsg:
 		effect.Handled = true
 		runtime := g.ensureRuntime()

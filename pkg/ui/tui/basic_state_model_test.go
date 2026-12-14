@@ -14,6 +14,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -3669,6 +3670,7 @@ func TestSessionBrowserFlowSwitchesConversationView(t *testing.T) {
 	m := NewBasicStateModel()
 	m.Agent = client
 	m.CommandsLoaded = true
+	m.Initialized = true
 	m.ViewWidth, m.ViewHeight = 120, 40
 
 	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
@@ -3760,6 +3762,7 @@ func TestSessionBrowserCreateSwitchesConversationView(t *testing.T) {
 	m := NewBasicStateModel()
 	m.Agent = client
 	m.CommandsLoaded = true
+	m.Initialized = true
 	m.ViewWidth, m.ViewHeight = 120, 40
 
 	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
@@ -3799,6 +3802,7 @@ func TestSessionBrowserCreateUsesBrowsedDirectory(t *testing.T) {
 	m := NewBasicStateModel()
 	m.Agent = client
 	m.CommandsLoaded = true
+	m.Initialized = true
 	m.ViewWidth, m.ViewHeight = 120, 40
 
 	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
@@ -3817,33 +3821,96 @@ func TestSessionBrowserCreateUsesBrowsedDirectory(t *testing.T) {
 	}
 }
 
-// TestSessionBrowserCreateRefusedWhileReceiving pins that a create is refused
-// with a status hint while the current turn is still streaming, leaving the
-// browser open and issuing no RPC.
-func TestSessionBrowserCreateRefusedWhileReceiving(t *testing.T) {
+// TestSessionBrowserCreateAndSwitchWhileReceiving pins that creating or
+// switching sessions while the current turn is streaming succeeds cleanly,
+// resets local streaming state, keeps hub-wide RunningSessions accurate for
+// mode-aware quit confirmation, and syncs Receiving when joining a live running
+// session.
+func TestSessionBrowserCreateAndSwitchWhileReceiving(t *testing.T) {
 	client := &browserFlowTestClient{}
 	m := NewBasicStateModel()
 	m.Agent = client
 	m.CommandsLoaded = true
+	m.Initialized = true
 	m.ViewWidth, m.ViewHeight = 120, 40
+	m.SessionID = "session-running-orig"
 	m.Receiving = true
+	m.LatestToken = "streaming token"
+	m.HubMode = config.HubModeSemiPersistent
 
+	// 1. Create a brand-new session while current session is receiving.
 	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
 	m = feedBrowserListing(t, m, cmd)
 	m, cmd = browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	m, cmd = runBrowserModelCmd(t, m, cmd) // SessionBrowserCreateMsg -> createBrowserSession
+	m, cmd = runBrowserModelCmd(t, m, cmd) // create RPC -> sessionBrowserCreateResultMsg
 
-	if !m.SessionBrowserVisible {
-		t.Fatal("a refused create closed the browser")
+	if m.SessionBrowserVisible {
+		t.Fatal("expected browser to close after creating session while receiving")
 	}
-	if cmd != nil {
-		m, cmd = runBrowserModelCmd(t, m, cmd)
+	if len(client.createCalls) != 1 {
+		t.Fatalf("create calls = %v, want 1", client.createCalls)
 	}
-	if len(client.createCalls) != 0 {
-		t.Fatalf("create calls = %v, want none while receiving", client.createCalls)
+	if m.Receiving {
+		t.Fatal("expected m.Receiving reset to false on newly created idle session")
 	}
-	if !strings.Contains(m.SessionBrowser.Status, "finish or terminate") {
-		t.Fatalf("refusal status = %q, want the turn guard", m.SessionBrowser.Status)
+	if m.LatestToken != "" {
+		t.Fatalf("expected LatestToken cleared on session switch, got %q", m.LatestToken)
+	}
+	if !m.RunningSessions["session-running-orig"] {
+		t.Fatalf("RunningSessions = %+v, want outgoing running session tracked", m.RunningSessions)
+	}
+	if !m.hasRunningSession() {
+		t.Fatal("hasRunningSession() = false after detaching from running session, want true")
+	}
+
+	// Mode-aware quit confirmation triggers even though the newly created session is idle.
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if !m.quitConfirmActive(m.now()) {
+		t.Fatal("expected Ctrl+C to arm quit confirmation when another hub session is still running")
+	}
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "will continue in background") {
+		t.Fatalf("semi-persistent quit hint missing background notice:\n%s", view)
+	}
+
+	// Switching HubMode to ephemeral changes the quit hint to termination warning.
+	m.clearQuitConfirm()
+	m.HubMode = config.HubModeEphemeral
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "will be terminated") {
+		t.Fatalf("ephemeral quit hint missing termination warning:\n%s", view)
+	}
+	m.clearQuitConfirm()
+
+	// Once the background session finishes via hub session_state, RunningSessions clears.
+	updated, _ = m.Update(hubSessionStateMsg{SessionID: "session-running-orig", State: wire.SessionStateIdle, Unread: true})
+	m = updated.(BasicStateModel)
+	if m.hasRunningSession() {
+		t.Fatalf("hasRunningSession() = true after background session went idle: RunningSessions=%+v", m.RunningSessions)
+	}
+
+	// 2. Attach to another session while receiving, including joining a "running" row.
+	m.Receiving = true
+	m.SessionID = "new-session"
+	runningTarget := component.SessionBrowserRow{
+		ID:        "row-live-running",
+		Directory: "/work/a",
+		Title:     "live running target",
+		State:     wire.SessionStateRunning,
+		Live:      true,
+	}
+	m, cmd = m.attachBrowserRow(runningTarget, false)
+	if cmd == nil {
+		t.Fatal("attachBrowserRow while receiving returned nil cmd")
+	}
+	m, _ = runBrowserModelCmd(t, m, cmd)
+	if !m.Receiving || m.SessionState != wire.SessionStateRunning {
+		t.Fatalf("attaching to running row gave Receiving=%v SessionState=%q, want true / %q", m.Receiving, m.SessionState, wire.SessionStateRunning)
+	}
+	if !m.RunningSessions["new-session"] {
+		t.Fatalf("RunningSessions = %+v, want detached 'new-session' tracked", m.RunningSessions)
 	}
 }
 
@@ -3855,6 +3922,7 @@ func TestSessionBrowserCreateFailureReopensBrowser(t *testing.T) {
 	m := NewBasicStateModel()
 	m.Agent = client
 	m.CommandsLoaded = true
+	m.Initialized = true
 	m.ViewWidth, m.ViewHeight = 120, 40
 
 	m, cmd := browserModelKey(t, m, tea.KeyMsg{Type: tea.KeyCtrlG})
@@ -3894,6 +3962,7 @@ func TestSessionsCommandOpensBrowserAndDeletesClosedRow(t *testing.T) {
 	m := NewBasicStateModel()
 	m.Agent = client
 	m.CommandsLoaded = true
+	m.Initialized = true
 	m.ViewWidth, m.ViewHeight = 120, 40
 
 	// /switch is no longer a local browser command.

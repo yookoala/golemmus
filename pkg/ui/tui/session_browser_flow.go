@@ -136,18 +136,25 @@ func (m *BasicStateModel) closeSessionBrowser() (BasicStateModel, tea.Cmd) {
 // routeSessionBrowserMsg feeds browser plumbing messages (listings, status
 // lines, busy reports) into the open inline browser.
 func (m *BasicStateModel) routeSessionBrowserMsg(msg tea.Msg) (BasicStateModel, tea.Cmd) {
+	if rowsMsg, ok := msg.(component.SessionBrowserRowsMsg); ok && rowsMsg.Error == nil {
+		m.syncRunningSessionsFromRows(rowsMsg.Rows)
+	}
+	var cmd tea.Cmd
 	if m.SessionBrowserVisible {
 		m.SessionBrowser, _ = m.SessionBrowser.Update(msg)
 		m.resize(m.ViewWidth, m.ViewHeight)
+		if m.SessionBrowser.HasRunningRow() {
+			cmd = m.ensureBrowserSpinnerTick()
+		}
 	}
-	return *m, nil
+	return *m, cmd
 }
 
 // refreshBrowserRowFromSessionState applies one hub session_state notification
-// to the open browser in place: the listed row's badge follows the runtime
-// state the hub reports, with no re-list request. A notification for a session
-// the browser does not list changes nothing; a closed runtime also drops the
-// stale busy offer for that row.
+// to the open browser in place: the listed row's state, live, and unread flags
+// follow the runtime state the hub reports, with no re-list request. A
+// notification for a session the browser does not list changes nothing; an idle
+// runtime also drops any stale busy offer for that row.
 func (m *BasicStateModel) refreshBrowserRowFromSessionState(state wire.SessionStateParams) {
 	if !m.SessionBrowserVisible || state.SessionID == "" || state.State == "" {
 		return
@@ -158,6 +165,7 @@ func (m *BasicStateModel) refreshBrowserRowFromSessionState(state wire.SessionSt
 		}
 		m.SessionBrowser.Rows[index].State = state.State
 		m.SessionBrowser.Rows[index].Live = state.State != wire.SessionStateIdle
+		m.SessionBrowser.Rows[index].Unread = state.Unread
 		if state.State == wire.SessionStateIdle && m.SessionBrowser.Busy != nil && m.SessionBrowser.Busy.ID == state.SessionID {
 			m.SessionBrowser.Busy = nil
 		}
@@ -165,19 +173,20 @@ func (m *BasicStateModel) refreshBrowserRowFromSessionState(state wire.SessionSt
 	}
 }
 
-// attachBrowserRow dispatches one browser attach (or viewer join). View-swap
-// policy: confirming while the current session is streaming is refused with a
-// status hint — no mid-turn view swap. The RPC work runs in the returned
-// command and lands as sessionBrowserAttachResultMsg.
+// attachBrowserRow dispatches one browser attach (or viewer join). Switching
+// while the current session is running is allowed: the hub keeps the outgoing
+// runtime running in the background and marks it unread if it finishes while
+// detached.
 func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, viewer bool) (BasicStateModel, tea.Cmd) {
 	client, ok := m.hubClient()
 	if !ok {
 		m.SessionBrowser.Status = "session attach needs a hub connection"
 		return *m, nil
 	}
-	if m.Receiving {
-		m.SessionBrowser.Status = "finish or terminate the current turn first"
-		return *m, nil
+	if m.Receiving || m.HasRunningSubagents() || m.runningBackgroundBashCount() > 0 {
+		if prevID := m.currentSessionID(); prevID != "" {
+			m.setRunningSession(prevID, true)
+		}
 	}
 	m.SessionBrowserVisible = false
 	m.Focus = FocusInputBox
@@ -269,18 +278,19 @@ func (m *BasicStateModel) completeBrowserDelete(msg sessionBrowserDeleteResultMs
 }
 
 // createBrowserSession dispatches the pinned strip's create: a fresh session
-// bound to directory. Like an attach, it is refused while the current turn is
-// still streaming — creating one claims the controller role and releases the
-// current runtime's claim — and the RPC runs in the returned command.
+// bound to directory. Creating while the current session is running is allowed:
+// the hub keeps the outgoing runtime running in the background and marks it
+// unread if it finishes while detached.
 func (m *BasicStateModel) createBrowserSession(directory string) (BasicStateModel, tea.Cmd) {
 	client, ok := m.hubClient()
 	if !ok {
 		m.SessionBrowser.Status = "session create needs a hub connection"
 		return *m, nil
 	}
-	if m.Receiving {
-		m.SessionBrowser.Status = "finish or terminate the current turn first"
-		return *m, nil
+	if m.Receiving || m.HasRunningSubagents() || m.runningBackgroundBashCount() > 0 {
+		if prevID := m.currentSessionID(); prevID != "" {
+			m.setRunningSession(prevID, true)
+		}
 	}
 	m.SessionBrowserVisible = false
 	m.Focus = FocusInputBox
@@ -351,6 +361,10 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	}
 	m.resetBackgroundNotices()
 	m.RateTracker.Reset()
+	m.TurnState = TurnState{}
+	m.LatestToken = ""
+	m.StopConfirmationUntil = time.Time{}
+	m.SessionError = ""
 	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(msg.Window))
 	if err != nil {
 		m.SessionError = "Conversation session switch failed"
@@ -384,10 +398,24 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	} else if msg.Row.Directory != "" {
 		m.SessionDirectory = msg.Row.Directory
 	}
+	m.SessionID = msg.Attach.SessionID
 	m.SessionRole = msg.Attach.Role
 	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(nil)
-	m.SessionState = wire.SessionStateAttached
+	var extraCmds []tea.Cmd
+	if msg.Row.State == wire.SessionStateRunning {
+		m.SessionState = wire.SessionStateRunning
+		m.Receiving = true
+		m.LastActivity = time.Now()
+		if spinCmd := m.ensureSpinnerTick(); spinCmd != nil {
+			extraCmds = append(extraCmds, spinCmd)
+		}
+		if actCmd := m.ensureActivityTick(); actCmd != nil {
+			extraCmds = append(extraCmds, actCmd)
+		}
+	} else {
+		m.SessionState = wire.SessionStateAttached
+	}
 	m.tailPaging = &tailPagingState{
 		sessionID: msg.Attach.SessionID,
 		pages:     []wire.Window{msg.Window},
@@ -395,6 +423,7 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	}
 	m.bindActiveConversation(true)
 	m.syncSessionTitle()
+	m.updateTurnStatus(time.Now())
 	m.resize(m.ViewWidth, m.ViewHeight)
 	// The browser stole key routing and blurred the prompt bar; a completed
 	// attach must hand both back or typed turns land nowhere.
@@ -402,7 +431,8 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	// A session whose children started before this connection joined has no
 	// lifecycle events in the journal the connection replayed; ask the hub for
 	// its subagent snapshot so the tabs are there from the first frame.
-	return *m, tea.Batch(m.rewriteMainBufferCmd(), m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID))
+	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID)}, extraCmds...)
+	return *m, tea.Batch(cmds...)
 }
 
 // bashJobsSeedMsg carries one hub bash_jobs_state response back to the model.

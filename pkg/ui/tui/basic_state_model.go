@@ -868,6 +868,20 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// its session; the global handler below still applies the view-level
 		// role/state effects.
 		m.refreshBrowserRowFromSessionState(wire.SessionStateParams(msg))
+		if m.SessionBrowserVisible && m.SessionBrowser.HasRunningRow() {
+			if spinCmd := m.ensureBrowserSpinnerTick(); spinCmd != nil {
+				// Let the global handler below also run on hubSessionStateMsg;
+				// attach spinCmd after GlobalState.Update via a local batch.
+				previousGlobalState := m.GlobalState
+				_ = previousGlobalState
+				sessionUpdate := (&m.GlobalState).Update(msg)
+				m.syncSessionTitle()
+				if sessionUpdate.Command != nil {
+					return m, tea.Batch(sessionUpdate.Command, spinCmd)
+				}
+				return m, spinCmd
+			}
+		}
 	case subagentControlResultMsg:
 		if msg.err != nil {
 			m.SessionError = msg.err.Error()
@@ -957,6 +971,16 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sessionUpdate.SpinnerTick {
 			m.advanceStatusSpinner()
 			m.OutputBox.AdvanceToolSpinner()
+		}
+		if _, isSpin := msg.(spinnerTickMsg); isSpin && m.SessionBrowserVisible && m.SessionBrowser.HasRunningRow() {
+			m.SessionBrowser.AdvanceSpinner()
+			if nextTick := m.ensureBrowserSpinnerTick(); nextTick != nil {
+				if sessionUpdate.Command == nil {
+					sessionUpdate.Command = nextTick
+				} else {
+					sessionUpdate.Command = tea.Batch(sessionUpdate.Command, nextTick)
+				}
+			}
 		}
 		if sessionUpdate.TokenPeek != "" {
 			m.setTokenPeek(sessionUpdate.TokenPeek)
@@ -1639,7 +1663,19 @@ func (m BasicStateModel) now() time.Time {
 }
 
 func (m BasicStateModel) hasRunningSession() bool {
-	return m.Receiving || m.HasRunningSubagents() || m.runningBackgroundBashCount() > 0
+	return m.Receiving || m.HasRunningSubagents() || m.runningBackgroundBashCount() > 0 || len(m.RunningSessions) > 0
+}
+
+func (m *BasicStateModel) ensureBrowserSpinnerTick() tea.Cmd {
+	if !m.SessionBrowserVisible || !m.SessionBrowser.HasRunningRow() {
+		return nil
+	}
+	runtime := m.ensureRuntime()
+	if runtime.spinnerTickScheduled {
+		return nil
+	}
+	runtime.spinnerTickScheduled = true
+	return spinnerTick()
 }
 
 func (m BasicStateModel) quitConfirmActive(now time.Time) bool {

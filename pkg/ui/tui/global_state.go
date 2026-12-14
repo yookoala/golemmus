@@ -83,6 +83,10 @@ type GlobalState struct {
 	// SessionError describes the latest session-level failure shown by views.
 	SessionError string
 
+	// SessionID is the hub conversation session ID currently viewed (seeded on
+	// attach/create and hub session_state notifications carrying a role).
+	SessionID string
+
 	// SessionRole reports the hub role ("controller" or "viewer") this
 	// connection holds on the session it currently views; SessionState is
 	// the public session state ("running", "attached", or "idle") the hub's
@@ -92,6 +96,11 @@ type GlobalState struct {
 	SessionRole      string
 	SessionState     string
 	SessionDirectory string
+
+	// RunningSessions tracks hub-known running session IDs (including sessions
+	// left running in the background after switching away) so quit confirmation
+	// stays accurate even when the currently viewed session is idle.
+	RunningSessions map[string]bool
 
 	// tailPaging carries the `[`/`]` transcript_tail paging state of the
 	// session currently viewed (nil until an attach or restore seeds it).
@@ -877,4 +886,36 @@ func (g *GlobalState) emitBackgroundSubagentCompletionNotice(tab *SubagentTabSta
 	}
 	g.emittedBgNotices[key] = true
 	return true
+}
+
+func (g *GlobalState) currentSessionID() string {
+	if g.tailPaging != nil && g.tailPaging.sessionID != "" {
+		return g.tailPaging.sessionID
+	}
+	return g.SessionID
+}
+
+func (g *GlobalState) setRunningSession(sessionID string, running bool) {
+	if sessionID == "" {
+		return
+	}
+	if running {
+		if g.RunningSessions == nil {
+			g.RunningSessions = make(map[string]bool)
+		}
+		g.RunningSessions[sessionID] = true
+		return
+	}
+	if g.RunningSessions != nil {
+		delete(g.RunningSessions, sessionID)
+	}
+}
+
+func (g *GlobalState) syncRunningSessionsFromRows(rows []component.SessionBrowserRow) {
+	for _, row := range rows {
+		if row.ID == "" {
+			continue
+		}
+		g.setRunningSession(row.ID, row.State == wire.SessionStateRunning)
+	}
 }
