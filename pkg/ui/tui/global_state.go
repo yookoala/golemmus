@@ -680,6 +680,48 @@ func (g *GlobalState) normalizeExecutorState() {
 	}
 }
 
+func (g *GlobalState) findSubagentTab(id string) *SubagentTabState {
+	if g == nil || id == "" {
+		return nil
+	}
+	for _, tab := range g.Subagents {
+		if tab != nil && tab.ID == id {
+			return tab
+		}
+	}
+	return nil
+}
+
+// isForegroundDescendantOf reports whether tab is a strictly foreground
+// descendant of activeTabID (where activeTabID == "" represents the primary
+// conversation). Any background link along the chain returns false.
+func (g *GlobalState) isForegroundDescendantOf(tab *SubagentTabState, activeTabID string) bool {
+	if g == nil || tab == nil {
+		return false
+	}
+	visited := make(map[string]bool)
+	for cur := tab; cur != nil; {
+		if cur.ID != "" {
+			if visited[cur.ID] {
+				return false
+			}
+			visited[cur.ID] = true
+		}
+		if cur.Background {
+			return false
+		}
+		if activeTabID != "" && cur.ParentID == activeTabID {
+			return true
+		}
+		parent := g.findSubagentTab(cur.ParentID)
+		if parent == nil {
+			return activeTabID == ""
+		}
+		cur = parent
+	}
+	return false
+}
+
 func (g *GlobalState) ensureSubagentTab(id string) (*SubagentTabState, bool) {
 	for _, tab := range g.Subagents {
 		if tab != nil && tab.ID == id {

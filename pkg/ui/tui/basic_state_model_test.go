@@ -1150,7 +1150,7 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	model.Receiving = true
 	model.TurnPhase = agent.TurnPhaseStreamingReasoning
 	model.LatestToken = "primary token"
-	primaryTurn, primaryToken := model.TurnState, model.LatestToken
+	primaryTurn := model.TurnState
 
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindTurn, SubagentID: "child-1", TurnID: "child-turn",
@@ -1163,8 +1163,11 @@ func TestBasicStateModelMonitorsAndSwitchesSubagentTabsWithoutMixingTranscripts(
 	if got := child.Conversation.Transcript.Snapshot().Items; len(got) != 1 || got[0].Text != "child response" {
 		t.Fatalf("subagent transcript = %+v, want child response only", got)
 	}
-	if model.TurnState != primaryTurn || model.LatestToken != primaryToken {
-		t.Fatalf("child turn changed primary state: turn=%+v token=%q", model.TurnState, model.LatestToken)
+	if model.TurnState != primaryTurn {
+		t.Fatalf("child turn changed primary TurnState: got=%+v want=%+v", model.TurnState, primaryTurn)
+	}
+	if model.LatestToken != "child response" {
+		t.Fatalf("foreground child token did not forward to primary LatestToken: got=%q want=%q", model.LatestToken, "child response")
 	}
 
 	// Ctrl+N on Primary enters unified Focus Mode viewing the subagent (hiding InputBox & Sidebar).

@@ -347,6 +347,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 		if msg.event.SubagentID != "" {
 			tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
+			if tab.ParentID == "" && msg.event.ParentActorID != uuid.Nil {
+				tab.ParentID = msg.event.ParentActorID.String()
+			}
 			applyTurnPhaseProgress(&tab.TurnState, msg.event)
 			streamingToken := (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != ""
 			if streamingToken {
@@ -381,6 +384,13 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				effect.RefreshConversation = true
 				if streamingToken {
 					effect.TokenPeek = msg.event.Content
+				}
+			} else if streamingToken && g.isForegroundDescendantOf(tab, g.ActiveTabID) {
+				effect.TokenPeek = msg.event.Content
+				if g.ActiveTabID == "" {
+					g.LatestToken = msg.event.Content
+				} else if activeTab := g.findSubagentTab(g.ActiveTabID); activeTab != nil {
+					activeTab.LatestToken = msg.event.Content
 				}
 			}
 			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())

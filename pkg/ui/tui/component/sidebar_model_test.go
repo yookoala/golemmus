@@ -339,3 +339,15 @@ func TestSidebarTokenPeekCyclesColorsAndFormatsControlCharacters(t *testing.T) {
 		t.Fatalf("compact peek token = %q", got)
 	}
 }
+
+func TestFormatTokenPeekStripsANSI(t *testing.T) {
+	if got := FormatTokenPeek("\x1b[31mhello\x1b[0m\n\x1b[1mworld\x1b[0m"); got != "hello\\nworld" {
+		t.Fatalf("FormatTokenPeek ANSI strip = %q, want %q", got, "hello\\nworld")
+	}
+	if got := FormatTokenPeek("\x1b[32m\x1b[0m"); got != "" {
+		t.Fatalf("FormatTokenPeek ANSI-only = %q, want empty", got)
+	}
+	if got := FormatTokenPeek("\x1b[38;2;94;234;211m1234567890123456789\x1b[0m"); got != "123456789012345..." {
+		t.Fatalf("FormatTokenPeek ANSI + truncation = %q, want %q", got, "123456789012345...")
+	}
+}

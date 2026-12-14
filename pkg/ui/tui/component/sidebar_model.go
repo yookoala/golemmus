@@ -317,6 +317,7 @@ func (m SidebarCompModel) mouseModeView() string {
 }
 
 func FormatTokenPeek(token string) string {
+	token = ansi.Strip(token)
 	token = strings.NewReplacer("\n", "\\n", "\r", "\\r", "\t", "\\t").Replace(token)
 	if token == "" {
 		return ""
