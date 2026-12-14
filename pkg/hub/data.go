@@ -92,7 +92,15 @@ func (h *Hub) handleSessionsNewestAvailable(request wire.Request) (any, string) 
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	listed, err := database.ListConversationSessions(params.Directory)
+	dir := params.Directory
+	if dir != "" {
+		expanded, err := expandHomeDir(dir)
+		if err != nil {
+			return nil, fmt.Sprintf("sessions_newest_available: %v", err)
+		}
+		dir = expanded
+	}
+	listed, err := database.ListConversationSessions(dir)
 	if err != nil {
 		return nil, fmt.Sprintf("sessions_newest_available: %v", err)
 	}
@@ -136,7 +144,15 @@ func (h *Hub) handleSessionsList(request wire.Request) (any, string) {
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	listed, err := database.ListConversationSessions(params.Directory)
+	dir := params.Directory
+	if dir != "" {
+		expanded, err := expandHomeDir(dir)
+		if err != nil {
+			return nil, fmt.Sprintf("sessions_list: %v", err)
+		}
+		dir = expanded
+	}
+	listed, err := database.ListConversationSessions(dir)
 	if err != nil {
 		return nil, fmt.Sprintf("sessions_list: %v", err)
 	}

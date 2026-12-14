@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -268,6 +269,23 @@ func (s *supervisor) newHub() (*Hub, error) {
 	return h, nil
 }
 
+// expandHomeDir expands a leading "~" or "~/" using the hub host's home
+// directory so remote clients can pass "~/Workspace/project" without knowing
+// the remote user's absolute home path.
+func expandHomeDir(dir string) (string, error) {
+	if dir == "~" {
+		return os.UserHomeDir()
+	}
+	if strings.HasPrefix(dir, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		return filepath.Join(home, dir[2:]), nil
+	}
+	return dir, nil
+}
+
 // createSession builds a fresh directory-bound runtime, creates its
 // ConversationSession row + lease + coordinator immediately so it has a real
 // session ID from birth, indexes it, and claims controller for c.
@@ -284,7 +302,11 @@ func (s *supervisor) createSession(directory string, params wire.AttachParams, c
 	if directory == "" {
 		return nil, wire.SessionSummary{}, errors.New("sessions_create requires a directory")
 	}
-	canonical, err := db.CanonicalDirectory(directory)
+	expandedDir, err := expandHomeDir(directory)
+	if err != nil {
+		return nil, wire.SessionSummary{}, fmt.Errorf("resolve session directory: %w", err)
+	}
+	canonical, err := db.CanonicalDirectory(expandedDir)
 	if err != nil {
 		return nil, wire.SessionSummary{}, fmt.Errorf("resolve session directory: %w", err)
 	}

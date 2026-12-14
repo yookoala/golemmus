@@ -442,7 +442,10 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return LoadBytes(data)
+}
 
+func LoadBytes(data []byte) (*Config, error) {
 	// Create a new expanded string to support env variables like ${OPENAI_API_KEY}
 	expanded := os.ExpandEnv(string(data))
 

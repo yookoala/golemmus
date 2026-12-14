@@ -13,6 +13,13 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
+// ProtocolVersion is the hub wire protocol version spoken by this binary.
+// MinHubProtocolVersion is the oldest hub protocol version a client accepts.
+const (
+	ProtocolVersion       = 1
+	MinHubProtocolVersion = 1
+)
+
 // RPC method names (client → hub requests).
 const (
 	MethodPing                    = "ping"

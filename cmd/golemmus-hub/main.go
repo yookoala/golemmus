@@ -5,10 +5,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/hub"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 var (
@@ -69,13 +70,16 @@ func newRootCommand() *cobra.Command {
 	command.Flags().StringVar(&opts.ProxyURL, "proxy-url", "", "Fetch the daemon's provider configuration from this proxy URL at startup")
 	command.Flags().StringVar(&opts.ProxyAPIKey, "proxy-api-key", "", "Bearer key for the --proxy-url provider proxy")
 	command.AddCommand(newVersionCommand())
+	command.AddCommand(newBridgeCommand())
+	command.AddCommand(newCheckConfigCommand())
+	command.AddCommand(newTestProviderCommand())
 	return command
 }
 
 // hubConfigSettings reads the hub section of the user config file; a missing
 // or unreadable config simply means "no configured values".
 func hubConfigSettings() (token, workDir string) {
-	cfg, err := config.Load(filepath.Join(os.ExpandEnv("$HOME"), ".config", "golemmus", "config.yaml"))
+	cfg, err := config.Load(remoteConfigPath())
 	if err != nil || cfg == nil {
 		return "", ""
 	}
@@ -83,20 +87,41 @@ func hubConfigSettings() (token, workDir string) {
 }
 
 func newVersionCommand() *cobra.Command {
-	return &cobra.Command{
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:   "version",
 		Short: "Print the version tag or commit hash of golemmus-hub",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if asJSON {
+				ver, commit := currentVersionParts()
+				payload := struct {
+					Version  string `json:"version"`
+					Commit   string `json:"commit"`
+					Protocol int    `json:"protocol"`
+				}{
+					Version:  ver,
+					Commit:   commit,
+					Protocol: wire.ProtocolVersion,
+				}
+				encoded, err := json.Marshal(payload)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(encoded))
+				return err
+			}
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), currentVersion())
 			return err
 		},
 	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output version and protocol information as JSON")
+	return cmd
 }
 
-func currentVersion() string {
-	tag := strings.TrimSpace(versionTag)
-	commit := strings.TrimSpace(commitHash)
+func currentVersionParts() (tag, commit string) {
+	tag = strings.TrimSpace(versionTag)
+	commit = strings.TrimSpace(commitHash)
 	if tag == "" && commit == "" {
 		if info, ok := debug.ReadBuildInfo(); ok && info != nil {
 			for _, setting := range info.Settings {
@@ -114,6 +139,14 @@ func currentVersion() string {
 			}
 		}
 	}
+	if tag == "" && commit == "" {
+		tag = "dev"
+	}
+	return tag, commit
+}
+
+func currentVersion() string {
+	tag, commit := currentVersionParts()
 	switch {
 	case tag != "" && commit != "":
 		return fmt.Sprintf("%s (%s)", tag, commit)
