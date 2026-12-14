@@ -304,13 +304,45 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 		{label: "Tool I/O", short: "IO", color: contextColorToolIO, tokens: max(0, u.ToolIOTokens)},
 	}
 
-	// Unknown context window: render a single proportional bar of used tokens.
+	cellSpace := " "
+	if !ascii {
+		cellSpace = contextStyle("#94A3B8", false).Render(" ")
+	}
+
+	// Unknown context window: render discrete spaced blocks of used tokens + Scale badge.
 	if u.ContextSize <= 0 {
-		ruler := " " + formatCompactTokenCount(u.TotalTokens)
-		barWidth := min(40, max(8, innerWidth-ansi.StringWidth(ruler)))
+		rulerLabel := formatCompactTokenCount(u.TotalTokens)
+		rulerWidth := len(rulerLabel) + 2
+		availCells := (innerWidth - rulerWidth + 1) / 2
+		capCells := 25
+		if innerWidth < 60 {
+			capCells = 20
+		}
+		maxCells := min(capCells, max(4, availCells))
+
+		units := []int{1000, 2000, 4000, 5000, 8000, 10000, 20000, 25000, 40000, 50000, 100000, 200000}
+		unit := units[0]
+		if u.TotalTokens > 0 {
+			unit = units[len(units)-1]
+			for _, candidate := range units {
+				if (u.TotalTokens+candidate-1)/candidate <= maxCells {
+					unit = candidate
+					break
+				}
+			}
+			if (u.TotalTokens+unit-1)/unit > maxCells {
+				unit = (u.TotalTokens + maxCells - 1) / maxCells
+				if unit < 1 {
+					unit = 1
+				}
+			}
+		}
+
 		var cells []string
+		shownCells := 0
 		if u.TotalTokens <= 0 {
-			for i := 0; i < barWidth; i++ {
+			shownCells = min(10, maxCells)
+			for i := 0; i < shownCells; i++ {
 				if ascii {
 					cells = append(cells, emptyGlyph)
 				} else {
@@ -318,7 +350,8 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 				}
 			}
 		} else {
-			counts := allocateCategoryCells(cats, u.TotalTokens, barWidth)
+			shownCells = max(1, min(maxCells, (u.TotalTokens+unit-1)/unit))
+			counts := allocateCategoryCells(cats, u.TotalTokens, shownCells)
 			for ci, c := range cats {
 				for k := 0; k < counts[ci]; k++ {
 					if ascii {
@@ -328,7 +361,7 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 					}
 				}
 			}
-			for len(cells) < barWidth {
+			for len(cells) < shownCells {
 				if ascii {
 					cells = append(cells, emptyGlyph)
 				} else {
@@ -336,11 +369,18 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 				}
 			}
 		}
+		scaleText := fmt.Sprintf("Scale: 1%s = %s · %d cells shown (window unknown)", filledGlyph, formatCompactTokenCount(unit), shownCells)
+		if ascii {
+			scaleLine = scaleText
+		} else {
+			scaleLine = contextStyle("#94A3B8", false).Render(scaleText)
+		}
+		ruler := "  " + rulerLabel
 		rulerStyled := ruler
 		if !ascii {
 			rulerStyled = contextStyle("#94A3B8", false).Render(ruler)
 		}
-		return "", []string{strings.Join(cells, "") + rulerStyled}
+		return scaleLine, []string{strings.Join(cells, cellSpace) + rulerStyled}
 	}
 
 	unit, totalCells, rows, cellsPerRow := chooseContextGrid(u.ContextSize, innerWidth, maxGridRows)
@@ -387,6 +427,9 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 		end := min(totalCells, start+cellsPerRow)
 		var b strings.Builder
 		for idx := start; idx < end; idx++ {
+			if idx > start {
+				b.WriteString(cellSpace)
+			}
 			if idx == triggerIdx {
 				if ascii {
 					b.WriteString(compactGlyph)
@@ -410,17 +453,18 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 				}
 			}
 		}
-		// Pad partial last row so right-side rulers align cleanly.
+		// Pad partial last row by 2*padCells spaces so right-side rulers align vertically.
 		if padCells := cellsPerRow - (end - start); padCells > 0 {
+			padSpaces := strings.Repeat(" ", 2*padCells)
 			if ascii {
-				b.WriteString(strings.Repeat(" ", padCells))
+				b.WriteString(padSpaces)
 			} else {
-				b.WriteString(contextStyle("#94A3B8", false).Render(strings.Repeat(" ", padCells)))
+				b.WriteString(contextStyle("#94A3B8", false).Render(padSpaces))
 			}
 		}
 		milestone := min(u.ContextSize, end*unit)
 		label := formatCompactTokenCount(milestone)
-		ruler := " " + strings.Repeat(" ", max(0, maxRulerWidth-len(label))) + label
+		ruler := "  " + strings.Repeat(" ", max(0, maxRulerWidth-len(label))) + label
 		if ascii {
 			b.WriteString(ruler)
 		} else {
@@ -450,8 +494,13 @@ func chooseContextGrid(contextSize, innerWidth, maxGridRows int) (unit, totalCel
 		targetRows = maxGridRows
 	}
 
-	rulerWidth := len(formatCompactTokenCount(contextSize)) + 1
-	maxCellsPerRow := max(8, innerWidth-rulerWidth)
+	rulerWidth := len(formatCompactTokenCount(contextSize)) + 2
+	availCells := (innerWidth - rulerWidth + 1) / 2
+	capCells := 25
+	if innerWidth < 60 {
+		capCells = 20
+	}
+	maxCellsPerRow := min(capCells, max(4, availCells))
 	maxTotalCells := targetRows * maxCellsPerRow
 
 	units := []int{1000, 2000, 4000, 5000, 8000, 10000, 20000, 25000, 40000, 50000, 100000, 200000}

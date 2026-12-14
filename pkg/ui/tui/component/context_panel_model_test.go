@@ -37,36 +37,74 @@ func TestContextPanelAdaptiveScaleRowsAndRulers(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
 
-	// 1. Small window (32k) -> 1 grid row with 32k ruler.
+	// 0. Exact adaptive footprints on wide terminal (width=100, innerWidth=96).
+	for _, tc := range []struct {
+		name            string
+		contextSize     int
+		wantUnit        int
+		wantTotalCells  int
+		wantRows        int
+		wantCellsPerRow int
+	}{
+		{name: "32k", contextSize: 32000, wantUnit: 2000, wantTotalCells: 16, wantRows: 1, wantCellsPerRow: 16},
+		{name: "128k", contextSize: 128000, wantUnit: 4000, wantTotalCells: 32, wantRows: 2, wantCellsPerRow: 16},
+		{name: "200k", contextSize: 200000, wantUnit: 4000, wantTotalCells: 50, wantRows: 2, wantCellsPerRow: 25},
+		{name: "1M", contextSize: 1000000, wantUnit: 10000, wantTotalCells: 100, wantRows: 4, wantCellsPerRow: 25},
+	} {
+		unit, totalCells, rows, cellsPerRow := chooseContextGrid(tc.contextSize, 96, 4)
+		if unit != tc.wantUnit || totalCells != tc.wantTotalCells || rows != tc.wantRows || cellsPerRow != tc.wantCellsPerRow {
+			t.Fatalf("%s grid = (unit=%d cells=%d rows=%d perRow=%d), want (unit=%d cells=%d rows=%d perRow=%d)",
+				tc.name, unit, totalCells, rows, cellsPerRow, tc.wantUnit, tc.wantTotalCells, tc.wantRows, tc.wantCellsPerRow)
+		}
+	}
+
+	// 1. Small window (32k) -> 1 grid row with 32k ruler and spaced blocks.
 	small := NewContextPanelModel(sampleContextUsage(32000, 25600, 12000))
-	small.SetSize(80, 14)
-	_, smallGrid := small.renderAdaptiveGrid(76, 4, false)
+	small.SetSize(100, 14)
+	_, smallGrid := small.renderAdaptiveGrid(96, 4, false)
 	if len(smallGrid) != 1 {
 		t.Fatalf("32k grid rows = %d, want 1", len(smallGrid))
 	}
-	if !strings.HasSuffix(strings.TrimSpace(ansi.Strip(smallGrid[0])), "32k") {
-		t.Fatalf("32k grid ruler missing 32k: %q", ansi.Strip(smallGrid[0]))
+	smallStripped := ansi.Strip(smallGrid[0])
+	if !strings.HasSuffix(strings.TrimSpace(smallStripped), "32k") {
+		t.Fatalf("32k grid ruler missing 32k: %q", smallStripped)
+	}
+	if !strings.Contains(smallStripped, "■ ") || !strings.Contains(smallStripped, "□ ") || strings.Contains(smallStripped, "■■") || strings.Contains(smallStripped, "□□") {
+		t.Fatalf("32k grid should render spaced discrete blocks, got: %q", smallStripped)
 	}
 
 	// 2. Standard window (200k) -> 2 grid rows with right-side rulers and ◆ marker.
 	med := NewContextPanelModel(sampleContextUsage(200000, 160000, 84600))
-	med.SetSize(80, 14)
-	scaleLine, medGrid := med.renderAdaptiveGrid(76, 4, false)
+	med.SetSize(100, 14)
+	scaleLine, medGrid := med.renderAdaptiveGrid(96, 4, false)
 	if len(medGrid) != 2 {
 		t.Fatalf("200k grid rows = %d, want 2", len(medGrid))
 	}
-	if !strings.Contains(ansi.Strip(scaleLine), "Scale: 1■ =") || !strings.Contains(ansi.Strip(scaleLine), "◆ compact (160k)") {
+	if !strings.Contains(ansi.Strip(scaleLine), "Scale: 1■ = 4k") || !strings.Contains(ansi.Strip(scaleLine), "◆ compact (160k)") {
 		t.Fatalf("scale line missing expected metadata: %q", ansi.Strip(scaleLine))
 	}
 	joinedMed := ansi.Strip(strings.Join(medGrid, "\n"))
-	if !strings.Contains(joinedMed, "◆") || !strings.Contains(joinedMed, "200k") {
-		t.Fatalf("200k grid missing ◆ marker or 200k ruler:\n%s", joinedMed)
+	if !strings.Contains(joinedMed, "◆") || !strings.Contains(joinedMed, "100k") || !strings.Contains(joinedMed, "200k") {
+		t.Fatalf("200k grid missing ◆ marker or 100k/200k rulers:\n%s", joinedMed)
+	}
+	if strings.Contains(joinedMed, "■■") || strings.Contains(joinedMed, "□□") {
+		t.Fatalf("200k grid must not pack contiguous squares:\n%s", joinedMed)
+	}
+
+	// 2b. Partial last row aligns right-side ruler to exact same column as full row.
+	partial := NewContextPanelModel(sampleContextUsage(180000, 144000, 60000))
+	_, partialGrid := partial.renderAdaptiveGrid(96, 4, false)
+	if len(partialGrid) != 2 {
+		t.Fatalf("180k grid rows = %d, want 2", len(partialGrid))
+	}
+	if w0, w1 := ansi.StringWidth(partialGrid[0]), ansi.StringWidth(partialGrid[1]); w0 != w1 {
+		t.Fatalf("partial last row ruler misaligned: row0 width=%d row1 width=%d\n%s\n%s", w0, w1, ansi.Strip(partialGrid[0]), ansi.Strip(partialGrid[1]))
 	}
 
 	// 3. Large window (1M) -> 4 grid rows with 1M final ruler.
 	large := NewContextPanelModel(sampleContextUsage(1000000, 800000, 350000))
-	large.SetSize(80, 16)
-	_, largeGrid := large.renderAdaptiveGrid(76, 4, false)
+	large.SetSize(100, 16)
+	_, largeGrid := large.renderAdaptiveGrid(96, 4, false)
 	if len(largeGrid) != 4 {
 		t.Fatalf("1M grid rows = %d, want 4", len(largeGrid))
 	}
@@ -113,6 +151,16 @@ func TestContextPanelUnknownWindowAndZeroTokens(t *testing.T) {
 	if !strings.Contains(view, "Auto-compact: disabled") {
 		t.Fatalf("expected Auto-compact: disabled:\n%s", view)
 	}
+	if !strings.Contains(view, "Scale: 1■ = 1k") || !strings.Contains(view, "(window unknown)") || !strings.Contains(view, "□ □") || strings.Contains(view, "□□") {
+		t.Fatalf("unknown zero-token window missing Scale line or spaced blocks:\n%s", view)
+	}
+
+	unknownUsed := NewContextPanelModel(sampleContextUsage(0, 0, 18000))
+	unknownUsed.SetSize(80, 12)
+	usedView := ansi.Strip(unknownUsed.View())
+	if !strings.Contains(usedView, "Scale: 1■ = 1k · 18 cells shown (window unknown)") || !strings.Contains(usedView, "■ ■") || strings.Contains(usedView, "■■") {
+		t.Fatalf("unknown non-zero window missing Scale line or spaced blocks:\n%s", usedView)
+	}
 }
 
 func TestContextPanelWidthHeightSafetyAndASCIIFallback(t *testing.T) {
@@ -123,7 +171,7 @@ func TestContextPanelWidthHeightSafetyAndASCIIFallback(t *testing.T) {
 
 	// Narrow width and tight MaxHeight clamps.
 	lipgloss.SetColorProfile(termenv.TrueColor)
-	for _, width := range []int{20, 30, 52, 80} {
+	for _, width := range []int{20, 30, 52, 62, 80, 100} {
 		for _, maxH := range []int{1, 2, 4, 6, 8, 12} {
 			m := NewContextPanelModel(usage)
 			m.SetSize(width, maxH)
@@ -151,8 +199,11 @@ func TestContextPanelWidthHeightSafetyAndASCIIFallback(t *testing.T) {
 	if strings.ContainsAny(asciiView, "■□◆") {
 		t.Fatalf("ASCII fallback emitted Unicode glyphs: %q", asciiView)
 	}
-	if !strings.Contains(asciiView, "#") || !strings.Contains(asciiView, ".") || !strings.Contains(asciiView, "*") {
-		t.Fatalf("ASCII fallback missing #/./* glyphs:\n%s", asciiView)
+	if !strings.Contains(asciiView, "# ") || !strings.Contains(asciiView, ". ") || !strings.Contains(asciiView, "*") {
+		t.Fatalf("ASCII fallback missing spaced #/./* glyphs:\n%s", asciiView)
+	}
+	if strings.Contains(asciiView, "##") || strings.Contains(asciiView, "..") {
+		t.Fatalf("ASCII fallback must not render contiguous ## or ..:\n%s", asciiView)
 	}
 }
 
