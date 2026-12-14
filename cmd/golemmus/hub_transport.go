@@ -97,6 +97,7 @@ type hubTransport struct {
 	socketPath string // "" for TCP hubs
 	token      string
 	mode       string // config.HubModeSemiPersistent or config.HubModeEphemeral
+	shared     bool   // true for shared hub.DefaultSocketPath() transports
 	external   bool   // true for explicit --hub connections
 	child      *exec.Cmd
 	pid        int
@@ -113,6 +114,16 @@ func (t *hubTransport) SetMode(mode string) {
 	t.mu.Lock()
 	t.mode = mode
 	t.mu.Unlock()
+}
+
+// isSharedOrExternal reports whether Close() will only detach (never terminate
+// the hub daemon), either because it is an external --hub, a shared
+// DefaultSocketPath() hub, or a connection without an owned private child.
+func (t *hubTransport) isSharedOrExternal() bool {
+	if t == nil {
+		return false
+	}
+	return t.shared || t.external || t.child == nil
 }
 
 // socketFileState reports the transport socket's os.Stat error (nil while the
@@ -177,6 +188,7 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 			socketPath: socketPath,
 			token:      token,
 			mode:       config.HubModeSemiPersistent,
+			shared:     true,
 		}, nil
 	}
 	hubDir := hub.HubDir()
@@ -212,6 +224,7 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 		socketPath: socketPath,
 		token:      token,
 		mode:       config.HubModeSemiPersistent,
+		shared:     true,
 		child:      child,
 		pid:        child.Process.Pid,
 		logFile:    logFile,
@@ -234,6 +247,7 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 				socketPath: socketPath,
 				token:      token,
 				mode:       config.HubModeSemiPersistent,
+				shared:     true,
 			}, nil
 		}
 		transport.abort()
@@ -413,9 +427,10 @@ func dialHubWithBackoffOnce(address, token string) (*tui.RemoteAgentClient, erro
 func (t *hubTransport) Close() error {
 	t.mu.Lock()
 	mode := t.mode
+	shared := t.shared
 	external := t.external
 	t.mu.Unlock()
-	if t.child == nil || external || mode == config.HubModeSemiPersistent {
+	if t.child == nil || shared || external || mode == config.HubModeSemiPersistent {
 		if t.client != nil {
 			_ = t.client.Close()
 		}

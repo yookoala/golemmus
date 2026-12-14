@@ -631,7 +631,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		}
 	}()
 	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
-	tui.SetHubLifecycleConfig(hubMode, tuiHubAddress != "", func(mode string) error {
+	tui.SetHubLifecycleConfig(hubMode, tuiHubAddress != "" || transport.isSharedOrExternal(), func(mode string) error {
 		transport.SetMode(mode)
 		return config.UpdateHubModeFile(configPath, mode)
 	})

@@ -61,6 +61,9 @@ func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
 	if first.child == nil {
 		t.Fatal("expected first semi-persistent launch to spawn a hub child")
 	}
+	if !first.isSharedOrExternal() {
+		t.Fatal("expected shared semi-persistent launcher transport to report isSharedOrExternal() == true")
+	}
 	if first.socketPath != hub.DefaultSocketPath() {
 		t.Fatalf("semi-persistent socket = %q, want %q", first.socketPath, hub.DefaultSocketPath())
 	}
@@ -89,13 +92,18 @@ func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
 		t.Fatal("timed out waiting for turn stream to start")
 	}
 
-	// Closing client 1 detaches WITHOUT shutting down the hub.
+	// Dynamically toggling Hub Mode to ephemeral on the shared launcher
+	// transport must NOT shut down the shared hub or delete hub.log on Close().
+	first.SetMode(config.HubModeEphemeral)
 	if err := first.Close(); err != nil {
 		t.Fatalf("first.Close(): %v", err)
 	}
+	if _, err := os.Stat(first.logPath); err != nil {
+		t.Fatalf("shared hub log %q was removed on Close after SetMode(ephemeral): %v", first.logPath, err)
+	}
 	select {
 	case err := <-first.waitDone:
-		t.Fatalf("semi-persistent hub exited prematurely while session was running: %v", err)
+		t.Fatalf("shared semi-persistent hub exited prematurely after SetMode(ephemeral) + Close: %v", err)
 	case <-time.After(250 * time.Millisecond):
 	}
 
@@ -143,6 +151,9 @@ func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
 	}
 	if eph.child == nil {
 		t.Fatal("expected ephemeral mode to spawn private child")
+	}
+	if eph.isSharedOrExternal() {
+		t.Fatal("expected owned private ephemeral transport to report isSharedOrExternal() == false")
 	}
 	ephSock := eph.socketPath
 	if err := eph.Close(); err != nil {
