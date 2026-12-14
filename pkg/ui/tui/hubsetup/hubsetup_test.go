@@ -15,13 +15,14 @@ import (
 )
 
 type fakeWizardRunner struct {
-	probeCount  int
-	probeBefore string
-	probeAfter  string
-	checkOut    string
-	testOut     string
-	wroteConfig []byte
-	pinged      bool
+	probeCount     int
+	probeBefore    string
+	probeAfter     string
+	checkOut       string
+	existingConfig string
+	testOut        string
+	wroteConfig    []byte
+	pinged         bool
 }
 
 func (f *fakeWizardRunner) RunSSH(_ context.Context, _ remote.Target, script string, stdin io.Reader) (remote.SSHResult, error) {
@@ -34,6 +35,8 @@ func (f *fakeWizardRunner) RunSSH(_ context.Context, _ remote.Target, script str
 		return remote.SSHResult{Stdout: f.probeAfter}, nil
 	case strings.Contains(script, "check-config --json"):
 		return remote.SSHResult{Stdout: f.checkOut}, nil
+	case strings.HasPrefix(script, "cat -- "):
+		return remote.SSHResult{Stdout: f.existingConfig}, nil
 	case strings.Contains(script, "test-provider --stdin --json"):
 		return remote.SSHResult{Stdout: f.testOut}, nil
 	case strings.Contains(script, "chmod 0600"):
@@ -285,5 +288,111 @@ func TestHubSetupExistingConfigKeepAndVerify(t *testing.T) {
 	m, _ = runCmd(m, cmd)
 	if m.Step() != stepDone || m.errMsg != "" {
 		t.Fatalf("final step=%v err=%q, want stepDone", m.Step(), m.errMsg)
+	}
+}
+
+func TestHubSetupAddProviderToExistingRemoteConfigPreservesExisting(t *testing.T) {
+	dir := t.TempDir()
+	localCfgPath := filepath.Join(dir, "config.yaml")
+
+	existingYAML := `# keep this remote comment
+default_provider: existing
+providers:
+  existing:
+    type: openai
+    base_url: https://existing.invalid/v1
+    api_key: ${EXISTING_KEY}
+    model: gpt-4o
+hub:
+  mode: semi-persistent
+`
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=linux",
+			"ARCH=x86_64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=1",
+		}, "\n"),
+		checkOut:       `{"exists":true,"path":"/home/alice/.config/golemmus/config.yaml","default_provider":"existing","providers":[{"name":"existing","type":"openai","ok":true,"models_count":1}]}`,
+		existingConfig: existingYAML,
+		testOut:        `{"exists":true,"path":"<stdin>","default_provider":"existing","providers":[{"name":"existing","type":"openai","ok":true,"models_count":1},{"name":"second","type":"openai","ok":true,"models_count":2}]}`,
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialDir:        "~/proj",
+		InitialPresetName: "devbox",
+	})
+
+	// Probe -> binary review -> check existing config -> stepConfigExisting.
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepConfigExisting {
+		t.Fatalf("step = %v, want stepConfigExisting", m.Step())
+	}
+
+	// Select option 1 ("Add / configure a provider") -> loads existing remote config.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepLoadingExistingConfig {
+		t.Fatalf("step = %v, want stepLoadingExistingConfig", m.Step())
+	}
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepProviderForm {
+		t.Fatalf("after loading existing config: step=%v err=%q, want stepProviderForm", m.Step(), m.errMsg)
+	}
+
+	// Add second provider and test remotely.
+	m.provNameInput.SetValue("second")
+	m.provURLInput.SetValue("https://second.invalid/v1")
+	m.provKeyInput.SetValue("${SECOND_KEY}")
+	m.provModelInput.SetValue("gpt-4o-mini")
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepProviderResult {
+		t.Fatalf("step = %v, want stepProviderResult", m.Step())
+	}
+
+	// Verify Esc from stepProviderResult returns to stepConfigExisting (not stepConfigMissing).
+	escModel, _ := sendKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	if escModel.Step() != stepConfigExisting {
+		t.Fatalf("Esc from stepProviderResult with existing config landed on %v, want stepConfigExisting", escModel.Step())
+	}
+
+	// Write merged config and finish.
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, cmd = runCmd(m, cmd)
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepDone || m.errMsg != "" {
+		t.Fatalf("final step=%v err=%q, want stepDone", m.Step(), m.errMsg)
+	}
+
+	written := string(runner.wroteConfig)
+	if !strings.Contains(written, "# keep this remote comment") {
+		t.Fatalf("existing comment lost when merging provider:\n%s", written)
+	}
+	parsed, err := config.ParseBytes(runner.wroteConfig)
+	if err != nil {
+		t.Fatalf("ParseBytes(wroteConfig): %v\n%s", err, written)
+	}
+	if _, ok := parsed.Providers["existing"]; !ok {
+		t.Fatalf("existing provider was wiped:\n%s", written)
+	}
+	if _, ok := parsed.Providers["second"]; !ok {
+		t.Fatalf("second provider missing:\n%s", written)
+	}
+	if parsed.Hub.Mode != config.HubModeSemiPersistent {
+		t.Fatalf("existing hub.mode was lost: %+v", parsed.Hub)
 	}
 }

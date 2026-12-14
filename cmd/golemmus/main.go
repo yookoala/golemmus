@@ -84,7 +84,7 @@ func main() {
 	}
 }
 
-func resolveVersion(tag, commit string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+func resolveVersionParts(tag, commit string, readBuildInfo func() (*debug.BuildInfo, bool)) (string, string) {
 	tag = strings.TrimSpace(tag)
 	commit = strings.TrimSpace(commit)
 	if (tag == "" || commit == "") && readBuildInfo != nil {
@@ -108,6 +108,11 @@ func resolveVersion(tag, commit string, readBuildInfo func() (*debug.BuildInfo, 
 			}
 		}
 	}
+	return tag, commit
+}
+
+func resolveVersion(tag, commit string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	tag, commit = resolveVersionParts(tag, commit, readBuildInfo)
 
 	switch {
 	case tag != "" && commit != "":
@@ -157,6 +162,10 @@ func isGoPseudoVersion(version string) bool {
 
 func currentVersion() string {
 	return resolveVersion(versionTag, commitHash, debug.ReadBuildInfo)
+}
+
+func currentVersionParts() (string, string) {
+	return resolveVersionParts(versionTag, commitHash, debug.ReadBuildInfo)
 }
 
 func newVersionCommand() *cobra.Command {

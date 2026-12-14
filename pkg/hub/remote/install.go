@@ -215,6 +215,20 @@ func TestRemoteProvider(ctx context.Context, runner SSHRunner, target Target, bi
 	return &report, nil
 }
 
+// ReadRemoteConfig reads the existing remote config.yaml so callers can merge
+// new providers into it without losing existing providers or settings.
+func ReadRemoteConfig(ctx context.Context, runner SSHRunner, target Target, configPath string) ([]byte, error) {
+	if strings.TrimSpace(configPath) == "" {
+		return nil, errors.New("remote config path must not be empty")
+	}
+	script := fmt.Sprintf("cat -- %s", ShellSingleQuote(configPath))
+	res, err := runner.RunSSH(ctx, target, script, nil)
+	if err != nil {
+		return nil, fmt.Errorf("read remote config %s: %w (stderr: %s)", configPath, err, strings.TrimSpace(res.Stderr))
+	}
+	return []byte(res.Stdout), nil
+}
+
 // WriteRemoteConfig writes yamlBytes atomically to configPath on the remote host
 // with 0700 parent directory permissions and 0600 file permissions.
 func WriteRemoteConfig(ctx context.Context, runner SSHRunner, target Target, configPath string, yamlBytes []byte) error {

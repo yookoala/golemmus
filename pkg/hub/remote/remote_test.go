@@ -334,3 +334,28 @@ func TestRemoteConfigCheckTestAndAtomicWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteProbeScriptIsSingleLineAndReadRemoteConfig(t *testing.T) {
+	if strings.Contains(remoteProbeScript, "\n") {
+		t.Fatalf("remoteProbeScript must be single-line (no literal newlines) for csh/tcsh safety: %q", remoteProbeScript)
+	}
+	args := buildSSHArgs(Target{Host: "devbox"}, remoteProbeScript)
+	for _, arg := range args {
+		if strings.Contains(arg, "\n") {
+			t.Fatalf("SSH probe arg contains literal newline: %q", arg)
+		}
+	}
+
+	runner := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "\n") {
+				t.Errorf("ReadRemoteConfig script contains literal newline: %q", call.script)
+			}
+			return SSHResult{Stdout: "default_provider: existing\n"}, nil
+		},
+	}
+	got, err := ReadRemoteConfig(context.Background(), runner, Target{Host: "devbox"}, "/home/a/.config/golemmus/config.yaml")
+	if err != nil || string(got) != "default_provider: existing\n" {
+		t.Fatalf("ReadRemoteConfig = %q, err=%v", string(got), err)
+	}
+}

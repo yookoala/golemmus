@@ -47,6 +47,7 @@ const (
 	stepInstalling
 	stepCheckingConfig
 	stepConfigExisting
+	stepLoadingExistingConfig
 	stepConfigMissing
 	stepProviderForm
 	stepLocalCopyReview
@@ -81,6 +82,11 @@ type installDoneMsg struct {
 type checkConfigDoneMsg struct {
 	report *remote.ConfigCheckReport
 	err    error
+}
+
+type readConfigDoneMsg struct {
+	data []byte
+	err  error
 }
 
 type testProviderDoneMsg struct {
@@ -272,6 +278,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.step = stepConfigMissing
 		}
 		m.menuCursor = 0
+		return m, nil
+	case readConfigDoneMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.step = stepConfigExisting
+			return m, nil
+		}
+		m.candidateYAML = msg.data
+		m.errMsg = ""
+		m.step = stepProviderForm
+		m.provFocus = 0
+		m.syncProviderFocus()
 		return m, nil
 	case testProviderDoneMsg:
 		if msg.err != nil {
@@ -473,9 +491,15 @@ func (m Model) handleConfigExistingKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case 0: // Keep existing config
 			return m.enterSaveVerifyStep()
 		case 1: // Add / configure a provider
-			m.step = stepProviderForm
-			m.provFocus = 0
-			m.syncProviderFocus()
+			if len(m.candidateYAML) > 0 {
+				m.step = stepProviderForm
+				m.provFocus = 0
+				m.syncProviderFocus()
+				return m, nil
+			}
+			m.step = stepLoadingExistingConfig
+			m.errMsg = ""
+			return m, m.runReadRemoteConfigCmd()
 		case 2: // Re-test
 			m.step = stepCheckingConfig
 			return m, m.runCheckConfigCmd()
@@ -636,7 +660,11 @@ func (m Model) handleProviderResultKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "s":
 		return m.enterSaveVerifyStep()
 	case "esc":
-		m.step = stepConfigMissing
+		if m.probe != nil && m.probe.ConfigExists {
+			m.step = stepConfigExisting
+		} else {
+			m.step = stepConfigMissing
+		}
 		return m, nil
 	}
 	return m, nil
@@ -673,6 +701,21 @@ func (m Model) runInstallCmd() tea.Cmd {
 		defer cancel()
 		after, err := remote.InstallOrUpdateHubBinary(ctx, runner, target, probe, opts)
 		return installDoneMsg{probe: after, err: err}
+	}
+}
+
+func (m Model) runReadRemoteConfigCmd() tea.Cmd {
+	runner := m.opts.Runner
+	target := m.target
+	cfgPath := ""
+	if m.probe != nil {
+		cfgPath = m.probe.ConfigPath
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		data, err := remote.ReadRemoteConfig(ctx, runner, target, cfgPath)
+		return readConfigDoneMsg{data: data, err: err}
 	}
 }
 
@@ -804,6 +847,9 @@ func (m Model) View() string {
 
 	case stepCheckingConfig:
 		b.WriteString(fmt.Sprintf("%s Checking remote config and testing providers on %s...\n", m.spinner.View(), m.target.Host))
+
+	case stepLoadingExistingConfig:
+		b.WriteString(fmt.Sprintf("%s Loading existing remote config from %s...\n", m.spinner.View(), m.target.Host))
 
 	case stepConfigExisting:
 		b.WriteString("Step 3/4 — Remote Config Found\n\n")

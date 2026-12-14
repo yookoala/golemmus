@@ -37,45 +37,10 @@ const (
 	CompatUpToDate     CompatStatus = "up_to_date"
 )
 
-const remoteProbeScript = `
-OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-ARCH=$(uname -m)
-BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"
-BIN_PATH="$BIN_DIR/golemmus-hub"
-BIN_EXISTS=0
-FOUND_BIN=""
-if [ -x "$BIN_PATH" ]; then
-  BIN_EXISTS=1
-  FOUND_BIN="$BIN_PATH"
-elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then
-  BIN_EXISTS=1
-  FOUND_BIN="$FOUND_PATH"
-fi
-VER_JSON=""
-VER_PLAIN=""
-if [ "$BIN_EXISTS" = "1" ]; then
-  VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true)
-  if [ -z "$VER_JSON" ]; then
-    VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true)
-  fi
-fi
-GO_VER=$(go version 2>/dev/null || true)
-CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"
-CFG_EXISTS=0
-if [ -f "$CFG_PATH" ]; then
-  CFG_EXISTS=1
-fi
-printf 'OS=%s\n' "$OS"
-printf 'ARCH=%s\n' "$ARCH"
-printf 'BIN_DIR=%s\n' "$BIN_DIR"
-printf 'BIN_PATH=%s\n' "${FOUND_BIN:-$BIN_PATH}"
-printf 'BIN_EXISTS=%s\n' "$BIN_EXISTS"
-printf 'VER_JSON=%s\n' "$VER_JSON"
-printf 'VER_PLAIN=%s\n' "$VER_PLAIN"
-printf 'GO_VER=%s\n' "$GO_VER"
-printf 'CFG_PATH=%s\n' "$CFG_PATH"
-printf 'CFG_EXISTS=%s\n' "$CFG_EXISTS"
-`
+// remoteProbeScript is intentionally a single-line POSIX script (no literal
+// newlines) so it can be safely passed through any remote login shell,
+// including csh/tcsh, via `sh -lc '...'`.
+const remoteProbeScript = `OS=$(uname -s | tr '[:upper:]' '[:lower:]'); ARCH=$(uname -m); BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"; BIN_PATH="$BIN_DIR/golemmus-hub"; BIN_EXISTS=0; FOUND_BIN=""; if [ -x "$BIN_PATH" ]; then BIN_EXISTS=1; FOUND_BIN="$BIN_PATH"; elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then BIN_EXISTS=1; FOUND_BIN="$FOUND_PATH"; fi; VER_JSON=""; VER_PLAIN=""; if [ "$BIN_EXISTS" = "1" ]; then VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true); if [ -z "$VER_JSON" ]; then VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true); fi; fi; GO_VER=$(go version 2>/dev/null || true); CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"; CFG_EXISTS=0; if [ -f "$CFG_PATH" ]; then CFG_EXISTS=1; fi; printf 'OS=%s\nARCH=%s\nBIN_DIR=%s\nBIN_PATH=%s\nBIN_EXISTS=%s\nVER_JSON=%s\nVER_PLAIN=%s\nGO_VER=%s\nCFG_PATH=%s\nCFG_EXISTS=%s\n' "$OS" "$ARCH" "$BIN_DIR" "${FOUND_BIN:-$BIN_PATH}" "$BIN_EXISTS" "$VER_JSON" "$VER_PLAIN" "$GO_VER" "$CFG_PATH" "$CFG_EXISTS"`
 
 // MapGoArch translates `uname -m` values to Go GOARCH names.
 func MapGoArch(unameArch string) string {

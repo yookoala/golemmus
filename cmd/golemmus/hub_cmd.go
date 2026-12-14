@@ -45,10 +45,11 @@ func newHubSetupCommand() *cobra.Command {
 				initialHost = strings.TrimSpace(args[0])
 			}
 			localHub, _ := hubBinaryPath()
+			localVer, localCommit := currentVersionParts()
 			opts := hubsetup.Options{
 				LocalHubPath:      localHub,
-				LocalVersion:      strings.TrimSpace(versionTag),
-				LocalCommit:       strings.TrimSpace(commitHash),
+				LocalVersion:      localVer,
+				LocalCommit:       localCommit,
 				InitialHost:       initialHost,
 				InitialDir:        dirFlag,
 				InitialPresetName: nameFlag,
