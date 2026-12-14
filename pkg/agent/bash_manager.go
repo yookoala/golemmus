@@ -152,15 +152,25 @@ type managedBashJob struct {
 	detachOnce  sync.Once
 	detachCh    chan struct{}
 
-	mu         sync.Mutex
-	background bool
-	canceled   bool
-	state      string
-	exitCode   *int
-	errMsg     string
-	finishedAt *time.Time
-	truncated  bool
-	chunks     []BashEventChunk
+	mu           sync.Mutex
+	background   bool
+	canceled     bool
+	state        string
+	exitCode     *int
+	errMsg       string
+	finishedAt   *time.Time
+	lastOutputAt time.Time
+	truncated    bool
+	chunks       []BashEventChunk
+}
+
+func (j *managedBashJob) lastOutput() time.Time {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.lastOutputAt.IsZero() {
+		return j.startedAt
+	}
+	return j.lastOutputAt
 }
 
 func (j *managedBashJob) snapshot(includeChunks bool) BashJobSnapshot {
@@ -299,16 +309,17 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 
 	now := time.Now().UTC()
 	job := &managedBashJob{
-		id:          jobID,
-		callID:      callID,
-		command:     command,
-		description: tool.SummarizeBashDescription(description),
-		runner:      runner,
-		startedAt:   now,
-		done:        make(chan struct{}),
-		detachCh:    make(chan struct{}),
-		background:  background,
-		state:       string(executor.BashJobStateRunning),
+		id:           jobID,
+		callID:       callID,
+		command:      command,
+		description:  tool.SummarizeBashDescription(description),
+		runner:       runner,
+		startedAt:    now,
+		lastOutputAt: now,
+		done:         make(chan struct{}),
+		detachCh:     make(chan struct{}),
+		background:   background,
+		state:        string(executor.BashJobStateRunning),
 	}
 
 	m.mu.Lock()
@@ -352,8 +363,7 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 		}, nil
 	}
 
-	select {
-	case <-job.done:
+	finishDone := func() (any, error) {
 		stdout, stderr, chunks := job.splitStreams()
 		snap := job.snapshot(false)
 		meta.setBash(job.id, snap.State, snap.ExitCode, chunks)
@@ -365,50 +375,190 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 			errMsg = fmt.Sprintf("bash command %s", snap.State)
 		}
 		return "", tool.ErrorResponse{Message: errMsg, Stdout: stdout, Stderr: stderr}
+	}
 
-	case <-job.detachCh:
-		job.mu.Lock()
-		job.background = true
-		state := job.state
-		job.mu.Unlock()
-		m.emitBashEvent(&BashEvent{
-			JobID:       job.id,
-			CallID:      job.callID,
-			Command:     job.command,
-			Description: job.description,
-			Background:  true,
-			State:       state,
-			StartedAt:   job.startedAt,
-		})
-		meta.setBash(job.id, state, nil, nil)
-		return bashBackgroundResponse{
-			Status:     "success",
-			JobID:      job.id,
-			State:      state,
-			Background: true,
-			Message:    fmt.Sprintf("Bash command %s moved to background; you will be notified automatically when it completes. Use inspect_bash to check output or terminate_bash to stop it.", job.id),
-		}, nil
+	checker, initialCheckAfter, maxCheckInterval := m.toolStallConfig()
+	nextDelay := initialCheckAfter
+	var checkTimer *time.Timer
+	var checkTimerCh <-chan time.Time
+	if checker != nil && initialCheckAfter > 0 {
+		checkTimer = time.NewTimer(nextDelay)
+		checkTimerCh = checkTimer.C
+		defer checkTimer.Stop()
+	}
 
-	case <-ctx.Done():
-		job.mu.Lock()
-		job.canceled = true
-		job.mu.Unlock()
-		termCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = runner.TerminateBash(termCtx, job.id)
-		cancel()
+	type checkOutcome struct {
+		verdict ToolStallVerdict
+		err     error
+	}
+	var checkCancel context.CancelFunc
+	var checkResultCh chan checkOutcome
+	cancelInFlight := func() {
+		if checkCancel != nil {
+			checkCancel()
+			checkCancel = nil
+		}
+		checkResultCh = nil
+	}
+	defer cancelInFlight()
+
+	for {
 		select {
 		case <-job.done:
-		case <-time.After(2 * time.Second):
+			cancelInFlight()
+			return finishDone()
+
+		case <-job.detachCh:
+			cancelInFlight()
+			job.mu.Lock()
+			job.background = true
+			state := job.state
+			job.mu.Unlock()
+			m.emitBashEvent(&BashEvent{
+				JobID:       job.id,
+				CallID:      job.callID,
+				Command:     job.command,
+				Description: job.description,
+				Background:  true,
+				State:       state,
+				StartedAt:   job.startedAt,
+			})
+			meta.setBash(job.id, state, nil, nil)
+			return bashBackgroundResponse{
+				Status:     "success",
+				JobID:      job.id,
+				State:      state,
+				Background: true,
+				Message:    fmt.Sprintf("Bash command %s moved to background; you will be notified automatically when it completes. Use inspect_bash to check output or terminate_bash to stop it.", job.id),
+			}, nil
+
+		case <-ctx.Done():
+			cancelInFlight()
+			job.mu.Lock()
+			job.canceled = true
+			job.mu.Unlock()
+			termCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = runner.TerminateBash(termCtx, job.id)
+			cancel()
+			select {
+			case <-job.done:
+			case <-time.After(2 * time.Second):
+			}
+			_, _, chunks := job.splitStreams()
+			snap := job.snapshot(false)
+			state := snap.State
+			if state == "" || state == string(executor.BashJobStateRunning) || state == string(executor.BashJobStateTerminated) {
+				state = string(executor.BashJobStateCanceled)
+			}
+			meta.setBash(job.id, state, snap.ExitCode, chunks)
+			return "", fmt.Errorf("bash command canceled: %w", context.Canceled)
+
+		case <-checkTimerCh:
+			idle := time.Since(job.lastOutput())
+			if idle < nextDelay {
+				remaining := nextDelay - idle
+				if remaining < 10*time.Millisecond {
+					remaining = 10 * time.Millisecond
+				}
+				checkTimer.Reset(remaining)
+				continue
+			}
+			stdout, stderr, _ := job.splitStreams()
+			checkReq := ToolStallCheckRequest{
+				ToolName:        "bash",
+				Command:         job.command,
+				Description:     job.description,
+				Elapsed:         time.Since(job.startedAt),
+				IdleSinceOutput: idle,
+				StdoutTail:      boundTail(stdout, toolStallMaxTailBytes, toolStallMaxTailLines),
+				StderrTail:      boundTail(stderr, toolStallMaxTailBytes, toolStallMaxTailLines),
+			}
+			checkCtx, cancel := context.WithCancel(ctx)
+			checkCancel = cancel
+			resCh := make(chan checkOutcome, 1)
+			checkResultCh = resCh
+			checkTimerCh = nil
+			go func() {
+				verdict, checkErr := checker.Check(checkCtx, checkReq)
+				resCh <- checkOutcome{verdict: verdict, err: checkErr}
+			}()
+
+		case outcome := <-checkResultCh:
+			cancelInFlight()
+			// If the job already finished while the judge was running, discard
+			// the verdict and return the real completion outcome.
+			select {
+			case <-job.done:
+				return finishDone()
+			default:
+			}
+			verdict := outcome.verdict
+			if outcome.err != nil || !verdict.Action.Valid() {
+				verdict = ToolStallVerdict{Action: ToolStallActionWait}
+			}
+			if verdict.Action == ToolStallActionTerminate {
+				termCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = runner.TerminateBash(termCtx, job.id)
+				cancel()
+				select {
+				case <-job.done:
+				case <-time.After(2 * time.Second):
+				}
+				stdout, stderr, chunks := job.splitStreams()
+				snap := job.snapshot(false)
+				meta.setBash(job.id, string(executor.BashJobStateTerminated), snap.ExitCode, chunks)
+				reason := strings.TrimSpace(verdict.Reason)
+				if reason == "" {
+					reason = "command appeared stalled with no output"
+				}
+				return "", tool.ErrorResponse{
+					Message: "bash command terminated as stalled: " + reason,
+					Stdout:  stdout,
+					Stderr:  stderr,
+				}
+			}
+			// Wait verdict: schedule next check with exponential backoff.
+			if verdict.NextCheck > 0 {
+				nextDelay = verdict.NextCheck
+			} else {
+				nextDelay = nextDelay * 2
+			}
+			if maxCheckInterval > 0 && nextDelay > maxCheckInterval {
+				nextDelay = maxCheckInterval
+			}
+			if nextDelay < 10*time.Millisecond {
+				nextDelay = 10 * time.Millisecond
+			}
+			if m.agent != nil && m.agent.events != nil {
+				detail := "bash still running"
+				if reason := strings.TrimSpace(verdict.Reason); reason != "" {
+					detail = reason
+				}
+				m.agent.events.Emit(&Event{
+					Type:   EventTypeOperation,
+					Phase:  TurnPhaseExecutingTool,
+					Detail: detail,
+				})
+			}
+			checkTimer.Reset(nextDelay)
+			checkTimerCh = checkTimer.C
 		}
-		_, _, chunks := job.splitStreams()
-		snap := job.snapshot(false)
-		state := snap.State
-		if state == "" || state == string(executor.BashJobStateRunning) || state == string(executor.BashJobStateTerminated) {
-			state = string(executor.BashJobStateCanceled)
-		}
-		meta.setBash(job.id, state, snap.ExitCode, chunks)
-		return "", fmt.Errorf("bash command canceled: %w", context.Canceled)
 	}
+}
+
+func (m *BashJobManager) toolStallConfig() (ToolStallChecker, time.Duration, time.Duration) {
+	if m == nil || m.agent == nil {
+		return nil, 0, 0
+	}
+	policy := stallPolicyFor(m.agent.stallPolicies, StallClassTool)
+	if policy.Action != StallActionCheckTool || policy.CheckAfter <= 0 {
+		return nil, 0, 0
+	}
+	maxInterval := policy.MaxCheckInterval
+	if maxInterval < policy.CheckAfter {
+		maxInterval = policy.CheckAfter
+	}
+	return m.agent.toolStallChecker, policy.CheckAfter, maxInterval
 }
 
 func (m *BashJobManager) watchJob(job *managedBashJob, runner executor.BashRunner) {
@@ -463,6 +613,7 @@ func (m *BashJobManager) watchJob(job *managedBashJob, runner executor.BashRunne
 			}
 			job.mu.Lock()
 			job.chunks = append(job.chunks, converted...)
+			job.lastOutputAt = time.Now().UTC()
 			job.truncated = snap.Truncated
 			job.mu.Unlock()
 			pendingChunks = append(pendingChunks, converted...)
