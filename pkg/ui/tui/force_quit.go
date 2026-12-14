@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -114,4 +115,20 @@ func renderForceQuitPromptBar(reason string, selectedYes bool, width int) string
 	maxPrefix := innerWidth - btnWidth
 	line := ansi.Truncate(prefix, maxPrefix, "… ") + buttons
 	return forceQuitBarStyle.Render(ansi.Truncate(line, innerWidth, ""))
+}
+
+func attachBottomPromptBar(body, bar string, width, height int) string {
+	barLine := truncateLayoutWidth(bar, width)
+	if height <= 1 {
+		return barLine
+	}
+	lines := strings.Split(strings.TrimRight(body, "\n"), "\n")
+	if len(lines) > height-1 {
+		lines = lines[:height-1]
+	}
+	for len(lines) < height-1 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, barLine)
+	return strings.Join(lines, "\n")
 }

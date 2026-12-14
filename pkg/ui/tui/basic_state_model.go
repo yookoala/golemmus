@@ -898,7 +898,13 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.ExecutorsPopupVisible {
-		if _, ok := msg.(tea.KeyMsg); ok {
+		if key, ok := msg.(tea.KeyMsg); ok {
+			if handled, cmd := m.GlobalState.handleForceQuitPromptKey(key); handled {
+				return m, cmd
+			}
+			if key.String() == "ctrl+c" || key.String() == "ctrl+d" {
+				return m.handleQuitShortcut(key.String())
+			}
 			m.clearQuitConfirm()
 			var cmd tea.Cmd
 			m.ExecutorsPopup, cmd = m.ExecutorsPopup.Update(msg)
@@ -2179,9 +2185,17 @@ func (m BasicStateModel) View() string {
 	// Heavy full-screen flows run in the alternate screen buffer and render
 	// directly across the full viewport without overlaying the inline view.
 	if m.RewindPickerVisible {
-		return truncateLayoutWidth(strings.TrimRight(m.RewindPicker.View(), "\n"), width)
+		body := truncateLayoutWidth(strings.TrimRight(m.RewindPicker.View(), "\n"), width)
+		if m.ForceQuitPromptVisible {
+			return attachBottomPromptBar(body, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, width), width, height)
+		}
+		return body
 	}
 	if m.ExecutorsPopupVisible {
+		if m.ForceQuitPromptVisible {
+			body := truncateLayoutWidth(lipgloss.Place(width, max(1, height-1), lipgloss.Center, lipgloss.Center, m.ExecutorsPopup.View()), width)
+			return attachBottomPromptBar(body, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, width), width, height)
+		}
 		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.ExecutorsPopup.View()), width)
 	}
 

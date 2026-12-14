@@ -214,21 +214,6 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.TableModalVisible = false
 		return m, nil
 	}
-	if m.TableModalVisible {
-		if _, ok := msg.(tea.KeyMsg); ok {
-			var cmd tea.Cmd
-			m.TableModal, cmd = m.TableModal.Update(msg)
-			return m, cmd
-		}
-		if mouse, ok := msg.(tea.MouseMsg); ok {
-			if m.MouseMode && mouse.Action == tea.MouseActionPress && tea.MouseEvent(mouse).IsWheel() {
-				var cmd tea.Cmd
-				m.TableModal, cmd = m.TableModal.Update(mouse)
-				return m, cmd
-			}
-			return m, nil
-		}
-	}
 	if key, ok := msg.(tea.KeyMsg); ok {
 		if handled, cmd := m.GlobalState.handleForceQuitPromptKey(key); handled {
 			return m, cmd
@@ -247,6 +232,23 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+	}
+	if m.TableModalVisible {
+		if _, ok := msg.(tea.KeyMsg); ok {
+			var cmd tea.Cmd
+			m.TableModal, cmd = m.TableModal.Update(msg)
+			return m, cmd
+		}
+		if mouse, ok := msg.(tea.MouseMsg); ok {
+			if m.MouseMode && mouse.Action == tea.MouseActionPress && tea.MouseEvent(mouse).IsWheel() {
+				var cmd tea.Cmd
+				m.TableModal, cmd = m.TableModal.Update(mouse)
+				return m, cmd
+			}
+			return m, nil
+		}
+	}
+	if key, ok := msg.(tea.KeyMsg); ok {
 		if m.HelpVisible {
 			switch key.String() {
 			case "esc", "?":
@@ -500,10 +502,18 @@ func (m FullScreenOutputStateModel) View() string {
 	}
 	view := strings.Join(append(visible, m.statusBar()), "\n")
 	if m.TableModalVisible {
-		return overlayModal(view, m.TableModal.View(), m.ViewWidth, m.ViewHeight)
+		view = overlayModal(view, m.TableModal.View(), m.ViewWidth, m.ViewHeight)
+		if m.ForceQuitPromptVisible {
+			return attachBottomPromptBar(view, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, m.ViewWidth), m.ViewWidth, m.ViewHeight)
+		}
+		return view
 	}
 	if m.HelpVisible {
-		return m.overlayHelp(view)
+		view = m.overlayHelp(view)
+		if m.ForceQuitPromptVisible {
+			return attachBottomPromptBar(view, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, m.ViewWidth), m.ViewWidth, m.ViewHeight)
+		}
+		return view
 	}
 	return view
 }

@@ -1889,4 +1889,17 @@ func TestFocusModeForceQuitPrompt(t *testing.T) {
 	if !WasForceQuit() {
 		t.Fatal("expected WasForceQuit() == true after Focus Mode force quit")
 	}
+
+	// TableModalVisible must not swallow Ctrl+D or hide the Force-Quit prompt in View().
+	fs.closeForceQuitPrompt()
+	fs.TableModalVisible = true
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	fs = next.(FullScreenOutputStateModel)
+	if !fs.ForceQuitPromptVisible {
+		t.Fatal("TableModalVisible swallowed Ctrl+D before force-quit gate")
+	}
+	modalView := ansi.Strip(fs.View())
+	if !strings.Contains(modalView, "[ Yes ]") || !strings.Contains(modalView, "[ No ]") {
+		t.Fatalf("Focus Mode TableModal View() hid Force-Quit prompt:\n%s", modalView)
+	}
 }

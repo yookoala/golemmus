@@ -5173,7 +5173,7 @@ func TestBasicStateModelDoubleCtrlCDQuitAndSingleCtrlCClearInput(t *testing.T) {
 type asyncTerminateTestClient struct {
 	testAgentClient
 	termErr     error
-	forceClosed bool
+	forceClosed int32
 }
 
 func (c *asyncTerminateTestClient) TerminateWithError() error {
@@ -5182,7 +5182,6 @@ func (c *asyncTerminateTestClient) TerminateWithError() error {
 }
 
 func (c *asyncTerminateTestClient) ForceClose() error {
-	c.forceClosed = true
 	return nil
 }
 
@@ -5262,5 +5261,29 @@ func TestForceQuitPromptOnStuckCancelOverlaySandboxAndError(t *testing.T) {
 	m = updated.(BasicStateModel)
 	if m.CancelRequested || m.Receiving || m.StatusText != "Failed" {
 		t.Fatalf("hub_disconnected left cancel=%v receiving=%v status=%q", m.CancelRequested, m.Receiving, m.StatusText)
+	}
+
+	// 4. Force-Quit [ Yes ] / [ No ] bar is visible in View() when RewindPickerVisible is true.
+	m.closeForceQuitPrompt()
+	m.SessionBrowserVisible = false
+	m.SessionError = ""
+	m.RewindPickerVisible = true
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	rewindView := ansi.Strip(m.View())
+	if !strings.Contains(rewindView, "[ Yes ]") || !strings.Contains(rewindView, "[ No ]") || !strings.Contains(rewindView, "Waiting for hub response") {
+		t.Fatalf("RewindPicker View() missing Force-Quit prompt:\n%s", rewindView)
+	}
+	m.RewindPickerVisible = false
+	m.closeForceQuitPrompt()
+
+	// 5. Force-Quit [ Yes ] / [ No ] bar is reachable and visible in View() when ExecutorsPopupVisible is true during sandbox init.
+	m.ExecutorsPopupVisible = true
+	m.ensureRuntime().sandboxInitiating = true
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	execView := ansi.Strip(m.View())
+	if !m.ForceQuitPromptVisible || !strings.Contains(execView, "[ Yes ]") || !strings.Contains(execView, "[ No ]") || !strings.Contains(execView, "Sandbox is still starting") {
+		t.Fatalf("ExecutorsPopup View() missing Force-Quit prompt (visible=%v):\n%s", m.ForceQuitPromptVisible, execView)
 	}
 }
