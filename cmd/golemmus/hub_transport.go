@@ -430,6 +430,23 @@ func (t *hubTransport) Close() error {
 	shared := t.shared
 	external := t.external
 	t.mu.Unlock()
+	if tui.WasForceQuit() {
+		if t.client != nil {
+			_ = t.client.ForceClose()
+		}
+		if t.child != nil && !shared && !external && mode != config.HubModeSemiPersistent && t.pid > 0 {
+			_ = syscall.Kill(-t.pid, syscall.SIGKILL)
+			select {
+			case <-t.waitDone:
+			case <-time.After(250 * time.Millisecond):
+			}
+			_ = os.Remove(t.logPath)
+		}
+		if t.logFile != nil {
+			_ = t.logFile.Close()
+		}
+		return nil
+	}
 	if t.child == nil || shared || external || mode == config.HubModeSemiPersistent {
 		if t.client != nil {
 			_ = t.client.Close()

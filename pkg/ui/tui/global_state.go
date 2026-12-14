@@ -83,6 +83,12 @@ type GlobalState struct {
 	// SessionError describes the latest session-level failure shown by views.
 	SessionError string
 
+	// ForceQuitPromptVisible/Reason/SelectedYes drive the interactive
+	// [ Yes ] / [ No ] force-quit confirmation bar whenever a blocker holds exit.
+	ForceQuitPromptVisible bool
+	ForceQuitPromptReason  string
+	ForceQuitSelectedYes   bool
+
 	// SessionID is the hub conversation session ID currently viewed (seeded on
 	// attach/create and hub session_state notifications carrying a role).
 	SessionID string

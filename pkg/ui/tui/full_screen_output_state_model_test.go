@@ -1845,3 +1845,48 @@ func TestFullScreenWelcomeBannerAndPrimaryTableHint(t *testing.T) {
 		t.Fatalf("returnToBasic did not clear HeaderBanner: banner=%q", basic.OutputBox.HeaderBanner)
 	}
 }
+
+func TestFocusModeForceQuitPrompt(t *testing.T) {
+	t.Cleanup(ResetForceQuit)
+
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = updated.(BasicStateModel)
+	m.Receiving = true
+	m.CancelRequested = true
+
+	fs := NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox)
+	// Ctrl+C while stuck canceling in Focus Mode opens Force-Quit [ Yes ] / [ No ] bar.
+	next, cmd := fs.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	fs = next.(FullScreenOutputStateModel)
+	if !fs.ForceQuitPromptVisible || cmd != nil {
+		t.Fatalf("expected ForceQuitPromptVisible in Focus Mode, got visible=%v cmd=%v", fs.ForceQuitPromptVisible, cmd)
+	}
+	bar := ansi.Strip(fs.statusBar())
+	if !strings.Contains(bar, "[ Yes ]") || !strings.Contains(bar, "[ No ]") || !strings.Contains(bar, "Cancellation") {
+		t.Fatalf("Focus Mode force-quit bar = %q", bar)
+	}
+	// Esc dismisses prompt.
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEscape})
+	fs = next.(FullScreenOutputStateModel)
+	if fs.ForceQuitPromptVisible {
+		t.Fatal("Esc did not dismiss Focus Mode Force-Quit prompt")
+	}
+	// Ctrl+D opens Force-Quit prompt and 'y' confirms immediate force quit.
+	ResetForceQuit()
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	fs = next.(FullScreenOutputStateModel)
+	if !fs.ForceQuitPromptVisible {
+		t.Fatal("Ctrl+D did not open Focus Mode Force-Quit prompt")
+	}
+	_, quitCmd := fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if quitCmd == nil {
+		t.Fatal("pressing y in Focus Mode Force-Quit prompt did not return tea.Quit")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %T", quitCmd())
+	}
+	if !WasForceQuit() {
+		t.Fatal("expected WasForceQuit() == true after Focus Mode force quit")
+	}
+}

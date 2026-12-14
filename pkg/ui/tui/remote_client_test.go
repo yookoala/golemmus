@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -530,5 +531,71 @@ func TestRemoteClientSessionIDTrackedAcrossLifecycle(t *testing.T) {
 	})
 	if got := client.SessionID(); got != "sess-baseline" {
 		t.Fatalf("SessionID after SetRestoredBaseline = %q, want sess-baseline", got)
+	}
+}
+
+func TestRemoteClientCallWithTimeoutAndForceClose(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	// Never respond to Ping -> callWithTimeout must return a timeout error promptly.
+	err := client.callWithTimeout(wire.MethodPing, struct{}{}, nil, 50*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("callWithTimeout err = %v, want timeout error", err)
+	}
+
+	// ForceClose immediately unblocks an in-flight call.
+	inFlight := make(chan error, 1)
+	go func() {
+		inFlight <- client.call(wire.MethodPing, struct{}{}, nil)
+	}()
+	_ = fake.awaitRequest(t)
+	if err := client.ForceClose(); err != nil {
+		t.Fatalf("ForceClose: %v", err)
+	}
+	select {
+	case callErr := <-inFlight:
+		if callErr == nil {
+			t.Fatal("expected in-flight call to fail after ForceClose")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ForceClose did not unblock in-flight call")
+	}
+}
+
+func TestRemoteClientDispatchPreservesTerminalEndEventWhenFull(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	events, cancel := attachClient(t, fake, client)
+	defer cancel()
+
+	// Fill the 4096-slot subscriber buffer completely.
+	for seq := uint64(1); seq <= 4096; seq++ {
+		client.dispatchNotification(wire.NotifyEvent, mustJSON(t, wire.EventFrame{
+			Seq:     seq,
+			Kind:    agent.EventKindTurn,
+			Content: "tok",
+		}))
+	}
+	// Dispatch a terminal End=true event while buffer is full: must NOT be dropped.
+	client.dispatchNotification(wire.NotifyEvent, mustJSON(t, wire.EventFrame{
+		Seq:   4097,
+		Kind:  agent.EventKindTurn,
+		Phase: agent.TurnPhaseCanceled,
+		End:   true,
+	}))
+
+	sawEnd := false
+	for i := 0; i < 4096; i++ {
+		ev := <-events
+		if ev.End && ev.Seq == 4097 {
+			sawEnd = true
+		}
+	}
+	if !sawEnd {
+		t.Fatal("terminal End=true event was dropped when subscriber channel was full")
 	}
 }

@@ -5169,3 +5169,98 @@ func TestBasicStateModelDoubleCtrlCDQuitAndSingleCtrlCClearInput(t *testing.T) {
 		t.Fatalf("expected tea.QuitMsg on second Ctrl+D, got %T", cmd())
 	}
 }
+
+type asyncTerminateTestClient struct {
+	testAgentClient
+	termErr     error
+	forceClosed bool
+}
+
+func (c *asyncTerminateTestClient) TerminateWithError() error {
+	c.terminated++
+	return c.termErr
+}
+
+func (c *asyncTerminateTestClient) ForceClose() error {
+	c.forceClosed = true
+	return nil
+}
+
+func TestForceQuitPromptOnStuckCancelOverlaySandboxAndError(t *testing.T) {
+	t.Cleanup(ResetForceQuit)
+
+	// 1. Async TerminateWithError failure clears CancelRequested and surfaces SessionError (not masked by "Canceling").
+	client := &asyncTerminateTestClient{termErr: errors.New("terminate timed out")}
+	m := NewBasicStateModel()
+	m.Initialized = true
+	m.ViewWidth, m.ViewHeight = 100, 30
+	m.Agent = client
+	m.Receiving = true
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if !m.CancelRequested || cmd == nil {
+		t.Fatalf("expected async terminate cmd and CancelRequested=true, got cancel=%v cmd=%v", m.CancelRequested, cmd)
+	}
+	// While still canceling, pressing Ctrl+C opens Force-Quit [ Yes ] / [ No ] prompt with reason.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if !m.ForceQuitPromptVisible || !m.ForceQuitSelectedYes || !strings.Contains(m.ForceQuitPromptReason, "Cancellation") {
+		t.Fatalf("expected ForceQuitPrompt on stuck cancel: visible=%v yes=%v reason=%q", m.ForceQuitPromptVisible, m.ForceQuitSelectedYes, m.ForceQuitPromptReason)
+	}
+	bar := ansi.Strip(m.footerBarView(100))
+	if !strings.Contains(bar, "[ Yes ]") || !strings.Contains(bar, "[ No ]") || !strings.Contains(bar, "Cancellation") {
+		t.Fatalf("force-quit footer bar = %q", bar)
+	}
+	// Toggle to No and press Enter -> dismisses prompt without quitting.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	m = updated.(BasicStateModel)
+	if m.ForceQuitSelectedYes {
+		t.Fatal("expected Right to toggle ForceQuitSelectedYes to false")
+	}
+	updated, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	if m.ForceQuitPromptVisible || quitCmd != nil {
+		t.Fatalf("selecting No should dismiss prompt without quitting: visible=%v cmd=%v", m.ForceQuitPromptVisible, quitCmd)
+	}
+
+	// Delivering terminateResultMsg{err} clears CancelRequested and shows "Failed" (not "Canceling").
+	updated, _ = m.Update(cmd())
+	m = updated.(BasicStateModel)
+	if m.CancelRequested || m.SessionError == "" || m.StatusText != "Failed" {
+		t.Fatalf("after failed terminate: cancel=%v err=%q status=%q", m.CancelRequested, m.SessionError, m.StatusText)
+	}
+
+	// 2. Ctrl+C while SessionBrowserVisible reaches top-level gate and opens Force-Quit prompt.
+	m.SessionError = ""
+	m.Receiving = false
+	m.SessionBrowserVisible = true
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if !m.ForceQuitPromptVisible || !strings.Contains(m.ForceQuitPromptReason, "Waiting for hub response") {
+		t.Fatalf("Ctrl+C in SessionBrowser did not open Force-Quit prompt: visible=%v reason=%q", m.ForceQuitPromptVisible, m.ForceQuitPromptReason)
+	}
+
+	// Repeated Ctrl+C inside Force-Quit prompt immediately forces quit.
+	ResetForceQuit()
+	_, quitCmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if quitCmd == nil {
+		t.Fatal("repeated Ctrl+C inside Force-Quit prompt must return tea.Quit")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg, got %T", quitCmd())
+	}
+	if !WasForceQuit() {
+		t.Fatal("expected WasForceQuit() == true after confirmed force quit")
+	}
+
+	// 3. hub_disconnected clears CancelRequested so "Canceling" never masks disconnect.
+	m.Receiving = true
+	m.CancelRequested = true
+	m.HubExternal = true
+	updated, _ = m.Update(hubSessionStatusMsg{Error: "hub_disconnected"})
+	m = updated.(BasicStateModel)
+	if m.CancelRequested || m.Receiving || m.StatusText != "Failed" {
+		t.Fatalf("hub_disconnected left cancel=%v receiving=%v status=%q", m.CancelRequested, m.Receiving, m.StatusText)
+	}
+}

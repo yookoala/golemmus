@@ -616,6 +616,7 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			conversation, initialTitle = restoredConversation, title
 		}
 	}
+	ResetForceQuit()
 	m := newBasicStateModelWithConversation(nil, conversation, "")
 	m.GlobalState.Data = seam
 	if dirProvider, ok := client.(interface{ SessionDirectory() string }); ok {
@@ -1104,8 +1105,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		nextModel, compactCmd := updated.Update(component.InputSubmitMsg{Value: "/" + string(agent.CommandCompact)})
 		return nextModel, tea.Batch(focusCmd, compactCmd)
 	case tea.KeyMsg:
+		if handled, cmd := m.GlobalState.handleForceQuitPromptKey(msg); handled {
+			return m, cmd
+		}
 		if msg.String() != "ctrl+c" && msg.String() != "ctrl+d" {
 			m.clearQuitConfirm()
+		}
+		if msg.String() == "ctrl+c" || msg.String() == "ctrl+d" {
+			return m.handleQuitShortcut(msg.String())
 		}
 		if msg.String() == "ctrl+g" {
 			if m.SessionBrowserVisible {
@@ -1156,42 +1163,6 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.activateCurrentTab()
 			return m, nil
-		}
-		if msg.String() == "ctrl+c" {
-			if m.Receiving {
-				m.clearQuitConfirm()
-				m.GlobalState.requestCancellation()
-				m.updateTurnStatus(m.now())
-				return m, nil
-			}
-			if m.Focus == FocusInputBox &&
-				!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
-				!m.ExecutorsPopupVisible && !m.SessionBrowserVisible &&
-				!m.RewindPickerVisible && !m.BackgroundDrawerOpen && !m.ContextPanelVisible &&
-				m.InputBox.Value() != "" {
-				m.clearQuitConfirm()
-				m.resetPromptHistoryNavigation()
-				m.paletteSaveActive = false
-				m.paletteSavedDraft = ""
-				m.InputBox.SetValue("")
-				m.PromptDraft = ""
-				m.resize(m.ViewWidth, m.ViewHeight)
-				return m, nil
-			}
-			now := m.now()
-			if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+C" {
-				m.clearQuitConfirm()
-				return m, tea.Quit
-			}
-			return m, m.armQuitConfirm("Ctrl+C", now)
-		}
-		if msg.String() == "ctrl+d" {
-			now := m.now()
-			if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+D" {
-				m.clearQuitConfirm()
-				return m, tea.Quit
-			}
-			return m, m.armQuitConfirm("Ctrl+D", now)
 		}
 		if !m.ModelSelectorVisible && m.tailPaging != nil {
 			// In-conversation transcript_tail paging; a session without
@@ -1259,9 +1230,9 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			now := time.Now()
 			if m.stopConfirmationActive(now) {
 				m.StopConfirmationUntil = time.Time{}
-				m.GlobalState.requestCancellation()
+				cmd := m.GlobalState.requestCancellation()
 				m.updateTurnStatus(now)
-				return m, nil
+				return m, cmd
 			}
 			m.StopConfirmationUntil = now.Add(stopConfirmationWindow)
 			m.updateTurnStatus(now)
@@ -1406,14 +1377,14 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		m.APIStatusText = "Esc again within 2s"
 		return
 	}
-	if state.Receiving && state.CancelRequested {
-		m.StatusText = "Canceling"
-		m.APIStatusText = "Stopping current response"
-		return
-	}
 	if state.SessionError != "" {
 		m.StatusText = "Failed"
 		m.APIStatusText = state.SessionError
+		return
+	}
+	if state.Receiving && state.CancelRequested {
+		m.StatusText = "Canceling"
+		m.APIStatusText = "Stopping current response"
 		return
 	}
 	m.StopConfirmationUntil = time.Time{}
@@ -1658,6 +1629,67 @@ func (m BasicStateModel) now() time.Time {
 		return m.nowFunc()
 	}
 	return time.Now()
+}
+
+func (m BasicStateModel) quitBlockerReason() string {
+	switch {
+	case m.Receiving && m.CancelRequested:
+		return "Cancellation is still waiting on the hub"
+	case m.GlobalState.isSandboxInitiating():
+		return "Sandbox is still starting"
+	case m.SessionBrowserVisible || m.RewindPickerVisible:
+		return "Waiting for hub response"
+	case m.SessionError != "":
+		return "Hub connection dropped or unresponsive"
+	default:
+		return ""
+	}
+}
+
+func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd) {
+	if shortcut == "ctrl+c" {
+		if m.Receiving && !m.CancelRequested &&
+			!m.SessionBrowserVisible && !m.RewindPickerVisible &&
+			!m.GlobalState.isSandboxInitiating() && m.SessionError == "" {
+			m.clearQuitConfirm()
+			cmd := m.GlobalState.requestCancellation()
+			m.updateTurnStatus(m.now())
+			return m, cmd
+		}
+	}
+	if reason := m.quitBlockerReason(); reason != "" {
+		m.clearQuitConfirm()
+		m.GlobalState.openForceQuitPrompt(reason)
+		return m, nil
+	}
+	if shortcut == "ctrl+c" {
+		if m.Focus == FocusInputBox &&
+			!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
+			!m.ExecutorsPopupVisible && !m.SessionBrowserVisible &&
+			!m.RewindPickerVisible && !m.BackgroundDrawerOpen && !m.ContextPanelVisible &&
+			m.InputBox.Value() != "" {
+			m.clearQuitConfirm()
+			m.resetPromptHistoryNavigation()
+			m.paletteSaveActive = false
+			m.paletteSavedDraft = ""
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, nil
+		}
+		now := m.now()
+		if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+C" {
+			m.clearQuitConfirm()
+			return m, tea.Quit
+		}
+		return m, m.armQuitConfirm("Ctrl+C", now)
+	}
+	now := m.now()
+	if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+D" {
+		m.clearQuitConfirm()
+		return m, tea.Quit
+	}
+	return m, m.armQuitConfirm("Ctrl+D", now)
 }
 
 func (m BasicStateModel) hasRunningSession() bool {
@@ -2020,6 +2052,9 @@ func (m BasicStateModel) activeStatusBarView(width int) string {
 func (m BasicStateModel) footerBarView(width int) string {
 	if width <= 0 {
 		return ""
+	}
+	if m.ForceQuitPromptVisible {
+		return renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, width)
 	}
 	if m.quitConfirmActive(m.now()) {
 		var prompt string

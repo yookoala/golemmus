@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -156,6 +157,19 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 			select {
 			case subscriber <- event:
 			default:
+				// Never silently drop a terminal End=true event: evict one
+				// oldest queued event to make room so turn completion or
+				// cancellation always reaches the TUI.
+				if event.End {
+					select {
+					case <-subscriber:
+					default:
+					}
+					select {
+					case subscriber <- event:
+					default:
+					}
+				}
 			}
 		}
 		c.eventMu.Unlock()
@@ -265,7 +279,22 @@ func (c *RemoteAgentClient) Close() error {
 	return err
 }
 
+// ForceClose tears down the underlying connection immediately without waiting
+// for any in-flight RPCs.
+func (c *RemoteAgentClient) ForceClose() error {
+	return c.Close()
+}
+
+const (
+	controlRPCTimeout  = 5 * time.Second
+	shutdownRPCTimeout = 2 * time.Second
+)
+
 func (c *RemoteAgentClient) call(method string, params any, result any) error {
+	return c.callWithTimeout(method, params, result, 0)
+}
+
+func (c *RemoteAgentClient) callWithTimeout(method string, params any, result any, timeout time.Duration) error {
 	encodedParams, err := json.Marshal(params)
 	if err != nil {
 		return fmt.Errorf("encode %s params: %w", method, err)
@@ -299,7 +328,21 @@ func (c *RemoteAgentClient) call(method string, params any, result any) error {
 		c.terminate(writeErr)
 		return writeErr
 	}
-	outcome := <-waiter
+	var outcome remoteOutcome
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case outcome = <-waiter:
+		case <-timer.C:
+			c.pendingMu.Lock()
+			delete(c.pending, id)
+			c.pendingMu.Unlock()
+			return fmt.Errorf("%s timed out after %v", method, timeout)
+		}
+	} else {
+		outcome = <-waiter
+	}
 	if outcome.err != nil {
 		return outcome.err
 	}
@@ -346,9 +389,15 @@ func (c *RemoteAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	return subscriber, cancel
 }
 
+// TerminateWithError interrupts the hub agent's current turn with a bounded
+// RPC timeout so an unresponsive hub cannot hang the TUI.
+func (c *RemoteAgentClient) TerminateWithError() error {
+	return c.callWithTimeout(wire.MethodTerminate, struct{}{}, nil, controlRPCTimeout)
+}
+
 // Terminate interrupts the hub agent's current turn.
 func (c *RemoteAgentClient) Terminate() {
-	_ = c.call(wire.MethodTerminate, struct{}{}, nil)
+	_ = c.TerminateWithError()
 }
 
 // Commands lists the hub agent's slash commands for the input palette.
@@ -619,7 +668,7 @@ func (c *RemoteAgentClient) SessionsDirectories() ([]string, error) {
 // BackgroundSubagents detaches hub-side foreground subagents.
 func (c *RemoteAgentClient) BackgroundSubagents() bool {
 	var result wire.BackgroundSubagentsResult
-	if err := c.call(wire.MethodBackgroundSubagents, struct{}{}, &result); err != nil {
+	if err := c.callWithTimeout(wire.MethodBackgroundSubagents, struct{}{}, &result, controlRPCTimeout); err != nil {
 		return false
 	}
 	return result.Active
@@ -736,7 +785,7 @@ func (c *RemoteAgentClient) SandboxStart(params wire.SandboxStartParams) (wire.S
 
 // SandboxCancel cancels an in-flight sandbox_start on the attached hub runtime.
 func (c *RemoteAgentClient) SandboxCancel() error {
-	return c.call(wire.MethodSandboxCancel, wire.SandboxCancelParams{}, nil)
+	return c.callWithTimeout(wire.MethodSandboxCancel, wire.SandboxCancelParams{}, nil, controlRPCTimeout)
 }
 
 // SubagentsState reports the hub-side snapshot of one session's subagent tree:
@@ -803,7 +852,7 @@ func (c *RemoteAgentClient) BashJobTerminate(jobID, callID string) error {
 // BackgroundBash detaches the active foreground bash command on the attached session.
 func (c *RemoteAgentClient) BackgroundBash() bool {
 	var result wire.BackgroundBashResult
-	if err := c.call(wire.MethodBackgroundBash, struct{}{}, &result); err != nil {
+	if err := c.callWithTimeout(wire.MethodBackgroundBash, struct{}{}, &result, controlRPCTimeout); err != nil {
 		return false
 	}
 	return result.Backgrounded
@@ -819,7 +868,7 @@ func (c *RemoteAgentClient) Authenticate(token string) error {
 // release, listener down). On an embedded hub without a daemon it reports
 // the unavailable shutdown.
 func (c *RemoteAgentClient) Shutdown() error {
-	return c.call(wire.MethodShutdown, nil, nil)
+	return c.callWithTimeout(wire.MethodShutdown, nil, nil, shutdownRPCTimeout)
 }
 
 // RestoreCommit acknowledges a prepared restore handoff; the hub installs

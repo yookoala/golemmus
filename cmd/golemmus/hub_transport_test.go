@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/hub"
+	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
 func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
@@ -161,5 +163,33 @@ func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
 	}
 	if _, err := os.Stat(ephSock); !os.IsNotExist(err) {
 		t.Fatalf("ephemeral socket %q still exists after Close: %v", ephSock, err)
+	}
+}
+
+func TestHubTransportCloseSkipsShutdownRPCOnForceQuit(t *testing.T) {
+	t.Cleanup(tui.ResetForceQuit)
+
+	clientSide, serverSide := net.Pipe()
+	defer serverSide.Close()
+
+	client := tui.NewRemoteAgentClient(clientSide)
+	transport := &hubTransport{
+		client:   client,
+		mode:     config.HubModeEphemeral,
+		external: false,
+	}
+
+	tui.RequestForceQuit()
+	done := make(chan error, 1)
+	go func() {
+		done <- transport.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("force-quit Close() error = %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("force-quit Close() hung instead of skipping Shutdown RPC")
 	}
 }

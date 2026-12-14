@@ -455,7 +455,7 @@ func newTUICommand() *cobra.Command {
 			return nil
 		},
 		Run: func(cmd *cobra.Command, args []string) {
-			runTUICommand(prompt, systemPrompt, false, 0, 0, 0, 0, func(message string, client tui.AgentClient, databases ...*db.DB) error {
+			runTUICommandWithContext(cmd.Context(), prompt, systemPrompt, false, 0, 0, 0, 0, func(message string, client tui.AgentClient, databases ...*db.DB) error {
 				data := make([]tui.DataClient, 0, len(databases))
 				for _, database := range databases {
 					data = append(data, database)
@@ -581,6 +581,13 @@ func runTUICommandWithRunnerAndResume(firstMessage, systemPrompt string, simStre
 }
 
 func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, modelName, modelProviderName string, agentName ...string) {
+	runTUICommandWithContext(context.Background(), firstMessage, systemPrompt, simStream, simSeed, simInterval, simMinParagraphs, simMaxParagraphs, runTUI, resume, proxyURL, proxyAPIKey, modelName, modelProviderName, agentName...)
+}
+
+func runTUICommandWithContext(ctx context.Context, firstMessage, systemPrompt string, simStream bool, simSeed int64, simInterval time.Duration, simMinParagraphs, simMaxParagraphs int, runTUI func(string, tui.AgentClient, ...*db.DB) error, resume bool, proxyURL, proxyAPIKey string, modelName, modelProviderName string, agentName ...string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if simStream {
 		client := tui.NewSimAgentClient(tui.SimAgentConfig{
 			Seed:          simSeed,
@@ -642,7 +649,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		directory = resolvedDir
 		tui.SetHubRemoteHost(sshTarget.Host)
 		defer tui.SetHubRemoteHost("")
-		transport, err = connectSSHHubTransport(context.Background(), l, *sshTarget)
+		transport, err = connectSSHHubTransport(ctx, l, *sshTarget)
 	} else {
 		dirInput := "."
 		if resolvedDir != "" {
@@ -654,9 +661,9 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 			return
 		}
 		if localHubAddr != "" {
-			transport, err = connectHubTransport(context.Background(), l, localHubAddr, directory)
+			transport, err = connectHubTransport(ctx, l, localHubAddr, directory)
 		} else {
-			transport, err = startOrConnectLocalHub(context.Background(), l, directory, proxyURL, proxyAPIKey, hubMode)
+			transport, err = startOrConnectLocalHub(ctx, l, directory, proxyURL, proxyAPIKey, hubMode)
 		}
 	}
 	if err != nil {

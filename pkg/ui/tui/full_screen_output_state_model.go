@@ -230,6 +230,23 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	if key, ok := msg.(tea.KeyMsg); ok {
+		if handled, cmd := m.GlobalState.handleForceQuitPromptKey(key); handled {
+			return m, cmd
+		}
+		if key.String() == "ctrl+d" {
+			if reason := m.focusQuitBlockerReason(); reason != "" {
+				m.GlobalState.openForceQuitPrompt(reason)
+				return m, nil
+			}
+			m.GlobalState.openForceQuitPrompt("Exit from Focus Mode")
+			return m, nil
+		}
+		if key.String() == "ctrl+c" {
+			if reason := m.focusQuitBlockerReason(); reason != "" {
+				m.GlobalState.openForceQuitPrompt(reason)
+				return m, nil
+			}
+		}
 		if m.HelpVisible {
 			switch key.String() {
 			case "esc", "?":
@@ -560,7 +577,23 @@ func (m FullScreenOutputStateModel) contentHeight() int {
 	return max(0, m.ViewHeight-1)
 }
 
+func (m FullScreenOutputStateModel) focusQuitBlockerReason() string {
+	switch {
+	case m.Receiving && m.CancelRequested:
+		return "Cancellation is still waiting on the hub"
+	case m.GlobalState.isSandboxInitiating():
+		return "Sandbox is still starting"
+	case m.SessionError != "":
+		return "Hub connection dropped or unresponsive"
+	default:
+		return ""
+	}
+}
+
 func (m FullScreenOutputStateModel) statusBar() string {
+	if m.ForceQuitPromptVisible {
+		return renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, m.ViewWidth)
+	}
 	if m.rewindPreview != nil {
 		leftWidth, centerWidth, rightWidth := fullScreenStatusColumnWidths(m.ViewWidth)
 		left := ansi.Truncate("REWIND PREVIEW · Esc/q return to picker", leftWidth, "…")

@@ -153,12 +153,19 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.SpinnerTick = true
 			effect.Command = g.ensureSpinnerTick()
 		}
+	case terminateResultMsg:
+		effect.Handled = true
+		if msg.err != nil {
+			g.CancelRequested = false
+			g.SessionError = fmt.Sprintf("Failed to cancel turn: %v", msg.err)
+		}
 	case hubSessionStatusMsg:
 		effect.Handled = true
 		if msg.OwnershipLost {
 			g.SessionError = "Conversation session lease ownership lost"
 		} else if msg.Error == "hub_disconnected" {
 			g.Receiving = false
+			g.CancelRequested = false
 			if g.HubExternal || HubRemoteHost() != "" {
 				g.SessionError = "Connection to remote hub dropped — sessions remain running on the hub"
 			} else {
@@ -567,14 +574,21 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 	return effect
 }
 
-func (g *GlobalState) requestCancellation() {
+func (g *GlobalState) requestCancellation() tea.Cmd {
 	if !g.Receiving || g.CancelRequested {
-		return
+		return nil
 	}
 	g.CancelRequested = true
-	if g.Agent != nil {
-		g.Agent.Terminate()
+	if g.Agent == nil {
+		return nil
 	}
+	if asyncTerm, ok := g.Agent.(interface{ TerminateWithError() error }); ok {
+		return func() tea.Msg {
+			return terminateResultMsg{err: asyncTerm.TerminateWithError()}
+		}
+	}
+	g.Agent.Terminate()
+	return nil
 }
 
 func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) promptSubmission {
