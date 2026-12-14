@@ -228,7 +228,7 @@ func NewBasicStateModelWithData(data DataClient, initialMessage ...string) Basic
 
 func newStatusSpinner() spinner.Model {
 	return spinner.New(
-		spinner.WithSpinner(spinner.Dot),
+		spinner.WithSpinner(component.ClockwiseDot),
 		spinner.WithStyle(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#5EEAD4"))),
 	)
 }
@@ -1759,7 +1759,7 @@ func activityTick() tea.Cmd {
 // spinnerTick drives spinner animation at the dot spinner's frame rate,
 // independent of the 1 Hz activity tick.
 func spinnerTick() tea.Cmd {
-	return tea.Tick(spinner.Dot.FPS, func(now time.Time) tea.Msg { return spinnerTickMsg(now) })
+	return tea.Tick(component.ClockwiseDot.FPS, func(now time.Time) tea.Msg { return spinnerTickMsg(now) })
 }
 
 func (m BasicStateModel) restoreInputFocus() (tea.Model, tea.Cmd) {

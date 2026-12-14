@@ -81,20 +81,20 @@ func NewOutputBoxModelWithConversation(conversation *ConversationModel) OutputBo
 		conversation = NewConversationModel()
 	}
 	return OutputBoxCompModel{
-		Width:          80,
-		Title:          "",
-		FocusedRow:     -1,
-		Viewport:       viewport.New(80, 0),
-		Conversation:   conversation,
-		Transcript:     conversation.Transcript,
+		Width:           80,
+		Title:           "",
+		FocusedRow:      -1,
+		Viewport:        viewport.New(80, 0),
+		Conversation:    conversation,
+		Transcript:      conversation.Transcript,
 		ItemRows:        make(map[string]RowSpan),
 		TitleRows:       make(map[string]int),
 		CapturableItems: make(map[string]bool),
 		ExpandedItems:   make(map[string]bool),
-		CollapsedItems: make(map[string]bool),
-		InlineBash:     make(map[string]*InlineBashState),
-		InlineTables:   make(map[string]*InlineTableState),
-		toolSpinner:    spinner.New(spinner.WithSpinner(spinner.Dot)),
+		CollapsedItems:  make(map[string]bool),
+		InlineBash:      make(map[string]*InlineBashState),
+		InlineTables:    make(map[string]*InlineTableState),
+		toolSpinner:     spinner.New(spinner.WithSpinner(ClockwiseDot)),
 	}
 }
 
@@ -1475,9 +1475,9 @@ func (m *OutputBoxCompModel) toggleWidgetAtTitleRow(targetID string) {
 }
 
 // ToggleFocusedWidgetExpansion implements the ' key:
-// - On Line 0 of a collapsible widget/subwidget: toggles expand/collapse.
-// - On a non-first body line of an expanded widget/subwidget: collapses the
-//   innermost enclosing expanded widget/subwidget and focuses its title row.
+//   - On Line 0 of a collapsible widget/subwidget: toggles expand/collapse.
+//   - On a non-first body line of an expanded widget/subwidget: collapses the
+//     innermost enclosing expanded widget/subwidget and focuses its title row.
 func (m *OutputBoxCompModel) ToggleFocusedWidgetExpansion() {
 	if m.CapturedItemID != "" {
 		return

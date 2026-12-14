@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -775,7 +774,7 @@ var fullScreenStatusErrorStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Co
 
 var fullScreenStatusReadyStyle = fullScreenStatusBarStyle.Foreground(lipgloss.Color("#4ADE80"))
 
-var fullScreenPeekFrames = spinner.Dot.Frames
+var fullScreenPeekFrames = component.ClockwiseDot.Frames
 
 var fullScreenPeekColors = []lipgloss.Color{"#2DD4BF", "#60A5FA", "#C084FC", "#FB923C"}
 

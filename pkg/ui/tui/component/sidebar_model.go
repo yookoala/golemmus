@@ -77,7 +77,7 @@ func NewSidebarModel() SidebarCompModel {
 		APIStatus:        "-",
 		SubagentSummary:  "-",
 		TokenPeekVisible: true,
-		spinner:          spinner.New(spinner.WithSpinner(spinner.Dot), spinner.WithStyle(spinnerStyle)),
+		spinner:          spinner.New(spinner.WithSpinner(ClockwiseDot), spinner.WithStyle(spinnerStyle)),
 	}
 }
 
