@@ -73,12 +73,14 @@ type Runtime struct {
 
 	// stateMu guards the internal residency flags the supervisor drives:
 	// restoring (cold attach handoff in flight), closing (shutting down before
-	// final save so no concurrent attach/view can re-claim), and closed (final
-	// save and lease release completed). None of these are exposed on the wire.
+	// final save so no concurrent attach/view can re-claim), closed (final
+	// save and lease release completed), and unread (background work finished
+	// with zero attached clients and has not yet been attached/viewed).
 	stateMu   sync.Mutex
 	restoring bool
 	closing   bool
 	closed    bool
+	unread    bool
 
 	// syntheticID identifies an in-memory runtime adopted via hub.New without
 	// a database so callers can still attach to it by session id.
@@ -712,6 +714,7 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 			h.sup.reconcileRuntime(oldRuntime)
 		}
 	}
+	h.sup.clearUnread(runtime, params.SessionID)
 	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireController, h.sup.publicState(runtime))
 
 	if !cold {
@@ -790,6 +793,7 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 			h.sup.reconcileRuntime(oldRuntime)
 		}
 	}
+	h.sup.clearUnread(runtime, params.SessionID)
 	h.sup.reconcileRuntime(runtime)
 	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, h.sup.publicState(runtime))
 	return wire.SessionsAttachResult{
@@ -811,13 +815,14 @@ func (rt *Runtime) sessionSummary(sessionID string) *wire.SessionSummary {
 	if rt.Database != nil && sessionID != "" {
 		if row, err := rt.Database.GetConversationSession(sessionID, ""); err == nil {
 			summary := sessionSummaryOf(row)
+			summary.Unread = rt.isUnread()
 			return &summary
 		}
 	}
 	if rt.Directory == "" {
 		return nil
 	}
-	return &wire.SessionSummary{ID: sessionID, Directory: rt.Directory}
+	return &wire.SessionSummary{ID: sessionID, Directory: rt.Directory, Unread: rt.isUnread()}
 }
 
 // handleSessionsDetach ends a connection's controller claim on one runtime —

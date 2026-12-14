@@ -1184,3 +1184,63 @@ func TestImportConversationSessionPoliciesAndValidation(t *testing.T) {
 		t.Fatalf("expected error for invalid conflict policy")
 	}
 }
+
+func TestMarkConversationSessionUnreadPreservesUpdatedAt(t *testing.T) {
+	database, err := InitDB(filepath.Join(t.TempDir(), "unread.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	dir := t.TempDir()
+	row, err := database.CreateConversationSession(dir, SessionSnapshot{
+		History:    []byte("history"),
+		Transcript: []byte("transcript"),
+		Preview:    "hello unread",
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if row.Unread {
+		t.Fatalf("expected new session Unread=false, got true")
+	}
+
+	pinned := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	if err := database.Model(&ConversationSession{}).Where("id = ?", row.ID).UpdateColumn("updated_at", pinned).Error; err != nil {
+		t.Fatalf("pin updated_at: %v", err)
+	}
+	before, err := database.GetConversationSession(row.ID, dir)
+	if err != nil {
+		t.Fatalf("get session before unread: %v", err)
+	}
+
+	if err := database.MarkConversationSessionUnread(row.ID, true); err != nil {
+		t.Fatalf("mark unread true: %v", err)
+	}
+	afterTrue, err := database.GetConversationSession(row.ID, dir)
+	if err != nil {
+		t.Fatalf("get session after unread true: %v", err)
+	}
+	if !afterTrue.Unread {
+		t.Fatalf("expected Unread=true after marking unread")
+	}
+	if !afterTrue.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("UpdatedAt changed on mark unread true: got %v, want %v", afterTrue.UpdatedAt, before.UpdatedAt)
+	}
+
+	if err := database.MarkConversationSessionUnread(row.ID, false); err != nil {
+		t.Fatalf("mark unread false: %v", err)
+	}
+	afterFalse, err := database.GetConversationSession(row.ID, dir)
+	if err != nil {
+		t.Fatalf("get session after unread false: %v", err)
+	}
+	if afterFalse.Unread {
+		t.Fatalf("expected Unread=false after clearing unread")
+	}
+	if !afterFalse.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("UpdatedAt changed on mark unread false: got %v, want %v", afterFalse.UpdatedAt, before.UpdatedAt)
+	}
+
+	if err := database.MarkConversationSessionUnread("nonexistent-id", true); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("missing session error = %v, want ErrSessionNotFound", err)
+	}
+}

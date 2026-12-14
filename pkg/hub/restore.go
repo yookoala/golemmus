@@ -198,5 +198,6 @@ func sessionSummaryOf(conversation db.ConversationSession) wire.SessionSummary {
 		ID: conversation.ID, Directory: conversation.Directory,
 		Title: conversation.Title, Preview: conversation.Preview,
 		Version: conversation.Version, UpdatedAt: conversation.UpdatedAt,
+		Unread: conversation.Unread,
 	}
 }

@@ -136,6 +136,26 @@ func (rt *Runtime) isClosed() bool {
 	return rt.closed
 }
 
+func (rt *Runtime) isUnread() bool {
+	if rt == nil {
+		return false
+	}
+	rt.stateMu.Lock()
+	defer rt.stateMu.Unlock()
+	return rt.unread
+}
+
+func (rt *Runtime) setUnread(unread bool) bool {
+	if rt == nil {
+		return false
+	}
+	rt.stateMu.Lock()
+	changed := rt.unread != unread
+	rt.unread = unread
+	rt.stateMu.Unlock()
+	return changed
+}
+
 // hasActiveWork reports whether the runtime is actively running a main turn,
 // has any active background subagents, or has an in-flight Light Sandbox startup.
 func (rt *Runtime) hasActiveWork() bool {
@@ -345,6 +365,7 @@ func (s *supervisor) newRuntime(row db.ConversationSession, params wire.AttachPa
 		_ = a.Exit()
 		return nil, err
 	}
+	runtime.setUnread(row.Unread)
 	if err := s.adopt(runtime); err != nil {
 		_ = a.Exit()
 		return nil, err
@@ -535,6 +556,7 @@ func (s *supervisor) listSessions(rows []db.ConversationSession) []wire.SessionR
 			state := s.publicState(runtime)
 			info.State = state
 			info.Live = state != wire.SessionStateIdle
+			info.Unread = runtime.isUnread()
 		}
 		infos = append(infos, info)
 	}
@@ -862,10 +884,21 @@ func (s *supervisor) reconcileRuntime(rt *Runtime) {
 		rt.cooldownTimer = time.AfterFunc(s.cfg.DetachGrace, func() { s.expireCooldown(rt, gen) })
 	}
 
-	changed := rt.lastPublicState != state
+	wasRunning := rt.lastPublicState == wire.SessionStateRunning
+	becameUnread := false
+	if wasRunning && !activeWork && attachedConns == 0 {
+		if rt.setUnread(true) {
+			becameUnread = true
+		}
+	}
+
+	changed := rt.lastPublicState != state || becameUnread
 	rt.lastPublicState = state
 	s.mu.Unlock()
 
+	if becameUnread {
+		s.persistUnread(rt, "", true)
+	}
 	if changed {
 		s.notifyRuntimeState(rt, "", "", state)
 	}
@@ -1004,8 +1037,41 @@ func (s *supervisor) attachedConnCount(runtime *Runtime) int {
 	return count
 }
 
+// clearUnread clears the unread flag on a runtime (when a client attaches or
+// views it) and persists the cleared state to the database without bumping
+// updated_at.
+func (s *supervisor) clearUnread(rt *Runtime, sessionID string) {
+	if s == nil || rt == nil {
+		return
+	}
+	rt.setUnread(false)
+	s.persistUnread(rt, sessionID, false)
+}
+
+func (s *supervisor) persistUnread(rt *Runtime, sessionID string, unread bool) {
+	if rt == nil {
+		return
+	}
+	database := rt.Database
+	if database == nil && s != nil {
+		database = s.database()
+	}
+	if database == nil {
+		return
+	}
+	if sessionID == "" {
+		sessionID = rt.SessionID()
+	}
+	if sessionID == "" {
+		return
+	}
+	_ = database.MarkConversationSessionUnread(sessionID, unread)
+}
+
 // notifyRuntimeState reports a runtime's lifecycle state (and, when a role
-// change caused it, the role) to every connection attached to that runtime.
+// change caused it, the role) to every connection attached to that runtime,
+// and broadcasts role-less state/unread updates to other hub connections so
+// open session browsers stay in sync.
 func (s *supervisor) notifyRuntimeState(runtime *Runtime, sessionID, role, state string) {
 	if runtime == nil {
 		return
@@ -1013,22 +1079,25 @@ func (s *supervisor) notifyRuntimeState(runtime *Runtime, sessionID, role, state
 	if sessionID == "" {
 		sessionID = runtime.SessionID()
 	}
-	s.notifySessionState(runtime, sessionID, role, state)
+	s.notifySessionState(runtime, sessionID, role, state, runtime.isUnread())
 }
 
 // notifySessionState emits one session_state notification to the connections
-// attached to one runtime. The session id is supplied by the caller: a closed
-// runtime no longer has a coordinator to read it from.
-func (s *supervisor) notifySessionState(runtime *Runtime, sessionID, role, state string) {
+// attached to one runtime (with role) and broadcasts a role-less state/unread
+// update to other hub connections.
+func (s *supervisor) notifySessionState(runtime *Runtime, sessionID, role, state string, unread bool) {
 	if s.hub == nil || sessionID == "" {
 		return
 	}
-	params := wire.SessionStateParams{SessionID: sessionID, Role: role, State: state}
+	attachedParams := wire.SessionStateParams{SessionID: sessionID, Role: role, State: state, Unread: unread}
+	broadcastParams := wire.SessionStateParams{SessionID: sessionID, State: state, Unread: unread}
 	s.hub.connMu.Lock()
 	defer s.hub.connMu.Unlock()
 	for c := range s.hub.conns {
 		if c.attachesTo(runtime) {
-			c.notify(wire.NotifySessionState, params)
+			c.notify(wire.NotifySessionState, attachedParams)
+		} else {
+			c.notify(wire.NotifySessionState, broadcastParams)
 		}
 	}
 }

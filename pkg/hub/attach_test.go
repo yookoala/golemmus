@@ -708,3 +708,133 @@ func TestIdleViewerKeepsRuntimeWarmAndReportsIdle(t *testing.T) {
 		return h.sup.runtimeFor(sessionID) == nil
 	})
 }
+
+func TestDetachedRunningSessionMarksUnreadAndClearsOnAttachAndView(t *testing.T) {
+	server := slowStreamingMockServer(t, "background unread reply", 4, 100*time.Millisecond)
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	cfg := supervisorConfigFor(server.URL, database, dir)
+	cfg.DetachGrace = 2 * time.Second
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	observer := dialRawHub(t, h)
+
+	// 1. Detached finish -> Unread=true persisted and broadcast via session_state.
+	createdA := decodeAttachResult(t, mustRPC(t, controller, "create-a", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+	sessionA := createdA.SessionID
+	mustRPC(t, controller, "send-a", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Kind: agent.RequestKindUser, Content: "detached work A", TurnID: "turn-unread-a"},
+	})
+	waitFor(t, "session A to enter running state", func() bool {
+		rt := h.sup.runtimeFor(sessionA)
+		return rt != nil && h.sup.publicState(rt) == wire.SessionStateRunning
+	})
+	mustRPC(t, controller, "detach-a", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionA})
+
+	// Wait for observer to receive the session_state notification with Unread=true.
+	deadline := time.After(5 * time.Second)
+	gotUnreadNotify := false
+	for !gotUnreadNotify {
+		select {
+		case frame := <-observer.frames:
+			if frame.Method != wire.NotifySessionState {
+				continue
+			}
+			var state wire.SessionStateParams
+			if json.Unmarshal(frame.Params, &state) == nil && state.SessionID == sessionA && state.State == wire.SessionStateIdle && state.Unread {
+				gotUnreadNotify = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for unread session_state notification on observer")
+		}
+	}
+
+	infoA := sessionRuntimeInfo(t, observer, "list-unread-a", sessionA)
+	if !infoA.Unread || infoA.State != wire.SessionStateIdle {
+		t.Fatalf("session A after detached finish = %+v, want state=%q unread=true", infoA, wire.SessionStateIdle)
+	}
+	rowA, err := database.GetConversationSession(sessionA, dir)
+	if err != nil || !rowA.Unread {
+		t.Fatalf("DB row A unread = %v (err=%v), want true", rowA.Unread, err)
+	}
+
+	// Attaching clears Unread=false.
+	attachedA := decodeAttachResult(t, mustRPC(t, controller, "reattach-a", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionA}))
+	if attachedA.Session != nil && attachedA.Session.Unread {
+		t.Fatalf("reattach summary reported Unread=true, want false")
+	}
+	infoA = sessionRuntimeInfo(t, observer, "list-read-a", sessionA)
+	if infoA.Unread {
+		t.Fatalf("session A after attach = %+v, want unread=false", infoA)
+	}
+	rowA, err = database.GetConversationSession(sessionA, dir)
+	if err != nil || rowA.Unread {
+		t.Fatalf("DB row A unread after attach = %v (err=%v), want false", rowA.Unread, err)
+	}
+
+	// 2. View also clears Unread=false on a warm unread runtime.
+	mustRPC(t, controller, "send-a2", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Kind: agent.RequestKindUser, Content: "detached work A2", TurnID: "turn-unread-a2"},
+	})
+	waitFor(t, "session A to enter running state again", func() bool {
+		rt := h.sup.runtimeFor(sessionA)
+		return rt != nil && h.sup.publicState(rt) == wire.SessionStateRunning
+	})
+	mustRPC(t, controller, "detach-a2", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: sessionA})
+	waitFor(t, "session A to become unread again", func() bool {
+		rt := h.sup.runtimeFor(sessionA)
+		return rt != nil && h.sup.publicState(rt) == wire.SessionStateIdle && rt.isUnread()
+	})
+	mustRPC(t, observer, "view-a", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionA})
+	infoA = sessionRuntimeInfo(t, controller, "list-viewed-a", sessionA)
+	if infoA.Unread {
+		t.Fatalf("session A after sessions_view = %+v, want unread=false", infoA)
+	}
+}
+
+func TestAttachedSessionFinishDoesNotMarkUnread(t *testing.T) {
+	server := streamingMockServer(t, "attached reply")
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, dir))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+	sessionID := created.SessionID
+	mustRPC(t, controller, "sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0})
+	mustRPC(t, controller, "send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Kind: agent.RequestKindUser, TurnID: "t-attached", Content: "attached prompt"},
+	})
+	for {
+		frame := nextFrame(t, controller, 5*time.Second)
+		if frame.Method == wire.NotifyEvent {
+			var ev wire.EventFrame
+			if json.Unmarshal(frame.Params, &ev) == nil && ev.End {
+				break
+			}
+		}
+	}
+	waitFor(t, "runtime to settle to attached", func() bool {
+		rt := h.sup.runtimeFor(sessionID)
+		return rt != nil && h.sup.publicState(rt) == wire.SessionStateAttached
+	})
+	info := sessionRuntimeInfo(t, controller, "list-attached", sessionID)
+	if info.Unread {
+		t.Fatalf("attached session after finish = %+v, want unread=false", info)
+	}
+	row, err := database.GetConversationSession(sessionID, dir)
+	if err != nil || row.Unread {
+		t.Fatalf("DB row unread = %v (err=%v), want false", row.Unread, err)
+	}
+}

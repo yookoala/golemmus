@@ -149,6 +149,7 @@ type SessionSummary struct {
 	Preview   string    `json:"preview"`
 	Version   int       `json:"version"`
 	UpdatedAt time.Time `json:"updated_at"`
+	Unread    bool      `json:"unread,omitempty"`
 }
 
 // EventFrameOf snapshots an agent.Event into a wire DTO copy. The returned
@@ -529,6 +530,7 @@ type SessionStateParams struct {
 	SessionID string `json:"session_id"`
 	Role      string `json:"role,omitempty"`
 	State     string `json:"state"`
+	Unread    bool   `json:"unread,omitempty"`
 }
 
 // Executor RPC DTOs (Phase 5). The hub owns remote executor profiles, the

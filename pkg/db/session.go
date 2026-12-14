@@ -57,6 +57,7 @@ type ConversationSession struct {
 	Checkpoints    []byte
 	Preview        string `gorm:"not null"`
 	Title          string
+	Unread         bool       `gorm:"not null;default:false"`
 	LeaseToken     string     `gorm:"index"`
 	LeaseExpiresAt *time.Time `gorm:"index"`
 }
@@ -394,6 +395,26 @@ func (db *DB) ReleaseConversationSessionLease(id, leaseToken string) error {
 		return ErrSessionNotFound
 	}
 	return nil
+}
+
+// MarkConversationSessionUnread updates only the unread flag without bumping
+// updated_at, so marking or clearing unread never reorders the session list.
+func (db *DB) MarkConversationSessionUnread(id string, unread bool) error {
+	if id == "" {
+		return ErrSessionNotFound
+	}
+	return db.sessionWriteTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&ConversationSession{}).
+			Where("id = ?", id).
+			UpdateColumn("unread", unread)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrSessionNotFound
+		}
+		return nil
+	})
 }
 
 func (db *DB) PruneConversationSessions(olderThan time.Duration, directory string) (int64, error) {
