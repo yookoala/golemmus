@@ -606,7 +606,7 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 	runtime.titleSummarizeTimeout = s.cfg.TitleSummarizeTimeout
 	s.mu.Unlock()
 
-	events, unsubscribe := runtime.Agent.Subscribe()
+	events, unsubscribe := runtime.Agent.SubscribeLossless()
 	runtime.recorderCancel = unsubscribe
 	go runtime.record(events)
 	if runtime.Database != nil && runtime.Directory != "" {

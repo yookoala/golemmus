@@ -668,6 +668,17 @@ func (a *Agent) Subscribe() (<-chan *Event, func()) {
 	return events, unsubscribe
 }
 
+// SubscribeLossless registers a lossless subscriber backed by an unbounded FIFO
+// queue that never blocks publishers and is never evicted under burst load.
+// Intended for canonical recorders such as the hub runtime recorder.
+func (a *Agent) SubscribeLossless() (<-chan *Event, func()) {
+	modelState, agentState, executorState := a.ActiveModelState(), a.spec.AgentState(), a.ActiveExecutorState()
+	if publisher, ok := a.events.(losslessExecutorStateSubscriber); ok {
+		return publisher.subscribeLosslessWithExecutorState(modelState, agentState, executorState)
+	}
+	return a.Subscribe()
+}
+
 // Send sends a message to the agent.
 func (a *Agent) Send(req *Request) error {
 	if req == nil {

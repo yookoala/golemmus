@@ -35,6 +35,10 @@ type executorStateSubscriber interface {
 	subscribeWithExecutorState(ModelState, AgentState, ExecutorState) (<-chan *Event, func())
 }
 
+type losslessExecutorStateSubscriber interface {
+	subscribeLosslessWithExecutorState(ModelState, AgentState, ExecutorState) (<-chan *Event, func())
+}
+
 type eventBus struct {
 	actorID           uuid.UUID
 	actorType         func() ActorType
@@ -62,13 +66,71 @@ func newEventBus(spec *agentSpec, done <-chan int) *eventBus {
 }
 
 type eventSubscriber struct {
-	events   chan *Event
-	done     chan struct{}
-	sendMu   sync.RWMutex
-	stopOnce sync.Once
+	events    chan *Event
+	done      chan struct{}
+	sendMu    sync.RWMutex
+	stopOnce  sync.Once
+	lossless  bool
+	qMu       sync.Mutex
+	qCond     *sync.Cond
+	q         []*Event
+	qClosed   bool
+	drainDone chan struct{}
+}
+
+func newLosslessEventSubscriber() *eventSubscriber {
+	s := &eventSubscriber{
+		events:    make(chan *Event, 128),
+		done:      make(chan struct{}),
+		lossless:  true,
+		drainDone: make(chan struct{}),
+	}
+	s.qCond = sync.NewCond(&s.qMu)
+	go s.drainLossless()
+	return s
+}
+
+func (s *eventSubscriber) drainLossless() {
+	defer close(s.drainDone)
+	defer close(s.events)
+	for {
+		s.qMu.Lock()
+		for len(s.q) == 0 && !s.qClosed {
+			s.qCond.Wait()
+		}
+		if s.qClosed {
+			s.q = nil
+			s.qMu.Unlock()
+			return
+		}
+		ev := s.q[0]
+		s.q[0] = nil
+		s.q = s.q[1:]
+		if len(s.q) == 0 {
+			s.q = nil
+		}
+		s.qMu.Unlock()
+
+		select {
+		case s.events <- ev:
+		case <-s.done:
+			return
+		}
+	}
 }
 
 func (s *eventSubscriber) publish(event *Event) bool {
+	if s.lossless {
+		s.qMu.Lock()
+		if s.qClosed {
+			s.qMu.Unlock()
+			return true
+		}
+		s.q = append(s.q, event)
+		s.qCond.Signal()
+		s.qMu.Unlock()
+		return true
+	}
 	s.sendMu.RLock()
 	defer s.sendMu.RUnlock()
 	select {
@@ -86,6 +148,16 @@ func (s *eventSubscriber) publish(event *Event) bool {
 
 func (s *eventSubscriber) stop() {
 	s.stopOnce.Do(func() {
+		if s.lossless {
+			close(s.done)
+			s.qMu.Lock()
+			s.qClosed = true
+			s.q = nil
+			s.qCond.Broadcast()
+			s.qMu.Unlock()
+			<-s.drainDone
+			return
+		}
 		s.sendMu.Lock()
 		close(s.done)
 		close(s.events)
@@ -190,19 +262,32 @@ func (b *eventBus) removeEventSubscriber(target *eventSubscriber) {
 }
 
 func (b *eventBus) Subscribe(initialState ModelState) (<-chan *Event, func()) {
-	return b.subscribe(initialState, AgentState{}, false, nil)
+	return b.subscribe(initialState, AgentState{}, false, nil, false)
+}
+
+func (b *eventBus) SubscribeLossless(initialState ModelState) (<-chan *Event, func()) {
+	return b.subscribe(initialState, AgentState{}, false, nil, true)
 }
 
 func (b *eventBus) subscribeWithAgentState(initialState ModelState, initialAgent AgentState) (<-chan *Event, func()) {
-	return b.subscribe(initialState, initialAgent, true, nil)
+	return b.subscribe(initialState, initialAgent, true, nil, false)
 }
 
 func (b *eventBus) subscribeWithExecutorState(initialState ModelState, initialAgent AgentState, initialExecutor ExecutorState) (<-chan *Event, func()) {
-	return b.subscribe(initialState, initialAgent, true, &initialExecutor)
+	return b.subscribe(initialState, initialAgent, true, &initialExecutor, false)
 }
 
-func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, includeAgentState bool, initialExecutor *ExecutorState) (<-chan *Event, func()) {
-	subscriber := &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
+func (b *eventBus) subscribeLosslessWithExecutorState(initialState ModelState, initialAgent AgentState, initialExecutor ExecutorState) (<-chan *Event, func()) {
+	return b.subscribe(initialState, initialAgent, true, &initialExecutor, true)
+}
+
+func (b *eventBus) subscribe(initialState ModelState, initialAgent AgentState, includeAgentState bool, initialExecutor *ExecutorState, lossless bool) (<-chan *Event, func()) {
+	var subscriber *eventSubscriber
+	if lossless {
+		subscriber = newLosslessEventSubscriber()
+	} else {
+		subscriber = &eventSubscriber{events: make(chan *Event, 128), done: make(chan struct{})}
+	}
 	b.eventMu.Lock()
 	select {
 	case <-b.done:

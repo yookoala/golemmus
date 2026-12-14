@@ -170,6 +170,9 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hub new: %v", err)
 	}
+	// Shrink the connection queue alongside the 64-frame journal so 1000 frames
+	// reliably overflow the stalled client in this test.
+	h.setConnectionQueueSize(256)
 	defer func() {
 		h.Close()
 		if err := a.Exit(); err != nil {
@@ -326,5 +329,51 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	}
 	if last := healthySeqs[len(healthySeqs)-1]; last < gap.FromSeq {
 		t.Fatalf("healthy client last seq = %d, want it past the stalled client's gap seq %d", last, gap.FromSeq)
+	}
+}
+
+func TestHubConnRespondPrioritizedWhenEventQueueFull(t *testing.T) {
+	hubSide, peerSide := net.Pipe()
+	defer peerSide.Close()
+
+	h := &Hub{writeTimeout: 5 * time.Second}
+	h.setConnectionQueueSize(4)
+	c := newConn(h, hubSide)
+	defer c.beginClose()
+
+	// Fill the event queue completely while peerSide is not reading yet.
+	// One frame is picked up by serveWriter (blocked in net.Pipe Write), and
+	// the remaining 4 fill c.queue.
+	for seq := uint64(1); seq <= 5; seq++ {
+		notif := wire.Notification{Method: wire.NotifyEvent, Params: mustJSON(wire.EventFrame{Seq: seq})}
+		c.enqueue(outboundFrame{notification: &notif, seq: seq})
+	}
+	// Queue an RPC response while c.queue is full; respond() must NOT drop it.
+	c.respond(wire.Response{ID: "term-1", Result: mustJSON(map[string]bool{"ok": true})})
+
+	reader := bufio.NewReader(peerSide)
+	sawResponse := false
+	// First frame may be the one serveWriter was already writing; the very next
+	// frame must be our prioritized RPC response ahead of the remaining events!
+	for i := 0; i < 6; i++ {
+		_ = peerSide.SetReadDeadline(time.Now().Add(2 * time.Second))
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read frame %d: %v", i, err)
+		}
+		var frame rawWireFrame
+		if err := json.Unmarshal(line, &frame); err != nil {
+			t.Fatalf("unmarshal frame %d: %v", i, err)
+		}
+		if frame.ID == "term-1" {
+			sawResponse = true
+			if i > 1 {
+				t.Fatalf("expected prioritized RPC response within first 2 frames, got at index %d", i)
+			}
+			break
+		}
+	}
+	if !sawResponse {
+		t.Fatal("RPC response was dropped when event queue was full")
 	}
 }

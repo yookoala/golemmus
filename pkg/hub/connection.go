@@ -16,11 +16,14 @@ import (
 // Hub.SetWriteTimeout.
 const DefaultConnectionWriteTimeout = 10 * time.Second
 
-// MaxConnectionQueue is how many outbound frames one connection may fall
-// behind before the hub stops buffering for it. Journal fan-out runs on the
-// single recorder goroutine: buffering is bounded so a stalled client can never
-// backpressure the recorder into the agent bus's silent subscriber drop.
-const MaxConnectionQueue = 256
+// MaxConnectionQueue is how many outbound event/notification frames one
+// connection may fall behind before the hub stops buffering for it.
+const MaxConnectionQueue = 4096
+
+// MaxConnectionResponseQueue is the dedicated prioritized buffer for RPC
+// response frames so control responses (terminate, shutdown, ping) are never
+// dropped or starved by fast token bursts.
+const MaxConnectionResponseQueue = 256
 
 // MaxConnectionGapReports is how many event_gap notifications one connection
 // gets before the hub closes it. Each report is one chance for the client to
@@ -45,6 +48,7 @@ type conn struct {
 	hub        *Hub
 	rw         io.ReadWriteCloser
 	queue      chan outboundFrame
+	respQueue  chan outboundFrame
 	flush      chan struct{}
 	writerDone chan struct{}
 
@@ -81,10 +85,15 @@ type conn struct {
 // connection starts unattached with roleNone until it explicitly creates,
 // attaches, or views a session.
 func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
+	qSize := MaxConnectionQueue
+	if h != nil {
+		qSize = h.currentConnectionQueueSize()
+	}
 	c := &conn{
 		hub:        h,
 		rw:         rw,
-		queue:      make(chan outboundFrame, MaxConnectionQueue),
+		queue:      make(chan outboundFrame, qSize),
+		respQueue:  make(chan outboundFrame, MaxConnectionResponseQueue),
 		flush:      make(chan struct{}),
 		writerDone: make(chan struct{}),
 		role:       roleNone,
@@ -134,13 +143,27 @@ func (f outboundFrame) encode() ([]byte, error) {
 	return json.Marshal(f.notification)
 }
 
-// serveWriter writes queued frames in order, then flushes and closes the
-// stream once the connection requests its close.
+// serveWriter writes queued frames in order, prioritizing RPC responses over
+// event/notification frames, then flushes and closes the stream once the
+// connection requests its close.
 func (c *conn) serveWriter() {
 	defer c.rw.Close()
 	defer close(c.writerDone)
 	for {
+		// Prioritize pending RPC responses ahead of buffered event frames.
 		select {
+		case frame := <-c.respQueue:
+			if !c.writeFrame(frame) {
+				return
+			}
+			continue
+		default:
+		}
+		select {
+		case frame := <-c.respQueue:
+			if !c.writeFrame(frame) {
+				return
+			}
 		case frame := <-c.queue:
 			if !c.writeFrame(frame) {
 				return
@@ -148,12 +171,19 @@ func (c *conn) serveWriter() {
 		case <-c.flush:
 			for {
 				select {
-				case frame := <-c.queue:
+				case frame := <-c.respQueue:
 					if !c.writeFrame(frame) {
 						return
 					}
 				default:
-					return
+					select {
+					case frame := <-c.queue:
+						if !c.writeFrame(frame) {
+							return
+						}
+					default:
+						return
+					}
 				}
 			}
 		}
@@ -237,6 +267,7 @@ drain:
 	for {
 		select {
 		case <-c.queue:
+		case <-c.respQueue:
 		default:
 			break drain
 		}
@@ -392,7 +423,19 @@ func (c *conn) beginClose() {
 }
 
 func (c *conn) respond(response wire.Response) {
-	c.enqueue(outboundFrame{response: &response})
+	c.mu.Lock()
+	closing := c.closing
+	c.mu.Unlock()
+	if closing {
+		return
+	}
+	frame := outboundFrame{response: &response}
+	select {
+	case c.respQueue <- frame:
+	case <-c.writerDone:
+		c.beginClose()
+	case <-c.flush:
+	}
 }
 
 func (c *conn) notify(method string, params any) {

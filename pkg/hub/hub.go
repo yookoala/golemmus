@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -160,6 +161,7 @@ type Hub struct {
 	conns          map[*conn]struct{}
 	writeMu        sync.Mutex
 	writeTimeout   time.Duration
+	connQueueSize  int
 	persistenceMu  sync.Mutex
 	persistenceErr error
 	shutdownMu     sync.Mutex
@@ -193,6 +195,22 @@ func (h *Hub) currentWriteTimeout() time.Duration {
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 	return h.writeTimeout
+}
+
+func (h *Hub) setConnectionQueueSize(size int) {
+	h.writeMu.Lock()
+	h.connQueueSize = size
+	h.writeMu.Unlock()
+}
+
+func (h *Hub) currentConnectionQueueSize() int {
+	h.writeMu.Lock()
+	size := h.connQueueSize
+	h.writeMu.Unlock()
+	if size <= 0 {
+		return MaxConnectionQueue
+	}
+	return size
 }
 
 // New adopts an externally built runtime into a supervisor-backed hub and
@@ -872,6 +890,11 @@ func (h *Hub) releaseConn(c *conn) {
 // agentEventMsg) for the main conversation. It also tracks the in-flight main
 // turn and reconciles runtime state on main turn start/end and subagent events.
 func (rt *Runtime) record(events <-chan *agent.Event) {
+	defer func() {
+		if !rt.isClosing() && !rt.isClosed() {
+			slog.Error("hub runtime event recorder exited unexpectedly", "session_id", rt.SessionID())
+		}
+	}()
 	for event := range events {
 		if event == nil {
 			return
