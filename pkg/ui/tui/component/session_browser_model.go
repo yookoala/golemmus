@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -33,6 +34,7 @@ type SessionBrowserRow struct {
 	Preview   string
 	State     string
 	Live      bool
+	Unread    bool
 	UpdatedAt time.Time
 }
 
@@ -113,6 +115,8 @@ type SessionBrowserModel struct {
 	Request       uint64
 	Width         int
 	Height        int
+	Now           func() time.Time
+	spinner       spinner.Model
 }
 
 // NewSessionBrowserModel builds the browser for one client-attached directory.
@@ -129,7 +133,44 @@ func NewSessionBrowserModel(client SessionBrowserClient, currentDirectory string
 		Selected:         1, // first session; the create strip sits above it
 		Width:            68,
 		Height:           10,
+		spinner:          spinner.New(spinner.WithSpinner(spinner.Dot)),
 	}
+}
+
+// HasRunningRow reports whether any listed session row is currently running.
+func (m SessionBrowserModel) HasRunningRow() bool {
+	for _, row := range m.Rows {
+		if row.State == "running" {
+			return true
+		}
+	}
+	return false
+}
+
+// AdvanceSpinner advances the running-row spinner by one frame.
+func (m *SessionBrowserModel) AdvanceSpinner() {
+	if len(m.spinner.Spinner.Frames) == 0 {
+		m.spinner = spinner.New(spinner.WithSpinner(spinner.Dot))
+	}
+	m.spinner, _ = m.spinner.Update(m.spinner.Tick())
+}
+
+func (m SessionBrowserModel) spinnerGlyph() string {
+	if len(m.spinner.Spinner.Frames) == 0 {
+		return spinner.Dot.Frames[0]
+	}
+	glyph := ansi.Strip(m.spinner.View())
+	if glyph == "" {
+		return spinner.Dot.Frames[0]
+	}
+	return glyph
+}
+
+func (m SessionBrowserModel) currentTime() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
 }
 
 // Init asks for the first listing.
@@ -450,12 +491,14 @@ func (m SessionBrowserModel) View() string {
 		}
 		lines = append(lines, browserStyledRow(header, width, browserHeaderStyle()))
 	}
+	now := m.currentTime()
+	spinGlyph := m.spinnerGlyph()
 	for index := start; index < end; index++ {
 		if index == 0 {
 			lines = append(lines, browserStyledRow(renderSessionBrowserCreateRow(m.createDirectory(), inner), width, browserStripStyle(m.createSelected())))
 			continue
 		}
-		lines = append(lines, browserStyledRow(renderSessionBrowserRow(m.Rows[index-1], inner), width, browserRowStyle(index == m.Selected)))
+		lines = append(lines, renderStyledSessionBrowserRow(m.Rows[index-1], width, index == m.Selected, spinGlyph, now))
 	}
 	if showEmptyLine {
 		lines = append(lines, browserStyledRow("no sessions", width, browserRowStyle(false)))
@@ -510,44 +553,131 @@ func sessionBrowserRowLabel(row SessionBrowserRow) string {
 	return ansi.Truncate(label, 24, "")
 }
 
-// browserPreviewWidth is the trailing preview column in a session row.
-const browserPreviewWidth = 20
+// formatSessionBrowserTimestamp formats a session's UpdatedAt relative to now
+// in now's local timezone using calendar-day boundaries (DST-safe):
+//   - Today HH:MM
+//   - Yesterday HH:MM
+//   - N days ago HH:MM (for 2..10 days)
+//   - YYYY-MM-DD HH:MM (for >10 days or future timestamps)
+func formatSessionBrowserTimestamp(ts, now time.Time) string {
+	if ts.IsZero() {
+		return ""
+	}
+	tsLocal := ts.In(now.Location())
+	nowY, nowM, nowD := now.Date()
+	tsY, tsM, tsD := tsLocal.Date()
+	todayUTC := time.Date(nowY, nowM, nowD, 0, 0, 0, 0, time.UTC)
+	tsDayUTC := time.Date(tsY, tsM, tsD, 0, 0, 0, 0, time.UTC)
+	days := int(todayUTC.Sub(tsDayUTC) / (24 * time.Hour))
+	clock := tsLocal.Format("15:04")
+	switch {
+	case days == 0:
+		return "Today " + clock
+	case days == 1:
+		return "Yesterday " + clock
+	case days >= 2 && days <= 10:
+		return fmt.Sprintf("%d days ago %s", days, clock)
+	default:
+		return tsLocal.Format("2006-01-02 15:04")
+	}
+}
 
-// renderSessionBrowserRow lays out one session row: state badge and updated_at
-// up front, the title in the space left after a fixed preview column.
-func renderSessionBrowserRow(row SessionBrowserRow, width int) string {
-	state := row.State
-	if state == "" {
-		state = "idle"
+func sessionBrowserDescription(row SessionBrowserRow) string {
+	desc := row.Title
+	if desc == "" {
+		desc = row.Preview
 	}
-	badge := "[" + state + "]"
-	left := badge
-	if !row.UpdatedAt.IsZero() {
-		left += " " + row.UpdatedAt.Format("2006-01-02 15:04")
+	if desc == "" {
+		desc = row.ID
 	}
-	left += " "
+	desc = strings.ReplaceAll(desc, "\r\n", " ")
+	desc = strings.ReplaceAll(desc, "\n", " ")
+	desc = strings.ReplaceAll(desc, "\t", " ")
+	return strings.TrimSpace(desc)
+}
 
-	title := row.Title
-	if title == "" {
-		title = row.Preview
-	}
-	if title == "" {
-		title = row.ID
-	}
-	titleWidth := max(8, width-ansi.StringWidth(left)-browserPreviewWidth-1)
-	title = ansi.Truncate(title, titleWidth, "")
-
-	preview := row.Preview
-	if preview == title {
-		preview = ""
-	}
-	if preview != "" {
-		preview = ansi.Truncate(preview, browserPreviewWidth, "")
+// renderStyledSessionBrowserRow lays out one session row at exact popup width:
+// a single leading status indicator (spinner for running, ● for unread, ○ for
+// read), the session description truncated with "…" as needed, and the
+// right-aligned relative date & time always kept visible.
+func renderStyledSessionBrowserRow(row SessionBrowserRow, width int, selected bool, spinGlyph string, now time.Time) string {
+	pad := ""
+	inner := width
+	if width >= sessionBrowserHorizontalPadding*2+1 {
+		inner = width - sessionBrowserHorizontalPadding*2
+		pad = strings.Repeat(" ", sessionBrowserHorizontalPadding)
 	}
 
-	line := left + title
-	gap := max(1, width-ansi.StringWidth(line)-ansi.StringWidth(preview))
-	return line + strings.Repeat(" ", gap) + preview
+	bg := lipgloss.Color("#1C1E24")
+	fg := lipgloss.Color("#E2E8F0")
+	tsFg := lipgloss.Color("#94A3B8")
+	glyphFg := lipgloss.Color("#64748B")
+	if selected {
+		bg = lipgloss.Color("#E2E8F0")
+		fg = lipgloss.Color("#0F172A")
+		tsFg = lipgloss.Color("#334155")
+		glyphFg = lipgloss.Color("#0F172A")
+	}
+
+	glyph := "○"
+	switch {
+	case row.State == "running":
+		glyph = spinGlyph
+		if !selected {
+			glyphFg = lipgloss.Color("#5EEAD4")
+		}
+	case row.Unread:
+		glyph = "●"
+		if !selected {
+			glyphFg = lipgloss.Color("#5EEAD4")
+		}
+	}
+
+	baseStyle := lipgloss.NewStyle().Background(bg).Foreground(fg).Bold(selected)
+	glyphStyle := lipgloss.NewStyle().Background(bg).Foreground(glyphFg).Bold(selected || row.State == "running" || row.Unread)
+	tsStyle := lipgloss.NewStyle().Background(bg).Foreground(tsFg).Bold(selected)
+
+	tsText := formatSessionBrowserTimestamp(row.UpdatedAt, now)
+	desc := sessionBrowserDescription(row)
+
+	glyphWidth := ansi.StringWidth(glyph)
+	tsWidth := ansi.StringWidth(tsText)
+
+	if tsText != "" {
+		// Always keep the timestamp visible when it fits; shrink description with "…".
+		if inner <= glyphWidth+1+tsWidth {
+			if inner <= tsWidth {
+				return baseStyle.Render(pad) + tsStyle.Render(ansi.Truncate(tsText, inner, "")) + baseStyle.Render(pad)
+			}
+			// Show glyph + minimal padding + timestamp (no room for description).
+			gap := inner - glyphWidth - tsWidth
+			return baseStyle.Render(pad) + glyphStyle.Render(glyph) + baseStyle.Render(strings.Repeat(" ", gap)) + tsStyle.Render(tsText) + baseStyle.Render(pad)
+		}
+		minGap := 2
+		if inner-glyphWidth-1-tsWidth < minGap+1 {
+			minGap = 1
+		}
+		maxDesc := inner - glyphWidth - 1 - tsWidth - minGap
+		if ansi.StringWidth(desc) > maxDesc {
+			desc = ansi.Truncate(desc, maxDesc, "…")
+		}
+		gap := max(minGap, inner-glyphWidth-1-ansi.StringWidth(desc)-tsWidth)
+		return baseStyle.Render(pad) +
+			glyphStyle.Render(glyph) +
+			baseStyle.Render(" "+desc+strings.Repeat(" ", gap)) +
+			tsStyle.Render(tsText) +
+			baseStyle.Render(pad)
+	}
+
+	maxDesc := max(0, inner-glyphWidth-1)
+	if ansi.StringWidth(desc) > maxDesc {
+		desc = ansi.Truncate(desc, maxDesc, "…")
+	}
+	trail := max(0, inner-glyphWidth-1-ansi.StringWidth(desc))
+	return baseStyle.Render(pad) +
+		glyphStyle.Render(glyph) +
+		baseStyle.Render(" "+desc+strings.Repeat(" ", trail)) +
+		baseStyle.Render(pad)
 }
 
 func browserHeaderStyle() lipgloss.Style {

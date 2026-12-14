@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // browserTestClient is the fake hub listing surface the session browser drives.
@@ -81,6 +83,7 @@ func TestSessionBrowserFlow(t *testing.T) {
 	}
 
 	m := NewSessionBrowserModel(client, dirA)
+	m.Now = func() time.Time { return time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC) }
 	if m.ScopeDirectory() != SessionBrowserScopeCurrent {
 		t.Fatalf("initial scope = %q, want the current-session scope", m.ScopeDirectory())
 	}
@@ -98,7 +101,7 @@ func TestSessionBrowserFlow(t *testing.T) {
 	}
 	m, _ = m.Update(rowsMsg)
 	view := m.View()
-	if !strings.Contains(view, "[attached]") || !strings.Contains(view, "attached work") {
+	if !strings.Contains(view, "○") || !strings.Contains(view, "attached work") {
 		t.Fatalf("browser view omits the attached session row:\n%s", view)
 	}
 	if strings.Contains(view, "idle work") {
@@ -107,15 +110,15 @@ func TestSessionBrowserFlow(t *testing.T) {
 
 	// The selector cycles current → each directory → all → current.
 	type scopeStep struct {
-		scope string
-		calls int
-		badge string
+		scope  string
+		calls  int
+		marker string
 	}
 	steps := []scopeStep{
 		{dirA, 2, ""},
-		{dirB, 3, "[running]"},
-		{SessionBrowserScopeAll, 4, "[idle]"},
-		{SessionBrowserScopeCurrent, 5, "[attached]"},
+		{dirB, 3, spinner.Dot.Frames[0]},
+		{SessionBrowserScopeAll, 4, "○"},
+		{SessionBrowserScopeCurrent, 5, "○"},
 	}
 	for index, step := range steps {
 		m, cmd = sendBrowserKey(t, m, "tab")
@@ -132,11 +135,11 @@ func TestSessionBrowserFlow(t *testing.T) {
 		}
 		m, _ = m.Update(rowsMsg)
 		view = m.View()
-		if step.badge != "" && !strings.Contains(view, step.badge) {
-			t.Fatalf("the %s listing omits the %s badge:\n%s", step.scope, step.badge, view)
+		if step.marker != "" && !strings.Contains(view, step.marker) {
+			t.Fatalf("the %s listing omits the %q indicator:\n%s", step.scope, step.marker, view)
 		}
 	}
-	if !strings.Contains(view, "2026-11-30") {
+	if !strings.Contains(view, "2026-11-30 09:15") {
 		t.Fatalf("listing omits the updated_at column:\n%s", view)
 	}
 
@@ -438,6 +441,163 @@ func TestSessionBrowserModelStrictHeightCap(t *testing.T) {
 		}
 		if !strings.Contains(view, "third") {
 			t.Fatalf("populated browser Height=%d hid selected row 'third':\n%s", h, view)
+		}
+	}
+}
+
+func TestFormatSessionBrowserTimestamp(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		loc = time.UTC
+	}
+	now := time.Date(2026, 12, 15, 16, 45, 0, 0, loc)
+
+	cases := []struct {
+		name string
+		ts   time.Time
+		now  time.Time
+		want string
+	}{
+		{
+			name: "zero",
+			ts:   time.Time{},
+			now:  now,
+			want: "",
+		},
+		{
+			name: "today",
+			ts:   time.Date(2026, 12, 15, 9, 5, 0, 0, loc),
+			now:  now,
+			want: "Today 09:05",
+		},
+		{
+			name: "yesterday",
+			ts:   time.Date(2026, 12, 14, 23, 59, 0, 0, loc),
+			now:  now,
+			want: "Yesterday 23:59",
+		},
+		{
+			name: "two days ago",
+			ts:   time.Date(2026, 12, 13, 10, 30, 0, 0, loc),
+			now:  now,
+			want: "2 days ago 10:30",
+		},
+		{
+			name: "ten days ago",
+			ts:   time.Date(2026, 12, 5, 8, 15, 0, 0, loc),
+			now:  now,
+			want: "10 days ago 08:15",
+		},
+		{
+			name: "eleven days ago falls back to YYYY-MM-DD",
+			ts:   time.Date(2026, 12, 4, 8, 15, 0, 0, loc),
+			now:  now,
+			want: "2026-12-04 08:15",
+		},
+		{
+			name: "future timestamp falls back to YYYY-MM-DD",
+			ts:   time.Date(2026, 12, 16, 12, 0, 0, 0, loc),
+			now:  now,
+			want: "2026-12-16 12:00",
+		},
+		{
+			name: "DST spring-forward yesterday is still Yesterday",
+			ts:   time.Date(2026, 3, 7, 18, 30, 0, 0, loc),
+			now:  time.Date(2026, 3, 8, 10, 0, 0, 0, loc),
+			want: "Yesterday 18:30",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatSessionBrowserTimestamp(tc.ts, tc.now); got != tc.want {
+				t.Fatalf("formatSessionBrowserTimestamp() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSessionBrowserStatusIconsAndSpinner(t *testing.T) {
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.UTC)
+	m := NewSessionBrowserModel(nil, "/work/a")
+	m.Now = func() time.Time { return now }
+	m.Width = 72
+	m.Rows = []SessionBrowserRow{
+		{ID: "r1", Title: "running task", State: "running", Live: true, UpdatedAt: now.Add(-10 * time.Minute)},
+		{ID: "r2", Title: "unread task", State: "idle", Live: false, Unread: true, UpdatedAt: now.Add(-24 * time.Hour)},
+		{ID: "r3", Title: "read task", State: "idle", Live: false, Unread: false, UpdatedAt: now.Add(-3 * 24 * time.Hour)},
+	}
+	if !m.HasRunningRow() {
+		t.Fatal("HasRunningRow() = false, want true")
+	}
+
+	view1 := ansi.Strip(m.View())
+	for _, forbidden := range []string{"[running]", "[idle]", "[attached]"} {
+		if strings.Contains(view1, forbidden) {
+			t.Fatalf("view still contains legacy badge %q:\n%s", forbidden, view1)
+		}
+	}
+	if !strings.Contains(view1, spinner.Dot.Frames[0]+" running task") {
+		t.Fatalf("running row missing initial spinner frame:\n%s", view1)
+	}
+	if !strings.Contains(view1, "● unread task") {
+		t.Fatalf("unread row missing ● indicator:\n%s", view1)
+	}
+	if !strings.Contains(view1, "○ read task") {
+		t.Fatalf("read row missing ○ indicator:\n%s", view1)
+	}
+
+	// Advancing spinner changes the running row's glyph.
+	m.AdvanceSpinner()
+	view2 := ansi.Strip(m.View())
+	if !strings.Contains(view2, spinner.Dot.Frames[1]+" running task") {
+		t.Fatalf("running row did not advance spinner frame:\n%s", view2)
+	}
+
+	// When no row is running, HasRunningRow returns false.
+	m.Rows[0].State = "idle"
+	if m.HasRunningRow() {
+		t.Fatal("HasRunningRow() = true after row became idle, want false")
+	}
+}
+
+func TestSessionBrowserTruncationAndRightAlignedTimestamp(t *testing.T) {
+	now := time.Date(2026, 12, 15, 14, 30, 0, 0, time.UTC)
+	m := NewSessionBrowserModel(nil, "/work/a")
+	m.Now = func() time.Time { return now }
+	longTitle := "Investigate intermittent SQLite lock contention when multiple subagents compact simultaneously in background"
+	m.Rows = []SessionBrowserRow{
+		{ID: "long", Title: longTitle, State: "idle", UpdatedAt: time.Date(2026, 12, 15, 14, 12, 0, 0, time.UTC)},
+		{ID: "short", Title: "Short title", State: "idle", Unread: true, UpdatedAt: time.Date(2026, 12, 12, 9, 5, 0, 0, time.UTC)},
+	}
+
+	for _, width := range []int{34, 48, 72, 100} {
+		m.Width = width
+		view := m.View()
+		lines := strings.Split(view, "\n")
+		for idx, line := range lines {
+			if w := ansi.StringWidth(line); w > width {
+				t.Fatalf("width=%d line %d overflowed: got %d > %d: %q", width, idx, w, width, ansi.Strip(line))
+			}
+		}
+		plain := ansi.Strip(view)
+		if !strings.Contains(plain, "Today 14:12") {
+			t.Fatalf("width=%d hid Today timestamp:\n%s", width, plain)
+		}
+		if !strings.Contains(plain, "3 days ago 09:05") {
+			t.Fatalf("width=%d hid relative timestamp:\n%s", width, plain)
+		}
+		if width <= 72 && !strings.Contains(plain, "…") {
+			t.Fatalf("width=%d did not truncate long title with ellipsis:\n%s", width, plain)
+		}
+		// Check right alignment: row line's trimmed trailing content (minus 2-space padding) ends with timestamp.
+		for _, line := range lines {
+			stripped := ansi.Strip(line)
+			if strings.Contains(stripped, "Short title") {
+				if !strings.HasSuffix(stripped, "3 days ago 09:05  ") {
+					t.Fatalf("width=%d timestamp is not flush right-aligned: %q", width, stripped)
+				}
+			}
 		}
 	}
 }
