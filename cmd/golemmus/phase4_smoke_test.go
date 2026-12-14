@@ -573,8 +573,12 @@ func TestPhase4TUIBrowserSmokePTY(t *testing.T) {
 		t.Fatalf("write ctrl+g to PTY: %v", err)
 	}
 	time.Sleep(500 * time.Millisecond)
-	if _, err := master.Write([]byte{0x03}); err != nil { // Ctrl-C quits the idle TUI
-		t.Fatalf("write ctrl+c to PTY: %v", err)
+	if _, err := master.Write([]byte{0x03}); err != nil { // first Ctrl-C arms quit confirmation
+		t.Fatalf("write first ctrl+c to PTY: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := master.Write([]byte{0x03}); err != nil { // second Ctrl-C confirms quit
+		t.Fatalf("write second ctrl+c to PTY: %v", err)
 	}
 	exitDone := make(chan error, 1)
 	go func() { exitDone <- tuiCmd.Wait() }()

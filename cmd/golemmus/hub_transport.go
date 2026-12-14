@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -72,27 +73,46 @@ func resolveHubBinaryWith(executable func() (string, error), lookPath func(strin
 }
 
 // hubConfigSettings reads the hub section of the user config file; a missing
-// or unreadable config simply means "no configured values".
-func hubConfigSettings() (token, workDir string) {
+// or unreadable config simply means "no configured values" (default mode is
+// semi-persistent).
+func hubConfigSettings() (token, workDir, mode string) {
 	cfg, err := config.Load(filepath.Join(os.ExpandEnv("$HOME"), ".config", "golemmus", "config.yaml"))
 	if err != nil || cfg == nil {
-		return "", ""
+		return "", "", config.HubModeSemiPersistent
 	}
-	return cfg.Hub.Token, cfg.Hub.WorkDir
+	resolvedMode, err := cfg.HubMode()
+	if err != nil {
+		resolvedMode = config.HubModeSemiPersistent
+	}
+	return cfg.Hub.Token, cfg.Hub.WorkDir, resolvedMode
 }
 
 // hubTransport is the TUI's hub connection: either a dial to an existing hub
-// daemon (--hub) or a privately autostarted hub child that the TUI owns.
+// daemon (--hub or shared semi-persistent local hub) or an autostarted hub
+// child.
 type hubTransport struct {
+	mu         sync.Mutex
 	client     *tui.RemoteAgentClient
 	address    string
 	socketPath string // "" for TCP hubs
 	token      string
-	child      *exec.Cmd // nil for --hub connections
+	mode       string // config.HubModeSemiPersistent or config.HubModeEphemeral
+	external   bool   // true for explicit --hub connections
+	child      *exec.Cmd
 	pid        int
 	logFile    *os.File
 	logPath    string
 	waitDone   chan error
+}
+
+// SetMode updates the transport's lifecycle mode dynamically when toggled in /settings.
+func (t *hubTransport) SetMode(mode string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.mode = mode
+	t.mu.Unlock()
 }
 
 // socketFileState reports the transport socket's os.Stat error (nil while the
@@ -105,7 +125,7 @@ func (t *hubTransport) socketFileState() error {
 // connectHubTransport dials an existing hub daemon at a unix socket path or
 // host:port address and authenticates the connection. It spawns no child.
 func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory string) (*hubTransport, error) {
-	configToken, _ := hubConfigSettings()
+	configToken, _, _ := hubConfigSettings()
 	token, err := hub.ResolveToken("", configToken)
 	if err != nil {
 		return nil, err
@@ -114,7 +134,13 @@ func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory
 	if err != nil {
 		return nil, fmt.Errorf("connect hub at %s: %w", address, err)
 	}
-	transport := &hubTransport{client: client, address: address, token: token}
+	transport := &hubTransport{
+		client:   client,
+		address:  address,
+		token:    token,
+		mode:     config.HubModeSemiPersistent,
+		external: true,
+	}
 	if !strings.Contains(address, ":") || strings.Contains(address, "/") {
 		transport.socketPath = address
 	}
@@ -122,14 +148,108 @@ func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory
 	return transport, nil
 }
 
-// startPrivateHub autostarts the TUI's private hub child: an ephemeral
-// socket path and token under the hub directory, the golemmus-hub binary as
-// the child (Setpgid so terminal Ctrl-C never reaches it), the child's stdio
-// in a hub log file, and a ping-backoff health check before the transport is
-// usable. Phase 5: the client's provider-proxy flags travel as
-// --proxy-url/--proxy-api-key so the daemon consumes the proxy at its own
-// config load; unset flags stay unforwarded.
+// startOrConnectLocalHub opens the local hub according to mode:
+//   - ephemeral: spawns a private per-TUI hub child (terminated on Close).
+//   - semi-persistent (default): attaches to an already-running local hub on
+//     hub.DefaultSocketPath() if reachable, or spawns golemmus-hub with
+//     --exit-when-idle so running sessions finish in the background after the
+//     client detaches. When --proxy-url is set, spawns a scoped tui-<pid>.sock
+//     child with --exit-when-idle so proxy-scoped sessions don't collide with
+//     the default socket.
+func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, proxyURL, proxyAPIKey, mode string) (*hubTransport, error) {
+	if mode == config.HubModeEphemeral {
+		return startPrivateHub(ctx, l, directory, proxyURL, proxyAPIKey)
+	}
+	if strings.TrimSpace(proxyURL) != "" {
+		return startHubChild(ctx, l, directory, proxyURL, proxyAPIKey, config.HubModeSemiPersistent, true)
+	}
+	configToken, _, _ := hubConfigSettings()
+	token, err := hub.ResolveToken("", configToken)
+	if err != nil {
+		return nil, err
+	}
+	socketPath := hub.DefaultSocketPath()
+	if client, dialErr := dialHubWithBackoffOnce(socketPath, token); dialErr == nil {
+		l.Debug("attached to existing local semi-persistent hub", "socket", socketPath, "directory", directory)
+		return &hubTransport{
+			client:     client,
+			address:    socketPath,
+			socketPath: socketPath,
+			token:      token,
+			mode:       config.HubModeSemiPersistent,
+		}, nil
+	}
+	hubDir := hub.HubDir()
+	if err := os.MkdirAll(hubDir, 0700); err != nil {
+		return nil, fmt.Errorf("create hub directory: %w", err)
+	}
+	logPath := filepath.Join(hubDir, "hub.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open hub log file: %w", err)
+	}
+	hubBin, err := hubBinaryPath()
+	if err != nil {
+		_ = logFile.Close()
+		return nil, fmt.Errorf("resolve hub binary: %w", err)
+	}
+	child := exec.Command(hubBin,
+		"--socket", socketPath,
+		"--token", token,
+		"--work-dir", directory,
+		"--detach-grace", privateHubDetachGrace.String(),
+		"--exit-when-idle",
+	)
+	child.Stdout = logFile
+	child.Stderr = logFile
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		_ = logFile.Close()
+		return nil, fmt.Errorf("start semi-persistent hub child: %w", err)
+	}
+	transport := &hubTransport{
+		address:    socketPath,
+		socketPath: socketPath,
+		token:      token,
+		mode:       config.HubModeSemiPersistent,
+		child:      child,
+		pid:        child.Process.Pid,
+		logFile:    logFile,
+		logPath:    logPath,
+		waitDone:   make(chan error, 1),
+	}
+	go func() { transport.waitDone <- child.Wait() }()
+	client, err := waitForHubChild(ctx, transport)
+	if err != nil {
+		// Handle concurrent launcher race: another golemmus process may have
+		// won the bind on DefaultSocketPath() just before our child did.
+		if raced, raceErr := dialHubWithBackoff(ctx, socketPath, token, 2*time.Second); raceErr == nil {
+			if transport.logFile != nil {
+				_ = transport.logFile.Close()
+			}
+			l.Debug("attached to concurrently started local hub", "socket", socketPath, "directory", directory)
+			return &hubTransport{
+				client:     raced,
+				address:    socketPath,
+				socketPath: socketPath,
+				token:      token,
+				mode:       config.HubModeSemiPersistent,
+			}, nil
+		}
+		transport.abort()
+		return nil, err
+	}
+	transport.client = client
+	l.Debug("semi-persistent local hub started", "socket", socketPath, "pid", transport.pid, "directory", directory)
+	return transport, nil
+}
+
+// startPrivateHub autostarts the TUI's private hub child in ephemeral mode.
 func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, proxyAPIKey string) (*hubTransport, error) {
+	return startHubChild(ctx, l, directory, proxyURL, proxyAPIKey, config.HubModeEphemeral, false)
+}
+
+func startHubChild(ctx context.Context, l *slog.Logger, directory, proxyURL, proxyAPIKey, mode string, exitWhenIdle bool) (*hubTransport, error) {
 	hubDir := hub.HubDir()
 	if err := os.MkdirAll(hubDir, 0700); err != nil {
 		return nil, fmt.Errorf("create hub directory: %w", err)
@@ -150,18 +270,22 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, p
 		_ = logFile.Close()
 		return nil, fmt.Errorf("resolve hub binary: %w", err)
 	}
-	child := exec.Command(hubBin,
+	args := []string{
 		"--socket", socketPath,
 		"--token", token,
 		"--work-dir", directory,
 		"--detach-grace", privateHubDetachGrace.String(),
-	)
+	}
+	if exitWhenIdle {
+		args = append(args, "--exit-when-idle")
+	}
 	if strings.TrimSpace(proxyURL) != "" {
-		child.Args = append(child.Args, "--proxy-url", strings.TrimSpace(proxyURL))
+		args = append(args, "--proxy-url", strings.TrimSpace(proxyURL))
 	}
 	if strings.TrimSpace(proxyAPIKey) != "" {
-		child.Args = append(child.Args, "--proxy-api-key", strings.TrimSpace(proxyAPIKey))
+		args = append(args, "--proxy-api-key", strings.TrimSpace(proxyAPIKey))
 	}
+	child := exec.Command(hubBin, args...)
 	child.Stdout = logFile
 	child.Stderr = logFile
 	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -173,6 +297,7 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, p
 		address:    socketPath,
 		socketPath: socketPath,
 		token:      token,
+		mode:       mode,
 		child:      child,
 		pid:        child.Process.Pid,
 		logFile:    logFile,
@@ -186,7 +311,7 @@ func startPrivateHub(ctx context.Context, l *slog.Logger, directory, proxyURL, p
 		return nil, err
 	}
 	transport.client = client
-	l.Debug("private hub child started", "socket", socketPath, "pid", transport.pid, "directory", directory)
+	l.Debug("hub child started", "socket", socketPath, "pid", transport.pid, "mode", mode, "directory", directory)
 	return transport, nil
 }
 
@@ -286,9 +411,16 @@ func dialHubWithBackoffOnce(address, token string) (*tui.RemoteAgentClient, erro
 // next client picks the same session up. shutdown is still the only save-all
 // path, and only the autostarted child sends it.
 func (t *hubTransport) Close() error {
-	if t.child == nil {
+	t.mu.Lock()
+	mode := t.mode
+	external := t.external
+	t.mu.Unlock()
+	if t.child == nil || external || mode == config.HubModeSemiPersistent {
 		if t.client != nil {
 			_ = t.client.Close()
+		}
+		if t.logFile != nil {
+			_ = t.logFile.Close()
 		}
 		return nil
 	}

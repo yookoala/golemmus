@@ -783,6 +783,7 @@ func TestTUICommandFlags(t *testing.T) {
 		"resume":        {"false", "bool"},
 		"agent":         {"", "string"},
 		"hub":           {"", "string"},
+		"hub-mode":      {"", "string"},
 		"proxy":         {"", "string"},
 		"proxy-api-key": {"", "string"},
 	}

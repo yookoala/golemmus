@@ -125,7 +125,32 @@ type hubModeSavedMsg struct {
 var (
 	defaultEnterKeyModeMu sync.RWMutex
 	defaultEnterKeyMode   = component.EnterKeyModeSubmit
+
+	defaultHubLifecycleMu sync.RWMutex
+	defaultHubMode        = config.HubModeSemiPersistent
+	defaultHubExternal    bool
+	defaultSaveHubMode    func(string) error
 )
+
+// SetHubLifecycleConfig configures the active hub lifecycle mode, whether the
+// hub is an explicit external --hub daemon, and the persistence callback for
+// toggling Hub Mode in /settings.
+func SetHubLifecycleConfig(mode string, external bool, saveFn func(string) error) {
+	if mode != config.HubModeEphemeral {
+		mode = config.HubModeSemiPersistent
+	}
+	defaultHubLifecycleMu.Lock()
+	defaultHubMode = mode
+	defaultHubExternal = external
+	defaultSaveHubMode = saveFn
+	defaultHubLifecycleMu.Unlock()
+}
+
+func configuredHubLifecycle() (mode string, external bool, saveFn func(string) error) {
+	defaultHubLifecycleMu.RLock()
+	defer defaultHubLifecycleMu.RUnlock()
+	return defaultHubMode, defaultHubExternal, defaultSaveHubMode
+}
 
 // SetDefaultEnterKeyMode sets the config-derived mode used before persisted DB settings load.
 func SetDefaultEnterKeyMode(mode string) {
@@ -213,6 +238,7 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		conversation = component.NewConversationModel()
 	}
 	outputBox := component.NewOutputBoxModelWithConversation(conversation)
+	hubMode, hubExternal, saveHubMode := configuredHubLifecycle()
 	global := GlobalState{
 		Data:             data,
 		AgentName:        "default",
@@ -222,6 +248,9 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
 		TokenPeekVisible: true,
+		HubMode:          hubMode,
+		HubExternal:      hubExternal,
+		SaveHubMode:      saveHubMode,
 		runtime:          &sessionRuntime{titleEligible: len(conversation.Transcript.Snapshot().Items) == 0},
 	}
 	inputBox := component.NewInputBoxModel(initMsg)

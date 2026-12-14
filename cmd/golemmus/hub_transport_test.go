@@ -1,0 +1,154 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/hub"
+)
+
+func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// Slow streaming mock server so the session stays actively running when
+	// client 1 disconnects and client 2 reconnects.
+	releaseStream := make(chan struct{})
+	streamStarted := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"working\"}}]}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case streamStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseStream:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\" done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	defer close(releaseStream)
+
+	writeTestHubConfig(t, home, upstream.URL, "")
+	binary := buildHubBinary(t)
+	useHubBinary(t, binary)
+
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+
+	// 1. Semi-persistent mode spawns hub on DefaultSocketPath with --exit-when-idle.
+	first, err := startOrConnectLocalHub(context.Background(), slog.Default(), directory, "", "", config.HubModeSemiPersistent)
+	if err != nil {
+		t.Fatalf("start semi-persistent hub: %v", err)
+	}
+	if first.child == nil {
+		t.Fatal("expected first semi-persistent launch to spawn a hub child")
+	}
+	if first.socketPath != hub.DefaultSocketPath() {
+		t.Fatalf("semi-persistent socket = %q, want %q", first.socketPath, hub.DefaultSocketPath())
+	}
+	hasExitFlag := false
+	for _, arg := range first.child.Args {
+		if arg == "--exit-when-idle" {
+			hasExitFlag = true
+			break
+		}
+	}
+	if !hasExitFlag {
+		t.Fatalf("semi-persistent child args missing --exit-when-idle: %v", first.child.Args)
+	}
+
+	// Start a turn so the session is running in the hub.
+	created, err := first.client.CreateSession(directory)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := first.client.Send(&agent.Request{Content: "keep running", TurnID: "semi-turn-1"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	select {
+	case <-streamStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for turn stream to start")
+	}
+
+	// Closing client 1 detaches WITHOUT shutting down the hub.
+	if err := first.Close(); err != nil {
+		t.Fatalf("first.Close(): %v", err)
+	}
+	select {
+	case err := <-first.waitDone:
+		t.Fatalf("semi-persistent hub exited prematurely while session was running: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	// Second client attaches to the already-running semi-persistent hub (no new child).
+	second, err := startOrConnectLocalHub(context.Background(), slog.Default(), directory, "", "", config.HubModeSemiPersistent)
+	if err != nil {
+		t.Fatalf("second semi-persistent connect: %v", err)
+	}
+	if second.child != nil {
+		t.Fatal("expected second client to attach to existing semi-persistent hub, not spawn a new child")
+	}
+	sessions, err := second.client.SessionsList(directory)
+	if err != nil {
+		t.Fatalf("SessionsList on reconnected client: %v", err)
+	}
+	found := false
+	for _, s := range sessions {
+		if s.ID == created.SessionID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("reconnected client did not see session %q in %+v", created.SessionID, sessions)
+	}
+
+	// Release the running stream and close client 2 -> hub exits cleanly once idle!
+	releaseStream <- struct{}{}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second.Close(): %v", err)
+	}
+	select {
+	case err := <-first.waitDone:
+		if err != nil {
+			t.Fatalf("semi-persistent hub exited with error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("semi-persistent hub did not exit after all clients disconnected and session became idle")
+	}
+
+	// 2. Ephemeral mode shuts down the private hub immediately on Close().
+	eph, err := startOrConnectLocalHub(context.Background(), slog.Default(), directory, "", "", config.HubModeEphemeral)
+	if err != nil {
+		t.Fatalf("start ephemeral hub: %v", err)
+	}
+	if eph.child == nil {
+		t.Fatal("expected ephemeral mode to spawn private child")
+	}
+	ephSock := eph.socketPath
+	if err := eph.Close(); err != nil {
+		t.Fatalf("ephemeral Close: %v", err)
+	}
+	if _, err := os.Stat(ephSock); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral socket %q still exists after Close: %v", ephSock, err)
+	}
+}

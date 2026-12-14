@@ -41,6 +41,9 @@ var (
 // the TUI dials that hub daemon instead of autostarting its private one.
 var tuiHubAddress string
 
+// tuiHubMode optionally overrides config hub.mode ("semi-persistent" or "ephemeral").
+var tuiHubMode string
+
 func main() {
 	logFile, err := configureFileLogger()
 	if err != nil {
@@ -448,6 +451,7 @@ func newTUICommand() *cobra.Command {
 	command.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
 	command.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
 	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to an existing hub daemon at a unix socket path or host:port address instead of autostarting a private hub")
+	command.Flags().StringVar(&tuiHubMode, "hub-mode", "", "Local hub lifecycle mode: semi-persistent (default) or ephemeral")
 	command.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	command.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 	command.AddCommand(newTUICommandMock())
@@ -582,6 +586,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 		return
 	}
 	enterKeyMode := "submit"
+	hubMode := config.HubModeSemiPersistent
 	if cfg != nil {
 		enterKeyMode, err = cfg.EnterKeyMode()
 		if err != nil {
@@ -589,6 +594,19 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 			fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
 			return
 		}
+		hubMode, err = cfg.HubMode()
+		if err != nil {
+			l.Error("Invalid hub mode", "error", err)
+			fmt.Fprintf(os.Stderr, "Error loading configuration: %v\n", err)
+			return
+		}
+	}
+	if trimmed := strings.TrimSpace(tuiHubMode); trimmed != "" {
+		if trimmed != config.HubModeSemiPersistent && trimmed != config.HubModeEphemeral {
+			fmt.Fprintf(os.Stderr, "Invalid --hub-mode %q: must be %q or %q\n", trimmed, config.HubModeSemiPersistent, config.HubModeEphemeral)
+			return
+		}
+		hubMode = trimmed
 	}
 	tui.SetDefaultEnterKeyMode(enterKeyMode)
 	directory, err := db.CanonicalDirectory(".")
@@ -600,7 +618,7 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 	if tuiHubAddress != "" {
 		transport, err = connectHubTransport(context.Background(), l, tuiHubAddress, directory)
 	} else {
-		transport, err = startPrivateHub(context.Background(), l, directory, proxyURL, proxyAPIKey)
+		transport, err = startOrConnectLocalHub(context.Background(), l, directory, proxyURL, proxyAPIKey, hubMode)
 	}
 	if err != nil {
 		l.Error("Hub connection failed", "error", err)
@@ -612,6 +630,11 @@ func runTUICommand(firstMessage, systemPrompt string, simStream bool, simSeed in
 			l.Warn("Hub transport shutdown failed", "error", closeErr)
 		}
 	}()
+	configPath := filepath.Join(os.ExpandEnv("$HOME/.config/golemmus"), "config.yaml")
+	tui.SetHubLifecycleConfig(hubMode, tuiHubAddress != "", func(mode string) error {
+		transport.SetMode(mode)
+		return config.UpdateHubModeFile(configPath, mode)
+	})
 	// Phase 4: --system-prompt/--agent travel with the TUI's session attaches
 	// (sessions_attach AttachParams); the hub applies them when it builds the
 	// attached session's runtime.
