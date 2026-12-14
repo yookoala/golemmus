@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -116,7 +115,7 @@ func TestSessionBrowserFlow(t *testing.T) {
 	}
 	steps := []scopeStep{
 		{dirA, 2, ""},
-		{dirB, 3, spinner.Dot.Frames[0]},
+		{dirB, 3, ClockwiseDot.Frames[0]},
 		{SessionBrowserScopeAll, 4, "○"},
 		{SessionBrowserScopeCurrent, 5, "○"},
 	}
@@ -537,7 +536,7 @@ func TestSessionBrowserStatusIconsAndSpinner(t *testing.T) {
 			t.Fatalf("view still contains legacy badge %q:\n%s", forbidden, view1)
 		}
 	}
-	if !strings.Contains(view1, spinner.Dot.Frames[0]+" running task") {
+	if !strings.Contains(view1, ClockwiseDot.Frames[0]+" running task") {
 		t.Fatalf("running row missing initial spinner frame:\n%s", view1)
 	}
 	if !strings.Contains(view1, "● unread task") {
@@ -550,7 +549,7 @@ func TestSessionBrowserStatusIconsAndSpinner(t *testing.T) {
 	// Advancing spinner changes the running row's glyph.
 	m.AdvanceSpinner()
 	view2 := ansi.Strip(m.View())
-	if !strings.Contains(view2, spinner.Dot.Frames[1]+" running task") {
+	if !strings.Contains(view2, ClockwiseDot.Frames[1]+" running task") {
 		t.Fatalf("running row did not advance spinner frame:\n%s", view2)
 	}
 

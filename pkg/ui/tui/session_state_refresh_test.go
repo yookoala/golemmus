@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -145,7 +144,7 @@ func TestSessionBrowserSpinnerTicksWhileCurrentSessionIdle(t *testing.T) {
 		t.Fatal("expected spinner tick command when open browser row enters running state")
 	}
 	viewBefore := ansi.Strip(model.SessionBrowser.View())
-	if !strings.Contains(viewBefore, spinner.Dot.Frames[0]) {
+	if !strings.Contains(viewBefore, component.ClockwiseDot.Frames[0]) {
 		t.Fatalf("expected initial spinner frame in browser view:\n%s", viewBefore)
 	}
 
@@ -156,7 +155,7 @@ func TestSessionBrowserSpinnerTicksWhileCurrentSessionIdle(t *testing.T) {
 		t.Fatal("expected spinnerTickMsg to reschedule next tick while browser has running row")
 	}
 	viewAfter := ansi.Strip(model.SessionBrowser.View())
-	if !strings.Contains(viewAfter, spinner.Dot.Frames[1]) {
+	if !strings.Contains(viewAfter, component.ClockwiseDot.Frames[1]) {
 		t.Fatalf("expected advanced spinner frame in browser view:\n%s", viewAfter)
 	}
 }

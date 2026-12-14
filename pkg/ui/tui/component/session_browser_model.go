@@ -133,7 +133,7 @@ func NewSessionBrowserModel(client SessionBrowserClient, currentDirectory string
 		Selected:         1, // first session; the create strip sits above it
 		Width:            68,
 		Height:           10,
-		spinner:          spinner.New(spinner.WithSpinner(spinner.Dot)),
+		spinner:          spinner.New(spinner.WithSpinner(ClockwiseDot)),
 	}
 }
 
@@ -150,18 +150,18 @@ func (m SessionBrowserModel) HasRunningRow() bool {
 // AdvanceSpinner advances the running-row spinner by one frame.
 func (m *SessionBrowserModel) AdvanceSpinner() {
 	if len(m.spinner.Spinner.Frames) == 0 {
-		m.spinner = spinner.New(spinner.WithSpinner(spinner.Dot))
+		m.spinner = spinner.New(spinner.WithSpinner(ClockwiseDot))
 	}
 	m.spinner, _ = m.spinner.Update(m.spinner.Tick())
 }
 
 func (m SessionBrowserModel) spinnerGlyph() string {
 	if len(m.spinner.Spinner.Frames) == 0 {
-		return spinner.Dot.Frames[0]
+		return ClockwiseDot.Frames[0]
 	}
 	glyph := ansi.Strip(m.spinner.View())
 	if glyph == "" {
-		return spinner.Dot.Frames[0]
+		return ClockwiseDot.Frames[0]
 	}
 	return glyph
 }
