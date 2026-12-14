@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -124,6 +125,95 @@ func (r *modelRegistry) resolveContextSizeForRoute(logger *slog.Logger, provider
 	r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh - 1}
 	r.contextSizeMu.Unlock()
 	return contextSize
+}
+
+// ResolveContextAndTrigger returns the active model's context size and
+// effective compaction trigger tokens without blocking indefinitely on slow
+// provider metadata calls. Cached context sizes are returned immediately
+// without decrementing the turn refresh counter.
+func (r *modelRegistry) ResolveContextAndTrigger(ctx context.Context, logger *slog.Logger, turnsPerRefresh int) (contextSize, triggerTokens int) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	r.ioLock.RLock()
+	appConfig := r.appConfig
+	providerKey := r.activeProviderKey
+	modelID := r.activeModel
+	var providerCfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		providerCfg = &copyCfg
+	}
+	r.ioLock.RUnlock()
+	if providerCfg == nil || modelID == "" {
+		return 0, 0
+	}
+	if turnsPerRefresh < 1 {
+		turnsPerRefresh = 1
+	}
+
+	key := providerKey + "\x00" + modelID
+	r.contextSizeMu.Lock()
+	cached, ok := r.contextSizeCache[key]
+	r.contextSizeMu.Unlock()
+	if ok && cached.turnsRemaining > 0 {
+		contextSize = cached.contextSize
+	} else {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		type infoResult struct {
+			size int
+			ok   bool
+		}
+		done := make(chan infoResult, 1)
+		go func() {
+			providerType, exists := provider.Index.Get(providerCfg.Type)
+			if !exists {
+				done <- infoResult{}
+				return
+			}
+			info, err := providerType.GetModelInfo(providerCfg, modelID)
+			if err != nil {
+				logger.Warn("failed to inspect model context size", "provider", providerKey, "model", modelID, "error", err)
+				done <- infoResult{}
+				return
+			}
+			if info == nil {
+				done <- infoResult{}
+				return
+			}
+			done <- infoResult{size: info.ContextSize, ok: true}
+		}()
+		select {
+		case res := <-done:
+			if res.ok {
+				contextSize = res.size
+				r.contextSizeMu.Lock()
+				r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh}
+				r.contextSizeMu.Unlock()
+			}
+		case <-lookupCtx.Done():
+			if ok {
+				contextSize = cached.contextSize
+			}
+		}
+	}
+
+	if appConfig == nil {
+		return contextSize, 0
+	}
+	policy, err := appConfig.ResolveCompactionPolicy(providerKey, providerCfg.Type, modelID)
+	if err != nil {
+		logger.Warn("unable to resolve compaction policy", "error", err)
+		return contextSize, 0
+	}
+	if !policy.NeedsContextSize() {
+		return contextSize, policy.TriggerTokens(0)
+	}
+	return contextSize, policy.TriggerTokens(contextSize)
 }
 
 func (r *modelRegistry) FlushContextSizeCache() {

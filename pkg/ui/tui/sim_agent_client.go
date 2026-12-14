@@ -331,6 +331,37 @@ func (c *SimAgentClient) Commands() []agent.CommandInfo {
 	}
 }
 
+func (c *SimAgentClient) ContextUsage(_ context.Context) (agent.ContextUsageSnapshot, error) {
+	c.mu.Lock()
+	providerName := c.config.ProviderName
+	modelName := c.config.ModelName
+	c.mu.Unlock()
+	if providerName == "" {
+		providerName = "sim"
+	}
+	if modelName == "" {
+		modelName = "sim-model"
+	}
+	return agent.ContextUsageSnapshot{
+		ProviderName:     providerName,
+		ModelID:          modelName,
+		ContextSize:      200000,
+		TriggerTokens:    160000,
+		TotalTokens:      84600,
+		SystemTokens:     12400,
+		ToolSchemaTokens: 18200,
+		UserTokens:       6800,
+		AssistantTokens:  21400,
+		ToolIOTokens:     25800,
+		MessageCount:     24,
+		UserCount:        9,
+		AssistantCount:   10,
+		ToolCallCount:    31,
+		ToolSchemaCount:  20,
+		Estimated:        true,
+	}, nil
+}
+
 func (c *SimAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	c.mu.Lock()
 	if c.events != nil {

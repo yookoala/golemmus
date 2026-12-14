@@ -415,6 +415,40 @@ func (a *Agent) ActiveModelState() ModelState {
 	return a.modelRegistry.ActiveModelState()
 }
 
+// ContextUsage returns a point-in-time estimate of the session's context window
+// usage. Safe to call concurrently while a turn is running.
+func (a *Agent) ContextUsage(ctx context.Context) ContextUsageSnapshot {
+	if a == nil {
+		return ContextUsageSnapshot{Estimated: true}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var messages []llms.MessageContent
+	if a.sess != nil {
+		messages = a.sess.Messages()
+	}
+	var tools []llms.Tool
+	if a.tools != nil {
+		toolCtx := tool.WithSecurityContext(ctx, a.spec.SecurityContext())
+		tools = a.tools.InfoForContext(toolCtx)
+	}
+	usage := EstimateContextUsage(messages, tools)
+	if a.modelRegistry != nil {
+		state := a.modelRegistry.ActiveModelState()
+		usage.ProviderName = state.ProviderName
+		usage.ModelID = state.ModelID
+		refreshTurns := 5
+		if appConfig := a.modelRegistry.AppConfig(); appConfig != nil {
+			if policy, err := appConfig.SessionPolicy(); err == nil && policy.Compaction.RefreshTurns > 0 {
+				refreshTurns = policy.Compaction.RefreshTurns
+			}
+		}
+		usage.ContextSize, usage.TriggerTokens = a.modelRegistry.ResolveContextAndTrigger(ctx, a.spec.Logger(), refreshTurns)
+	}
+	return usage
+}
+
 // ActiveProviderRoute returns a copy of the provider configuration bound to
 // the active model together with the active model ID, or (nil, "") when no
 // provider is bound. Callers outside the agent — the hub's title summarizer —

@@ -28,6 +28,7 @@ package hub
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -413,6 +414,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleRewindPreview(c, request)
 	case wire.MethodRewindExecute:
 		result, response.Error = h.handleRewindExecute(c, request)
+	case wire.MethodContextUsage:
+		result, response.Error = h.handleContextUsage(c, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
@@ -572,6 +575,25 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		}
 		queued = c.queueEvent(frame)
 	}
+}
+
+func (h *Hub) handleContextUsage(c *conn, request wire.Request) (any, string) {
+	var params wire.ContextUsageParams
+	if len(request.Params) > 0 {
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+		}
+	}
+	runtime, reason := h.executorTargetRuntime(c, params.SessionID)
+	if reason != "" {
+		return nil, fmt.Sprintf("%s: %s", request.Method, reason)
+	}
+	if runtime == nil || runtime.Agent == nil {
+		return wire.ContextUsageResult{Usage: agent.ContextUsageSnapshot{Estimated: true}}, ""
+	}
+	return wire.ContextUsageResult{
+		Usage: runtime.Agent.ContextUsage(context.Background()),
+	}, ""
 }
 
 // requiresSessionController classifies the dispatch table per the Phase 4

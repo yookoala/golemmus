@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -415,6 +416,14 @@ func (c *RemoteAgentClient) RewindExecute(targetID, mode string) (wire.RewindExe
 		return wire.RewindExecuteResult{}, err
 	}
 	return result, nil
+}
+
+func (c *RemoteAgentClient) ContextUsage(_ context.Context) (agent.ContextUsageSnapshot, error) {
+	var result wire.ContextUsageResult
+	if err := c.call(wire.MethodContextUsage, wire.ContextUsageParams{}, &result); err != nil {
+		return agent.ContextUsageSnapshot{}, err
+	}
+	return result.Usage, nil
 }
 
 // SessionState reports the latest session_state notification the hub sent for

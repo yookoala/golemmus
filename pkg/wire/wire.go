@@ -65,6 +65,7 @@ const (
 	MethodRewindTimeline          = "rewind_timeline"
 	MethodRewindPreview           = "rewind_preview"
 	MethodRewindExecute           = "rewind_execute"
+	MethodContextUsage            = "context_usage"
 )
 
 // Notification method names (hub → client, no request id).
@@ -967,4 +968,14 @@ type BashJobTerminateParams struct {
 // BackgroundBashResult reports whether a foreground bash command was backgrounded.
 type BackgroundBashResult struct {
 	Backgrounded bool `json:"backgrounded"`
+}
+
+// ContextUsageParams requests a point-in-time context window usage snapshot.
+type ContextUsageParams struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// ContextUsageResult carries the estimated context window usage snapshot.
+type ContextUsageResult struct {
+	Usage agent.ContextUsageSnapshot `json:"usage"`
 }
