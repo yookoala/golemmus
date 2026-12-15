@@ -69,6 +69,7 @@ func newRootCommand() *cobra.Command {
 	command.Flags().DurationVar(&opts.DetachGrace, "detach-grace", hub.DefaultDetachGrace, "How long an idle, unattached session runtime stays warm in memory before eviction")
 	command.Flags().StringVar(&opts.ProxyURL, "proxy-url", "", "Fetch the daemon's provider configuration from this proxy URL at startup")
 	command.Flags().StringVar(&opts.ProxyAPIKey, "proxy-api-key", "", "Bearer key for the --proxy-url provider proxy")
+	command.AddCommand(newServeCommand())
 	command.AddCommand(newVersionCommand())
 	command.AddCommand(newBridgeCommand())
 	command.AddCommand(newCheckConfigCommand())
