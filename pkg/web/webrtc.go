@@ -410,6 +410,35 @@ func (h *WebRTCHost) ClosePeer(clientID string) {
 	}
 }
 
+// ClosePendingPeer closes a client's PeerConnection only if it has not yet
+// begun ICE connectivity (or has already failed/closed). An active or
+// connecting peer is left alive because browsers intentionally close their
+// signaling WebSocket once the DataChannel opens.
+func (h *WebRTCHost) ClosePendingPeer(clientID string) {
+	h.mu.Lock()
+	pc := h.peers[clientID]
+	if pc == nil {
+		h.mu.Unlock()
+		return
+	}
+	state := pc.ICEConnectionState()
+	if state != webrtc.ICEConnectionStateNew &&
+		state != webrtc.ICEConnectionStateFailed &&
+		state != webrtc.ICEConnectionStateClosed {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.peers, clientID)
+	h.mu.Unlock()
+	_ = pc.Close()
+}
+
+func (h *WebRTCHost) peerCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.peers)
+}
+
 // ManualSDPBundle is the copy-paste JSON/base64 envelope used for air-gapped
 // --webrtc-manual signaling without any relay server.
 type ManualSDPBundle struct {
@@ -469,9 +498,12 @@ func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) e
 		if ctx.Err() != nil {
 			return nil
 		}
-		err := h.runSignalingOnce(ctx, signalURL)
+		registered, err := h.runSignalingOnce(ctx, signalURL)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if registered {
+			backoff = time.Second
 		}
 		h.logger.Warn("webrtc signaling connection ended; reconnecting", "signal_url", signalURL, "error", err, "backoff", backoff.String())
 		select {
@@ -486,12 +518,12 @@ func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) e
 	}
 }
 
-func (h *WebRTCHost) runSignalingOnce(ctx context.Context, signalURL string) error {
+func (h *WebRTCHost) runSignalingOnce(ctx context.Context, signalURL string) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	conn, _, err := websocket.Dial(dialCtx, signalURL, nil)
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(64 * 1024)
@@ -514,14 +546,15 @@ func (h *WebRTCHost) runSignalingOnce(ctx context.Context, signalURL string) err
 		Role:  "hub",
 		HubID: h.hubID,
 	}); err != nil {
-		return fmt.Errorf("register hub: %w", err)
+		return false, fmt.Errorf("register hub: %w", err)
 	}
 	h.logger.Info("webrtc hub registered with signaling relay", "signal_url", signalURL, "hub_id", h.hubID)
+	registered := true
 
 	for {
 		_, raw, err := conn.Read(ctx)
 		if err != nil {
-			return err
+			return registered, err
 		}
 		var msg SignalMessage
 		if err := json.Unmarshal(raw, &msg); err != nil {
@@ -555,7 +588,7 @@ func (h *WebRTCHost) runSignalingOnce(ctx context.Context, signalURL string) err
 				ClientID: clientID,
 				SDP:      answerSDP,
 			}); err != nil {
-				return err
+				return registered, err
 			}
 		case "ice":
 			if msg.Candidate != nil {
@@ -564,7 +597,7 @@ func (h *WebRTCHost) runSignalingOnce(ctx context.Context, signalURL string) err
 				}
 			}
 		case "peer_left":
-			h.ClosePeer(msg.ClientID)
+			h.ClosePendingPeer(msg.ClientID)
 		}
 	}
 }
