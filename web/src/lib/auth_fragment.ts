@@ -40,7 +40,7 @@ export function parsePairingURL(raw: string): PairingFragment | null {
   if (!signalUrl && !hubId) {
     return null;
   }
-  if (signalUrl && !/^(wss?|https?):\/\//i.test(signalUrl)) {
+  if (signalUrl && !/^https?:\/\//i.test(signalUrl)) {
     return null;
   }
 

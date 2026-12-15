@@ -20,7 +20,7 @@ hub:
   token: tok
   webrtc:
     hub_id: "hub-abc-123"
-    signal_url: "wss://signal.example.com/ws"
+    signal_url: "https://ntfy.example.com"
     ice_servers:
       - urls:
           - "stun:stun.l.google.com:19302"
@@ -39,8 +39,8 @@ hub:
 	if cfg.Hub.WebRTC.HubID != "hub-abc-123" {
 		t.Fatalf("HubID = %q, want hub-abc-123", cfg.Hub.WebRTC.HubID)
 	}
-	if cfg.Hub.WebRTC.SignalURL != "wss://signal.example.com/ws" {
-		t.Fatalf("SignalURL = %q, want wss://signal.example.com/ws", cfg.Hub.WebRTC.SignalURL)
+	if cfg.Hub.WebRTC.SignalURL != "https://ntfy.example.com" {
+		t.Fatalf("SignalURL = %q, want https://ntfy.example.com", cfg.Hub.WebRTC.SignalURL)
 	}
 	if len(cfg.Hub.WebRTC.ICEServers) != 2 {
 		t.Fatalf("len(ICEServers) = %d, want 2", len(cfg.Hub.WebRTC.ICEServers))

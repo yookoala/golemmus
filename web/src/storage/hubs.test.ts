@@ -37,7 +37,7 @@ describe("Saved Hubs storage & token scoping", () => {
       id: "hub-1",
       name: "Home Devbox",
       mode: "webrtc",
-      signalUrl: "wss://sig.example.com/ws",
+      signalUrl: "https://sig.example.com/ws",
       hubId: "uuid-1",
       pinnedFingerprint: "aa:bb:cc",
     });

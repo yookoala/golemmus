@@ -21,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	"github.com/pion/webrtc/v4"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -33,8 +32,8 @@ import (
 // are explicitly configured in hub.webrtc.ice_servers.
 const DefaultSTUNURL = "stun:stun.l.google.com:19302"
 
-// SignalMessage is the zero-knowledge JSON envelope exchanged over the
-// WebSocket signaling relay (never carrying hub tokens or transcripts).
+// SignalMessage is the zero-knowledge JSON envelope exchanged over ntfy
+// signaling (never carrying hub tokens or transcripts).
 type SignalMessage struct {
 	Type      string                   `json:"type"`
 	Role      string                   `json:"role,omitempty"`
@@ -388,17 +387,6 @@ func (h *WebRTCHost) HandleOffer(
 	return pc.LocalDescription().SDP, pc, nil
 }
 
-// AddICECandidate adds a trickle ICE candidate for an active client peer.
-func (h *WebRTCHost) AddICECandidate(clientID string, candidate webrtc.ICECandidateInit) error {
-	h.mu.Lock()
-	pc := h.peers[clientID]
-	h.mu.Unlock()
-	if pc == nil {
-		return nil
-	}
-	return pc.AddICECandidate(candidate)
-}
-
 // ClosePeer closes and removes one client's PeerConnection.
 func (h *WebRTCHost) ClosePeer(clientID string) {
 	h.mu.Lock()
@@ -408,29 +396,6 @@ func (h *WebRTCHost) ClosePeer(clientID string) {
 	if pc != nil {
 		_ = pc.Close()
 	}
-}
-
-// ClosePendingPeer closes a client's PeerConnection only if it has not yet
-// begun ICE connectivity (or has already failed/closed). An active or
-// connecting peer is left alive because browsers intentionally close their
-// signaling WebSocket once the DataChannel opens.
-func (h *WebRTCHost) ClosePendingPeer(clientID string) {
-	h.mu.Lock()
-	pc := h.peers[clientID]
-	if pc == nil {
-		h.mu.Unlock()
-		return
-	}
-	state := pc.ICEConnectionState()
-	if state != webrtc.ICEConnectionStateNew &&
-		state != webrtc.ICEConnectionStateFailed &&
-		state != webrtc.ICEConnectionStateClosed {
-		h.mu.Unlock()
-		return
-	}
-	delete(h.peers, clientID)
-	h.mu.Unlock()
-	_ = pc.Close()
 }
 
 func (h *WebRTCHost) peerCount() int {
@@ -488,10 +453,13 @@ func (h *WebRTCHost) HandleManualOffer(ctx context.Context, rawOffer string) (st
 	return base64.StdEncoding.EncodeToString(ansJSON), nil
 }
 
-// RunSignalingClient maintains an outbound signaling connection to signalURL,
-// auto-detecting ntfy (http:// / https://) vs golemmus-signal (ws:// / wss://),
-// reconnecting with exponential backoff until ctx is cancelled.
+// RunSignalingClient maintains an outbound ntfy signaling connection
+// (http:// / https:// signalURL), reconnecting with exponential backoff
+// until ctx is cancelled.
 func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) error {
+	if !IsNtfySignalURL(signalURL) {
+		return fmt.Errorf("signaling server must be an ntfy URL (http:// or https://), got %q", signalURL)
+	}
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
 
@@ -499,15 +467,7 @@ func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) e
 		if ctx.Err() != nil {
 			return nil
 		}
-		var (
-			registered bool
-			err        error
-		)
-		if IsNtfySignalURL(signalURL) {
-			registered, err = h.runNtfySignalingOnce(ctx, signalURL)
-		} else {
-			registered, err = h.runSignalingOnce(ctx, signalURL)
-		}
+		registered, err := h.runNtfySignalingOnce(ctx, signalURL)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -523,90 +483,6 @@ func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) e
 		backoff *= 2
 		if backoff > maxBackoff {
 			backoff = maxBackoff
-		}
-	}
-}
-
-func (h *WebRTCHost) runSignalingOnce(ctx context.Context, signalURL string) (bool, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, signalURL, nil)
-	cancel()
-	if err != nil {
-		return false, err
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(64 * 1024)
-
-	var writeMu sync.Mutex
-	sendSignal := func(msg SignalMessage) error {
-		encoded, marshalErr := json.Marshal(msg)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
-		defer wcancel()
-		return conn.Write(wctx, websocket.MessageText, encoded)
-	}
-
-	if err := sendSignal(SignalMessage{
-		Type:  "register",
-		Role:  "hub",
-		HubID: h.hubID,
-	}); err != nil {
-		return false, fmt.Errorf("register hub: %w", err)
-	}
-	h.logger.Info("webrtc hub registered with signaling relay", "signal_url", signalURL, "hub_id", h.hubID)
-	registered := true
-
-	for {
-		_, raw, err := conn.Read(ctx)
-		if err != nil {
-			return registered, err
-		}
-		var msg SignalMessage
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			h.logger.Warn("ignoring invalid signaling frame", "error", err)
-			continue
-		}
-		switch msg.Type {
-		case "offer":
-			clientID := msg.ClientID
-			answerSDP, _, offerErr := h.HandleOffer(clientID, msg.SDP, func(cand webrtc.ICECandidateInit) {
-				_ = sendSignal(SignalMessage{
-					Type:      "ice",
-					HubID:     h.hubID,
-					ClientID:  clientID,
-					Candidate: &cand,
-				})
-			})
-			if offerErr != nil {
-				h.logger.Warn("webrtc handle offer failed", "client_id", clientID, "error", offerErr)
-				_ = sendSignal(SignalMessage{
-					Type:     "error",
-					HubID:    h.hubID,
-					ClientID: clientID,
-					Error:    offerErr.Error(),
-				})
-				continue
-			}
-			if err := sendSignal(SignalMessage{
-				Type:     "answer",
-				HubID:    h.hubID,
-				ClientID: clientID,
-				SDP:      answerSDP,
-			}); err != nil {
-				return registered, err
-			}
-		case "ice":
-			if msg.Candidate != nil {
-				if err := h.AddICECandidate(msg.ClientID, *msg.Candidate); err != nil {
-					h.logger.Debug("add remote ICE candidate failed", "client_id", msg.ClientID, "error", err)
-				}
-			}
-		case "peer_left":
-			h.ClosePendingPeer(msg.ClientID)
 		}
 	}
 }

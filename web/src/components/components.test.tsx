@@ -45,7 +45,7 @@ describe("Core UI Components", () => {
       <ConnectView
         initialToken=""
         initialMode="webrtc"
-        initialSignalUrl="wss://sig.example.com/ws"
+        initialSignalUrl="https://sig.example.com/ws"
         initialHubId="550e8400-e29b-41d4-a716-446655440000"
         initialFingerprint="AA:BB:CC"
         targetUrl="ws://127.0.0.1:8080/ws"

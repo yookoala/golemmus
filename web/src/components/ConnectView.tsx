@@ -318,7 +318,7 @@ export function ConnectView({
                     id="webrtc-signal-input"
                     class="input input-sm"
                     type="url"
-                    placeholder="https://ntfy.sh (or wss://signal.example.com/ws)"
+                    placeholder="https://ntfy.sh (or https://your-ntfy.example.com)"
                     value={signalUrl}
                     onInput={(e) => setSignalUrl((e.target as HTMLInputElement).value)}
                     onChange={(e) => setSignalUrl((e.target as HTMLInputElement).value)}

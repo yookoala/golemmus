@@ -26,8 +26,7 @@ const (
 )
 
 // IsNtfySignalURL reports whether raw uses an http:// or https:// scheme,
-// selecting the stateless ntfy pub/sub signaling backend (instead of the
-// wss:// golemmus-signal WebSocket relay).
+// i.e. a usable (self-hosted or public) ntfy server.
 func IsNtfySignalURL(raw string) bool {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")

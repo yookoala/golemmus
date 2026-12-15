@@ -18,12 +18,12 @@ describe("extractAndScrubFragmentToken", () => {
     window.history.replaceState(
       null,
       "",
-      "/#signal=wss%3A%2F%2Fsig.example.com%2Fws&hub=hub-1&fp=AA%3ABB&token=sec"
+      "/#signal=https%3A%2F%2Fsig.example.com%2Fws&hub=hub-1&fp=AA%3ABB&token=sec"
     );
     const parsed = extractAndScrubPairingFragment(window);
     expect(parsed).toEqual({
       token: "sec",
-      signalUrl: "wss://sig.example.com/ws",
+      signalUrl: "https://sig.example.com/ws",
       hubId: "hub-1",
       fingerprint: "AA:BB",
     });
@@ -48,10 +48,10 @@ describe("extractAndScrubFragmentToken", () => {
 describe("parsePairingURL", () => {
   it("parses a full HTTPS pairing URL with #fragment", () => {
     const parsed = parsePairingURL(
-      "https://golemmus.github.io/app/#signal=wss%3A%2F%2Fsig.example.com%2Fws&hub=hub-123&fp=AA%3ABB"
+      "https://golemmus.github.io/app/#signal=https%3A%2F%2Fsig.example.com%2Fws&hub=hub-123&fp=AA%3ABB"
     );
     expect(parsed).toEqual({
-      signalUrl: "wss://sig.example.com/ws",
+      signalUrl: "https://sig.example.com/ws",
       hubId: "hub-123",
       fingerprint: "AA:BB",
       token: null,
@@ -59,9 +59,9 @@ describe("parsePairingURL", () => {
   });
 
   it("parses a bare #fragment", () => {
-    const parsed = parsePairingURL("#signal=ws://127.0.0.1:8090/ws&hub=local-1");
+    const parsed = parsePairingURL("#signal=http://127.0.0.1:8090&hub=local-1");
     expect(parsed).toEqual({
-      signalUrl: "ws://127.0.0.1:8090/ws",
+      signalUrl: "http://127.0.0.1:8090",
       hubId: "local-1",
       fingerprint: null,
       token: null,

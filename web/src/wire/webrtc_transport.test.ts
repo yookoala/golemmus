@@ -112,90 +112,13 @@ describe("WebRTCTransport", () => {
     expect(extractSDPSha256Fingerprint(sdp)).toBe("AA:BB:CC:DD");
   });
 
-  it("aborts immediately on DTLS fingerprint mismatch BEFORE setRemoteDescription or auth", async () => {
-    const fakeSig = new FakeSignalSocket();
-    const fakePC = new FakePeerConnection();
-
-    const connectPromise = WebRTCTransport.connect({
-      signalUrl: "wss://signal.example.com/ws",
-      hubId: "hub-pin-test",
-      expectedFingerprint: "AA:BB:CC:DD",
-      createPeerConnection: () => fakePC as unknown as RTCPeerConnection,
-      createSignalSocket: () => fakeSig,
-    });
-
-    fakeSig.emit("open");
-    fakeSig.emit("message", { data: JSON.stringify({ type: "joined", hub_id: "hub-pin-test", client_id: "c1" }) });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    // Attacker MITM relay returns SDP with wrong fingerprint.
-    fakeSig.emit("message", {
-      data: JSON.stringify({
-        type: "answer",
-        hub_id: "hub-pin-test",
-        sdp: "v=0\r\na=fingerprint:sha-256 FF:EE:DD:CC\r\n",
-      }),
-    });
-
-    await expect(connectPromise).rejects.toBeInstanceOf(FingerprintMismatchError);
-    expect(fakePC.remoteDescCalled).toBe(false);
-    expect(fakePC.closed).toBe(true);
-    expect(fakePC.dc.sent).toHaveLength(0);
-  });
-
-  it("verifies fingerprint, opens DataChannel, reassembles multi-chunk frames, and handles ICE failure", async () => {
-    const fakeSig = new FakeSignalSocket();
-    const fakePC = new FakePeerConnection();
-
-    const connectPromise = WebRTCTransport.connect({
-      signalUrl: "wss://signal.example.com/ws",
-      hubId: "hub-ok",
-      expectedFingerprint: "AA:BB:CC:DD",
-      createPeerConnection: () => fakePC as unknown as RTCPeerConnection,
-      createSignalSocket: () => fakeSig,
-    });
-
-    fakeSig.emit("open");
-    fakeSig.emit("message", { data: JSON.stringify({ type: "joined", hub_id: "hub-ok", client_id: "c1" }) });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    fakeSig.emit("message", {
-      data: JSON.stringify({
-        type: "answer",
-        hub_id: "hub-ok",
-        sdp: "v=0\r\na=fingerprint:sha-256 aa:bb:cc:dd\r\n",
-      }),
-    });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    fakePC.dc.triggerOpen();
-    const transport = await connectPromise;
-    expect(transport.remoteFingerprint).toBe("AA:BB:CC:DD");
-
-    // Multi-chunk (>16KB) receive reassembly test.
-    const frames: string[] = [];
-    transport.onFrame((f) => frames.push(f));
-    const largeJSON = JSON.stringify({ id: "rpc-1", result: { blob: "x".repeat(40000) } });
-    const chunks = encodeChunks(7, new TextEncoder().encode(largeJSON));
-    expect(chunks.length).toBeGreaterThan(2);
-    for (const c of chunks) {
-      fakePC.dc.triggerMessage(c);
-    }
-    expect(frames).toEqual([largeJSON]);
-
-    // Send splits frame into chunks.
-    transport.send(largeJSON);
-    expect(fakePC.dc.sent.length).toBe(chunks.length);
-
-    // ICE failure triggers onClose cleanly.
-    const onClose = vi.fn();
-    transport.onClose(onClose);
-    fakePC.iceConnectionState = "failed";
-    fakePC.oniceconnectionstatechange?.();
-    expect(onClose).toHaveBeenCalledWith("WebRTC ICE failed");
+  it("rejects non-ntfy (ws/wss) signaling URLs immediately", async () => {
+    await expect(
+      WebRTCTransport.connect({
+        signalUrl: "wss://signal.example.com/ws",
+        hubId: "hub-ws-legacy",
+      })
+    ).rejects.toThrow(/ntfy URL/);
   });
 
   it("ntfy mode waits for event=open, POSTs with ?cache=no & Cache: no, and verifies DTLS fingerprint", async () => {
@@ -251,6 +174,61 @@ describe("WebRTCTransport", () => {
     const transport = await connectPromise;
     expect(transport.remoteFingerprint).toBe("AA:BB:CC:DD");
     expect(fakeSig.closed).toBe(true);
+  });
+
+  it("opens DataChannel and reassembles multi-chunk frames over ntfy mode", async () => {
+    const fakeSig = new FakeSignalSocket();
+    const fakePC = new FakePeerConnection();
+    const fetchFn = vi.fn(async () => new Response("ok", { status: 200 }));
+
+    const connectPromise = WebRTCTransport.connect({
+      signalUrl: "https://ntfy.sh",
+      hubId: "hub-ok",
+      expectedFingerprint: "AA:BB:CC:DD",
+      createPeerConnection: () => fakePC as unknown as RTCPeerConnection,
+      createSignalSocket: () => fakeSig,
+      fetchFn,
+    });
+
+    fakeSig.emit("message", { data: JSON.stringify({ event: "open" }) });
+    await new Promise((r) => setTimeout(r, 10));
+
+    fakeSig.emit("message", {
+      data: JSON.stringify({
+        event: "message",
+        message: JSON.stringify({
+          type: "answer",
+          sdp: "v=0\r\na=fingerprint:sha-256 aa:bb:cc:dd\r\n",
+        }),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    fakePC.dc.triggerOpen();
+    const transport = await connectPromise;
+    expect(transport.remoteFingerprint).toBe("AA:BB:CC:DD");
+
+    // Multi-chunk (>16KB) receive reassembly test.
+    const frames: string[] = [];
+    transport.onFrame((f) => frames.push(f));
+    const largeJSON = JSON.stringify({ id: "rpc-1", result: { blob: "x".repeat(40000) } });
+    const chunks = encodeChunks(7, new TextEncoder().encode(largeJSON));
+    expect(chunks.length).toBeGreaterThan(2);
+    for (const c of chunks) {
+      fakePC.dc.triggerMessage(c);
+    }
+    expect(frames).toEqual([largeJSON]);
+
+    // Send splits frame into chunks.
+    transport.send(largeJSON);
+    expect(fakePC.dc.sent.length).toBe(chunks.length);
+
+    // ICE failure triggers onClose cleanly.
+    const onClose = vi.fn();
+    transport.onClose(onClose);
+    fakePC.iceConnectionState = "failed";
+    fakePC.oniceconnectionstatechange?.();
+    expect(onClose).toHaveBeenCalledWith("WebRTC ICE failed");
   });
 
   it("ntfy mode aborts before setRemoteDescription on DTLS fingerprint mismatch", async () => {
