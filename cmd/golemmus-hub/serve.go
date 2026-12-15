@@ -26,6 +26,7 @@ func newServeCommand() *cobra.Command {
 		webrtcManual bool
 		hubIDFlag    string
 		webURL       string
+		noQR         bool
 	)
 	cmd := &cobra.Command{
 		Use:           "serve",
@@ -100,6 +101,11 @@ func newServeCommand() *cobra.Command {
 					_, _ = fmt.Fprintf(out, "WebRTC DTLS SHA-256 FP: %s\n", host.Fingerprint())
 					if signalURL != "" {
 						_, _ = fmt.Fprintf(out, "WebRTC Pairing URL:     %s\n", pairingURL)
+						if !noQR {
+							if qrText, qrErr := web.RenderTerminalQR(pairingURL); qrErr == nil {
+								_, _ = fmt.Fprintf(out, "\n%s\n", qrText)
+							}
+						}
 						go func() {
 							_ = host.RunSignalingClient(webCtx, signalURL)
 						}()
@@ -147,6 +153,7 @@ func newServeCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&webrtcManual, "webrtc-manual", false, "Enable air-gapped copy-paste SDP offer/answer mode on stdin/stdout")
 	cmd.Flags().StringVar(&hubIDFlag, "hub-id", "", "Override the persisted WebRTC hub ID")
 	cmd.Flags().StringVar(&webURL, "web-url", defaultPairingWebURL, "Base Web UI URL for the printed #signal=...&hub=...&fp=... pairing link")
+	cmd.Flags().BoolVar(&noQR, "no-qr", false, "Suppress printing the terminal QR code for the WebRTC pairing URL")
 	cmd.Flags().StringVar(&opts.ProxyURL, "proxy-url", "", "Fetch the daemon's provider configuration from this proxy URL at startup")
 	cmd.Flags().StringVar(&opts.ProxyAPIKey, "proxy-api-key", "", "Bearer key for the --proxy-url provider proxy")
 	return cmd

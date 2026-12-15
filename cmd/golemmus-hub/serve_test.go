@@ -37,10 +37,13 @@ func TestServeCommandFlagDefaults(t *testing.T) {
 	if idleFlag == nil || idleFlag.DefValue != "0s" {
 		t.Fatalf("--idle-timeout default = %v, want 0s", idleFlag)
 	}
-	for _, name := range []string{"socket", "token", "work-dir", "detach-grace", "allow-origin", "static-dir", "webrtc", "signal", "webrtc-manual", "hub-id", "web-url"} {
+	for _, name := range []string{"socket", "token", "work-dir", "detach-grace", "allow-origin", "static-dir", "webrtc", "signal", "webrtc-manual", "hub-id", "web-url", "no-qr"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("missing expected flag --%s", name)
 		}
+	}
+	if noQR := cmd.Flags().Lookup("no-qr"); noQR == nil || noQR.DefValue != "false" {
+		t.Fatalf("--no-qr default = %v, want false", noQR)
 	}
 	if webURLFlag := cmd.Flags().Lookup("web-url"); webURLFlag == nil || webURLFlag.DefValue != defaultPairingWebURL {
 		t.Fatalf("--web-url default = %v, want %q", webURLFlag, defaultPairingWebURL)
