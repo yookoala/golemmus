@@ -50,6 +50,12 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .mode-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem; margin-bottom: 0.9rem; }
 .mode-tab { background: var(--bg); color: var(--muted); border: 1px solid var(--border); padding: 0.4rem 0.6rem; font-size: 12.5px; font-weight: 500; }
 .mode-tab-active { background: var(--bg-panel); color: var(--text); border-color: var(--accent); }
+.pairing-summary-card { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; padding: 0.55rem 0.7rem; border-radius: 8px; background: var(--bg); border: 1px solid var(--ok); }
+.pairing-summary-main { display: flex; flex-direction: column; font-size: 12.5px; min-width: 0; }
+.pairing-hint-error { font-size: 12px; color: var(--warn); }
+.details-toggle { align-self: flex-start; background: transparent; color: var(--muted); padding: 0.15rem 0; font-size: 12px; border: none; }
+.details-toggle:hover { color: var(--text); }
+.manual-webrtc-fields { display: flex; flex-direction: column; gap: 0.5rem; padding: 0.65rem; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); }
 .token-input-row { display: flex; gap: 0.45rem; align-items: stretch; }
 .token-input-row .input { flex: 1; }
 .brand-glyph { font-size: 32px; }

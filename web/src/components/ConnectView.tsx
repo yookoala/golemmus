@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 import type { SavedHubProfile } from "../storage/hubs";
 import { loadHubToken } from "../storage/hubs";
+import { parsePairingURL } from "../lib/auth_fragment";
 
 export type TransportMode = "ws" | "webrtc";
 
@@ -32,6 +33,19 @@ export interface ConnectViewProps {
   onConnect: (payload: ConnectSubmitPayload) => void;
 }
 
+function shortHubId(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.length > 12 ? `${trimmed.slice(0, 8)}…` : trimmed;
+}
+
+function formatSignalHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function ConnectView({
   initialToken,
   initialMode = "ws",
@@ -54,14 +68,19 @@ export function ConnectView({
   const [signalUrl, setSignalUrl] = useState(initialSignalUrl);
   const [hubId, setHubId] = useState(initialHubId);
   const [fingerprint, setFingerprint] = useState(initialFingerprint);
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [pairingPaste, setPairingPaste] = useState("");
+  const [pairingError, setPairingError] = useState<string | null>(null);
   const [profileId, setProfileId] = useState<string | undefined>(undefined);
   const [profileName, setProfileName] = useState("");
   const [rememberToken, setRememberToken] = useState(false);
 
+  const hasWebRTCDetails = signalUrl.trim().length > 0 && hubId.trim().length > 0;
+
   const canSubmit =
     !connecting &&
     token.trim().length > 0 &&
-    (mode === "ws" || (signalUrl.trim().length > 0 && hubId.trim().length > 0));
+    (mode === "ws" || hasWebRTCDetails);
 
   const handleSubmit = (e: Event) => {
     e.preventDefault();
@@ -79,6 +98,40 @@ export function ConnectView({
     });
   };
 
+  const handlePairingInput = (val: string) => {
+    setPairingPaste(val);
+    const trimmed = val.trim();
+    if (!trimmed) {
+      setPairingError(null);
+      return;
+    }
+    const parsed = parsePairingURL(trimmed);
+    if (!parsed || !parsed.signalUrl || !parsed.hubId) {
+      setPairingError("Paste a valid pairing URL containing #signal=…&hub=…");
+      return;
+    }
+    setSignalUrl(parsed.signalUrl);
+    setHubId(parsed.hubId);
+    if (parsed.fingerprint) {
+      setFingerprint(parsed.fingerprint);
+    }
+    if (parsed.token) {
+      setToken(parsed.token);
+    }
+    setPairingPaste("");
+    setPairingError(null);
+    setDetailsExpanded(false);
+  };
+
+  const clearWebRTCDetails = () => {
+    setSignalUrl("");
+    setHubId("");
+    setFingerprint("");
+    setPairingPaste("");
+    setPairingError(null);
+    setDetailsExpanded(false);
+  };
+
   const selectSavedHub = (hub: SavedHubProfile) => {
     setProfileId(hub.id);
     setProfileName(hub.name);
@@ -88,6 +141,8 @@ export function ConnectView({
     setHubId(hub.hubId || "");
     // Always load & enforce pinned fingerprint on reconnect from Saved Hubs.
     setFingerprint(hub.pinnedFingerprint || "");
+    setDetailsExpanded(false);
+    setPairingError(null);
     setRememberToken(Boolean(hub.rememberToken));
     const savedTok = loadHubToken(hub.id);
     if (savedTok) {
@@ -198,47 +253,107 @@ export function ConnectView({
         <form class="connect-form" onSubmit={handleSubmit}>
           {mode === "webrtc" && (
             <>
-              <label class="field-label" for="webrtc-signal-input">
-                Signaling Relay URL
-              </label>
-              <input
-                id="webrtc-signal-input"
-                class="input"
-                type="url"
-                placeholder="wss://signal.example.com/ws"
-                value={signalUrl}
-                onInput={(e) => setSignalUrl((e.target as HTMLInputElement).value)}
-                onChange={(e) => setSignalUrl((e.target as HTMLInputElement).value)}
-                disabled={connecting}
-              />
+              {hasWebRTCDetails ? (
+                <div class="pairing-summary-card">
+                  <div class="pairing-summary-main">
+                    <strong title={hubId}>Hub {shortHubId(hubId)}</strong>
+                    <span class="muted">
+                      {formatSignalHost(signalUrl)} ·{" "}
+                      {fingerprint.trim() ? "Fingerprint pinned" : "Unpinned"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-ghost btn-xs"
+                    disabled={connecting}
+                    onClick={clearWebRTCDetails}
+                  >
+                    Clear
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <label class="field-label" for="webrtc-pairing-input">
+                    Pairing URL
+                  </label>
+                  <input
+                    id="webrtc-pairing-input"
+                    class="input"
+                    type="text"
+                    placeholder="Paste pairing URL from golemmus-hub serve --webrtc"
+                    value={pairingPaste}
+                    onInput={(e) => handlePairingInput((e.target as HTMLInputElement).value)}
+                    onChange={(e) => handlePairingInput((e.target as HTMLInputElement).value)}
+                    disabled={connecting}
+                  />
+                  {pairingError && (
+                    <div class="pairing-hint-error" role="status">
+                      {pairingError}
+                    </div>
+                  )}
+                </>
+              )}
 
-              <label class="field-label" for="webrtc-hub-input">
-                Hub ID
-              </label>
-              <input
-                id="webrtc-hub-input"
-                class="input"
-                type="text"
-                placeholder="UUID printed by golemmus-hub serve --webrtc"
-                value={hubId}
-                onInput={(e) => setHubId((e.target as HTMLInputElement).value)}
-                onChange={(e) => setHubId((e.target as HTMLInputElement).value)}
-                disabled={connecting}
-              />
+              <button
+                type="button"
+                class="details-toggle"
+                aria-expanded={detailsExpanded}
+                onClick={() => setDetailsExpanded((v) => !v)}
+              >
+                {hasWebRTCDetails
+                  ? detailsExpanded
+                    ? "Connection details ▾"
+                    : "Connection details ▸"
+                  : detailsExpanded
+                    ? "Manual setup ▾"
+                    : "Manual setup ▸"}
+              </button>
 
-              <label class="field-label" for="webrtc-fp-input">
-                DTLS SHA-256 Fingerprint (pinned)
-              </label>
-              <input
-                id="webrtc-fp-input"
-                class="input"
-                type="text"
-                placeholder="AA:BB:CC:… (verified before auth)"
-                value={fingerprint}
-                onInput={(e) => setFingerprint((e.target as HTMLInputElement).value)}
-                onChange={(e) => setFingerprint((e.target as HTMLInputElement).value)}
-                disabled={connecting}
-              />
+              {detailsExpanded && (
+                <div class="manual-webrtc-fields">
+                  <label class="field-label" for="webrtc-signal-input">
+                    Signaling Relay URL
+                  </label>
+                  <input
+                    id="webrtc-signal-input"
+                    class="input input-sm"
+                    type="url"
+                    placeholder="wss://signal.example.com/ws"
+                    value={signalUrl}
+                    onInput={(e) => setSignalUrl((e.target as HTMLInputElement).value)}
+                    onChange={(e) => setSignalUrl((e.target as HTMLInputElement).value)}
+                    disabled={connecting}
+                  />
+
+                  <label class="field-label" for="webrtc-hub-input">
+                    Hub ID
+                  </label>
+                  <input
+                    id="webrtc-hub-input"
+                    class="input input-sm"
+                    type="text"
+                    placeholder="UUID printed by golemmus-hub serve --webrtc"
+                    value={hubId}
+                    onInput={(e) => setHubId((e.target as HTMLInputElement).value)}
+                    onChange={(e) => setHubId((e.target as HTMLInputElement).value)}
+                    disabled={connecting}
+                  />
+
+                  <label class="field-label" for="webrtc-fp-input">
+                    DTLS SHA-256 Fingerprint (pinned)
+                  </label>
+                  <input
+                    id="webrtc-fp-input"
+                    class="input input-sm"
+                    type="text"
+                    placeholder="AA:BB:CC:… (verified before auth)"
+                    value={fingerprint}
+                    onInput={(e) => setFingerprint((e.target as HTMLInputElement).value)}
+                    onChange={(e) => setFingerprint((e.target as HTMLInputElement).value)}
+                    disabled={connecting}
+                  />
+                </div>
+              )}
             </>
           )}
 
@@ -256,7 +371,7 @@ export function ConnectView({
               onInput={updateToken}
               onChange={updateToken}
               disabled={connecting}
-              autoFocus={mode === "ws"}
+              autoFocus={mode === "ws" || hasWebRTCDetails}
             />
             <button
               type="button"
@@ -303,8 +418,9 @@ export function ConnectView({
         <p class="connect-hint muted">
           {mode === "webrtc" ? (
             <>
-              Zero-knowledge P2P: the hub token is sent only inside the DTLS-encrypted
-              DataChannel after the hub&apos;s SHA-256 certificate fingerprint is verified.
+              Zero-knowledge P2P: scan the QR code or paste the Pairing URL from{" "}
+              <code>golemmus-hub serve --webrtc</code>. The token is sent only inside DTLS
+              after fingerprint verification.
             </>
           ) : (
             <>

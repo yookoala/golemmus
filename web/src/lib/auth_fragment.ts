@@ -6,6 +6,48 @@ export interface PairingFragment {
 }
 
 /**
+ * Parses a pasted pairing URL (e.g. https://golemmus.github.io/app/#signal=...&hub=...&fp=...)
+ * or a bare #signal=... fragment into its WebRTC pairing fields.
+ *
+ * Security rule: NEVER reads tokens or pairing params from ?query strings.
+ */
+export function parsePairingURL(raw: string): PairingFragment | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  let fragStr = "";
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    fragStr = trimmed.slice(hashIdx + 1);
+  } else if (trimmed.startsWith("signal=") || trimmed.startsWith("hub=")) {
+    fragStr = trimmed;
+  } else {
+    return null;
+  }
+
+  if (!fragStr) {
+    return null;
+  }
+
+  const params = new URLSearchParams(fragStr);
+  const signalUrl = params.get("signal")?.trim() || null;
+  const hubId = params.get("hub")?.trim() || null;
+  const fingerprint = params.get("fp")?.trim() || null;
+  const token = params.get("token")?.trim() || null;
+
+  if (!signalUrl && !hubId) {
+    return null;
+  }
+  if (signalUrl && !/^wss?:\/\//i.test(signalUrl)) {
+    return null;
+  }
+
+  return { token, signalUrl, hubId, fingerprint };
+}
+
+/**
  * Extracts pairing parameters (#token, #signal, #hub, #fp) strictly from
  * window.location.hash (NEVER from window.location.search) and immediately
  * scrubs any #token from browser history via history.replaceState.

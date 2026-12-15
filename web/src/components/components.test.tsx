@@ -39,14 +39,14 @@ describe("Core UI Components", () => {
     expect(toggleBtn?.getAttribute("aria-label")).toBe("Show token");
   });
 
-  it("ConnectView renders WebRTC mode fields when initialMode is webrtc", () => {
+  it("ConnectView renders compact summary card when WebRTC details are populated and collapses raw fields", () => {
     const root = document.createElement("div");
     render(
       <ConnectView
         initialToken=""
         initialMode="webrtc"
         initialSignalUrl="wss://sig.example.com/ws"
-        initialHubId="hub-xyz"
+        initialHubId="550e8400-e29b-41d4-a716-446655440000"
         initialFingerprint="AA:BB:CC"
         targetUrl="ws://127.0.0.1:8080/ws"
         connecting={false}
@@ -58,11 +58,32 @@ describe("Core UI Components", () => {
       root
     );
 
-    expect((root.querySelector("#webrtc-signal-input") as HTMLInputElement).value).toBe(
-      "wss://sig.example.com/ws"
+    expect(root.querySelector(".pairing-summary-card")?.textContent).toContain("Hub 550e8400…");
+    expect(root.querySelector(".pairing-summary-card")?.textContent).toContain("sig.example.com");
+    expect(root.querySelector(".pairing-summary-card")?.textContent).toContain("Fingerprint pinned");
+    // Raw fields are collapsed by default.
+    expect(root.querySelector("#webrtc-signal-input")).toBeNull();
+  });
+
+  it("ConnectView shows single Pairing URL paste box when WebRTC details are empty", () => {
+    const root = document.createElement("div");
+    render(
+      <ConnectView
+        initialToken=""
+        initialMode="webrtc"
+        targetUrl="ws://127.0.0.1:8080/ws"
+        connecting={false}
+        status={null}
+        error={null}
+        protocolMismatch={null}
+        onConnect={() => {}}
+      />,
+      root
     );
-    expect((root.querySelector("#webrtc-hub-input") as HTMLInputElement).value).toBe("hub-xyz");
-    expect((root.querySelector("#webrtc-fp-input") as HTMLInputElement).value).toBe("AA:BB:CC");
+
+    expect(root.querySelector("#webrtc-pairing-input")).not.toBeNull();
+    expect(root.querySelector("#webrtc-signal-input")).toBeNull();
+    expect(root.textContent).toContain("Manual setup ▸");
   });
 
   it("SessionSidebar renders running spinner, unread ●, and read ○ indicators", () => {

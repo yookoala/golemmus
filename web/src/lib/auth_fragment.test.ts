@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { extractAndScrubFragmentToken, extractAndScrubPairingFragment } from "./auth_fragment";
+import {
+  extractAndScrubFragmentToken,
+  extractAndScrubPairingFragment,
+  parsePairingURL,
+} from "./auth_fragment";
 
 describe("extractAndScrubFragmentToken", () => {
   it("extracts #token=... and immediately scrubs it from window.location.hash", () => {
@@ -38,5 +42,35 @@ describe("extractAndScrubFragmentToken", () => {
     window.history.replaceState(null, "", "/?token=query-secret");
     const token = extractAndScrubFragmentToken(window);
     expect(token).toBeNull();
+  });
+});
+
+describe("parsePairingURL", () => {
+  it("parses a full HTTPS pairing URL with #fragment", () => {
+    const parsed = parsePairingURL(
+      "https://golemmus.github.io/app/#signal=wss%3A%2F%2Fsig.example.com%2Fws&hub=hub-123&fp=AA%3ABB"
+    );
+    expect(parsed).toEqual({
+      signalUrl: "wss://sig.example.com/ws",
+      hubId: "hub-123",
+      fingerprint: "AA:BB",
+      token: null,
+    });
+  });
+
+  it("parses a bare #fragment", () => {
+    const parsed = parsePairingURL("#signal=ws://127.0.0.1:8090/ws&hub=local-1");
+    expect(parsed).toEqual({
+      signalUrl: "ws://127.0.0.1:8090/ws",
+      hubId: "local-1",
+      fingerprint: null,
+      token: null,
+    });
+  });
+
+  it("rejects query-only URLs and invalid text", () => {
+    expect(parsePairingURL("https://golemmus.github.io/app/?signal=wss://x/ws&hub=h&token=t")).toBeNull();
+    expect(parsePairingURL("not-a-pairing-url")).toBeNull();
+    expect(parsePairingURL("#signal=http://invalid-scheme&hub=h1")).toBeNull();
   });
 });
