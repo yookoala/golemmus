@@ -32,7 +32,6 @@ func TestHubListCommandEmptyAndPopulated(t *testing.T) {
 		Host: "devbox.internal",
 		User: "alice",
 		Port: 2222,
-		Dir:  "~/Workspace/app",
 	}); err != nil {
 		t.Fatalf("upsert remote: %v", err)
 	}
@@ -44,8 +43,8 @@ func TestHubListCommandEmptyAndPopulated(t *testing.T) {
 		t.Fatalf("hub list populated: %v", err)
 	}
 	got := out.String()
-	if !strings.Contains(got, "devbox\talice@devbox.internal:2222\t~/Workspace/app") {
-		t.Fatalf("populated hub list output = %q", got)
+	if got != "devbox\talice@devbox.internal:2222\n" {
+		t.Fatalf("populated hub list output = %q, want %q", got, "devbox\talice@devbox.internal:2222\n")
 	}
 }
 
@@ -73,11 +72,11 @@ func TestHubSetupCommandRequiresTTYAndForwardsArgs(t *testing.T) {
 		return nil
 	}
 	cmd = newHubCommand()
-	cmd.SetArgs([]string{"setup", "devbox", "--dir", "~/Workspace/app", "--name", "mydev"})
+	cmd.SetArgs([]string{"setup", "devbox", "--user", "alice", "--port", "2222", "--name", "mydev"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("hub setup with args: %v", err)
 	}
-	if captured.InitialHost != "devbox" || captured.InitialDir != "~/Workspace/app" || captured.InitialPresetName != "mydev" {
+	if captured.InitialHost != "devbox" || captured.InitialUser != "alice" || captured.InitialPort != 2222 || captured.InitialPresetName != "mydev" {
 		t.Fatalf("captured hubsetup options = %+v", captured)
 	}
 }

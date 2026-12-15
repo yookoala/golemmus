@@ -78,41 +78,39 @@ func TestResolveHubTargetPrecedenceAndValidation(t *testing.T) {
 			Remotes: map[string]config.HubRemoteConfig{
 				"devbox": {
 					Host:    "devbox.internal",
-					Dir:     "~/Workspace/app",
 					User:    "koala",
 					Port:    2200,
 					KeyFile: "~/.ssh/id_ed25519",
 				},
 				"badhost": {
 					Host: "-oProxyCommand=evil",
-					Dir:  "/tmp",
 				},
 			},
 		},
 	}
 
-	// 1. Named preset resolves with preset dir.
+	// 1. Named preset without --dir resolves with empty dir (TUI will open directory browser).
 	sshTarget, localAddr, dir, err := resolveHubTarget("devbox", "", cfg)
-	if err != nil || sshTarget == nil || localAddr != "" || dir != "~/Workspace/app" {
+	if err != nil || sshTarget == nil || localAddr != "" || dir != "" {
 		t.Fatalf("preset resolve = (%+v, %q, %q, %v)", sshTarget, localAddr, dir, err)
 	}
 	if sshTarget.Host != "devbox.internal" || sshTarget.User != "koala" || sshTarget.Port != 2200 {
 		t.Fatalf("unexpected preset target: %+v", sshTarget)
 	}
 
-	// 2. --dir overrides preset dir.
+	// 2. --dir sets the remote dir on preset.
 	sshTarget, _, dir, err = resolveHubTarget("devbox", "/srv/other", cfg)
 	if err != nil || sshTarget == nil || dir != "/srv/other" {
 		t.Fatalf("preset + --dir = (%+v, %q, %v)", sshTarget, dir, err)
 	}
 
-	// 3. ssh:// URI without path fails fast when --dir is empty.
-	_, _, _, err = resolveHubTarget("ssh://devbox", "", cfg)
-	if err == nil || !strings.Contains(err.Error(), "remote project directory") {
-		t.Fatalf("expected missing remote dir error, got %v", err)
+	// 3. ssh:// URI without path succeeds with empty dir (TUI opens directory browser).
+	sshTarget, _, dir, err = resolveHubTarget("ssh://devbox", "", cfg)
+	if err != nil || sshTarget == nil || dir != "" {
+		t.Fatalf("ssh:// without path = (%+v, %q, %v)", sshTarget, dir, err)
 	}
 
-	// 4. ssh:// URI without path succeeds when --dir is supplied.
+	// 4. ssh:// URI without path uses --dir when supplied.
 	sshTarget, _, dir, err = resolveHubTarget("ssh://devbox", "~/proj", cfg)
 	if err != nil || sshTarget == nil || dir != "~/proj" {
 		t.Fatalf("ssh:// + --dir = (%+v, %q, %v)", sshTarget, dir, err)

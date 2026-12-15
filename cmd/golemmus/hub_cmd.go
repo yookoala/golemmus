@@ -30,7 +30,8 @@ func newHubCommand() *cobra.Command {
 }
 
 func newHubSetupCommand() *cobra.Command {
-	var dirFlag string
+	var userFlag string
+	var portFlag int
 	var nameFlag string
 	cmd := &cobra.Command{
 		Use:   "setup [host]",
@@ -51,13 +52,15 @@ func newHubSetupCommand() *cobra.Command {
 				LocalVersion:      localVer,
 				LocalCommit:       localCommit,
 				InitialHost:       initialHost,
-				InitialDir:        dirFlag,
+				InitialUser:       strings.TrimSpace(userFlag),
+				InitialPort:       portFlag,
 				InitialPresetName: nameFlag,
 			}
 			return runHubSetupTUI(opts)
 		},
 	}
-	cmd.Flags().StringVar(&dirFlag, "dir", "", "Pre-fill remote project directory")
+	cmd.Flags().StringVar(&userFlag, "user", "", "Pre-fill SSH username")
+	cmd.Flags().IntVar(&portFlag, "port", 0, "Pre-fill SSH port")
 	cmd.Flags().StringVar(&nameFlag, "name", "", "Pre-fill preset name in hub.remotes")
 	return cmd
 }
@@ -95,7 +98,7 @@ func newHubListCommand() *cobra.Command {
 				if r.Port > 0 {
 					target = fmt.Sprintf("%s:%d", target, r.Port)
 				}
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", name, target, r.Dir); err != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\n", name, target); err != nil {
 					return err
 				}
 			}

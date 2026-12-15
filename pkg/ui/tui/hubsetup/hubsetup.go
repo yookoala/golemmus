@@ -33,7 +33,8 @@ type Options struct {
 	LocalVersion      string
 	LocalCommit       string
 	InitialHost       string
-	InitialDir        string
+	InitialUser       string
+	InitialPort       int
 	InitialPresetName string
 	CrossCompileFn    func(ctx context.Context, goos, goarch, outPath string) error
 }
@@ -117,12 +118,12 @@ type Model struct {
 	sshHosts      []string
 	sshHostCursor int
 	hostInput     textinput.Model
-	dirInput      textinput.Model
+	userInput     textinput.Model
+	portInput     textinput.Model
 	presetInput   textinput.Model
-	targetFocus   int // 0=host, 1=dir, 2=preset, 3=sshHosts (if any)
+	targetFocus   int // 0=host, 1=user, 2=port, 3=preset, 4=sshHosts (if any)
 
 	target     remote.Target
-	remoteDir  string
 	presetName string
 
 	// Step 2: Probe & Binary
@@ -159,14 +160,33 @@ func NewModel(opts Options) Model {
 		opts.LocalConfigPath = filepath.Join(home, ".config", "golemmus", "config.yaml")
 	}
 
+	initHost := strings.TrimSpace(opts.InitialHost)
+	initUser := strings.TrimSpace(opts.InitialUser)
+	initPort := opts.InitialPort
+	if parsed, err := parseHostSpec(initHost); err == nil && parsed.Host != "" {
+		initHost = parsed.Host
+		if initUser == "" && parsed.User != "" {
+			initUser = parsed.User
+		}
+		if initPort == 0 && parsed.Port > 0 {
+			initPort = parsed.Port
+		}
+	}
+
 	hostIn := textinput.New()
-	hostIn.Placeholder = "devbox or user@host:22"
-	hostIn.SetValue(strings.TrimSpace(opts.InitialHost))
+	hostIn.Placeholder = "devbox or devbox.example.com"
+	hostIn.SetValue(initHost)
 	hostIn.Focus()
 
-	dirIn := textinput.New()
-	dirIn.Placeholder = "~/Workspace/myproject"
-	dirIn.SetValue(strings.TrimSpace(opts.InitialDir))
+	userIn := textinput.New()
+	userIn.Placeholder = "optional (default from SSH config / current user)"
+	userIn.SetValue(initUser)
+
+	portIn := textinput.New()
+	portIn.Placeholder = "optional (default 22)"
+	if initPort > 0 {
+		portIn.SetValue(strconv.Itoa(initPort))
+	}
 
 	presetIn := textinput.New()
 	presetIn.Placeholder = "auto (from host)"
@@ -205,7 +225,8 @@ func NewModel(opts Options) Model {
 		height:            24,
 		sshHosts:          remote.ParseSSHConfigHosts(opts.SSHConfigPath),
 		hostInput:         hostIn,
-		dirInput:          dirIn,
+		userInput:         userIn,
+		portInput:         portIn,
 		presetInput:       presetIn,
 		localConfigExists: localExists,
 		localConfigBytes:  localBytes,
@@ -356,16 +377,16 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	maxFocus := 2
+	maxFocus := 3
 	if len(m.sshHosts) > 0 {
-		maxFocus = 3
+		maxFocus = 4
 	}
 	switch msg.String() {
 	case "esc":
 		m.quitting = true
 		return m, tea.Quit
 	case "tab", "down":
-		if m.targetFocus == 3 && len(m.sshHosts) > 0 && msg.String() == "down" {
+		if m.targetFocus == 4 && len(m.sshHosts) > 0 && msg.String() == "down" {
 			m.sshHostCursor = (m.sshHostCursor + 1) % len(m.sshHosts)
 			return m, nil
 		}
@@ -373,7 +394,7 @@ func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.syncTargetFocus()
 		return m, nil
 	case "shift+tab", "up":
-		if m.targetFocus == 3 && len(m.sshHosts) > 0 && msg.String() == "up" {
+		if m.targetFocus == 4 && len(m.sshHosts) > 0 && msg.String() == "up" {
 			m.sshHostCursor = (m.sshHostCursor - 1 + len(m.sshHosts)) % len(m.sshHosts)
 			return m, nil
 		}
@@ -381,7 +402,7 @@ func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.syncTargetFocus()
 		return m, nil
 	case "enter":
-		if m.targetFocus == 3 && len(m.sshHosts) > 0 {
+		if m.targetFocus == 4 && len(m.sshHosts) > 0 {
 			chosen := m.sshHosts[m.sshHostCursor]
 			m.hostInput.SetValue(chosen)
 			if strings.TrimSpace(m.presetInput.Value()) == "" {
@@ -396,21 +417,30 @@ func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.errMsg = err.Error()
 			return m, nil
 		}
+		if explicitUser := strings.TrimSpace(m.userInput.Value()); explicitUser != "" {
+			target.User = explicitUser
+		}
+		if explicitPortStr := strings.TrimSpace(m.portInput.Value()); explicitPortStr != "" {
+			p, convErr := strconv.Atoi(explicitPortStr)
+			if convErr != nil || p < 1 || p > 65535 {
+				m.errMsg = fmt.Sprintf("invalid SSH port %q (must be 1-65535)", explicitPortStr)
+				return m, nil
+			}
+			target.Port = p
+		}
 		if err := remote.ValidateTarget(target); err != nil {
 			m.errMsg = err.Error()
-			return m, nil
-		}
-		dir := strings.TrimSpace(m.dirInput.Value())
-		if dir == "" {
-			m.errMsg = "Remote project directory is required (e.g. ~/Workspace/myproject)"
 			return m, nil
 		}
 		preset := strings.TrimSpace(m.presetInput.Value())
 		if preset == "" {
 			preset = slugPreset(target.Host)
 		}
+		if err := config.ValidateRemotePresetName(preset); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
 		m.target = target
-		m.remoteDir = dir
 		m.presetName = preset
 		m.errMsg = ""
 		m.step = stepProbing
@@ -422,8 +452,10 @@ func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case 0:
 		m.hostInput, cmd = m.hostInput.Update(msg)
 	case 1:
-		m.dirInput, cmd = m.dirInput.Update(msg)
+		m.userInput, cmd = m.userInput.Update(msg)
 	case 2:
+		m.portInput, cmd = m.portInput.Update(msg)
+	case 3:
 		m.presetInput, cmd = m.presetInput.Update(msg)
 	}
 	return m, cmd
@@ -431,14 +463,17 @@ func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) syncTargetFocus() {
 	m.hostInput.Blur()
-	m.dirInput.Blur()
+	m.userInput.Blur()
+	m.portInput.Blur()
 	m.presetInput.Blur()
 	switch m.targetFocus {
 	case 0:
 		m.hostInput.Focus()
 	case 1:
-		m.dirInput.Focus()
+		m.userInput.Focus()
 	case 2:
+		m.portInput.Focus()
+	case 3:
 		m.presetInput.Focus()
 	}
 }
@@ -769,7 +804,6 @@ func (m Model) runWriteConfigCmd() tea.Cmd {
 func (m Model) runSaveVerifyCmd() tea.Cmd {
 	runner := m.opts.Runner
 	target := m.target
-	dir := m.remoteDir
 	preset := m.presetName
 	localCfgPath := m.opts.LocalConfigPath
 	binPath := ""
@@ -779,7 +813,6 @@ func (m Model) runSaveVerifyCmd() tea.Cmd {
 	return func() tea.Msg {
 		err := config.UpsertHubRemoteFile(localCfgPath, preset, config.HubRemoteConfig{
 			Host:    target.Host,
-			Dir:     dir,
 			User:    target.User,
 			Port:    target.Port,
 			KeyFile: target.KeyFile,
@@ -810,14 +843,15 @@ func (m Model) View() string {
 	case stepTarget:
 		b.WriteString("Step 1/4 — Target Host & Preset\n\n")
 		b.WriteString("SSH Host:     " + m.hostInput.View() + "\n")
-		b.WriteString("Remote Dir:   " + m.dirInput.View() + "\n")
+		b.WriteString("SSH User:     " + m.userInput.View() + "\n")
+		b.WriteString("SSH Port:     " + m.portInput.View() + "\n")
 		b.WriteString("Preset Name:  " + m.presetInput.View() + "\n")
 		if len(m.sshHosts) > 0 {
 			b.WriteString("\n" + mutedStyle.Render("Hosts from ~/.ssh/config (Tab to pick):") + "\n")
 			limit := min(len(m.sshHosts), 6)
 			for i := 0; i < limit; i++ {
 				line := "  " + m.sshHosts[i]
-				if m.targetFocus == 3 && i == m.sshHostCursor {
+				if m.targetFocus == 4 && i == m.sshHostCursor {
 					line = selStyle.Render("> " + m.sshHosts[i])
 				}
 				b.WriteString(line + "\n")
@@ -929,6 +963,7 @@ func (m Model) View() string {
 			b.WriteString(okStyle.Render("Remote hub is configured and verified!") + "\n\n")
 		}
 		b.WriteString(fmt.Sprintf("Connect anytime with:\n  golemmus tui --hub %s\n", m.presetName))
+		b.WriteString(mutedStyle.Render("  (pass --dir <remote-path> to skip the directory browser)") + "\n")
 		b.WriteString("\n" + mutedStyle.Render("Press Enter or q to exit"))
 	}
 
@@ -982,13 +1017,17 @@ func slugPreset(host string) string {
 		s = s[:dot]
 	}
 	s = strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
 			return r
 		}
 		return '-'
 	}, s)
-	s = strings.Trim(s, "-")
-	if s == "" {
+	s = strings.TrimLeft(s, "-_.")
+	s = strings.TrimRight(s, "-")
+	if len(s) > 64 {
+		s = s[:64]
+	}
+	if s == "" || config.ValidateRemotePresetName(s) != nil {
 		return "remote"
 	}
 	return s

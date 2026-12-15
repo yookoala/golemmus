@@ -42,6 +42,11 @@ func ParseBytes(data []byte) (*Config, error) {
 	if _, err := cfg.HubMode(); err != nil {
 		return nil, err
 	}
+	for name := range cfg.Hub.Remotes {
+		if err := ValidateRemotePresetName(name); err != nil {
+			return nil, fmt.Errorf("hub.remotes: %w", err)
+		}
+	}
 	for key, providerConfig := range cfg.Providers {
 		if providerConfig.Name == "" {
 			providerConfig.Name = key
@@ -178,14 +183,11 @@ func UpdateHubModeFile(path, mode string) error {
 // document while preserving surrounding comments and formatting.
 func UpsertHubRemoteBytes(data []byte, name string, remote HubRemoteConfig) ([]byte, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("remote preset name must not be empty")
+	if err := ValidateRemotePresetName(name); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(remote.Host) == "" {
 		return nil, fmt.Errorf("remote preset %q requires a host", name)
-	}
-	if strings.TrimSpace(remote.Dir) == "" {
-		return nil, fmt.Errorf("remote preset %q requires a dir", name)
 	}
 	doc, root, err := parseMappingDocument(data)
 	if err != nil {
@@ -207,7 +209,7 @@ func UpsertHubRemoteBytes(data []byte, name string, remote HubRemoteConfig) ([]b
 		return nil, fmt.Errorf("hub.remotes.%s must be a mapping", name)
 	}
 	setString(entry, "host", strings.TrimSpace(remote.Host))
-	setString(entry, "dir", strings.TrimSpace(remote.Dir))
+	removeMapping(entry, "dir")
 	if user := strings.TrimSpace(remote.User); user != "" {
 		setString(entry, "user", user)
 	} else {

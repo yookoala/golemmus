@@ -37,9 +37,25 @@ const (
 	HubModeEphemeral = "ephemeral"
 )
 
+var remotePresetNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// ValidateRemotePresetName validates a hub.remotes preset name. Names must be
+// 1..64 characters starting with an alphanumeric character and containing only
+// alphanumerics, '.', '_', or '-' so they never collide with CLI flags,
+// relative paths, socket paths, host:port addresses, or ssh:// URIs.
+func ValidateRemotePresetName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return fmt.Errorf("remote preset name must not be empty")
+	}
+	if !remotePresetNamePattern.MatchString(trimmed) {
+		return fmt.Errorf("invalid remote preset name %q: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", name)
+	}
+	return nil
+}
+
 type HubRemoteConfig struct {
 	Host    string `yaml:"host"`
-	Dir     string `yaml:"dir"`
 	User    string `yaml:"user,omitempty"`
 	Port    int    `yaml:"port,omitempty"`
 	KeyFile string `yaml:"key_file,omitempty"`
@@ -499,6 +515,11 @@ func LoadBytes(data []byte) (*Config, error) {
 	}
 	if _, err := cfg.HubMode(); err != nil {
 		return nil, err
+	}
+	for name := range cfg.Hub.Remotes {
+		if err := ValidateRemotePresetName(name); err != nil {
+			return nil, fmt.Errorf("hub.remotes: %w", err)
+		}
 	}
 
 	// Post-process to set default names from map keys

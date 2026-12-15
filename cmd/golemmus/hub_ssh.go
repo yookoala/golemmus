@@ -70,9 +70,6 @@ func validateSSHHubTarget(target sshHubTarget) error {
 	if target.Port < 0 || target.Port > 65535 {
 		return fmt.Errorf("SSH port %d out of valid range (1-65535)", target.Port)
 	}
-	if strings.TrimSpace(target.Dir) == "" {
-		return errors.New("remote SSH hub requires a remote project directory (pass --dir <remote-path>, include a path in ssh://host/path, or configure dir in hub.remotes)")
-	}
 	return nil
 }
 
@@ -138,10 +135,7 @@ func resolveHubTarget(rawHub, flagDir string, cfg *config.Config) (sshTarget *ss
 				User:       strings.TrimSpace(preset.User),
 				Port:       preset.Port,
 				KeyFile:    strings.TrimSpace(preset.KeyFile),
-				Dir:        strings.TrimSpace(preset.Dir),
-			}
-			if flagDir != "" {
-				t.Dir = flagDir
+				Dir:        flagDir,
 			}
 			if err := validateSSHHubTarget(t); err != nil {
 				return nil, "", "", err

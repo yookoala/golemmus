@@ -114,8 +114,7 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		LocalHubPath:      localBin,
 		LocalVersion:      "v0.12.5",
 		LocalCommit:       "abc1234",
-		InitialHost:       "devbox",
-		InitialDir:        "~/Workspace/proj",
+		InitialHost:       "alice@devbox:2222",
 		InitialPresetName: "devbox",
 		CrossCompileFn: func(_ context.Context, _, _, outPath string) error {
 			return os.WriteFile(outPath, []byte("CROSS"), 0755)
@@ -184,7 +183,7 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		t.Fatalf("load saved local config: %v", err)
 	}
 	preset, ok := cfg.Hub.Remotes["devbox"]
-	if !ok || preset.Host != "devbox" || preset.Dir != "~/Workspace/proj" {
+	if !ok || preset.Host != "devbox" || preset.User != "alice" || preset.Port != 2222 {
 		t.Fatalf("saved hub.remotes.devbox = %+v (ok=%v)", preset, ok)
 	}
 }
@@ -216,7 +215,6 @@ func TestHubSetupLocalCopyIsOptionalAndSkipWorks(t *testing.T) {
 		LocalVersion:      "v0.12.5",
 		LocalCommit:       "abc1234",
 		InitialHost:       "devbox",
-		InitialDir:        "~/proj",
 		InitialPresetName: "devbox",
 	})
 
@@ -269,7 +267,6 @@ func TestHubSetupExistingConfigKeepAndVerify(t *testing.T) {
 		LocalVersion:      "v0.12.5",
 		LocalCommit:       "abc1234",
 		InitialHost:       "devbox",
-		InitialDir:        "~/proj",
 		InitialPresetName: "devbox",
 	})
 
@@ -329,7 +326,6 @@ hub:
 		LocalVersion:      "v0.12.5",
 		LocalCommit:       "abc1234",
 		InitialHost:       "devbox",
-		InitialDir:        "~/proj",
 		InitialPresetName: "devbox",
 	})
 
@@ -394,5 +390,41 @@ hub:
 	}
 	if parsed.Hub.Mode != config.HubModeSemiPersistent {
 		t.Fatalf("existing hub.mode was lost: %+v", parsed.Hub)
+	}
+}
+
+func TestHubSetupTargetValidationAndSlugPreset(t *testing.T) {
+	dir := t.TempDir()
+	m := NewModel(Options{
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   filepath.Join(dir, "config.yaml"),
+		InitialHost:       "devbox.internal",
+		InitialUser:       "bob",
+		InitialPort:       2200,
+		InitialPresetName: "-bad-preset",
+	})
+	if strings.Contains(m.View(), "Remote Dir:") {
+		t.Fatalf("Step 1 should not prompt for Remote Dir:\n%s", m.View())
+	}
+	// Invalid preset name rejected.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepTarget || !strings.Contains(m.errMsg, "invalid remote preset name") {
+		t.Fatalf("expected invalid preset error, got step=%v err=%q", m.Step(), m.errMsg)
+	}
+
+	// Invalid port rejected.
+	m.presetInput.SetValue("devbox")
+	m.portInput.SetValue("99999")
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepTarget || !strings.Contains(m.errMsg, "invalid SSH port") {
+		t.Fatalf("expected invalid port error, got step=%v err=%q", m.Step(), m.errMsg)
+	}
+
+	// slugPreset always produces valid preset names.
+	for _, host := range []string{"devbox.example.com", "---weird---", ".leading", "10.0.0.1", "a/b:c", strings.Repeat("x", 80)} {
+		slug := slugPreset(host)
+		if err := config.ValidateRemotePresetName(slug); err != nil {
+			t.Errorf("slugPreset(%q) = %q failed validation: %v", host, slug, err)
+		}
 	}
 }

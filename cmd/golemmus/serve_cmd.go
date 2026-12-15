@@ -149,10 +149,7 @@ func resolveServeHubTarget(rawHub, flagDir string, cfg *config.Config) (*sshHubT
 				User:       strings.TrimSpace(preset.User),
 				Port:       preset.Port,
 				KeyFile:    strings.TrimSpace(preset.KeyFile),
-				Dir:        strings.TrimSpace(preset.Dir),
-			}
-			if flagDir != "" {
-				t.Dir = flagDir
+				Dir:        flagDir,
 			}
 			if err := validateSSHGatewayTarget(t); err != nil {
 				return nil, "", err
