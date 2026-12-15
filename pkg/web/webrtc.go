@@ -488,7 +488,8 @@ func (h *WebRTCHost) HandleManualOffer(ctx context.Context, rawOffer string) (st
 	return base64.StdEncoding.EncodeToString(ansJSON), nil
 }
 
-// RunSignalingClient maintains an outbound WebSocket connection to signalURL,
+// RunSignalingClient maintains an outbound signaling connection to signalURL,
+// auto-detecting ntfy (http:// / https://) vs golemmus-signal (ws:// / wss://),
 // reconnecting with exponential backoff until ctx is cancelled.
 func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) error {
 	backoff := time.Second
@@ -498,7 +499,15 @@ func (h *WebRTCHost) RunSignalingClient(ctx context.Context, signalURL string) e
 		if ctx.Err() != nil {
 			return nil
 		}
-		registered, err := h.runSignalingOnce(ctx, signalURL)
+		var (
+			registered bool
+			err        error
+		)
+		if IsNtfySignalURL(signalURL) {
+			registered, err = h.runNtfySignalingOnce(ctx, signalURL)
+		} else {
+			registered, err = h.runSignalingOnce(ctx, signalURL)
+		}
 		if ctx.Err() != nil {
 			return nil
 		}

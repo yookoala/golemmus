@@ -51,7 +51,7 @@ func newServeCommand() *cobra.Command {
 				hubIDFlag = strings.TrimSpace(webrtcCfg.HubID)
 			}
 			if enableWebRTC && signalURL == "" && !webrtcManual {
-				return fmt.Errorf("--webrtc requires --signal <wss://...> (or hub.webrtc.signal_url in config) or --webrtc-manual")
+				signalURL = web.DefaultNtfySignalURL
 			}
 
 			logger := opts.Logger
@@ -149,7 +149,7 @@ func newServeCommand() *cobra.Command {
 	cmd.Flags().StringSliceVar(&allowOrigins, "allow-origin", nil, "Additional allowed WebSocket Origin host/URL patterns (repeatable)")
 	cmd.Flags().StringVar(&staticDir, "static-dir", "", "Serve static Web UI files from this directory instead of embedded assets")
 	cmd.Flags().BoolVar(&enableWebRTC, "webrtc", false, "Enable WebRTC DataChannel transport for remote static Web UI clients")
-	cmd.Flags().StringVar(&signalURL, "signal", "", "WebSocket signaling relay URL for --webrtc (e.g. wss://signal.example.com/ws)")
+	cmd.Flags().StringVar(&signalURL, "signal", "", "Signaling server URL for --webrtc (https://ntfy.sh by default, or wss://.../ws for golemmus-signal)")
 	cmd.Flags().BoolVar(&webrtcManual, "webrtc-manual", false, "Enable air-gapped copy-paste SDP offer/answer mode on stdin/stdout")
 	cmd.Flags().StringVar(&hubIDFlag, "hub-id", "", "Override the persisted WebRTC hub ID")
 	cmd.Flags().StringVar(&webURL, "web-url", defaultPairingWebURL, "Base Web UI URL for the printed #signal=...&hub=...&fp=... pairing link")
