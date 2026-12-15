@@ -1,0 +1,176 @@
+import { describe, expect, it, vi } from "vitest";
+import { render } from "preact";
+import { SessionSidebar } from "./SessionSidebar";
+import { Composer } from "./Composer";
+import { ContextPanelModal } from "./ContextPanelModal";
+import { ToolCallCard } from "./ToolCallCard";
+import type { SessionRuntimeInfo } from "../wire/types";
+
+describe("Core UI Components", () => {
+  it("SessionSidebar renders running spinner, unread ●, and read ○ indicators", () => {
+    const now = new Date().toISOString();
+    const sessions: SessionRuntimeInfo[] = [
+      {
+        id: "s-run",
+        directory: "/work/a",
+        title: "Running task",
+        preview: "",
+        version: 1,
+        updated_at: now,
+        live: true,
+        state: "running",
+      },
+      {
+        id: "s-unread",
+        directory: "/work/a",
+        title: "Unread done",
+        preview: "",
+        version: 1,
+        updated_at: now,
+        live: false,
+        state: "idle",
+        unread: true,
+      },
+      {
+        id: "s-read",
+        directory: "/work/b",
+        title: "Read done",
+        preview: "",
+        version: 1,
+        updated_at: now,
+        live: false,
+        state: "idle",
+        unread: false,
+      },
+    ];
+
+    const root = document.createElement("div");
+    render(
+      <SessionSidebar
+        sessions={sessions}
+        directories={["/work/a", "/work/b"]}
+        selectedDirectory=""
+        allDirectories={true}
+        activeSessionId="s-run"
+        open={true}
+        onToggleOpen={() => {}}
+        onSelectDirectory={() => {}}
+        onToggleAllDirectories={() => {}}
+        onSelectSession={() => {}}
+        onCreateSession={() => {}}
+        onRenameSession={() => {}}
+        onDeleteSession={() => {}}
+        onDisconnect={() => {}}
+      />,
+      root
+    );
+
+    expect(root.querySelector(".status-spinner")).not.toBeNull();
+    expect(root.querySelector(".status-unread")?.textContent).toBe("●");
+    expect(root.querySelector(".status-read")?.textContent).toBe("○");
+  });
+
+  it("Composer shows read-only viewer banner and invokes Take Control", () => {
+    const onTakeControl = vi.fn();
+    const root = document.createElement("div");
+    render(
+      <Composer
+        role="viewer"
+        isRunning={true}
+        phase="streaming"
+        elapsedSec={3.2}
+        tokensPerSec={42.5}
+        activeModel={{ provider_key: "openai", provider_name: "OpenAI", model_id: "gpt-4o" }}
+        disabled={false}
+        takingOver={false}
+        onSend={() => {}}
+        onTerminate={() => {}}
+        onTakeControl={onTakeControl}
+        onOpenModels={() => {}}
+        onOpenContext={() => {}}
+      />,
+      root
+    );
+
+    expect(root.textContent).toContain("Viewing live session (read-only)");
+    const btn = Array.from(root.querySelectorAll("button")).find(
+      (b) => b.textContent === "Take Control"
+    );
+    expect(btn).toBeTruthy();
+    btn!.click();
+    expect(onTakeControl).toHaveBeenCalledTimes(1);
+  });
+
+  it("ContextPanelModal renders absolute tokens, ratio, 100-cell grid, and Compact button", () => {
+    const onCompact = vi.fn();
+    const root = document.createElement("div");
+    render(
+      <ContextPanelModal
+        usage={{
+          provider_name: "OpenAI",
+          model_id: "gpt-4o",
+          context_size: 100000,
+          trigger_tokens: 80000,
+          total_tokens: 25000,
+          system_tokens: 2000,
+          tool_schema_tokens: 3000,
+          user_tokens: 5000,
+          assistant_tokens: 10000,
+          tool_io_tokens: 5000,
+          message_count: 14,
+          user_count: 5,
+          assistant_count: 5,
+          tool_call_count: 4,
+          tool_schema_count: 10,
+          estimated: true,
+        }}
+        loading={false}
+        canCompact={true}
+        onCompact={onCompact}
+        onRefresh={() => {}}
+        onClose={() => {}}
+      />,
+      root
+    );
+
+    expect(root.textContent).toContain("25.0k");
+    expect(root.textContent).toContain("100.0k");
+    expect(root.textContent).toContain("25.0%");
+    expect(root.querySelectorAll(".ctx-cell")).toHaveLength(100);
+    const compactBtn = Array.from(root.querySelectorAll("button")).find(
+      (b) => b.textContent === "Compact Conversation"
+    );
+    compactBtn!.click();
+    expect(onCompact).toHaveBeenCalledTimes(1);
+  });
+
+  it("ToolCallCard renders file diffs safely without XSS", () => {
+    const root = document.createElement("div");
+    render(
+      <ToolCallCard
+        state="succeeded"
+        tool={{
+          call_id: "c1",
+          name: "edit_file",
+          arguments: "{}",
+          display: {
+            kind: "diff",
+            diff: {
+              path: "main.go",
+              operation: "edit",
+              old_text: "old <script>x</script>",
+              new_text: "new line",
+              lines_added: 1,
+              lines_removed: 1,
+            },
+          },
+        }}
+      />,
+      root
+    );
+
+    expect(root.querySelector("script")).toBeNull();
+    expect(root.querySelector(".diff-del")?.textContent).toContain("old <script>x</script>");
+    expect(root.querySelector(".diff-add")?.textContent).toContain("new line");
+  });
+});
