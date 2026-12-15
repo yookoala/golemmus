@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { render } from "preact";
+import { App } from "../App";
+import { saveHubProfile, saveHubToken } from "../storage/hubs";
 import { SubagentsModal } from "./SubagentsModal";
 import { BashJobsModal } from "./BashJobsModal";
 import { RewindModal } from "./RewindModal";
@@ -190,5 +192,49 @@ describe("Phase 4 Parity Modals & Viewer Role Gating", () => {
       session_ids: ["sess-1"],
       include_checkpoints: true,
     });
+  });
+
+  it("App forwards Saved Hub custom wsUrl to connectTransport", async () => {
+    const store = new Map<string, string>();
+    const memStorage = {
+      get length() {
+        return store.size;
+      },
+      clear: () => store.clear(),
+      getItem: (k: string) => store.get(k) ?? null,
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+      removeItem: (k: string) => store.delete(k),
+      setItem: (k: string, v: string) => store.set(k, v),
+    };
+    Object.defineProperty(window, "localStorage", { configurable: true, value: memStorage });
+    Object.defineProperty(window, "sessionStorage", { configurable: true, value: memStorage });
+
+    saveHubProfile({
+      id: "ws-custom-1",
+      name: "Custom WS Hub",
+      mode: "ws",
+      wsUrl: "wss://custom.hub.local:9443/ws",
+    });
+    saveHubToken("ws-custom-1", "my-custom-token", false);
+
+    const connectTransport = vi.fn(async () => {
+      throw new Error("stop-after-url-check");
+    });
+
+    const root = document.createElement("div");
+    render(<App connectTransport={connectTransport} />, root);
+
+    // Click the Saved Hub chip to populate custom wsUrl + token.
+    const chip = root.querySelector(".saved-hub-chip") as HTMLElement;
+    expect(chip).toBeTruthy();
+    chip.click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Submit the form.
+    const form = root.querySelector("form.connect-form") as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(connectTransport).toHaveBeenCalledWith("wss://custom.hub.local:9443/ws");
   });
 });

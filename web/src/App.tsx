@@ -44,10 +44,11 @@ import { ExecutorsModal } from "./components/ExecutorsModal";
 import { SessionIOModal } from "./components/SessionIOModal";
 
 export interface AppProps {
-  connectTransport?: () => Promise<WireTransport>;
+  connectTransport?: (url?: string) => Promise<WireTransport>;
 }
 
-const defaultConnectTransport = (): Promise<WireTransport> => WebSocketTransport.connect();
+const defaultConnectTransport = (url?: string): Promise<WireTransport> =>
+  WebSocketTransport.connect(url);
 
 export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const clientRef = useRef<WireClient | null>(null);
@@ -214,11 +215,12 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
 
   const handleConnect = useCallback(
     async (payload: ConnectSubmitPayload) => {
+      const wsTarget = payload.wsUrl || targetUrl;
       setConnecting(true);
       setConnectStatus(
         payload.mode === "webrtc"
           ? `Connecting via WebRTC signaling (${payload.signalUrl})…`
-          : `Opening WebSocket to ${targetUrl}…`
+          : `Opening WebSocket to ${wsTarget}…`
       );
       setAuthError(null);
       setProtocolMismatch(null);
@@ -231,7 +233,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
                 expectedFingerprint: payload.fingerprint,
                 onStatus: (s) => setConnectStatus(s),
               })
-            : await connectTransport();
+            : await connectTransport(payload.wsUrl);
         const client = new WireClient(transport);
         clientRef.current = client;
 
@@ -953,7 +955,10 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             const c = clientRef.current;
             if (!c) return;
             const res = await c.rewindExecute(targetId, mode);
-            setItems(res.window?.items || []);
+            const restored = res.window?.items || [];
+            setItems(restored);
+            setOldestItemId(restored[0]?.id);
+            setHasMore((res.total_items || 0) > restored.length);
             setRewindOpen(false);
           }}
           onClose={() => setRewindOpen(false)}
