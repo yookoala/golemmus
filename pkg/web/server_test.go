@@ -185,8 +185,8 @@ func TestHealthzAndStaticIndex(t *testing.T) {
 		t.Fatalf("GET / status = %d, want 200", idxResp.StatusCode)
 	}
 	idxBody, _ := io.ReadAll(idxResp.Body)
-	if !strings.Contains(string(idxBody), "Golemmus Hub") {
-		t.Fatalf("GET / body missing expected placeholder content")
+	if !strings.Contains(string(idxBody), "<title>Golemmus</title>") || !strings.Contains(string(idxBody), `id="app"`) {
+		t.Fatalf("GET / body missing expected SPA index content: %s", string(idxBody))
 	}
 }
 

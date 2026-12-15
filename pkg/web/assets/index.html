@@ -1,56 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Golemmus Hub</title>
-  <style>
-    :root { color-scheme: dark light; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    body { max-width: 720px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
-    code { padding: 0.1rem 0.3rem; border-radius: 4px; background: rgba(128,128,128,0.18); }
-    .card { border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; padding: 1rem; margin-top: 1rem; }
-    input, button { font: inherit; padding: 0.4rem 0.6rem; }
-    input { width: 24rem; max-width: 100%; }
-    pre { overflow-x: auto; padding: 0.75rem; border-radius: 6px; background: rgba(128,128,128,0.12); }
-  </style>
-</head>
-<body>
-  <h1>Golemmus Hub Web Bridge</h1>
-  <p>WebSocket JSON-RPC endpoint is active at <code>/ws</code>. Health endpoint is at <code>/healthz</code>.</p>
-  <div class="card">
-    <h2>Connection Diagnostic</h2>
-    <label for="token">Hub Token:</label><br />
-    <input id="token" type="password" placeholder="Paste hub token" />
-    <button id="connect">Connect &amp; Ping</button>
-    <pre id="log">Idle.</pre>
-  </div>
-  <script>
-    const logEl = document.getElementById('log');
-    const appendLog = (msg) => { logEl.textContent += '\n' + msg; };
-    document.getElementById('connect').addEventListener('click', () => {
-      logEl.textContent = 'Connecting to /ws...';
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${location.host}/ws`);
-      ws.onopen = () => {
-        appendLog('WebSocket open; sending auth...');
-        ws.send(JSON.stringify({
-          id: 'auth-1',
-          method: 'auth',
-          params: { token: document.getElementById('token').value.trim() }
-        }));
-      };
-      ws.onmessage = (ev) => {
-        appendLog('<- ' + ev.data);
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.id === 'auth-1' && !msg.error) {
-            ws.send(JSON.stringify({ id: 'ping-1', method: 'ping' }));
-          }
-        } catch (_) {}
-      };
-      ws.onerror = () => appendLog('WebSocket error.');
-      ws.onclose = (ev) => appendLog(`WebSocket closed (code=${ev.code}).`);
-    });
-  </script>
-</body>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Golemmus</title>
+    <script type="module" crossorigin src="./assets/index-CAJrhUDQ.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BmqDeUvv.css">
+  </head>
+  <body>
+    <div id="app"></div>
+  </body>
 </html>
