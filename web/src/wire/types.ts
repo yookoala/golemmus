@@ -200,6 +200,32 @@ export interface TranscriptResetParams {
   reason?: string;
 }
 
+export const EventType = {
+  Neutral: -1,
+  Text: 1,
+  ToolCallRequest: 2,
+  ToolCallResponse: 3,
+  Reasoning: 4,
+  Operation: 5,
+  Error: 6,
+} as const;
+export type EventTypeValue = (typeof EventType)[keyof typeof EventType];
+
+export const ActorType = {
+  Unknown: 0,
+  User: 1,
+  Agent: 2,
+  SubAgent: 3,
+} as const;
+export type ActorTypeValue = (typeof ActorType)[keyof typeof ActorType];
+
+export type ToolCallState =
+  | "started"
+  | "succeeded"
+  | "failed"
+  | "canceled"
+  | "incomplete";
+
 export interface ToolCallFrame {
   call_id: string;
   name: string;
@@ -207,7 +233,7 @@ export interface ToolCallFrame {
   intent?: string;
   result?: string;
   error?: string;
-  state: string;
+  state: ToolCallState;
   bash_job_id?: string;
   bash_state?: string;
   bash_exit_code?: number;
@@ -265,7 +291,7 @@ export interface EventFrame {
   seq: number;
   kind: string;
   actor_id: string;
-  actor_type: string;
+  actor_type: ActorTypeValue;
   turn_id?: string;
   generation_id?: string;
   generation_state?: string;
@@ -278,7 +304,7 @@ export interface EventFrame {
   subagent_id?: string;
   parent_actor_id?: string;
   content?: string;
-  type: string;
+  type: EventTypeValue;
   end: boolean;
   phase?: string;
   detail?: string;

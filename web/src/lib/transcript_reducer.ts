@@ -1,4 +1,10 @@
-import type { EventFrame, TranscriptItem, TranscriptState } from "../wire/types";
+import {
+  EventType,
+  type EventFrame,
+  type ToolCallState,
+  type TranscriptItem,
+  type TranscriptState,
+} from "../wire/types";
 
 /**
  * Applies a live hub EventFrame to the local transcript item list so streaming
@@ -85,8 +91,8 @@ export function applyEventToTranscript(
     ];
   }
 
-  // Reasoning chunk
-  if (ev.type === "reasoning" && ev.content) {
+  // Reasoning chunk (EventType.Reasoning = 4)
+  if (ev.type === EventType.Reasoning && ev.content) {
     const turnId = ev.turn_id || "live";
     const genId = ev.generation_id || "";
     const last = items[items.length - 1];
@@ -118,8 +124,8 @@ export function applyEventToTranscript(
     ];
   }
 
-  // Assistant text chunk
-  if ((ev.type === "assistant" || ev.type === "content" || ev.type === "") && ev.content) {
+  // Assistant text chunk (EventType.Text = 1)
+  if (ev.type === EventType.Text && ev.content) {
     const turnId = ev.turn_id || "live";
     const genId = ev.generation_id || "";
     const next = finishStreamingReasoning(items, turnId, ev.occurred_at);
@@ -152,8 +158,8 @@ export function applyEventToTranscript(
     ];
   }
 
-  // Error notice
-  if (ev.type === "error" && (ev.content || ev.detail)) {
+  // Error notice (EventType.Error = 6)
+  if (ev.type === EventType.Error && (ev.content || ev.detail)) {
     return [
       ...items,
       {
@@ -210,8 +216,9 @@ function finishStreamingReasoning(
   return items;
 }
 
-function mapToolState(state: string): TranscriptState {
+function mapToolState(state: ToolCallState | string): TranscriptState {
   switch (state) {
+    case "started":
     case "running":
     case "pending":
       return "running";
@@ -221,6 +228,9 @@ function mapToolState(state: string): TranscriptState {
     case "canceled":
     case "cancelled":
       return "canceled";
+    case "incomplete":
+      return "incomplete";
+    case "succeeded":
     default:
       return "succeeded";
   }

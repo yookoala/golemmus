@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { WireTransport } from "./transport";
 import { ProtocolMismatchError, WireClient } from "./client";
-import type { EventFrame, SessionStateParams } from "./types";
+import {
+  ActorType,
+  EventType,
+  type EventFrame,
+  type SessionStateParams,
+} from "./types";
 
 class MockTransport implements WireTransport {
   sent: string[] = [];
@@ -97,9 +102,9 @@ describe("WireClient", () => {
         seq,
         kind: "turn",
         actor_id: "a1",
-        actor_type: "agent",
+        actor_type: ActorType.Agent,
         content: `chunk-${seq}`,
-        type: "assistant",
+        type: EventType.Text,
         end: false,
         occurred_at: new Date().toISOString(),
       },

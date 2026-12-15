@@ -1,36 +1,36 @@
 import { describe, expect, it } from "vitest";
 import { applyEventToTranscript } from "./transcript_reducer";
-import type { EventFrame, TranscriptItem } from "../wire/types";
+import { ActorType, EventType, type EventFrame, type TranscriptItem } from "../wire/types";
 
 const baseEvent = (overrides: Partial<EventFrame>): EventFrame => ({
   seq: 1,
   kind: "turn",
   actor_id: "a1",
-  actor_type: "agent",
-  type: "assistant",
+  actor_type: ActorType.Agent,
+  type: EventType.Text,
   end: false,
   occurred_at: "2026-12-15T10:00:00Z",
   ...overrides,
 });
 
 describe("applyEventToTranscript", () => {
-  it("appends streaming reasoning then assistant text and finalizes on turn end", () => {
+  it("appends streaming reasoning (4) then assistant text (1) and finalizes on turn end", () => {
     let items: TranscriptItem[] = [];
     items = applyEventToTranscript(
       items,
-      baseEvent({ seq: 1, turn_id: "t1", type: "reasoning", content: "thinking..." })
+      baseEvent({ seq: 1, turn_id: "t1", type: EventType.Reasoning, content: "thinking..." })
     );
     items = applyEventToTranscript(
       items,
-      baseEvent({ seq: 2, turn_id: "t1", type: "assistant", content: "Hello " })
+      baseEvent({ seq: 2, turn_id: "t1", type: EventType.Text, content: "Hello " })
     );
     items = applyEventToTranscript(
       items,
-      baseEvent({ seq: 3, turn_id: "t1", type: "assistant", content: "world!" })
+      baseEvent({ seq: 3, turn_id: "t1", type: EventType.Text, content: "world!" })
     );
     items = applyEventToTranscript(
       items,
-      baseEvent({ seq: 4, turn_id: "t1", type: "", end: true })
+      baseEvent({ seq: 4, turn_id: "t1", type: EventType.Neutral, end: true })
     );
 
     expect(items).toHaveLength(2);
@@ -40,6 +40,74 @@ describe("applyEventToTranscript", () => {
     expect(items[1].kind).toBe("assistant_text");
     expect(items[1].state).toBe("succeeded");
     expect(items[1].text).toBe("Hello world!");
+  });
+
+  it("renders EventType.Error (6) as a failed notice", () => {
+    const items = applyEventToTranscript(
+      [],
+      baseEvent({ seq: 5, turn_id: "t1", type: EventType.Error, content: "provider timeout" })
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0].kind).toBe("notice");
+    expect(items[0].state).toBe("failed");
+    expect(items[0].text).toBe("provider timeout");
+  });
+
+  it("maps ToolCallState started -> running -> succeeded and preserves incomplete", () => {
+    let items: TranscriptItem[] = [];
+    items = applyEventToTranscript(
+      items,
+      baseEvent({
+        seq: 10,
+        turn_id: "t2",
+        type: EventType.ToolCallRequest,
+        tool_call: {
+          call_id: "call-1",
+          name: "read_file",
+          arguments: '{"path":"a.go"}',
+          state: "started",
+        },
+      })
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0].state).toBe("running");
+    expect(items[0].finished_at).toBeUndefined();
+
+    items = applyEventToTranscript(
+      items,
+      baseEvent({
+        seq: 11,
+        turn_id: "t2",
+        type: EventType.ToolCallResponse,
+        tool_call: {
+          call_id: "call-1",
+          name: "read_file",
+          arguments: '{"path":"a.go"}',
+          result: "package main",
+          state: "succeeded",
+        },
+      })
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0].state).toBe("succeeded");
+    expect(items[0].finished_at).toBeDefined();
+
+    items = applyEventToTranscript(
+      items,
+      baseEvent({
+        seq: 12,
+        turn_id: "t2",
+        type: EventType.ToolCallResponse,
+        tool_call: {
+          call_id: "call-2",
+          name: "bash",
+          arguments: '{"command":"sleep 10"}',
+          state: "incomplete",
+        },
+      })
+    );
+    expect(items).toHaveLength(2);
+    expect(items[1].state).toBe("incomplete");
   });
 
   it("ignores stamped subagent events on the main transcript", () => {
