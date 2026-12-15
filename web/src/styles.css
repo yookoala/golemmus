@@ -47,6 +47,9 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .connect-brand h1 { margin: 0; font-size: 20px; }
 .connect-brand p { margin: 0; font-size: 13px; }
 .connect-target { font-size: 12px; margin-bottom: 0.9rem; word-break: break-all; }
+.mode-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem; margin-bottom: 0.9rem; }
+.mode-tab { background: var(--bg); color: var(--muted); border: 1px solid var(--border); padding: 0.4rem 0.6rem; font-size: 12.5px; font-weight: 500; }
+.mode-tab-active { background: var(--bg-panel); color: var(--text); border-color: var(--accent); }
 .token-input-row { display: flex; gap: 0.45rem; align-items: stretch; }
 .token-input-row .input { flex: 1; }
 .brand-glyph { font-size: 32px; }

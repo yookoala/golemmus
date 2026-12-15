@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { WireTransport } from "./wire/transport";
 import { defaultWebSocketURL, WebSocketTransport } from "./wire/ws_transport";
+import { WebRTCTransport } from "./wire/webrtc_transport";
 import { ProtocolMismatchError, WireClient } from "./wire/client";
 import type {
   ContextUsageSnapshot,
@@ -14,9 +15,9 @@ import type {
   SessionsAttachResult,
   TranscriptItem,
 } from "./wire/types";
-import { extractAndScrubFragmentToken } from "./lib/auth_fragment";
+import { extractAndScrubPairingFragment } from "./lib/auth_fragment";
 import { applyEventToTranscript } from "./lib/transcript_reducer";
-import { ConnectView } from "./components/ConnectView";
+import { ConnectView, type ConnectSubmitPayload } from "./components/ConnectView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptView } from "./components/TranscriptView";
 import { Composer } from "./components/Composer";
@@ -35,7 +36,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const streamStartRef = useRef<number | null>(null);
   const streamCharsRef = useRef<number>(0);
 
-  const [initialToken] = useState<string>(() => extractAndScrubFragmentToken() || "");
+  const [pairing] = useState(() => extractAndScrubPairingFragment());
   const [targetUrl] = useState<string>(() => defaultWebSocketURL());
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -172,13 +173,25 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   );
 
   const handleConnect = useCallback(
-    async (token: string) => {
+    async (payload: ConnectSubmitPayload) => {
       setConnecting(true);
-      setConnectStatus(`Opening WebSocket to ${targetUrl}…`);
+      setConnectStatus(
+        payload.mode === "webrtc"
+          ? `Connecting via WebRTC signaling (${payload.signalUrl})…`
+          : `Opening WebSocket to ${targetUrl}…`
+      );
       setAuthError(null);
       setProtocolMismatch(null);
       try {
-        const transport = await connectTransport();
+        const transport =
+          payload.mode === "webrtc"
+            ? await WebRTCTransport.connect({
+                signalUrl: payload.signalUrl || "",
+                hubId: payload.hubId || "",
+                expectedFingerprint: payload.fingerprint,
+                onStatus: (s) => setConnectStatus(s),
+              })
+            : await connectTransport();
         const client = new WireClient(transport);
         clientRef.current = client;
 
@@ -263,7 +276,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         });
 
         setConnectStatus("Authenticating with hub…");
-        await client.authenticate(token);
+        await client.authenticate(payload.token);
         setConnectStatus("Loading sessions…");
         setConnected(true);
         setConnecting(false);
@@ -284,14 +297,14 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     [connectTransport, loadTranscriptTail, refreshSessions, targetUrl]
   );
 
-  // Auto-connect once if a #token=... fragment was provided on page load.
+  // Auto-connect once if a #token=... fragment was provided on page load (WS mode).
   const autoConnectStartedRef = useRef(false);
   useEffect(() => {
-    if (initialToken && !autoConnectStartedRef.current) {
+    if (pairing.token && !pairing.signalUrl && !autoConnectStartedRef.current) {
       autoConnectStartedRef.current = true;
-      void handleConnect(initialToken);
+      void handleConnect({ mode: "ws", token: pairing.token });
     }
-  }, [initialToken, handleConnect]);
+  }, [pairing.token, pairing.signalUrl, handleConnect]);
 
   // Close the active hub connection only when App actually unmounts.
   useEffect(() => {
@@ -513,13 +526,17 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   if (!connected) {
     return (
       <ConnectView
-        initialToken={initialToken}
+        initialToken={pairing.token || ""}
+        initialMode={pairing.signalUrl || pairing.hubId ? "webrtc" : "ws"}
+        initialSignalUrl={pairing.signalUrl || ""}
+        initialHubId={pairing.hubId || ""}
+        initialFingerprint={pairing.fingerprint || ""}
         targetUrl={targetUrl}
         connecting={connecting}
         status={connectStatus}
         error={authError}
         protocolMismatch={protocolMismatch}
-        onConnect={(t) => void handleConnect(t)}
+        onConnect={(p) => void handleConnect(p)}
       />
     );
   }

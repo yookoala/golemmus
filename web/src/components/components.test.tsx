@@ -39,6 +39,32 @@ describe("Core UI Components", () => {
     expect(toggleBtn?.getAttribute("aria-label")).toBe("Show token");
   });
 
+  it("ConnectView renders WebRTC mode fields when initialMode is webrtc", () => {
+    const root = document.createElement("div");
+    render(
+      <ConnectView
+        initialToken=""
+        initialMode="webrtc"
+        initialSignalUrl="wss://sig.example.com/ws"
+        initialHubId="hub-xyz"
+        initialFingerprint="AA:BB:CC"
+        targetUrl="ws://127.0.0.1:8080/ws"
+        connecting={false}
+        status={null}
+        error={null}
+        protocolMismatch={null}
+        onConnect={() => {}}
+      />,
+      root
+    );
+
+    expect((root.querySelector("#webrtc-signal-input") as HTMLInputElement).value).toBe(
+      "wss://sig.example.com/ws"
+    );
+    expect((root.querySelector("#webrtc-hub-input") as HTMLInputElement).value).toBe("hub-xyz");
+    expect((root.querySelector("#webrtc-fp-input") as HTMLInputElement).value).toBe("AA:BB:CC");
+  });
+
   it("SessionSidebar renders running spinner, unread ●, and read ○ indicators", () => {
     const now = new Date().toISOString();
     const sessions: SessionRuntimeInfo[] = [
