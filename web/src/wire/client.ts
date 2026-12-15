@@ -1,19 +1,34 @@
-import type { WireTransport } from "./transport";
+import type { TransportDiagnostics, WireTransport } from "./transport";
 import {
   MIN_PROTOCOL_VERSION,
   type AgentRequest,
   type AuthResult,
+  type BashJobInspectResult,
+  type BashJobsStateResult,
   type CommandInfo,
   type ContextUsageResult,
   type EventFrame,
   type EventGapParams,
   type EventsSubscribeResult,
+  type ExecutorsListResult,
+  type ExecutorSwitchResult,
   type ModelInfoResult,
   type PingResult,
+  type RewindExecuteResult,
+  type RewindPreviewResult,
+  type RewindTimelineResult,
+  type SandboxStartParams,
+  type SandboxStartResult,
   type SessionRuntimeInfo,
+  type SessionsExportParams,
+  type SessionsExportResult,
+  type SessionsImportParams,
+  type SessionsImportResult,
   type SessionStateParams,
   type SessionStatus,
   type SessionsAttachResult,
+  type SubagentInspectResult,
+  type SubagentsStateResult,
   type TranscriptResetParams,
   type TranscriptTailParams,
   type TranscriptTailResult,
@@ -255,6 +270,126 @@ export class WireClient {
 
   commandsList(): Promise<CommandInfo[]> {
     return this.call<CommandInfo[]>("commands_list");
+  }
+
+  async measurePingRTT(): Promise<number> {
+    const start = performance.now();
+    await this.ping();
+    return Math.max(0, Math.round(performance.now() - start));
+  }
+
+  async getTransportDiagnostics(): Promise<TransportDiagnostics> {
+    if (this.transport.getDiagnostics) {
+      return this.transport.getDiagnostics();
+    }
+    return { kind: "ws", label: "Connected" };
+  }
+
+  // Subagents RPCs
+  subagentsState(sessionId?: string): Promise<SubagentsStateResult> {
+    return this.call<SubagentsStateResult>(
+      "subagents_state",
+      sessionId ? { session_id: sessionId } : {}
+    );
+  }
+
+  subagentInspect(
+    subagentId: string,
+    limit = 50,
+    beforeItemId?: string,
+    sessionId?: string
+  ): Promise<SubagentInspectResult> {
+    const params: Record<string, unknown> = { subagent_id: subagentId, limit };
+    if (beforeItemId) params.before_item_id = beforeItemId;
+    if (sessionId) params.session_id = sessionId;
+    return this.call<SubagentInspectResult>("subagent_inspect", params);
+  }
+
+  backgroundSubagent(subagentId: string): Promise<{ backgrounded: boolean }> {
+    return this.call<{ backgrounded: boolean }>("background_subagent", {
+      subagent_id: subagentId,
+    });
+  }
+
+  terminateSubagent(subagentId: string, reason?: string): Promise<unknown> {
+    return this.call("terminate_subagent", {
+      subagent_id: subagentId,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  // Background Bash Jobs RPCs
+  bashJobsState(sessionId?: string): Promise<BashJobsStateResult> {
+    return this.call<BashJobsStateResult>(
+      "bash_jobs_state",
+      sessionId ? { session_id: sessionId } : {}
+    );
+  }
+
+  bashJobInspect(jobId: string, sessionId?: string): Promise<BashJobInspectResult> {
+    return this.call<BashJobInspectResult>("bash_job_inspect", {
+      job_id: jobId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    });
+  }
+
+  backgroundBash(): Promise<{ backgrounded: boolean }> {
+    return this.call<{ backgrounded: boolean }>("background_bash");
+  }
+
+  bashJobTerminate(jobId: string, sessionId?: string): Promise<unknown> {
+    return this.call("bash_job_terminate", {
+      job_id: jobId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    });
+  }
+
+  // Rewind RPCs
+  rewindTimeline(): Promise<RewindTimelineResult> {
+    return this.call<RewindTimelineResult>("rewind_timeline");
+  }
+
+  rewindPreview(): Promise<RewindPreviewResult> {
+    return this.call<RewindPreviewResult>("rewind_preview");
+  }
+
+  rewindExecute(
+    targetId: string,
+    mode: "rewind" | "fast-forward"
+  ): Promise<RewindExecuteResult> {
+    return this.call<RewindExecuteResult>("rewind_execute", {
+      target_id: targetId,
+      mode,
+    });
+  }
+
+  // Executors & Light Sandbox RPCs
+  executorsList(): Promise<ExecutorsListResult> {
+    return this.call<ExecutorsListResult>("executors_list");
+  }
+
+  executorSwitch(executorId: string, sessionId?: string): Promise<ExecutorSwitchResult> {
+    return this.call<ExecutorSwitchResult>("executor_switch", {
+      executor_id: executorId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    });
+  }
+
+  sandboxStart(params: SandboxStartParams): Promise<SandboxStartResult> {
+    return this.call<SandboxStartResult>("sandbox_start", params);
+  }
+
+  sandboxCancel(sessionId?: string): Promise<unknown> {
+    return this.call("sandbox_cancel", sessionId ? { session_id: sessionId } : {});
+  }
+
+  // Session Export / Import RPCs
+  sessionsExport(params: SessionsExportParams): Promise<SessionsExportResult> {
+    return this.call<SessionsExportResult>("sessions_export", params);
+  }
+
+  sessionsImport(params: SessionsImportParams): Promise<SessionsImportResult> {
+    return this.call<SessionsImportResult>("sessions_import", params);
   }
 
   private handleFrame(raw: string): void {

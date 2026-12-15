@@ -1,3 +1,8 @@
+export interface TransportDiagnostics {
+  kind: "ws" | "webrtc-direct" | "webrtc-relay" | "webrtc";
+  label: string;
+}
+
 /**
  * Pluggable transport interface for Golemmus pkg/wire JSON-RPC frames.
  * Phase 2 implements WebSocketTransport; Phase 3 adds WebRTCTransport
@@ -8,4 +13,5 @@ export interface WireTransport {
   onFrame(handler: (frame: string) => void): void;
   onClose(handler: (reason?: string) => void): void;
   close(): void;
+  getDiagnostics?(): Promise<TransportDiagnostics>;
 }

@@ -102,4 +102,8 @@ export class WebSocketTransport implements WireTransport {
       handler("client close");
     }
   }
+
+  async getDiagnostics() {
+    return { kind: "ws" as const, label: "WebSocket" };
+  }
 }

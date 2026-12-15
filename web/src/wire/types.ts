@@ -373,3 +373,179 @@ export interface ModelDetails {
 export interface ModelInfoResult {
   details: ModelDetails;
 }
+
+// Phase 4 TUI feature parity DTOs (exact match to pkg/wire/wire.go).
+
+export interface SubagentSummary {
+  id: string;
+  parent_id?: string;
+  description?: string;
+  provider_name?: string;
+  model_label?: string;
+  state: string;
+  executor_id?: string;
+  elapsed_seconds: number;
+  background?: boolean;
+}
+
+export interface SubagentsStateResult {
+  subagents: SubagentSummary[];
+}
+
+export interface SubagentInspectResult {
+  subagent_id: string;
+  window: TranscriptWindow;
+  oldest_item_id?: string;
+  has_more: boolean;
+  total_items: number;
+}
+
+export interface BashJobState {
+  job_id: string;
+  call_id?: string;
+  command: string;
+  description?: string;
+  background: boolean;
+  state: string;
+  exit_code?: number;
+  error?: string;
+  started_at: string;
+  finished_at?: string;
+  truncated?: boolean;
+  chunks?: OutputChunk[];
+}
+
+export interface BashJobsStateResult {
+  jobs: BashJobState[];
+}
+
+export interface BashJobInspectResult {
+  job: BashJobState;
+}
+
+export interface RewindEntry {
+  id: string;
+  kind: string;
+  prompt?: string;
+  turn_id?: string;
+  item_id?: string;
+}
+
+export interface RewindTimelineResult {
+  entries: RewindEntry[];
+  position: number;
+  has_forward: boolean;
+}
+
+export interface RewindPreviewResult {
+  transcript: unknown;
+}
+
+export interface RewindExecuteResult {
+  prompt?: string;
+  is_head?: boolean;
+  window: TranscriptWindow;
+  total_items: number;
+  attach_seq: number;
+}
+
+export interface ExecutorSummary {
+  id: string;
+  label: string;
+  is_remote: boolean;
+  host?: string;
+  user?: string;
+  nickname?: string;
+  os?: string;
+  arch?: string;
+  work_dir?: string;
+  ready: boolean;
+}
+
+export interface ExecutorProfileInfo {
+  id: string;
+  label: string;
+  host: string;
+  user?: string;
+  key_file?: string;
+  nickname?: string;
+  last_work_dir?: string;
+}
+
+export interface SandboxProfileInfo {
+  id: string;
+  name: string;
+  label: string;
+  source_type: string;
+  image_ref?: string;
+  containerfile_path?: string;
+}
+
+export interface SandboxMountDTO {
+  path: string;
+  read_only?: boolean;
+}
+
+export interface SandboxSessionStateInfo {
+  profile_id: string;
+  work_dir: string;
+  mounts?: SandboxMountDTO[];
+}
+
+export interface ExecutorsListResult {
+  executors: ExecutorSummary[];
+  profiles: ExecutorProfileInfo[];
+  sandbox_profiles?: SandboxProfileInfo[];
+  session_sandbox?: SandboxSessionStateInfo;
+}
+
+export interface ExecutorSwitchResult {
+  state: ExecutorState;
+}
+
+export interface SandboxStartParams {
+  profile_id: string;
+  work_dir: string;
+  mounts?: SandboxMountDTO[];
+  session_id?: string;
+}
+
+export interface SandboxStartResult {
+  init_id: string;
+}
+
+export interface SessionsExportParams {
+  session_ids?: string[];
+  latest?: boolean;
+  directory?: string;
+  all?: boolean;
+  include_checkpoints?: boolean;
+  raw?: boolean;
+}
+
+export interface SessionsExportResult {
+  archive: string; // base64-encoded .tar.gz bytes from Go []byte
+  count: number;
+  warnings?: string[];
+}
+
+export interface SessionsImportParams {
+  archive: string; // base64-encoded .tar.gz/.tar bytes for Go []byte
+  directory?: string;
+  conflict_policy?: string;
+  dry_run?: boolean;
+}
+
+export interface ImportedSessionRecord {
+  original_id: string;
+  final_id: string;
+  directory: string;
+  title?: string;
+  preview: string;
+  outcome: string;
+}
+
+export interface SessionsImportResult {
+  sessions: ImportedSessionRecord[];
+  dry_run?: boolean;
+}

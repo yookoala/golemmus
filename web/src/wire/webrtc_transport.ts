@@ -1,4 +1,4 @@
-import type { WireTransport } from "./transport";
+import type { TransportDiagnostics, WireTransport } from "./transport";
 import { ChunkReassembler, DATA_CHANNEL_LABEL, encodeChunks } from "./chunk";
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
@@ -337,6 +337,47 @@ export class WebRTCTransport implements WireTransport {
 
   close(): void {
     this.teardown("client close");
+  }
+
+  async getDiagnostics(): Promise<TransportDiagnostics> {
+    try {
+      if (typeof this.pc.getStats !== "function") {
+        return { kind: "webrtc", label: "WebRTC P2P" };
+      }
+      const stats = await this.pc.getStats();
+      const candidates = new Map<string, { candidateType?: string }>();
+      let selectedPair: { localCandidateId?: string; remoteCandidateId?: string } | null = null;
+
+      stats.forEach((report: Record<string, unknown>) => {
+        const type = report.type as string | undefined;
+        if (type === "local-candidate" || type === "remote-candidate") {
+          candidates.set(String(report.id), {
+            candidateType: report.candidateType as string | undefined,
+          });
+        } else if (
+          type === "candidate-pair" &&
+          (report.state === "succeeded" || report.nominated === true)
+        ) {
+          selectedPair = {
+            localCandidateId: report.localCandidateId as string | undefined,
+            remoteCandidateId: report.remoteCandidateId as string | undefined,
+          };
+        }
+      });
+
+      if (selectedPair) {
+        const pair = selectedPair as { localCandidateId?: string; remoteCandidateId?: string };
+        const local = pair.localCandidateId ? candidates.get(pair.localCandidateId) : undefined;
+        const remote = pair.remoteCandidateId ? candidates.get(pair.remoteCandidateId) : undefined;
+        if (local?.candidateType === "relay" || remote?.candidateType === "relay") {
+          return { kind: "webrtc-relay", label: "WebRTC TURN Relay" };
+        }
+        return { kind: "webrtc-direct", label: "WebRTC Direct P2P" };
+      }
+      return { kind: "webrtc", label: "WebRTC P2P" };
+    } catch {
+      return { kind: "webrtc", label: "WebRTC P2P" };
+    }
   }
 
   private teardown(reason?: string): void {
