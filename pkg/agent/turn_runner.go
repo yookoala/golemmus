@@ -52,7 +52,7 @@ func newTurnRunner(spec *agentSpec, sess *session.Session, modelRegistry *modelR
 		gate:               gate,
 		monitor:            monitor,
 		tokenEstimator:     EstimateTokens,
-		maxToolGenerations: 25,
+		maxToolGenerations: 0,
 	}
 }
 
@@ -77,7 +77,7 @@ func (r *turnRunner) SetTokenEstimator(estimator func([]llms.MessageContent, []l
 }
 
 func (r *turnRunner) SetMaxToolGenerations(max int) {
-	if max > 0 {
+	if max >= 0 {
 		r.maxToolGenerations = max
 	}
 }
@@ -172,9 +172,13 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 	r.sess.AppendUserPrompt(req.Content)
 	r.flushPendingSystemNotices()
 	refreshTurns := 5
+	maxToolGenerations := r.maxToolGenerations
 	if appConfig := r.modelRegistry.AppConfig(); appConfig != nil {
 		if policy, err := appConfig.SessionPolicy(); err == nil {
 			refreshTurns = policy.Compaction.RefreshTurns
+			if maxToolGenerations == 0 {
+				maxToolGenerations = policy.MaxToolGenerations
+			}
 		}
 	}
 	logger := r.spec.Logger()
@@ -418,8 +422,8 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		}
 		if len(choice.ToolCalls) > 0 {
 			toolGenerations++
-			if toolGenerations > r.maxToolGenerations {
-				detail := fmt.Sprintf("tool generation limit exceeded (%d)", r.maxToolGenerations)
+			if maxToolGenerations > 0 && toolGenerations > maxToolGenerations {
+				detail := fmt.Sprintf("tool generation limit exceeded (%d)", maxToolGenerations)
 				r.events.Emit(&Event{Type: EventTypeError, Content: "[Turn failed: " + detail + "]", Phase: TurnPhaseFailed, Detail: detail, GenerationState: GenerationStateFailed, End: true})
 				finishRequest()
 				return failedTurn(detail, "infinite_loop", TurnPhaseFailed)

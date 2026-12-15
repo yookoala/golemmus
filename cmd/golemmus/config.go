@@ -369,6 +369,9 @@ Sessions and automatic context compaction: session
   retention (duration, optional)
       Expiration window for golemmus session prune; defaults to 30d. Supports d
       for days (for example 30d) or Go duration units (for example 720h).
+  max_tool_generations (int, optional)
+      Maximum tool-calling generations per turn; defaults to 0 (unlimited) and
+      must not be negative. Set a positive integer to cap tool rounds per turn.
   compaction.auto (bool, optional)
       Enable automatic context compaction; defaults to true.
   compaction.threshold (string or int, optional)

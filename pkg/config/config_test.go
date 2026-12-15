@@ -500,3 +500,32 @@ session:
 }
 
 func boolPointer(value bool) *bool { return &value }
+
+func TestSessionMaxToolGenerationsConfig(t *testing.T) {
+	// Default is 0 (unlimited).
+	defPolicy, err := (Config{}).SessionPolicy()
+	if err != nil {
+		t.Fatalf("default SessionPolicy: %v", err)
+	}
+	if defPolicy.MaxToolGenerations != 0 {
+		t.Fatalf("default MaxToolGenerations = %d, want 0 (unlimited)", defPolicy.MaxToolGenerations)
+	}
+
+	// Positive value is parsed and exposed in SessionPolicy.
+	cfg, err := LoadBytes([]byte("session:\n  max_tool_generations: 40\n"))
+	if err != nil {
+		t.Fatalf("LoadBytes valid max_tool_generations: %v", err)
+	}
+	policy, err := cfg.SessionPolicy()
+	if err != nil {
+		t.Fatalf("SessionPolicy: %v", err)
+	}
+	if policy.MaxToolGenerations != 40 {
+		t.Fatalf("MaxToolGenerations = %d, want 40", policy.MaxToolGenerations)
+	}
+
+	// Negative value is rejected.
+	if _, err := LoadBytes([]byte("session:\n  max_tool_generations: -1\n")); err == nil {
+		t.Fatal("LoadBytes accepted negative session.max_tool_generations")
+	}
+}

@@ -1059,3 +1059,70 @@ func TestTurnEmitsSendingEvaluatingAndToolCallNamePhases(t *testing.T) {
 		t.Fatalf("TurnPhaseStreamingToolCall details = %v, want tool name 'read' on all deltas", toolStreamDetails)
 	}
 }
+
+func TestRunTurnMaxToolGenerationsDefaultUnlimitedAndConfigurable(t *testing.T) {
+	t.Run("default unlimited allows more than 25 distinct tool generations", func(t *testing.T) {
+		stub := &recordingReadTool{}
+		var round atomic.Int32
+		outcome, _, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, request *http.Request) {
+			n := int(round.Add(1))
+			if n <= 30 {
+				writeTestCompletion(writer, map[string]any{
+					"tool_calls": []any{testCall(fmt.Sprintf("call-%d", n), "read", fmt.Sprintf(`{"filename":"file-%d"}`, n))},
+				}, "tool_calls")
+				return
+			}
+			writeTestCompletion(writer, map[string]any{"content": "done after 30 rounds"}, "stop")
+		}, stub, 0, nil)
+		if outcome.Status != "success" || outcome.Phase != TurnPhaseCompleted {
+			t.Fatalf("outcome = %+v, want success after 30 tool generations", outcome)
+		}
+		if got := int(round.Load()); got != 31 {
+			t.Fatalf("rounds = %d, want 31", got)
+		}
+	})
+
+	t.Run("configured session.max_tool_generations enforces cap", func(t *testing.T) {
+		stub := &recordingReadTool{}
+		var round atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			n := int(round.Add(1))
+			writeTestCompletion(writer, map[string]any{
+				"tool_calls": []any{testCall(fmt.Sprintf("call-%d", n), "read", fmt.Sprintf(`{"filename":"file-%d"}`, n))},
+			}, "tool_calls")
+		}))
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		a := NewAgent(WithContext(ctx), WithTools(tool.NewRegistry(stub)), WithAppConfig(&config.Config{
+			DefaultProvider: "test",
+			Providers: map[string]provider.ProviderConfig{
+				"test": {BaseURL: server.URL, APIKey: "dummy", Model: "test"},
+			},
+			Session: config.SessionConfig{MaxToolGenerations: 2},
+		}))
+		a.InitializeHistory()
+		eventStream, unsubscribe := a.Subscribe()
+		defer unsubscribe()
+		outcome := a.runner.RunTurnWithOutcome(&Request{Content: "Loop", TurnID: "cap-test"})
+		var events []*Event
+		for {
+			select {
+			case ev, ok := <-eventStream:
+				if !ok {
+					goto done
+				}
+				if ev.Kind == EventKindTurn {
+					events = append(events, ev)
+				}
+			default:
+				goto done
+			}
+		}
+	done:
+		assertInfiniteLoopOutcome(t, outcome, events)
+		if !strings.Contains(outcome.Error, "tool generation limit exceeded (2)") {
+			t.Fatalf("outcome.Error = %q, want tool generation limit exceeded (2)", outcome.Error)
+		}
+	})
+}

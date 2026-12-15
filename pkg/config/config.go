@@ -84,9 +84,10 @@ type DatabaseConfig struct {
 }
 
 type SessionConfig struct {
-	Retention  string           `yaml:"retention"`
-	Compaction CompactionConfig `yaml:"compaction"`
-	Rules      []SessionRule    `yaml:"rules"`
+	Retention          string           `yaml:"retention"`
+	MaxToolGenerations int              `yaml:"max_tool_generations,omitempty"`
+	Compaction         CompactionConfig `yaml:"compaction"`
+	Rules              []SessionRule    `yaml:"rules"`
 }
 
 type BackupPolicy struct {
@@ -95,8 +96,9 @@ type BackupPolicy struct {
 }
 
 type SessionPolicy struct {
-	Retention  time.Duration
-	Compaction CompactionPolicy
+	Retention          time.Duration
+	MaxToolGenerations int
+	Compaction         CompactionPolicy
 }
 
 type CompactionConfig struct {
@@ -182,11 +184,18 @@ func (cfg Config) SessionPolicy() (SessionPolicy, error) {
 	if retention <= 0 {
 		return SessionPolicy{}, fmt.Errorf("session.retention must be positive")
 	}
+	if cfg.Session.MaxToolGenerations < 0 {
+		return SessionPolicy{}, fmt.Errorf("session.max_tool_generations must not be negative")
+	}
 	compaction, err := cfg.CompactionPolicy()
 	if err != nil {
 		return SessionPolicy{}, err
 	}
-	return SessionPolicy{Retention: retention, Compaction: compaction}, nil
+	return SessionPolicy{
+		Retention:          retention,
+		MaxToolGenerations: cfg.Session.MaxToolGenerations,
+		Compaction:         compaction,
+	}, nil
 }
 
 func (cfg Config) CompactionPolicy() (CompactionPolicy, error) {
