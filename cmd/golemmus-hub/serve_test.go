@@ -42,6 +42,9 @@ func TestServeCommandFlagDefaults(t *testing.T) {
 			t.Errorf("missing expected flag --%s", name)
 		}
 	}
+	if webURLFlag := cmd.Flags().Lookup("web-url"); webURLFlag == nil || webURLFlag.DefValue != defaultPairingWebURL {
+		t.Fatalf("--web-url default = %v, want %q", webURLFlag, defaultPairingWebURL)
+	}
 }
 
 func TestHubServeRunsUnixSocketAndWebSocketConcurrently(t *testing.T) {

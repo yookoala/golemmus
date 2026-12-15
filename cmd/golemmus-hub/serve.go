@@ -13,6 +13,8 @@ import (
 	"github.com/yookoala/golemmus/pkg/web"
 )
 
+const defaultPairingWebURL = "https://golemmus.github.io/app/"
+
 func newServeCommand() *cobra.Command {
 	var (
 		opts         hub.DaemonOptions
@@ -90,7 +92,7 @@ func newServeCommand() *cobra.Command {
 
 					baseURL := strings.TrimSpace(webURL)
 					if baseURL == "" {
-						baseURL = "http://" + httpAddr + "/"
+						baseURL = defaultPairingWebURL
 					}
 					pairingURL := web.BuildPairingURL(baseURL, signalURL, host.HubID(), host.Fingerprint())
 					out := cmd.OutOrStdout()
@@ -144,7 +146,7 @@ func newServeCommand() *cobra.Command {
 	cmd.Flags().StringVar(&signalURL, "signal", "", "WebSocket signaling relay URL for --webrtc (e.g. wss://signal.example.com/ws)")
 	cmd.Flags().BoolVar(&webrtcManual, "webrtc-manual", false, "Enable air-gapped copy-paste SDP offer/answer mode on stdin/stdout")
 	cmd.Flags().StringVar(&hubIDFlag, "hub-id", "", "Override the persisted WebRTC hub ID")
-	cmd.Flags().StringVar(&webURL, "web-url", "", "Base Web UI URL for the printed #signal=...&hub=...&fp=... pairing link")
+	cmd.Flags().StringVar(&webURL, "web-url", defaultPairingWebURL, "Base Web UI URL for the printed #signal=...&hub=...&fp=... pairing link")
 	cmd.Flags().StringVar(&opts.ProxyURL, "proxy-url", "", "Fetch the daemon's provider configuration from this proxy URL at startup")
 	cmd.Flags().StringVar(&opts.ProxyAPIKey, "proxy-api-key", "", "Bearer key for the --proxy-url provider proxy")
 	return cmd
