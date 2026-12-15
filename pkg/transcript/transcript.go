@@ -245,7 +245,8 @@ func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text, model, p
 		return err
 	}
 	return t.mutate(func() error {
-		t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider})
+		started := time.Now().Round(0)
+		t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider, StartedAt: &started})
 		return nil
 	})
 }

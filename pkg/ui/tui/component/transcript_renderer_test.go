@@ -13,6 +13,29 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
+func TestFormatPromptTimeLabel(t *testing.T) {
+	// Use a fixed wall-clock moment so the test is timezone-independent.
+	now := time.Date(2026, 12, 15, 14, 30, 0, 0, time.Local)
+	for _, tc := range []struct {
+		name string
+		days int
+		want string
+	}{
+		{name: "today", days: 0, want: "14:30"},
+		{name: "yesterday", days: 1, want: "Yesterday, 14:30"},
+		{name: "two days ago", days: 2, want: "2 days ago, 14:30"},
+		{name: "ten days ago", days: 10, want: "10 days ago, 14:30"},
+		{name: "eleven days ago", days: 11, want: "2026-12-04, 14:30"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := now.AddDate(0, 0, -tc.days)
+			if got := formatPromptTimeLabel(at, now); got != tc.want {
+				t.Fatalf("formatPromptTimeLabel(-%d) = %q, want %q", tc.days, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 	setTranscriptTestColorProfile(t, termenv.TrueColor)
 	model := transcript.New()
@@ -25,11 +48,11 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(rendered.Content, "\n")
-	if len(lines) != 7 || lines[0] != "" {
-		t.Fatalf("user block rows = %q, want top margin then blank/text/wrapped/blank/footer/blank", lines)
+	if len(lines) != 6 || lines[0] != "" {
+		t.Fatalf("user block rows = %q, want top margin then title/blank/text/wrapped/blank", lines)
 	}
 	block := lines[1:]
-	if len(block) != 6 || !isBlankUserBlockRow(block[0]) || !isBlankUserBlockRow(block[len(block)-3]) || !isBlankUserBlockRow(block[len(block)-1]) {
+	if len(block) != 5 || !isBlankUserBlockRow(block[1]) || !isBlankUserBlockRow(block[4]) {
 		t.Fatalf("user block lacks full-width blank padding rows: %q", block)
 	}
 	if strings.Contains(ansi.Strip(strings.Join(block, "\n")), "▀") {
@@ -38,8 +61,9 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 	if !strings.Contains(strings.Join(block, "\n"), "a prompt") || !strings.Contains(strings.Join(block, "\n"), "wraps") || !strings.Contains(strings.Join(block, "\n"), "across rows") {
 		t.Fatalf("wrapped prompt content lost: %q", block)
 	}
-	if got := ansi.Strip(block[len(block)-2]); !strings.Contains(got, inputFooterText("qwen3-coder", "llama-remote", 19)) {
-		t.Fatalf("footer = %q", got)
+	title := ansi.Strip(block[0])
+	if !strings.HasPrefix(title, "▎Prompt") || !strings.Contains(title, "(qwen3-code") || !strings.Contains(title, "…") {
+		t.Fatalf("title row = %q, want truncated 'Prompt (qwen3-code…' title", title)
 	}
 	for index, line := range block {
 		if width := ansi.StringWidth(line); width != 24 {
@@ -57,7 +81,10 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 		}
 	}
 	if !strings.Contains(strings.Join(block, "\n"), "38;2;226;232;240") {
-		t.Fatalf("user text/footer lacks input foreground: %q", block)
+		t.Fatalf("user text/title lacks input foreground: %q", block)
+	}
+	if !strings.Contains(strings.Join(block, "\n"), "38;2;107;113;128") {
+		t.Fatalf("title spec lacks grey #6B7280: %q", block)
 	}
 	span := rendered.ItemRows["prompt"]
 	if span.Start != 1 || span.End != len(lines) {
@@ -98,8 +125,11 @@ func TestRenderTranscriptUserMessageBlockFallbackAndNarrowASCII(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ansi.Strip(fallback.Content), "- · -") {
-		t.Fatalf("empty model/provider footer missing: %q", ansi.Strip(fallback.Content))
+	if !strings.Contains(ansi.Strip(fallback.Content), "▎Prompt") {
+		t.Fatalf("prompt title missing: %q", ansi.Strip(fallback.Content))
+	}
+	if strings.Contains(ansi.Strip(fallback.Content), "(- · -)") {
+		t.Fatalf("empty model/provider should not render a parenthesised spec: %q", ansi.Strip(fallback.Content))
 	}
 }
 
@@ -185,7 +215,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	if !strings.HasPrefix(visible, "\n▎") || !strings.Contains(visible, "\n▎  question") || !strings.Contains(visible, "\n▎  - · -") {
+	if !strings.HasPrefix(visible, "\n▎Prompt") || !strings.Contains(visible, "\n▎question") {
 		t.Fatalf("user input-box block missing: %q", visible)
 	}
 	for _, expected := range []string{"▎ ○ Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "  answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
@@ -544,10 +574,10 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 6}); got != want {
+	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 5}); got != want {
 		t.Fatalf("prompt row span = %+v, want %+v", got, want)
 	}
-	if got, want := rendered.ItemRows["answer"], (RowSpan{Start: 7, End: 9}); got != want {
+	if got, want := rendered.ItemRows["answer"], (RowSpan{Start: 6, End: 8}); got != want {
 		t.Fatalf("answer row span = %+v, want %+v", got, want)
 	}
 	lines := strings.Split(rendered.Content, "\n")
@@ -556,7 +586,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	want := "\n▎       \n▎  abc  \n▎       \n▎  " + inputFooterText("", "", 3) + "  \n▎       \n\n  123456\n  789"
+	want := "\n▎Prompt \n▎       \n▎abc    \n▎       \n\n  123456\n  789"
 	if got := ansi.Strip(rendered.Content); got != want {
 		t.Fatalf("wrapped output = %q", got)
 	}
@@ -580,7 +610,7 @@ func TestRenderTranscriptWrapsWideUnicodeAndMultilineText(t *testing.T) {
 	if got := strings.Join(strings.Fields(strings.ReplaceAll(ansi.Strip(rendered.Content), "▎", "")), ""); !strings.Contains(got, "界界界xy") {
 		t.Fatalf("wide/multiline content = %q", got)
 	}
-	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 9}); got != want {
+	if got, want := rendered.ItemRows["prompt"], (RowSpan{Start: 1, End: 8}); got != want {
 		t.Fatalf("multiline prompt span = %+v, want %+v", got, want)
 	}
 }
@@ -723,7 +753,7 @@ func TestRenderTranscriptDecoratesWrappedUserRowsAndKeepsSelection(t *testing.T)
 	}
 	lines := strings.Split(rendered.Content, "\n")
 	span := rendered.ItemRows["prompt"]
-	if got, want := span, (RowSpan{Start: 1, End: 9}); got != want {
+	if got, want := span, (RowSpan{Start: 1, End: 6}); got != want {
 		t.Fatalf("wrapped prompt span = %+v, want %+v", got, want)
 	}
 	block := lines[span.Start:span.End]
@@ -1894,7 +1924,7 @@ func TestCollapsedAssistantSaySubagentSetupTableAndSpawnSubagentWidget(t *testin
 			{
 				ID: "say-1", TurnID: "turn-1", GenerationID: "gen-1",
 				Kind: transcript.KindAssistantText, State: transcript.StateSucceeded,
-				Text: "Here is the detailed analysis of all modules across the codebase with extra words",
+				Text:      "Here is the detailed analysis of all modules across the codebase with extra words",
 				StartedAt: &t0, FinishedAt: &t1,
 			},
 			{

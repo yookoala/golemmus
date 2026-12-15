@@ -113,6 +113,7 @@ type transcriptRenderCacheKey struct {
 	expanded            bool
 	collapsed           bool
 	streamingSpinner    bool
+	userStartedAtSec    int64
 	inlineBashKey       string
 	inlineTableKey      string
 	subagentInfoKey     string
@@ -709,21 +710,14 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 
 				if item.Kind == transcript.KindUserMessage {
 					if collapsed {
-						firstLine := firstNonEmptyLine(text)
-						if highlighted {
-							firstLine = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(widgetColorRewindTarget)).Render("▶ REWIND TARGET") + " " + firstLine
-						}
-						lines = []string{truncateSingleLine(firstLine, wrapWidth)}
+						lines = []string{renderCollapsedPromptRow(item, highlighted, wrapWidth, now)}
 						isExpanded = false
-					} else if opts.frozen {
-						// Wrap-safe frozen rendering: natural text with left ▎ gutter,
-						// no full-width padded surface background.
-						wrapped := sealANSILines(ansi.Wrap(text, wrapWidth, " "))
-						lines = strings.Split(wrapped, "\n")
-						isExpanded = true
 					} else {
+						// Unified with Focus Mode and frozen scrollback: the prompt
+						// renders as a titled, full-width grey surface widget in every
+						// view.
 						var accentW int
-						lines, accentW = renderUserMessageBodyRows(item, width, highlighted)
+						lines, accentW = renderUserMessageBodyRows(item, width, highlighted, now)
 						isUserSurface = true
 						userAccentWidth = accentW
 						isExpanded = true
@@ -1608,6 +1602,9 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, capturedTableI
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
 		key.provider = item.Provider
+		if item.StartedAt != nil {
+			key.userStartedAtSec = item.StartedAt.Unix()
+		}
 	}
 	if streamingSpinner {
 		key.runner = runner
@@ -1638,50 +1635,159 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, capturedTableI
 	return key
 }
 
-func renderUserMessageBodyRows(item transcript.Item, width int, highlighted bool) ([]string, int) {
-	contentWidth, accentWidth, padding := inputHorizontalLayout(width)
+const promptTimeColor = "#4B5563"
+
+// formatPromptTimeLabel renders a relative timestamp for the prompt widget:
+// "HH:MM" for today, "Yesterday, HH:MM" for yesterday, "N days ago, HH:MM"
+// within ten days, and "YYYY-MM-DD, HH:MM" for older dates. All arithmetic is
+// on local-time calendar days.
+func formatPromptTimeLabel(at time.Time, now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	atDay := localDayKey(at)
+	nowDay := localDayKey(now)
+	switch {
+	case atDay.Equal(nowDay):
+		return at.Local().Format("15:04")
+	case atDay.AddDate(0, 0, 1).Equal(nowDay):
+		return "Yesterday, " + at.Local().Format("15:04")
+	case nowDay.Sub(atDay) > 24*time.Hour && nowDay.Sub(atDay) <= 10*24*time.Hour:
+		return fmt.Sprintf("%d days ago, ", int(nowDay.Sub(atDay)/(24*time.Hour))) + at.Local().Format("15:04")
+	default:
+		return at.Local().Format("2006-01-02, 15:04")
+	}
+}
+
+func localDayKey(at time.Time) time.Time {
+	local := at.Local()
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
+}
+
+// promptTimeSegment returns the dark-grey, right-aligned timestamp segment
+// padded with dark-grey spaces up to width, or empty when no timestamp exists.
+func promptTimeSegment(item transcript.Item, width int, now time.Time) string {
+	if item.StartedAt == nil || width <= 0 {
+		return ""
+	}
+	label := formatPromptTimeLabel(*item.StartedAt, now)
+	dateWidth := ansi.StringWidth(label)
+	if dateWidth > width {
+		return ""
+	}
+	style := lipgloss.NewStyle().Foreground(lipgloss.Color(promptTimeColor))
+	return style.Render(strings.Repeat(" ", width-dateWidth) + label)
+}
+
+// promptTitleSegment builds the left-hand part of the prompt title:
+// "Prompt" plus a grey parenthesised model spec. The segment is styled but
+// not truncated; callers truncate against the available width.
+func promptTitleSegment(item transcript.Item) string {
+	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(inputForeground)).Render("Prompt")
+	var spec []string
+	if item.Model != "" {
+		spec = append(spec, item.Model)
+	}
+	if item.Provider != "" {
+		spec = append(spec, item.Provider)
+	}
+	if len(spec) == 0 {
+		return title
+	}
+	return title + lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render(" ("+strings.Join(spec, " · ")+")")
+}
+
+// renderPromptTitleRow renders "Prompt (model · provider)        date" with
+// the timestamp right-aligned to width; the title wins when space is tight.
+func renderPromptTitleRow(item transcript.Item, width int, now time.Time) string {
+	left := promptTitleSegment(item)
+	leftWidth := ansi.StringWidth(left)
+	if item.StartedAt == nil {
+		return truncateSingleLine(left, width)
+	}
+	label := formatPromptTimeLabel(*item.StartedAt, now)
+	dateWidth := ansi.StringWidth(label)
+	if leftWidth+1+dateWidth <= width {
+		dateStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(promptTimeColor))
+		return left + " " + dateStyle.Render(strings.Repeat(" ", width-leftWidth-1-dateWidth)+label)
+	}
+	return truncateSingleLine(left, width)
+}
+
+// renderCollapsedPromptRow renders the compact one-liner for a collapsed
+// prompt: "Prompt: <grey preview…>  <dark grey date>" where the preview is
+// whitespace-collapsed and truncated with an ellipsis.
+func renderCollapsedPromptRow(item transcript.Item, highlighted bool, width int, now time.Time) string {
+	prefix := ""
+	prefixWidth := 0
+	if highlighted {
+		prefix = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(widgetColorRewindTarget)).Render("▶ REWIND TARGET") + " "
+		prefixWidth = ansi.StringWidth(prefix)
+	}
+	preview := strings.Join(strings.Fields(safeTranscriptText(item.Text)), " ")
+	label := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render("Prompt: ")
+	labelWidth := ansi.StringWidth(label)
+	avail := max(0, width-prefixWidth)
+	dateLabel := ""
+	dateWidth := 0
+	if item.StartedAt != nil {
+		dateLabel = formatPromptTimeLabel(*item.StartedAt, now)
+		dateWidth = ansi.StringWidth(dateLabel)
+	}
+	previewAvail := avail - labelWidth
+	if dateLabel != "" {
+		if avail < labelWidth+dateWidth+1 {
+			dateLabel = ""
+			dateWidth = 0
+		} else {
+			previewAvail = avail - labelWidth - 1 - dateWidth
+		}
+	}
+	previewAvail = max(0, previewAvail)
+	previewText := preview
+	if previewAvail < ansi.StringWidth(preview) {
+		previewText = ansi.Truncate(preview, previewAvail, "…")
+	}
+	body := label + lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render(previewText)
+	if dateLabel != "" {
+		gap := avail - labelWidth - ansi.StringWidth(previewText) - dateWidth
+		dateStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(promptTimeColor))
+		body += strings.Repeat(" ", max(0, gap)) + dateStyle.Render(dateLabel)
+	}
+	return truncateSingleLine(prefix+body, width)
+}
+
+func renderUserMessageBodyRows(item transcript.Item, width int, highlighted bool, now time.Time) ([]string, int) {
+	// The prompt widget intentionally forgoes the input box's horizontal
+	// padding: rows are edge(1) + content(width-1) wide.
+	contentWidth := max(1, width-1)
+	accentWidth := 0
+	if width >= 2 {
+		accentWidth = 1
+	}
 	text := sealANSILines(ansi.Wrap(safeTranscriptText(item.Text), contentWidth, " "))
 	textRows := strings.Split(text, "\n")
-	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(inputFooterText(item.Model, item.Provider, contentWidth))
-	rows := make([]string, 0, len(textRows)+5)
+	rows := make([]string, 0, len(textRows)+4)
 	if highlighted {
 		banner := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(widgetColorRewindTarget)).Render("▶ REWIND TARGET")
-		rows = append(rows, banner)
-	} else {
-		rows = append(rows, "")
+		rows = append(rows, banner, "")
 	}
+	rows = append(rows, renderPromptTitleRow(item, contentWidth, now), "")
 	rows = append(rows, textRows...)
-	rows = append(rows, "", footer, "")
+	rows = append(rows, "")
 	for index := range rows {
-		rows[index] = userMessageSurfaceBody(padding, contentWidth, rows[index])
+		rows[index] = userMessageSurfaceBody(contentWidth, rows[index])
 	}
 	return rows, accentWidth
 }
 
-func userMessageSurfaceBody(padding, contentWidth int, content string) string {
+func userMessageSurfaceBody(contentWidth int, content string) string {
 	content = ansi.Truncate(content, contentWidth, "")
 	remaining := max(0, contentWidth-ansi.StringWidth(content))
 	var row strings.Builder
-	if padding > 0 {
-		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
-	}
 	styledContent := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(content)
 	row.WriteString(inputSurface(styledContent + strings.Repeat(" ", remaining)))
-	if padding > 0 {
-		row.WriteString(inputSurface(strings.Repeat(" ", padding)))
-	}
 	return row.String()
-}
-
-func renderUserMessageBlock(item transcript.Item, width int, highlighted bool) string {
-	rows, accentWidth := renderUserMessageBodyRows(item, width, highlighted)
-	accentColor := widgetColorPrompt
-	dimColor := widgetColorPromptDim
-	if highlighted {
-		accentColor = widgetColorRewindTarget
-		dimColor = widgetColorRewindTargetDim
-	}
-	return applyUserMessageGutter(rows, accentWidth, accentColor, dimColor, -1)
 }
 
 func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner string) (string, bool) {
