@@ -795,6 +795,89 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 	return runtime, true, false, nil
 }
 
+// takeoverSession claims the controller role on one conversation session for c,
+// demoting any previous controller on that live runtime to roleViewer instead
+// of returning session_busy. The previous controller's event subscription and
+// any in-flight turn on the runtime remain completely uninterrupted.
+func (s *supervisor) takeoverSession(sessionID string, params wire.AttachParams, c *conn) (*Runtime, *conn, bool, error) {
+	if s.isClosed() {
+		return nil, nil, false, errors.New("hub supervisor is closed")
+	}
+	s.mu.Lock()
+	runtime := s.runtimes[sessionID]
+	if runtime != nil {
+		if runtime.isClosing() || runtime.isClosed() {
+			s.mu.Unlock()
+			return nil, nil, false, fmt.Errorf("sessions_takeover: session %s is closing", sessionID)
+		}
+		prev := runtime.controller
+		if prev == c {
+			prev = nil
+		}
+		if prev != nil {
+			prev.runtimeMu.Lock()
+			if prev.runtime == runtime && prev.role == roleController {
+				prev.role = roleViewer
+			} else {
+				prev = nil
+			}
+			prev.runtimeMu.Unlock()
+		}
+		runtime.controller = c
+		s.cancelCooldownLocked(runtime)
+		cold := runtime.isRestoring()
+		runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
+		s.mu.Unlock()
+		return runtime, prev, cold, nil
+	}
+	s.mu.Unlock()
+
+	database := s.database()
+	if database == nil {
+		return nil, nil, false, errors.New("hub session runtime requires a hub database")
+	}
+	row, rowErr := database.GetConversationSession(sessionID, "")
+	if rowErr != nil {
+		return nil, nil, false, fmt.Errorf("resolve session %s: %w", sessionID, rowErr)
+	}
+	if err := s.ensureCapacity(); err != nil {
+		return nil, nil, false, err
+	}
+	runtime, err := s.newRuntime(row, params)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	s.mu.Lock()
+	if s.closed || runtime.isClosing() {
+		s.mu.Unlock()
+		s.closeRuntimeNow(runtime)
+		return nil, nil, false, errors.New("hub supervisor is closed")
+	}
+	if registered := s.runtimes[sessionID]; registered != nil && registered != runtime {
+		s.mu.Unlock()
+		s.closeRuntimeNow(runtime)
+		return s.takeoverSession(sessionID, params, c)
+	}
+	prev := runtime.controller
+	if prev == c {
+		prev = nil
+	}
+	if prev != nil {
+		prev.runtimeMu.Lock()
+		if prev.runtime == runtime && prev.role == roleController {
+			prev.role = roleViewer
+		} else {
+			prev = nil
+		}
+		prev.runtimeMu.Unlock()
+	}
+	runtime.controller = c
+	runtime.setRestoring(true)
+	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
+	s.mu.Unlock()
+	return runtime, prev, true, nil
+}
+
 // viewSession resolves one sessions_view call: any registered runtime that is
 // not closing or closed can be watched, including a restoring or idle-cooldown
 // one — a viewer joining cancels any pending cooldown timer.
@@ -1118,6 +1201,37 @@ func (s *supervisor) notifySessionState(runtime *Runtime, sessionID, role, state
 	for c := range s.hub.conns {
 		if c.attachesTo(runtime) {
 			c.notify(wire.NotifySessionState, attachedParams)
+		} else {
+			c.notify(wire.NotifySessionState, broadcastParams)
+		}
+	}
+}
+
+// notifyRuntimeRoles emits one session_state notification per connection: each
+// connection attached to runtime receives its own actual role ("controller" or
+// "viewer"), while other hub connections receive a role-less state update.
+func (s *supervisor) notifyRuntimeRoles(runtime *Runtime, sessionID, state string) {
+	if s.hub == nil || runtime == nil {
+		return
+	}
+	if sessionID == "" {
+		sessionID = runtime.SessionID()
+	}
+	if sessionID == "" {
+		return
+	}
+	unread := runtime.isUnread()
+	broadcastParams := wire.SessionStateParams{SessionID: sessionID, State: state, Unread: unread}
+	s.hub.connMu.Lock()
+	defer s.hub.connMu.Unlock()
+	for c := range s.hub.conns {
+		if c.attachesTo(runtime) {
+			c.notify(wire.NotifySessionState, wire.SessionStateParams{
+				SessionID: sessionID,
+				Role:      string(c.currentRole()),
+				State:     state,
+				Unread:    unread,
+			})
 		} else {
 			c.notify(wire.NotifySessionState, broadcastParams)
 		}

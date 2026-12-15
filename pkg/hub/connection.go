@@ -3,7 +3,6 @@ package hub
 import (
 	"encoding/json"
 	"io"
-	"net"
 	"sync"
 	"time"
 
@@ -209,6 +208,10 @@ func (c *conn) writeFrame(frame outboundFrame) bool {
 	return true
 }
 
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
 // write encodes and writes one frame, setting the peer's write deadline when
 // the stream supports one. The returned false is the caller's signal that the
 // stream is no longer usable.
@@ -218,7 +221,7 @@ func (c *conn) write(frame outboundFrame, timeout time.Duration) bool {
 		return true
 	}
 	if timeout > 0 {
-		if peer, ok := c.rw.(net.Conn); ok {
+		if peer, ok := c.rw.(writeDeadliner); ok {
 			_ = peer.SetWriteDeadline(time.Now().Add(timeout))
 		}
 	}

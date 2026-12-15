@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -44,10 +45,11 @@ const authFailure = "authentication failed"
 // accounting, an idle close mirroring the executor daemon, and the shutdown
 // RPC's graceful exit path.
 type Daemon struct {
-	hub          *Hub
-	token        string
-	idleTimeout  time.Duration
-	exitWhenIdle bool
+	hub                  *Hub
+	token                string
+	idleTimeout          time.Duration
+	exitWhenIdle         bool
+	authHandshakeTimeout time.Duration
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -118,8 +120,20 @@ func (d *Daemon) ServeListener(ctx context.Context, ln net.Listener) error {
 				return err
 			}
 		}
-		go d.serveConn(conn)
+		go d.ServeStream(conn)
 	}
+}
+
+// Done returns a channel that is closed when the daemon shuts down.
+func (d *Daemon) Done() <-chan struct{} {
+	return d.done
+}
+
+func (d *Daemon) handshakeTimeout() time.Duration {
+	if d.authHandshakeTimeout > 0 {
+		return d.authHandshakeTimeout
+	}
+	return AuthHandshakeTimeout
 }
 
 // Close stops the idle watcher, closes the listener, and gracefully closes
@@ -141,39 +155,52 @@ func (d *Daemon) Close() {
 	})
 }
 
-// serveConn runs the auth handshake and then hands the (already partially
-// read) stream to the hub's request loop.
-func (d *Daemon) serveConn(conn net.Conn) {
-	activity := &activityConn{Conn: conn, daemon: d}
-	activity.reader = bufio.NewReader(activity)
-	if !d.authenticate(activity) {
-		_ = activity.Close()
+// ServeStream runs the auth handshake and then hands the (already partially
+// read) stream to the hub's request loop. It accepts any framed
+// io.ReadWriteCloser (net.Conn, WebSocket adapter, WebRTC DataChannel, io.Pipe).
+func (d *Daemon) ServeStream(rw io.ReadWriteCloser) {
+	stream := &activityStream{ReadWriteCloser: rw, daemon: d}
+	stream.reader = bufio.NewReader(stream)
+	if !d.authenticate(stream) {
+		_ = stream.Close()
 		return
 	}
 	d.mu.Lock()
 	d.clients++
 	d.hadClient = true
 	d.mu.Unlock()
-	d.hub.serveReader(activity, activity.reader)
+	d.hub.serveReader(stream, stream.reader)
 	d.mu.Lock()
 	d.clients--
 	d.lastActive = time.Now()
 	d.mu.Unlock()
 }
 
+type readDeadliner interface {
+	SetReadDeadline(time.Time) error
+}
+
 // authenticate consumes the first frame under the handshake deadline: it must
 // decode to an auth request whose token constant-time-matches the daemon's.
 // Every failure writes exactly one opaque error frame (when a frame was
-// readable at all) and leaves the caller to close the socket.
-func (d *Daemon) authenticate(conn *activityConn) bool {
-	_ = conn.SetReadDeadline(time.Now().Add(AuthHandshakeTimeout))
-	line, err := conn.reader.ReadBytes('\n')
+// readable at all) and leaves the caller to close the stream.
+func (d *Daemon) authenticate(stream *activityStream) bool {
+	timeout := d.handshakeTimeout()
+	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
+		_ = dl.SetReadDeadline(time.Now().Add(timeout))
+	} else {
+		timer := time.AfterFunc(timeout, func() {
+			_ = stream.Close()
+		})
+		defer timer.Stop()
+	}
+	line, err := stream.reader.ReadBytes('\n')
 	if err != nil {
 		return false
 	}
 	var request wire.Request
 	if decodeErr := json.Unmarshal(line, &request); decodeErr != nil {
-		d.writeFrame(conn, wire.Response{Error: authFailure})
+		d.writeFrame(stream, wire.Response{Error: authFailure})
 		return false
 	}
 	var params wire.AuthParams
@@ -181,24 +208,28 @@ func (d *Daemon) authenticate(conn *activityConn) bool {
 		json.Unmarshal(request.Params, &params) == nil &&
 		subtle.ConstantTimeCompare([]byte(params.Token), []byte(d.token)) == 1
 	if !tokenOK {
-		d.writeFrame(conn, wire.Response{ID: request.ID, Error: authFailure})
+		d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
 		return false
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
+		_ = dl.SetReadDeadline(time.Time{})
+	}
 	d.mu.Lock()
 	d.lastActive = time.Now()
 	d.mu.Unlock()
-	result, _ := json.Marshal(wire.AuthResult{OK: true})
-	return d.writeFrame(conn, wire.Response{ID: request.ID, Result: result})
+	result, _ := json.Marshal(wire.AuthResult{OK: true, ProtocolVersion: wire.ProtocolVersion})
+	return d.writeFrame(stream, wire.Response{ID: request.ID, Result: result})
 }
 
-func (d *Daemon) writeFrame(conn net.Conn, response wire.Response) bool {
+func (d *Daemon) writeFrame(rw io.ReadWriteCloser, response wire.Response) bool {
 	encoded, err := json.Marshal(response)
 	if err != nil {
 		return false
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, err = conn.Write(append(encoded, '\n'))
+	if dl, ok := rw.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	}
+	_, err = rw.Write(append(encoded, '\n'))
 	return err == nil
 }
 
@@ -250,24 +281,31 @@ func (d *Daemon) watchIdle() {
 	}
 }
 
-// activityConn keeps the daemon's idle bookkeeping honest: the hub's read
+// activityStream keeps the daemon's idle bookkeeping honest: the hub's read
 // loop consumes through this wrapper, so any frame arriving counts as
 // activity and extends the idle window. The buffered reader travels with the
 // wrapper so the auth handshake's over-read stays in the stream.
-type activityConn struct {
-	net.Conn
+type activityStream struct {
+	io.ReadWriteCloser
 	daemon *Daemon
 	reader *bufio.Reader
 }
 
-func (c *activityConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
+func (c *activityStream) Read(p []byte) (int, error) {
+	n, err := c.ReadWriteCloser.Read(p)
 	if n > 0 {
 		c.daemon.mu.Lock()
 		c.daemon.lastActive = time.Now()
 		c.daemon.mu.Unlock()
 	}
 	return n, err
+}
+
+func (c *activityStream) SetWriteDeadline(t time.Time) error {
+	if dl, ok := c.ReadWriteCloser.(writeDeadliner); ok {
+		return dl.SetWriteDeadline(t)
+	}
+	return nil
 }
 
 // HubDir is the hub's runtime directory under the golemmus data dir; the
@@ -351,6 +389,10 @@ type DaemonOptions struct {
 	// fake runner so the executor flow needs no sshd.
 	ExecutorRunner ssh.Runner
 	Logger         *slog.Logger
+	// OnServe, when non-nil, runs concurrently alongside ServeListener once
+	// the daemon is ready (used by `golemmus-hub serve` to run the HTTP/WS
+	// server on the same Daemon). If either side exits, the other is cancelled.
+	OnServe func(ctx context.Context, d *Daemon) error
 }
 
 // ServeDaemon wires the full daemon: persistence-bound runtime, agent from
@@ -444,9 +486,30 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 	logger.Info("hub daemon listening",
 		"socket", transportLabel(opts, ln), "work_dir", workDir,
 		"idle_timeout", opts.IdleTimeout.String())
-	serveErr := d.ServeListener(ctx, ln)
+	if opts.OnServe == nil {
+		serveErr := d.ServeListener(ctx, ln)
+		d.Close()
+		return serveErr
+	}
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- d.ServeListener(serveCtx, ln)
+	}()
+	go func() {
+		errCh <- opts.OnServe(serveCtx, d)
+	}()
+
+	firstErr := <-errCh
+	serveCancel()
 	d.Close()
-	return serveErr
+	secondErr := <-errCh
+	if firstErr != nil {
+		return firstErr
+	}
+	return secondErr
 }
 
 // listenDaemonTransport opens the unix socket (creating the 0700 directory,

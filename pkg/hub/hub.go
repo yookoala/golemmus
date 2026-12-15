@@ -328,7 +328,7 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 	var result any
 	switch request.Method {
 	case wire.MethodPing:
-		result = map[string]string{"status": "pong"}
+		result = map[string]any{"status": "pong", "protocol_version": wire.ProtocolVersion}
 	case wire.MethodSend:
 		result, response.Error = h.handleSend(c, request)
 	case wire.MethodTerminate:
@@ -374,6 +374,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsCreate(c, request)
 	case wire.MethodSessionsAttach:
 		result, response.Error = h.handleSessionsAttach(c, request)
+	case wire.MethodSessionsTakeover:
+		result, response.Error = h.handleSessionsTakeover(c, request)
 	case wire.MethodSessionsView:
 		result, response.Error = h.handleSessionsView(c, request)
 	case wire.MethodSessionsDetach:
@@ -745,17 +747,65 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 		}, ""
 	}
 
+	return h.prepareColdAttach(c, runtime, params.SessionID, "sessions_attach")
+}
+
+// handleSessionsTakeover claims the controller role on one conversation session,
+// cleanly demoting any previous controller to viewer (and notifying both
+// connections via session_state) without interrupting an in-flight turn or
+// dropping the previous controller's event subscription.
+func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string) {
+	var params wire.SessionsTakeoverParams
+	if err := json.Unmarshal(request.Params, &params); err != nil {
+		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+	}
+	if params.SessionID == "" {
+		return nil, "sessions_takeover requires a session id"
+	}
+
+	runtime, _, cold, err := h.sup.takeoverSession(params.SessionID, params.AttachParams, c)
+	if err != nil {
+		return nil, err.Error()
+	}
+
+	c.runtimeMu.Lock()
+	oldRuntime, oldRole := c.runtime, c.role
+	c.runtime, c.role = runtime, roleController
+	c.runtimeMu.Unlock()
+	if oldRuntime != nil && oldRuntime != runtime {
+		if oldRole == roleController {
+			h.sup.releaseClaim(oldRuntime, c)
+		} else {
+			h.sup.reconcileRuntime(oldRuntime)
+		}
+	}
+	h.sup.clearUnread(runtime, params.SessionID)
+	h.sup.notifyRuntimeRoles(runtime, params.SessionID, h.sup.publicState(runtime))
+
+	if !cold {
+		return wire.SessionsAttachResult{
+			SessionID: params.SessionID,
+			Role:      RoleWireController,
+			AttachSeq: runtime.Journal.lastSeq(),
+			OldestSeq: runtime.Journal.oldest(),
+			Session:   runtime.sessionSummary(params.SessionID),
+		}, ""
+	}
+	return h.prepareColdAttach(c, runtime, params.SessionID, "sessions_takeover")
+}
+
+func (h *Hub) prepareColdAttach(c *conn, runtime *Runtime, sessionID, method string) (any, string) {
 	// Cold attach: the just-built runtime's own directory-matched sessions
 	// manager runs the restore lease, reusing the unchanged prepare/commit
 	// handoff protocol.
-	handoff, prepareErr := runtime.Agent.PrepareSessionRestore(params.SessionID)
+	handoff, prepareErr := runtime.Agent.PrepareSessionRestore(sessionID)
 	if prepareErr != nil {
 		h.sup.clearClaim(runtime, c)
 		c.runtimeMu.Lock()
 		c.runtime, c.role = nil, roleNone
 		c.runtimeMu.Unlock()
 		h.sup.closeRuntimeNow(runtime)
-		return nil, fmt.Sprintf("sessions_attach: %v", prepareErr)
+		return nil, fmt.Sprintf("%s: %v", method, prepareErr)
 	}
 	attachID := uuid.NewString()
 	runtime.registerRestore(attachID, handoff)
@@ -769,11 +819,11 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 		c.runtime, c.role = nil, roleNone
 		c.runtimeMu.Unlock()
 		h.sup.closeRuntimeNow(runtime)
-		return nil, fmt.Sprintf("sessions_attach: baseline window: %v", windowErr)
+		return nil, fmt.Sprintf("%s: baseline window: %v", method, windowErr)
 	}
 	summary := sessionSummaryOf(handoff.Session())
 	return wire.SessionsAttachResult{
-		SessionID:  params.SessionID,
+		SessionID:  sessionID,
 		Role:       RoleWireController,
 		AttachID:   attachID,
 		Session:    &summary,
