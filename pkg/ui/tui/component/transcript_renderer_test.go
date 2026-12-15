@@ -139,6 +139,64 @@ func isBlankUserBlockRow(row string) bool {
 		(strings.HasPrefix(plain, "▌") && strings.TrimSpace(strings.TrimPrefix(plain, "▌")) == "")
 }
 
+func TestRenderTranscriptCollapsedPromptOneLiner(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "fix   the\nlogin  bug", "gpt-4", "openai"); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := renderTranscriptWithOptions(model.Snapshot(), 60, "", map[string]bool{}, map[string]bool{"prompt": true}, nil, transcriptRenderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := ansi.Strip(rendered.Content)
+	if !strings.Contains(line, "Prompt: ") {
+		t.Fatalf("collapsed prompt missing 'Prompt: ' label: %q", line)
+	}
+	if !strings.Contains(line, "fix the login bug") {
+		t.Fatalf("collapsed prompt preview not whitespace-collapsed: %q", line)
+	}
+	if strings.Contains(strings.TrimPrefix(line, "\n"), "\n") {
+		t.Fatalf("collapsed prompt must be a single line: %q", rendered.Content)
+	}
+
+	// Narrow width must truncate the preview with an ellipsis instead of
+	// overflowing the row.
+	narrow, err := renderTranscriptWithOptions(model.Snapshot(), 12, "", map[string]bool{}, map[string]bool{"prompt": true}, nil, transcriptRenderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	narrowLine := ansi.Strip(narrow.Content)
+	if ansi.StringWidth(narrowLine) > 12 {
+		t.Fatalf("collapsed prompt overflows narrow width: %q", narrowLine)
+	}
+	if !strings.Contains(narrowLine, "…") {
+		t.Fatalf("collapsed prompt preview should be ellipsis-truncated: %q", narrowLine)
+	}
+}
+
+func TestRenderTranscriptFrozenPromptMatchesLiveRendering(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	model := transcript.New()
+	if err := model.AddUserMessage("prompt", "turn-1", "fix the login bug", "gpt-4", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	live, err := renderTranscriptWithOptions(model.Snapshot(), 40, "", nil, nil, nil, transcriptRenderOptions{now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := renderTranscriptWithOptions(model.Snapshot(), 40, "", nil, nil, nil, transcriptRenderOptions{now: now, frozen: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.Content != frozen.Content {
+		t.Fatalf("frozen prompt rendering differs from live:\nlive:   %q\nfrozen: %q", live.Content, frozen.Content)
+	}
+}
+
 func TestRenderTranscriptEmptyHasNoTopMargin(t *testing.T) {
 	rendered, err := RenderTranscript(transcript.New().Snapshot(), 20)
 	if err != nil {

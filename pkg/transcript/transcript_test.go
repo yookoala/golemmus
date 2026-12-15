@@ -158,6 +158,9 @@ func TestTranscriptPreservesTextChunksAndRunOrdering(t *testing.T) {
 	if items[0].Kind != KindUserMessage || items[0].Text != "  prompt\n世界  " {
 		t.Fatalf("prompt was changed: %+v", items[0])
 	}
+	if items[0].StartedAt == nil {
+		t.Fatal("user message should carry a StartedAt timestamp for the prompt widget title")
+	}
 	if items[0].Model != "qwen3-coder" || items[0].Provider != "llama-remote" {
 		t.Fatalf("user message model/provider = %q/%q", items[0].Model, items[0].Provider)
 	}

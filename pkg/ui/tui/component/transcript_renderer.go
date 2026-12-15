@@ -358,7 +358,8 @@ func PartitionTranscriptForMainBuffer(
 	}
 
 	// Render each finalized block independently in frozen mode (wrap-safe, ◌ for
-	// started-not-ended background widgets, no full-width padded backgrounds).
+	// started-not-ended background widgets). User prompts render identically to
+	// Focus Mode, including their full-width grey surfaces.
 	finalized = make([]FrozenScrollbackBlock, 0, finalizedCount)
 	for i := 0; i < finalizedCount; i++ {
 		block := blocks[i]
@@ -1662,21 +1663,6 @@ func formatPromptTimeLabel(at time.Time, now time.Time) string {
 func localDayKey(at time.Time) time.Time {
 	local := at.Local()
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
-}
-
-// promptTimeSegment returns the dark-grey, right-aligned timestamp segment
-// padded with dark-grey spaces up to width, or empty when no timestamp exists.
-func promptTimeSegment(item transcript.Item, width int, now time.Time) string {
-	if item.StartedAt == nil || width <= 0 {
-		return ""
-	}
-	label := formatPromptTimeLabel(*item.StartedAt, now)
-	dateWidth := ansi.StringWidth(label)
-	if dateWidth > width {
-		return ""
-	}
-	style := lipgloss.NewStyle().Foreground(lipgloss.Color(promptTimeColor))
-	return style.Render(strings.Repeat(" ", width-dateWidth) + label)
 }
 
 // promptTitleSegment builds the left-hand part of the prompt title:
