@@ -33,6 +33,22 @@ func IsNtfySignalURL(raw string) bool {
 	return strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
 }
 
+// isValidNtfyTopicToken enforces a strict safe topic-segment allowlist
+// (^[A-Za-z0-9_-]{1,64}$) so untrusted client_id values cannot perform path
+// traversal or query/fragment injection on the ntfy publish URL.
+func isValidNtfyTopicToken(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func ntfyWSBaseURL(httpBase string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(httpBase), "/")
 	lower := strings.ToLower(trimmed)
@@ -96,6 +112,10 @@ func (h *WebRTCHost) runNtfySignalingOnce(ctx context.Context, baseURL string) (
 		}
 
 		clientID := strings.TrimSpace(msg.ClientID)
+		if !isValidNtfyTopicToken(clientID) {
+			h.logger.Warn("ignoring ntfy offer with invalid client_id")
+			continue
+		}
 		offerSDP := msg.SDP
 		go h.handleNtfyOffer(ctx, httpClient, httpBase, clientID, offerSDP)
 	}
@@ -108,6 +128,9 @@ func (h *WebRTCHost) handleNtfyOffer(
 	clientID string,
 	offerSDP string,
 ) {
+	if !isValidNtfyTopicToken(clientID) {
+		return
+	}
 	_, pc, err := h.HandleOffer(clientID, offerSDP, nil)
 	if err != nil {
 		h.logger.Warn("ntfy webrtc handle offer failed", "client_id", clientID, "error", err)

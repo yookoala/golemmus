@@ -30,6 +30,81 @@ func TestIsNtfySignalURL(t *testing.T) {
 	}
 }
 
+func TestIsValidNtfyTopicTokenAndRejectsMaliciousClientID(t *testing.T) {
+	valid := []string{"cli-1", "550e8400-e29b-41d4-a716-446655440000", "A_b-9", strings.Repeat("a", 64)}
+	for _, id := range valid {
+		if !isValidNtfyTopicToken(id) {
+			t.Errorf("isValidNtfyTopicToken(%q) = false, want true", id)
+		}
+	}
+	invalid := []string{"", "../evil", "a/b", "a?cache=yes", "a#frag", "has space", strings.Repeat("a", 65)}
+	for _, id := range invalid {
+		if isValidNtfyTopicToken(id) {
+			t.Errorf("isValidNtfyTopicToken(%q) = true, want false", id)
+		}
+	}
+
+	// Verify end-to-end that malicious client_id offers trigger ZERO HTTP POSTs.
+	host, err := NewWebRTCHost(WebRTCHostConfig{
+		HubID:         "hub-malicious-test",
+		CertPath:      filepath.Join(t.TempDir(), "webrtc-cert.pem"),
+		DisableSTUN:   true,
+		StreamHandler: func(rw io.ReadWriteCloser) { _ = rw.Close() },
+	})
+	if err != nil {
+		t.Fatalf("NewWebRTCHost: %v", err)
+	}
+	defer host.Close()
+
+	var (
+		mu       sync.Mutex
+		postHits int
+		doneCh   = make(chan struct{})
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/ws") {
+			conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			for _, badID := range invalid {
+				payload, _ := json.Marshal(SignalMessage{Type: "offer", ClientID: badID, SDP: "v=0\r\n"})
+				ev, _ := json.Marshal(ntfyEvent{Event: "message", Message: string(payload)})
+				_ = conn.Write(r.Context(), websocket.MessageText, ev)
+			}
+			close(doneCh)
+			_, _, _ = conn.Read(r.Context())
+			return
+		}
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			postHits++
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = host.RunSignalingClient(ctx, srv.URL) }()
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for malicious offers to be delivered")
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	mu.Lock()
+	hits := postHits
+	mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP POSTs for malicious client_ids, got %d", hits)
+	}
+}
+
 func TestWebRTCNtfySignalingEndToEnd(t *testing.T) {
 	a := agent.NewAgent()
 	go a.Run()

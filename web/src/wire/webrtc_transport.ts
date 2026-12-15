@@ -416,7 +416,7 @@ export class WebRTCTransport implements WireTransport {
     const wsBase = toNtfyWSBase(httpBase);
     const clientId = generateClientId();
     const clientWSUrl = `${wsBase}/${NTFY_CLIENT_TOPIC_PREFIX}${clientId}/ws`;
-    const hubPostUrl = `${httpBase}/${NTFY_HUB_TOPIC_PREFIX}${hubId}?cache=no`;
+    const hubPostUrl = `${httpBase}/${NTFY_HUB_TOPIC_PREFIX}${encodeURIComponent(hubId)}?cache=no`;
 
     return new Promise<WebRTCTransport>((resolve, reject) => {
       let settled = false;
