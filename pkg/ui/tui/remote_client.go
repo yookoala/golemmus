@@ -684,6 +684,15 @@ func (c *RemoteAgentClient) SessionsDirectories() ([]string, error) {
 	return directories, nil
 }
 
+// HubDirs lists subdirectories on the hub host's filesystem.
+func (c *RemoteAgentClient) HubDirs(params wire.HubDirsParams) (wire.HubDirsResult, error) {
+	var result wire.HubDirsResult
+	if err := c.call(wire.MethodHubDirs, params, &result); err != nil {
+		return wire.HubDirsResult{}, err
+	}
+	return result, nil
+}
+
 // BackgroundSubagents detaches hub-side foreground subagents.
 func (c *RemoteAgentClient) BackgroundSubagents() bool {
 	var result wire.BackgroundSubagentsResult

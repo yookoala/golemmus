@@ -3502,6 +3502,14 @@ func (c *browserFlowTestClient) SessionsDirectories() ([]string, error) {
 	return []string{"/work/a", "/work/b"}, nil
 }
 
+func (c *browserFlowTestClient) HubDirs(params wire.HubDirsParams) (wire.HubDirsResult, error) {
+	return wire.HubDirsResult{
+		Path:   "/work/a",
+		Parent: "/work",
+		Home:   "/work",
+	}, nil
+}
+
 func browserFlowRow(id, directory, title, state string, live bool) component.SessionBrowserRow {
 	return component.SessionBrowserRow{
 		ID: id, Directory: directory, Title: title, Preview: "preview " + title,

@@ -24,6 +24,7 @@ type HubClient interface {
 	TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error)
 	SessionsList(directory string) ([]component.SessionBrowserRow, error)
 	SessionsDirectories() ([]string, error)
+	HubDirs(params wire.HubDirsParams) (wire.HubDirsResult, error)
 
 	// Executor RPCs
 	ExecutorsList() (wire.ExecutorsListResult, error)

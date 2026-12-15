@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -497,6 +498,83 @@ func (c *SimAgentClient) SessionsList(string) ([]component.SessionBrowserRow, er
 }
 
 func (c *SimAgentClient) SessionsDirectories() ([]string, error) { return nil, nil }
+
+func (c *SimAgentClient) HubDirs(params wire.HubDirsParams) (wire.HubDirsResult, error) {
+	return listLocalDirsForSim(params)
+}
+
+func listLocalDirsForSim(params wire.HubDirsParams) (wire.HubDirsResult, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		if cwd, cwdErr := os.Getwd(); cwdErr == nil && cwd != "" {
+			home = cwd
+		} else {
+			home = string(os.PathSeparator)
+		}
+	}
+	if canonicalHome, evalErr := filepath.EvalSymlinks(home); evalErr == nil && canonicalHome != "" {
+		home = canonicalHome
+	}
+	target := strings.TrimSpace(params.Path)
+	switch {
+	case target == "":
+		target = home
+	case target == "~":
+		target = home
+	case strings.HasPrefix(target, "~/"):
+		target = filepath.Join(home, target[2:])
+	}
+	absPath, err := filepath.Abs(target)
+	if err != nil {
+		return wire.HubDirsResult{}, err
+	}
+	resolved := filepath.Clean(absPath)
+	if evalPath, evalErr := filepath.EvalSymlinks(resolved); evalErr == nil && evalPath != "" {
+		resolved = evalPath
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return wire.HubDirsResult{}, err
+	}
+	if !info.IsDir() {
+		return wire.HubDirsResult{}, fmt.Errorf("%q is not a directory", resolved)
+	}
+	dirEntries, err := os.ReadDir(resolved)
+	if err != nil {
+		return wire.HubDirsResult{}, err
+	}
+	entries := make([]wire.HubDirEntry, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		name := de.Name()
+		hidden := strings.HasPrefix(name, ".")
+		if hidden && !params.ShowHidden {
+			continue
+		}
+		fullPath := filepath.Join(resolved, name)
+		isDir := de.IsDir()
+		if !isDir && (de.Type()&os.ModeSymlink != 0) {
+			if st, statErr := os.Stat(fullPath); statErr == nil && st.IsDir() {
+				isDir = true
+			}
+		}
+		if !isDir {
+			continue
+		}
+		entries = append(entries, wire.HubDirEntry{Name: name, Path: fullPath, Hidden: hidden})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		li, lj := strings.ToLower(entries[i].Name), strings.ToLower(entries[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	parent := filepath.Dir(resolved)
+	if parent == resolved {
+		parent = ""
+	}
+	return wire.HubDirsResult{Path: resolved, Parent: parent, Home: home, Entries: entries}, nil
+}
 
 func (c *SimAgentClient) SubagentsState(string) (wire.SubagentsStateResult, error) {
 	return wire.SubagentsStateResult{}, nil

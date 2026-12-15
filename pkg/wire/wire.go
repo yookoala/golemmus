@@ -84,6 +84,7 @@ const (
 	MethodQueueReorder            = "queue_reorder"
 	MethodQueueSetPaused          = "queue_set_paused"
 	MethodQueueSend               = "queue_send"
+	MethodHubDirs                 = "hub_dirs"
 )
 
 // Notification method names (hub → client, no request id).
@@ -483,6 +484,28 @@ type NewestAvailableResult struct {
 type AttachParams struct {
 	SystemPrompt string `json:"system_prompt,omitempty"`
 	AgentProfile string `json:"agent_profile,omitempty"`
+}
+
+// HubDirsParams asks the hub to list subdirectories on the hub host's
+// filesystem. Empty Path defaults to the hub user's $HOME.
+type HubDirsParams struct {
+	Path       string `json:"path,omitempty"`
+	ShowHidden bool   `json:"show_hidden,omitempty"`
+}
+
+// HubDirEntry describes one subdirectory returned by hub_dirs.
+type HubDirEntry struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Hidden bool   `json:"hidden,omitempty"`
+}
+
+// HubDirsResult is the hub_dirs listing for Path. Parent is empty at root "/".
+type HubDirsResult struct {
+	Path    string        `json:"path"`
+	Parent  string        `json:"parent,omitempty"`
+	Home    string        `json:"home,omitempty"`
+	Entries []HubDirEntry `json:"entries"`
 }
 
 // SessionsListParams scopes sessions_list: a Directory limits the listing to
