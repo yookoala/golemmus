@@ -71,6 +71,7 @@ func main() {
 	rootCmd.SetContext(ctx)
 
 	rootCmd.AddCommand(newTUICommand())
+	rootCmd.AddCommand(newServeCommand())
 	rootCmd.AddCommand(newHubCommand())
 	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(newConfigCommand())
