@@ -159,7 +159,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		OriginPatterns: s.originPatterns,
 	})
 	if err != nil {
-		s.logger.Debug("websocket accept rejected", "remote", r.RemoteAddr, "error", err)
+		s.logger.Warn("websocket accept rejected",
+			"origin", r.Header.Get("Origin"),
+			"host", r.Host,
+			"remote", r.RemoteAddr,
+			"error", err)
 		return
 	}
 	stream := NewWSStream(r.Context(), conn)

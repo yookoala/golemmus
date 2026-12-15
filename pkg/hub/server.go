@@ -196,10 +196,12 @@ func (d *Daemon) authenticate(stream *activityStream) bool {
 	}
 	line, err := stream.reader.ReadBytes('\n')
 	if err != nil {
+		slog.Warn("hub auth failed", "reason", "handshake_read_error", "error", err)
 		return false
 	}
 	var request wire.Request
 	if decodeErr := json.Unmarshal(line, &request); decodeErr != nil {
+		slog.Warn("hub auth failed", "reason", "invalid_json")
 		d.writeFrame(stream, wire.Response{Error: authFailure})
 		return false
 	}
@@ -208,6 +210,7 @@ func (d *Daemon) authenticate(stream *activityStream) bool {
 		json.Unmarshal(request.Params, &params) == nil &&
 		subtle.ConstantTimeCompare([]byte(params.Token), []byte(d.token)) == 1
 	if !tokenOK {
+		slog.Warn("hub auth failed", "reason", "invalid_token", "method", request.Method)
 		d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
 		return false
 	}

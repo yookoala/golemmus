@@ -240,3 +240,54 @@ func TestServeGatewayProxiesSSHHub(t *testing.T) {
 		t.Fatal("runServeGateway ssh did not exit on context cancel")
 	}
 }
+
+func TestServeGatewayReportsUnreachableHubError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	missingSocket := filepath.Join(t.TempDir(), "does-not-exist.sock")
+	httpAddr := reserveGatewayLocalAddr(t)
+
+	gwCtx, gwCancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runServeGateway(gwCtx, serveGatewayOptions{
+			HTTPAddr: httpAddr,
+			HubAddr:  missingSocket,
+		})
+	}()
+
+	waitForGatewayHealthz(t, httpAddr)
+
+	wsCtx, wsCancel := context.WithTimeout(gwCtx, 5*time.Second)
+	defer wsCancel()
+	wsConn, _, err := websocket.Dial(wsCtx, fmt.Sprintf("ws://%s/ws", httpAddr), nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer wsConn.CloseNow()
+
+	authReq, _ := json.Marshal(wire.Request{
+		ID:     "auth-err",
+		Method: wire.MethodAuth,
+		Params: json.RawMessage(`{"token":"any"}`),
+	})
+	if err := wsConn.Write(wsCtx, websocket.MessageText, authReq); err != nil {
+		t.Fatalf("write auth: %v", err)
+	}
+	_, reply, err := wsConn.Read(wsCtx)
+	if err != nil {
+		t.Fatalf("read error reply: %v", err)
+	}
+	if !strings.Contains(string(reply), `"id":"auth-err"`) || !strings.Contains(string(reply), "hub unavailable") {
+		t.Fatalf("unexpected gateway error reply: %s", string(reply))
+	}
+
+	gwCancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("runServeGateway error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runServeGateway did not exit on context cancel")
+	}
+}

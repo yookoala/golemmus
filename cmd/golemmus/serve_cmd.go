@@ -112,8 +112,9 @@ func runServeGateway(ctx context.Context, opts serveGatewayOptions) error {
 				return fmt.Errorf("connect or start local hub: %w", startErr)
 			}
 			localAddr = transport.address
-			// Detach the startup probe connection; the shared semi-persistent hub stays up.
-			_ = transport.Close()
+			// Keep the anchor connection open for the lifetime of `golemmus serve`
+			// so an auto-started `--exit-when-idle` local hub stays alive.
+			defer func() { _ = transport.Close() }()
 		}
 		addr := localAddr
 		handler = func(clientStream io.ReadWriteCloser) {
@@ -209,10 +210,31 @@ func serveLocalGatewayStream(logger *slog.Logger, clientStream io.ReadWriteClose
 	hubConn, err := dialRawHubAddress(address)
 	if err != nil {
 		logger.Warn("web gateway failed to dial hub", "address", address, "error", err)
+		reportGatewayDialError(clientStream, address, err)
 		return
 	}
 	defer hubConn.Close()
 	proxyBidirectional(clientStream, clientStream, hubConn)
+}
+
+func reportGatewayDialError(stream io.ReadWriteCloser, address string, dialErr error) {
+	reader := bufio.NewReader(stream)
+	timer := time.AfterFunc(2*time.Second, func() {
+		_ = stream.Close()
+	})
+	defer timer.Stop()
+
+	reqID := ""
+	if line, err := reader.ReadBytes('\n'); err == nil {
+		var req wire.Request
+		if json.Unmarshal(line, &req) == nil {
+			reqID = req.ID
+		}
+	}
+	writeGatewayResponse(stream, wire.Response{
+		ID:    reqID,
+		Error: fmt.Sprintf("hub unavailable at %s: %v", address, dialErr),
+	})
 }
 
 func serveSSHGatewayStream(ctx context.Context, logger *slog.Logger, clientStream io.ReadWriteCloser, target sshHubTarget, token string) {

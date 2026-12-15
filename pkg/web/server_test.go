@@ -355,6 +355,28 @@ func TestWebSocketAuthPingSendEventsAndTakeover(t *testing.T) {
 	}
 }
 
+func TestWebSocketWrongTokenDeliversAuthErrorBeforeClose(t *testing.T) {
+	ts, _, _ := newTestWebHub(t, "real-secret", nil, "ok")
+
+	conn := dialWS(t, ts.URL, ts.URL)
+	wsSendReq(t, conn, wire.Request{
+		ID:     "auth-bad",
+		Method: wire.MethodAuth,
+		Params: mustJSONRaw(wire.AuthParams{Token: "wrong-secret"}),
+	})
+	resp := wsReadFrame(t, conn)
+	if resp.ID != "auth-bad" || resp.Error != "authentication failed" {
+		t.Fatalf("wrong token reply = %+v, want id=auth-bad error=%q", resp, "authentication failed")
+	}
+
+	// Next read should observe clean WebSocket closure.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := conn.Read(ctx); err == nil {
+		t.Fatal("expected WebSocket to close after auth failure")
+	}
+}
+
 func TestIsLoopbackListenAddr(t *testing.T) {
 	cases := []struct {
 		addr string

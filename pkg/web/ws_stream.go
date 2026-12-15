@@ -134,13 +134,26 @@ func (s *WSStream) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// Close cancels the stream context and closes the underlying WebSocket
-// connection without blocking.
+// Close attempts a graceful WebSocket close handshake so any recently written
+// error or response frame (such as an auth failure) is flushed to the peer
+// before teardown, falling back to CloseNow if the graceful close fails or
+// times out. The stream context is cancelled afterwards to unblock any reader.
 func (s *WSStream) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.conn.Close(websocket.StatusNormalClosure, "")
+		}()
+		select {
+		case closeErr := <-done:
+			if closeErr != nil {
+				err = s.conn.CloseNow()
+			}
+		case <-time.After(250 * time.Millisecond):
+			err = s.conn.CloseNow()
+		}
 		s.cancel()
-		err = s.conn.CloseNow()
 	})
 	return err
 }
