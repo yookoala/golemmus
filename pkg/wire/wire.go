@@ -42,6 +42,7 @@ const (
 	MethodSessionsDirectories     = "sessions_directories"
 	MethodSessionsCreate          = "sessions_create"
 	MethodSessionsAttach          = "sessions_attach"
+	MethodSessionsTakeover        = "sessions_takeover"
 	MethodSessionsView            = "sessions_view"
 	MethodSessionsDetach          = "sessions_detach"
 	MethodSessionsDelete          = "sessions_delete"
@@ -416,7 +417,8 @@ type AuthParams struct {
 
 // AuthResult reports a successful authentication.
 type AuthResult struct {
-	OK bool `json:"ok"`
+	OK              bool `json:"ok"`
+	ProtocolVersion int  `json:"protocol_version,omitempty"`
 }
 
 // PromptRecord mirrors one db.PromptHistory row across the wire.
@@ -505,6 +507,14 @@ type SessionsCreateParams struct {
 // and, for a closed row, the agent configuration its runtime is built with.
 // AttachParams apply only when the hub constructs that runtime.
 type SessionsAttachParams struct {
+	SessionID string `json:"session_id"`
+	AttachParams
+}
+
+// SessionsTakeoverParams names the conversation session to claim as controller
+// (demoting any existing controller to viewer) and, for a closed row, the
+// agent configuration its runtime is built with.
+type SessionsTakeoverParams struct {
 	SessionID string `json:"session_id"`
 	AttachParams
 }
