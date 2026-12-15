@@ -37,7 +37,7 @@ func TestServeCommandFlagDefaults(t *testing.T) {
 	if idleFlag == nil || idleFlag.DefValue != "0s" {
 		t.Fatalf("--idle-timeout default = %v, want 0s", idleFlag)
 	}
-	for _, name := range []string{"socket", "token", "work-dir", "detach-grace", "allow-origin", "static-dir"} {
+	for _, name := range []string{"socket", "token", "work-dir", "detach-grace", "allow-origin", "static-dir", "webrtc", "signal", "webrtc-manual", "hub-id", "web-url"} {
 		if cmd.Flags().Lookup(name) == nil {
 			t.Errorf("missing expected flag --%s", name)
 		}
