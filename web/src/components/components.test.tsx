@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { render } from "preact";
+import { App } from "../App";
+import type { WireTransport } from "../wire/transport";
 import { ConnectView } from "./ConnectView";
 import { SessionSidebar } from "./SessionSidebar";
 import { Composer } from "./Composer";
@@ -202,5 +204,49 @@ describe("Core UI Components", () => {
     expect(root.querySelector("script")).toBeNull();
     expect(root.querySelector(".diff-del")?.textContent).toContain("old <script>x</script>");
     expect(root.querySelector(".diff-add")?.textContent).toContain("new line");
+  });
+
+  it("App stays connected after auth and does not close client on re-render", async () => {
+    const root = document.createElement("div");
+    let frameHandler: ((frame: string) => void) | null = null;
+    let closeHandler: ((reason?: string) => void) | null = null;
+    const closeSpy = vi.fn();
+
+    const fakeTransport: WireTransport = {
+      send(raw: string) {
+        const req = JSON.parse(raw) as { id: string; method: string };
+        queueMicrotask(() => {
+          if (req.method === "auth") {
+            frameHandler?.(JSON.stringify({ id: req.id, result: { ok: true, protocol_version: 1 } }));
+          } else if (req.method === "sessions_list" || req.method === "sessions_directories") {
+            frameHandler?.(JSON.stringify({ id: req.id, result: [] }));
+          }
+        });
+      },
+      onFrame(h) {
+        frameHandler = h;
+      },
+      onClose(h) {
+        closeHandler = h;
+      },
+      close() {
+        closeSpy();
+        closeHandler?.("client close");
+      },
+    };
+
+    render(<App connectTransport={() => Promise.resolve(fakeTransport)} />, root);
+    const input = root.querySelector("#hub-token-input") as HTMLInputElement;
+    input.value = "valid-secret-token";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const form = root.querySelector("form") as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(root.querySelector(".app-shell")).not.toBeNull();
+    expect(root.querySelector(".connect-shell")).toBeNull();
   });
 });

@@ -27,7 +27,9 @@ export interface AppProps {
   connectTransport?: () => Promise<WireTransport>;
 }
 
-export function App({ connectTransport = () => WebSocketTransport.connect() }: AppProps) {
+const defaultConnectTransport = (): Promise<WireTransport> => WebSocketTransport.connect();
+
+export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const clientRef = useRef<WireClient | null>(null);
   const activeSessionRef = useRef<string | null>(null);
   const streamStartRef = useRef<number | null>(null);
@@ -282,15 +284,21 @@ export function App({ connectTransport = () => WebSocketTransport.connect() }: A
     [connectTransport, loadTranscriptTail, refreshSessions, targetUrl]
   );
 
-  // Auto-connect if a #token=... fragment was provided on page load.
+  // Auto-connect once if a #token=... fragment was provided on page load.
+  const autoConnectStartedRef = useRef(false);
   useEffect(() => {
-    if (initialToken) {
+    if (initialToken && !autoConnectStartedRef.current) {
+      autoConnectStartedRef.current = true;
       void handleConnect(initialToken);
     }
+  }, [initialToken, handleConnect]);
+
+  // Close the active hub connection only when App actually unmounts.
+  useEffect(() => {
     return () => {
       clientRef.current?.close();
     };
-  }, [initialToken, handleConnect]);
+  }, []);
 
   const handleDisconnect = () => {
     clientRef.current?.close();
