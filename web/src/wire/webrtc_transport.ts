@@ -71,6 +71,93 @@ export interface WebRTCConnectOptions {
   onStatus?: (status: string) => void;
   createPeerConnection?: (cfg: RTCConfiguration) => RTCPeerConnection;
   createSignalSocket?: (url: string) => SignalSocketLike;
+  fetchFn?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+const NTFY_HUB_TOPIC_PREFIX = "golemmus-hub-";
+const NTFY_CLIENT_TOPIC_PREFIX = "golemmus-cli-";
+
+export function isNtfySignalURL(raw: string): boolean {
+  return /^https?:\/\//i.test(raw.trim());
+}
+
+function toNtfyWSBase(httpBase: string): string {
+  const trimmed = httpBase.trim().replace(/\/+$/, "");
+  if (/^https:\/\//i.test(trimmed)) {
+    return "wss://" + trimmed.slice("https://".length);
+  }
+  if (/^http:\/\//i.test(trimmed)) {
+    return "ws://" + trimmed.slice("http://".length);
+  }
+  return trimmed;
+}
+
+function generateClientId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `cli-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 3000): Promise<void> {
+  if (pc.iceGatheringState === "complete") {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    const prevState = pc.onicegatheringstatechange;
+    pc.onicegatheringstatechange = (ev) => {
+      if (typeof prevState === "function") {
+        prevState.call(pc, ev);
+      }
+      if (pc.iceGatheringState === "complete") {
+        finish();
+      }
+    };
+    const prevCand = pc.onicecandidate;
+    pc.onicecandidate = (ev) => {
+      if (typeof prevCand === "function") {
+        prevCand.call(pc, ev);
+      }
+      if (!ev.candidate) {
+        finish();
+      }
+    };
+  });
+}
+
+function verifyAndPinAnswerFingerprint(
+  hubId: string,
+  expectedFingerprint: string | undefined,
+  sdp: string
+): string {
+  const actualFp = extractSDPSha256Fingerprint(sdp);
+  if (!actualFp) {
+    throw new FingerprintMismatchError(expectedFingerprint || "(valid sha-256)", "(missing)");
+  }
+  const pinnedFp = getPinnedFingerprint(hubId);
+  const expectedNorm = expectedFingerprint ? normalizeFingerprint(expectedFingerprint) : "";
+  if (expectedNorm && actualFp !== expectedNorm) {
+    throw new FingerprintMismatchError(expectedNorm, actualFp);
+  }
+  if (pinnedFp && actualFp !== pinnedFp) {
+    throw new FingerprintMismatchError(pinnedFp, actualFp);
+  }
+  pinFingerprint(hubId, actualFp);
+  return actualFp;
+}
+
+interface NtfyEventEnvelope {
+  event?: string;
+  topic?: string;
+  message?: string;
 }
 
 interface SignalEnvelope {
@@ -138,6 +225,9 @@ export class WebRTCTransport implements WireTransport {
   }
 
   static connect(opts: WebRTCConnectOptions): Promise<WebRTCTransport> {
+    if (isNtfySignalURL(opts.signalUrl)) {
+      return WebRTCTransport.connectViaNtfy(opts);
+    }
     const {
       signalUrl,
       hubId,
@@ -274,23 +364,16 @@ export class WebRTCTransport implements WireTransport {
         if (msg.type === "answer" && msg.sdp) {
           // Strict DTLS SHA-256 fingerprint verification BEFORE setRemoteDescription
           // and BEFORE DataChannel can open or send MethodAuth!
-          const actualFp = extractSDPSha256Fingerprint(msg.sdp);
-          if (!actualFp) {
-            fail(new FingerprintMismatchError(expectedFingerprint || "(valid sha-256)", "(missing)"));
+          try {
+            verifiedFingerprint = verifyAndPinAnswerFingerprint(
+              hubId,
+              expectedFingerprint,
+              msg.sdp
+            );
+          } catch (err) {
+            fail(err instanceof Error ? err : new Error(String(err)));
             return;
           }
-          const pinnedFp = getPinnedFingerprint(hubId);
-          const expectedNorm = expectedFingerprint ? normalizeFingerprint(expectedFingerprint) : "";
-          if (expectedNorm && actualFp !== expectedNorm) {
-            fail(new FingerprintMismatchError(expectedNorm, actualFp));
-            return;
-          }
-          if (pinnedFp && actualFp !== pinnedFp) {
-            fail(new FingerprintMismatchError(pinnedFp, actualFp));
-            return;
-          }
-          verifiedFingerprint = actualFp;
-          pinFingerprint(hubId, actualFp);
           onStatus?.("DTLS fingerprint verified; opening DataChannel…");
 
           void pc
@@ -312,6 +395,160 @@ export class WebRTCTransport implements WireTransport {
             pendingRemoteCandidates.push(msg.candidate);
           }
         }
+      });
+    });
+  }
+
+  private static connectViaNtfy(opts: WebRTCConnectOptions): Promise<WebRTCTransport> {
+    const {
+      signalUrl,
+      hubId,
+      expectedFingerprint,
+      iceServers = DEFAULT_ICE_SERVERS,
+      timeoutMs = 25000,
+      onStatus,
+      createPeerConnection = (cfg) => new RTCPeerConnection(cfg),
+      createSignalSocket = (url) => new WebSocket(url) as unknown as SignalSocketLike,
+      fetchFn = (input, init) => fetch(input, init),
+    } = opts;
+
+    const httpBase = signalUrl.trim().replace(/\/+$/, "");
+    const wsBase = toNtfyWSBase(httpBase);
+    const clientId = generateClientId();
+    const clientWSUrl = `${wsBase}/${NTFY_CLIENT_TOPIC_PREFIX}${clientId}/ws`;
+    const hubPostUrl = `${httpBase}/${NTFY_HUB_TOPIC_PREFIX}${hubId}?cache=no`;
+
+    return new Promise<WebRTCTransport>((resolve, reject) => {
+      let settled = false;
+      let offerSent = false;
+      let verifiedFingerprint = "";
+
+      const pc = createPeerConnection({ iceServers });
+      const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
+      dc.binaryType = "arraybuffer";
+
+      onStatus?.(`Subscribing to ntfy signaling (${httpBase})…`);
+      const sig = createSignalSocket(clientWSUrl);
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          sig.close();
+        } catch {
+          // ignore
+        }
+        try {
+          dc.close();
+        } catch {
+          // ignore
+        }
+        try {
+          pc.close();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        fail(new Error(`WebRTC ntfy connection timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      dc.onopen = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          sig.close(1000, "handshake complete");
+        } catch {
+          // ignore
+        }
+        resolve(new WebRTCTransport(pc, dc, verifiedFingerprint));
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (!settled && (pc.iceConnectionState === "failed" || pc.iceConnectionState === "closed")) {
+          fail(new Error(`WebRTC ICE connection ${pc.iceConnectionState}`));
+        }
+      };
+
+      sig.addEventListener("error", () => {
+        fail(new Error(`Failed to connect to ntfy server ${httpBase}`));
+      });
+
+      sig.addEventListener("close", (ev) => {
+        if (!settled) {
+          fail(new Error(ev.reason || `ntfy signaling closed (code ${ev.code ?? 0})`));
+        }
+      });
+
+      sig.addEventListener("message", (ev) => {
+        if (settled) return;
+        let ntfyEv: NtfyEventEnvelope;
+        try {
+          ntfyEv = JSON.parse(String(ev.data)) as NtfyEventEnvelope;
+        } catch {
+          return;
+        }
+
+        // Wait for ntfy's "open" event before posting our offer so the answer
+        // cannot arrive before our subscription is active.
+        if (ntfyEv.event === "open" && !offerSent) {
+          offerSent = true;
+          onStatus?.("Gathering ICE candidates for WebRTC offer…");
+          void pc
+            .createOffer()
+            .then((offer) => pc.setLocalDescription(offer).then(() => offer))
+            .then((offer) => waitForIceGathering(pc, 3000).then(() => pc.localDescription?.sdp || offer.sdp || ""))
+            .then(async (sdp) => {
+              if (settled) return;
+              onStatus?.("Publishing offer via ntfy (cache=no)…");
+              const resp = await fetchFn(hubPostUrl, {
+                method: "POST",
+                headers: { Cache: "no" },
+                body: JSON.stringify({ type: "offer", client_id: clientId, sdp }),
+              });
+              if (!resp.ok) {
+                throw new Error(`ntfy offer publish failed (HTTP ${resp.status})`);
+              }
+              onStatus?.("Waiting for hub WebRTC answer…");
+            })
+            .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
+          return;
+        }
+
+        if (ntfyEv.event !== "message" || !ntfyEv.message) {
+          return;
+        }
+
+        let msg: SignalEnvelope;
+        try {
+          msg = JSON.parse(ntfyEv.message) as SignalEnvelope;
+        } catch {
+          return;
+        }
+        if (msg.type !== "answer" || !msg.sdp) {
+          return;
+        }
+
+        // Strict DTLS SHA-256 fingerprint verification BEFORE setRemoteDescription!
+        try {
+          verifiedFingerprint = verifyAndPinAnswerFingerprint(
+            hubId,
+            expectedFingerprint,
+            msg.sdp
+          );
+        } catch (err) {
+          fail(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        onStatus?.("DTLS fingerprint verified; opening DataChannel…");
+
+        void pc
+          .setRemoteDescription({ type: "answer", sdp: msg.sdp })
+          .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
       });
     });
   }

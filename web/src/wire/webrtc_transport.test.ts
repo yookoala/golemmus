@@ -60,8 +60,14 @@ class FakeDataChannel {
 
 class FakePeerConnection {
   iceConnectionState: RTCIceConnectionState = "new";
+  iceGatheringState: RTCIceGatheringState = "complete";
+  localDescription: RTCSessionDescriptionInit | null = {
+    type: "offer",
+    sdp: "v=0\r\na=fingerprint:sha-256 11:22\r\n",
+  };
   onicecandidate: ((ev: { candidate: RTCIceCandidate | null }) => void) | null = null;
   oniceconnectionstatechange: (() => void) | null = null;
+  onicegatheringstatechange: (() => void) | null = null;
   remoteDescCalled = false;
   closed = false;
   dc = new FakeDataChannel();
@@ -190,5 +196,92 @@ describe("WebRTCTransport", () => {
     fakePC.iceConnectionState = "failed";
     fakePC.oniceconnectionstatechange?.();
     expect(onClose).toHaveBeenCalledWith("WebRTC ICE failed");
+  });
+
+  it("ntfy mode waits for event=open, POSTs with ?cache=no & Cache: no, and verifies DTLS fingerprint", async () => {
+    const fakeSig = new FakeSignalSocket();
+    const fakePC = new FakePeerConnection();
+    let wsUrlConnected = "";
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
+      fetchCalls.push({ url, init });
+      return new Response("ok", { status: 200 });
+    });
+
+    const connectPromise = WebRTCTransport.connect({
+      signalUrl: "https://ntfy.sh",
+      hubId: "hub-ntfy-1",
+      expectedFingerprint: "AA:BB:CC:DD",
+      createPeerConnection: () => fakePC as unknown as RTCPeerConnection,
+      createSignalSocket: (url) => {
+        wsUrlConnected = url;
+        return fakeSig;
+      },
+      fetchFn,
+    });
+
+    expect(wsUrlConnected).toMatch(/^wss:\/\/ntfy\.sh\/golemmus-cli-.+\/ws$/);
+    // Offer MUST NOT be posted before ntfy emits event="open".
+    expect(fetchCalls).toHaveLength(0);
+
+    fakeSig.emit("message", { data: JSON.stringify({ event: "open", topic: "golemmus-cli-x" }) });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0].url).toBe("https://ntfy.sh/golemmus-hub-hub-ntfy-1?cache=no");
+    expect((fetchCalls[0].init?.headers as Record<string, string>)?.Cache).toBe("no");
+    const offerBody = JSON.parse(String(fetchCalls[0].init?.body));
+    expect(offerBody.type).toBe("offer");
+    expect(offerBody.client_id).toBeTruthy();
+
+    // Deliver answer via ntfy message event.
+    fakeSig.emit("message", {
+      data: JSON.stringify({
+        event: "message",
+        message: JSON.stringify({
+          type: "answer",
+          sdp: "v=0\r\na=fingerprint:sha-256 aa:bb:cc:dd\r\n",
+        }),
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(fakePC.remoteDescCalled).toBe(true);
+    fakePC.dc.triggerOpen();
+    const transport = await connectPromise;
+    expect(transport.remoteFingerprint).toBe("AA:BB:CC:DD");
+    expect(fakeSig.closed).toBe(true);
+  });
+
+  it("ntfy mode aborts before setRemoteDescription on DTLS fingerprint mismatch", async () => {
+    const fakeSig = new FakeSignalSocket();
+    const fakePC = new FakePeerConnection();
+    const fetchFn = vi.fn(async () => new Response("ok", { status: 200 }));
+
+    const connectPromise = WebRTCTransport.connect({
+      signalUrl: "https://ntfy.sh",
+      hubId: "hub-ntfy-mitm",
+      expectedFingerprint: "AA:BB:CC:DD",
+      createPeerConnection: () => fakePC as unknown as RTCPeerConnection,
+      createSignalSocket: () => fakeSig,
+      fetchFn,
+    });
+
+    fakeSig.emit("message", { data: JSON.stringify({ event: "open" }) });
+    await new Promise((r) => setTimeout(r, 10));
+
+    fakeSig.emit("message", {
+      data: JSON.stringify({
+        event: "message",
+        message: JSON.stringify({
+          type: "answer",
+          sdp: "v=0\r\na=fingerprint:sha-256 DE:AD:BE:EF\r\n",
+        }),
+      }),
+    });
+
+    await expect(connectPromise).rejects.toBeInstanceOf(FingerprintMismatchError);
+    expect(fakePC.remoteDescCalled).toBe(false);
+    expect(fakePC.closed).toBe(true);
   });
 });

@@ -312,13 +312,13 @@ export function ConnectView({
               {detailsExpanded && (
                 <div class="manual-webrtc-fields">
                   <label class="field-label" for="webrtc-signal-input">
-                    Signaling Relay URL
+                    Signaling Server URL
                   </label>
                   <input
                     id="webrtc-signal-input"
                     class="input input-sm"
                     type="url"
-                    placeholder="wss://signal.example.com/ws"
+                    placeholder="https://ntfy.sh (or wss://signal.example.com/ws)"
                     value={signalUrl}
                     onInput={(e) => setSignalUrl((e.target as HTMLInputElement).value)}
                     onChange={(e) => setSignalUrl((e.target as HTMLInputElement).value)}

@@ -68,9 +68,21 @@ describe("parsePairingURL", () => {
     });
   });
 
+  it("parses https://ntfy.sh pairing URLs", () => {
+    const parsed = parsePairingURL(
+      "https://golemmus.github.io/app/#signal=https%3A%2F%2Fntfy.sh&hub=hub-ntfy&fp=11%3A22"
+    );
+    expect(parsed).toEqual({
+      signalUrl: "https://ntfy.sh",
+      hubId: "hub-ntfy",
+      fingerprint: "11:22",
+      token: null,
+    });
+  });
+
   it("rejects query-only URLs and invalid text", () => {
     expect(parsePairingURL("https://golemmus.github.io/app/?signal=wss://x/ws&hub=h&token=t")).toBeNull();
     expect(parsePairingURL("not-a-pairing-url")).toBeNull();
-    expect(parsePairingURL("#signal=http://invalid-scheme&hub=h1")).toBeNull();
+    expect(parsePairingURL("#signal=ftp://invalid-scheme&hub=h1")).toBeNull();
   });
 });
