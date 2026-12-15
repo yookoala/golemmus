@@ -37,14 +37,18 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .banner { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.6rem 0.9rem; border-radius: 6px; font-size: 13px; margin: 0.5rem 1rem; }
 .banner-danger { background: rgba(240, 106, 106, 0.15); border: 1px solid var(--danger); color: #ffc5c5; margin: 0.75rem 0; }
+.banner-info { background: rgba(108, 140, 255, 0.14); border: 1px solid var(--accent); color: var(--text); margin: 0.75rem 0; justify-content: flex-start; }
 .banner-warn { background: rgba(229, 181, 103, 0.14); border: 1px solid var(--warn); color: #f6ddb0; }
 
 /* Connect view */
 .connect-shell { min-height: 100%; display: grid; place-items: center; padding: 1.5rem; }
 .connect-card { width: 100%; max-width: 440px; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; padding: 1.75rem; }
-.connect-brand { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 1.25rem; }
+.connect-brand { display: flex; align-items: center; gap: 0.9rem; margin-bottom: 1rem; }
 .connect-brand h1 { margin: 0; font-size: 20px; }
 .connect-brand p { margin: 0; font-size: 13px; }
+.connect-target { font-size: 12px; margin-bottom: 0.9rem; word-break: break-all; }
+.token-input-row { display: flex; gap: 0.45rem; align-items: stretch; }
+.token-input-row .input { flex: 1; }
 .brand-glyph { font-size: 32px; }
 .brand-glyph-sm { font-size: 18px; }
 .connect-form { display: flex; flex-direction: column; gap: 0.75rem; }

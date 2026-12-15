@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type { WireTransport } from "./wire/transport";
-import { WebSocketTransport } from "./wire/ws_transport";
+import { defaultWebSocketURL, WebSocketTransport } from "./wire/ws_transport";
 import { ProtocolMismatchError, WireClient } from "./wire/client";
 import type {
   ContextUsageSnapshot,
@@ -34,8 +34,10 @@ export function App({ connectTransport = () => WebSocketTransport.connect() }: A
   const streamCharsRef = useRef<number>(0);
 
   const [initialToken] = useState<string>(() => extractAndScrubFragmentToken() || "");
+  const [targetUrl] = useState<string>(() => defaultWebSocketURL());
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [connectStatus, setConnectStatus] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [protocolMismatch, setProtocolMismatch] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -170,6 +172,7 @@ export function App({ connectTransport = () => WebSocketTransport.connect() }: A
   const handleConnect = useCallback(
     async (token: string) => {
       setConnecting(true);
+      setConnectStatus(`Opening WebSocket to ${targetUrl}…`);
       setAuthError(null);
       setProtocolMismatch(null);
       try {
@@ -251,19 +254,24 @@ export function App({ connectTransport = () => WebSocketTransport.connect() }: A
         client.onClose((reason) => {
           setConnected(false);
           setIsRunning(false);
+          setConnectStatus(null);
           if (reason && reason !== "client close") {
-            setAuthError(`Disconnected: ${reason}`);
+            setAuthError((prev) => prev || `Disconnected: ${reason}`);
           }
         });
 
+        setConnectStatus("Authenticating with hub…");
         await client.authenticate(token);
+        setConnectStatus("Loading sessions…");
         setConnected(true);
         setConnecting(false);
+        setConnectStatus(null);
         await refreshSessions(client);
       } catch (err) {
         clientRef.current?.close();
         clientRef.current = null;
         setConnecting(false);
+        setConnectStatus(null);
         if (err instanceof ProtocolMismatchError) {
           setProtocolMismatch(err.message);
         } else {
@@ -271,7 +279,7 @@ export function App({ connectTransport = () => WebSocketTransport.connect() }: A
         }
       }
     },
-    [connectTransport, loadTranscriptTail, refreshSessions]
+    [connectTransport, loadTranscriptTail, refreshSessions, targetUrl]
   );
 
   // Auto-connect if a #token=... fragment was provided on page load.
@@ -498,7 +506,9 @@ export function App({ connectTransport = () => WebSocketTransport.connect() }: A
     return (
       <ConnectView
         initialToken={initialToken}
+        targetUrl={targetUrl}
         connecting={connecting}
+        status={connectStatus}
         error={authError}
         protocolMismatch={protocolMismatch}
         onConnect={(t) => void handleConnect(t)}

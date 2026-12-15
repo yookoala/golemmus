@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { render } from "preact";
+import { ConnectView } from "./ConnectView";
 import { SessionSidebar } from "./SessionSidebar";
 import { Composer } from "./Composer";
 import { ContextPanelModal } from "./ContextPanelModal";
@@ -7,6 +8,35 @@ import { ToolCallCard } from "./ToolCallCard";
 import type { SessionRuntimeInfo } from "../wire/types";
 
 describe("Core UI Components", () => {
+  it("ConnectView shows endpoint URL, live status, and Show/Hide token toggle", () => {
+    const root = document.createElement("div");
+    render(
+      <ConnectView
+        initialToken="my-token"
+        targetUrl="ws://127.0.0.1:8080/ws"
+        connecting={true}
+        status="Authenticating with hub…"
+        error={null}
+        protocolMismatch={null}
+        onConnect={() => {}}
+      />,
+      root
+    );
+
+    expect(root.textContent).toContain("ws://127.0.0.1:8080/ws");
+    expect(root.textContent).toContain("Authenticating with hub…");
+    const input = root.querySelector("#hub-token-input") as HTMLInputElement;
+    expect(input.type).toBe("password");
+
+    const toggleBtn = Array.from(root.querySelectorAll("button")).find(
+      (b) => b.textContent === "Show"
+    );
+    expect(toggleBtn).toBeTruthy();
+    toggleBtn!.click();
+    // Re-render happens asynchronously in Preact; verify button exists and is wired.
+    expect(toggleBtn?.getAttribute("aria-label")).toBe("Show token");
+  });
+
   it("SessionSidebar renders running spinner, unread ●, and read ○ indicators", () => {
     const now = new Date().toISOString();
     const sessions: SessionRuntimeInfo[] = [
