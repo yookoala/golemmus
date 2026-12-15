@@ -1,0 +1,349 @@
+export const PROTOCOL_VERSION = 1;
+export const MIN_PROTOCOL_VERSION = 1;
+
+export interface WireRequest {
+  id: string;
+  method: string;
+  params?: unknown;
+}
+
+export interface WireResponse<T = unknown> {
+  id: string;
+  result?: T;
+  error?: string;
+}
+
+export interface WireNotification<T = unknown> {
+  method: string;
+  params: T;
+}
+
+export interface AuthParams {
+  token: string;
+}
+
+export interface AuthResult {
+  ok: boolean;
+  protocol_version?: number;
+}
+
+export interface PingResult {
+  status: string;
+  protocol_version?: number;
+}
+
+export type SessionLifecycleState = "running" | "attached" | "idle";
+export type SessionRole = "controller" | "viewer" | "";
+
+export interface SessionSummary {
+  id: string;
+  directory: string;
+  title: string;
+  preview: string;
+  version: number;
+  updated_at: string;
+  unread?: boolean;
+}
+
+export interface SessionRuntimeInfo extends SessionSummary {
+  live: boolean;
+  state: SessionLifecycleState;
+}
+
+export interface OutputChunk {
+  stream: "stdout" | "stderr";
+  data: string;
+}
+
+export interface ToolDiffDisplay {
+  path: string;
+  operation: string;
+  old_start_line?: number;
+  new_start_line?: number;
+  before_context?: string[];
+  after_context?: string[];
+  old_text?: string;
+  new_text?: string;
+  lines_added?: number;
+  lines_removed?: number;
+}
+
+export interface ToolFileDisplay {
+  path: string;
+  start_line?: number;
+  end_line?: number;
+  total_lines?: number;
+  size_bytes?: number;
+  is_dir?: boolean;
+  entry_count?: number;
+}
+
+export interface ToolDisplay {
+  kind: string;
+  diff?: ToolDiffDisplay;
+  file?: ToolFileDisplay;
+  truncated?: boolean;
+}
+
+export interface ToolInvocation {
+  call_id: string;
+  name: string;
+  arguments: string;
+  intent?: string;
+  result?: string;
+  error?: string;
+  bash_job_id?: string;
+  bash_state?: string;
+  bash_exit_code?: number;
+  output_chunks?: OutputChunk[];
+  display?: ToolDisplay;
+}
+
+export type TranscriptItemKind =
+  | "user_message"
+  | "assistant_text"
+  | "reasoning"
+  | "tool_invocation"
+  | "notice"
+  | "subagent_setup";
+
+export type TranscriptState =
+  | "running"
+  | "streaming"
+  | "succeeded"
+  | "failed"
+  | "canceled"
+  | "incomplete";
+
+export interface TranscriptItem {
+  id: string;
+  turn_id: string;
+  generation_id?: string;
+  kind: TranscriptItemKind;
+  state: TranscriptState;
+  stateful?: boolean;
+  text?: string;
+  target_item_id?: string;
+  model?: string;
+  provider?: string;
+  tool?: ToolInvocation;
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface TranscriptTurn {
+  id: string;
+  state: TranscriptState;
+}
+
+export interface TranscriptGeneration {
+  id: string;
+  turn_id: string;
+  state: TranscriptState;
+}
+
+export interface TranscriptWindow {
+  items: TranscriptItem[];
+  turns: TranscriptTurn[];
+  generations: TranscriptGeneration[];
+}
+
+export interface SessionsAttachResult {
+  session_id: string;
+  role: SessionRole;
+  attach_seq: number;
+  oldest_seq?: number;
+  attach_id?: string;
+  session?: SessionSummary;
+  window?: TranscriptWindow;
+  total_items?: number;
+}
+
+export interface TranscriptTailParams {
+  session_id?: string;
+  limit?: number;
+  before_item_id?: string;
+}
+
+export interface TranscriptTailResult {
+  window: TranscriptWindow;
+  oldest_item_id?: string;
+  has_more: boolean;
+  total_items: number;
+}
+
+export interface EventsSubscribeResult {
+  attach_seq: number;
+  oldest_seq: number;
+}
+
+export interface EventGapParams {
+  from_seq: number;
+  oldest_seq: number;
+}
+
+export interface SessionStatus {
+  error?: string;
+  ownership_lost?: boolean;
+  title?: string;
+}
+
+export interface SessionStateParams {
+  session_id: string;
+  role?: SessionRole;
+  state: SessionLifecycleState;
+  unread?: boolean;
+}
+
+export interface TranscriptResetParams {
+  session_id: string;
+  reason?: string;
+}
+
+export interface ToolCallFrame {
+  call_id: string;
+  name: string;
+  arguments: string;
+  intent?: string;
+  result?: string;
+  error?: string;
+  state: string;
+  bash_job_id?: string;
+  bash_state?: string;
+  bash_exit_code?: number;
+  output_chunks?: OutputChunk[];
+  display?: ToolDisplay;
+}
+
+export interface CommandEvent {
+  request_id: string;
+  name: string;
+  status: string;
+  code?: string;
+  message?: string;
+}
+
+export interface SelectionOption {
+  id: string;
+  label: string;
+  description?: string;
+  provider_key?: string;
+  model_id?: string;
+  selected?: boolean;
+  disabled?: boolean;
+}
+
+export interface SelectionRequest {
+  name: string;
+  interaction: string;
+  command_id: string;
+  title: string;
+  description?: string;
+  options: SelectionOption[];
+  continuation: unknown;
+  cancellable: boolean;
+}
+
+export interface ModelState {
+  provider_key: string;
+  provider_name: string;
+  model_id: string;
+}
+
+export interface AgentState {
+  name: string;
+  description?: string;
+}
+
+export interface ExecutorState {
+  id?: string;
+  label?: string;
+  is_remote?: boolean;
+}
+
+export interface EventFrame {
+  seq: number;
+  kind: string;
+  actor_id: string;
+  actor_type: string;
+  turn_id?: string;
+  generation_id?: string;
+  generation_state?: string;
+  tool_call?: ToolCallFrame;
+  command?: CommandEvent;
+  selection?: SelectionRequest;
+  model_state?: ModelState;
+  executor_state?: ExecutorState;
+  agent_state?: AgentState;
+  subagent_id?: string;
+  parent_actor_id?: string;
+  content?: string;
+  type: string;
+  end: boolean;
+  phase?: string;
+  detail?: string;
+  occurred_at: string;
+}
+
+export interface CommandUIResult {
+  option_id?: string;
+  cancelled?: boolean;
+  action?: string;
+}
+
+export interface UserCommand {
+  name: string;
+  arguments?: string[];
+  continuation?: unknown;
+  result?: CommandUIResult;
+}
+
+export interface AgentRequest {
+  Kind: "user" | "user_command";
+  Content?: string;
+  TurnID?: string;
+  ID?: string;
+  Command?: UserCommand;
+}
+
+export interface CommandInfo {
+  Name: string;
+  Description: string;
+}
+
+export interface ContextUsageSnapshot {
+  provider_name?: string;
+  model_id?: string;
+  context_size?: number;
+  trigger_tokens?: number;
+  total_tokens: number;
+  system_tokens: number;
+  tool_schema_tokens: number;
+  user_tokens: number;
+  assistant_tokens: number;
+  tool_io_tokens: number;
+  message_count: number;
+  user_count: number;
+  assistant_count: number;
+  tool_call_count: number;
+  tool_schema_count: number;
+  estimated: boolean;
+}
+
+export interface ContextUsageResult {
+  usage: ContextUsageSnapshot;
+}
+
+export interface ModelDetails {
+  provider_key: string;
+  provider_name?: string;
+  provider_type?: string;
+  model_id: string;
+  context_size?: number;
+  attributes?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface ModelInfoResult {
+  details: ModelDetails;
+}

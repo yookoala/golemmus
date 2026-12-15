@@ -1,0 +1,352 @@
+import type { WireTransport } from "./transport";
+import {
+  MIN_PROTOCOL_VERSION,
+  type AgentRequest,
+  type AuthResult,
+  type CommandInfo,
+  type ContextUsageResult,
+  type EventFrame,
+  type EventGapParams,
+  type EventsSubscribeResult,
+  type ModelInfoResult,
+  type PingResult,
+  type SessionRuntimeInfo,
+  type SessionStateParams,
+  type SessionStatus,
+  type SessionsAttachResult,
+  type TranscriptResetParams,
+  type TranscriptTailParams,
+  type TranscriptTailResult,
+  type UserCommand,
+  type WireNotification,
+  type WireRequest,
+  type WireResponse,
+} from "./types";
+
+export class ProtocolMismatchError extends Error {
+  readonly hubVersion: number;
+  readonly minRequired: number;
+
+  constructor(hubVersion: number, minRequired: number) {
+    super(
+      `Incompatible hub protocol version: hub reported v${hubVersion}, client requires >= v${minRequired}`
+    );
+    this.name = "ProtocolMismatchError";
+    this.hubVersion = hubVersion;
+    this.minRequired = minRequired;
+  }
+}
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+export interface WireClientOptions {
+  rpcTimeoutMs?: number;
+}
+
+export class WireClient {
+  private transport: WireTransport;
+  private rpcTimeoutMs: number;
+  private nextId = 1;
+  private pending = new Map<string, PendingCall>();
+  private closed = false;
+  private lastSeq = 0;
+
+  private eventListeners = new Set<(ev: EventFrame) => void>();
+  private eventGapListeners = new Set<(gap: EventGapParams, needTailRefresh: boolean) => void>();
+  private sessionStatusListeners = new Set<(status: SessionStatus) => void>();
+  private sessionStateListeners = new Set<(state: SessionStateParams) => void>();
+  private transcriptResetListeners = new Set<(reset: TranscriptResetParams) => void>();
+  private closeListeners = new Set<(reason?: string) => void>();
+
+  constructor(transport: WireTransport, opts: WireClientOptions = {}) {
+    this.transport = transport;
+    this.rpcTimeoutMs = opts.rpcTimeoutMs ?? 30000;
+    this.transport.onFrame((raw) => this.handleFrame(raw));
+    this.transport.onClose((reason) => this.handleClose(reason));
+  }
+
+  getLastSeq(): number {
+    return this.lastSeq;
+  }
+
+  resetSeq(seq = 0): void {
+    this.lastSeq = seq;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  onEvent(fn: (ev: EventFrame) => void): () => void {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
+  }
+
+  onEventGap(fn: (gap: EventGapParams, needTailRefresh: boolean) => void): () => void {
+    this.eventGapListeners.add(fn);
+    return () => this.eventGapListeners.delete(fn);
+  }
+
+  onSessionStatus(fn: (status: SessionStatus) => void): () => void {
+    this.sessionStatusListeners.add(fn);
+    return () => this.sessionStatusListeners.delete(fn);
+  }
+
+  onSessionState(fn: (state: SessionStateParams) => void): () => void {
+    this.sessionStateListeners.add(fn);
+    return () => this.sessionStateListeners.delete(fn);
+  }
+
+  onTranscriptReset(fn: (reset: TranscriptResetParams) => void): () => void {
+    this.transcriptResetListeners.add(fn);
+    return () => this.transcriptResetListeners.delete(fn);
+  }
+
+  onClose(fn: (reason?: string) => void): () => void {
+    this.closeListeners.add(fn);
+    return () => this.closeListeners.delete(fn);
+  }
+
+  close(): void {
+    this.transport.close();
+  }
+
+  call<T = unknown>(method: string, params?: unknown, timeoutMs = this.rpcTimeoutMs): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error("WireClient is closed"));
+    }
+    const id = `rpc-${this.nextId++}`;
+    const req: WireRequest = params === undefined ? { id, method } : { id, method, params };
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      try {
+        this.transport.send(JSON.stringify(req));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async authenticate(token: string): Promise<AuthResult> {
+    const res = await this.call<AuthResult>("auth", { token });
+    if (!res?.ok) {
+      throw new Error("authentication failed");
+    }
+    const hubVersion = res.protocol_version ?? 0;
+    if (hubVersion < MIN_PROTOCOL_VERSION) {
+      throw new ProtocolMismatchError(hubVersion, MIN_PROTOCOL_VERSION);
+    }
+    return res;
+  }
+
+  ping(): Promise<PingResult> {
+    return this.call<PingResult>("ping");
+  }
+
+  sessionsList(directory?: string): Promise<SessionRuntimeInfo[]> {
+    return this.call<SessionRuntimeInfo[]>("sessions_list", directory ? { directory } : {});
+  }
+
+  sessionsDirectories(): Promise<string[]> {
+    return this.call<string[]>("sessions_directories");
+  }
+
+  sessionsCreate(directory?: string): Promise<SessionsAttachResult> {
+    return this.call<SessionsAttachResult>("sessions_create", directory ? { directory } : {});
+  }
+
+  sessionsAttach(sessionId: string): Promise<SessionsAttachResult> {
+    return this.call<SessionsAttachResult>("sessions_attach", { session_id: sessionId });
+  }
+
+  sessionsView(sessionId: string): Promise<SessionsAttachResult> {
+    return this.call<SessionsAttachResult>("sessions_view", { session_id: sessionId });
+  }
+
+  sessionsTakeover(sessionId: string): Promise<SessionsAttachResult> {
+    return this.call<SessionsAttachResult>("sessions_takeover", { session_id: sessionId });
+  }
+
+  sessionsDetach(sessionId: string): Promise<{ accepted: boolean }> {
+    return this.call<{ accepted: boolean }>("sessions_detach", { session_id: sessionId });
+  }
+
+  sessionsDelete(sessionId: string): Promise<{ deleted: boolean }> {
+    return this.call<{ deleted: boolean }>("sessions_delete", { session_id: sessionId });
+  }
+
+  sessionsRename(title: string): Promise<{ title: string }> {
+    return this.call<{ title: string }>("sessions_rename", { title });
+  }
+
+  restoreCommit(attachId: string): Promise<{ committed: boolean }> {
+    return this.call<{ committed: boolean }>("restore_commit", { attach_id: attachId });
+  }
+
+  restoreReject(attachId: string, reason?: string): Promise<{ rejected: boolean }> {
+    return this.call<{ rejected: boolean }>("restore_reject", { attach_id: attachId, reason });
+  }
+
+  eventsSubscribe(fromSeq: number, sessionId?: string): Promise<EventsSubscribeResult> {
+    const params: Record<string, unknown> = { from_seq: fromSeq };
+    if (sessionId) {
+      params.session_id = sessionId;
+    }
+    return this.call<EventsSubscribeResult>("events_subscribe", params);
+  }
+
+  transcriptTail(params: TranscriptTailParams = {}): Promise<TranscriptTailResult> {
+    return this.call<TranscriptTailResult>("transcript_tail", params);
+  }
+
+  send(request: AgentRequest): Promise<{ accepted: boolean }> {
+    return this.call<{ accepted: boolean }>("send", { request });
+  }
+
+  sendUserMessage(content: string, turnId?: string): Promise<{ accepted: boolean }> {
+    return this.send({
+      Kind: "user",
+      Content: content,
+      TurnID: turnId,
+    });
+  }
+
+  sendCommand(command: UserCommand): Promise<{ accepted: boolean }> {
+    return this.send({
+      Kind: "user_command",
+      Command: command,
+    });
+  }
+
+  terminate(): Promise<unknown> {
+    return this.call("terminate");
+  }
+
+  contextUsage(sessionId?: string): Promise<ContextUsageResult> {
+    return this.call<ContextUsageResult>("context_usage", sessionId ? { session_id: sessionId } : {});
+  }
+
+  modelInfo(providerKey: string, modelId: string, sessionId?: string): Promise<ModelInfoResult> {
+    const params: Record<string, unknown> = {
+      provider_key: providerKey,
+      model_id: modelId,
+    };
+    if (sessionId) {
+      params.session_id = sessionId;
+    }
+    return this.call<ModelInfoResult>("model_info", params);
+  }
+
+  commandsList(): Promise<CommandInfo[]> {
+    return this.call<CommandInfo[]>("commands_list");
+  }
+
+  private handleFrame(raw: string): void {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (typeof parsed.id === "string" && parsed.id !== "") {
+      const resp = parsed as unknown as WireResponse;
+      const pending = this.pending.get(resp.id);
+      if (!pending) return;
+      this.pending.delete(resp.id);
+      clearTimeout(pending.timer);
+      if (resp.error) {
+        pending.reject(new Error(resp.error));
+      } else {
+        pending.resolve(resp.result);
+      }
+      return;
+    }
+
+    if (typeof parsed.method === "string") {
+      const notif = parsed as unknown as WireNotification;
+      this.handleNotification(notif);
+    }
+  }
+
+  private handleNotification(notif: WireNotification): void {
+    switch (notif.method) {
+      case "event": {
+        const ev = notif.params as EventFrame;
+        if (ev.seq > 0) {
+          if (ev.seq <= this.lastSeq) {
+            return; // deduplicate replayed frame
+          }
+          this.lastSeq = ev.seq;
+        }
+        for (const fn of this.eventListeners) {
+          fn(ev);
+        }
+        break;
+      }
+      case "event_gap": {
+        const gap = notif.params as EventGapParams;
+        const needTailRefresh = gap.oldest_seq > 0 && gap.oldest_seq > this.lastSeq + 1;
+        // Automatically re-subscribe from our last delivered sequence.
+        void this.eventsSubscribe(this.lastSeq).catch(() => {
+          // Connection may be closing; handled by onClose.
+        });
+        for (const fn of this.eventGapListeners) {
+          fn(gap, needTailRefresh);
+        }
+        break;
+      }
+      case "session_status": {
+        const status = notif.params as SessionStatus;
+        for (const fn of this.sessionStatusListeners) {
+          fn(status);
+        }
+        break;
+      }
+      case "session_state": {
+        const state = notif.params as SessionStateParams;
+        for (const fn of this.sessionStateListeners) {
+          fn(state);
+        }
+        break;
+      }
+      case "transcript_reset": {
+        const reset = notif.params as TranscriptResetParams;
+        for (const fn of this.transcriptResetListeners) {
+          fn(reset);
+        }
+        break;
+      }
+    }
+  }
+
+  private handleClose(reason?: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    const err = new Error(reason || "Connection closed");
+    for (const [, pending] of this.pending) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+    }
+    this.pending.clear();
+    for (const fn of this.closeListeners) {
+      fn(reason);
+    }
+  }
+}

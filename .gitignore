@@ -26,3 +26,7 @@
 /temp/
 /tmp/
 __pycache__/
+
+# Web UI build artifacts
+web/node_modules/
+web/dist/
