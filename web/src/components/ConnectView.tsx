@@ -1,13 +1,19 @@
 import { useState } from "preact/hooks";
+import type { SavedHubProfile } from "../storage/hubs";
+import { loadHubToken } from "../storage/hubs";
 
 export type TransportMode = "ws" | "webrtc";
 
 export interface ConnectSubmitPayload {
   mode: TransportMode;
   token: string;
+  wsUrl?: string;
   signalUrl?: string;
   hubId?: string;
   fingerprint?: string;
+  profileId?: string;
+  profileName?: string;
+  rememberToken?: boolean;
 }
 
 export interface ConnectViewProps {
@@ -16,11 +22,13 @@ export interface ConnectViewProps {
   initialSignalUrl?: string;
   initialHubId?: string;
   initialFingerprint?: string;
+  savedHubs?: SavedHubProfile[];
   targetUrl: string;
   connecting: boolean;
   status: string | null;
   error: string | null;
   protocolMismatch: string | null;
+  onDeleteSavedHub?: (id: string) => void;
   onConnect: (payload: ConnectSubmitPayload) => void;
 }
 
@@ -30,19 +38,25 @@ export function ConnectView({
   initialSignalUrl = "",
   initialHubId = "",
   initialFingerprint = "",
+  savedHubs = [],
   targetUrl,
   connecting,
   status,
   error,
   protocolMismatch,
+  onDeleteSavedHub,
   onConnect,
 }: ConnectViewProps) {
   const [mode, setMode] = useState<TransportMode>(initialMode);
   const [token, setToken] = useState(initialToken);
   const [showToken, setShowToken] = useState(false);
+  const [wsUrl, setWsUrl] = useState(targetUrl);
   const [signalUrl, setSignalUrl] = useState(initialSignalUrl);
   const [hubId, setHubId] = useState(initialHubId);
   const [fingerprint, setFingerprint] = useState(initialFingerprint);
+  const [profileId, setProfileId] = useState<string | undefined>(undefined);
+  const [profileName, setProfileName] = useState("");
+  const [rememberToken, setRememberToken] = useState(false);
 
   const canSubmit =
     !connecting &&
@@ -55,10 +69,30 @@ export function ConnectView({
     onConnect({
       mode,
       token: token.trim(),
+      wsUrl: mode === "ws" ? wsUrl.trim() || targetUrl : undefined,
       signalUrl: mode === "webrtc" ? signalUrl.trim() : undefined,
       hubId: mode === "webrtc" ? hubId.trim() : undefined,
       fingerprint: mode === "webrtc" ? fingerprint.trim() || undefined : undefined,
+      profileId,
+      profileName: profileName.trim() || undefined,
+      rememberToken,
     });
+  };
+
+  const selectSavedHub = (hub: SavedHubProfile) => {
+    setProfileId(hub.id);
+    setProfileName(hub.name);
+    setMode(hub.mode);
+    if (hub.wsUrl) setWsUrl(hub.wsUrl);
+    setSignalUrl(hub.signalUrl || "");
+    setHubId(hub.hubId || "");
+    // Always load & enforce pinned fingerprint on reconnect from Saved Hubs.
+    setFingerprint(hub.pinnedFingerprint || "");
+    setRememberToken(Boolean(hub.rememberToken));
+    const savedTok = loadHubToken(hub.id);
+    if (savedTok) {
+      setToken(savedTok);
+    }
   };
 
   const updateToken = (e: Event) => {
@@ -75,6 +109,43 @@ export function ConnectView({
             <p class="muted">Connect to your running golemmus-hub</p>
           </div>
         </div>
+
+        {savedHubs.length > 0 && (
+          <div class="saved-hubs-section">
+            <div class="field-label">Saved Hubs</div>
+            <div class="saved-hubs-list">
+              {savedHubs.map((hub) => (
+                <div
+                  key={hub.id}
+                  class={`saved-hub-chip ${profileId === hub.id ? "saved-hub-chip-active" : ""}`}
+                  onClick={() => selectSavedHub(hub)}
+                >
+                  <div class="saved-hub-info">
+                    <strong>{hub.name}</strong>
+                    <span class="muted">
+                      {hub.mode === "webrtc" ? "WebRTC" : "WS"}
+                      {hub.pinnedFingerprint ? " · pinned" : ""}
+                    </span>
+                  </div>
+                  {onDeleteSavedHub && (
+                    <button
+                      type="button"
+                      class="btn-ghost btn-xs btn-danger-text"
+                      aria-label={`Remove ${hub.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteSavedHub(hub.id);
+                        if (profileId === hub.id) setProfileId(undefined);
+                      }}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div class="mode-tabs" role="tablist" aria-label="Connection transport">
           <button
@@ -101,7 +172,7 @@ export function ConnectView({
 
         {mode === "ws" && (
           <div class="connect-target muted">
-            <span>Endpoint:</span> <code>{targetUrl}</code>
+            <span>Endpoint:</span> <code>{wsUrl || targetUrl}</code>
           </div>
         )}
 
@@ -196,6 +267,30 @@ export function ConnectView({
               {showToken ? "Hide" : "Show"}
             </button>
           </div>
+
+          <label class="field-label" for="hub-profile-name">
+            Profile Name (optional, saves hub)
+          </label>
+          <input
+            id="hub-profile-name"
+            class="input input-sm"
+            type="text"
+            placeholder={mode === "webrtc" ? "e.g. Home Devbox (WebRTC)" : "e.g. Localhost"}
+            value={profileName}
+            onInput={(e) => setProfileName((e.target as HTMLInputElement).value)}
+            disabled={connecting}
+          />
+
+          <label class="checkbox-row">
+            <input
+              type="checkbox"
+              checked={rememberToken}
+              onChange={(e) => setRememberToken((e.target as HTMLInputElement).checked)}
+              disabled={connecting}
+            />
+            <span>Remember token on this browser (default: session only)</span>
+          </label>
+
           <button
             type="submit"
             class="btn-primary"

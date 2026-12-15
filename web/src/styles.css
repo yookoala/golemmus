@@ -211,6 +211,27 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .ctx-legend-val { margin-left: auto; }
 .ctx-meta { display: flex; gap: 1rem; font-size: 12px; flex-wrap: wrap; }
 
+/* Phase 4: Saved Hubs, Diagnostics Badge, Parity Modals */
+.saved-hubs-section { margin-bottom: 0.9rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.saved-hubs-list { display: flex; flex-direction: column; gap: 0.35rem; max-height: 150px; overflow-y: auto; }
+.saved-hub-chip { display: flex; align-items: center; justify-content: space-between; padding: 0.4rem 0.6rem; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); cursor: pointer; }
+.saved-hub-chip:hover, .saved-hub-chip-active { border-color: var(--accent); background: var(--bg-panel); }
+.saved-hub-info { display: flex; flex-direction: column; font-size: 12px; }
+.topbar-right { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
+.diag-pill { font-size: 11px; color: var(--muted); background: var(--bg); border: 1px solid var(--border); padding: 0.15rem 0.5rem; border-radius: 999px; }
+.modal-header-actions { display: flex; align-items: center; gap: 0.4rem; }
+.section-subtitle { margin: 0 0 0.5rem; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.parity-split { display: grid; grid-template-columns: 1fr 1.3fr; gap: 0.85rem; min-height: 260px; }
+.parity-list, .rewind-list { display: flex; flex-direction: column; gap: 0.45rem; }
+.parity-detail { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 0.75rem; max-height: 380px; overflow-y: auto; }
+.parity-row { padding: 0.55rem 0.65rem; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); cursor: pointer; }
+.parity-row:hover, .parity-row-active { border-color: var(--accent); }
+.parity-row-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 13px; }
+.parity-row-meta { display: flex; justify-content: space-between; gap: 0.5rem; font-size: 11px; margin-top: 0.25rem; }
+.parity-row-actions { display: flex; gap: 0.4rem; margin-top: 0.45rem; flex-wrap: wrap; }
+.bash-cmd-preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; font-size: 12px; }
+.subagent-transcript { display: flex; flex-direction: column; gap: 0.6rem; }
+
 .mobile-only { display: none; }
 @media (max-width: 780px) {
   .mobile-only { display: inline-flex; }

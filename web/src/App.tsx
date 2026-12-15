@@ -1,20 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { WireTransport } from "./wire/transport";
+import type { TransportDiagnostics, WireTransport } from "./wire/transport";
 import { defaultWebSocketURL, WebSocketTransport } from "./wire/ws_transport";
 import { WebRTCTransport } from "./wire/webrtc_transport";
 import { ProtocolMismatchError, WireClient } from "./wire/client";
 import type {
+  BashJobState,
   ContextUsageSnapshot,
   EventFrame,
+  ExecutorsListResult,
+  ImportedSessionRecord,
   ModelDetails,
   ModelState,
+  RewindTimelineResult,
+  SandboxStartParams,
   SelectionOption,
   SelectionRequest,
   SessionRole,
   SessionRuntimeInfo,
   SessionsAttachResult,
+  SessionsExportParams,
+  SubagentSummary,
   TranscriptItem,
 } from "./wire/types";
+import {
+  deleteHubProfile,
+  loadSavedHubs,
+  saveHubProfile,
+  saveHubToken,
+  type SavedHubProfile,
+} from "./storage/hubs";
 import { extractAndScrubPairingFragment } from "./lib/auth_fragment";
 import { applyEventToTranscript } from "./lib/transcript_reducer";
 import { ConnectView, type ConnectSubmitPayload } from "./components/ConnectView";
@@ -23,6 +37,11 @@ import { TranscriptView } from "./components/TranscriptView";
 import { Composer } from "./components/Composer";
 import { ModelSelectorModal } from "./components/ModelSelectorModal";
 import { ContextPanelModal } from "./components/ContextPanelModal";
+import { SubagentsModal } from "./components/SubagentsModal";
+import { BashJobsModal } from "./components/BashJobsModal";
+import { RewindModal } from "./components/RewindModal";
+import { ExecutorsModal } from "./components/ExecutorsModal";
+import { SessionIOModal } from "./components/SessionIOModal";
 
 export interface AppProps {
   connectTransport?: () => Promise<WireTransport>;
@@ -38,6 +57,27 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
 
   const [pairing] = useState(() => extractAndScrubPairingFragment());
   const [targetUrl] = useState<string>(() => defaultWebSocketURL());
+  const [savedHubs, setSavedHubs] = useState<SavedHubProfile[]>(() => loadSavedHubs());
+  const [diag, setDiag] = useState<TransportDiagnostics | null>(null);
+  const [pingRttMs, setPingRttMs] = useState<number | null>(null);
+
+  const [subagentsOpen, setSubagentsOpen] = useState(false);
+  const [subagentsLoading, setSubagentsLoading] = useState(false);
+  const [subagents, setSubagents] = useState<SubagentSummary[]>([]);
+
+  const [bashOpen, setBashOpen] = useState(false);
+  const [bashLoading, setBashLoading] = useState(false);
+  const [bashJobs, setBashJobs] = useState<BashJobState[]>([]);
+
+  const [rewindOpen, setRewindOpen] = useState(false);
+  const [rewindLoading, setRewindLoading] = useState(false);
+  const [rewindTimeline, setRewindTimeline] = useState<RewindTimelineResult | null>(null);
+
+  const [executorsOpen, setExecutorsOpen] = useState(false);
+  const [executorsLoading, setExecutorsLoading] = useState(false);
+  const [executorsData, setExecutorsData] = useState<ExecutorsListResult | null>(null);
+
+  const [sessionIOOpen, setSessionIOOpen] = useState(false);
   const [connected, setConnected] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [connectStatus, setConnectStatus] = useState<string | null>(null);
@@ -278,9 +318,36 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         setConnectStatus("Authenticating with hub…");
         await client.authenticate(payload.token);
         setConnectStatus("Loading sessions…");
+
+        // Persist saved hub profile (with pinned DTLS fingerprint) if named or updated.
+        const remoteFp =
+          transport instanceof WebRTCTransport
+            ? transport.remoteFingerprint
+            : payload.fingerprint;
+        if (payload.profileName || payload.profileId) {
+          const id = payload.profileId || `hub-${Date.now()}`;
+          const updated = saveHubProfile({
+            id,
+            name:
+              payload.profileName ||
+              (payload.mode === "webrtc" ? `WebRTC (${payload.hubId})` : "Localhost"),
+            mode: payload.mode,
+            wsUrl: payload.wsUrl,
+            signalUrl: payload.signalUrl,
+            hubId: payload.hubId,
+            pinnedFingerprint: remoteFp,
+            rememberToken: Boolean(payload.rememberToken),
+            lastConnectedAt: new Date().toISOString(),
+          });
+          setSavedHubs(updated);
+          saveHubToken(id, payload.token, Boolean(payload.rememberToken));
+        }
+
         setConnected(true);
         setConnecting(false);
         setConnectStatus(null);
+        void client.getTransportDiagnostics().then(setDiag).catch(() => {});
+        void client.measurePingRTT().then(setPingRttMs).catch(() => {});
         await refreshSessions(client);
       } catch (err) {
         clientRef.current?.close();
@@ -312,6 +379,22 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       clientRef.current?.close();
     };
   }, []);
+
+  // Periodically refresh ping RTT & WebRTC transport diagnostics while connected.
+  useEffect(() => {
+    if (!connected) {
+      setDiag(null);
+      setPingRttMs(null);
+      return;
+    }
+    const timer = setInterval(() => {
+      const c = clientRef.current;
+      if (!c || c.isClosed()) return;
+      void c.measurePingRTT().then(setPingRttMs).catch(() => {});
+      void c.getTransportDiagnostics().then(setDiag).catch(() => {});
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [connected]);
 
   const handleDisconnect = () => {
     clientRef.current?.close();
@@ -523,6 +606,101 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     }
   };
 
+  // Phase 4 parity handlers
+  const refreshSubagents = async () => {
+    const client = clientRef.current;
+    if (!client || !activeSessionRef.current) return;
+    setSubagentsLoading(true);
+    try {
+      const res = await client.subagentsState(activeSessionRef.current);
+      setSubagents(res.subagents || []);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubagentsLoading(false);
+    }
+  };
+
+  const refreshBashJobs = async () => {
+    const client = clientRef.current;
+    if (!client || !activeSessionRef.current) return;
+    setBashLoading(true);
+    try {
+      const res = await client.bashJobsState(activeSessionRef.current);
+      setBashJobs(res.jobs || []);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBashLoading(false);
+    }
+  };
+
+  const refreshRewind = async () => {
+    const client = clientRef.current;
+    if (!client || !activeSessionRef.current) return;
+    setRewindLoading(true);
+    try {
+      const res = await client.rewindTimeline();
+      setRewindTimeline(res);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRewindLoading(false);
+    }
+  };
+
+  const refreshExecutors = async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    setExecutorsLoading(true);
+    try {
+      const res = await client.executorsList();
+      setExecutorsData(res);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExecutorsLoading(false);
+    }
+  };
+
+  const handleExportSessions = async (params: SessionsExportParams) => {
+    const client = clientRef.current;
+    if (!client) return null;
+    const res = await client.sessionsExport(params);
+    const bin = atob(res.archive);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: "application/gzip" });
+    const url = URL.createObjectURL(blob);
+    const filename = `golemmus-sessions-${new Date().toISOString().slice(0, 10)}.tar.gz`;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    return { filename, count: res.count };
+  };
+
+  const handleImportSessions = async (
+    base64Archive: string,
+    conflictPolicy: string,
+    dryRun: boolean
+  ): Promise<ImportedSessionRecord[]> => {
+    const client = clientRef.current;
+    if (!client) return [];
+    const res = await client.sessionsImport({
+      archive: base64Archive,
+      conflict_policy: conflictPolicy,
+      dry_run: dryRun,
+    });
+    if (!dryRun) {
+      await refreshSessions(client);
+    }
+    return res.sessions || [];
+  };
+
   if (!connected) {
     return (
       <ConnectView
@@ -531,11 +709,13 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         initialSignalUrl={pairing.signalUrl || ""}
         initialHubId={pairing.hubId || ""}
         initialFingerprint={pairing.fingerprint || ""}
+        savedHubs={savedHubs}
         targetUrl={targetUrl}
         connecting={connecting}
         status={connectStatus}
         error={authError}
         protocolMismatch={protocolMismatch}
+        onDeleteSavedHub={(id) => setSavedHubs(deleteHubProfile(id))}
         onConnect={(p) => void handleConnect(p)}
       />
     );
@@ -581,6 +761,65 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             </div>
           </div>
           <div class="topbar-right">
+            {diag && (
+              <span
+                class="diag-pill"
+                title={`Transport: ${diag.label}${pingRttMs !== null ? ` (${pingRttMs}ms RTT)` : ""}`}
+              >
+                {diag.label}
+                {pingRttMs !== null ? ` · ${pingRttMs}ms` : ""}
+              </span>
+            )}
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              disabled={!activeSessionId}
+              onClick={() => {
+                setSubagentsOpen(true);
+                void refreshSubagents();
+              }}
+            >
+              Subagents
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              disabled={!activeSessionId}
+              onClick={() => {
+                setBashOpen(true);
+                void refreshBashJobs();
+              }}
+            >
+              Bash
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              disabled={!activeSessionId}
+              onClick={() => {
+                setRewindOpen(true);
+                void refreshRewind();
+              }}
+            >
+              Rewind
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              onClick={() => {
+                setExecutorsOpen(true);
+                void refreshExecutors();
+              }}
+            >
+              Executors
+            </button>
+            <button
+              type="button"
+              class="btn-ghost btn-xs"
+              onClick={() => setSessionIOOpen(true)}
+            >
+              Export/Import
+            </button>
             {activeRole && (
               <span
                 class={`role-pill ${
@@ -650,6 +889,108 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           onCompact={() => void handleCompact()}
           onRefresh={() => void fetchContextUsage()}
           onClose={() => setContextOpen(false)}
+        />
+      )}
+
+      {subagentsOpen && (
+        <SubagentsModal
+          subagents={subagents}
+          loading={subagentsLoading}
+          isController={activeRole === "controller"}
+          onRefresh={() => void refreshSubagents()}
+          onInspect={async (id) => {
+            const c = clientRef.current;
+            if (!c) return null;
+            return c.subagentInspect(id, 50, undefined, activeSessionRef.current || undefined);
+          }}
+          onBackground={async (id) => {
+            await clientRef.current?.backgroundSubagent(id);
+            await refreshSubagents();
+          }}
+          onTerminate={async (id) => {
+            await clientRef.current?.terminateSubagent(id);
+            await refreshSubagents();
+          }}
+          onClose={() => setSubagentsOpen(false)}
+        />
+      )}
+
+      {bashOpen && (
+        <BashJobsModal
+          jobs={bashJobs}
+          loading={bashLoading}
+          isController={activeRole === "controller"}
+          onRefresh={() => void refreshBashJobs()}
+          onInspect={async (jobId) => {
+            const c = clientRef.current;
+            if (!c) return null;
+            return c.bashJobInspect(jobId, activeSessionRef.current || undefined);
+          }}
+          onBackgroundActive={async () => {
+            await clientRef.current?.backgroundBash();
+            await refreshBashJobs();
+          }}
+          onTerminate={async (jobId) => {
+            await clientRef.current?.bashJobTerminate(jobId, activeSessionRef.current || undefined);
+            await refreshBashJobs();
+          }}
+          onClose={() => setBashOpen(false)}
+        />
+      )}
+
+      {rewindOpen && (
+        <RewindModal
+          timeline={rewindTimeline}
+          loading={rewindLoading}
+          isController={activeRole === "controller"}
+          onPreview={async () => {
+            const c = clientRef.current;
+            if (!c) return null;
+            const res = await c.rewindPreview();
+            return JSON.stringify(res.transcript, null, 2);
+          }}
+          onExecute={async (targetId, mode) => {
+            const c = clientRef.current;
+            if (!c) return;
+            const res = await c.rewindExecute(targetId, mode);
+            setItems(res.window?.items || []);
+            setRewindOpen(false);
+          }}
+          onClose={() => setRewindOpen(false)}
+        />
+      )}
+
+      {executorsOpen && (
+        <ExecutorsModal
+          data={executorsData}
+          loading={executorsLoading}
+          isController={activeRole === "controller"}
+          defaultWorkDir={activeSession?.directory || ""}
+          onRefresh={() => void refreshExecutors()}
+          onSwitchExecutor={async (executorId) => {
+            await clientRef.current?.executorSwitch(executorId, activeSessionRef.current || undefined);
+            await refreshExecutors();
+          }}
+          onStartSandbox={async (params: SandboxStartParams) => {
+            await clientRef.current?.sandboxStart({
+              ...params,
+              session_id: activeSessionRef.current || undefined,
+            });
+            setExecutorsOpen(false);
+          }}
+          onCancelSandbox={async () => {
+            await clientRef.current?.sandboxCancel(activeSessionRef.current || undefined);
+          }}
+          onClose={() => setExecutorsOpen(false)}
+        />
+      )}
+
+      {sessionIOOpen && (
+        <SessionIOModal
+          activeSessionId={activeSessionId}
+          onExport={handleExportSessions}
+          onImport={handleImportSessions}
+          onClose={() => setSessionIOOpen(false)}
         />
       )}
     </div>
