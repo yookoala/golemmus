@@ -9,6 +9,15 @@ import {
   encodeChunks,
 } from "./chunk";
 
+function expectBytesEqual(actual: Uint8Array, expected: Uint8Array): void {
+  expect(actual.byteLength).toBe(expected.byteLength);
+  for (let i = 0; i < expected.byteLength; i++) {
+    if (actual[i] !== expected[i]) {
+      throw new Error(`byte mismatch at offset ${i}: got ${actual[i]}, want ${expected[i]}`);
+    }
+  }
+}
+
 describe("DataChannel chunking & reassembly", () => {
   it("round-trips boundary sizes including >1MB frames", () => {
     const sizes = [
@@ -38,7 +47,7 @@ describe("DataChannel chunking & reassembly", () => {
         out = reassembler.feed(c);
       }
       expect(out).not.toBeNull();
-      expect(out).toEqual(payload);
+      expectBytesEqual(out!, payload);
     });
   });
 
