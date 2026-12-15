@@ -320,23 +320,7 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 		}
 		maxCells := min(capCells, max(4, availCells))
 
-		units := []int{1000, 2000, 4000, 5000, 8000, 10000, 20000, 25000, 40000, 50000, 100000, 200000}
-		unit := units[0]
-		if u.TotalTokens > 0 {
-			unit = units[len(units)-1]
-			for _, candidate := range units {
-				if (u.TotalTokens+candidate-1)/candidate <= maxCells {
-					unit = candidate
-					break
-				}
-			}
-			if (u.TotalTokens+unit-1)/unit > maxCells {
-				unit = (u.TotalTokens + maxCells - 1) / maxCells
-				if unit < 1 {
-					unit = 1
-				}
-			}
-		}
+		unit := chooseGridUnit(u.TotalTokens, maxCells)
 
 		var cells []string
 		shownCells := 0
@@ -475,6 +459,39 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 	return scaleLine, gridLines
 }
 
+// preferredContextUnit is the token step for one grid cell in normal use,
+// chosen so a cell approximates one tool round-trip of context.
+const preferredContextUnit = 8000
+
+// chooseGridUnit picks the per-cell token step for rendering `totalTokens`
+// (or the context window size) into at most `maxCells` grid cells. It prefers
+// 8k steps so the visualization stays meaningful in normal use; tiny totals
+// fall back to a fine ladder so small sessions remain visible, and values too
+// large for the grid scale the unit up cleanly.
+func chooseGridUnit(totalTokens, maxCells int) int {
+	units := []int{1000, 2000, 4000, 5000, preferredContextUnit, 10000, 20000, 25000, 40000, 50000, 100000, 200000}
+	if totalTokens <= 0 {
+		return units[0]
+	}
+	if (totalTokens+preferredContextUnit-1)/preferredContextUnit <= maxCells {
+		return preferredContextUnit
+	}
+	unit := units[len(units)-1]
+	for _, candidate := range units {
+		if (totalTokens+candidate-1)/candidate <= maxCells {
+			unit = candidate
+			break
+		}
+	}
+	if (totalTokens+unit-1)/unit > maxCells {
+		unit = (totalTokens + maxCells - 1) / maxCells
+		if unit < 1 {
+			unit = 1
+		}
+	}
+	return unit
+}
+
 func chooseContextGrid(contextSize, innerWidth, maxGridRows int) (unit, totalCells, rows, cellsPerRow int) {
 	if maxGridRows < 1 {
 		maxGridRows = 1
@@ -503,23 +520,9 @@ func chooseContextGrid(contextSize, innerWidth, maxGridRows int) (unit, totalCel
 	maxCellsPerRow := min(capCells, max(4, availCells))
 	maxTotalCells := targetRows * maxCellsPerRow
 
-	units := []int{1000, 2000, 4000, 5000, 8000, 10000, 20000, 25000, 40000, 50000, 100000, 200000}
-	unit = units[len(units)-1]
-	for _, candidate := range units {
-		cells := (contextSize + candidate - 1) / candidate
-		if cells <= maxTotalCells {
-			unit = candidate
-			break
-		}
-	}
-	// If even the largest standard unit exceeds maxTotalCells (e.g. narrow terminal + huge window),
-	// scale unit up cleanly so we never exceed innerWidth.
-	if (contextSize+unit-1)/unit > maxTotalCells {
-		unit = (contextSize + maxTotalCells - 1) / maxTotalCells
-		if unit < 1 {
-			unit = 1
-		}
-	}
+	// Prefer 8k-granular steps so one cell ≈ one tool round-trip of context;
+	// chooseGridUnit also scales oversized windows cleanly.
+	unit = chooseGridUnit(contextSize, maxTotalCells)
 	totalCells = max(1, (contextSize+unit-1)/unit)
 	rows = min(targetRows, totalCells)
 	cellsPerRow = (totalCells + rows - 1) / rows

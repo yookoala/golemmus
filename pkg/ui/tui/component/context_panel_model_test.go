@@ -46,9 +46,9 @@ func TestContextPanelAdaptiveScaleRowsAndRulers(t *testing.T) {
 		wantRows        int
 		wantCellsPerRow int
 	}{
-		{name: "32k", contextSize: 32000, wantUnit: 2000, wantTotalCells: 16, wantRows: 1, wantCellsPerRow: 16},
-		{name: "128k", contextSize: 128000, wantUnit: 4000, wantTotalCells: 32, wantRows: 2, wantCellsPerRow: 16},
-		{name: "200k", contextSize: 200000, wantUnit: 4000, wantTotalCells: 50, wantRows: 2, wantCellsPerRow: 25},
+		{name: "32k", contextSize: 32000, wantUnit: 8000, wantTotalCells: 4, wantRows: 1, wantCellsPerRow: 4},
+		{name: "128k", contextSize: 128000, wantUnit: 8000, wantTotalCells: 16, wantRows: 2, wantCellsPerRow: 8},
+		{name: "200k", contextSize: 200000, wantUnit: 8000, wantTotalCells: 25, wantRows: 2, wantCellsPerRow: 13},
 		{name: "1M", contextSize: 1000000, wantUnit: 10000, wantTotalCells: 100, wantRows: 4, wantCellsPerRow: 25},
 	} {
 		unit, totalCells, rows, cellsPerRow := chooseContextGrid(tc.contextSize, 96, 4)
@@ -80,12 +80,12 @@ func TestContextPanelAdaptiveScaleRowsAndRulers(t *testing.T) {
 	if len(medGrid) != 2 {
 		t.Fatalf("200k grid rows = %d, want 2", len(medGrid))
 	}
-	if !strings.Contains(ansi.Strip(scaleLine), "Scale: 1■ = 4k") || !strings.Contains(ansi.Strip(scaleLine), "◆ compact (160k)") {
+	if !strings.Contains(ansi.Strip(scaleLine), "Scale: 1■ = 8k") || !strings.Contains(ansi.Strip(scaleLine), "◆ compact (160k)") {
 		t.Fatalf("scale line missing expected metadata: %q", ansi.Strip(scaleLine))
 	}
 	joinedMed := ansi.Strip(strings.Join(medGrid, "\n"))
-	if !strings.Contains(joinedMed, "◆") || !strings.Contains(joinedMed, "100k") || !strings.Contains(joinedMed, "200k") {
-		t.Fatalf("200k grid missing ◆ marker or 100k/200k rulers:\n%s", joinedMed)
+	if !strings.Contains(joinedMed, "◆") || !strings.Contains(joinedMed, "104k") || !strings.Contains(joinedMed, "200k") {
+		t.Fatalf("200k grid missing ◆ marker or 104k/200k rulers:\n%s", joinedMed)
 	}
 	if strings.Contains(joinedMed, "■■") || strings.Contains(joinedMed, "□□") {
 		t.Fatalf("200k grid must not pack contiguous squares:\n%s", joinedMed)
@@ -158,7 +158,7 @@ func TestContextPanelUnknownWindowAndZeroTokens(t *testing.T) {
 	unknownUsed := NewContextPanelModel(sampleContextUsage(0, 0, 18000))
 	unknownUsed.SetSize(80, 12)
 	usedView := ansi.Strip(unknownUsed.View())
-	if !strings.Contains(usedView, "Scale: 1■ = 1k · 18 cells shown (window unknown)") || !strings.Contains(usedView, "■ ■") || strings.Contains(usedView, "■■") {
+	if !strings.Contains(usedView, "Scale: 1■ = 8k · 3 cells shown (window unknown)") || !strings.Contains(usedView, "■ ■") || strings.Contains(usedView, "■■") {
 		t.Fatalf("unknown non-zero window missing Scale line or spaced blocks:\n%s", usedView)
 	}
 }
