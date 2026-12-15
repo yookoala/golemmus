@@ -62,8 +62,8 @@ func TestRenderTranscriptUserMessageInputBoxBlock(t *testing.T) {
 		t.Fatalf("wrapped prompt content lost: %q", block)
 	}
 	title := ansi.Strip(block[0])
-	if !strings.HasPrefix(title, "▎Prompt") || !strings.Contains(title, "(qwen3-code") || !strings.Contains(title, "…") {
-		t.Fatalf("title row = %q, want truncated 'Prompt (qwen3-code…' title", title)
+	if !strings.HasPrefix(title, "▎ Prompt") || !strings.Contains(title, "(qwen3-cod") || !strings.Contains(title, "…") {
+		t.Fatalf("title row = %q, want truncated 'Prompt (qwen3-cod…' title", title)
 	}
 	for index, line := range block {
 		if width := ansi.StringWidth(line); width != 24 {
@@ -125,7 +125,7 @@ func TestRenderTranscriptUserMessageBlockFallbackAndNarrowASCII(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ansi.Strip(fallback.Content), "▎Prompt") {
+	if !strings.Contains(ansi.Strip(fallback.Content), "▎ Prompt") {
 		t.Fatalf("prompt title missing: %q", ansi.Strip(fallback.Content))
 	}
 	if strings.Contains(ansi.Strip(fallback.Content), "(- · -)") {
@@ -273,7 +273,7 @@ func TestRenderTranscriptPreservesSemanticContentAndStyles(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := ansi.Strip(rendered.Content)
-	if !strings.HasPrefix(visible, "\n▎Prompt") || !strings.Contains(visible, "\n▎question") {
+	if !strings.HasPrefix(visible, "\n▎ Prompt") || !strings.Contains(visible, "\n▎ question") {
 		t.Fatalf("user input-box block missing: %q", visible)
 	}
 	for _, expected := range []string{"▎ ○ Thought (<1s, ~2 tokens)\n▎ \n▎ thinking", "  answer", "▎ ● Read file \"a\"", "▎ ● Conversation compacted"} {
@@ -644,7 +644,7 @@ func TestRenderTranscriptWrapsItemsAndReturnsViewportRowSpans(t *testing.T) {
 			t.Errorf("rendered row %d width = %d: %q", row, width, line)
 		}
 	}
-	want := "\n▎Prompt \n▎       \n▎abc    \n▎       \n\n  123456\n  789"
+	want := "\n▎ Prompt\n▎       \n▎ abc   \n▎       \n\n  123456\n  789"
 	if got := ansi.Strip(rendered.Content); got != want {
 		t.Fatalf("wrapped output = %q", got)
 	}

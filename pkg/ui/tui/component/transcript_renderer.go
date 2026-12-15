@@ -1744,12 +1744,15 @@ func renderCollapsedPromptRow(item transcript.Item, highlighted bool, width int,
 }
 
 func renderUserMessageBodyRows(item transcript.Item, width int, highlighted bool, now time.Time) ([]string, int) {
-	// The prompt widget intentionally forgoes the input box's horizontal
-	// padding: rows are edge(1) + content(width-1) wide.
-	contentWidth := max(1, width-1)
-	accentWidth := 0
-	if width >= 2 {
-		accentWidth = 1
+	// The prompt widget matches the standard block-widget gutter: a 1-column
+	// edge cell plus a single space of breathing room before content, so text
+	// starts at the same column as reasoning/tool/notice rows. The full-width
+	// grey surface is preserved so the prompt still reads as a card.
+	contentWidth := max(1, width-2)
+	accentWidth := 1
+	if width < 2 {
+		accentWidth = 0
+		contentWidth = max(1, width)
 	}
 	text := sealANSILines(ansi.Wrap(safeTranscriptText(item.Text), contentWidth, " "))
 	textRows := strings.Split(text, "\n")
@@ -1761,18 +1764,29 @@ func renderUserMessageBodyRows(item transcript.Item, width int, highlighted bool
 	rows = append(rows, renderPromptTitleRow(item, contentWidth, now), "")
 	rows = append(rows, textRows...)
 	rows = append(rows, "")
+	// The edge glyph occupies 1 cell (when present), so the grey surface fills
+	// the remaining width-1 cells to keep every row full terminal width.
+	surfaceWidth := max(1, width-accentWidth)
 	for index := range rows {
-		rows[index] = userMessageSurfaceBody(contentWidth, rows[index])
+		rows[index] = userMessageSurfaceBody(surfaceWidth, contentWidth, rows[index])
 	}
 	return rows, accentWidth
 }
 
-func userMessageSurfaceBody(contentWidth int, content string) string {
+func userMessageSurfaceBody(surfaceWidth, contentWidth int, content string) string {
 	content = ansi.Truncate(content, contentWidth, "")
-	remaining := max(0, contentWidth-ansi.StringWidth(content))
+	// Leading space matches the standard block-widget gutter (edge glyph +
+	// space) and lives inside the grey surface so the card stays continuous.
+	// Only emitted when there is an edge cell to offset (width >= 2).
+	lead := " "
+	leadWidth := 1
+	if surfaceWidth <= 1 {
+		lead = ""
+		leadWidth = 0
+	}
 	var row strings.Builder
-	styledContent := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(content)
-	row.WriteString(inputSurface(styledContent + strings.Repeat(" ", remaining)))
+	styledContent := lipgloss.NewStyle().Foreground(lipgloss.Color(inputForeground)).Render(lead + content)
+	row.WriteString(inputSurface(styledContent + strings.Repeat(" ", max(0, surfaceWidth-leadWidth-ansi.StringWidth(content)))))
 	return row.String()
 }
 
