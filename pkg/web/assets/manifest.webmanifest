@@ -1,0 +1,10 @@
+{
+  "name": "Golemmus",
+  "short_name": "Golemmus",
+  "description": "Zero-knowledge static Web UI for Golemmus Hub over WebSocket and WebRTC",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0f1117",
+  "theme_color": "#0f1117"
+}
