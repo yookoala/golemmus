@@ -45,11 +45,24 @@ type HubRemoteConfig struct {
 	KeyFile string `yaml:"key_file,omitempty"`
 }
 
+type ICEServerConfig struct {
+	URLs       []string `yaml:"urls"`
+	Username   string   `yaml:"username,omitempty"`
+	Credential string   `yaml:"credential,omitempty"`
+}
+
+type HubWebRTCConfig struct {
+	HubID      string            `yaml:"hub_id,omitempty"`
+	SignalURL  string            `yaml:"signal_url,omitempty"`
+	ICEServers []ICEServerConfig `yaml:"ice_servers,omitempty"`
+}
+
 type HubConfig struct {
 	Token   string                     `yaml:"token,omitempty"`
 	WorkDir string                     `yaml:"work_dir,omitempty"`
 	Mode    string                     `yaml:"mode,omitempty"`
 	Remotes map[string]HubRemoteConfig `yaml:"remotes,omitempty"`
+	WebRTC  HubWebRTCConfig            `yaml:"webrtc,omitempty"`
 }
 
 func (cfg Config) HubMode() (string, error) {
