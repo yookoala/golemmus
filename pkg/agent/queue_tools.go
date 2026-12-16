@@ -155,3 +155,6 @@ func decodeQueueStatusArgs(input string, target any) error {
 	}
 	return nil
 }
+// QueueStatusTool is the tool.Tool the branch-out builds for one queue item
+// (NewQueueStatusTool). Hub code holds it as this alias for readability.
+type QueueStatusTool = tool.Tool

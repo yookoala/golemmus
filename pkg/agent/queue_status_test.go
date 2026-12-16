@@ -128,3 +128,19 @@ var errAlreadyDone = &queueStatusTestError{"queue item q-4 is done and is not do
 type queueStatusTestError struct{ msg string }
 
 func (e *queueStatusTestError) Error() string { return e.msg }
+// TestQueueStatusToolNotInGeneralRegistry asserts the tool is only ever
+// built on-demand for the branch-out: a freshly constructed agent (the path
+// the hub uses) has no queue_status in its general tool registry, whether or
+// not a queue writer exists.
+func TestQueueStatusToolNotInGeneralRegistry(t *testing.T) {
+	a := NewAgent()
+	defer a.Exit()
+	if a.HasTool("queue_status") {
+		t.Fatal("queue_status must not be in the general tool registry")
+	}
+	// Even with a writer in hand, building the tool does not register it.
+	_ = NewQueueStatusTool("q-1", &fakeQueueStatusWriter{})
+	if a.HasTool("queue_status") {
+		t.Fatal("constructing the tool must not register it anywhere")
+	}
+}
