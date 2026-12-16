@@ -6,6 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 func TestRewindPickerNavigationDividersPreviewAndConfirm(t *testing.T) {
@@ -111,5 +112,76 @@ func TestFastForwardPickerHighlightsCurrentAndTargetsForwardAndHead(t *testing.T
 	confirmMsg, ok := cmd().(RewindConfirmMsg)
 	if !ok || confirmMsg.TargetID != session.RewindHeadTargetID || confirmMsg.Mode != RewindModeFastForward {
 		t.Fatalf("confirm msg = %#v, want head / fast-forward", confirmMsg)
+	}
+}
+// TestQueuedSectionIsRenderedButNotSelectable: plan §7 — queued instructions
+// render in a separate "queued" section that the cursor can never rest on,
+// Enter can never confirm, and the view labels them as queued.
+func TestQueuedSectionIsRenderedButNotSelectable(t *testing.T) {
+	entries := []RewindPickerEntry{
+		{ID: "cp-1", Kind: session.CheckpointKindPrompt, Prompt: "first prompt", TurnID: "t1", ItemID: "user:t1"},
+		{ID: "cp-2", Kind: session.CheckpointKindPrompt, Prompt: "second prompt", TurnID: "t2", ItemID: "user:t2"},
+	}
+	m := NewRewindPickerModel(RewindModeRewind, entries, 2, false)
+	m.SetQueued([]RewindPickerEntry{
+		{ID: "q-0", Kind: wire.RewindEntryKindQueued, Prompt: "queued instruction"},
+		{ID: "q-1", Kind: wire.RewindEntryKindQueued, Prompt: "another queued instruction"},
+	})
+	m.SetSize(80, 24)
+
+	view := m.View()
+	if !strings.Contains(view, "Queued") {
+		t.Fatalf("picker view missing the queued section header:\n%s", view)
+	}
+	if !strings.Contains(view, "queued instruction") {
+		t.Fatalf("picker view missing queued item text:\n%s", view)
+	}
+
+	// Down past cp-2 must not land on a queued row; the cursor keeps resting
+	// on selectable rows only (cp-2 from below, cp-1 above).
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if hl, ok := m.HighlightedEntry(); !ok || hl.ID != "cp-2" {
+		t.Fatalf("after down = %+v (ok=%t), want cp-2 (queued rows unselectable)", hl, ok)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if hl, ok := m.HighlightedEntry(); !ok || hl.ID != "cp-1" {
+		t.Fatalf("after up = %+v (ok=%t), want cp-1", hl, ok)
+	}
+
+	// Enter on any reachable row confirms a checkpoint target, never a
+	// queued item id.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	confirmMsg, ok := cmd().(RewindConfirmMsg)
+	if !ok || confirmMsg.TargetID == "q-0" || confirmMsg.TargetID == "q-1" {
+		t.Fatalf("confirm msg = %#v (ok=%t), must never confirm a queued item", confirmMsg, ok)
+	}
+
+	// Space preview likewise never fires for a queued row.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	if hl, ok := m.HighlightedEntry(); !ok || hl.ID == "q-0" || hl.ID == "q-1" {
+		t.Fatalf("highlighted after space = %+v (ok=%t), queued rows must stay unselectable", hl, ok)
+	}
+}
+
+// TestQueuedSectionFastForwardMode: the queued section renders identically in
+// fast-forward mode and remains unselectable there too.
+func TestQueuedSectionFastForwardMode(t *testing.T) {
+	entries := []RewindPickerEntry{
+		{ID: "cp-1", Kind: session.CheckpointKindPrompt, Prompt: "one", TurnID: "t1", ItemID: "user:t1"},
+		{ID: "cp-2", Kind: session.CheckpointKindPrompt, Prompt: "two", TurnID: "t2", ItemID: "user:t2"},
+	}
+	m := NewRewindPickerModel(RewindModeFastForward, entries, 0, true)
+	m.SetQueued([]RewindPickerEntry{{ID: "q-0", Kind: wire.RewindEntryKindQueued, Prompt: "queued"}})
+	m.SetSize(80, 24)
+
+	if !strings.Contains(m.View(), "Queued") {
+		t.Fatalf("fast-forward view missing the queued section:\n%s", m.View())
+	}
+	// Walk the whole list downward; no row ever highlights a queued entry.
+	for i := 0; i < len(m.rows)+2; i++ {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		if hl, ok := m.HighlightedEntry(); ok && (hl.ID == "q-0" || hl.Kind == wire.RewindEntryKindQueued) {
+			t.Fatalf("cursor landed on queued row %+v", hl)
+		}
 	}
 }

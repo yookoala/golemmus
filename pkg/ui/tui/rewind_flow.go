@@ -83,6 +83,22 @@ func (m *BasicStateModel) handleRewindTimelineLoaded(msg rewindTimelineLoadedMsg
 		}
 	}
 	picker := component.NewRewindPickerModel(msg.mode, entries, msg.timeline.Position, msg.timeline.HasForward)
+	// Queued instructions ride in a separate section (plan §7): rendered but
+	// never selectable — the cursor and confirm path skip them, so a queued
+	// item can only enter the timeline by being sent.
+	if len(msg.timeline.Queued) > 0 {
+		queued := make([]component.RewindPickerEntry, len(msg.timeline.Queued))
+		for i, q := range msg.timeline.Queued {
+			queued[i] = component.RewindPickerEntry{
+				ID:     q.ID,
+				Kind:   wire.RewindEntryKindQueued,
+				Prompt: q.Prompt,
+				TurnID: q.TurnID,
+				ItemID: q.ItemID,
+			}
+		}
+		picker.SetQueued(queued)
+	}
 	if !picker.HasSelectable() {
 		if msg.mode == component.RewindModeFastForward {
 			m.OutputBox.AppendError(errors.New("nothing to fast-forward to"))

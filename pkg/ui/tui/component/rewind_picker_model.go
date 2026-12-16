@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 const (
@@ -45,6 +46,7 @@ type rewindRow struct {
 type RewindPickerModel struct {
 	Mode       string
 	Entries    []RewindPickerEntry
+	Queued     []RewindPickerEntry
 	Position   int
 	HasForward bool
 	Width      int
@@ -66,6 +68,14 @@ func NewRewindPickerModel(mode string, entries []RewindPickerEntry, position int
 	}
 	m.buildRows()
 	return m
+}
+
+// SetQueued installs the non-selectable "queued" section (decision 012:
+// queued instructions are never checkpoints). Rows are rebuilt because the
+// queued rows render after the timeline rows and before the current marker.
+func (m *RewindPickerModel) SetQueued(queued []RewindPickerEntry) {
+	m.Queued = append([]RewindPickerEntry(nil), queued...)
+	m.buildRows()
 }
 
 func (m *RewindPickerModel) buildRows() {
@@ -94,6 +104,23 @@ func (m *RewindPickerModel) buildRows() {
 			isCurrent:  isCurrent,
 			label:      fmt.Sprintf("%d. %s", promptNum, summarizeRewindPrompt(e.Prompt)),
 		})
+	}
+	// The queued section (plan §7): queued instructions render after the
+	// timeline but are never selectable — sending them is what turns them
+	// into real prompts. Queued rows live before the current marker so the
+	// cursor's downward search never rests on an unselectable row.
+	if len(m.Queued) > 0 {
+		m.rows = append(m.rows, rewindRow{
+			selectable: false,
+			label:      "── Queued (send to run) ──",
+		})
+		for _, q := range m.Queued {
+			m.rows = append(m.rows, rewindRow{
+				entry:      q,
+				selectable: false,
+				label:      "  ⧉ " + summarizeRewindPrompt(q.Prompt),
+			})
+		}
 	}
 	if m.HasForward {
 		m.rows = append(m.rows, rewindRow{
@@ -242,6 +269,9 @@ func (m RewindPickerModel) View() string {
 		titleStyle.Render(title),
 		dimStyle.Render("Chronological prompts · rollback conversation before selected prompt"),
 	}
+	if len(m.Queued) > 0 {
+		lines = append(lines, dimStyle.Render("Queued instructions are shown but not rewind targets — send them from the queue"))
+	}
 
 	visible := m.visibleRows()
 	start := min(m.scroll, max(0, len(m.rows)-visible))
@@ -264,6 +294,10 @@ func (m RewindPickerModel) View() string {
 		switch {
 		case i == m.cursor:
 			lines = append(lines, selectedStyle.Render(padded))
+		case r.entry.Kind == wire.RewindEntryKindQueued:
+			// Queued rows keep the divider treatment: non-selectable and
+			// visually distinct from timeline prompts.
+			lines = append(lines, dividerStyle.Render(padded))
 		case r.entry.Kind == session.CheckpointKindCompaction:
 			lines = append(lines, dividerStyle.Render(padded))
 		case r.isCurrent:

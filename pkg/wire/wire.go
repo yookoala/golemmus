@@ -853,10 +853,19 @@ type RewindEntry struct {
 	ItemID string `json:"item_id,omitempty"`
 }
 
+// RewindEntryKindQueued marks a rewind-timeline entry that is a queued
+// instruction, not a checkpoint: the queue lives outside the timeline
+// (decision 012), so the picker renders these in a separate section that is
+// never selectable — the item only enters the timeline when it is sent as an
+// instruction.
+const RewindEntryKindQueued = "queued"
+
 // RewindTimelineResult lists the session's chronological rewind/fast-forward
-// entries and the current timeline cursor.
+// entries and the current timeline cursor. Queued entries ride in a separate
+// non-selectable section; they never participate in rewind semantics.
 type RewindTimelineResult struct {
 	Entries    []RewindEntry `json:"entries"`
+	Queued     []RewindEntry `json:"queued,omitempty"`
 	Position   int           `json:"position"`
 	HasForward bool          `json:"has_forward"`
 }

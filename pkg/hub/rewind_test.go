@@ -276,3 +276,184 @@ func TestHubRewindAndFastForwardAcrossCompactionAndResume(t *testing.T) {
 		t.Fatalf("restored timeline = len:%d pos:%d hasForward:%t, want 4/4/false", len(entriesB), posB, hasForwardB)
 	}
 }
+// newQueueRewindTestRuntime builds the shared rig for the queue-rewind
+// integration tests: a persisted runtime, a raw controller connection, and a
+// sendAndWait helper that submits a user turn and waits for its end frame.
+func newQueueRewindTestRuntime(t *testing.T) (*Runtime, *rawWireClient, func(agent.Request)) {
+	t.Helper()
+	server := streamingMockServer(t, "mock reply")
+	t.Cleanup(server.Close)
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	ag := agent.NewAgent(
+		agent.WithAppConfig(mockAgentConfig(server.URL)),
+		agent.WithSystemPrompt("initial sys"),
+	)
+	go ag.Run()
+	rt, err := NewRuntimeWithPersistence(ag, database, directory)
+	if err != nil {
+		t.Fatalf("NewRuntimeWithPersistence: %v", err)
+	}
+	h, err := New(rt)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	t.Cleanup(h.Close)
+
+	ctrl := dialRawHub(t, h)
+	t.Cleanup(func() { ctrl.conn.Close() })
+	if resp := rawCall(t, ctrl, wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: rt.SessionID()}); resp.Error != "" {
+		t.Fatalf("controller attach: %s", resp.Error)
+	}
+	if resp := rawCall(t, ctrl, wire.MethodEventsSubscribe, wire.EventsSubscribeParams{}); resp.Error != "" {
+		t.Fatalf("subscribe: %s", resp.Error)
+	}
+	sendAndWait := func(req agent.Request) {
+		t.Helper()
+		if resp := rawCall(t, ctrl, wire.MethodSend, wire.SendParams{Request: req}); resp.Error != "" {
+			t.Fatalf("send %q: %s", req.Content, resp.Error)
+		}
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case frame := <-ctrl.frames:
+				if frame.Method != wire.NotifyEvent {
+					continue
+				}
+				var ev wire.EventFrame
+				if err := json.Unmarshal(frame.Params, &ev); err == nil && ev.End {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn end for %q", req.Content)
+			}
+		}
+	}
+	return rt, ctrl, sendAndWait
+}
+
+// rewindToEntry rewinds to a timeline entry's checkpoint and returns the
+// decoded result.
+func rewindToEntry(t *testing.T, ctrl *rawWireClient, entry wire.RewindEntry) wire.RewindExecuteResult {
+	t.Helper()
+	resp := rawCall(t, ctrl, wire.MethodRewindExecute, wire.RewindExecuteParams{TargetID: entry.ID, Mode: "rewind"})
+	if resp.Error != "" {
+		t.Fatalf("rewind_execute to %q: %s", entry.ID, resp.Error)
+	}
+	var result wire.RewindExecuteResult
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		t.Fatalf("decode rewind_execute: %v", err)
+	}
+	return result
+}
+
+// rewindTimelineResult fetches the timeline result over the wire.
+func rewindTimelineResult(t *testing.T, ctrl *rawWireClient) wire.RewindTimelineResult {
+	t.Helper()
+	resp := rawCall(t, ctrl, wire.MethodRewindTimeline, nil)
+	if resp.Error != "" {
+		t.Fatalf("rewind_timeline: %s", resp.Error)
+	}
+	var tl wire.RewindTimelineResult
+	if err := json.Unmarshal(resp.Result, &tl); err != nil {
+		t.Fatalf("decode rewind_timeline: %v", err)
+	}
+	return tl
+}
+
+// TestRewindExecuteDemotesDoingItemBySentTurn: rewinding to the checkpoint
+// whose turn sent a doing queue item demotes it to todo (ActionRewindDemote),
+// resetting the auto-attempt counter. A plain todo item is untouched, and
+// queued items ride in the timeline result's separate Queued section — never
+// as checkpoints.
+func TestRewindExecuteDemotesDoingItemBySentTurn(t *testing.T) {
+	rt, ctrl, sendAndWait := newQueueRewindTestRuntime(t)
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-1", Content: "first prompt"})
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-2", Content: "second prompt"})
+
+	// Item A is doing, bound to turn-1 (what a manual send would bind).
+	if _, err := rt.Queue.Add("instruction A"); err != nil {
+		t.Fatalf("queue add: %v", err)
+	}
+	if _, err := rt.Queue.MarkSending("q-0", "user:turn-1", "turn-1"); err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+	// Item B is a plain todo (untouched by any rewind).
+	if _, err := rt.Queue.Add("instruction B"); err != nil {
+		t.Fatalf("queue add B: %v", err)
+	}
+
+	tl := rewindTimelineResult(t, ctrl)
+	if len(tl.Queued) != 2 {
+		t.Fatalf("queued section = %+v, want both items", tl.Queued)
+	}
+	for _, entry := range tl.Entries {
+		if entry.Kind == wire.RewindEntryKindQueued {
+			t.Fatalf("queued item leaked into checkpoints: %+v", entry)
+		}
+	}
+	// cp-1 is the state right before turn-1: the rewind undoes turn-1.
+	rewindToEntry(t, ctrl, tl.Entries[0])
+
+	if got := itemState(t, rt.Queue, "q-0"); got != wire.ItemStateTodo {
+		t.Fatalf("doing item bound to the rewound turn = %v, want todo", got)
+	}
+	rt.Queue.mu.Lock()
+	attempts := -1
+	for i := range rt.Queue.items {
+		if rt.Queue.items[i].ID == "q-0" {
+			attempts = rt.Queue.items[i].AutoCount
+		}
+	}
+	rt.Queue.mu.Unlock()
+	if attempts != 0 {
+		t.Fatalf("demoted item auto count = %d, want reset to 0", attempts)
+	}
+	if got := itemState(t, rt.Queue, "q-1"); got != wire.ItemStateTodo {
+		t.Fatalf("untouched todo item = %v, want todo", got)
+	}
+}
+
+// TestRewindExecuteRevertsDoneItemAndLeavesUnrelated: rewinding to the
+// checkpoint whose turn sent a done queue item reverts it to todo
+// (ActionRewindRevertDone); a doing item bound to a surviving turn and an
+// unbound todo item are untouched.
+func TestRewindExecuteRevertsDoneItemAndLeavesUnrelated(t *testing.T) {
+	rt, ctrl, sendAndWait := newQueueRewindTestRuntime(t)
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-1", Content: "first prompt"})
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-2", Content: "second prompt"})
+
+	// Item B was sent with turn-2 and reported done; rewinding to turn-2's
+	// checkpoint undoes turn-2, so B must revert to todo. Claim it first and
+	// mark it done BEFORE claiming A: the one-Doing invariant would otherwise
+	// repair A to todo when B claims. (B is added first, so B is q-0.)
+	if _, err := rt.Queue.Add("instruction B"); err != nil {
+		t.Fatalf("queue add B: %v", err)
+	}
+	if _, err := rt.Queue.MarkSending("q-0", "user:turn-2", "turn-2"); err != nil {
+		t.Fatalf("mark sending B: %v", err)
+	}
+	if err := rt.Queue.MarkDone("q-0"); err != nil {
+		t.Fatalf("mark done B: %v", err)
+	}
+	// Item A is now doing, bound to turn-1; the rewind below targets
+	// turn-2's checkpoint, so A must survive untouched.
+	if _, err := rt.Queue.Add("instruction A"); err != nil {
+		t.Fatalf("queue add: %v", err)
+	}
+	if _, err := rt.Queue.MarkSending("q-1", "user:turn-1", "turn-1"); err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+
+	tl := rewindTimelineResult(t, ctrl)
+	// Entries: cp-1 before turn-1, cp-2 before turn-2. Rewind to cp-2.
+	rewindToEntry(t, ctrl, tl.Entries[1])
+
+	if got := itemState(t, rt.Queue, "q-0"); got != wire.ItemStateTodo {
+		t.Fatalf("done item of the rewound turn = %v, want todo", got)
+	}
+	if got := itemState(t, rt.Queue, "q-1"); got != wire.ItemStateDoing {
+		t.Fatalf("doing item bound to a surviving turn = %v, want doing (untouched)", got)
+	}
+}

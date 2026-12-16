@@ -37,8 +37,26 @@ func (h *Hub) handleRewindTimeline(c *conn, _ wire.Request) (any, string) {
 			ItemID: itemID,
 		}
 	}
+	// Queued items are never checkpoints (decision 012: the queue exists
+	// outside the timeline); they ride along in a separate section the
+	// picker renders as non-selectable. The picker keys the section on the
+	// "queued" kind.
+	var queued []wire.RewindEntry
+	if runtime.Queue != nil {
+		for _, item := range runtime.Queue.List() {
+			switch item.State {
+			case wire.ItemStateTodo, wire.ItemStateDoing, wire.ItemStatePendingUser:
+				queued = append(queued, wire.RewindEntry{
+					ID:     item.ID,
+					Kind:   wire.RewindEntryKindQueued,
+					Prompt: item.Text,
+				})
+			}
+		}
+	}
 	return wire.RewindTimelineResult{
 		Entries:    out,
+		Queued:     queued,
 		Position:   pos,
 		HasForward: hasForward,
 	}, ""
@@ -60,6 +78,15 @@ func (h *Hub) handleRewindPreview(c *conn, _ wire.Request) (any, string) {
 	return wire.RewindPreviewResult{Transcript: previewData}, ""
 }
 
+// handleRewindExecute performs one rewind or fast-forward. Rewind applies the
+// decision-012 queue rules (plan §7): every item sent with the turn whose
+// prompt the rewind restores returns to todo — Doing items demote (counter
+// reset, ActionRewindDemote) and Done items revert (ActionRewindRevertDone).
+// The rewound turn's identity is the target checkpoint's own TurnID: rewind
+// restores the state right before that prompt, so the prompt the user is
+// asked to re-send is the turn's, and any queue item bound to it (manual or
+// auto-advanced sends key SentTurnID to the send's turn id) has just been
+// undone by the rewind.
 func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	runtime := c.attachedRuntime()
 	if runtime == nil {
@@ -105,12 +132,14 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	var targetHistory, targetTranscript []byte
 	var prompt string
 	var isHead bool
+	var rewoundTurnID string
 	if params.Mode == "rewind" {
 		entry, rewindErr := tl.RewindTo(params.TargetID, headHistory, headTranscript)
 		if rewindErr != nil {
 			return nil, rewindErr.Error()
 		}
 		targetHistory, targetTranscript, prompt = entry.History, entry.Transcript, entry.Prompt
+		rewoundTurnID = entry.TurnID
 	} else {
 		var ffErr error
 		targetHistory, targetTranscript, prompt, isHead, ffErr = tl.FastForwardTo(params.TargetID)
@@ -148,6 +177,15 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	runtime.turnMu.Lock()
 	runtime.activeTurnID = ""
 	runtime.turnMu.Unlock()
+
+	// Decision 012 rule 3 / plan §7: the rewind undid the target prompt's
+	// turn, so queue items sent with it return to todo. Fast-forward never
+	// applies the rules — rewinding past an item's send is the rewind path's
+	// job, and fast-forwarding restores a later state, so nothing is undone.
+	// A no-op (or a turn with no bound items) leaves the queue untouched.
+	if rewoundTurnID != "" && runtime.Queue != nil {
+		runtime.Queue.RewindUndo(rewoundTurnID)
+	}
 
 	runtime.coordinatorMu.Lock()
 	coord := runtime.coordinator
