@@ -609,6 +609,7 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 	events, unsubscribe := runtime.Agent.SubscribeLossless()
 	runtime.recorderCancel = unsubscribe
 	go runtime.record(events)
+	runtime.wireQueueNotifier()
 	if runtime.Database != nil && runtime.Directory != "" {
 		runtime.Agent.InitializeHistory()
 		go runtime.heartbeat()

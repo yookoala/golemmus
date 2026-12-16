@@ -88,7 +88,7 @@ func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseT
 		database: database, directory: conversation.Directory, sessionID: conversation.ID, leaseToken: leaseToken,
 		agent: rt.Agent, projector: projectorRef{runtime: rt}, timeline: timeline, onStatus: onStatus,
 		defaultRoute: rt.titleRoute, defaultModel: rt.titleModel, titleTimeout: rt.titleSummarizeTimeout,
-		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Checkpoints: append([]byte(nil), conversation.Checkpoints...), Preview: conversation.Preview, Title: conversation.Title},
+		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Checkpoints: append([]byte(nil), conversation.Checkpoints...), Queue: append([]byte(nil), conversation.Queue...), Preview: conversation.Preview, Title: conversation.Title},
 	}
 }
 
@@ -157,7 +157,11 @@ func (rt *Runtime) coordinatorSnapshot() (db.SessionSnapshot, error) {
 	if tl := rt.currentTimeline(); tl != nil {
 		checkpointsData, _ = tl.EncodePersisted()
 	}
-	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Checkpoints: checkpointsData, Preview: sessionPreview(snapshot)}, nil
+	var queueData []byte
+	if rt.Queue != nil {
+		queueData, _ = rt.Queue.EncodeQueueState()
+	}
+	return db.SessionSnapshot{History: historyData, Transcript: transcriptData, Checkpoints: checkpointsData, Queue: queueData, Preview: sessionPreview(snapshot)}, nil
 }
 
 // ensureCoordinator creates this runtime's conversation session row if it does
@@ -328,6 +332,11 @@ func (s *coordinator) saveLocked() error {
 	if s.timeline != nil {
 		if encoded, err := s.timeline.EncodePersisted(); err == nil {
 			s.snapshot.Checkpoints = encoded
+		}
+	}
+	if s.projector.runtime != nil && s.projector.runtime.Queue != nil {
+		if encoded, err := s.projector.runtime.Queue.EncodeQueueState(); err == nil {
+			s.snapshot.Queue = encoded
 		}
 	}
 	err := s.database.SaveConversationSession(s.sessionID, s.leaseToken, s.snapshot)

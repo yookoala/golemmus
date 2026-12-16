@@ -126,6 +126,12 @@ type Runtime struct {
 	// timeline tracks rewind prompt checkpoints, compaction boundaries, and
 	// the uncommitted in-memory /fast-forward tail.
 	timeline *session.Timeline
+
+	// Queue is the session's instruction queue (decision 012): an ordered,
+	// persisted list of user instructions outside the conversation timeline.
+	// Its own mutex guards mutations; the hub registers a notifier that
+	// broadcasts queue_update to attached clients and saves the new snapshot.
+	Queue *Queue
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -136,6 +142,7 @@ func NewRuntime(a *agent.Agent) *Runtime {
 		Journal:       newJournal(DefaultJournalWindow),
 		heartbeatDone: make(chan struct{}),
 		timeline:      session.NewTimeline(),
+		Queue:         NewQueue(),
 	}
 }
 
@@ -440,6 +447,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleContextUsage(c, request)
 	case wire.MethodModelInfo:
 		result, response.Error = h.handleModelInfo(c, request)
+	case wire.MethodQueueList, wire.MethodQueueAdd, wire.MethodQueueEdit, wire.MethodQueueRemove, wire.MethodQueueReorder, wire.MethodQueueSetPaused:
+		result, response.Error = h.handleQueueRPC(c, request.Method, request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook
@@ -659,7 +668,9 @@ func requiresSessionController(method string) bool {
 		wire.MethodTerminateSubagent, wire.MethodBackgroundSubagent,
 		wire.MethodBashJobTerminate, wire.MethodBackgroundBash,
 		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute,
-		wire.MethodSessionsRename:
+		wire.MethodSessionsRename,
+		wire.MethodQueueAdd, wire.MethodQueueEdit, wire.MethodQueueRemove,
+		wire.MethodQueueReorder, wire.MethodQueueSetPaused:
 		return true
 	default:
 		return false

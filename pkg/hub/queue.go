@@ -1,0 +1,580 @@
+package hub
+
+// This file implements the instruction queue owned by a Runtime: an ordered,
+// persisted list of user instructions with the lifecycle from decision 012
+// (docs/decisions/012-queue-state-machine.md) and modelled in
+// docs/specs/QueueStateMachine.tla. The queue sits outside the conversation
+// timeline: queued items are never checkpoints and only enter history when
+// sent as an instruction.
+//
+// Concurrency: the queue is guarded by its own mutex so mutations stay
+// lock-free with respect to the projector and journal. Mutation methods take
+// the lock, apply the transition, and fire the registered notifier with a
+// value snapshot — notifiers must never call back into Queue methods, which
+// would deadlock on queueMu.
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// MaxAutoAttempts is the auto-advance cap: an item may be auto-sent at most
+// twice; the third attempt parks it in pending_user for a human decision
+// (decision 012 "Auto-advance cap", QueueStateMachine.tla ActionPark).
+const MaxAutoAttempts = 2
+
+// Queue is the instruction queue: ordered items with a lifecycle state, a
+// session-level pause flag (default paused, decision 012), and per-item
+// auto-attempt counters. Mutations are serialised on mu.
+type Queue struct {
+	mu       sync.Mutex
+	items    []QueueItem
+	paused   bool
+	nextID   int
+	notifier func(wire.QueueUpdateResult)
+
+	// lastUpdate caches the most recent notification payload so RPC handlers
+	// can return the state their mutation produced without recomputing it
+	// outside the lock.
+	lastUpdate wire.QueueUpdateResult
+}
+
+// NewQueue builds an empty queue. Per decision 012 the pause flag defaults to
+// paused so a hub restart never silently unpauses a queue.
+func NewQueue() *Queue {
+	return &Queue{paused: true}
+}
+
+// QueueItem is one queued instruction with its lifecycle state.
+type QueueItem struct {
+	ID        string         `json:"id"`
+	Text      string         `json:"text"`
+	State     wire.ItemState `json:"state"`
+	AutoCount int            `json:"auto_count"`
+	CreatedAt time.Time      `json:"created_at"`
+	UpdatedAt time.Time      `json:"updated_at"`
+
+	// DoingSince is set when the item entered Doing and cleared when it
+	// leaves, so the TUI can show elapsed doing time (decision 012 known gap).
+	DoingSince time.Time `json:"doing_since,omitempty"`
+
+	// SentMessageID/SentTurnID bind the instruction to the history entry and
+	// turn it was sent with, so rewind can demote/revert it (decision 012
+	// "Rewind undo").
+	SentMessageID string `json:"sent_message_id,omitempty"`
+	SentTurnID    string `json:"sent_turn_id,omitempty"`
+}
+
+// view snapshots an item into its wire DTO.
+func (item *QueueItem) view() wire.QueueItemView {
+	return wire.QueueItemView{
+		ID:         item.ID,
+		Text:       item.Text,
+		State:      item.State,
+		AutoCount:  item.AutoCount,
+		CreatedAt:  item.CreatedAt,
+		UpdatedAt:  item.UpdatedAt,
+		DoingSince: item.DoingSince,
+	}
+}
+
+// List returns a copy of every item in queue order (discarded items included,
+// in place, in discard order).
+func (q *Queue) List() []wire.QueueItemView {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.viewsLocked()
+}
+
+func (q *Queue) viewsLocked() []wire.QueueItemView {
+	views := make([]wire.QueueItemView, 0, len(q.items))
+	for i := range q.items {
+		views = append(views, q.items[i].view())
+	}
+	return views
+}
+
+// Paused reports the session-level auto-advance pause flag.
+func (q *Queue) Paused() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.paused
+}
+
+// Add appends a new todo item and returns its id. Empty text is rejected.
+func (q *Queue) Add(text string) (string, error) {
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("queue add: instruction text cannot be empty")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	now := time.Now()
+	item := QueueItem{
+		ID:        fmt.Sprintf("q-%d", q.nextID),
+		Text:      text,
+		State:     wire.ItemStateTodo,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	q.nextID++
+	q.items = append(q.items, item)
+	q.notifyLocked()
+	return item.ID, nil
+}
+
+// Edit rewrites the text of a non-terminal item. Done and discarded items
+// are immutable; doing and pending_user items stay editable so the user can
+// refine a live instruction.
+func (q *Queue) Edit(id, text string) error {
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("queue edit: instruction text cannot be empty")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		return fmt.Errorf("queue item %q not found", id)
+	}
+	item := &q.items[idx]
+	switch item.State {
+	case wire.ItemStateDone, wire.ItemStateDiscarded:
+		return fmt.Errorf("queue edit: item %q is %s and can no longer be edited", id, item.State)
+	}
+	item.Text = text
+	item.UpdatedAt = time.Now()
+	q.notifyLocked()
+	return nil
+}
+
+// Remove discards an item (the terminal sink; decision 012: only /queue writes
+// Discarded). Discarding is always allowed, including from Doing — the
+// documented "discard and stop is not expressible" gap leaves the hook to
+// auto-advance to the next todo afterwards.
+func (q *Queue) Remove(id string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		return fmt.Errorf("queue item %q not found", id)
+	}
+	item := &q.items[idx]
+	item.State = wire.ItemStateDiscarded
+	item.DoingSince = time.Time{}
+	item.UpdatedAt = time.Now()
+	// Discarding a doing item leaves no doing item: intentional per the TLA
+	// spec (doingItem stays stale; the next hook boundary repairs it).
+	q.notifyLocked()
+	return nil
+}
+
+// Reorder moves the item with the given ID to index To over the full item
+// list. Out-of-range targets clamp to the queue; the move semantics are the
+// standard list move (removing first, then inserting).
+func (q *Queue) Reorder(id string, to int) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		return fmt.Errorf("queue item %q not found", id)
+	}
+	if to < 0 {
+		to = 0
+	}
+	if to > len(q.items)-1 {
+		to = len(q.items) - 1
+	}
+	// Remove the item first, then reinsert at the target index. A non-crossing
+	// move lands the item at index To itself; a crossing move lands at To-1
+	// because removal shifts the items after it left by one (standard list
+	// move semantics).
+	item := q.items[idx]
+	rest := append([]QueueItem(nil), q.items[:idx]...)
+	rest = append(rest, q.items[idx+1:]...)
+	moved := append([]QueueItem(nil), rest[:to]...)
+	moved = append(moved, item)
+	moved = append(moved, rest[to:]...)
+	for i := range moved {
+		moved[i].UpdatedAt = time.Now()
+	}
+	q.items = moved
+	q.notifyLocked()
+	return nil
+}
+
+// SetPaused toggles the session-level auto-advance pause flag. Pause
+// suppresses only auto-advance; item states are untouched (decision 012).
+func (q *Queue) SetPaused(paused bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.paused = paused
+	q.notifyLocked()
+}
+
+// MarkSending claims the item with the given ID for a manual send (the
+// /queue Send button). It returns a copy of the claimed item; the item must
+// be todo. The one-Doing invariant is enforced: a stale Doing item left by a
+// discard is repaired to todo before the new claim.
+func (q *Queue) MarkSending(id string, messageID, turnID string) (QueueItem, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		return QueueItem{}, fmt.Errorf("queue item %q not found", id)
+	}
+	if q.items[idx].State != wire.ItemStateTodo {
+		return QueueItem{}, fmt.Errorf("queue item %q is %s and cannot be sent", id, q.items[idx].State)
+	}
+	q.claimLocked(idx, messageID, turnID)
+	// TLA ActionSend resets the counter on any send; only auto-advance
+	// bumps it (via MarkSendingAuto). Manual sends restart the budget.
+	q.items[idx].AutoCount = 0
+	q.notifyLocked()
+	return q.items[idx], nil
+}
+
+// MarkSendingAuto claims the earliest todo item for auto-advance, enforcing
+// the pause flag and the auto-advance cap: with AutoCount at MaxAutoAttempts
+// the item parks in pending_user instead of being sent (QueueStateMachine.tla
+// ActionPark). It returns a copy of the claimed item.
+func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.items {
+		item := &q.items[i]
+		if item.State != wire.ItemStateTodo {
+			continue
+		}
+		if q.paused {
+			return QueueItem{}, fmt.Errorf("queue is paused")
+		}
+		if item.AutoCount >= MaxAutoAttempts {
+			item.State = wire.ItemStatePendingUser
+			item.DoingSince = time.Time{}
+			item.UpdatedAt = time.Now()
+			q.notifyLocked()
+			return QueueItem{}, fmt.Errorf("queue item %q exhausted %d auto attempts and needs a human decision", item.ID, MaxAutoAttempts)
+		}
+		// Auto-advance claim: bump the counter AFTER claimLocked so the
+		// in-flight attempt is counted (attempt 1 sets AutoCount to 1).
+		q.claimLocked(i, messageID, turnID)
+		q.items[i].AutoCount++
+		q.notifyLocked()
+		return q.items[i], nil
+	}
+	return QueueItem{}, fmt.Errorf("queue has no todo item to auto-advance")
+}
+
+// claimLocked transitions item i to Doing, repairing any stale Doing item
+// (the TLA OneDoing invariant requires any Doing item to equal the claimed
+// one) and bumping the auto-attempt counter for the claim.
+func (q *Queue) claimLocked(i int, messageID, turnID string) {
+	if idx := q.doingIndexLocked(); idx >= 0 {
+		q.items[idx].State = wire.ItemStateTodo
+		q.items[idx].DoingSince = time.Time{}
+		q.items[idx].UpdatedAt = time.Now()
+	}
+	item := &q.items[i]
+	item.State = wire.ItemStateDoing
+	item.DoingSince = time.Now()
+	item.UpdatedAt = time.Now()
+	item.SentMessageID = messageID
+	item.SentTurnID = turnID
+}
+
+func (q *Queue) doingIndexLocked() int {
+	for i := range q.items {
+		if q.items[i].State == wire.ItemStateDoing {
+			return i
+		}
+	}
+	return -1
+}
+
+func (q *Queue) indexLocked(id string) int {
+	for i := range q.items {
+		if q.items[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// MarkPendingUser records the branch-out outcome "needs user input": the item
+// leaves Doing. Per QueueStateMachine.tla ActionBranchOutPendingUser the
+// auto-attempt counter is unchanged (a false promotion self-corrects: the
+// reply flips the item to Doing and the next branch-out reports
+// PendingUser again).
+func (q *Queue) MarkPendingUser(id string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		return fmt.Errorf("queue item %q not found", id)
+	}
+	item := &q.items[idx]
+	if item.State != wire.ItemStateDoing {
+		return fmt.Errorf("queue item %q is %s and is not doing", id, item.State)
+	}
+	item.State = wire.ItemStatePendingUser
+	item.DoingSince = time.Time{}
+	item.UpdatedAt = time.Now()
+	q.notifyLocked()
+	return nil
+}
+
+// MarkDone reports the branch-out outcome: a Doing item explicitly completed
+// by the LLM via the queue_status tool.
+func (q *Queue) MarkDone(id string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		return fmt.Errorf("queue item %q not found", id)
+	}
+	item := &q.items[idx]
+	if item.State != wire.ItemStateDoing {
+		return fmt.Errorf("queue item %q is %s and is not doing", id, item.State)
+	}
+	item.State = wire.ItemStateDone
+	item.DoingSince = time.Time{}
+	item.UpdatedAt = time.Now()
+	q.notifyLocked()
+	return nil
+}
+
+// DemoteDoingToTodo returns the Doing item to todo, resetting its auto-attempt
+// counter (QueueStateMachine.tla ActionCancelDemote / ActionRewindDemote).
+// When messageID is non-empty the item must have been sent with that message
+// ID. It reports whether an item was demoted; a no-op when nothing is Doing
+// or the message ID matches no bound send.
+func (q *Queue) DemoteDoingToTodo(messageID string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.doingIndexLocked()
+	if idx < 0 {
+		return false
+	}
+	if messageID != "" && q.items[idx].SentMessageID != messageID {
+		return false
+	}
+	item := &q.items[idx]
+	item.State = wire.ItemStateTodo
+	item.AutoCount = 0
+	item.DoingSince = time.Time{}
+	item.SentMessageID = ""
+	item.SentTurnID = ""
+	item.UpdatedAt = time.Now()
+	q.notifyLocked()
+	return true
+}
+
+// ResetPendingUserOnReply implements the reply reset (decision 012 rule 2):
+// when a user message is submitted while nothing is doing and an item is
+// pending_user, the earliest such item returns to doing bound to that
+// message. It returns the flipped item's copy, or a zero value when no
+// pending_user item was awaiting a reply. A doing item is never flipped into
+// a second doing (one-Doing invariant).
+func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.doingIndexLocked() >= 0 {
+		return QueueItem{}, false
+	}
+	for i := range q.items {
+		if q.items[i].State != wire.ItemStatePendingUser {
+			continue
+		}
+		q.claimLocked(i, messageID, turnID)
+		q.notifyLocked()
+		return q.items[i], true
+	}
+	return QueueItem{}, false
+}
+
+// RewindUndo applies the rewind rules (decision 012 rule 3, QueueStateMachine
+// .tla ActionRewindDemote/ActionRewindRevertDone): an item Doing with a send
+// bound to the rewound turn is demoted to todo; a Done item sent with a turn
+// the rewind reverted (its SentTurnID equals the rewound turn) goes back to
+// todo. Called from rewind_execute.
+func (q *Queue) RewindUndo(rewoundTurnID string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if rewoundTurnID == "" {
+		return false
+	}
+	changed := false
+	for i := range q.items {
+		item := &q.items[i]
+		if item.SentTurnID != rewoundTurnID {
+			continue
+		}
+		if item.State == wire.ItemStateDone || item.State == wire.ItemStateDoing {
+			wasDoing := item.State == wire.ItemStateDoing
+			item.State = wire.ItemStateTodo
+			if wasDoing {
+				item.AutoCount = 0
+			}
+			item.DoingSince = time.Time{}
+			item.SentMessageID = ""
+			item.SentTurnID = ""
+			item.UpdatedAt = time.Now()
+			changed = true
+		}
+	}
+	if changed {
+		q.notifyLocked()
+	}
+	return changed
+}
+
+// HasTodo reports whether a todo item exists.
+func (q *Queue) HasTodo() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.items {
+		if q.items[i].State == wire.ItemStateTodo {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDoing reports whether an item is currently doing.
+func (q *Queue) HasDoing() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.doingIndexLocked() >= 0
+}
+
+// SetNotifier registers the callback fired after every mutation with a value
+// snapshot of the queue (used by the hub to broadcast queue_update). Notifier
+// callbacks must not call back into Queue methods.
+func (q *Queue) SetNotifier(notify func(wire.QueueUpdateResult)) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.notifier = notify
+}
+
+// notifyLocked runs the notifier under q.mu with a fresh value snapshot and
+// caches it as the latest state.
+func (q *Queue) notifyLocked() {
+	result := wire.QueueUpdateResult{Paused: q.paused, Items: q.viewsLocked()}
+	q.lastUpdate = result
+	if q.notifier == nil {
+		return
+	}
+	q.notifier(result)
+}
+
+// LastUpdate returns the state produced by the most recent mutation (or the
+// initial state when nothing has changed yet).
+func (q *Queue) LastUpdate() wire.QueueUpdateResult {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.lastUpdate.Items == nil {
+		q.lastUpdate = wire.QueueUpdateResult{Paused: q.paused, Items: q.viewsLocked()}
+	}
+	return q.lastUpdate
+}
+
+// --- Persistence -----------------------------------------------------------
+
+// queuePersisted is the compact on-disk encoding of the queue (stored as the
+// ConversationSession.Queue column next to the timeline checkpoints).
+type queuePersisted struct {
+	Paused bool    `json:"paused"`
+	NextID int     `json:"next_id"`
+	Items  []itemP `json:"items"`
+}
+
+type itemP struct {
+	ID          string `json:"id"`
+	Text        string `json:"text"`
+	State       string `json:"state"`
+	AutoCount   int    `json:"auto_count"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+	DoingSince  string `json:"doing_since,omitempty"`
+	SentMessage string `json:"sent_message_id,omitempty"`
+	SentTurn    string `json:"sent_turn_id,omitempty"`
+}
+
+// EncodeQueueState serialises the queue for persistence (pause flag included,
+// so a hub restart cannot silently unpause a paused queue — decision 012).
+func (q *Queue) EncodeQueueState() ([]byte, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	data := queuePersisted{Paused: q.paused, NextID: q.nextID}
+	for i := range q.items {
+		item := &q.items[i]
+		data.Items = append(data.Items, itemP{
+			ID:          item.ID,
+			Text:        item.Text,
+			State:       string(item.State),
+			AutoCount:   item.AutoCount,
+			CreatedAt:   formatTimeRFC(item.CreatedAt),
+			UpdatedAt:   formatTimeRFC(item.UpdatedAt),
+			DoingSince:  formatTimeRFC(item.DoingSince),
+			SentMessage: item.SentMessageID,
+			SentTurn:    item.SentTurnID,
+		})
+	}
+	return json.Marshal(data)
+}
+
+func formatTimeRFC(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339Nano)
+}
+
+func parseTimeRFC(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// DecodeQueueState rebuilds a queue from its persisted encoding. A nil or
+// empty payload yields a fresh empty (paused) queue. Corrupt timestamps fall
+// back to zero values rather than failing the restore.
+func DecodeQueueState(data []byte) (*Queue, error) {
+	if len(data) == 0 {
+		return NewQueue(), nil
+	}
+	var persisted queuePersisted
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		return nil, fmt.Errorf("decode queue state: %w", err)
+	}
+	q := &Queue{paused: persisted.Paused, nextID: persisted.NextID}
+	for _, p := range persisted.Items {
+		state := wire.ItemState(p.State)
+		switch state {
+		case wire.ItemStateTodo, wire.ItemStateDoing, wire.ItemStatePendingUser, wire.ItemStateDone, wire.ItemStateDiscarded:
+		default:
+			return nil, fmt.Errorf("decode queue state: unknown item state %q", p.State)
+		}
+		q.items = append(q.items, QueueItem{
+			ID:            p.ID,
+			Text:          p.Text,
+			State:         state,
+			AutoCount:     p.AutoCount,
+			CreatedAt:     parseTimeRFC(p.CreatedAt),
+			UpdatedAt:     parseTimeRFC(p.UpdatedAt),
+			DoingSince:    parseTimeRFC(p.DoingSince),
+			SentMessageID: p.SentMessage,
+			SentTurnID:    p.SentTurn,
+		})
+	}
+	return q, nil
+}

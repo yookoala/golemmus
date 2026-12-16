@@ -75,6 +75,12 @@ const (
 	MethodRewindExecute           = "rewind_execute"
 	MethodContextUsage            = "context_usage"
 	MethodModelInfo               = "model_info"
+	MethodQueueList               = "queue_list"
+	MethodQueueAdd                = "queue_add"
+	MethodQueueEdit               = "queue_edit"
+	MethodQueueRemove             = "queue_remove"
+	MethodQueueReorder            = "queue_reorder"
+	MethodQueueSetPaused          = "queue_set_paused"
 )
 
 // Notification method names (hub → client, no request id).
@@ -84,6 +90,7 @@ const (
 	NotifySessionStatus   = "session_status"
 	NotifySessionState    = "session_state"
 	NotifyTranscriptReset = "transcript_reset"
+	NotifyQueueUpdate     = "queue_update"
 )
 
 type Request struct {
@@ -1010,4 +1017,72 @@ type ModelInfoParams struct {
 // ModelInfoResult carries the inspected model metadata.
 type ModelInfoResult struct {
 	Details agent.ModelDetails `json:"details"`
+}
+
+// --- Instruction queue RPCs (decision 012, pkg/hub/queue.go) -----------------
+
+// ItemState is the lifecycle state of one queued instruction. States mirror
+// docs/specs/QueueStateMachine.tla: Todo, Doing, PendingUser, Done, and the
+// terminal Discarded sink.
+type ItemState string
+
+const (
+	ItemStateTodo        ItemState = "todo"
+	ItemStateDoing       ItemState = "doing"
+	ItemStatePendingUser ItemState = "pending_user"
+	ItemStateDone        ItemState = "done"
+	ItemStateDiscarded   ItemState = "discarded"
+)
+
+// QueueItemView is the wire view of one queue item.
+type QueueItemView struct {
+	ID         string    `json:"id"`
+	Text       string    `json:"text"`
+	State      ItemState `json:"state"`
+	AutoCount  int       `json:"auto_count"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	DoingSince time.Time `json:"doing_since"`
+}
+
+// QueueUpdateParams is the queue_update notification payload: the full ordered
+// queue plus the session-level pause flag, so clients render identically after
+// (re)attach without needing a separate list call.
+type QueueUpdateParams struct {
+	Paused bool            `json:"paused"`
+	Items  []QueueItemView `json:"items"`
+}
+
+// QueueAddParams carries a new instruction's text.
+type QueueAddParams struct {
+	Text string `json:"text"`
+}
+
+// QueueEditParams rewrites the text of the item with the given ID.
+type QueueEditParams struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// QueueRemoveParams discards the item with the given ID (terminal sink; only
+// the /queue UI writes Discarded).
+type QueueRemoveParams struct {
+	ID string `json:"id"`
+}
+
+// QueueReorderParams moves the item with the given ID to index To.
+type QueueReorderParams struct {
+	ID string `json:"id"`
+	To int    `json:"to"`
+}
+
+// QueueSetPausedParams sets the session-level auto-advance pause flag.
+type QueueSetPausedParams struct {
+	Paused bool `json:"paused"`
+}
+
+// QueueUpdateResult is the RPC result of every queue method.
+type QueueUpdateResult struct {
+	Paused bool            `json:"paused"`
+	Items  []QueueItemView `json:"items"`
 }

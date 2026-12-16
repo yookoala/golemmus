@@ -153,6 +153,10 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 	if err != nil {
 		return err
 	}
+	restoredQueue, err := DecodeQueueState(conversation.Queue)
+	if err != nil {
+		return err
+	}
 	var adopted, outgoingCoordinator *coordinator
 	if rt.Database != nil {
 		adopted, err = rt.adoptCoordinator(conversation, handoff.LeaseToken(), restoredTimeline)
@@ -164,6 +168,11 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 	rt.Projector = restored
 	rt.timeline = restoredTimeline
 	rt.projMu.Unlock()
+	// Swap in the restored instruction queue: the pause flag and item states
+	// survive the restore exactly as saved (decision 012: a hub restart must
+	// not silently unpause a paused queue).
+	rt.Queue = restoredQueue
+	rt.wireQueueNotifier()
 	rt.coordinatorMu.Lock()
 	outgoingCoordinator = rt.coordinator
 	rt.coordinator = adopted

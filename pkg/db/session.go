@@ -58,6 +58,7 @@ type ConversationSession struct {
 	Preview        string `gorm:"not null"`
 	Title          string
 	Unread         bool       `gorm:"not null;default:false"`
+	Queue          []byte
 	LeaseToken     string     `gorm:"index"`
 	LeaseExpiresAt *time.Time `gorm:"index"`
 }
@@ -68,6 +69,7 @@ type SessionSnapshot struct {
 	Checkpoints []byte
 	Preview     string
 	Title       string
+	Queue       []byte
 }
 
 func CanonicalDirectory(directory string) (string, error) {
@@ -106,6 +108,7 @@ func (db *DB) CreateConversationSession(directory string, snapshot SessionSnapsh
 		Checkpoints: append([]byte(nil), snapshot.Checkpoints...),
 		Preview:     snapshot.Preview,
 		Title:       snapshot.Title,
+		Queue:       append([]byte(nil), snapshot.Queue...),
 	}
 	if err := db.Create(&session).Error; err != nil {
 		return ConversationSession{}, err
@@ -131,6 +134,7 @@ func (db *DB) ImportConversationSession(row ConversationSession, policy ImportCo
 		Checkpoints: row.Checkpoints,
 		Preview:     row.Preview,
 		Title:       row.Title,
+		Queue:       row.Queue,
 	}); err != nil {
 		return ConversationSession{}, "", err
 	}
@@ -154,6 +158,7 @@ func (db *DB) ImportConversationSession(row ConversationSession, policy ImportCo
 			Checkpoints:    append([]byte(nil), row.Checkpoints...),
 			Preview:        row.Preview,
 			Title:          row.Title,
+			Queue:          append([]byte(nil), row.Queue...),
 			LeaseToken:     "",
 			LeaseExpiresAt: nil,
 		}
@@ -210,6 +215,7 @@ func (db *DB) ImportConversationSession(row ConversationSession, policy ImportCo
 					"checkpoints":      candidate.Checkpoints,
 					"preview":          candidate.Preview,
 					"title":            candidate.Title,
+					"queue":            candidate.Queue,
 					"lease_token":      "",
 					"lease_expires_at": nil,
 				}).Error; err != nil {
@@ -242,6 +248,7 @@ func (db *DB) SaveConversationSession(id, leaseToken string, snapshot SessionSna
 			"history":     append([]byte(nil), snapshot.History...),
 			"transcript":  append([]byte(nil), snapshot.Transcript...),
 			"checkpoints": append([]byte(nil), snapshot.Checkpoints...),
+			"queue":       append([]byte(nil), snapshot.Queue...),
 			"preview":     snapshot.Preview,
 			"title":       snapshot.Title,
 			"version":     ConversationSessionVersion,
