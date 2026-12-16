@@ -1,0 +1,35 @@
+name: Test TLA+ Specifications
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tlc:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout golemmus
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache TLA+ toolchain
+        uses: actions/cache@v4
+        with:
+          path: temp/tla2tools
+          key: tla2tools-${{ hashFiles('docs/specs/*.tla', 'docs/specs/*.cfg') }}
+          restore-keys: |
+            tla2tools-
+
+      - name: Model-check TLA+ specifications
+        run: bash scripts/test-specs.sh

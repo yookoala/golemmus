@@ -17,4 +17,10 @@ bin:
 clean:
 	rm -f bin/golemmus bin/golemmus-hub
 
-.PHONY: clean all bin/golemmus bin/golemmus-hub
+test-specs:
+	@echo
+	@echo "Model-check TLA+ specifications"
+	@echo "-------------"
+	bash scripts/test-specs.sh
+
+.PHONY: clean all bin/golemmus bin/golemmus-hub test-specs
