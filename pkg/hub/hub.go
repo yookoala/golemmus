@@ -349,6 +349,8 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result = map[string]any{"status": "pong", "protocol_version": wire.ProtocolVersion}
 	case wire.MethodSend:
 		result, response.Error = h.handleSend(c, request)
+	case wire.MethodQueueSend:
+		result, response.Error = h.handleQueueSend(c, request)
 	case wire.MethodTerminate:
 		if runtime := c.attachedRuntime(); runtime != nil {
 			runtime.Agent.Terminate()
@@ -495,6 +497,13 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 // requests without a turn stage it until the turn's first event arrives,
 // and command requests contribute nothing until their command events
 // arrive through the recorder.
+//
+// Plan §6: a human prompt that carries no turn id is the busy-state offer
+// path — the hub mints its turn id and, while the main conversation is busy,
+// the prompt is offered to the instruction queue instead of being dropped
+// (see runtime.OfferPromptToQueue). Queued items never enter history, the
+// transcript, or the rewind timeline; the queue_update notification confirms
+// the offer to every client.
 func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 	runtime := c.attachedRuntime()
 	if runtime == nil {
@@ -511,36 +520,51 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 			return nil, fmt.Sprintf("hub persistence: %v", err)
 		}
 		isHumanPrompt = params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
-		if isHumanPrompt && params.Request.TurnID != "" {
-			// The turn-end hook (decision 012 rules 3–4) keys user-input
-			// supremacy and reply reset on user prompts observed here: the
-			// canonical entry point for user messages, including the
-			// mid-turn prompts the TUI used to drop.
-			runtime.noteUserInput(params.Request.TurnID)
-		}
 		if isHumanPrompt {
+			turnID := params.Request.TurnID
+			if turnID == "" {
+				turnID = uuid.NewString()
+				params.Request.TurnID = turnID
+			}
+			runtime.noteUserInput(turnID)
 			runtime.Agent.InitializeHistory()
+			// Plan §6 (decision 012): while the main conversation is busy the
+			// prompt is offered to the instruction queue instead of the agent
+			// — nothing is recorded now, and crucially no rewind checkpoint is
+			// captured: a queued item must never appear as a timeline entry.
+			// The kind test mirrors isHumanPrompt above (empty kind is the
+			// TUI's canonical human prompt); commands never reach here.
+			if isHumanPrompt && runtime.OfferPromptToQueue(params.Request.Content) {
+				// The offer is user input that never reached the agent, so it
+				// must not keep the turn-end hook's user-input-supremacy
+				// grace window open: at the busy turn's boundary the queued
+				// item must auto-advance, not be skipped as "the user just
+				// spoke". Clear the window the submission above opened.
+				if runtime.hook != nil {
+					runtime.hook.clearUserInput()
+				}
+				return map[string]bool{"accepted": true, "queued": true}, ""
+			}
+			// Human prompt going to the agent: commit its user message under
+			// the turn and capture the rewind checkpoint, as the TUI's
+			// submitPrompt does.
 			preHistory, _ = runtime.Agent.EncodeHistory()
 			runtime.projMu.Lock()
 			preSnap := runtime.Projector.Snapshot()
 			runtime.projMu.Unlock()
 			preTranscript, _ = json.Marshal(preSnap)
-		}
-		model := runtime.Agent.ActiveModelState()
-		runtime.projMu.Lock()
-		if params.Request.TurnID != "" {
-			if err := runtime.Projector.AppendUserMessageForTurn("user:"+params.Request.TurnID, params.Request.TurnID, params.Request.Content, model.ModelID, model.ProviderName); err != nil {
+			model := runtime.Agent.ActiveModelState()
+			runtime.projMu.Lock()
+			if err := runtime.Projector.AppendUserMessageForTurn("user:"+turnID, turnID, params.Request.Content, model.ModelID, model.ProviderName); err != nil {
 				runtime.Projector.AppendError(err)
 			}
-		} else {
-			runtime.Projector.PendingUserMessage(params.Request.Content, model.ModelID, model.ProviderName)
+			runtime.projMu.Unlock()
 		}
-		runtime.projMu.Unlock()
 	}
 	if err := runtime.Agent.Send(&params.Request); err != nil {
 		return nil, err.Error()
 	}
-	if isHumanPrompt {
+	if isHumanPrompt && params.Request.TurnID != "" {
 		if tl := runtime.currentTimeline(); tl != nil {
 			tl.RecordPrompt(params.Request.TurnID, params.Request.Content, preHistory, preTranscript)
 		}

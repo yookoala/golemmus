@@ -14,6 +14,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -256,6 +257,14 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		effect.Handled = true
 		if msg.err != nil {
 			g.ensureConversation()
+			if msg.offer {
+				// A failed queue offer (hub-less/unconnected client) is only a
+				// user-visible notice: Receiving, the active turn, and the
+				// agent send path stay untouched (see offerPromptToQueue).
+				g.Conversation.AppendError(msg.err)
+				effect.RefreshConversation = true
+				return effect
+			}
 			if msg.command {
 				g.Conversation.AppendError(msg.err)
 				g.closeModelFetchNotice()
@@ -621,6 +630,44 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 			// popup arrives.
 			g.startModelFetchNotice()
 			submission.Refresh = true
+		}
+		return submission
+	}
+	// Plan §6: a prompt typed while the conversation is busy is offered to
+	// the instruction queue instead of being silently dropped (the hub
+	// enforces the busy check itself; this is the TUI-side offer so the
+	// typed text always lands somewhere). The queue_update notification
+	// carries the item to every client; this local notice is the immediate
+	// user-visible confirmation in the transcript.
+	if g.Receiving {
+		g.ensureConversation()
+		if g.Conversation.AppendNoticeWithTarget(
+			"busy: instruction queued; it will be sent when the current turn ends",
+			transcript.StateSucceeded,
+			transcript.ItemID(""),
+		) == "" {
+			g.Conversation.AppendError(errors.New("queue offer failed: conversation not available"))
+		}
+		submission := promptSubmission{
+			ClearPromptDraft: clearPromptDraft,
+			Attempted:        true,
+			Refresh:          true,
+		}
+		// The history entry is recorded only once the hub has accepted the
+		// offer, mirroring the accepted-prompt path: a failed offer (e.g. a
+		// hub-less client) must not pollute the prompt history.
+		offer := offerPromptToQueue(g.Agent, parsed.Text)
+		if data := g.dataClient(); data != nil {
+			submission.Command = func() tea.Msg {
+				result := offer()
+				if sendResult, ok := result.(agentSendResultMsg); ok && sendResult.err == nil {
+					prompt, err := data.RecordPromptEntry(content)
+					return promptHistoryRecordMsg{prompt: prompt, err: err}
+				}
+				return result
+			}
+		} else {
+			submission.Command = offer
 		}
 		return submission
 	}

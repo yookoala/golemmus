@@ -3,6 +3,7 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/projector"
@@ -15,6 +16,21 @@ func (rt *Runtime) currentTimeline() *session.Timeline {
 	rt.projMu.Lock()
 	defer rt.projMu.Unlock()
 	return rt.timeline
+}
+
+// timelineEntriesByTurn returns the timeline's prompt entries whose TurnID
+// matches, so a client may address a checkpoint by the "user:"+turnID
+// message key the rewind-timeline listing exposes (handleRewindTimeline) in
+// addition to the raw checkpoint id.
+func timelineEntriesByTurn(tl *session.Timeline, turnID string) []session.TimelineEntry {
+	entries, _, _ := tl.Entries()
+	var out []session.TimelineEntry
+	for _, entry := range entries {
+		if entry.Kind == session.CheckpointKindPrompt && entry.TurnID == turnID {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func (h *Hub) handleRewindTimeline(c *conn, _ wire.Request) (any, string) {
@@ -97,13 +113,25 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
 	tl := runtime.currentTimeline()
+	// The picker's entries carry both the raw checkpoint id and the
+	// "user:"+turnID message key (handleRewindTimeline sets ItemID to
+	// "user:"+TurnID); accept either spelling so a client may target by
+	// either. Normalise to the raw entry id the timeline indexes by.
+	targetID := params.TargetID
+	if strings.HasPrefix(targetID, "user:") {
+		turnID := strings.TrimPrefix(targetID, "user:")
+		for _, entry := range timelineEntriesByTurn(tl, turnID) {
+			targetID = entry.ID
+			break
+		}
+	}
 	switch params.Mode {
 	case "rewind":
-		if !tl.CanRewindTo(params.TargetID) {
+		if !tl.CanRewindTo(targetID) {
 			return nil, fmt.Sprintf("rewind target %q is not an earlier prompt", params.TargetID)
 		}
 	case "fast-forward":
-		if !tl.CanFastForwardTo(params.TargetID) {
+		if !tl.CanFastForwardTo(targetID) {
 			return nil, fmt.Sprintf("fast-forward target %q is not a later checkpoint", params.TargetID)
 		}
 	default:
@@ -134,7 +162,7 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	var isHead bool
 	var rewoundTurnID string
 	if params.Mode == "rewind" {
-		entry, rewindErr := tl.RewindTo(params.TargetID, headHistory, headTranscript)
+		entry, rewindErr := tl.RewindTo(targetID, headHistory, headTranscript)
 		if rewindErr != nil {
 			return nil, rewindErr.Error()
 		}
@@ -142,7 +170,7 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 		rewoundTurnID = entry.TurnID
 	} else {
 		var ffErr error
-		targetHistory, targetTranscript, prompt, isHead, ffErr = tl.FastForwardTo(params.TargetID)
+		targetHistory, targetTranscript, prompt, isHead, ffErr = tl.FastForwardTo(targetID)
 		if ffErr != nil {
 			return nil, ffErr.Error()
 		}

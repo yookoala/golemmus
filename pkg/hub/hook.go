@@ -74,7 +74,7 @@ type turnHook struct {
 	mu sync.Mutex
 	// lastUserInputAt/lastUserInputTurnID mirror the runtime's user-input
 	// tracking (noteUserInput) so rules 3–4 test against one clock source.
-	lastUserInputAt   time.Time
+	lastUserInputAt     time.Time
 	lastUserInputTurnID string
 	// lastNoticeKey is the state the ready/paused notice was last emitted
 	// for; the notice fires exactly once per unchanged situation. The empty
@@ -134,6 +134,19 @@ func (hook *turnHook) noteUserInput(turnID string) {
 	}
 }
 
+// clearUserInput expires the user-input-supremacy grace window without
+// touching the queue. The busy-state offer path (plan §6, handleSend) calls
+// it after a prompt was routed to the instruction queue: that prompt never
+// reached the agent, so it must not keep rule 4's grace window open at the
+// busy turn's boundary — the queued item must auto-advance there instead of
+// being skipped as "the user just spoke".
+func (hook *turnHook) clearUserInput() {
+	hook.mu.Lock()
+	hook.lastUserInputAt = time.Time{}
+	hook.lastUserInputTurnID = ""
+	hook.mu.Unlock()
+}
+
 // onTurnEvent is the hook's entry point from the runtime recorder: classify
 // one main-conversation turn event and run the hook exactly once on its
 // terminal frame.
@@ -170,8 +183,13 @@ func (hook *turnHook) onTurnIdle(turnID string, phase agent.TurnPhase) {
 	// a stale cancel of a turn that sent no queue item — or whose item was
 	// already superseded by a newer turn — must not touch a newer doing item.
 	if (phase == agent.TurnPhaseCanceled || phase == agent.TurnPhaseFailed) && queue.HasDoing() {
-		if queue.DemoteDoingToTodo("user:" + turnID) {
-			hook.rememberNotice("")
+		if item, ok := queue.DoingItemBySentTurnID(turnID); ok {
+			// Demote by the item, not by the message binding, so the binding
+			// the manual-send path wrote (MarkSending with any message id)
+			// still matches.
+			if queue.DemoteDoingItem(item.ID) {
+				hook.rememberNotice("")
+			}
 		}
 		return
 	}
@@ -307,6 +325,7 @@ func (hook *turnHook) latestUserInputTurn() string {
 	defer hook.mu.Unlock()
 	return hook.lastUserInputTurnID
 }
+
 // onTurnEvent feeds one recorder event into the queue hook (called from
 // Runtime.record for main-conversation turn-kind events).
 func (rt *Runtime) onTurnEvent(event *agent.Event) {
@@ -331,15 +350,24 @@ func (rt *Runtime) noteUserInput(turnID string) {
 // rewind timeline exactly like a manual send. A send failure demotes the
 // claim back to todo.
 func (rt *Runtime) dispatchAutoSend(item QueueItem, turnID string) error {
-	if rt.Queue == nil || rt.Agent == nil {
+	if rt.Agent == nil {
 		return fmt.Errorf("queue auto-advance: runtime is not fully wired")
 	}
 	claimed, err := rt.Queue.MarkSendingAuto("user:"+turnID, turnID)
 	if err != nil {
 		return err
 	}
-	if _, err := rt.sendUserPrompt(turnID, claimed.Text); err != nil {
-		rt.Queue.DemoteDoingToTodo("user:" + turnID)
+	return rt.dispatchClaimed(rt.Queue, claimed, turnID)
+}
+
+// dispatchClaimed sends one already-claimed item (its SentTurnID binding is
+// recorded) through the canonical user-prompt path so it becomes a
+// first-class turn. A send failure demotes the claim back to todo so the
+// item can retry; it is shared by the auto-advance and manual-send dispatch
+// paths.
+func (rt *Runtime) dispatchClaimed(queue *Queue, item QueueItem, turnID string) error {
+	if _, err := rt.sendUserPrompt(turnID, item.Text); err != nil {
+		queue.DemoteDoingToTodo("user:" + turnID)
 		return err
 	}
 	return nil
@@ -377,4 +405,32 @@ func (rt *Runtime) sendUserPrompt(turnID, text string) (accepted bool, err error
 		tl.RecordPrompt(turnID, text, preHistory, preTranscript)
 	}
 	return true, nil
+}
+
+// OfferPromptToQueue routes a human prompt that arrived while the main
+// conversation is busy (the TUI's busy-state path, plan §6) to the
+// instruction queue instead of the agent. The offer is accepted when the
+// runtime's own turn tracking (the hub-side equivalent of the TUI's
+// g.Receiving) shows a turn in flight and the item was added; a false
+// return means the prompt should go to the agent as normal — which happens
+// exactly when no turn is in flight. An accepted offer emits the
+// user-visible confirmation notice through the queue notice path; the
+// queue_update notification the Add already fired confirms the item to
+// every client.
+func (rt *Runtime) OfferPromptToQueue(text string) (offered bool) {
+	if rt.Queue == nil {
+		return false
+	}
+	rt.turnMu.Lock()
+	busy := rt.activeTurnID != ""
+	rt.turnMu.Unlock()
+	if !busy {
+		return false
+	}
+	itemID, err := rt.Queue.Add(text)
+	if err != nil {
+		return false
+	}
+	rt.emitQueueNotice("queue: instruction queued (" + itemID + "); it will be sent when the current turn ends")
+	return true
 }

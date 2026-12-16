@@ -81,6 +81,7 @@ const (
 	MethodQueueRemove             = "queue_remove"
 	MethodQueueReorder            = "queue_reorder"
 	MethodQueueSetPaused          = "queue_set_paused"
+	MethodQueueSend               = "queue_send"
 )
 
 // Notification method names (hub → client, no request id).
@@ -1088,6 +1089,24 @@ type QueueReorderParams struct {
 // QueueSetPausedParams sets the session-level auto-advance pause flag.
 type QueueSetPausedParams struct {
 	Paused bool `json:"paused"`
+}
+
+// QueueSendParams manually sends one queued item (the /queue Send button or
+// the input box's Send action in rewind mode, plan §6): the hub claims the
+// item (MarkSending, binding SentMessageID/SentTurnID so rewind can demote
+// it), mints its turn id when none was supplied, and submits the item's text
+// as a normal user prompt. TurnID is the client-known turn the item is being
+// sent with (0-value allowed: the hub mints one).
+type QueueSendParams struct {
+	ID     string `json:"id"`
+	TurnID string `json:"turn_id,omitempty"`
+}
+
+// QueueSendResult reports the accepted manual send.
+type QueueSendResult struct {
+	Accepted bool   `json:"accepted"`
+	ItemID   string `json:"item_id"`
+	TurnID   string `json:"turn_id"`
 }
 
 // QueueUpdateResult is the RPC result of every queue method.

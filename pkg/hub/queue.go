@@ -397,18 +397,46 @@ func (q *Queue) DemoteDoingToTodo(messageID string) bool {
 		q.mu.Unlock()
 		return false
 	}
-	item := &q.items[idx]
+	q.demoteLocked(idx)
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
+	return true
+}
+
+// DemoteDoingItem demotes the doing item with the given id to todo, resetting
+// its auto-attempt counter (the same ActionCancelDemote/ActionRewindDemote
+// transition as DemoteDoingToTodo). It exists so callers that resolved the
+// doing item by its turn binding — DoingItemBySentTurnID, used by the hook's
+// cancel-demotion — demote exactly that item without depending on the
+// message-id binding convention. A no-op when the item is not doing or no
+// longer exists.
+func (q *Queue) DemoteDoingItem(id string) bool {
+	q.mu.Lock()
+	idx := q.indexLocked(id)
+	if idx < 0 || q.items[idx].State != wire.ItemStateDoing {
+		q.mu.Unlock()
+		return false
+	}
+	q.demoteLocked(idx)
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
+	return true
+}
+
+// demoteLocked returns item i to todo with its counter and send binding
+// cleared. Callers hold q.mu.
+func (q *Queue) demoteLocked(i int) {
+	item := &q.items[i]
 	item.State = wire.ItemStateTodo
 	item.AutoCount = 0
 	item.DoingSince = time.Time{}
 	item.SentMessageID = ""
 	item.SentTurnID = ""
 	item.UpdatedAt = time.Now()
-	result := q.snapshotLocked()
-	q.lastUpdate = result
-	q.mu.Unlock()
-	q.notify(result)
-	return true
 }
 
 // ResetPendingUserOnReply implements the reply reset (decision 012 rule 2):
@@ -497,6 +525,23 @@ func (q *Queue) DoingItem() (QueueItem, bool) {
 	defer q.mu.Unlock()
 	idx := q.doingIndexLocked()
 	if idx < 0 {
+		return QueueItem{}, false
+	}
+	return q.items[idx], true
+}
+
+// DoingItemBySentTurnID returns a copy of the doing item whose send is bound
+// to the given turn id, if any. The hook's cancel-demotion and the hub's
+// busy-state offer both key on this binding so a stale turn frame (a cancel
+// for a turn that sent no queue item) never touches a newer doing item.
+func (q *Queue) DoingItemBySentTurnID(turnID string) (QueueItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.doingIndexLocked()
+	if idx < 0 {
+		return QueueItem{}, false
+	}
+	if q.items[idx].SentTurnID != turnID {
 		return QueueItem{}, false
 	}
 	return q.items[idx], true

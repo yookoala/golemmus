@@ -2927,8 +2927,25 @@ func TestBasicStateModelRoutesCommandsWhileReceiving(t *testing.T) {
 	}
 	updated, promptCmd := model.Update(component.InputSubmitMsg{Value: "new prompt"})
 	model = updated.(BasicStateModel)
-	if promptCmd != nil || len(client.requests) != 1 || !model.Receiving {
-		t.Fatal("ordinary prompt should remain blocked while receiving")
+	// Plan §6: an ordinary prompt while receiving is offered to the queue
+	// (hub-only), not blocked and not sent to the agent: the command exists
+	// but produces no agent request, and the conversation stays receiving.
+	if promptCmd == nil || len(client.requests) != 1 || !model.Receiving {
+		t.Fatal("ordinary prompt should be offered to the queue while receiving, never sent to the agent")
+	}
+	// testAgentClient has no hub surface, so the offer must error through
+	// agentSendResultMsg (surfaced as a user-visible notice by sessionUpdate,
+	// with Receiving and the active turn left untouched) — not fall back to a
+	// direct agent send.
+	msg, ok := promptCmd().(agentSendResultMsg)
+	if !ok || msg.err == nil || !msg.offer {
+		t.Fatalf("queue offer against a hub-less client should surface a marked queue-offer error, got %#v", msg)
+	}
+	if !model.Receiving {
+		t.Fatal("the failed queue offer must not end receiving")
+	}
+	if len(client.requests) != 1 {
+		t.Fatal("the queue offer must not send the prompt to the agent")
 	}
 }
 
@@ -3219,7 +3236,22 @@ func TestPromptHistoryDoesNotRecordRejectedOrLocalSubmissions(t *testing.T) {
 				t.Fatal("/models should send a typed agent command")
 			}
 		} else if cmd != nil {
-			t.Fatalf("rejected prompt %q unexpectedly returned a command", test.content)
+			// Plan §6: a prompt typed while receiving is now offered to the
+			// hub's queue (hub-only) instead of being rejected silently; with
+			// no hub surface the offer errors (surfaced as a user-visible
+			// notice, leaving Receiving untouched) and records nothing — the
+			// "no history pollution" invariant this test guards still holds.
+			if test.receiving && test.content == "busy" {
+				msg, ok := cmd().(agentSendResultMsg)
+				if !ok || msg.err == nil || !msg.offer {
+					t.Fatalf("busy-state prompt %q should surface a marked hub-less offer error", test.content)
+				}
+				if model.Receiving != test.receiving {
+					t.Fatalf("failed busy-state offer must not change Receiving: %t", model.Receiving)
+				}
+			} else {
+				t.Fatalf("rejected prompt %q unexpectedly returned a command", test.content)
+			}
 		}
 	}
 	stored, err := database.ListPrompts()

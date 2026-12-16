@@ -181,6 +181,7 @@ type agentEventMsg struct {
 type agentSendResultMsg struct {
 	turnID  string
 	command bool
+	offer   bool // queue offer while busy (plan §6), not a turn submission
 	err     error
 }
 
@@ -2282,6 +2283,42 @@ func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {
 func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	return func() tea.Msg {
 		return agentSendResultMsg{turnID: request.TurnID, command: request.Kind == agent.RequestKindCommand, err: agentClient.Send(request)}
+	}
+}
+
+// queueAddClient is the optional hub surface for the busy-state queue offer
+// (plan §6): wire.MethodQueueAdd. *RemoteAgentClient satisfies it structurally
+// through its generic call; simulation agents do not (the offer is hub-only
+// and the sim has no queue), so offerPromptToQueue degrades gracefully.
+type queueAddClient interface {
+	Call(method string, params any, result any) error
+}
+
+// offerPromptToQueue submits one prompt to the hub as a queue offer
+// (wire.MethodQueueAdd): the busy-state path of plan §6. The hub enforces the
+// busy check itself — a prompt that arrives while nothing is in flight is
+// queued as a normal item and auto-advances at the next idle boundary — so
+// the TUI never needs to guess. An error is surfaced through the normal
+// agent-send failure channel rather than dropping the text.
+//
+// Semantics for hub-less / unconnected clients (e.g. simulation mode or a
+// remote client before its queue_add session binding succeeds): the offer is
+// marked as a queue offer (offer: true), so sessionUpdate treats a failure as
+// a user-visible error notice without ever touching Receiving, the active
+// turn, or the agent send path. There is deliberately no direct-send fallback
+// to the agent: the hub enforces the busy check, so falling back would bypass
+// queue semantics. The typed text is still acknowledged (confirmation notice
+// on submit plus the surfaced error) — it is never silently dropped.
+func offerPromptToQueue(agentClient AgentClient, text string) tea.Cmd {
+	return func() tea.Msg {
+		queueClient, ok := agentClient.(queueAddClient)
+		if !ok {
+			return agentSendResultMsg{offer: true, err: errors.New("queue offer is unavailable: not connected to a hub")}
+		}
+		if err := queueClient.Call(wire.MethodQueueAdd, wire.QueueAddParams{Text: text}, nil); err != nil {
+			return agentSendResultMsg{offer: true, err: err}
+		}
+		return agentSendResultMsg{offer: true}
 	}
 }
 
