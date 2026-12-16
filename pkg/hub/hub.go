@@ -526,28 +526,38 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 				turnID = uuid.NewString()
 				params.Request.TurnID = turnID
 			}
-			runtime.noteUserInput(turnID)
-			runtime.Agent.InitializeHistory()
 			// Plan §6 (decision 012): while the main conversation is busy the
-			// prompt is offered to the instruction queue instead of the agent
-			// — nothing is recorded now, and crucially no rewind checkpoint is
-			// captured: a queued item must never appear as a timeline entry.
-			// The kind test mirrors isHumanPrompt above (empty kind is the
-			// TUI's canonical human prompt); commands never reach here.
+			// prompt is offered to the instruction queue instead of being
+			// dropped — nothing is recorded now, and crucially no rewind
+			// checkpoint is captured: a queued item must never appear as a
+			// timeline entry. The kind test mirrors isHumanPrompt above (empty
+			// kind is the TUI's canonical human prompt); commands never reach
+			// here.
+			//
+			// A busy-state offer runs BEFORE the reply reset (rule 3) and
+			// before the grace-window bookkeeping: the offer is a new
+			// instruction, not a reply — decision 012 scopes the reply reset
+			// to "when the user submits a message", which for the hub means a
+			// message that reaches the agent. Flipping a pending_user item to
+			// doing on an offer would claim an item whose prompt never got
+			// sent, and the busy turn's boundary would then branch out on it.
 			if isHumanPrompt && runtime.OfferPromptToQueue(params.Request.Content) {
-				// The offer is user input that never reached the agent, so it
-				// must not keep the turn-end hook's user-input-supremacy
-				// grace window open: at the busy turn's boundary the queued
-				// item must auto-advance, not be skipped as "the user just
-				// spoke". Clear the window the submission above opened.
+				// The offer is not user input at the busy turn's boundary:
+				// clear any grace window a previous submission opened so the
+				// queued item auto-advances there instead of being skipped as
+				// "the user just spoke".
 				if runtime.hook != nil {
 					runtime.hook.clearUserInput()
 				}
 				return map[string]bool{"accepted": true, "queued": true}, ""
 			}
-			// Human prompt going to the agent: commit its user message under
-			// the turn and capture the rewind checkpoint, as the TUI's
-			// submitPrompt does.
+			// Human prompt going to the agent: this submission IS a user
+			// message, so it keys the hook's rules — grace window plus the
+			// reply reset (a pending_user item awaiting a reply returns to
+			// doing) — then commit its user message under the turn and
+			// capture the rewind checkpoint, as the TUI's submitPrompt does.
+			runtime.noteUserInput(turnID)
+			runtime.Agent.InitializeHistory()
 			preHistory, _ = runtime.Agent.EncodeHistory()
 			runtime.projMu.Lock()
 			preSnap := runtime.Projector.Snapshot()
@@ -712,7 +722,7 @@ func requiresSessionController(method string) bool {
 		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute,
 		wire.MethodSessionsRename,
 		wire.MethodQueueAdd, wire.MethodQueueEdit, wire.MethodQueueRemove,
-		wire.MethodQueueReorder, wire.MethodQueueSetPaused:
+		wire.MethodQueueReorder, wire.MethodQueueSetPaused, wire.MethodQueueSend:
 		return true
 	default:
 		return false

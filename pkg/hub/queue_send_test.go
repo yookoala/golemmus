@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -302,5 +303,133 @@ func TestQueueSendCancelDemoteIsTurnBound(t *testing.T) {
 	harness.fireEnd(t, "manual-turn", agent.TurnPhaseCanceled)
 	if doing, ok := queue.DoingItem(); ok {
 		t.Fatalf("the bound-turn cancel must demote the item, still doing: %+v", doing)
+	}
+}
+
+// TestQueueSendRequiresSessionController is the Phase-3 review item A.1:
+// queue_send joins the requiresSessionController gate alongside the other
+// queue mutations — a viewer connection on the same session is refused.
+func TestQueueSendRequiresSessionController(t *testing.T) {
+	server := streamingMockServer(t, "ok")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "c-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	mustRPC(t, controller, "c-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{SessionID: created.SessionID})
+	// Give the session a queue item to send.
+	added := mustRPC(t, controller, "c-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "a queued item"})
+	var addResult wire.QueueUpdateResult
+	if err := json.Unmarshal(added.Result, &addResult); err != nil {
+		t.Fatalf("decode queue_add: %v", err)
+	}
+	if len(addResult.Items) == 0 {
+		t.Fatalf("queue_add returned no items: %+v", addResult)
+	}
+	itemID := addResult.Items[0].ID
+
+	viewer := dialRawHub(t, h)
+	t.Cleanup(func() { viewer.conn.Close() })
+	mustRPC(t, viewer, "v-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{SessionID: created.SessionID})
+	mustRPC(t, viewer, "v-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: created.SessionID})
+
+	frame := rpcRoundTrip(t, viewer, "v-send", wire.MethodQueueSend, wire.QueueSendParams{ID: itemID})
+	if frame.Error == "" || !strings.Contains(frame.Error, "controller") {
+		t.Fatalf("queue_send from a viewer = %q, want a controller-role rejection", frame.Error)
+	}
+}
+
+// TestBusyOfferDoesNotClaimPendingUser is the Phase-3 review item A.2 driven
+// over the wire: with an item pending_user, a busy-state offer (plan §6) must
+// NOT flip it back to doing — the offer is a new instruction, not a reply to
+// the decision-012 rule-2 reset. The handleSend ordering (offer before
+// noteUserInput) is what this pins; a regression that re-introduces an
+// offer-triggered reply reset fails here.
+func TestBusyOfferDoesNotClaimPendingUser(t *testing.T) {
+	server := slowCompletionServer(t, "still working", 1, 600*time.Millisecond)
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "c-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	mustRPC(t, controller, "c-sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{SessionID: created.SessionID})
+	mustRPC(t, controller, "c-unpause", wire.MethodQueueSetPaused, wire.QueueSetPausedParams{Paused: false})
+
+	// Start a slow turn FIRST, so its submission (a real message) happens
+	// before the pending_user item exists — then queue and park an item
+	// while the turn is busy. This is the state the offer must not disturb.
+	mustRPC(t, controller, "c-send", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "start the slow job", TurnID: "slow-turn"},
+	})
+	rt := h.sup.runtimeFor(created.SessionID)
+	if rt == nil {
+		t.Fatal("runtime for the created session is missing")
+	}
+	waitFor(t, "first turn to be active", func() bool {
+		rt.turnMu.Lock()
+		defer rt.turnMu.Unlock()
+		return rt.activeTurnID != ""
+	})
+
+	added := mustRPC(t, controller, "c-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "waiting for an answer"})
+	var addResult wire.QueueUpdateResult
+	if err := json.Unmarshal(added.Result, &addResult); err != nil {
+		t.Fatalf("decode queue_add: %v", err)
+	}
+	itemID := addResult.Items[0].ID
+	if _, err := rt.Queue.MarkSending(itemID, "user:setup-turn", "setup-turn"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	if err := rt.Queue.MarkPendingUser(itemID); err != nil {
+		t.Fatalf("MarkPendingUser: %v", err)
+	}
+
+	// While the turn is still busy, offer a second prompt. The offer is
+	// accepted as a new queue item (a separate one, never a claim of the
+	// pending item).
+	offerFrame := rpcRoundTrip(t, controller, "c-offer", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "an offer while busy"},
+	})
+	if offerFrame.Error != "" {
+		t.Fatalf("busy-state offer: %q", offerFrame.Error)
+	}
+
+	// The pending_user item stays pending_user throughout the offer window:
+	// the reply reset only runs for messages that reach the agent.
+	deadline := time.After(500 * time.Millisecond)
+	for {
+		rt.Queue.mu.Lock()
+		var state wire.ItemState
+		for i := range rt.Queue.items {
+			if rt.Queue.items[i].ID == itemID {
+				state = rt.Queue.items[i].State
+			}
+		}
+		rt.Queue.mu.Unlock()
+		if state != wire.ItemStatePendingUser {
+			t.Fatalf("busy-state offer flipped the pending item: state = %v, want pending_user", state)
+		}
+		if rt.turnMu.Lock(); rt.activeTurnID != "" {
+			rt.turnMu.Unlock()
+			select {
+			case <-deadline:
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
+		rt.turnMu.Unlock()
+		break
 	}
 }

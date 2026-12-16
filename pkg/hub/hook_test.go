@@ -322,6 +322,46 @@ func TestHookReplyResetAtBoundaryDoesNotDoubleFlip(t *testing.T) {
 	}
 }
 
+// TestHookBusyOfferDoesNotClaimPendingUser is the Phase-3 review item A.2:
+// a busy-state queue offer (handleSend's plan §6 path) is NOT a reply, so it
+// must not claim a pending_user item back to doing. The handleSend ordering
+// (offer check before noteUserInput) guarantees the reply reset never runs
+// for an offer; this test pins the semantics at the hook level — the only
+// path that may flip pending_user → doing is an actual submission, i.e.
+// noteUserInput — so a regression that re-introduces an offer-triggered
+// reset fails here.
+//
+// A queue offer's other user-input bookkeeping (clearing the grace window)
+// is exercised end-to-end by the hub-level queue_send_test.go busy-offer
+// test; hook.clearUserInput is the same method the offer path calls.
+func TestHookBusyOfferDoesNotClaimPendingUser(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("waiting for an answer", "the offer")
+	if _, err := h.queue.MarkSending(ids[0], "user:turn-1", "turn-1"); err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+	if err := h.queue.MarkPendingUser(ids[0]); err != nil {
+		t.Fatalf("mark pending user: %v", err)
+	}
+
+	// The busy-state offer: the pending_user item must stay pending_user.
+	// handleSend calls hook.clearUserInput (never noteUserInput) for an
+	// accepted offer; only noteUserInput (an actual submission) may reset.
+	h.hook.clearUserInput()
+	h.waitNoBranchOut(t)
+
+	if got := h.state(ids[0]); got != wire.ItemStatePendingUser {
+		t.Fatalf("offer reset semantics violated: state = %v, want pending_user", got)
+	}
+	// And an actual submission after it still flips the item (the reset is
+	// scoped to replies, not to every prompt the user types).
+	h.hook.noteUserInput("turn-reply")
+	if got := h.state(ids[0]); got != wire.ItemStateDoing {
+		t.Fatalf("after a real reply, state = %v, want doing", got)
+	}
+	_ = ids[1]
+}
+
 // TestHookAutoAdvanceSendsEarliestTodo: rule 5 — unpaused with a todo, a turn
 // boundary claims and dispatches the earliest todo and no notice fires.
 func TestHookAutoAdvanceSendsEarliestTodo(t *testing.T) {
