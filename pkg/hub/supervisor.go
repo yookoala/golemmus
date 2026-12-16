@@ -608,6 +608,7 @@ func (s *supervisor) adopt(runtime *Runtime) error {
 
 	events, unsubscribe := runtime.Agent.SubscribeLossless()
 	runtime.recorderCancel = unsubscribe
+	runtime.hook = startTurnHook(runtime)
 	go runtime.record(events)
 	runtime.wireQueueNotifier()
 	if runtime.Database != nil && runtime.Directory != "" {

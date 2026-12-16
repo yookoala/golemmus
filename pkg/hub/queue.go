@@ -489,6 +489,90 @@ func (q *Queue) HasTodo() bool {
 	return false
 }
 
+// DoingItem returns a copy of the one doing item, if any. The one-Doing
+// invariant guarantees at most one, so the hook can branch out on it without
+// reaching into the queue's internals.
+func (q *Queue) DoingItem() (QueueItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	idx := q.doingIndexLocked()
+	if idx < 0 {
+		return QueueItem{}, false
+	}
+	return q.items[idx], true
+}
+
+// FirstTodo returns a copy of the earliest todo item, or false when the queue
+// has no todo. The auto-advance eligibility pre-check (auto-attempt cap,
+// pause flag) uses it so the hook can emit the right notice without mutating
+// the queue.
+func (q *Queue) FirstTodo() (QueueItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.items {
+		if q.items[i].State == wire.ItemStateTodo {
+			return q.items[i], true
+		}
+	}
+	return QueueItem{}, false
+}
+
+// FirstPendingUser returns a copy of the earliest pending_user item, or false
+// when the queue has none. The hook's reply reset keys on it.
+func (q *Queue) FirstPendingUser() (QueueItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.items {
+		if q.items[i].State == wire.ItemStatePendingUser {
+			return q.items[i], true
+		}
+	}
+	return QueueItem{}, false
+}
+
+// ExhaustedTodo returns a copy of the earliest todo item that has exhausted
+// its auto-attempt budget (QueueStateMachine.tla ActionPark precondition), or
+// false when none does.
+func (q *Queue) ExhaustedTodo() (QueueItem, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.items {
+		if q.items[i].State == wire.ItemStateTodo && q.items[i].AutoCount >= MaxAutoAttempts {
+			return q.items[i], true
+		}
+	}
+	return QueueItem{}, false
+}
+
+// ParkTodo parks the todo item with the given ID in pending_user without
+// sending it (QueueStateMachine.tla ActionPark): it failed repeatedly under
+// auto-advance and needs a human decision. The counter is left as is.
+func (q *Queue) ParkTodo(id string) error {
+	q.mu.Lock()
+	idx := q.indexLocked(id)
+	if idx < 0 {
+		q.mu.Unlock()
+		return fmt.Errorf("queue item %q not found", id)
+	}
+	item := &q.items[idx]
+	if item.State != wire.ItemStateTodo {
+		q.mu.Unlock()
+		return fmt.Errorf("queue item %q is %s and cannot be parked", id, item.State)
+	}
+	if item.AutoCount < MaxAutoAttempts {
+		q.mu.Unlock()
+		return fmt.Errorf("queue item %q has not exhausted its auto attempts", id)
+	}
+	item.State = wire.ItemStatePendingUser
+	item.DoingSince = time.Time{}
+	item.UpdatedAt = time.Now()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
+	return nil
+}
+
 // HasDoing reports whether an item is currently doing.
 func (q *Queue) HasDoing() bool {
 	q.mu.Lock()

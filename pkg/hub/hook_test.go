@@ -1,0 +1,381 @@
+package hub
+
+// Hook-ordering matrix for the turn-end hook (decision 012, plan 2026-12-16.001
+// phase 2 deliverable A): each rule verified in isolation and in combination.
+// The hook is driven directly with stubbed collaborators (branch-out, notice,
+// dispatch), so these are deterministic without an agent or an LLM.
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// hookHarness is the deterministic test rig for the turn-end hook: a real
+// Queue with injected stub branch-out/notice/dispatch collaborators and a
+// shared recorder of what the hook fired.
+type hookHarness struct {
+	t     *testing.T
+	hook  *turnHook
+	queue *Queue
+
+	mu          sync.Mutex
+	branchOuts  []QueueItem
+	notices     []string
+	dispatches  []QueueItem
+	branchErr   error
+	dispatchErr error
+	branchDone  chan struct{}
+}
+
+func newHookHarness(t *testing.T, pause bool) *hookHarness {
+	t.Helper()
+	h := &hookHarness{t: t, branchDone: make(chan struct{}, 4)}
+	h.queue = NewQueue()
+	if !pause {
+		h.queue.SetPaused(false)
+	}
+	h.hook = newTurnHook(h.queue)
+	h.hook.branchOut = func(item QueueItem) {
+		h.mu.Lock()
+		h.branchOuts = append(h.branchOuts, item)
+		err := h.branchErr
+		h.mu.Unlock()
+		h.branchDone <- struct{}{}
+		if err != nil {
+			h.applyOutcome(item, BranchOutOutcome{}, err)
+		}
+	}
+	h.hook.notice = func(text string) {
+		h.mu.Lock()
+		h.notices = append(h.notices, text)
+		h.mu.Unlock()
+	}
+	h.hook.dispatch = func(item QueueItem, turnID string) error {
+		h.mu.Lock()
+		h.dispatches = append(h.dispatches, item)
+		err := h.dispatchErr
+		h.mu.Unlock()
+		_ = turnID
+		return err
+	}
+	return h
+}
+
+// applyOutcome mirrors the production applyBranchOutOutcome for the stub.
+func (h *hookHarness) applyOutcome(item QueueItem, outcome BranchOutOutcome, err error) {
+	if err == nil && (outcome.Result == agent.QueueStatusDone || outcome.Result == agent.QueueStatusPendingUser) {
+		var writeErr error
+		if outcome.Result == agent.QueueStatusDone {
+			writeErr = h.queue.MarkDone(item.ID)
+		} else {
+			writeErr = h.queue.MarkPendingUser(item.ID)
+		}
+		if writeErr == nil {
+			return
+		}
+		err = writeErr
+	}
+	_ = h.queue.MarkPendingUser(item.ID)
+}
+
+func (h *hookHarness) noticesSnapshot() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.notices...)
+}
+
+func (h *hookHarness) fireEnd(t *testing.T, turnID string, phase agent.TurnPhase) {
+	t.Helper()
+	h.hook.onTurnEvent(&agent.Event{Kind: agent.EventKindTurn, TurnID: turnID, End: true, Phase: phase})
+}
+
+func (h *hookHarness) waitBranchOuts(want int) {
+	h.t.Helper()
+	for i := 0; i < want; i++ {
+		select {
+		case <-h.branchDone:
+		case <-time.After(2 * time.Second):
+			h.t.Fatalf("timed out waiting for %d branch-outs (got %d)", want, len(h.branchOuts))
+		}
+	}
+}
+
+func (h *hookHarness) addItems(texts ...string) []string {
+	h.t.Helper()
+	ids := make([]string, 0, len(texts))
+	for _, text := range texts {
+		id, err := h.queue.Add(text)
+		if err != nil {
+			h.t.Fatalf("queue add %q: %v", text, err)
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (h *hookHarness) state(id string) wire.ItemState {
+	h.t.Helper()
+	for _, item := range h.queue.List() {
+		if item.ID == id {
+			return item.State
+		}
+	}
+	h.t.Fatalf("item %q not in queue", id)
+	return ""
+}
+
+// TestHookCancelDemoteBeatsBranchOut: rule 1 — a cancelled or errored turn
+// with a doing item demotes it to todo with the counter reset and fires no
+// branch-out, even though a doing item exists (rule 2 would otherwise fire).
+func TestHookCancelDemoteBeatsBranchOut(t *testing.T) {
+	for _, phase := range []agent.TurnPhase{agent.TurnPhaseCanceled, agent.TurnPhaseFailed} {
+		h := newHookHarness(t, true)
+		ids := h.addItems("first", "second")
+		// Claim "first" as doing with an exhausted counter, proving the demote
+		// resets it.
+		if _, err := h.queue.MarkSending(ids[0], "msg-1", "turn-1"); err != nil {
+			t.Fatalf("mark sending: %v", err)
+		}
+		h.queue.mu.Lock()
+		h.queue.items[0].AutoCount = MaxAutoAttempts
+		h.queue.mu.Unlock()
+
+		h.fireEnd(t, "turn-1", phase)
+		h.waitNoBranchOut(t)
+
+		if got := h.state(ids[0]); got != wire.ItemStateTodo {
+			t.Fatalf("cancelled turn: item state = %v, want todo", got)
+		}
+		h.queue.mu.Lock()
+		attempts := h.queue.items[0].AutoCount
+		h.queue.mu.Unlock()
+		if attempts != 0 {
+			t.Fatalf("cancelled turn: auto count = %d, want reset to 0", attempts)
+		}
+		// Rule 2 must not fire; nothing doing means no auto-advance either
+		// (paused harness). No notice about the doing item.
+		for _, notice := range h.noticesSnapshot() {
+			if len(notice) > 0 && contains(notice, ids[0]) {
+				t.Fatalf("unexpected notice about doing item: %q", notice)
+			}
+		}
+	}
+}
+
+// waitNoBranchOut asserts no branch-out goroutine fires within a short window.
+func (h *hookHarness) waitNoBranchOut(t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.branchDone:
+		t.Fatal("branch-out fired on a cancelled/errored turn (rule 1 violation)")
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func contains(haystack, needle string) bool {
+	return len(needle) > 0 && strings.Index(haystack, needle) >= 0
+}
+
+// TestHookDoingFiresBranchOut: rule 2 — a clean turn end with a doing item
+// fires the branch-out before anything else; no auto-advance, no reply reset,
+// no ready/paused notice.
+func TestHookDoingFiresBranchOut(t *testing.T) {
+	h := newHookHarness(t, false) // unpaused: auto-advance would fire if no doing
+	ids := h.addItems("the instruction")
+	if _, err := h.queue.MarkSending(ids[0], "msg-1", "turn-1"); err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+
+	h.fireEnd(t, "turn-2", agent.TurnPhaseCompleted)
+	h.waitBranchOuts(1)
+
+	if got := h.state(ids[0]); got != wire.ItemStateDoing {
+		t.Fatalf("branch-out stub should leave the item doing, got %v", got)
+	}
+	if len(h.noticesSnapshot()) != 0 {
+		t.Fatalf("no notice expected while doing, got %v", h.noticesSnapshot())
+	}
+	if len(h.dispatches) != 0 {
+		t.Fatalf("no dispatch expected while doing, got %d", len(h.dispatches))
+	}
+}
+
+// TestHookGraceWindowBeatsAutoAdvance: rules 3–4 — a user prompt within the
+// grace window suppresses auto-advance even with a todo waiting and the queue
+// unpaused.
+func TestHookGraceWindowBeatsAutoAdvance(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("queued work")
+	h.hook.noteUserInput("turn-user")
+
+	h.fireEnd(t, "turn-idle", agent.TurnPhaseCompleted)
+	h.waitNoBranchOut(t)
+
+	if len(h.dispatches) != 0 {
+		t.Fatalf("auto-advance must be suppressed by the grace window, got %d dispatches", len(h.dispatches))
+	}
+	if got := h.state(ids[0]); got != wire.ItemStateTodo {
+		t.Fatalf("item state = %v, want todo", got)
+	}
+	if len(h.noticesSnapshot()) != 0 {
+		t.Fatalf("no notice expected when the user wins, got %v", h.noticesSnapshot())
+	}
+
+	// Past the grace window the same state auto-advances.
+	h.hook.mu.Lock()
+	h.hook.lastUserInputAt = time.Now().Add(-2 * userInputGraceWindow)
+	h.hook.mu.Unlock()
+	h.fireEnd(t, "turn-idle-2", agent.TurnPhaseCompleted)
+	if len(h.dispatches) != 1 {
+		t.Fatalf("after the grace window, auto-advance should fire, got %d dispatches", len(h.dispatches))
+	}
+}
+
+// TestHookReplyReset: decision-012 rule 2 — a user message submitted while an
+// item is pending_user flips it back to doing at submission time (pause
+// never blocks it: an actively replying user is always honoured), bound to
+// the reply's turn. The reply's own turn boundary then branch-outs on it
+// (rule 2), the designed self-correction step for a false promotion.
+func TestHookReplyReset(t *testing.T) {
+	for _, pause := range []bool{false, true} {
+		h := newHookHarness(t, pause)
+		ids := h.addItems("waiting for an answer")
+		// Park the item: claim then mark pending_user (as a branch-out would).
+		if _, err := h.queue.MarkSending(ids[0], "msg-1", "turn-1"); err != nil {
+			t.Fatalf("mark sending: %v", err)
+		}
+		if err := h.queue.MarkPendingUser(ids[0]); err != nil {
+			t.Fatalf("mark pending user: %v", err)
+		}
+
+		// The user replies: the reset happens at submission time.
+		h.hook.noteUserInput("turn-reply")
+		h.waitNoBranchOut(t)
+
+		if got := h.state(ids[0]); got != wire.ItemStateDoing {
+			t.Fatalf("reply reset failed (pause=%v): state = %v, want doing", pause, got)
+		}
+		h.queue.mu.Lock()
+		sentTurn, sentMessage := h.queue.items[0].SentTurnID, h.queue.items[0].SentMessageID
+		h.queue.mu.Unlock()
+		if sentTurn != "turn-reply" || sentMessage != "user:turn-reply" {
+			t.Fatalf("reply reset should bind the reply turn, got turn %q message %q", sentTurn, sentMessage)
+		}
+
+		// The reply's turn ends with the item doing → branch-out fires (rule 2).
+		h.fireEnd(t, "turn-reply", agent.TurnPhaseCompleted)
+		h.waitBranchOuts(1)
+	}
+}
+
+// TestHookReplyResetAtBoundaryDoesNotDoubleFlip: after the reply reset has
+// already flipped the item at submission time, a later idle boundary must
+// not flip anything again — the item stays doing (rule 2 branch-outs on it).
+func TestHookReplyResetAtBoundaryDoesNotDoubleFlip(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("waiting")
+	if _, err := h.queue.MarkSending(ids[0], "msg-1", "turn-1"); err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+	if err := h.queue.MarkPendingUser(ids[0]); err != nil {
+		t.Fatalf("mark pending user: %v", err)
+	}
+	h.hook.noteUserInput("turn-reply")
+
+	// A boundary fires for the reply turn while the item is doing.
+	h.fireEnd(t, "turn-reply", agent.TurnPhaseCompleted)
+	h.waitBranchOuts(1)
+
+	if got := h.state(ids[0]); got != wire.ItemStateDoing {
+		t.Fatalf("item state = %v, want doing (branch-out stub leaves it)", got)
+	}
+}
+
+// TestHookAutoAdvanceSendsEarliestTodo: rule 5 — unpaused with a todo, a turn
+// boundary claims and dispatches the earliest todo and no notice fires.
+func TestHookAutoAdvanceSendsEarliestTodo(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("first task", "second task")
+
+	h.fireEnd(t, "turn-idle", agent.TurnPhaseCompleted)
+	h.waitNoBranchOut(t)
+
+	if len(h.dispatches) != 1 {
+		t.Fatalf("dispatches = %d, want 1", len(h.dispatches))
+	}
+	if h.dispatches[0].ID != ids[0] {
+		t.Fatalf("dispatched %q, want earliest todo %q", h.dispatches[0].ID, ids[0])
+	}
+	if len(h.noticesSnapshot()) != 0 {
+		t.Fatalf("auto-advance should be silent, got %v", h.noticesSnapshot())
+	}
+}
+
+// TestHookPausedReadyNoticeOnce: rule 5 — a paused queue with a ready todo
+// emits the ready notice exactly once; repeated idle boundaries do not
+// re-emit while the state is unchanged, and an unpause makes the notice
+// eligible again.
+func TestHookPausedReadyNoticeOnce(t *testing.T) {
+	h := newHookHarness(t, true)
+	ids := h.addItems("ready task")
+
+	h.fireEnd(t, "turn-1", agent.TurnPhaseCompleted)
+	h.waitNoBranchOut(t)
+	h.fireEnd(t, "turn-2", agent.TurnPhaseCompleted)
+	h.waitNoBranchOut(t)
+
+	notices := h.noticesSnapshot()
+	if len(notices) != 1 {
+		t.Fatalf("notices = %v, want exactly one ready notice", notices)
+	}
+	if !contains(notices[0], ids[0]) || !contains(notices[0], "/queue_unpause") {
+		t.Fatalf("notice text = %q", notices[0])
+	}
+
+	// Unpause changes the situation: the notice key must be eligible again.
+	h.queue.SetPaused(false)
+	h.fireEnd(t, "turn-3", agent.TurnPhaseCompleted)
+	if len(h.dispatches) != 1 {
+		t.Fatalf("after unpause auto-advance should fire, got %d dispatches", len(h.dispatches))
+	}
+}
+
+// TestHookExhaustedItemParksWithNotice: the auto-advance cap — an item at
+// MaxAutoAttempts is parked in pending_user with a "needs a human decision"
+// notice instead of being auto-sent a third time (QueueStateMachine.tla
+// ActionPark; decision 012 "Auto-advance cap").
+func TestHookExhaustedItemParksWithNotice(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("flaky task")
+	if _, err := h.queue.MarkSending(ids[0], "msg-1", "turn-1"); err != nil {
+		t.Fatalf("mark sending: %v", err)
+	}
+	// Exhaust the budget: claim twice through the auto path (each attempt
+	// bumps the counter), then fail the turn so it returns to todo.
+	h.queue.mu.Lock()
+	h.queue.items[0].AutoCount = 1
+	h.queue.mu.Unlock()
+	h.queue.DemoteDoingToTodo("")
+	h.queue.mu.Lock()
+	h.queue.items[0].AutoCount = MaxAutoAttempts
+	h.queue.mu.Unlock()
+
+	h.fireEnd(t, "turn-idle", agent.TurnPhaseCompleted)
+	h.waitNoBranchOut(t)
+
+	if got := h.state(ids[0]); got != wire.ItemStatePendingUser {
+		t.Fatalf("exhausted item state = %v, want pending_user", got)
+	}
+	if len(h.dispatches) != 0 {
+		t.Fatalf("exhausted item must not be auto-sent, got %d dispatches", len(h.dispatches))
+	}
+	notices := h.noticesSnapshot()
+	if len(notices) != 1 || !contains(notices[0], "needs a human decision") {
+		t.Fatalf("notices = %v, want one human-decision notice", notices)
+	}
+}

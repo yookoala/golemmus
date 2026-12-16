@@ -132,6 +132,17 @@ type Runtime struct {
 	// Its own mutex guards mutations; the hub registers a notifier that
 	// broadcasts queue_update to attached clients and saves the new snapshot.
 	Queue *Queue
+
+	// hook is the turn-end hook (decision 012, pkg/hub/hook.go): it reacts to
+	// main-turn idle boundaries seen by the recorder — cancel/error demotion,
+	// branch-out for a doing item, user-input supremacy, reply reset, and
+	// auto-advance with one-shot ready/paused notices. nil when not started.
+	hook *turnHook
+
+	// noticeSink is an optional observer for queue control notices (hook
+	// ready/paused lines, branch-out failure notices) invoked alongside the
+	// transcript append. Tests use it to observe notices without a projector.
+	noticeSink func(text string)
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -500,6 +511,13 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 			return nil, fmt.Sprintf("hub persistence: %v", err)
 		}
 		isHumanPrompt = params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
+		if isHumanPrompt && params.Request.TurnID != "" {
+			// The turn-end hook (decision 012 rules 3–4) keys user-input
+			// supremacy and reply reset on user prompts observed here: the
+			// canonical entry point for user messages, including the
+			// mid-turn prompts the TUI used to drop.
+			runtime.noteUserInput(params.Request.TurnID)
+		}
 		if isHumanPrompt {
 			runtime.Agent.InitializeHistory()
 			preHistory, _ = runtime.Agent.EncodeHistory()
@@ -977,6 +995,12 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			reconcile = true
 		} else if event.Kind == agent.EventKindBash && event.Bash != nil && event.SubagentID == "" {
 			reconcile = true
+		}
+		if event.Kind == agent.EventKindTurn && event.SubagentID == "" {
+			// Feed the turn-end hook (decision 012): the recorder already
+			// classifies main-turn events here, so the hook rides the exact
+			// same stream instead of a parallel channel.
+			rt.onTurnEvent(event)
 		}
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)
