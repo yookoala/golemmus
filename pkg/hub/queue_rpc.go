@@ -86,7 +86,9 @@ func (h *Hub) handleQueueRPC(c *conn, method string, request wire.Request) (any,
 
 // wireQueueNotifier registers the queue's mutation notifier: it broadcasts a
 // queue_update notification to every attached client and triggers a session
-// save so the queue (pause flag included) is persisted with the session.
+// save so the queue (pause flag included) is persisted with the session. The
+// notifier fires after queueMu is released, so the coordinator save — which
+// re-encodes the queue — can re-take queueMu without deadlocking.
 func (rt *Runtime) wireQueueNotifier() {
 	if rt.Queue == nil {
 		return

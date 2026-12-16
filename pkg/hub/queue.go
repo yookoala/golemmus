@@ -9,9 +9,10 @@ package hub
 //
 // Concurrency: the queue is guarded by its own mutex so mutations stay
 // lock-free with respect to the projector and journal. Mutation methods take
-// the lock, apply the transition, and fire the registered notifier with a
-// value snapshot — notifiers must never call back into Queue methods, which
-// would deadlock on queueMu.
+// the lock, apply the transition, release it, and only then fire the
+// registered notifier with a value snapshot — the notifier runs outside
+// queueMu so its callback (hub: broadcast + session save) can call back into
+// the queue (EncodeQueueState re-locks queueMu) without self-deadlock.
 
 import (
 	"encoding/json"
@@ -112,7 +113,6 @@ func (q *Queue) Add(text string) (string, error) {
 		return "", fmt.Errorf("queue add: instruction text cannot be empty")
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	now := time.Now()
 	item := QueueItem{
 		ID:        fmt.Sprintf("q-%d", q.nextID),
@@ -123,7 +123,10 @@ func (q *Queue) Add(text string) (string, error) {
 	}
 	q.nextID++
 	q.items = append(q.items, item)
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return item.ID, nil
 }
 
@@ -135,19 +138,23 @@ func (q *Queue) Edit(id, text string) error {
 		return fmt.Errorf("queue edit: instruction text cannot be empty")
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.indexLocked(id)
 	if idx < 0 {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q not found", id)
 	}
 	item := &q.items[idx]
 	switch item.State {
 	case wire.ItemStateDone, wire.ItemStateDiscarded:
+		q.mu.Unlock()
 		return fmt.Errorf("queue edit: item %q is %s and can no longer be edited", id, item.State)
 	}
 	item.Text = text
 	item.UpdatedAt = time.Now()
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return nil
 }
 
@@ -157,9 +164,9 @@ func (q *Queue) Edit(id, text string) error {
 // auto-advance to the next todo afterwards.
 func (q *Queue) Remove(id string) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.indexLocked(id)
 	if idx < 0 {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q not found", id)
 	}
 	item := &q.items[idx]
@@ -168,7 +175,10 @@ func (q *Queue) Remove(id string) error {
 	item.UpdatedAt = time.Now()
 	// Discarding a doing item leaves no doing item: intentional per the TLA
 	// spec (doingItem stays stale; the next hook boundary repairs it).
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return nil
 }
 
@@ -177,9 +187,9 @@ func (q *Queue) Remove(id string) error {
 // standard list move (removing first, then inserting).
 func (q *Queue) Reorder(id string, to int) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.indexLocked(id)
 	if idx < 0 {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q not found", id)
 	}
 	if to < 0 {
@@ -202,7 +212,10 @@ func (q *Queue) Reorder(id string, to int) error {
 		moved[i].UpdatedAt = time.Now()
 	}
 	q.items = moved
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return nil
 }
 
@@ -210,9 +223,11 @@ func (q *Queue) Reorder(id string, to int) error {
 // suppresses only auto-advance; item states are untouched (decision 012).
 func (q *Queue) SetPaused(paused bool) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.paused = paused
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 }
 
 // MarkSending claims the item with the given ID for a manual send (the
@@ -221,19 +236,23 @@ func (q *Queue) SetPaused(paused bool) {
 // discard is repaired to todo before the new claim.
 func (q *Queue) MarkSending(id string, messageID, turnID string) (QueueItem, error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.indexLocked(id)
 	if idx < 0 {
+		q.mu.Unlock()
 		return QueueItem{}, fmt.Errorf("queue item %q not found", id)
 	}
 	if q.items[idx].State != wire.ItemStateTodo {
+		q.mu.Unlock()
 		return QueueItem{}, fmt.Errorf("queue item %q is %s and cannot be sent", id, q.items[idx].State)
 	}
 	q.claimLocked(idx, messageID, turnID)
 	// TLA ActionSend resets the counter on any send; only auto-advance
 	// bumps it (via MarkSendingAuto). Manual sends restart the budget.
 	q.items[idx].AutoCount = 0
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return q.items[idx], nil
 }
 
@@ -243,29 +262,36 @@ func (q *Queue) MarkSending(id string, messageID, turnID string) (QueueItem, err
 // ActionPark). It returns a copy of the claimed item.
 func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	for i := range q.items {
 		item := &q.items[i]
 		if item.State != wire.ItemStateTodo {
 			continue
 		}
 		if q.paused {
+			q.mu.Unlock()
 			return QueueItem{}, fmt.Errorf("queue is paused")
 		}
 		if item.AutoCount >= MaxAutoAttempts {
 			item.State = wire.ItemStatePendingUser
 			item.DoingSince = time.Time{}
 			item.UpdatedAt = time.Now()
-			q.notifyLocked()
+			result := q.snapshotLocked()
+			q.lastUpdate = result
+			q.mu.Unlock()
+			q.notify(result)
 			return QueueItem{}, fmt.Errorf("queue item %q exhausted %d auto attempts and needs a human decision", item.ID, MaxAutoAttempts)
 		}
 		// Auto-advance claim: bump the counter AFTER claimLocked so the
 		// in-flight attempt is counted (attempt 1 sets AutoCount to 1).
 		q.claimLocked(i, messageID, turnID)
 		q.items[i].AutoCount++
-		q.notifyLocked()
+		result := q.snapshotLocked()
+		q.lastUpdate = result
+		q.mu.Unlock()
+		q.notify(result)
 		return q.items[i], nil
 	}
+	q.mu.Unlock()
 	return QueueItem{}, fmt.Errorf("queue has no todo item to auto-advance")
 }
 
@@ -311,19 +337,23 @@ func (q *Queue) indexLocked(id string) int {
 // PendingUser again).
 func (q *Queue) MarkPendingUser(id string) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.indexLocked(id)
 	if idx < 0 {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q not found", id)
 	}
 	item := &q.items[idx]
 	if item.State != wire.ItemStateDoing {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q is %s and is not doing", id, item.State)
 	}
 	item.State = wire.ItemStatePendingUser
 	item.DoingSince = time.Time{}
 	item.UpdatedAt = time.Now()
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return nil
 }
 
@@ -331,19 +361,23 @@ func (q *Queue) MarkPendingUser(id string) error {
 // by the LLM via the queue_status tool.
 func (q *Queue) MarkDone(id string) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.indexLocked(id)
 	if idx < 0 {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q not found", id)
 	}
 	item := &q.items[idx]
 	if item.State != wire.ItemStateDoing {
+		q.mu.Unlock()
 		return fmt.Errorf("queue item %q is %s and is not doing", id, item.State)
 	}
 	item.State = wire.ItemStateDone
 	item.DoingSince = time.Time{}
 	item.UpdatedAt = time.Now()
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return nil
 }
 
@@ -354,12 +388,13 @@ func (q *Queue) MarkDone(id string) error {
 // or the message ID matches no bound send.
 func (q *Queue) DemoteDoingToTodo(messageID string) bool {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	idx := q.doingIndexLocked()
 	if idx < 0 {
+		q.mu.Unlock()
 		return false
 	}
 	if messageID != "" && q.items[idx].SentMessageID != messageID {
+		q.mu.Unlock()
 		return false
 	}
 	item := &q.items[idx]
@@ -369,7 +404,10 @@ func (q *Queue) DemoteDoingToTodo(messageID string) bool {
 	item.SentMessageID = ""
 	item.SentTurnID = ""
 	item.UpdatedAt = time.Now()
-	q.notifyLocked()
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	q.notify(result)
 	return true
 }
 
@@ -381,8 +419,8 @@ func (q *Queue) DemoteDoingToTodo(messageID string) bool {
 // a second doing (one-Doing invariant).
 func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bool) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.doingIndexLocked() >= 0 {
+		q.mu.Unlock()
 		return QueueItem{}, false
 	}
 	for i := range q.items {
@@ -390,9 +428,13 @@ func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bo
 			continue
 		}
 		q.claimLocked(i, messageID, turnID)
-		q.notifyLocked()
+		result := q.snapshotLocked()
+		q.lastUpdate = result
+		q.mu.Unlock()
+		q.notify(result)
 		return q.items[i], true
 	}
+	q.mu.Unlock()
 	return QueueItem{}, false
 }
 
@@ -403,8 +445,8 @@ func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bo
 // todo. Called from rewind_execute.
 func (q *Queue) RewindUndo(rewoundTurnID string) bool {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if rewoundTurnID == "" {
+		q.mu.Unlock()
 		return false
 	}
 	changed := false
@@ -426,8 +468,11 @@ func (q *Queue) RewindUndo(rewoundTurnID string) bool {
 			changed = true
 		}
 	}
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
 	if changed {
-		q.notifyLocked()
+		q.notify(result)
 	}
 	return changed
 }
@@ -452,23 +497,31 @@ func (q *Queue) HasDoing() bool {
 }
 
 // SetNotifier registers the callback fired after every mutation with a value
-// snapshot of the queue (used by the hub to broadcast queue_update). Notifier
-// callbacks must not call back into Queue methods.
+// snapshot of the queue (used by the hub to broadcast queue_update). The
+// callback runs after queueMu is released, so it may call back into Queue
+// methods (e.g. the hub's persistence path encodes the queue for the session
+// save) without deadlocking.
 func (q *Queue) SetNotifier(notify func(wire.QueueUpdateResult)) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.notifier = notify
+	q.mu.Unlock()
 }
 
-// notifyLocked runs the notifier under q.mu with a fresh value snapshot and
-// caches it as the latest state.
-func (q *Queue) notifyLocked() {
-	result := wire.QueueUpdateResult{Paused: q.paused, Items: q.viewsLocked()}
-	q.lastUpdate = result
-	if q.notifier == nil {
+// notify invokes the registered notifier, if any. Called with q.mu released.
+func (q *Queue) notify(result wire.QueueUpdateResult) {
+	q.mu.Lock()
+	notifier := q.notifier
+	q.mu.Unlock()
+	if notifier == nil {
 		return
 	}
-	q.notifier(result)
+	notifier(result)
+}
+
+// snapshotLocked builds the value snapshot mutations notify with and cache as
+// the latest state. Callers hold q.mu.
+func (q *Queue) snapshotLocked() wire.QueueUpdateResult {
+	return wire.QueueUpdateResult{Paused: q.paused, Items: q.viewsLocked()}
 }
 
 // LastUpdate returns the state produced by the most recent mutation (or the
@@ -547,7 +600,10 @@ func parseTimeRFC(s string) time.Time {
 
 // DecodeQueueState rebuilds a queue from its persisted encoding. A nil or
 // empty payload yields a fresh empty (paused) queue. Corrupt timestamps fall
-// back to zero values rather than failing the restore.
+// back to zero values rather than failing the restore. A payload that violates
+// the one-Doing invariant (several stale Doing items, e.g. written before
+// claimLocked's repair landed) is repaired at decode: the first Doing item
+// stays doing, every other one is demoted to todo.
 func DecodeQueueState(data []byte) (*Queue, error) {
 	if len(data) == 0 {
 		return NewQueue(), nil
@@ -557,12 +613,32 @@ func DecodeQueueState(data []byte) (*Queue, error) {
 		return nil, fmt.Errorf("decode queue state: %w", err)
 	}
 	q := &Queue{paused: persisted.Paused, nextID: persisted.NextID}
+	sawDoing := false
 	for _, p := range persisted.Items {
 		state := wire.ItemState(p.State)
 		switch state {
 		case wire.ItemStateTodo, wire.ItemStateDoing, wire.ItemStatePendingUser, wire.ItemStateDone, wire.ItemStateDiscarded:
 		default:
 			return nil, fmt.Errorf("decode queue state: unknown item state %q", p.State)
+		}
+		if state == wire.ItemStateDoing {
+			if sawDoing {
+				// Stale extra doing item: demote to todo (claim semantics)
+				// instead of restoring a broken invariant.
+				q.items = append(q.items, QueueItem{
+					ID:            p.ID,
+					Text:          p.Text,
+					State:         wire.ItemStateTodo,
+					AutoCount:     p.AutoCount,
+					CreatedAt:     parseTimeRFC(p.CreatedAt),
+					UpdatedAt:     parseTimeRFC(p.UpdatedAt),
+					DoingSince:    time.Time{},
+					SentMessageID: p.SentMessage,
+					SentTurnID:    p.SentTurn,
+				})
+				continue
+			}
+			sawDoing = true
 		}
 		q.items = append(q.items, QueueItem{
 			ID:            p.ID,
