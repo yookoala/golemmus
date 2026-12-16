@@ -241,21 +241,33 @@ func TestQueueSendBindsSentMessageAndTurnID(t *testing.T) {
 	// a parked pending_user claim stays parked — decision 012 scopes rewind
 	// to the doing/done rules — but the binding is what the rule matches).
 	rewindToEntry(t, ctrl, timeline.Entries[0])
-	rt.Queue.mu.Lock()
-	var sentTurn string
-	var state wire.ItemState
-	for i := range rt.Queue.items {
-		if rt.Queue.items[i].ID == itemID {
-			sentTurn = rt.Queue.items[i].SentTurnID
-			state = rt.Queue.items[i].State
+	// The turn-end branch-out that settles a manual send's claim into a
+	// terminal state is asynchronous (fireBranchOut's goroutine), so wait for
+	// the claim to leave doing before asserting: the rewind targets an earlier
+	// checkpoint and cannot itself demote this item.
+	deadline := time.After(5 * time.Second)
+	for {
+		rt.Queue.mu.Lock()
+		var sentTurn string
+		var state wire.ItemState
+		for i := range rt.Queue.items {
+			if rt.Queue.items[i].ID == itemID {
+				sentTurn = rt.Queue.items[i].SentTurnID
+				state = rt.Queue.items[i].State
+			}
 		}
-	}
-	rt.Queue.mu.Unlock()
-	if state == wire.ItemStateDoing {
-		t.Fatal("the manual send's claim should not still be doing after the rewind")
-	}
-	if sentTurn == "manual-send-turn" && state == wire.ItemStateDone {
-		t.Fatalf("a done item bound to the rewound turn should revert to todo, still %q", sentTurn)
+		rt.Queue.mu.Unlock()
+		if state != wire.ItemStateDoing {
+			if state == wire.ItemStateDone && sentTurn == "manual-send-turn" {
+				t.Fatalf("a done item bound to the rewound turn should revert to todo, still %q", sentTurn)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("manual send's claim stuck in doing after rewind: sentTurn=%q", sentTurn)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 
