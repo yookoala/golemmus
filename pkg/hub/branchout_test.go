@@ -227,6 +227,44 @@ func TestBranchOutTimeoutDemotesWithNotice(t *testing.T) {
 	}
 }
 
+// TestBranchOutFailureNoticeGuardedOnDemote: the "could not be classified"
+// notice is guarded on the pending_user write landing. An item discarded
+// mid-flight cannot be parked, so no notice fires — the user is not told to
+// await a reply on an item that no longer exists.
+func TestBranchOutFailureNoticeGuardedOnDemote(t *testing.T) {
+	rt, itemID := newBranchOutTestRuntime(t)
+	stub := &branchOutStubCall{calls: []branchOutStubResult{{err: errors.New("provider exploded")}}}
+
+	var notices []string
+	var noticeMu sync.Mutex
+	rt.noticeSink = func(text string) {
+		noticeMu.Lock()
+		notices = append(notices, text)
+		noticeMu.Unlock()
+	}
+
+	// Discard the doing item mid-flight (the harness's claim is a copy; the
+	// discard goes through the real queue).
+	if err := rt.Queue.Remove(itemID); err != nil {
+		t.Fatalf("discard item: %v", err)
+	}
+	item, ok := rt.Queue.DoingItem()
+	if ok {
+		t.Fatalf("discarded item still reported doing: %+v", item)
+	}
+	// Run the branch-out on the discarded item's snapshot, as a fired
+	// branch-out would.
+	outcome, callErr := rt.runBranchOut(QueueItem{ID: itemID, Text: "gone"}, time.Second, stub.call)
+	if callErr == nil {
+		t.Fatal("failure should surface as an error")
+	}
+	_ = outcome
+
+	if len(notices) != 0 {
+		t.Fatalf("notices = %v, want none for a discarded item", notices)
+	}
+}
+
 // TestBranchOutLLMCallParsesToolResponse exercises the production LLM call
 // against a stub HTTP server returning a queue_status tool call (the same
 // provider client the production path builds), verifying the request shape:

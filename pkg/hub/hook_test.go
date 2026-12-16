@@ -132,13 +132,15 @@ func (h *hookHarness) state(id string) wire.ItemState {
 // TestHookCancelDemoteBeatsBranchOut: rule 1 — a cancelled or errored turn
 // with a doing item demotes it to todo with the counter reset and fires no
 // branch-out, even though a doing item exists (rule 2 would otherwise fire).
+// The doing item must be bound to the cancelled turn (the queue keys the
+// binding as "user:"+turnID, as noteUserInput/dispatchAutoSend do).
 func TestHookCancelDemoteBeatsBranchOut(t *testing.T) {
 	for _, phase := range []agent.TurnPhase{agent.TurnPhaseCanceled, agent.TurnPhaseFailed} {
 		h := newHookHarness(t, true)
 		ids := h.addItems("first", "second")
 		// Claim "first" as doing with an exhausted counter, proving the demote
 		// resets it.
-		if _, err := h.queue.MarkSending(ids[0], "msg-1", "turn-1"); err != nil {
+		if _, err := h.queue.MarkSending(ids[0], "user:turn-1", "turn-1"); err != nil {
 			t.Fatalf("mark sending: %v", err)
 		}
 		h.queue.mu.Lock()
@@ -163,6 +165,30 @@ func TestHookCancelDemoteBeatsBranchOut(t *testing.T) {
 			if len(notice) > 0 && contains(notice, ids[0]) {
 				t.Fatalf("unexpected notice about doing item: %q", notice)
 			}
+		}
+	}
+}
+
+// TestHookStaleCancelDoesNotDemoteNewerDoing: a cancel/errored frame for a
+// turn that is not the doing item's bound send turn must not demote a newer
+// doing item. The newer item was claimed by a later turn; the stale frame's
+// turn id matches no binding, so no demote happens and the doing item
+// survives (the unbound demote would have wrongly flipped it to todo).
+func TestHookStaleCancelDoesNotDemoteNewerDoing(t *testing.T) {
+	for _, phase := range []agent.TurnPhase{agent.TurnPhaseCanceled, agent.TurnPhaseFailed} {
+		h := newHookHarness(t, true)
+		ids := h.addItems("newer instruction")
+		// The newer item is bound to turn-2 ("user:turn-2"), as the reply
+		// reset / manual-send paths bind it.
+		if _, err := h.queue.MarkSending(ids[0], "user:turn-2", "turn-2"); err != nil {
+			t.Fatalf("mark sending: %v", err)
+		}
+		// A stale cancel frame for the earlier, unrelated turn-1 arrives.
+		h.fireEnd(t, "turn-1", phase)
+		h.waitNoBranchOut(t)
+
+		if got := h.state(ids[0]); got != wire.ItemStateDoing {
+			t.Fatalf("stale cancel: item state = %v, want doing (unbound)", got)
 		}
 	}
 }

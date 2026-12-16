@@ -84,9 +84,8 @@ type turnHook struct {
 	// terminal frame through replay-adjacent paths).
 	fired      map[string]bool
 	firedOrder []string
-	// branchOutMu serialises branch-outs: two idle boundaries never stack a
-	// second LLM call on the same doing item.
-	branchOutMu sync.Mutex
+	// branchOutInFlight serialises branch-outs: two idle boundaries never
+	// stack a second LLM call on the same doing item. It is guarded by mu.
 	branchOutInFlight bool
 }
 
@@ -155,19 +154,25 @@ func (hook *turnHook) onTurnEvent(event *agent.Event) {
 		delete(hook.fired, drop)
 	}
 	hook.mu.Unlock()
-	hook.onTurnIdle(event.Phase)
+	hook.onTurnIdle(event.TurnID, event.Phase)
 }
 
 // onTurnIdle applies the decision-012 rule order at one idle boundary.
-// cancelledOrErrored is derived from the turn's own terminal phase.
-func (hook *turnHook) onTurnIdle(phase agent.TurnPhase) {
+// cancelledOrErrored is derived from the turn's own terminal phase; turnID is
+// the cancelled/errored turn's id, which rule 1 binds the demote to so a
+// stale cancel frame can never demote a doing item a newer turn claimed.
+func (hook *turnHook) onTurnIdle(turnID string, phase agent.TurnPhase) {
 	queue := hook.queue
 
 	// Rule 1: cancelled/errored turn with a doing item → demote to todo with
-	// the counter reset; no branch-out.
+	// the counter reset; no branch-out. The demote is bound to the cancelled
+	// turn's id (the queue keys the doing item's binding as "user:"+turnID):
+	// a stale cancel of a turn that sent no queue item — or whose item was
+	// already superseded by a newer turn — must not touch a newer doing item.
 	if (phase == agent.TurnPhaseCanceled || phase == agent.TurnPhaseFailed) && queue.HasDoing() {
-		queue.DemoteDoingToTodo("")
-		hook.rememberNotice("")
+		if queue.DemoteDoingToTodo("user:" + turnID) {
+			hook.rememberNotice("")
+		}
 		return
 	}
 

@@ -159,8 +159,13 @@ func (rt *Runtime) applyBranchOutOutcome(itemID string, outcome BranchOutOutcome
 	}
 	// Failure path: park the item awaiting a user reply, and tell the user
 	// exactly once (the demotion itself is silent from the notice point of
-	// view — the queue_update already shows pending_user).
-	_ = rt.Queue.MarkPendingUser(itemID)
+	// view — the queue_update already shows pending_user). The notice is
+	// guarded on the demote actually landing: an item that was discarded or
+	// rewound mid-flight no longer exists in the doing state, so there is
+	// nothing to await a reply on and no notice should fire.
+	if writeErr := rt.Queue.MarkPendingUser(itemID); writeErr != nil {
+		return
+	}
 	rt.emitQueueNotice(fmt.Sprintf("queue: item %s could not be classified (%s); it now awaits your reply", itemID, describeBranchOutFailure(err)))
 }
 
