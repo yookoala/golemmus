@@ -70,8 +70,17 @@ type turnHook struct {
 	// notice renders a one-line control notice to the canonical transcript
 	// (production: Runtime.emitQueueNotice). nil discards notices.
 	notice func(text string)
+	// isPaused reports whether the owning session is opportunistically paused
+	// or pausing (CP3 gate). When true, branch-out and auto-advance are
+	// deferred until onUnpause().
+	isPaused func() bool
 
 	mu sync.Mutex
+	// deferredIdle records an idle turn boundary skipped while paused so
+	// onUnpause() re-evaluates branch-out / auto-advance once active again.
+	deferredIdle   bool
+	deferredTurnID string
+	deferredPhase  agent.TurnPhase
 	// lastUserInputAt/lastUserInputTurnID mirror the runtime's user-input
 	// tracking (noteUserInput) so rules 3–4 test against one clock source.
 	lastUserInputAt     time.Time
@@ -105,7 +114,27 @@ func startTurnHook(rt *Runtime) *turnHook {
 	hook.dispatch = func(item QueueItem, turnID string) error {
 		return rt.dispatchAutoSend(item, turnID)
 	}
+	hook.isPaused = rt.IsPausedOrPausing
 	return hook
+}
+
+// onUnpause re-evaluates an idle boundary that was deferred while the session
+// was paused or pausing.
+func (hook *turnHook) onUnpause() {
+	if hook == nil || hook.queue == nil {
+		return
+	}
+	hook.mu.Lock()
+	if !hook.deferredIdle {
+		hook.mu.Unlock()
+		return
+	}
+	turnID, phase := hook.deferredTurnID, hook.deferredPhase
+	hook.deferredIdle = false
+	hook.deferredTurnID = ""
+	hook.deferredPhase = ""
+	hook.mu.Unlock()
+	hook.onTurnIdle(turnID, phase)
 }
 
 // noteUserInput records that a user prompt was submitted (rules 3–4 key on
@@ -191,6 +220,17 @@ func (hook *turnHook) onTurnIdle(turnID string, phase agent.TurnPhase) {
 				hook.rememberNotice("")
 			}
 		}
+		return
+	}
+
+	// CP3 (Inter-Turn Pause Gate): defer branch-out and auto-advance while
+	// the session is pausing or paused; re-evaluate on /unpause.
+	if hook.isPaused != nil && hook.isPaused() {
+		hook.mu.Lock()
+		hook.deferredIdle = true
+		hook.deferredTurnID = turnID
+		hook.deferredPhase = phase
+		hook.mu.Unlock()
 		return
 	}
 

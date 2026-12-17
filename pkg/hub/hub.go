@@ -355,6 +355,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		if runtime := c.attachedRuntime(); runtime != nil {
 			runtime.Agent.Terminate()
 		}
+	case wire.MethodPause:
+		result, response.Error = h.handlePause(c)
+	case wire.MethodUnpause:
+		result, response.Error = h.handleUnpause(c)
 	case wire.MethodEventsSubscribe:
 		h.handleSubscribe(c, request, &response)
 		return
@@ -521,6 +525,9 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 		}
 		isHumanPrompt = params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
 		if isHumanPrompt {
+			if runtime.IsPausedOrPausing() {
+				return nil, "session is paused — run /unpause to resume"
+			}
 			turnID := params.Request.TurnID
 			if turnID == "" {
 				turnID = uuid.NewString()
@@ -716,7 +723,7 @@ func (h *Hub) handleModelInfo(c *conn, request wire.Request) (any, string) {
 // controller role.
 func requiresSessionController(method string) bool {
 	switch method {
-	case wire.MethodSend, wire.MethodTerminate, wire.MethodBackgroundSubagents,
+	case wire.MethodSend, wire.MethodTerminate, wire.MethodPause, wire.MethodUnpause, wire.MethodBackgroundSubagents,
 		wire.MethodTerminateSubagent, wire.MethodBackgroundSubagent,
 		wire.MethodBashJobTerminate, wire.MethodBackgroundBash,
 		wire.MethodRestoreCommit, wire.MethodRestoreReject, wire.MethodRewindExecute,
@@ -755,11 +762,14 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 		}
 	}
 	h.sup.notifyRuntimeState(runtime, summary.ID, RoleWireController, h.sup.publicState(runtime))
+	ps := runtime.PauseStatus()
 	return wire.SessionsAttachResult{
-		SessionID: summary.ID,
-		Role:      RoleWireController,
-		AttachSeq: runtime.Journal.lastSeq(),
-		Session:   &summary,
+		SessionID:     summary.ID,
+		Role:          RoleWireController,
+		AttachSeq:     runtime.Journal.lastSeq(),
+		Session:       &summary,
+		PauseState:    string(ps.State),
+		PauseBlockers: ps.Blockers,
 	}, ""
 }
 
@@ -801,12 +811,15 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireController, h.sup.publicState(runtime))
 
 	if !cold {
+		ps := runtime.PauseStatus()
 		return wire.SessionsAttachResult{
-			SessionID: params.SessionID,
-			Role:      RoleWireController,
-			AttachSeq: runtime.Journal.lastSeq(),
-			OldestSeq: runtime.Journal.oldest(),
-			Session:   runtime.sessionSummary(params.SessionID),
+			SessionID:     params.SessionID,
+			Role:          RoleWireController,
+			AttachSeq:     runtime.Journal.lastSeq(),
+			OldestSeq:     runtime.Journal.oldest(),
+			Session:       runtime.sessionSummary(params.SessionID),
+			PauseState:    string(ps.State),
+			PauseBlockers: ps.Blockers,
 		}, ""
 	}
 
@@ -846,12 +859,15 @@ func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string
 	h.sup.notifyRuntimeRoles(runtime, params.SessionID, h.sup.publicState(runtime))
 
 	if !cold {
+		ps := runtime.PauseStatus()
 		return wire.SessionsAttachResult{
-			SessionID: params.SessionID,
-			Role:      RoleWireController,
-			AttachSeq: runtime.Journal.lastSeq(),
-			OldestSeq: runtime.Journal.oldest(),
-			Session:   runtime.sessionSummary(params.SessionID),
+			SessionID:     params.SessionID,
+			Role:          RoleWireController,
+			AttachSeq:     runtime.Journal.lastSeq(),
+			OldestSeq:     runtime.Journal.oldest(),
+			Session:       runtime.sessionSummary(params.SessionID),
+			PauseState:    string(ps.State),
+			PauseBlockers: ps.Blockers,
 		}, ""
 	}
 	return h.prepareColdAttach(c, runtime, params.SessionID, "sessions_takeover")
@@ -927,12 +943,15 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 	h.sup.clearUnread(runtime, params.SessionID)
 	h.sup.reconcileRuntime(runtime)
 	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, h.sup.publicState(runtime))
+	ps := runtime.PauseStatus()
 	return wire.SessionsAttachResult{
-		SessionID: params.SessionID,
-		Role:      RoleWireViewer,
-		AttachSeq: runtime.Journal.lastSeq(),
-		OldestSeq: runtime.Journal.oldest(),
-		Session:   runtime.sessionSummary(params.SessionID),
+		SessionID:     params.SessionID,
+		Role:          RoleWireViewer,
+		AttachSeq:     runtime.Journal.lastSeq(),
+		OldestSeq:     runtime.Journal.oldest(),
+		Session:       runtime.sessionSummary(params.SessionID),
+		PauseState:    string(ps.State),
+		PauseBlockers: ps.Blockers,
 	}, ""
 }
 
@@ -1029,6 +1048,18 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			reconcile = true
 		} else if event.Kind == agent.EventKindBash && event.Bash != nil && event.SubagentID == "" {
 			reconcile = true
+		} else if event.Kind == agent.EventKindPause && event.PauseStatus != nil && event.SubagentID == "" {
+			reconcile = true
+			ps := event.PauseStatus.Clone()
+			if ps.State == agent.PauseStatePaused {
+				rt.coordinatorMu.Lock()
+				coord := rt.coordinator
+				rt.coordinatorMu.Unlock()
+				if coord != nil {
+					go func() { _ = coord.Save() }()
+				}
+			}
+			rt.notifyPauseStatus(ps)
 		}
 		if event.Kind == agent.EventKindTurn && event.SubagentID == "" {
 			// Feed the turn-end hook (decision 012): the recorder already

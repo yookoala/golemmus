@@ -44,9 +44,8 @@ type pauseController struct {
 	unpauseCh    chan struct{}
 	eval         func() (busy bool, childBlockers []string, bgWarnings []string)
 	onChange     func(PauseStatus)
-	emitMu       sync.Mutex
-	lastEmitted  PauseStatus
-	hasEmitted   bool
+	emitMu      sync.Mutex
+	lastEmitted PauseStatus
 }
 
 func newPauseController(
@@ -213,10 +212,9 @@ func (p *pauseController) Refresh() PauseStatus {
 	}
 	status := p.Status()
 	p.emitMu.Lock()
-	changed := !p.hasEmitted || !p.lastEmitted.Equal(status)
+	changed := !p.lastEmitted.Equal(status)
 	if changed {
 		p.lastEmitted = status.Clone()
-		p.hasEmitted = true
 	}
 	onChange := p.onChange
 	p.emitMu.Unlock()

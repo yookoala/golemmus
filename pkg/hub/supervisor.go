@@ -175,7 +175,7 @@ func (rt *Runtime) hasActiveWork() bool {
 	if sandboxStarting {
 		return true
 	}
-	return rt.Agent != nil && (rt.Agent.HasActiveSubagents() || rt.Agent.HasActiveBashJobs())
+	return rt.Agent != nil && (rt.Agent.HasActiveSubagents() || rt.Agent.HasActiveBashJobs() || rt.Agent.IsPausedOrPausing())
 }
 
 // supervisorConfig is what the supervisor needs to build session runtimes:

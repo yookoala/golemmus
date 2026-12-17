@@ -25,6 +25,8 @@ const (
 	MethodPing                    = "ping"
 	MethodSend                    = "send"
 	MethodTerminate               = "terminate"
+	MethodPause                   = "pause"
+	MethodUnpause                 = "unpause"
 	MethodEventsSubscribe         = "events_subscribe"
 	MethodCommandsList            = "commands_list"
 	MethodBackgroundSubagents     = "background_subagents"
@@ -148,6 +150,7 @@ type EventFrame struct {
 	ParentActorID   string                    `json:"parent_actor_id,omitempty"`
 	Subagent        *agent.SubagentEvent      `json:"subagent,omitempty"`
 	Bash            *agent.BashEvent          `json:"bash,omitempty"`
+	PauseStatus     *agent.PauseStatus        `json:"pause_status,omitempty"`
 	Content         string                    `json:"content,omitempty"`
 	Type            agent.EventType           `json:"type"`
 	End             bool                      `json:"end"`
@@ -255,6 +258,10 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		}
 		frame.Bash = &bash
 	}
+	if event.PauseStatus != nil {
+		ps := event.PauseStatus.Clone()
+		frame.PauseStatus = &ps
+	}
 	return frame
 }
 
@@ -276,6 +283,7 @@ func EventOf(frame EventFrame) *agent.Event {
 		SubagentID:      frame.SubagentID,
 		Subagent:        frame.Subagent,
 		Bash:            frame.Bash,
+		PauseStatus:     frame.PauseStatus,
 		Content:         frame.Content,
 		Type:            frame.Type,
 		End:             frame.End,
@@ -341,7 +349,9 @@ type SessionStatus struct {
 	// Title carries the hub-generated session title when the row's title
 	// changes after the connection attached (pkg/hub summarizer.go), so live
 	// clients keep their display in sync without re-listing sessions.
-	Title string `json:"title,omitempty"`
+	Title         string   `json:"title,omitempty"`
+	PauseState    string   `json:"pause_state,omitempty"`
+	PauseBlockers []string `json:"pause_blockers,omitempty"`
 }
 
 // BackgroundSubagentsResult reports whether foreground subagents were
@@ -543,9 +553,11 @@ type SessionsAttachResult struct {
 	AttachSeq  uint64          `json:"attach_seq"`
 	OldestSeq  uint64          `json:"oldest_seq,omitempty"`
 	AttachID   string          `json:"attach_id,omitempty"`
-	Session    *SessionSummary `json:"session,omitempty"`
-	Window     *Window         `json:"window,omitempty"`
-	TotalItems int             `json:"total_items,omitempty"`
+	Session       *SessionSummary `json:"session,omitempty"`
+	Window        *Window         `json:"window,omitempty"`
+	TotalItems    int             `json:"total_items,omitempty"`
+	PauseState    string          `json:"pause_state,omitempty"`
+	PauseBlockers []string        `json:"pause_blockers,omitempty"`
 }
 
 // SessionStateParams is the payload of the session_state notification the hub

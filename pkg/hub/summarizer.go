@@ -55,6 +55,9 @@ func (s *coordinator) maybeSummarizeTitleLocked(snapshot transcript.Snapshot) {
 	if s.titleRequested || s.closed || s.paused {
 		return
 	}
+	if s.projector.runtime != nil && s.projector.runtime.IsPausedOrPausing() {
+		return
+	}
 	if strings.TrimSpace(s.snapshot.Title) != "" {
 		return
 	}

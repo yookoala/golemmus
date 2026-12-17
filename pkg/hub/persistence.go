@@ -403,6 +403,11 @@ func (s *coordinator) notifyLocked() {
 	}
 	status.OwnershipLost = s.lostLease
 	status.Title = s.snapshot.Title
+	if s.projector.runtime != nil {
+		ps := s.projector.runtime.PauseStatus()
+		status.PauseState = string(ps.State)
+		status.PauseBlockers = ps.Blockers
+	}
 	if s.onStatus != nil {
 		s.onStatus(status)
 	}
