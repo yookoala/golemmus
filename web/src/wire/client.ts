@@ -14,6 +14,15 @@ import {
   type ExecutorSwitchResult,
   type ModelInfoResult,
   type PingResult,
+  type QueueAddParams,
+  type QueueEditParams,
+  type QueueReorderParams,
+  type QueueRemoveParams,
+  type QueueSendParams,
+  type QueueSendResult,
+  type QueueSetPausedParams,
+  type QueueUpdateParams,
+  type QueueUpdateResult,
   type RewindExecuteResult,
   type RewindPreviewResult,
   type RewindTimelineResult,
@@ -76,6 +85,7 @@ export class WireClient {
   private sessionStatusListeners = new Set<(status: SessionStatus) => void>();
   private sessionStateListeners = new Set<(state: SessionStateParams) => void>();
   private transcriptResetListeners = new Set<(reset: TranscriptResetParams) => void>();
+  private queueUpdateListeners = new Set<(update: QueueUpdateParams) => void>();
   private closeListeners = new Set<(reason?: string) => void>();
 
   constructor(transport: WireTransport, opts: WireClientOptions = {}) {
@@ -120,6 +130,14 @@ export class WireClient {
   onTranscriptReset(fn: (reset: TranscriptResetParams) => void): () => void {
     this.transcriptResetListeners.add(fn);
     return () => this.transcriptResetListeners.delete(fn);
+  }
+
+  // onQueueUpdate registers the queue_update notification listener: the hub
+  // broadcasts the full ordered queue plus the pause flag on every mutation,
+  // so this is the authoritative view after (re)attach too.
+  onQueueUpdate(fn: (update: QueueUpdateParams) => void): () => void {
+    this.queueUpdateListeners.add(fn);
+    return () => this.queueUpdateListeners.delete(fn);
   }
 
   onClose(fn: (reason?: string) => void): () => void {
@@ -392,6 +410,43 @@ export class WireClient {
     return this.call("sandbox_cancel", sessionId ? { session_id: sessionId } : {});
   }
 
+  // Instruction queue RPCs (decision 012). queue_list is read-only; every
+  // mutation returns the resulting full state (the notification is the
+  // authoritative broadcast). queue_send manually sends one queued item.
+  queueList(): Promise<QueueUpdateResult> {
+    return this.call<QueueUpdateResult>("queue_list");
+  }
+
+  queueAdd(text: string): Promise<QueueUpdateResult> {
+    const params: QueueAddParams = { text };
+    return this.call<QueueUpdateResult>("queue_add", params);
+  }
+
+  queueEdit(id: string, text: string): Promise<QueueUpdateResult> {
+    const params: QueueEditParams = { id, text };
+    return this.call<QueueUpdateResult>("queue_edit", params);
+  }
+
+  queueRemove(id: string): Promise<QueueUpdateResult> {
+    const params: QueueRemoveParams = { id };
+    return this.call<QueueUpdateResult>("queue_remove", params);
+  }
+
+  queueReorder(id: string, to: number): Promise<QueueUpdateResult> {
+    const params: QueueReorderParams = { id, to };
+    return this.call<QueueUpdateResult>("queue_reorder", params);
+  }
+
+  queueSetPaused(paused: boolean): Promise<QueueUpdateResult> {
+    const params: QueueSetPausedParams = { paused };
+    return this.call<QueueUpdateResult>("queue_set_paused", params);
+  }
+
+  queueSend(id: string, turnId?: string): Promise<QueueSendResult> {
+    const params: QueueSendParams = { id, ...(turnId ? { turn_id: turnId } : {}) };
+    return this.call<QueueSendResult>("queue_send", params);
+  }
+
   // Session Export / Import RPCs
   sessionsExport(params: SessionsExportParams): Promise<SessionsExportResult> {
     return this.call<SessionsExportResult>("sessions_export", params);
@@ -477,6 +532,18 @@ export class WireClient {
         }
         break;
       }
+      case "queue_update": {
+        const update = notif.params as QueueUpdateParams;
+        if (!update || !Array.isArray(update.items)) {
+          return; // malformed payload: ignore rather than crash the dispatch
+        }
+        for (const fn of this.queueUpdateListeners) {
+          fn(update);
+        }
+        break;
+      }
+      // Unknown notification methods are intentionally ignored: a newer hub
+      // must never break an older client (parity.test.tsx convention).
     }
   }
 

@@ -5,6 +5,7 @@ import {
   ActorType,
   EventType,
   type EventFrame,
+  type QueueUpdateParams,
   type SessionStateParams,
 } from "./types";
 
@@ -175,5 +176,74 @@ describe("WireClient", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("dispatches queue_update notifications and ignores unknown methods", () => {
+    const transport = new MockTransport();
+    const client = new WireClient(transport);
+
+    const updates: QueueUpdateParams[] = [];
+    client.onQueueUpdate((u) => updates.push(u));
+
+    transport.emitFrame({
+      method: "some_future_notification",
+      params: { anything: true },
+    });
+    expect(updates).toHaveLength(0); // unknown events ignored gracefully
+
+    transport.emitFrame({
+      method: "queue_update",
+      params: {
+        paused: true,
+        items: [
+          {
+            id: "q-1",
+            text: "first instruction",
+            state: "todo",
+            auto_count: 0,
+            created_at: "2026-12-16T00:00:00Z",
+            updated_at: "2026-12-16T00:00:00Z",
+            doing_since: "0001-01-01T00:00:00Z",
+          },
+        ],
+      },
+    });
+    transport.emitFrame({ method: "queue_update", params: { paused: false, items: [] } });
+    // Malformed payload (no items array) must be ignored, not crash.
+    transport.emitFrame({ method: "queue_update", params: { paused: false } });
+
+    expect(updates).toHaveLength(2);
+    expect(updates[0]).toMatchObject({ paused: true });
+    expect(updates[0].items[0]).toMatchObject({ id: "q-1", state: "todo" });
+    expect(updates[1]).toMatchObject({ paused: false, items: [] });
+  });
+
+  it("queues RPC methods carry exact wire method names and params", async () => {
+    const transport = new MockTransport();
+    const client = new WireClient(transport);
+
+    const list = client.queueList();
+    const add = client.queueAdd("do the thing");
+    const reorder = client.queueReorder("q-2", 0);
+    const setPaused = client.queueSetPaused(true);
+    const send = client.queueSend("q-3");
+
+    const reqs = transport.sent.map((raw) => JSON.parse(raw));
+    expect(reqs.map((r) => r.method)).toEqual([
+      "queue_list",
+      "queue_add",
+      "queue_reorder",
+      "queue_set_paused",
+      "queue_send",
+    ]);
+    expect(reqs[1].params).toEqual({ text: "do the thing" });
+    expect(reqs[2].params).toEqual({ id: "q-2", to: 0 });
+    expect(reqs[3].params).toEqual({ paused: true });
+    expect(reqs[4].params).toEqual({ id: "q-3" });
+
+    for (const r of reqs) {
+      transport.emitFrame({ id: r.id, result: { paused: false, items: [] } });
+    }
+    await Promise.all([list, add, reorder, setPaused, send]);
   });
 });

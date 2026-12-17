@@ -560,3 +560,64 @@ export interface SessionsImportResult {
   sessions: ImportedSessionRecord[];
   dry_run?: boolean;
 }
+
+// Instruction queue DTOs (decision 012, pkg/hub/queue.go). Exact JSON-tag
+// parity with pkg/wire/wire.go: ItemState, QueueItemView, and the
+// queue_update notification / queue_* RPC param+result shapes.
+
+export type ItemState = "todo" | "doing" | "pending_user" | "done" | "discarded";
+
+export interface QueueItemView {
+  id: string;
+  text: string;
+  state: ItemState;
+  auto_count: number;
+  created_at: string;
+  updated_at: string;
+  doing_since: string;
+}
+
+// The full ordered queue plus the session-level pause flag, as broadcast in
+// every queue_update notification and returned by every queue_* RPC.
+export interface QueueUpdateParams {
+  paused: boolean;
+  items: QueueItemView[];
+}
+
+export interface QueueUpdateResult {
+  paused: boolean;
+  items: QueueItemView[];
+}
+
+export interface QueueAddParams {
+  text: string;
+}
+
+export interface QueueEditParams {
+  id: string;
+  text: string;
+}
+
+export interface QueueRemoveParams {
+  id: string;
+}
+
+export interface QueueReorderParams {
+  id: string;
+  to: number;
+}
+
+export interface QueueSetPausedParams {
+  paused: boolean;
+}
+
+export interface QueueSendParams {
+  id: string;
+  turn_id?: string;
+}
+
+export interface QueueSendResult {
+  accepted: boolean;
+  item_id: string;
+  turn_id: string;
+}
