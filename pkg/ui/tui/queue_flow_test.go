@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -287,5 +288,154 @@ func TestQueueReorderTargetClamps(t *testing.T) {
 	}
 	if got := model.queueReorderTarget("missing", 1); got != 0 {
 		t.Fatalf("reorder target for an unknown item = %d, want 0", got)
+	}
+}// TestQueueOverlayRendersOnView: the phase-4 review finding — the overlay was
+// wired into Update but View() never rendered it, so /queue showed nothing
+// while its keystrokes were swallowed. Opening /queue must render the overlay
+// content full-screen (centred placement like the ExecutorsPopup); closing
+// returns to the plain inline view.
+func TestQueueOverlayRendersOnView(t *testing.T) {
+	client := &queueCallTestClient{testAgentClient: &testAgentClient{}}
+	model := newQueueFlowTestModel(t, client)
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(hubQueueUpdateMsg{update: sampleQueueUpdate()})
+	model = updated.(BasicStateModel)
+
+	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/queue"})
+	model = updated.(BasicStateModel)
+	if !model.QueueOverlayVisible || model.Focus != FocusQueueOverlay {
+		t.Fatalf("/queue state = visible:%t focus:%d, want visible and FocusQueueOverlay", model.QueueOverlayVisible, model.Focus)
+	}
+	_ = cmd()
+
+	view := model.View()
+	if view == "" || view == "Starting..." {
+		t.Fatalf("View() while /queue is open = %q, want the overlay rendered", view)
+	}
+	if !strings.Contains(view, "Instruction Queue") {
+		t.Fatalf("View() while /queue is open must render the overlay header, got:\n%s", view)
+	}
+	if !strings.Contains(view, "fix the parser") {
+		t.Fatalf("View() while /queue is open must render queued items, got:\n%s", view)
+	}
+	// The overlay is a heavy full-screen flow: it must replace the inline view,
+	// not stack on top of it.
+	if strings.Contains(view, "InputBox") || strings.Contains(view, "footer") {
+		t.Fatalf("View() while /queue is open must not stack the overlay on the inline view:\n%s", view)
+	}
+
+	// Esc closes it (the overlay emits QueueOverlayCloseMsg) and the view
+	// returns to the plain inline layout.
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("Esc in the /queue overlay must emit the close message")
+	}
+	updated, _ = model.Update(cmd())
+	model = updated.(BasicStateModel)
+	if model.QueueOverlayVisible {
+		t.Fatal("esc must dismiss the /queue overlay")
+	}
+	closedView := model.View()
+	if strings.Contains(closedView, "Instruction Queue") {
+		t.Fatalf("view after closing /queue still renders the overlay:\n%s", closedView)
+	}
+}
+
+// TestRewindQueueEditAltScreenHandoff: the review finding's second leak — the
+// queue overlay was missing from hasAltScreenOverlayOpen, so closing it after
+// the rewind picker's Edit action left the terminal stuck on the alternate
+// screen. The overlay opens FROM the alt-screen picker and inherits the
+// alt-screen hold (enterAltScreenOverlayCmd is a no-op), and closing it must
+// exit the alt screen exactly once; Send exits it outright.
+func TestRewindQueueEditAltScreenHandoff(t *testing.T) {
+	client := &queueCallTestClient{testAgentClient: &testAgentClient{}}
+	model := newQueueFlowTestModel(t, client)
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(hubQueueUpdateMsg{update: sampleQueueUpdate()})
+	model = updated.(BasicStateModel)
+
+	// Simulate the alt-screen state the rewind picker holds when its Edit
+	// action fires.
+	model.RewindPickerVisible = true
+	model.InAltScreenOverlay = true
+	if !model.hasAltScreenOverlayOpen() {
+		t.Fatal("the alt-screen rewrite must register RewindPickerVisible as an alt-screen overlay")
+	}
+
+	updated, cmd := model.Update(component.RewindQueueEditMsg{Entry: component.RewindPickerEntry{ID: "q-1"}})
+	model = updated.(BasicStateModel)
+	// handleRewindQueueEdit ends with enterAltScreenOverlayCmd, which is a
+	// no-op (returns nil) while the picker already holds the alt screen.
+	if cmd != nil {
+		_ = cmd()
+		t.Fatal("handleRewindQueueEdit's enterAltScreenOverlayCmd must be a no-op while the picker holds the alt screen")
+	}
+	if !model.QueueOverlayVisible || model.RewindPickerVisible {
+		t.Fatalf("rewind queue edit state = overlay:%t picker:%t, want overlay:true picker:false", model.QueueOverlayVisible, model.RewindPickerVisible)
+	}
+	if model.QueueOverlay.Mode != component.QueueOverlayModeEdit {
+		t.Fatalf("rewind queue edit mode = %d, want the item's editor pre-installed", model.QueueOverlay.Mode)
+	}
+	if !model.InAltScreenOverlay {
+		t.Fatal("the overlay must inherit the picker's alt-screen hold")
+	}
+	// While the overlay holds the screen, the plain exit helper must refuse —
+	// this is the exact gap the review flagged.
+	if cmd := model.exitAltScreenOverlayCmd(); cmd != nil {
+		t.Fatal("exitAltScreenOverlayCmd must be refused while the /queue overlay holds the alt screen")
+	}
+	// Esc from the editor returns to list mode; a second Esc closes the
+	// overlay (QueueOverlayCloseMsg -> closeQueueOverlay).
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if cmd != nil {
+		_ = cmd()
+	}
+	if model.QueueOverlay.Mode != component.QueueOverlayModeList || !model.QueueOverlayVisible {
+		t.Fatalf("first esc = mode:%d visible:%t, want list mode with the overlay open", model.QueueOverlay.Mode, model.QueueOverlayVisible)
+	}
+	updated, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("esc in the rewind-edit overlay must emit the close message")
+	}
+	updated, _ = model.Update(cmd())
+	model = updated.(BasicStateModel)
+	if model.QueueOverlayVisible || model.InAltScreenOverlay {
+		t.Fatalf("closing the rewind-edit overlay: visible=%t alt=%t, want false/false", model.QueueOverlayVisible, model.InAltScreenOverlay)
+	}
+	if cmd := model.exitAltScreenOverlayCmd(); cmd != nil {
+		t.Fatal("after the overlay closes, the alt screen must already have been exited")
+	}
+	// The overlay's own View() renders while it holds the alt screen; it
+	// inherits the alt screen when the picker no longer holds it (the fresh
+	// /queue open path).
+	updated, cmd = model.Update(component.RewindQueueEditMsg{Entry: component.RewindPickerEntry{ID: "q-1"}})
+	model = updated.(BasicStateModel)
+	if cmd != nil {
+		_ = cmd()
+	}
+	if !strings.Contains(model.View(), "Instruction Queue") {
+		t.Fatalf("the rewind-edit overlay must render on View(), got:\n%s", model.View())
+	}
+	if !model.InAltScreenOverlay {
+		t.Fatal("the overlay must inherit the alt screen when the picker no longer holds it (fresh /queue open path)")
+	}
+
+	// Send from the picker exits the alt screen outright — no overlay holds it.
+	model.QueueOverlayVisible = false
+	model.RewindPickerVisible = true
+	model.InAltScreenOverlay = true
+	updated, cmd = model.Update(component.RewindQueueSendMsg{Entry: component.RewindPickerEntry{ID: "q-2"}})
+	model = updated.(BasicStateModel)
+	if cmd == nil {
+		t.Fatal("rewind queue send must return a command")
+	}
+	_ = cmd()
+	if model.QueueOverlayVisible || model.RewindPickerVisible || model.InAltScreenOverlay {
+		t.Fatalf("rewind queue send state = overlay:%t picker:%t alt:%t, want all false", model.QueueOverlayVisible, model.RewindPickerVisible, model.InAltScreenOverlay)
 	}
 }

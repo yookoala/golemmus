@@ -2067,7 +2067,7 @@ func (m BasicStateModel) restoreInputFocus() (tea.Model, tea.Cmd) {
 }
 
 func (m BasicStateModel) hasAltScreenOverlayOpen() bool {
-	return m.ExecutorsPopupVisible || m.RewindPickerVisible
+	return m.ExecutorsPopupVisible || m.RewindPickerVisible || m.QueueOverlayVisible
 }
 
 func (m *BasicStateModel) enterAltScreenOverlayCmd() tea.Cmd {
@@ -2216,6 +2216,9 @@ func (m *BasicStateModel) resize(width, height int) {
 
 	m.ExecutorsPopup.Width = min(64, width)
 	m.ExecutorsPopup.Height = min(max(1, height-2), 20)
+	if m.QueueOverlayVisible {
+		m.QueueOverlay.SetSize(width, height)
+	}
 	if m.SessionBrowserVisible {
 		m.SessionBrowser.Width = max(1, width)
 		m.SessionBrowser.Height = max(1, m.inlineSessionBrowserHeight(height))
@@ -2528,6 +2531,13 @@ func (m BasicStateModel) View() string {
 			return attachBottomPromptBar(body, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, width), width, height)
 		}
 		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.ExecutorsPopup.View()), width)
+	}
+	if m.QueueOverlayVisible {
+		if m.ForceQuitPromptVisible {
+			body := truncateLayoutWidth(lipgloss.Place(width, max(1, height-1), lipgloss.Center, lipgloss.Center, m.QueueOverlay.View()), width)
+			return attachBottomPromptBar(body, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, width), width, height)
+		}
+		return truncateLayoutWidth(lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, m.QueueOverlay.View()), width)
 	}
 
 	statusHeight := m.activeStatusBarHeight()

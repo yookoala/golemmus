@@ -139,15 +139,18 @@ func (m *BasicStateModel) openQueueOverlay() (BasicStateModel, tea.Cmd) {
 	m.Focus = FocusQueueOverlay
 	m.InputBox.Blur()
 	m.resize(m.ViewWidth, m.ViewHeight)
-	return *m, m.refreshQueue()
+	return *m, tea.Batch(m.enterAltScreenOverlayCmd(), m.refreshQueue())
 }
 
-// closeQueueOverlay dismisses the /queue overlay.
+// closeQueueOverlay dismisses the /queue overlay and, when the overlay was
+// the alt-screen holder (e.g. opened by the rewind mode's Edit action),
+// exits the alternate screen buffer exactly the way closeRewindPicker and
+// closeExecutorsPopup do — otherwise the terminal stays stuck on it.
 func (m *BasicStateModel) closeQueueOverlay() (BasicStateModel, tea.Cmd) {
 	m.QueueOverlayVisible = false
 	m.Focus = FocusInputBox
 	m.resize(m.ViewWidth, m.ViewHeight)
-	return *m, m.InputBox.Focus()
+	return *m, tea.Batch(m.exitAltScreenOverlayCmd(), m.InputBox.Focus())
 }
 
 func (m *BasicStateModel) refreshQueue() tea.Cmd {
@@ -355,7 +358,10 @@ func queueStripText(items []wire.QueueItemView) string {
 // /queue overlay opens with the queued item's editor pre-installed, the
 // rewind picker steps aside, and the edit lands through the shared
 // queue_edit path (editQueueItem). This is the same editor the /queue overlay
-// itself uses — the two entry points cannot drift.
+// itself uses — the two entry points cannot drift. The overlay becomes the
+// alt-screen holder: enterAltScreenOverlayCmd is a no-op here because the
+// picker already holds it, keeping InAltScreenOverlay set across the swap so
+// closing the overlay exits exactly once (closeQueueOverlay).
 func (m *BasicStateModel) handleRewindQueueEdit(msg component.RewindQueueEditMsg) (BasicStateModel, tea.Cmd) {
 	m.RewindPickerVisible = false
 	m.QueueOverlay = component.NewQueueOverlayModel()
