@@ -13,12 +13,32 @@ incomplete pairs fail so nothing is silently skipped.
 | Spec | Subject | Related docs |
 | --- | --- | --- |
 | `QueueStateMachine.tla` | Instruction queue state machine (states, transitions, scheduler rules) | `docs/decisions/012-queue-state-machine.md`, `docs/plans/2026-12-16.001-queue-design-and-plan.md` (in the parent repository) |
+| `TurnRunner.tla` | `turnRunner` loop, opportunistic session pause (`active` -> `pausing` -> `paused`) with Checkpoints CP1/CP2/CP3, subagent subtree pause, hub `turnHook`, and sleep-safe DB lease renewal | `docs/plans/2026-12-17.001-opportunistic-session-pause-and-tla-spec-plan.md` (in the parent repository) |
+
+## `TurnRunner.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `turnPhase`, `sessMessages`, `CP1*`, `CP2*`, `Stream*`, `ExecuteOneTool` | `pkg/agent/turn_runner.go` (`turnRunner.RunTurnWithOutcome`) |
+| `opActive`, `cancelRequested`, `RequestCancel` | `pkg/agent/operation_gate.go` (`operationGate`) |
+| `pauseState`, `unpauseIssued`, `RequestPause`, `IssueUnpause`, `CompleteUnpause`, `SettlePaused` | `pkg/agent/pause.go` (`PauseState`, `pauseController`) |
+| `stallCheckActive`, `StartStallCheck`, `FinishStallCheck` | `pkg/agent/stall.go` (`toolStallChecker`) |
+| `childPhase`, `SpawnChild`, `ChildPause`, `ChildComplete`, `bufferedWakeup`, `DrainBufferedWakeup` | `pkg/agent/subagent.go` (`SubagentManager`), `pkg/agent/agent.go` (wakeup buffer) |
+| `hookPending`, `hookActive`, `hookDeferred`, `HookStart`, `HookDeferWhilePaused`, `HookFinish` | `pkg/hub/hook.go` (`turnHook`) |
+| `sleeping`, `leaseOwner`, `leaseExpired`, `outsiderStole`, `lostLease`, `LaptopSleep`, `LaptopWake`, `OutsiderStealLease` | `pkg/db/session.go` (`RenewConversationSessionLease`), `pkg/hub/persistence.go` (`coordinator`) |
 
 ## Running TLC locally
 
 `make test-specs` downloads the toolchain (tla2tools.jar and
 CommunityModules) into the gitignored `temp/tla2tools/` on first run.
-To run TLC manually:
+To run TLC manually with an installed `tlc` binary:
+
+```sh
+tlc -workers auto -cleanup -config docs/specs/TurnRunner.cfg docs/specs/TurnRunner.tla
+tlc -workers auto -cleanup -config docs/specs/QueueStateMachine.cfg docs/specs/QueueStateMachine.tla
+```
+
+Or using the cached jars:
 
 ```sh
 java -cp "temp/tla2tools/tla2tools.jar:temp/tla2tools/CommunityModules.jar:temp/tla2tools/CommunityModules-deps.jar" \
