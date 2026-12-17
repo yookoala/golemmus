@@ -1,12 +1,46 @@
 import { describe, expect, it, vi } from "vitest";
 import { render } from "preact";
 import { App } from "../App";
+import { WireClient } from "../wire/client";
+import type { EventFrame } from "../wire/types";
+import type { WireTransport } from "../wire/transport";
 import { saveHubProfile, saveHubToken } from "../storage/hubs";
 import { SubagentsModal } from "./SubagentsModal";
 import { BashJobsModal } from "./BashJobsModal";
 import { RewindModal } from "./RewindModal";
 import { ExecutorsModal } from "./ExecutorsModal";
 import { SessionIOModal } from "./SessionIOModal";
+
+class MockTransport implements WireTransport {
+  sent: string[] = [];
+  closed = false;
+  private frameHandlers: Array<(frame: string) => void> = [];
+  private closeHandlers: Array<(reason?: string) => void> = [];
+
+  send(frame: string): void {
+    if (this.closed) throw new Error("transport closed");
+    this.sent.push(frame);
+  }
+
+  onFrame(handler: (frame: string) => void): void {
+    this.frameHandlers.push(handler);
+  }
+
+  onClose(handler: (reason?: string) => void): void {
+    this.closeHandlers.push(handler);
+  }
+
+  emitFrame(obj: unknown): void {
+    const raw = typeof obj === "string" ? obj : JSON.stringify(obj);
+    for (const h of this.frameHandlers) h(raw);
+  }
+
+  close(reason = "closed"): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const h of this.closeHandlers) h(reason);
+  }
+}
 
 describe("Phase 4 Parity Modals & Viewer Role Gating", () => {
   it("SubagentsModal disables controller actions for viewers and enables for controllers", () => {
@@ -192,6 +226,27 @@ describe("Phase 4 Parity Modals & Viewer Role Gating", () => {
       session_ids: ["sess-1"],
       include_checkpoints: true,
     });
+  });
+
+  it("App ignores unknown hub notifications gracefully (queue_update tolerance)", async () => {
+    // Full attach-path coverage lives in App-level tests; here we pin the
+    // convention at the client layer: an unknown notification method must be
+    // ignored without breaking the connection or throwing, and a malformed
+    // queue_update must be skipped (see wire/client.test.ts).
+    const transport = new MockTransport();
+    const client = new WireClient(transport);
+    const updates: unknown[] = [];
+    client.onQueueUpdate((u) => updates.push(u));
+    const events: EventFrame[] = [];
+    client.onEvent((ev) => events.push(ev));
+
+    expect(() => {
+      transport.emitFrame({ method: "future_feature_notification", params: {} });
+      transport.emitFrame({ method: "queue_update", params: { paused: "yes" } });
+    }).not.toThrow();
+    expect(updates).toHaveLength(0);
+    expect(events).toHaveLength(0);
+    expect(client.isClosed()).toBe(false);
   });
 
   it("App forwards Saved Hub custom wsUrl to connectTransport", async () => {
