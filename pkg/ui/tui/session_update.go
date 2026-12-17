@@ -181,6 +181,10 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.Title != "" && msg.Title != g.SessionTitle {
 			g.SessionTitle = msg.Title
 		}
+		if msg.PauseState != "" {
+			g.PauseState = agent.PauseState(msg.PauseState)
+			g.PauseBlockers = append([]string(nil), msg.PauseBlockers...)
+		}
 	case hubSessionStateMsg:
 		effect.Handled = true
 		state := wire.SessionStateParams(msg)
@@ -301,6 +305,12 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			return effect
 		}
 		if msg.event == nil {
+			effect.Command = g.waitForNextEvent(msg.events)
+			return effect
+		}
+		if msg.event.Kind == agent.EventKindPause && msg.event.PauseStatus != nil && msg.event.SubagentID == "" {
+			g.PauseState = msg.event.PauseStatus.State
+			g.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}

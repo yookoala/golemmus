@@ -452,6 +452,14 @@ func (c *SimAgentClient) Terminate() {
 	}
 }
 
+func (c *SimAgentClient) Pause() (agent.PauseStatus, error) {
+	return agent.PauseStatus{State: agent.PauseStatePaused}, nil
+}
+
+func (c *SimAgentClient) Unpause() (agent.PauseStatus, error) {
+	return agent.PauseStatus{State: agent.PauseStateActive}, nil
+}
+
 func (c *SimAgentClient) HasActiveSubagents() bool { return false }
 
 func (c *SimAgentClient) SessionDirectory() string { return "" }

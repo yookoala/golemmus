@@ -80,6 +80,13 @@ const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
 const tuiRewindCommand = agent.CommandName("rewind")
+const tuiPauseCommand = agent.CommandName("pause")
+const tuiUnpauseCommand = agent.CommandName("unpause")
+
+type hubPauseResultMsg struct {
+	status agent.PauseStatus
+	err    error
+}
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
 const tuiRenameCommand = agent.CommandName("rename")
 const tuiContextCommand = agent.CommandName("context")
@@ -748,8 +755,33 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.restoreCtrlPPaletteDraft(false)
 			return m.renameCurrentSession(newTitle)
 		}
+		if trimmed == "/"+string(tuiPauseCommand) {
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.requestSessionPause(true)
+		}
+		if trimmed == "/"+string(tuiUnpauseCommand) {
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.requestSessionPause(false)
+		}
 	}
 	switch msg := msg.(type) {
+	case hubPauseResultMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(msg.err)
+		} else {
+			m.PauseState = msg.status.State
+			m.PauseBlockers = append([]string(nil), msg.status.Blockers...)
+		}
+		m.updateTurnStatus(m.now())
+		return m, nil
 	case quitConfirmExpiredMsg:
 		if !m.quitConfirmActive(m.now()) {
 			m.clearQuitConfirm()
@@ -1362,7 +1394,8 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
 	m.setTokenPeek(state.LatestToken)
-	m.statusActive = state.Receiving || m.GlobalState.isSandboxInitiating() || m.stopConfirmationActive(now)
+	m.statusActive = state.Receiving || m.GlobalState.isSandboxInitiating() || m.stopConfirmationActive(now) ||
+		state.PauseState == agent.PauseStatePausing || state.PauseState == agent.PauseStatePaused
 	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))
 	defer func() {
 		if prevActive != m.statusActive && m.ViewWidth > 0 && m.ViewHeight > 0 {
@@ -1387,6 +1420,25 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	if state.SessionError != "" {
 		m.StatusText = "Failed"
 		m.APIStatusText = state.SessionError
+		return
+	}
+	if state.PauseState == agent.PauseStatePaused {
+		m.StatusText = "Paused — safe to sleep (/unpause to resume)"
+		if len(state.PauseBlockers) > 0 {
+			m.APIStatusText = "Note: " + strings.Join(state.PauseBlockers, ", ") + " still running"
+		} else {
+			m.APIStatusText = "Safe to sleep"
+		}
+		return
+	}
+	if state.PauseState == agent.PauseStatePausing {
+		if len(state.PauseBlockers) > 0 {
+			m.StatusText = "Pausing... (waiting for " + strings.Join(state.PauseBlockers, ", ") + ")"
+			m.APIStatusText = "Waiting for " + strings.Join(state.PauseBlockers, ", ")
+		} else {
+			m.StatusText = "Pausing..."
+			m.APIStatusText = "Waiting for safe checkpoint"
+		}
 		return
 	}
 	if state.Receiving && state.CancelRequested {
@@ -1962,8 +2014,37 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiFastForwardCommand, Description: "Fast-forward conversation history after a rewind"},
 		agent.CommandInfo{Name: tuiRenameCommand, Description: "Rename the current conversation session"},
 		agent.CommandInfo{Name: tuiContextCommand, Description: "Visualize current context window usage"},
+		agent.CommandInfo{Name: tuiPauseCommand, Description: "Opportunistically pause the session at the next safe checkpoint (safe for sleep)"},
+		agent.CommandInfo{Name: tuiUnpauseCommand, Description: "Resume a paused session"},
 	)
 	m.InputBox.SetCommands(commands)
+}
+
+func (m *BasicStateModel) requestSessionPause(pause bool) (BasicStateModel, tea.Cmd) {
+	if m.SessionRole == "viewer" {
+		m.OutputBox.AppendError(errors.New("pause/unpause is only available to the session controller"))
+		return *m, nil
+	}
+	pauser, ok := m.Agent.(interface {
+		Pause() (agent.PauseStatus, error)
+		Unpause() (agent.PauseStatus, error)
+	})
+	if !ok || pauser == nil {
+		m.OutputBox.AppendError(errors.New("session pause is unavailable for this client"))
+		return *m, nil
+	}
+	return *m, func() tea.Msg {
+		var (
+			status agent.PauseStatus
+			err    error
+		)
+		if pause {
+			status, err = pauser.Pause()
+		} else {
+			status, err = pauser.Unpause()
+		}
+		return hubPauseResultMsg{status: status, err: err}
+	}
 }
 
 func (m *BasicStateModel) renameCurrentSession(title string) (BasicStateModel, tea.Cmd) {

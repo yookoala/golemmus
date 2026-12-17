@@ -400,6 +400,20 @@ func (c *RemoteAgentClient) Terminate() {
 	_ = c.TerminateWithError()
 }
 
+// Pause requests opportunistic session pause with a bounded RPC timeout.
+func (c *RemoteAgentClient) Pause() (agent.PauseStatus, error) {
+	var status agent.PauseStatus
+	err := c.callWithTimeout(wire.MethodPause, struct{}{}, &status, controlRPCTimeout)
+	return status, err
+}
+
+// Unpause resumes the hub session from opportunistic pause with a bounded RPC timeout.
+func (c *RemoteAgentClient) Unpause() (agent.PauseStatus, error) {
+	var status agent.PauseStatus
+	err := c.callWithTimeout(wire.MethodUnpause, struct{}{}, &status, controlRPCTimeout)
+	return status, err
+}
+
 // Commands lists the hub agent's slash commands for the input palette.
 func (c *RemoteAgentClient) Commands() []agent.CommandInfo {
 	var commands []agent.CommandInfo

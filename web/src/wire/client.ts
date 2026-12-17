@@ -26,6 +26,7 @@ import {
   type SessionsImportResult,
   type SessionStateParams,
   type SessionStatus,
+  type PauseStatus,
   type SessionsAttachResult,
   type SubagentInspectResult,
   type SubagentsStateResult,
@@ -251,6 +252,14 @@ export class WireClient {
 
   terminate(): Promise<unknown> {
     return this.call("terminate");
+  }
+
+  pause(): Promise<PauseStatus> {
+    return this.call<PauseStatus>("pause");
+  }
+
+  unpause(): Promise<PauseStatus> {
+    return this.call<PauseStatus>("unpause");
   }
 
   contextUsage(sessionId?: string): Promise<ContextUsageResult> {

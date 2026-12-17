@@ -101,6 +101,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const [loadingMore, setLoadingMore] = useState(false);
 
   const [isRunning, setIsRunning] = useState(false);
+  const [pauseState, setPauseState] = useState<"active" | "pausing" | "paused">("active");
+  const [pauseBlockers, setPauseBlockers] = useState<string[]>([]);
   const [phase, setPhase] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [tokensPerSec, setTokensPerSec] = useState(0);
@@ -294,6 +296,10 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           if (status.error) {
             setStatusBanner(status.error);
           }
+          if (status.pause_state) {
+            setPauseState(status.pause_state);
+            setPauseBlockers(status.pause_blockers ?? []);
+          }
           if (status.title && activeSessionRef.current) {
             const sid = activeSessionRef.current;
             setSessions((prev) =>
@@ -473,6 +479,19 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const handleSend = async (text: string) => {
     const client = clientRef.current;
     if (!client) return;
+    const trimmed = text.trim();
+    if (trimmed === "/pause" || trimmed === "/unpause") {
+      try {
+        const ps =
+          trimmed === "/pause" ? await client.pause() : await client.unpause();
+        setPauseState(ps.state);
+        setPauseBlockers(ps.blockers ?? []);
+        setStatusBanner(null);
+      } catch (err) {
+        setStatusBanner(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
     if (!activeSessionId) {
       try {
         const res = await client.sessionsCreate(
@@ -844,6 +863,25 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {(pauseState === "pausing" || pauseState === "paused") && (
+          <div class="status-banner" role="status">
+            <span>
+              {pauseState === "pausing"
+                ? `Pausing…${pauseBlockers.length > 0 ? ` (waiting for ${pauseBlockers.join(", ")})` : ""}`
+                : `Paused — safe to sleep (/unpause to resume)${pauseBlockers.length > 0 ? ` · Note: ${pauseBlockers.join(", ")} still running` : ""}`}
+            </span>
+            {activeRole === "controller" && (
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                onClick={() => void handleSend("/unpause")}
+              >
+                Resume
+              </button>
+            )}
           </div>
         )}
 

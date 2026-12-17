@@ -148,6 +148,13 @@ export interface TranscriptWindow {
   generations: TranscriptGeneration[];
 }
 
+export type PauseState = "active" | "pausing" | "paused";
+
+export interface PauseStatus {
+  state: PauseState;
+  blockers?: string[];
+}
+
 export interface SessionsAttachResult {
   session_id: string;
   role: SessionRole;
@@ -157,6 +164,8 @@ export interface SessionsAttachResult {
   session?: SessionSummary;
   window?: TranscriptWindow;
   total_items?: number;
+  pause_state?: PauseState;
+  pause_blockers?: string[];
 }
 
 export interface TranscriptTailParams {
@@ -186,6 +195,8 @@ export interface SessionStatus {
   error?: string;
   ownership_lost?: boolean;
   title?: string;
+  pause_state?: PauseState;
+  pause_blockers?: string[];
 }
 
 export interface SessionStateParams {

@@ -46,7 +46,9 @@ type GlobalState struct {
 	InitialMessage string
 
 	// SessionTitle is the TUI-level title shown for the active conversation.
-	SessionTitle string
+	SessionTitle  string
+	PauseState    agent.PauseState
+	PauseBlockers []string
 
 	// MouseMode indicates whether the TUI has enabled terminal mouse tracking.
 	MouseMode bool

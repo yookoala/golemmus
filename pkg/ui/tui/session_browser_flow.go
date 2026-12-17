@@ -400,6 +400,8 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	}
 	m.SessionID = msg.Attach.SessionID
 	m.SessionRole = msg.Attach.Role
+	m.PauseState = agent.PauseState(msg.Attach.PauseState)
+	m.PauseBlockers = append([]string(nil), msg.Attach.PauseBlockers...)
 	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(nil)
 	var extraCmds []tea.Cmd
