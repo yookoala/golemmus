@@ -17,6 +17,7 @@ type BashWidgetStatus struct {
 	State      string
 	Background bool
 	ExitCode   *int
+	PauseState agent.PauseState
 }
 
 // OpenBashModalMsg requests opening the Bash Monitor / Review modal for a bash tool invocation.
@@ -57,6 +58,7 @@ type OutputBoxCompModel struct {
 	CollapsedItems     map[string]bool
 	ReasoningCollapsed bool
 	LiveStatus         string
+	PauseState         agent.PauseState
 	BashStates         map[string]BashWidgetStatus
 	BashLiveData       map[string]BashModalData
 	CanTerminateBash   bool
@@ -105,6 +107,16 @@ func (m *OutputBoxCompModel) SetLiveStatus(status string) {
 		return
 	}
 	m.LiveStatus = status
+	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
+}
+
+// SetPauseState updates the session pause state used to style spinners (yellow
+// while pausing, static ⏸ icon while paused).
+func (m *OutputBoxCompModel) SetPauseState(state agent.PauseState) {
+	if m.PauseState == state {
+		return
+	}
+	m.PauseState = state
 	m.refreshTranscript(m.Viewport.AtBottom(), m.Viewport.YOffset)
 }
 
@@ -498,18 +510,29 @@ func (m *OutputBoxCompModel) showFocusLine() bool {
 }
 
 func (m *OutputBoxCompModel) hasActiveSpinner() bool {
-	if m.LiveStatus != "" {
-		return true
-	}
 	for _, st := range m.BashStates {
-		if st.State == "running" {
+		eff := st.PauseState
+		if eff == "" {
+			eff = m.PauseState
+		}
+		if st.State == "running" && eff != agent.PauseStatePaused {
 			return true
 		}
 	}
 	for _, info := range m.SubagentInfos {
-		if info.Status == "running" || info.Status == "waiting_for_subagent" {
+		eff := info.PauseState
+		if eff == "" {
+			eff = m.PauseState
+		}
+		if (info.Status == "running" || info.Status == "waiting_for_subagent") && eff != agent.PauseStatePaused {
 			return true
 		}
+	}
+	if m.PauseState == agent.PauseStatePaused {
+		return false
+	}
+	if m.LiveStatus != "" {
+		return true
 	}
 	items := m.Transcript.Snapshot().Items
 	if latestVisibleStreamingItemID(items) != "" {
@@ -628,6 +651,7 @@ func (m *OutputBoxCompModel) refreshTranscript(wasAtBottom bool, currentOffset i
 	rendered, err := renderTranscriptWithOptions(snapshot, max(1, m.Viewport.Width), m.CapturedItemID, m.ExpandedItems, effectiveCollapsedItems, &m.renderCache, transcriptRenderOptions{
 		runner:               m.toolSpinner.View(),
 		liveStatus:           m.LiveStatus,
+		pauseState:           m.PauseState,
 		highlightItemID:      m.HighlightItemID,
 		showStreamingSpinner: true,
 		groupTools:           true,

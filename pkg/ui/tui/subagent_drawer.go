@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 )
 
 const maxBackgroundDrawerRows = 6
@@ -41,6 +42,7 @@ type backgroundDrawerItem struct {
 	Label      string
 	Detail     string
 	Status     string
+	PauseState agent.PauseState
 	Running    bool
 	Background bool
 	Finished   bool
@@ -184,6 +186,7 @@ func (m BasicStateModel) backgroundDrawerItemsForTab(tab backgroundDrawerTab, sh
 				CallID:     job.CallID,
 				Label:      label,
 				Status:     job.State,
+				PauseState: m.PauseState,
 				Running:    job.State == "running",
 				Background: true,
 				Finished:   job.State != "running",
@@ -211,12 +214,17 @@ func (m BasicStateModel) backgroundDrawerItemsForTab(tab backgroundDrawerTab, sh
 			if sub.Setup != nil && strings.TrimSpace(sub.Setup.TaskDescription) != "" {
 				detail = strings.TrimSpace(sub.Setup.TaskDescription)
 			}
+			subPause := sub.PauseState
+			if subPause == "" {
+				subPause = m.PauseState
+			}
 			item := backgroundDrawerItem{
 				Kind:       bgDrawerSubagent,
 				SubagentID: sub.ID,
 				Label:      label,
 				Detail:     detail,
 				Status:     string(sub.Status),
+				PauseState: subPause,
 				Running:    isSubagentActive(sub.Status),
 				Background: sub.Background,
 				Finished:   isSubagentFinished(sub.Status),
@@ -329,6 +337,9 @@ func (m BasicStateModel) backgroundDrawerView(width int) string {
 			icon := subagentStatusIcon(agent.SubagentStatus(item.Status))
 			if item.Kind == bgDrawerBash {
 				icon = bashDrawerStatusIcon(item.Status)
+			}
+			if item.Running {
+				icon = component.RenderPauseAwareSpinner(m.statusSpinner.View(), item.PauseState)
 			}
 			modeBadge := ""
 			if item.Kind == bgDrawerSubagent {

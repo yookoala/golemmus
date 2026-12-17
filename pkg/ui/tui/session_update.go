@@ -184,6 +184,11 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if msg.PauseState != "" {
 			g.PauseState = agent.PauseState(msg.PauseState)
 			g.PauseBlockers = append([]string(nil), msg.PauseBlockers...)
+			if g.PauseState == agent.PauseStatePaused {
+				g.freezeTokenRates(time.Now())
+			} else if g.PauseState == agent.PauseStatePausing {
+				effect.Command = g.ensureSpinnerTick()
+			}
 		}
 	case hubSessionStateMsg:
 		effect.Handled = true
@@ -308,10 +313,27 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = g.waitForNextEvent(msg.events)
 			return effect
 		}
-		if msg.event.Kind == agent.EventKindPause && msg.event.PauseStatus != nil && msg.event.SubagentID == "" {
-			g.PauseState = msg.event.PauseStatus.State
-			g.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
-			effect.Command = g.waitForNextEvent(msg.events)
+		if msg.event.Kind == agent.EventKindPause && msg.event.PauseStatus != nil {
+			eventTime := msg.event.OccurredAt
+			if eventTime.IsZero() {
+				eventTime = time.Now()
+			}
+			if msg.event.SubagentID == "" {
+				g.PauseState = msg.event.PauseStatus.State
+				g.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
+				if g.PauseState == agent.PauseStatePaused {
+					g.freezeTokenRates(eventTime)
+				}
+			} else {
+				tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
+				tab.PauseState = msg.event.PauseStatus.State
+				tab.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
+				if tab.PauseState == agent.PauseStatePaused {
+					tab.RateTracker.FinishGeneration(eventTime)
+				}
+				effect.RefreshConversation = true
+			}
+			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureSpinnerTick())
 			return effect
 		}
 		if msg.event.Kind == agent.EventKindBash && msg.event.Bash != nil && msg.event.SubagentID == "" {
@@ -811,11 +833,22 @@ func (g *GlobalState) ensureSpinnerTick() tea.Cmd {
 }
 
 func (g *GlobalState) hasReceivingActivity() bool {
+	if g.PauseState == agent.PauseStatePausing {
+		return true
+	}
+	if g.PauseState == agent.PauseStatePaused {
+		for _, tab := range g.Subagents {
+			if tab != nil && tab.Receiving && tab.PauseState != "" && tab.PauseState != agent.PauseStatePaused {
+				return true
+			}
+		}
+		return false
+	}
 	if g.Receiving || g.isSandboxInitiating() || g.runningBackgroundBashCount() > 0 {
 		return true
 	}
 	for _, tab := range g.Subagents {
-		if tab != nil && tab.Receiving {
+		if tab != nil && tab.Receiving && tab.PauseState != agent.PauseStatePaused {
 			return true
 		}
 	}

@@ -489,9 +489,9 @@ func renderToolGroupCached(group toolGroupBlock, width int, expandedItems map[st
 				if opts.inlineBash != nil {
 					st = opts.inlineBash[childID]
 				}
-				childLines, childHits, childBar = renderInlineBashLines(child, runner, bashStatus, live, opts.canTerminateBash, st, childWrapWidth)
+				childLines, childHits, childBar = renderInlineBashLines(child, runner, bashStatus, opts.pauseState, live, opts.canTerminateBash, st, childWrapWidth)
 			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
-				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.subagentInfos, expandedItems, childWrapWidth)
+				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.pauseState, opts.subagentInfos, expandedItems, childWrapWidth)
 			} else {
 				childLines = renderExpandedToolLines(child, runner, childWrapWidth)
 			}

@@ -5,6 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -128,5 +131,109 @@ func TestBasicStateModelPauseSlashCommandsAndStatusRendering(t *testing.T) {
 	_, cmd = model.Update(component.InputSubmitMsg{Value: "/pause"})
 	if cmd != nil {
 		t.Fatal("expected nil cmd when viewer invokes /pause")
+	}
+}
+
+func TestPauseStatusBarSpinnerPauseIconAndTokenRateFreeze(t *testing.T) {
+	origProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(origProfile)
+
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	m := NewBasicStateModel()
+	m.nowFunc = func() time.Time { return now }
+	m.Receiving = true
+	m.RateTracker.RecordChunk("gen-1", strings.Repeat("a", 80), now)
+	now = now.Add(500 * time.Millisecond)
+	m.RateTracker.RecordChunk("gen-1", strings.Repeat("b", 80), now)
+	m.updateTurnStatus(now)
+
+	// Active: shows live tok/s and normal spinner.
+	activeBar := ansi.Strip(m.activeStatusBarView(120))
+	if !strings.Contains(activeBar, "tok/s") {
+		t.Fatalf("active status bar missing live tok/s: %q", activeBar)
+	}
+
+	// Pausing: spinner still advances and uses yellow warning style.
+	m.PauseState = agent.PauseStatePausing
+	m.PauseBlockers = []string{"streaming response"}
+	m.updateTurnStatus(now)
+	beforeFrame := m.statusSpinner.View()
+	m.advanceStatusSpinner()
+	if m.statusSpinner.View() == beforeFrame {
+		t.Fatal("expected spinner to advance while pausing")
+	}
+	pausingRaw := m.activeStatusBarView(120)
+	if !strings.Contains(pausingRaw, "38;2;245;158;11") {
+		t.Fatalf("expected yellow warning color (#F59E0B) on pausing spinner: %q", pausingRaw)
+	}
+
+	// Paused: shows ⏸ icon, hides live tok/s, stops advancing spinner, freezes RateTracker.
+	updated, _ := m.Update(hubSessionStatusMsg{PauseState: string(agent.PauseStatePaused)})
+	model := updated.(BasicStateModel)
+	model.updateTurnStatus(now)
+
+	pausedBar := ansi.Strip(model.activeStatusBarView(120))
+	if !strings.Contains(pausedBar, "⏸") {
+		t.Fatalf("paused status bar missing ⏸ icon: %q", pausedBar)
+	}
+	if strings.Contains(pausedBar, "tok/s") {
+		t.Fatalf("paused status bar should hide live tok/s: %q", pausedBar)
+	}
+
+	frameWhenPaused := model.statusSpinner.View()
+	model.advanceStatusSpinner()
+	if model.statusSpinner.View() != frameWhenPaused {
+		t.Fatalf("spinner advanced while paused: before=%q after=%q", frameWhenPaused, model.statusSpinner.View())
+	}
+	if cmd := model.ensureSpinnerTick(); cmd != nil {
+		t.Fatal("expected ensureSpinnerTick() == nil while paused")
+	}
+
+	// Sleeping for 1 hour must not affect frozen AvgTPS or re-enable LiveTPS.
+	avgBeforeSleep, ok := model.RateTracker.AvgTPS()
+	if !ok || avgBeforeSleep <= 0 {
+		t.Fatalf("expected positive frozen AvgTPS before sleep, got %v (ok=%v)", avgBeforeSleep, ok)
+	}
+	now = now.Add(time.Hour)
+	if _, live := model.RateTracker.LiveTPS(now); live {
+		t.Fatal("expected LiveTPS to remain inactive during pause/sleep")
+	}
+	avgAfterSleep, _ := model.RateTracker.AvgTPS()
+	if avgAfterSleep != avgBeforeSleep {
+		t.Fatalf("AvgTPS changed during sleep: before=%v after=%v", avgBeforeSleep, avgAfterSleep)
+	}
+}
+
+func TestBackgroundDrawerPauseIcons(t *testing.T) {
+	m := NewBasicStateModel()
+	m.BackgroundDrawerOpen = true
+	m.BackgroundDrawerTab = bgDrawerTabSubagents
+	tab, _ := m.ensureSubagentTab("sub-1")
+	tab.Name = "reviewer"
+	tab.Status = agent.SubagentStatusRunning
+	tab.Background = true
+	tab.PauseState = agent.PauseStatePaused
+
+	view := ansi.Strip(m.backgroundDrawerView(100))
+	if !strings.Contains(view, "⏸ reviewer") {
+		t.Fatalf("paused subagent drawer row missing ⏸ icon: %q", view)
+	}
+
+	// Bash tab reflects session pause state.
+	m.BackgroundDrawerTab = bgDrawerTabBash
+	m.PauseState = agent.PauseStatePaused
+	m.BashJobs = map[string]*BashJobViewState{
+		"job-1": {
+			JobID:       "job-1",
+			CallID:      "call-1",
+			Description: "build project",
+			State:       "running",
+			Background:  true,
+		},
+	}
+	bashView := ansi.Strip(m.backgroundDrawerView(100))
+	if !strings.Contains(bashView, "⏸ build project") {
+		t.Fatalf("paused bash drawer row missing ⏸ icon: %q", bashView)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -216,6 +217,7 @@ func renderInlineBashLines(
 	item transcript.Item,
 	runner string,
 	bashStatus *BashWidgetStatus,
+	sessionPause agent.PauseState,
 	live *BashModalData,
 	canTerminate bool,
 	state *InlineBashState,
@@ -234,7 +236,7 @@ func renderInlineBashLines(
 	wrapWidth = max(1, wrapWidth)
 	ascii := lipgloss.ColorProfile() == termenv.Ascii
 
-	title := truncateSingleLine(renderCompactBashItem(item, runner, bashStatus, false), wrapWidth)
+	title := truncateSingleLine(renderCompactBashItem(item, runner, bashStatus, sessionPause, false), wrapWidth)
 	lines := []string{title}
 	var hits []MouseHitRegion
 
@@ -420,6 +422,7 @@ type SubagentWidgetInfo struct {
 	SubagentID   string
 	Status       string
 	Background   bool
+	PauseState   agent.PauseState
 	Setup        *transcript.SubagentSetupInfo
 	FinalMessage string
 }
@@ -437,7 +440,7 @@ func subagentInfoCacheFragment(info *SubagentWidgetInfo) string {
 	if info.Background {
 		bg = "1"
 	}
-	return info.SubagentID + "|" + info.Status + "|" + bg + "|" + info.FinalMessage + "|" + subagentSetupCacheKey(info.Setup)
+	return info.SubagentID + "|" + info.Status + "|" + bg + "|" + string(info.PauseState) + "|" + info.FinalMessage + "|" + subagentSetupCacheKey(info.Setup)
 }
 
 const subfieldSubwidgetPrefix = "subfield:"
@@ -766,6 +769,7 @@ func resolveSpawnSubagentInfo(item transcript.Item, subagentInfos map[string]Sub
 func renderExpandedSpawnSubagentLines(
 	item transcript.Item,
 	runner string,
+	sessionPause agent.PauseState,
 	subagentInfos map[string]SubagentWidgetInfo,
 	expandedItems map[string]bool,
 	wrapWidth int,
@@ -830,7 +834,7 @@ func renderExpandedSpawnSubagentLines(
 		})
 	}
 
-	title := truncateSingleLine(toolSummary(item, runner), wrapWidth)
+	title := truncateSingleLine(renderCompactSpawnSubagentItem(item, runner, liveInfo, sessionPause, false), wrapWidth)
 	lines := []string{title}
 
 	// Button bar (row 1): Open Session (or dimmed Starting… before ID arrives).

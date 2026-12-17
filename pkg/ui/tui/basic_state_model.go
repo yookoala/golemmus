@@ -790,9 +790,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.PauseState = msg.status.State
 			m.PauseBlockers = append([]string(nil), msg.status.Blockers...)
+			if m.PauseState == agent.PauseStatePaused {
+				m.freezeTokenRates(m.now())
+			}
 		}
 		m.updateTurnStatus(m.now())
-		return m, nil
+		return m, m.ensureSpinnerTick()
 	case quitConfirmExpiredMsg:
 		if !m.quitConfirmActive(m.now()) {
 			m.clearQuitConfirm()
@@ -1368,7 +1371,7 @@ var mainStatusPeekColors = []lipgloss.Color{
 }
 
 func (m *BasicStateModel) advanceStatusSpinner() {
-	if m.statusActive {
+	if m.statusActive && m.viewedGlobalState().PauseState != agent.PauseStatePaused {
 		m.statusSpinner, _ = m.statusSpinner.Update(m.statusSpinner.Tick())
 	}
 }
@@ -1401,9 +1404,13 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	if state.ModelID == "" {
 		state.ModelID = "-"
 	}
+	m.OutputBox.SetPauseState(state.PauseState)
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
 	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
+	if state.PauseState == agent.PauseStatePaused {
+		m.freezeTokenRates(now)
+	}
 	m.setTokenPeek(state.LatestToken)
 	m.statusActive = state.Receiving || m.GlobalState.isSandboxInitiating() || m.stopConfirmationActive(now) ||
 		state.PauseState == agent.PauseStatePausing || state.PauseState == agent.PauseStatePaused
@@ -2122,14 +2129,17 @@ func (m BasicStateModel) activeStatusBarView(width int) string {
 		status = "Working"
 	}
 	var parts []string
-	spin := flattenSingleLine(m.statusSpinner.View())
+	pauseState := m.viewedGlobalState().PauseState
+	spin := flattenSingleLine(component.RenderPauseAwareSpinner(m.statusSpinner.View(), pauseState))
 	if spin != "" {
 		parts = append(parts, spin+" "+activeStatusTextStyle.Render(status))
 	} else {
 		parts = append(parts, activeStatusTextStyle.Render(status))
 	}
-	if liveTPS, ok := m.RateTracker.LiveTPS(m.now()); ok {
-		parts = append(parts, activeStatusRateStyle.Render(fmt.Sprintf("%.1f tok/s", liveTPS)))
+	if pauseState != agent.PauseStatePaused {
+		if liveTPS, ok := m.RateTracker.LiveTPS(m.now()); ok {
+			parts = append(parts, activeStatusRateStyle.Render(fmt.Sprintf("%.1f tok/s", liveTPS)))
+		}
 	}
 	if peek := flattenSingleLine(m.peekToken); m.TokenPeekVisible && peek != "" {
 		peekStyle := lipgloss.NewStyle().

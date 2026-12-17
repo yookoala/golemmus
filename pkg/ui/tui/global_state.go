@@ -263,6 +263,7 @@ func (g *GlobalState) bashWidgetStatuses() map[string]component.BashWidgetStatus
 			JobID:      job.JobID,
 			State:      job.State,
 			Background: job.Background,
+			PauseState: g.PauseState,
 		}
 		if job.ExitCode != nil {
 			code := *job.ExitCode
@@ -311,10 +312,15 @@ func (g *GlobalState) subagentWidgetInfos() map[string]component.SubagentWidgetI
 		if tab == nil || tab.ID == "" {
 			continue
 		}
+		tabPause := tab.PauseState
+		if tabPause == "" {
+			tabPause = g.PauseState
+		}
 		info := component.SubagentWidgetInfo{
 			SubagentID: tab.ID,
 			Status:     string(tab.Status),
 			Background: tab.Background,
+			PauseState: tabPause,
 		}
 		if tab.Setup != nil {
 			info.Setup = &transcript.SubagentSetupInfo{
@@ -420,6 +426,8 @@ type SubagentTabState struct {
 	ModelID      string
 	Status       agent.SubagentStatus
 	Background   bool
+	PauseState   agent.PauseState
+	PauseBlockers []string
 	Setup        *agent.SubagentSetup
 	Dismissed        bool
 	TranscriptLoaded bool
@@ -428,6 +436,24 @@ type SubagentTabState struct {
 	RateTracker  TokenRateTracker
 	Conversation *component.ConversationModel
 	TurnState
+}
+
+// freezeTokenRates closes any active streaming rate windows on the primary
+// session and all subagents so paused/sleep wall-clock time is never counted
+// into live tok/s or session tok/s avg.
+func (g *GlobalState) freezeTokenRates(at time.Time) {
+	if g == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	g.RateTracker.FinishGeneration(at)
+	for _, tab := range g.Subagents {
+		if tab != nil {
+			tab.RateTracker.FinishGeneration(at)
+		}
+	}
 }
 
 // SelectTab selects the primary tab or an existing subagent tab.

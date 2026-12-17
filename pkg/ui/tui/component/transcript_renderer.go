@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -92,6 +93,7 @@ type transcriptRenderCacheKey struct {
 	stateful            bool
 	text                string
 	runner              string
+	pauseState          agent.PauseState
 	model               string
 	provider            string
 	tool                bool
@@ -145,6 +147,7 @@ type transcriptRenderCacheEntry struct {
 type transcriptRenderOptions struct {
 	runner               string
 	liveStatus           string
+	pauseState           agent.PauseState
 	highlightItemID      string
 	showStreamingSpinner bool
 	groupTools           bool
@@ -657,6 +660,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			bashState = opts.inlineBash[itemID]
 		}
 		key := transcriptRenderCacheKeyFor(item, width, capturedTableIndex, focusedTableIndex, highlighted, expanded, collapsed, runner, streamingSpinner, bashStatus, now)
+		key.pauseState = opts.pauseState
 		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "bash" && expanded {
 			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
 		}
@@ -687,7 +691,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			entry, cached = cache.items[item.ID]
 		}
 		if !cached || entry.key != key {
-			text, visible := renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, subagentInfo, opts.frozen)
+			text, visible := renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, subagentInfo, opts.pauseState, opts.frozen)
 			if visible {
 				edgeColor, hasUnfocusedBar := widgetBarColor(item.Kind, highlighted)
 				dimEdgeColor := widgetBarDimColor(item.Kind, highlighted)
@@ -771,14 +775,14 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 						isExpanded = false
 					} else if item.Tool != nil && item.Tool.Name == "bash" {
 						var bar *actionBarSpec
-						lines, itemHits, bar = renderInlineBashLines(item, runner, bashStatus, liveBash, opts.canTerminateBash, bashState, wrapWidth)
+						lines, itemHits, bar = renderInlineBashLines(item, runner, bashStatus, opts.pauseState, liveBash, opts.canTerminateBash, bashState, wrapWidth)
 						if bar != nil {
 							itemActionBars = append(itemActionBars, *bar)
 						}
 						isExpanded = true
 					} else if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
 						var bar *actionBarSpec
-						lines, itemHits, subfieldSpans, bar = renderExpandedSpawnSubagentLines(item, runner, opts.subagentInfos, expandedItems, wrapWidth)
+						lines, itemHits, subfieldSpans, bar = renderExpandedSpawnSubagentLines(item, runner, opts.pauseState, opts.subagentInfos, expandedItems, wrapWidth)
 						if bar != nil {
 							itemActionBars = append(itemActionBars, *bar)
 						}
@@ -918,6 +922,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 				collapsibleRows: collapsibleRows,
 				useStreamSpin:   entry.useStreamSpin,
 				spinnerText:     entry.spinnerText,
+				pauseState:      opts.pauseState,
 				focusedLocal:    focusedLocal,
 				capturedSpan:    capturedSpan,
 				nestedSpans:     nestedSpans,
@@ -974,7 +979,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 		visibleItemCount++
 		prevExpanded = currExpanded
 	}
-	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, width); statusBlock != "" {
+	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, opts.pauseState, width); statusBlock != "" {
 		if visibleItemCount > 0 || hasHeaderBanner {
 			content.WriteString("\n\n")
 			rowOwners = append(rowOwners, "")
@@ -1025,6 +1030,31 @@ func neutralStatusColor(state transcript.State) string {
 		return statusColorWarning
 	default:
 		return statusColorNeutral
+	}
+}
+
+var (
+	pausingSpinnerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(statusColorWarning))
+	pausedIconStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color(statusColorWarning))
+)
+
+// RenderPauseAwareSpinner renders a normal spinner when active, a yellow
+// spinner when pausing, and a static ⏸ icon when paused.
+func RenderPauseAwareSpinner(runner string, pauseState agent.PauseState) string {
+	switch pauseState {
+	case agent.PauseStatePaused:
+		if lipgloss.ColorProfile() == termenv.Ascii {
+			return "⏸"
+		}
+		return pausedIconStyle.Render("⏸")
+	case agent.PauseStatePausing:
+		spinnerText, _ := normalizedSpinnerText(runner)
+		if lipgloss.ColorProfile() == termenv.Ascii {
+			return spinnerText
+		}
+		return pausingSpinnerStyle.Render(spinnerText)
+	default:
+		return renderSpinnerPrefix(runner)
 	}
 }
 
@@ -1144,6 +1174,7 @@ type blockGutterOptions struct {
 	collapsibleRows map[int]bool
 	useStreamSpin   bool
 	spinnerText     string
+	pauseState      agent.PauseState
 	focusedLocal    int
 	capturedSpan    RowSpan
 	nestedSpans     []nestedGutterSpan
@@ -1230,8 +1261,8 @@ func applyBlockGutter(lines []string, opt blockGutterOptions) string {
 		focusedTintCell = style.Background(lipgloss.Color(focusLineTintBg)).Render("▌")
 	}
 	spinCell := opt.spinnerText
-	if opt.useStreamSpin && !ascii {
-		spinCell = spinnerStyle.Render(opt.spinnerText)
+	if opt.useStreamSpin {
+		spinCell = RenderPauseAwareSpinner(opt.spinnerText, opt.pauseState)
 	}
 	const mutedNestedColor = "#64748B"
 	out := make([]string, len(lines))
@@ -1525,13 +1556,17 @@ func transcriptItemVisible(item transcript.Item) bool {
 	}
 }
 
-func renderLiveStatusBlock(status, runner string, width int) string {
+func renderLiveStatusBlock(status, runner string, pauseState agent.PauseState, width int) string {
 	text := strings.TrimSpace(safeTranscriptText(status))
 	if text == "" || width <= 0 {
 		return ""
 	}
 	statusStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	spinnerText, spinnerWidth := normalizedSpinnerText(runner)
+	if pauseState == agent.PauseStatePaused {
+		spinnerText = "⏸"
+		spinnerWidth = ansi.StringWidth(spinnerText)
+	}
 	hasPrefix := width >= spinnerWidth+2
 	wrapWidth := width
 	if hasPrefix {
@@ -1541,10 +1576,7 @@ func renderLiveStatusBlock(status, runner string, width int) string {
 	if !hasPrefix {
 		return wrapped
 	}
-	prefix := spinnerText
-	if lipgloss.ColorProfile() != termenv.Ascii {
-		prefix = spinnerStyle.Render(spinnerText)
-	}
+	prefix := RenderPauseAwareSpinner(spinnerText, pauseState)
 	indent := strings.Repeat(" ", spinnerWidth+1)
 	lines := strings.Split(wrapped, "\n")
 	for index := range lines {
@@ -1795,10 +1827,10 @@ func renderTranscriptItem(item transcript.Item, expanded, collapsed bool, runner
 }
 
 func renderTranscriptItemWithBash(item transcript.Item, expanded, collapsed bool, runner string, bashStatus *BashWidgetStatus) (string, bool) {
-	return renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, nil, false)
+	return renderTranscriptItemWithContext(item, expanded, collapsed, runner, bashStatus, nil, "", false)
 }
 
-func renderTranscriptItemWithContext(item transcript.Item, expanded, collapsed bool, runner string, bashStatus *BashWidgetStatus, subagentInfo *SubagentWidgetInfo, frozen bool) (string, bool) {
+func renderTranscriptItemWithContext(item transcript.Item, expanded, collapsed bool, runner string, bashStatus *BashWidgetStatus, subagentInfo *SubagentWidgetInfo, sessionPause agent.PauseState, frozen bool) (string, bool) {
 	switch item.Kind {
 	case transcript.KindUserMessage:
 		text := safeTranscriptText(item.Text)
@@ -1817,10 +1849,10 @@ func renderTranscriptItemWithContext(item transcript.Item, expanded, collapsed b
 			return "", false
 		}
 		if item.Tool.Name == "bash" {
-			return renderCompactBashItem(item, runner, bashStatus, frozen), true
+			return renderCompactBashItem(item, runner, bashStatus, sessionPause, frozen), true
 		}
 		if item.Tool.Name == "spawn_subagent" {
-			summary := renderCompactSpawnSubagentItem(item, runner, subagentInfo, frozen)
+			summary := renderCompactSpawnSubagentItem(item, runner, subagentInfo, sessionPause, frozen)
 			if expanded {
 				lines := []string{summary, "Arguments:", safeTranscriptText(item.Tool.Arguments)}
 				if item.Tool.Result != "" {
@@ -1930,7 +1962,7 @@ func renderSubagentSetupItem(info *transcript.SubagentSetupInfo, collapsed bool)
 	return strings.Join(lines, "\n")
 }
 
-func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus, frozen bool) string {
+func renderCompactBashItem(item transcript.Item, runner string, bashStatus *BashWidgetStatus, sessionPause agent.PauseState, frozen bool) string {
 	intent := safeTranscriptText(item.Tool.Intent)
 	if strings.TrimSpace(intent) == "" {
 		intent = "Run bash command"
@@ -1945,7 +1977,11 @@ func renderCompactBashItem(item transcript.Item, runner string, bashStatus *Bash
 			if frozen && bashStatus.Background {
 				return renderBackgroundStartedIcon() + " " + intent + badge
 			}
-			return renderSpinnerPrefix(runner) + " " + intent + badge
+			effPause := bashStatus.PauseState
+			if effPause == "" {
+				effPause = sessionPause
+			}
+			return RenderPauseAwareSpinner(runner, effPause) + " " + intent + badge
 		case "succeeded":
 			return renderStatusCircle(statusColorSuccess) + " " + intent
 		case "terminated":
@@ -1968,7 +2004,7 @@ func renderCompactBashItem(item transcript.Item, runner string, bashStatus *Bash
 	return toolSummary(item, runner)
 }
 
-func renderCompactSpawnSubagentItem(item transcript.Item, runner string, info *SubagentWidgetInfo, frozen bool) string {
+func renderCompactSpawnSubagentItem(item transcript.Item, runner string, info *SubagentWidgetInfo, sessionPause agent.PauseState, frozen bool) string {
 	intent := safeTranscriptText(item.Tool.Intent)
 	if strings.TrimSpace(intent) == "" {
 		intent = "Use tool spawn_subagent"
@@ -1983,7 +2019,11 @@ func renderCompactSpawnSubagentItem(item transcript.Item, runner string, info *S
 			if frozen && info.Background {
 				return renderBackgroundStartedIcon() + " " + intent + badge
 			}
-			return renderSpinnerPrefix(runner) + " " + intent + badge
+			effPause := info.PauseState
+			if effPause == "" {
+				effPause = sessionPause
+			}
+			return RenderPauseAwareSpinner(runner, effPause) + " " + intent + badge
 		case "succeeded":
 			return renderStatusCircle(statusColorSuccess) + " " + intent
 		case "canceled":
