@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,9 +35,12 @@ type Agent struct {
 	tools                   *tool.Registry
 	events                  EventPublisher
 	gate                    *operationGate
+	pause                   *pauseController
 	commands                *commandRouter
 	runner                  *turnRunner
 	chRequests              chan *Request
+	wakeupMu                sync.Mutex
+	pendingWakeups          []*Request
 	subagents               *SubagentManager
 	bashJobs                *BashJobManager
 	subagentDepth           int
@@ -198,6 +202,7 @@ type Event struct {
 	ParentActorID   uuid.UUID
 	Subagent        *SubagentEvent
 	Bash            *BashEvent
+	PauseStatus     *PauseStatus
 
 	Content    string
 	Type       EventType
@@ -330,6 +335,8 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	}
 	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth, a.subagentWatchdogOptions)
 	a.bashJobs = newBashJobManager(a)
+	a.pause = newPauseController(a.evalPauseBlockers, a.handlePauseChange)
+	a.runner.SetPauseController(a.pause)
 	a.commands.SetEvents(a.events)
 	a.runner.SetEvents(&subagentWaitPublisher{parent: a.events, manager: a.subagents})
 	registerGolemmusTools(a.tools, a)
@@ -590,6 +597,7 @@ func (a *Agent) Run() {
 			}
 			a.runner.RunTurn(req)
 			a.gate.FinishOperation()
+			a.pause.Refresh()
 		}
 	}
 }
@@ -615,6 +623,7 @@ func (a *Agent) runSubagent() {
 			}
 			outcome := a.runner.RunTurnWithOutcome(request)
 			a.gate.FinishOperation()
+			a.pause.Refresh()
 			if a.subagents.HasActiveChildren() {
 				if a.subagentParent != nil {
 					a.subagentParent.setWaiting(a.subagentRecord)
@@ -687,12 +696,113 @@ func (a *Agent) Send(req *Request) error {
 	if req.Kind == RequestKindCommand {
 		return a.commands.Send(req)
 	}
+	if (req.Kind == RequestKindSubagentEvent || req.Kind == RequestKindBashEvent) && a.IsPausedOrPausing() {
+		a.wakeupMu.Lock()
+		if a.IsPausedOrPausing() {
+			a.pendingWakeups = append(a.pendingWakeups, req)
+			a.wakeupMu.Unlock()
+			return nil
+		}
+		a.wakeupMu.Unlock()
+	}
 	select {
 	case <-a.gate.Done():
 		return fmt.Errorf("agent is done")
 	case a.chRequests <- req:
 		return nil
 	}
+}
+
+// Pause requests opportunistic pause for this agent and recursively for all
+// active child subagents. It never blocks on operationGate.
+func (a *Agent) Pause() PauseStatus {
+	if a == nil || a.pause == nil {
+		return PauseStatus{State: PauseStateActive}
+	}
+	a.pause.RequestPause()
+	if a.subagents != nil {
+		a.subagents.PauseAll()
+	}
+	return a.pause.Refresh()
+}
+
+// Unpause resumes this agent and all paused child subagents, then drains any
+// buffered background wakeups (subagent/bash completions) asynchronously.
+func (a *Agent) Unpause() PauseStatus {
+	if a == nil || a.pause == nil {
+		return PauseStatus{State: PauseStateActive}
+	}
+	if a.subagents != nil {
+		a.subagents.UnpauseAll()
+	}
+	a.pause.Unpause()
+	status := a.pause.Refresh()
+	a.drainBufferedWakeups()
+	return status
+}
+
+// PauseStatus returns the current opportunistic pause status and blockers.
+func (a *Agent) PauseStatus() PauseStatus {
+	if a == nil || a.pause == nil {
+		return PauseStatus{State: PauseStateActive}
+	}
+	return a.pause.Status()
+}
+
+// IsPausedOrPausing reports whether pause is currently requested (pausing or paused).
+func (a *Agent) IsPausedOrPausing() bool {
+	if a == nil || a.pause == nil {
+		return false
+	}
+	return a.pause.IsRequested()
+}
+
+func (a *Agent) evalPauseBlockers() (busy bool, childBlockers []string, bgWarnings []string) {
+	if a.gate != nil {
+		busy = a.gate.IsBusy()
+	}
+	if a.subagents != nil {
+		childBlockers = a.subagents.pauseBlockers()
+	}
+	if a.bashJobs != nil {
+		if n := a.bashJobs.RunningBackgroundCount(); n == 1 {
+			bgWarnings = []string{"1 background bash job"}
+		} else if n > 1 {
+			bgWarnings = []string{fmt.Sprintf("%d background bash jobs", n)}
+		}
+	}
+	return busy, childBlockers, bgWarnings
+}
+
+func (a *Agent) handlePauseChange(status PauseStatus) {
+	if a.events != nil {
+		copied := status.Clone()
+		a.events.EmitStandalone(&Event{
+			Kind:        EventKindPause,
+			PauseStatus: &copied,
+		})
+	}
+	if a.subagentParent != nil {
+		a.subagentParent.notifyParentPauseChanged()
+	}
+}
+
+func (a *Agent) drainBufferedWakeups() {
+	a.wakeupMu.Lock()
+	if len(a.pendingWakeups) == 0 {
+		a.wakeupMu.Unlock()
+		return
+	}
+	queued := a.pendingWakeups
+	a.pendingWakeups = nil
+	a.wakeupMu.Unlock()
+	go func() {
+		for _, req := range queued {
+			if err := a.Send(req); err != nil {
+				return
+			}
+		}
+	}()
 }
 
 // EnqueueSystemNotice records a system notice for conversation history,

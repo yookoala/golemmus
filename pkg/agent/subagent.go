@@ -855,6 +855,9 @@ func (m *SubagentManager) watchSubagent(record *subagentRecord) {
 		if !active {
 			return
 		}
+		if record.agent != nil && record.agent.IsPausedOrPausing() {
+			continue
+		}
 		record.activityMu.Lock()
 		phase := record.phase
 		record.activityMu.Unlock()
@@ -1106,6 +1109,82 @@ func (m *SubagentManager) complete(record *subagentRecord, outcome TurnOutcome) 
 	if record.done != nil {
 		close(record.done)
 	}
+	m.notifyParentPauseChanged()
+}
+
+// PauseAll recursively requests opportunistic pause on all active child subagents.
+func (m *SubagentManager) PauseAll() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	var active []*Agent
+	for _, record := range m.records {
+		if record != nil && record.agent != nil &&
+			(record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent) {
+			active = append(active, record.agent)
+		}
+	}
+	m.mu.RUnlock()
+	for _, child := range active {
+		child.Pause()
+	}
+}
+
+// UnpauseAll recursively resumes all active child subagents.
+func (m *SubagentManager) UnpauseAll() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	var active []*Agent
+	for _, record := range m.records {
+		if record != nil && record.agent != nil &&
+			(record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent) {
+			active = append(active, record.agent)
+		}
+	}
+	m.mu.RUnlock()
+	for _, child := range active {
+		child.Unpause()
+	}
+}
+
+// pauseBlockers returns human-readable blockers for any active child subagent
+// that has not yet settled into PauseStatePaused.
+func (m *SubagentManager) pauseBlockers() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	var active []*Agent
+	for _, record := range m.records {
+		if record != nil && record.agent != nil &&
+			(record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent) {
+			active = append(active, record.agent)
+		}
+	}
+	m.mu.RUnlock()
+	unpaused := 0
+	for _, child := range active {
+		if child.PauseStatus().State != PauseStatePaused {
+			unpaused++
+		}
+	}
+	if unpaused == 0 {
+		return nil
+	}
+	if unpaused == 1 {
+		return []string{"1 active subagent"}
+	}
+	return []string{fmt.Sprintf("%d active subagents", unpaused)}
+}
+
+func (m *SubagentManager) notifyParentPauseChanged() {
+	if m == nil || m.parent == nil || m.parent.pause == nil {
+		return
+	}
+	m.parent.pause.Refresh()
 }
 
 func formatSubagentPermissions(ruleSets ...[]tool.PermissionRule) []string {

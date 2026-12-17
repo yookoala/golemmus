@@ -454,6 +454,10 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 			return "", fmt.Errorf("bash command canceled: %w", context.Canceled)
 
 		case <-checkTimerCh:
+			if m.agent != nil && m.agent.IsPausedOrPausing() {
+				checkTimerCh = nil
+				continue
+			}
 			idle := time.Since(job.lastOutput())
 			if idle < nextDelay {
 				remaining := nextDelay - idle
@@ -747,6 +751,29 @@ func (m *BashJobManager) HasActiveBashJobs() bool {
 		}
 	}
 	return false
+}
+
+// RunningBackgroundCount returns the number of detached background bash jobs
+// currently running.
+func (m *BashJobManager) RunningBackgroundCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	count := 0
+	for _, job := range m.jobs {
+		if job == nil {
+			continue
+		}
+		job.mu.Lock()
+		runningBG := job.background && job.state == string(executor.BashJobStateRunning)
+		job.mu.Unlock()
+		if runningBG {
+			count++
+		}
+	}
+	return count
 }
 
 // BackgroundForeground detaches any active foreground bash job so it continues

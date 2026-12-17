@@ -24,6 +24,7 @@ type turnRunner struct {
 	tools              *tool.Registry
 	events             EventPublisher
 	gate               *operationGate
+	pause              *pauseController
 	monitor            TurnMonitor
 	compactor          session.ConversationCompactor
 	tokenEstimator     func([]llms.MessageContent, []llms.Tool) int
@@ -83,6 +84,21 @@ func (r *turnRunner) SetMaxToolGenerations(max int) {
 }
 
 func (r *turnRunner) SetEvents(events EventPublisher) { r.events = events }
+
+func (r *turnRunner) SetPauseController(pause *pauseController) { r.pause = pause }
+
+func (r *turnRunner) setPauseActivity(activity string) {
+	if r.pause != nil {
+		r.pause.SetActivity(activity)
+	}
+}
+
+func (r *turnRunner) waitIfPaused(ctx context.Context) error {
+	if r.pause == nil {
+		return nil
+	}
+	return r.pause.WaitIfPaused(ctx)
+}
 
 func (r *turnRunner) EnqueueSystemNotice(notice string) {
 	if strings.TrimSpace(notice) == "" {
@@ -189,15 +205,25 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 	toolGenerations := 0
 	consecutiveSignatures := make(map[string]int)
 	pendingToolResults := 0
+	defer r.setPauseActivity("")
 	for {
 		var fullResponse string
 		reqCtx, finishRequest := r.gate.WithCancelContext(r.spec.Context())
+		// CP1 (Pre-Generation): park before auto-compaction and route resolution
+		// so resuming after sleep refreshes provider auth/tokens.
+		if err := r.waitIfPaused(reqCtx); err != nil {
+			finishRequest()
+			r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn canceled]", Phase: TurnPhaseCanceled, Detail: "context canceled", End: true})
+			return failedTurn("context canceled", "canceled", TurnPhaseCanceled)
+		}
 		ctx := tool.WithSecurityContext(reqCtx, r.spec.SecurityContext())
 		r.events.SetContext(turnID, "")
 		history, lastUserIndex, version := r.sess.Snapshot()
 		toolsForContext := r.tools.InfoForContext(ctx)
 		if triggerTokens > 0 && version != lastCompactedVersion && hasCompactableWork(history, lastUserIndex) && r.tokenEstimator(history, toolsForContext) >= triggerTokens {
+			r.setPauseActivity("compacting context")
 			err := r.runCompaction(ctx, false)
+			r.setPauseActivity("")
 			if err != nil {
 				if ctx.Err() != nil {
 					finishRequest()
@@ -226,9 +252,11 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 
 		providerConfig := *providerCfg
 		unlockRoute()
+		r.setPauseActivity("resolving route")
 		providerType, _ := provider.Index.Get(providerConfig.Type)
 		apiKey, baseURL, headers, resolveErr := provider.ResolveInferenceRoute(providerType, &providerConfig)
 		if resolveErr != nil {
+			r.setPauseActivity("")
 			logger.Error("Provider inference resolution failed", "model", activeModel, "error", resolveErr)
 			finishRequest()
 			detail := resolveErr.Error()
@@ -236,6 +264,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			return failedTurn(detail, "generation_failed", TurnPhaseFailed)
 		}
 		llm := provider.NewCustomOpenAILLM(apiKey, baseURL, activeModel, headers)
+		r.setPauseActivity("streaming response")
 		r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseConnecting})
 		activity := newInferenceActivity()
 		providerUnavailable := &atomic.Bool{}
@@ -353,6 +382,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		cancelGen(nil)
 		close(monitorStop)
 		<-monitorExited
+		r.setPauseActivity("")
 
 		if err != nil {
 			streamStalled := streamStallCause != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, streamStallCause))
@@ -437,6 +467,17 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		}
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateSucceeded})
 		if len(choice.ToolCalls) > 0 {
+			// CP2 (Post-Stream / Pre-Tool-Batch): park BEFORE appending
+			// assistant(tool_calls) to sess so history never holds dangling
+			// tool calls while paused or if canceled while paused.
+			if err := r.waitIfPaused(reqCtx); err != nil {
+				if choice.Content != "" {
+					r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, choice.Content))
+				}
+				finishRequest()
+				r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn canceled]", Phase: TurnPhaseCanceled, Detail: "context canceled", End: true})
+				return failedTurn("context canceled", "canceled", TurnPhaseCanceled)
+			}
 			r.beginToolBatch()
 		}
 		assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
@@ -462,6 +503,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		backgroundedBash := 0
 		for _, call := range choice.ToolCalls {
 			toolName := call.FunctionCall.Name
+			r.setPauseActivity("running tool: " + toolName)
 			intent := fmt.Sprintf("Use tool %q", toolName)
 			if registeredTool, ok := r.tools.Get(toolName); ok {
 				intent = registeredTool.Describe(ctx, call.FunctionCall.Arguments)
@@ -532,6 +574,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
 			})
 		}
+		r.setPauseActivity("")
 		r.finishToolBatchAndFlush()
 		if ctx.Err() != nil {
 			detail := ctx.Err().Error()
