@@ -120,6 +120,14 @@ type GlobalState struct {
 	// RateTracker tracks active streaming token generation speed (tok/s) for the conversation.
 	RateTracker TokenRateTracker
 
+	// Queue state is the authoritative view of the session's instruction queue
+	// (decision 012), refreshed by every hub queue_update notification. The
+	// queue strip under the input box and the "queue: N (paused)" busy-state
+	// status line render from it; a client without a hub surface keeps it
+	// empty (no strip, no status).
+	QueuePaused bool
+	QueueItems  []wire.QueueItemView
+
 	// Conversation stores transcript data and event-assembly state across views.
 	Conversation *component.ConversationModel
 

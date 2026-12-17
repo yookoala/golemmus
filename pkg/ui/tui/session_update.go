@@ -205,6 +205,15 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		} else if state.SessionID == "" || g.currentSessionID() == "" || state.SessionID == g.currentSessionID() {
 			g.SessionState = state.State
 		}
+	case hubQueueUpdateMsg:
+		// The hub broadcasts the full ordered queue plus the pause flag on
+		// every mutation (queue_add/edit/remove/reorder/set_paused), so the
+		// authoritative state lands here without a list call per open. The
+		// view layer refreshes the strip, the busy-state status line, and any
+		// open /queue overlay.
+		effect.Handled = true
+		g.QueuePaused = msg.update.Paused
+		g.QueueItems = append([]wire.QueueItemView(nil), msg.update.Items...)
 	case initialPromptMsg:
 		effect.Handled = true
 		runtime := g.ensureRuntime()

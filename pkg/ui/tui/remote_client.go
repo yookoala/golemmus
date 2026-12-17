@@ -43,6 +43,8 @@ type RemoteAgentClient struct {
 	attachErr     error
 	statusMu        sync.Mutex
 	statusHandler   func(wire.SessionStatus)
+	queueMu         sync.Mutex
+	queueHandler    func(wire.QueueUpdateParams)
 	initialAttachMu sync.Mutex
 	initialAttach   *AttachedSession
 	pendingResume   atomic.Bool
@@ -92,6 +94,25 @@ func (c *RemoteAgentClient) SetSessionStatusHandler(handler func(wire.SessionSta
 	c.statusMu.Lock()
 	c.statusHandler = handler
 	c.statusMu.Unlock()
+}
+
+// SetQueueUpdateHandler registers the callback for hub queue_update
+// notifications (plan §9): every queue mutation the hub applies is broadcast
+// as the full ordered queue plus the pause flag, so the TUI renders identically
+// for local and remote clients without a list call per open. Only one handler
+// is kept.
+func (c *RemoteAgentClient) SetQueueUpdateHandler(handler func(wire.QueueUpdateParams)) {
+	c.queueMu.Lock()
+	c.queueHandler = handler
+	c.queueMu.Unlock()
+}
+
+// Call performs one arbitrary hub RPC over the stream. It is the generic
+// surface the queue (and future hub-side features) drive from the TUI without
+// the client growing a method per hub call — remote callers satisfy
+// queueAddClient / queueClient structurally through it.
+func (c *RemoteAgentClient) Call(method string, params any, result any) error {
+	return c.call(method, params, result)
 }
 
 func (c *RemoteAgentClient) readFrames() {
@@ -215,6 +236,17 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		c.transcriptResetMu.Unlock()
 		if handler != nil {
 			handler(reset)
+		}
+	case wire.NotifyQueueUpdate:
+		var update wire.QueueUpdateParams
+		if err := json.Unmarshal(params, &update); err != nil {
+			return
+		}
+		c.queueMu.Lock()
+		handler := c.queueHandler
+		c.queueMu.Unlock()
+		if handler != nil {
+			handler(update)
 		}
 	}
 }

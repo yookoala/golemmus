@@ -35,9 +35,18 @@ type RewindPreviewRequestMsg struct {
 
 type RewindCancelMsg struct{}
 
+// RewindQueueEditMsg / RewindQueueSendMsg are plan §9's rewind-mode actions
+// on a queued instruction: the queued row is never a rewind target, but
+// left/right on it opens the /queue editor (Edit) or manually sends the item
+// (Send, wire.MethodQueueSend). The tui-side flow turns them into the queue
+// overlay's edit mode and a queue_send RPC.
+type RewindQueueEditMsg struct{ Entry RewindPickerEntry }
+type RewindQueueSendMsg struct{ Entry RewindPickerEntry }
+
 type rewindRow struct {
 	entry      RewindPickerEntry
 	selectable bool
+	queued     bool
 	isCurrent  bool
 	isHead     bool
 	label      string
@@ -105,20 +114,23 @@ func (m *RewindPickerModel) buildRows() {
 			label:      fmt.Sprintf("%d. %s", promptNum, summarizeRewindPrompt(e.Prompt)),
 		})
 	}
-	// The queued section (plan §7): queued instructions render after the
-	// timeline but are never selectable — sending them is what turns them
-	// into real prompts. Queued rows live before the current marker so the
-	// cursor's downward search never rests on an unselectable row.
+	// The queued section (plan §7/§9): queued instructions render after the
+	// timeline; they are never rewind targets (the queue exists outside the
+	// timeline) but they ARE actionable in place: left/right on a queued row
+	// opens the /queue editor (Edit) or manually sends the item (Send,
+	// wire.MethodQueueSend). They are not rewind-row selectable, so the
+	// up/down cursor search skips them, but the queued block is reachable by
+	// moving up from the head/current marker (see move).
 	if len(m.Queued) > 0 {
 		m.rows = append(m.rows, rewindRow{
 			selectable: false,
-			label:      "── Queued (send to run) ──",
+			label:      "── Queued (← edit · → send) ──",
 		})
 		for _, q := range m.Queued {
 			m.rows = append(m.rows, rewindRow{
-				entry:      q,
-				selectable: false,
-				label:      "  ⧉ " + summarizeRewindPrompt(q.Prompt),
+				entry:  q,
+				queued: true,
+				label:  "  ⧉ " + summarizeRewindPrompt(q.Prompt),
 			})
 		}
 	}
@@ -200,6 +212,10 @@ func (m RewindPickerModel) Update(msg tea.Msg) (RewindPickerModel, tea.Cmd) {
 	case "down", "j":
 		m.move(1)
 		return m, nil
+	case "left", "h":
+		return m.handleQueueAction("edit")
+	case "right", "l":
+		return m.handleQueueAction("send")
 	case " ", "space", "v":
 		if entry, ok := m.HighlightedEntry(); ok && entry.ID != session.RewindHeadTargetID {
 			return m, func() tea.Msg { return RewindPreviewRequestMsg{Entry: entry} }
@@ -215,17 +231,42 @@ func (m RewindPickerModel) Update(msg tea.Msg) (RewindPickerModel, tea.Cmd) {
 	return m, nil
 }
 
+// move walks the cursor across the picker's rows. Queued rows are cursor
+// -restable but never rewind targets: plan §9 makes them left/right
+// navigable (Edit/Send), and the queued block sits between the timeline and
+// the head marker, so down from the last timeline row must be able to reach
+// them. Confirm (enter) and preview (space/v) still skip them — HighlightedEntry
+// refuses an unselectable row, so a queued row can never rewind.
 func (m *RewindPickerModel) move(delta int) {
 	if m.cursor < 0 || len(m.rows) == 0 {
 		return
 	}
 	for next := m.cursor + delta; next >= 0 && next < len(m.rows); next += delta {
-		if m.rows[next].selectable {
+		if m.rows[next].selectable || m.rows[next].queued {
 			m.cursor = next
 			m.ensureCursorVisible()
 			return
 		}
 	}
+}
+
+// handleQueueAction implements plan §9's rewind-mode actions on a queued
+// instruction: left opens the /queue editor (Edit), right manually sends the
+// item (Send). Queued rows are actionable only when the cursor rests on one;
+// the up/down cursor skips them by design, so a queued row is reached by
+// moving up from the timeline (see move).
+func (m RewindPickerModel) handleQueueAction(action string) (RewindPickerModel, tea.Cmd) {
+	if m.cursor < 0 || m.cursor >= len(m.rows) || !m.rows[m.cursor].queued {
+		return m, nil
+	}
+	entry := m.rows[m.cursor].entry
+	switch action {
+	case "edit":
+		return m, func() tea.Msg { return RewindQueueEditMsg{Entry: entry} }
+	case "send":
+		return m, func() tea.Msg { return RewindQueueSendMsg{Entry: entry} }
+	}
+	return m, nil
 }
 
 func (m RewindPickerModel) visibleRows() int {
@@ -270,7 +311,7 @@ func (m RewindPickerModel) View() string {
 		dimStyle.Render("Chronological prompts · rollback conversation before selected prompt"),
 	}
 	if len(m.Queued) > 0 {
-		lines = append(lines, dimStyle.Render("Queued instructions are shown but not rewind targets — send them from the queue"))
+		lines = append(lines, dimStyle.Render("Queued instructions: ← opens the editor · → sends the item — they are never rewind targets"))
 	}
 
 	visible := m.visibleRows()
@@ -312,7 +353,7 @@ func (m RewindPickerModel) View() string {
 		lines = append(lines, strings.Repeat(" ", innerWidth))
 	}
 
-	footer := "Enter confirm · Space/v preview · ↑/↓ move · Esc cancel"
+	footer := "Enter confirm · Space/v preview · ↑/↓ move · ← edit queued · → send queued · Esc cancel"
 	lines = append(lines, dimStyle.Render(ansi.Truncate(footer, innerWidth, "…")))
 
 	box := lipgloss.NewStyle().

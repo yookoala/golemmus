@@ -41,6 +41,8 @@ type BasicStateModel struct {
 	SessionBrowser            component.SessionBrowserModel
 	DirBrowser                component.DirBrowserModel
 	RewindPicker              component.RewindPickerModel
+	QueueOverlay              component.QueueOverlayModel
+	QueueOverlayVisible       bool
 	ContextPanel              component.ContextPanelCompModel
 	StatusText                string
 	APIStatusText             string
@@ -97,6 +99,9 @@ type hubPauseResultMsg struct {
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
 const tuiRenameCommand = agent.CommandName("rename")
 const tuiContextCommand = agent.CommandName("context")
+const tuiQueueCommand = agent.CommandName("queue")
+const tuiQueuePauseCommand = agent.CommandName("queue_pause")
+const tuiQueueUnpauseCommand = agent.CommandName("queue_unpause")
 
 type BasicStateFocus int
 
@@ -111,6 +116,7 @@ const (
 	FocusRewindPicker
 	FocusBackgroundDrawer
 	FocusContextPanel
+	FocusQueueOverlay
 )
 
 type contextUsageClient interface {
@@ -702,6 +708,13 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			p.Send(hubTranscriptResetMsg(reset))
 		})
 	}
+	if queueSetter, ok := client.(interface {
+		SetQueueUpdateHandler(func(wire.QueueUpdateParams))
+	}); ok {
+		queueSetter.SetQueueUpdateHandler(func(update wire.QueueUpdateParams) {
+			p.Send(hubQueueUpdateMsg{update: update})
+		})
+	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	finalModel, err = p.Run()
@@ -774,6 +787,34 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.restoreCtrlPPaletteDraft(false)
 		updated, cmd := m.openSessionBrowser()
 		return updated, cmd
+	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok {
+		trimmed := strings.TrimSpace(submit.Value)
+		switch trimmed {
+		case "/" + string(tuiQueueCommand):
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.openQueueOverlay()
+		case "/" + string(tuiQueuePauseCommand):
+			// The one pause mechanism shared with the /queue toggle
+			// (decision 012 "Commands"): pause suppresses auto-advance only.
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.toggleQueuePause(true)
+		case "/" + string(tuiQueueUnpauseCommand):
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.toggleQueuePause(false)
+		}
 	}
 	if submit, ok := msg.(component.InputSubmitMsg); ok {
 		trimmed := strings.TrimSpace(submit.Value)
@@ -865,6 +906,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleRewindPreviewLoaded(msg)
 	case component.RewindConfirmMsg:
 		return m.handleRewindConfirm(msg)
+	case component.RewindQueueEditMsg:
+		return m.handleRewindQueueEdit(msg)
+	case component.RewindQueueSendMsg:
+		return m.handleRewindQueueSend(msg)
 	case rewindExecutedMsg:
 		return m.handleRewindExecuted(msg)
 	case hubTranscriptResetMsg:
@@ -923,6 +968,34 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.createBrowserSession(msg.Directory)
 	case sessionBrowserCreateResultMsg:
 		return m.completeBrowserCreate(msg)
+	case hubQueueUpdateMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		return m.applyQueueUpdate(msg.update)
+	case queuePausedSetMsg:
+		return m.handleQueuePausedSet(msg)
+	case queueItemSentMsg:
+		return m.handleQueueItemSent(msg)
+	case queueItemEditedMsg:
+		return m.handleQueueItemEdited(msg)
+	case queueItemRemovedMsg:
+		return m.handleQueueItemRemoved(msg)
+	case queueItemReorderedMsg:
+		return m.handleQueueItemReordered(msg)
+	case component.QueueOverlayCloseMsg:
+		return m.closeQueueOverlay()
+	case component.QueueOverlayReorderMsg:
+		return m.reorderQueueItem(msg.ID, m.queueReorderTarget(msg.ID, msg.Delta))
+	case component.QueueOverlayDiscardMsg:
+		return m.discardQueueItem(msg.ID)
+	case component.QueueOverlayPauseToggleMsg:
+		return m.toggleQueuePause(!m.GlobalState.QueuePaused)
+	case component.QueueOverlaySendMsg:
+		return m.sendQueueItem(msg.ID)
+	case component.QueueOverlayEditSubmitMsg:
+		return m.editQueueItem(msg.ID, msg.Text)
 	case component.SessionBrowserRowsMsg, component.SessionBrowserStatusMsg, component.SessionBrowserBusyMsg:
 		return m.routeSessionBrowserMsg(msg)
 	case sessionBrowserAttachResultMsg:
@@ -1331,6 +1404,15 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ContextPanel, cmd = m.ContextPanel.Update(msg)
 			return m, cmd
 		}
+		if m.QueueOverlayVisible {
+			if msg.String() == "ctrl+c" || msg.String() == "ctrl+d" {
+				return m.handleQuitShortcut(msg.String())
+			}
+			var cmd tea.Cmd
+			m.QueueOverlay, cmd = m.QueueOverlay.Update(msg)
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, cmd
+		}
 		if m.ExecutorsPopupVisible {
 			return m, nil
 		}
@@ -1518,6 +1600,21 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		} else {
 			m.StatusText = "Pausing..."
 			m.APIStatusText = "Waiting for safe checkpoint"
+		}
+		return
+	}
+	if state.Receiving && queueStatusText(state) != "" {
+		// Plan §9: while receiving, the busy-state status line carries the
+		// queue summary ("queue: N" / "queue: N (paused)") so a queued
+		// instruction is never mistaken for a lost prompt. It outranks the
+		// phase text — the queue state is the actionable fact during a busy
+		// turn — and never applies while idle (nothing to await). Cancelling
+		// keeps its own text below.
+		m.StatusText = queueStatusText(state)
+		if elapsed := queueStatusElapsed(state, now); elapsed > 0 {
+			m.APIStatusText = "Active · " + elapsed.String()
+		} else {
+			m.APIStatusText = "Active"
 		}
 		return
 	}
@@ -1768,6 +1865,37 @@ func (m BasicStateModel) now() time.Time {
 		return m.nowFunc()
 	}
 	return time.Now()
+}
+
+// queueStatusText is the "queue: N" / "queue: N (paused)" summary the
+// busy-state status line shows while receiving (plan §9). It counts the live
+// queue items — todo, doing, and pending_user — the ones the turn boundary
+// will eventually act on; done and discarded items are history. Empty queue
+// renders no status text at all.
+func queueStatusText(state GlobalState) string {
+	live := 0
+	for _, item := range state.QueueItems {
+		switch item.State {
+		case wire.ItemStateTodo, wire.ItemStateDoing, wire.ItemStatePendingUser:
+			live++
+		}
+	}
+	if live == 0 {
+		return ""
+	}
+	if state.QueuePaused {
+		return fmt.Sprintf("queue: %d (paused)", live)
+	}
+	return fmt.Sprintf("queue: %d", live)
+}
+
+// queueStatusElapsed is the wall time since the last observed activity, used
+// for the queue status line's secondary text; zero when it cannot be derived.
+func queueStatusElapsed(state GlobalState, now time.Time) time.Duration {
+	if state.LastActivity.IsZero() || !now.After(state.LastActivity) {
+		return 0
+	}
+	return now.Sub(state.LastActivity).Round(time.Second)
 }
 
 func (m BasicStateModel) quitBlockerReason() string {
@@ -2117,6 +2245,9 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiPauseCommand, Description: "Opportunistically pause the session at the next safe checkpoint (safe for sleep)"},
 		agent.CommandInfo{Name: tuiUnpauseCommand, Description: "Resume a paused session"},
 		agent.CommandInfo{Name: tuiChdirCommand, Description: "Browse and change the working directory"},
+		agent.CommandInfo{Name: tuiQueueCommand, Description: "List, edit, reorder, discard, and pause the instruction queue"},
+		agent.CommandInfo{Name: tuiQueuePauseCommand, Description: "Pause instruction auto-advance"},
+		agent.CommandInfo{Name: tuiQueueUnpauseCommand, Description: "Resume instruction auto-advance"},
 	)
 	m.InputBox.SetCommands(commands)
 }
@@ -2402,12 +2533,13 @@ func (m BasicStateModel) View() string {
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
+	queueStripHeight := m.queueStripHeight()
 	modelSelectorHeight := m.inlineModelSelectorHeight(height)
 	settingsHeight := m.inlineSettingsPaletteHeight(height)
 	sessionBrowserHeight := m.inlineSessionBrowserHeight(height)
 	dirBrowserHeight := m.inlineDirBrowserHeight(height)
 	contextPanelHeight := m.inlineContextPanelHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -2428,6 +2560,9 @@ func (m BasicStateModel) View() string {
 		parts = append(parts, m.activeStatusBarView(width))
 	}
 	parts = append(parts, m.InputBox.View())
+	if queueStripHeight > 0 {
+		parts = append(parts, m.queueStripView(width))
+	}
 	if m.ModelSelectorVisible && modelSelectorHeight > 0 {
 		parts = append(parts, m.ModelSelector.View())
 	}

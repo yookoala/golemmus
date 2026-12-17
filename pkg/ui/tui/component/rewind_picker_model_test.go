@@ -114,9 +114,13 @@ func TestFastForwardPickerHighlightsCurrentAndTargetsForwardAndHead(t *testing.T
 		t.Fatalf("confirm msg = %#v, want head / fast-forward", confirmMsg)
 	}
 }
-// TestQueuedSectionIsRenderedButNotSelectable: plan §7 — queued instructions
-// render in a separate "queued" section that the cursor can never rest on,
-// Enter can never confirm, and the view labels them as queued.
+// TestQueuedSectionIsRenderedButNotSelectable: plan §7/§9 — queued
+// instructions render in a separate "queued" section. They are never rewind
+// targets: Enter can never confirm one and space/v preview never fires for
+// one. Plan §9 supersedes §7's "cursor can never rest on" wording: the
+// queued rows ARE cursor-restable so the plan §9 Edit/Send actions
+// (left/right) can target them, but they remain unselectable as rewind
+// targets.
 func TestQueuedSectionIsRenderedButNotSelectable(t *testing.T) {
 	entries := []RewindPickerEntry{
 		{ID: "cp-1", Kind: session.CheckpointKindPrompt, Prompt: "first prompt", TurnID: "t1", ItemID: "user:t1"},
@@ -137,30 +141,91 @@ func TestQueuedSectionIsRenderedButNotSelectable(t *testing.T) {
 		t.Fatalf("picker view missing queued item text:\n%s", view)
 	}
 
-	// Down past cp-2 must not land on a queued row; the cursor keeps resting
-	// on selectable rows only (cp-2 from below, cp-1 above).
+	// Down from the initial cursor (cp-2, the last selectable from below)
+	// lands on the first queued row — the §9 Edit/Send target — but the
+	// queued row is not a rewind target: HighlightedEntry refuses it.
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if hl, ok := m.HighlightedEntry(); !ok || hl.ID != "cp-2" {
-		t.Fatalf("after down = %+v (ok=%t), want cp-2 (queued rows unselectable)", hl, ok)
+	if hl, ok := m.HighlightedEntry(); ok {
+		t.Fatalf("a queued row must never highlight as a rewind target: %+v", hl)
 	}
+	if m.rows[m.cursor].entry.ID != "q-0" {
+		t.Fatalf("after down = %+v, want the cursor on queued row q-0", m.rows[m.cursor])
+	}
+	// Enter on a queued row must not confirm anything; the preview likewise.
+	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil {
+		t.Fatalf("enter on a queued row must not fire a rewind command")
+	}
+	// Up walks back to the timeline (cp-2).
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if hl, ok := m.HighlightedEntry(); !ok || hl.ID != "cp-2" {
+		t.Fatalf("after up = %+v (ok=%t), want cp-2", hl, ok)
+	}
+
+	// From a timeline row, down never lands on a queued row above cp-1:
+	// queued rows sit after the timeline, and cp-2 is the last of them.
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
 	if hl, ok := m.HighlightedEntry(); !ok || hl.ID != "cp-1" {
 		t.Fatalf("after up = %+v (ok=%t), want cp-1", hl, ok)
 	}
 
-	// Enter on any reachable row confirms a checkpoint target, never a
-	// queued item id.
+	// Enter confirms a checkpoint target, never a queued item id.
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	confirmMsg, ok := cmd().(RewindConfirmMsg)
 	if !ok || confirmMsg.TargetID == "q-0" || confirmMsg.TargetID == "q-1" {
 		t.Fatalf("confirm msg = %#v (ok=%t), must never confirm a queued item", confirmMsg, ok)
 	}
 
-	// Space preview likewise never fires for a queued row.
+	// Space preview likewise never fires for a queued row: left on a queued
+	// row is the §9 edit action, never a preview.
 	m, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
 	if hl, ok := m.HighlightedEntry(); !ok || hl.ID == "q-0" || hl.ID == "q-1" {
 		t.Fatalf("highlighted after space = %+v (ok=%t), queued rows must stay unselectable", hl, ok)
 	}
+}
+
+// TestQueuedSectionEditSendActions: plan §9 — left on a queued row opens the
+// /queue editor, right manually sends the item; both emit the entry, and
+// neither is reachable from a timeline row.
+func TestQueuedSectionEditSendActions(t *testing.T) {
+	entries := []RewindPickerEntry{
+		{ID: "cp-1", Kind: session.CheckpointKindPrompt, Prompt: "first prompt", TurnID: "t1", ItemID: "user:t1"},
+	}
+	m := NewRewindPickerModel(RewindModeRewind, entries, 1, false)
+	m.SetQueued([]RewindPickerEntry{
+		{ID: "q-0", Kind: wire.RewindEntryKindQueued, Prompt: "queued instruction"},
+	})
+	m.SetSize(80, 24)
+
+	// From cp-1 (the cursor start), down lands on the queued row.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	editMsg, ok := cmd().(RewindQueueEditMsg)
+	if !ok || editMsg.Entry.ID != "q-0" {
+		t.Fatalf("left on a queued row = %#v (ok=%t), want an edit action for q-0", cmd, ok)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	sendMsg, ok := cmd().(RewindQueueSendMsg)
+	if !ok || sendMsg.Entry.ID != "q-0" {
+		t.Fatalf("right on a queued row = %#v (ok=%t), want a send action for q-0", cmd, ok)
+	}
+
+	// Back on a timeline row, left/right are inert (no queued action).
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if cmd := m.keyCmd(t, tea.KeyLeft); cmd != nil {
+		t.Fatalf("left on a timeline row must not fire a queue action: %#v", cmd)
+	}
+	if cmd := m.keyCmd(t, tea.KeyRight); cmd != nil {
+		t.Fatalf("right on a timeline row must not fire a queue action: %#v", cmd)
+	}
+}
+
+func (m RewindPickerModel) keyCmd(t *testing.T, keyType tea.KeyType) tea.Cmd {
+	_, cmd := m.Update(tea.KeyMsg{Type: keyType})
+	if cmd != nil {
+		// Discard the produced command: the test only asserts none is fired.
+		_ = cmd()
+	}
+	return cmd
 }
 
 // TestQueuedSectionFastForwardMode: the queued section renders identically in
