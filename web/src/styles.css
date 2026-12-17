@@ -148,6 +148,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .badge-running { background: rgba(108, 140, 255, 0.2); color: var(--accent-hover); }
 .badge-ok { background: rgba(78, 201, 139, 0.16); color: var(--ok); }
 .badge-error { background: rgba(240, 106, 106, 0.16); color: var(--danger); }
+.badge-wait { background: rgba(245, 158, 11, 0.18); color: #f59e0b; }
+.badge-todo { background: rgba(139, 148, 176, 0.16); color: var(--muted); }
 .tool-chevron { margin-left: auto; color: var(--muted); }
 .tool-card-body { padding: 0.65rem 0.75rem; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 0.5rem; }
 .tool-pre { margin: 0; padding: 0.55rem; background: #0b0d12; border-radius: 6px; overflow-x: auto; font-size: 12px; max-height: 280px; }
@@ -177,6 +179,13 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .composer-left-tools, .composer-right-tools { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
 .checkbox-inline { display: flex; align-items: center; gap: 0.3rem; font-size: 12px; cursor: pointer; }
 .live-status { display: flex; align-items: center; gap: 0.4rem; font-size: 12px; }
+
+/* Queue strip (plan 2026-12-16.001 §9/§10: the TUI renders it under the input box) */
+.queue-strip { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.5rem; padding: 0.3rem 0.6rem; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.queue-strip-summary { font-weight: 500; }
+.queue-strip-actions { display: flex; align-items: center; gap: 0.35rem; }
+.queue-strip-paused { color: #f59e0b; font-weight: 600; }
+.queue-modal-list { display: flex; flex-direction: column; gap: 0.45rem; }
 
 /* Modals */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.6); display: grid; place-items: center; padding: 1rem; z-index: 50; }

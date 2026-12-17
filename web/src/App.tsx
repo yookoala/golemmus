@@ -42,6 +42,9 @@ import { BashJobsModal } from "./components/BashJobsModal";
 import { RewindModal } from "./components/RewindModal";
 import { ExecutorsModal } from "./components/ExecutorsModal";
 import { SessionIOModal } from "./components/SessionIOModal";
+import { QueueStrip } from "./components/QueueStrip";
+import { QueueModal } from "./components/QueueModal";
+import type { QueueItemView } from "./wire/types";
 
 export interface AppProps {
   connectTransport?: (url?: string) => Promise<WireTransport>;
@@ -77,6 +80,10 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const [executorsOpen, setExecutorsOpen] = useState(false);
   const [executorsLoading, setExecutorsLoading] = useState(false);
   const [executorsData, setExecutorsData] = useState<ExecutorsListResult | null>(null);
+
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [queueItems, setQueueItems] = useState<QueueItemView[]>([]);
+  const [queueOpen, setQueueOpen] = useState(false);
 
   const [sessionIOOpen, setSessionIOOpen] = useState(false);
   const [connected, setConnected] = useState(false);
@@ -195,6 +202,16 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       client.resetSeq(res.attach_seq || 0);
       await client.eventsSubscribe(res.attach_seq || 0, res.session_id);
       await refreshSessions(client);
+      // Queue truth for this (possibly fresh) attachment: the queue_update
+      // notifications are already on record, but a client that joined before
+      // the first mutation still needs one authoritative read.
+      try {
+        const update = await client.queueList();
+        setQueuePaused(update.paused);
+        setQueueItems(update.items || []);
+      } catch {
+        // Non-fatal: notifications keep the strip live.
+      }
     },
     [loadTranscriptTail, refreshSessions]
   );
@@ -316,6 +333,16 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           }
         });
 
+        // Queue state is authoritative from the notification: the hub
+        // broadcasts the full ordered queue plus the pause flag on every
+        // mutation (queue_add/edit/remove/reorder/set_paused), so the UI
+        // renders identically after (re)attach without a list call per open.
+        // A queue_list refresh at attach covers clients that missed it.
+        client.onQueueUpdate((update) => {
+          setQueuePaused(update.paused);
+          setQueueItems(update.items || []);
+        });
+
         client.onClose((reason) => {
           setConnected(false);
           setIsRunning(false);
@@ -412,6 +439,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     setConnected(false);
     setActiveSessionId(null);
     setItems([]);
+    setQueuePaused(false);
+    setQueueItems([]);
   };
 
   const handleSelectSession = (s: SessionRuntimeInfo) => {
@@ -455,6 +484,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         setPauseState("active");
         setPauseBlockers([]);
         setItems([]);
+        setQueuePaused(false);
+        setQueueItems([]);
       }
       await refreshSessions(client);
     } catch (err) {
@@ -504,6 +535,35 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           !allDirectories && selectedDirectory ? selectedDirectory : undefined
         );
         await finishAttach(client, res);
+      } catch (err) {
+        setStatusBanner(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+    // Plan §6 parity: a prompt typed while the conversation is busy is
+    // offered to the instruction queue instead of being silently dropped
+    // (the TUI's busy-state offer — the hub's own offer path only triggers
+    // for turn-id-less prompts, and this client tracks turns itself). The
+    // queue_add RPC requires the controller (hub role gate), so viewers
+    // keep the direct-send behaviour. The queue_update notification
+    // confirms the offer via the strip; this local notice is the immediate
+    // user-visible confirmation in the transcript, exactly like the TUI.
+    if (isRunning && activeRole === "controller") {
+      try {
+        await client.queueAdd(text);
+        setItems((prev) => [
+          ...prev,
+          {
+            id: `queue-notice-${Date.now()}`,
+            turn_id: `queue-${Date.now()}`,
+            kind: "notice",
+            state: "succeeded",
+            text: "busy: instruction queued; it will be sent when the current turn ends",
+            started_at: new Date().toISOString(),
+            finished_at: new Date().toISOString(),
+          },
+        ]);
+        return;
       } catch (err) {
         setStatusBanner(err instanceof Error ? err.message : String(err));
         return;
@@ -687,6 +747,20 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       setStatusBanner(err instanceof Error ? err.message : String(err));
     } finally {
       setExecutorsLoading(false);
+    }
+  };
+
+  // Phase 5 parity: queue pause is the single mechanism the strip toggle,
+  // the /queue modal toggle, and the (future) /queue_pause /queue_unpause
+  // commands share — every mutation comes back as an authoritative
+  // queue_update notification, so only errors surface here.
+  const handleToggleQueuePause = async () => {
+    const client = clientRef.current;
+    if (!client || !activeSessionId) return;
+    try {
+      await client.queueSetPaused(!queuePaused);
+    } catch (err) {
+      setStatusBanner(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -900,6 +974,15 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           sessionDir={activeSession?.directory}
         />
 
+        <QueueStrip
+          paused={queuePaused}
+          items={queueItems}
+          hasActiveSession={Boolean(activeSessionId)}
+          isViewer={activeRole === "viewer"}
+          onOpenQueue={() => setQueueOpen(true)}
+          onTogglePause={() => void handleToggleQueuePause()}
+        />
+
         <Composer
           role={activeRole}
           isRunning={isRunning}
@@ -1040,6 +1123,60 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           onExport={handleExportSessions}
           onImport={handleImportSessions}
           onClose={() => setSessionIOOpen(false)}
+        />
+      )}
+
+      {queueOpen && (
+        <QueueModal
+          items={queueItems}
+          paused={queuePaused}
+          isController={activeRole === "controller"}
+          onEdit={async (id, text) => {
+            const c = clientRef.current;
+            if (!c) return;
+            try {
+              await c.queueEdit(id, text);
+            } catch (err) {
+              setStatusBanner(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onRemove={async (id) => {
+            const c = clientRef.current;
+            if (!c) return;
+            try {
+              await c.queueRemove(id);
+            } catch (err) {
+              setStatusBanner(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onReorder={async (id, to) => {
+            const c = clientRef.current;
+            if (!c) return;
+            try {
+              await c.queueReorder(id, to);
+            } catch (err) {
+              setStatusBanner(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onSetPaused={async (next) => {
+            const c = clientRef.current;
+            if (!c) return;
+            try {
+              await c.queueSetPaused(next);
+            } catch (err) {
+              setStatusBanner(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onSend={async (id) => {
+            const c = clientRef.current;
+            if (!c) return;
+            try {
+              await c.queueSend(id);
+            } catch (err) {
+              setStatusBanner(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onClose={() => setQueueOpen(false)}
         />
       )}
     </div>
