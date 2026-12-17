@@ -531,17 +531,19 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 				return nil, "session is paused — run /unpause to resume"
 			}
 			turnID := params.Request.TurnID
-			if turnID == "" {
-				turnID = uuid.NewString()
-				params.Request.TurnID = turnID
-			}
-			// Plan §6 (decision 012): while the main conversation is busy the
-			// prompt is offered to the instruction queue instead of being
-			// dropped — nothing is recorded now, and crucially no rewind
-			// checkpoint is captured: a queued item must never appear as a
-			// timeline entry. The kind test mirrors isHumanPrompt above (empty
-			// kind is the TUI's canonical human prompt); commands never reach
-			// here.
+			// Plan §6 (decision 012): a human prompt that carries no turn id
+			// is the busy-state offer path — while the main conversation is
+			// busy it is offered to the instruction queue instead of being
+			// dropped; the offer path mints the turn id. A prompt that
+			// carries a turn id is a direct submission (a reply or a typed
+			// prompt from a client that tracks turns itself) and must reach
+			// the agent: diverting it to the queue would strand it in a
+			// default-paused queue forever, so a busy hub would silently
+			// swallow it. Nothing is recorded for an offered prompt now, and
+			// crucially no rewind checkpoint is captured: a queued item must
+			// never appear as a timeline entry. The kind test mirrors
+			// isHumanPrompt above (empty kind is the TUI's canonical human
+			// prompt); commands never reach here.
 			//
 			// A busy-state offer runs BEFORE the reply reset (rule 3) and
 			// before the grace-window bookkeeping: the offer is a new
@@ -550,7 +552,7 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 			// message that reaches the agent. Flipping a pending_user item to
 			// doing on an offer would claim an item whose prompt never got
 			// sent, and the busy turn's boundary would then branch out on it.
-			if isHumanPrompt && runtime.OfferPromptToQueue(params.Request.Content) {
+			if turnID == "" && runtime.OfferPromptToQueue(params.Request.Content) {
 				// The offer is not user input at the busy turn's boundary:
 				// clear any grace window a previous submission opened so the
 				// queued item auto-advances there instead of being skipped as
@@ -559,6 +561,10 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 					runtime.hook.clearUserInput()
 				}
 				return map[string]bool{"accepted": true, "queued": true}, ""
+			}
+			if turnID == "" {
+				turnID = uuid.NewString()
+				params.Request.TurnID = turnID
 			}
 			// Human prompt going to the agent: this submission IS a user
 			// message, so it keys the hook's rules — grace window plus the
