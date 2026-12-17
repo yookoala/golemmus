@@ -491,9 +491,10 @@ func (t *hubTransport) abort() {
 }
 
 // resumeSessionOverHub runs the hub-side resume pick: sessions_newest_available
-// then the sessions_attach + restore_commit handshake on the chosen row. A
-// missing or fully ineligible row returns false so the caller can fall back
-// to a fresh session without an error.
+// followed by the shared AttachHubSession handshake (sessions_attach, then
+// restore_commit or transcript_tail, then events_subscribe). A missing or
+// ineligible row returns false so the caller can fall back to a fresh session
+// without an error.
 func resumeSessionOverHub(l *slog.Logger, client *tui.RemoteAgentClient, directory string) bool {
 	summary, available, err := client.NewestAvailableSession(directory)
 	if err != nil {
@@ -503,18 +504,15 @@ func resumeSessionOverHub(l *slog.Logger, client *tui.RemoteAgentClient, directo
 	if !available {
 		return false
 	}
-	attach, err := client.AttachSession(summary.ID)
+	attached, err := tui.AttachHubSession(client, summary.ID, false)
 	if err != nil {
 		l.Warn("hub conversation session attach failed", "error", err, "session", summary.ID)
 		return false
 	}
-	if attach.AttachID != "" {
-		committed, err := client.RestoreCommit(attach.AttachID)
-		if err != nil {
-			l.Warn("hub conversation session restore commit failed", "error", err, "session", summary.ID)
-			return false
-		}
-		client.SetRestoredBaseline(committed)
+	if attached.Attach.Session == nil {
+		summaryCopy := summary
+		attached.Attach.Session = &summaryCopy
 	}
+	client.SetInitialAttach(attached)
 	return true
 }

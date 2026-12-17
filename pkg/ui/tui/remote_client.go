@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
-	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -42,10 +41,10 @@ type RemoteAgentClient struct {
 	gapRetries    int
 	attachOnce    sync.Once
 	attachErr     error
-	statusMu      sync.Mutex
-	statusHandler func(wire.SessionStatus)
-	baselineMu    sync.Mutex
-	baseline      *wire.PrepareRestoreResult
+	statusMu        sync.Mutex
+	statusHandler   func(wire.SessionStatus)
+	initialAttachMu sync.Mutex
+	initialAttach   *AttachedSession
 	// attachParams carries the TUI-side agent configuration (the hub-path
 	// --system-prompt/--agent flags) forwarded with every sessions_attach;
 	// the hub applies it only when it constructs the session's runtime.
@@ -913,30 +912,33 @@ func (c *RemoteAgentClient) RestoreReject(attachID string, reason string) error 
 	return c.call(wire.MethodRestoreReject, wire.RestoreRejectParams{AttachID: attachID, Reason: reason}, nil)
 }
 
-// SetRestoredBaseline remembers a committed restore baseline window and title
-// so RunWithHub can start the conversation view from the restored tail.
-func (c *RemoteAgentClient) SetRestoredBaseline(committed wire.PrepareRestoreResult) {
-	c.baselineMu.Lock()
-	copyResult := committed
-	c.baseline = &copyResult
-	c.baselineMu.Unlock()
-	if committed.Session.ID != "" {
-		c.setSessionID(committed.Session.ID)
+// SetInitialAttach remembers the full result of attaching to a hub session
+// before RunWithHub starts (e.g. `golemmus tui --resume`), so the TUI hydrates
+// identically to a /sessions attach.
+func (c *RemoteAgentClient) SetInitialAttach(attached AttachedSession) {
+	c.initialAttachMu.Lock()
+	copyAttached := attached
+	c.initialAttach = &copyAttached
+	c.initialAttachMu.Unlock()
+	if attached.Attach.SessionID != "" {
+		c.setSessionID(attached.Attach.SessionID)
+	} else if attached.Attach.Session != nil && attached.Attach.Session.ID != "" {
+		c.setSessionID(attached.Attach.Session.ID)
 	}
-	if committed.Session.Directory != "" {
-		c.setSessionDirectory(committed.Session.Directory)
+	if attached.Attach.Session != nil && attached.Attach.Session.Directory != "" {
+		c.setSessionDirectory(attached.Attach.Session.Directory)
 	}
 }
 
-// RestoredBaseline reports the baseline transcript window (rebuilt into a
-// standalone snapshot) and session title stored via SetRestoredBaseline.
-func (c *RemoteAgentClient) RestoredBaseline() (transcript.Snapshot, string, bool) {
-	c.baselineMu.Lock()
-	defer c.baselineMu.Unlock()
-	if c.baseline == nil {
-		return transcript.Snapshot{}, "", false
+// InitialAttach reports the full attached-session payload stored via
+// SetInitialAttach, if any.
+func (c *RemoteAgentClient) InitialAttach() (AttachedSession, bool) {
+	c.initialAttachMu.Lock()
+	defer c.initialAttachMu.Unlock()
+	if c.initialAttach == nil {
+		return AttachedSession{}, false
 	}
-	return wire.SnapshotFromWindow(c.baseline.Window), c.baseline.Session.Title, true
+	return *c.initialAttach, true
 }
 
 // TranscriptTail fetches one page of the hub conversation transcript. limit

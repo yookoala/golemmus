@@ -525,12 +525,31 @@ func TestRemoteClientSessionIDTrackedAcrossLifecycle(t *testing.T) {
 		t.Fatalf("SessionID after RestoreCommit = %q, want sess-restored", got)
 	}
 
-	// SetRestoredBaseline updates SessionID.
-	client.SetRestoredBaseline(wire.PrepareRestoreResult{
-		Session: wire.SessionSummary{ID: "sess-baseline", Directory: "/work/c"},
-	})
+	// SetInitialAttach stores the attached payload and updates SessionID / SessionDirectory.
+	if _, ok := client.InitialAttach(); ok {
+		t.Fatal("InitialAttach before SetInitialAttach = ok, want false")
+	}
+	wantAttach := AttachedSession{
+		Attach: wire.SessionsAttachResult{
+			SessionID: "sess-baseline",
+			Role:      "controller",
+			Session:   &wire.SessionSummary{ID: "sess-baseline", Directory: "/work/c", Title: "Resumed"},
+		},
+		HasMore: true,
+	}
+	client.SetInitialAttach(wantAttach)
 	if got := client.SessionID(); got != "sess-baseline" {
-		t.Fatalf("SessionID after SetRestoredBaseline = %q, want sess-baseline", got)
+		t.Fatalf("SessionID after SetInitialAttach = %q, want sess-baseline", got)
+	}
+	if got := client.SessionDirectory(); got != "/work/c" {
+		t.Fatalf("SessionDirectory after SetInitialAttach = %q, want /work/c", got)
+	}
+	gotAttach, ok := client.InitialAttach()
+	if !ok {
+		t.Fatal("InitialAttach after SetInitialAttach = !ok, want true")
+	}
+	if gotAttach.Attach.SessionID != "sess-baseline" || !gotAttach.HasMore || gotAttach.Attach.Role != "controller" {
+		t.Fatalf("InitialAttach = %+v, want %+v", gotAttach, wantAttach)
 	}
 }
 

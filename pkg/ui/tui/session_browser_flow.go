@@ -194,58 +194,79 @@ func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, view
 	return *m, func() tea.Msg { return runHubAttach(client, row, viewer) }
 }
 
-// runHubAttach performs the RPC sequence of one hub attach (controller claim
-// or viewer join): sessions_attach / sessions_view, then the windowed restore
-// handshake for a cold row or the transcript tail for a live join, and the
-// subscription re-point. The returned message carries the baseline window the
-// view swap rebuilds from.
-func runHubAttach(client HubClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
+// AttachedSession carries the full result of attaching to a hub session
+// (cold restore or live join) so both /sessions and `golemmus tui --resume`
+// hydrate the TUI identically.
+type AttachedSession struct {
+	Attach  wire.SessionsAttachResult
+	Window  wire.Window
+	HasMore bool
+}
+
+// AttachHubSession performs the RPC sequence of one hub attach (controller
+// claim or viewer join): sessions_attach / sessions_view, then the windowed
+// restore handshake for a cold row or the transcript tail for a live join, and
+// finally WatchSession so the event stream starts at AttachSeq.
+func AttachHubSession(client HubClient, sessionID string, viewer bool) (AttachedSession, error) {
 	var attach wire.SessionsAttachResult
 	var err error
 	if viewer {
-		attach, err = client.ViewSession(row.ID)
+		attach, err = client.ViewSession(sessionID)
 	} else {
-		attach, err = client.AttachSession(row.ID)
+		attach, err = client.AttachSession(sessionID)
 	}
-	msg := sessionBrowserAttachResultMsg{Row: row, Viewer: viewer, Attach: attach}
 	if err != nil {
-		msg.Err = err
-		msg.ErrIsBusy = strings.Contains(err.Error(), "session_busy")
-		return msg
+		return AttachedSession{}, err
 	}
 	if attach.SessionID == "" {
-		attach.SessionID = row.ID
-		msg.Attach = attach
+		attach.SessionID = sessionID
 	}
+	result := AttachedSession{Attach: attach}
 	if attach.AttachID != "" {
 		// Closed row: complete the windowed restore handshake the attach
 		// opened and rebuild from its committed baseline.
 		committed, commitErr := client.CommitHubRestore(attach.AttachID)
 		if commitErr != nil {
-			msg.Err = commitErr
-			return msg
+			return AttachedSession{}, commitErr
 		}
-		msg.Window = committed.Window
-		msg.HasMore = committed.TotalItems > len(committed.Window.Items)
+		result.Window = committed.Window
+		result.HasMore = committed.TotalItems > len(committed.Window.Items)
 		if attach.Session == nil {
 			summary := committed.Session
 			attach.Session = &summary
-			msg.Attach = attach
+			result.Attach = attach
 		}
 	} else {
 		// Live join: the baseline is the transcript tail of the running
 		// session, and the event stream is re-pointed at it.
 		tail, tailErr := client.TranscriptWindow(attach.SessionID, tuiTailLimit, "")
 		if tailErr != nil {
-			msg.Err = tailErr
-			return msg
+			return AttachedSession{}, tailErr
 		}
-		msg.Window = tail.Window
-		msg.HasMore = tail.HasMore
+		result.Window = tail.Window
+		result.HasMore = tail.HasMore
 	}
-	if watchErr := client.WatchSession(attach); watchErr != nil {
-		msg.Err = watchErr
-		return msg
+	if watchErr := client.WatchSession(result.Attach); watchErr != nil {
+		return AttachedSession{}, watchErr
+	}
+	return result, nil
+}
+
+// runHubAttach performs the RPC sequence of one hub attach (controller claim
+// or viewer join) via AttachHubSession and maps the outcome into a browser
+// attach result message.
+func runHubAttach(client HubClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
+	attached, err := AttachHubSession(client, row.ID, viewer)
+	msg := sessionBrowserAttachResultMsg{
+		Row:     row,
+		Viewer:  viewer,
+		Attach:  attached.Attach,
+		Window:  attached.Window,
+		HasMore: attached.HasMore,
+	}
+	if err != nil {
+		msg.Err = err
+		msg.ErrIsBusy = strings.Contains(err.Error(), "session_busy")
 	}
 	return msg
 }
@@ -343,32 +364,25 @@ func (m *BasicStateModel) completeBrowserCreate(msg sessionBrowserCreateResultMs
 	return m.completeBrowserAttach(attachMsg)
 }
 
-// completeBrowserAttach applies a successful attach as a view swap: the
-// conversation is rebuilt from the baseline window, the paging state starts
-// from it, and a refused busy attach reopens the browser with the viewer
-// offer up.
-func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMsg) (BasicStateModel, tea.Cmd) {
-	if msg.Err != nil {
-		m.SessionBrowserVisible = true
-		m.Focus = FocusSessionBrowser
-		if msg.ErrIsBusy {
-			m.SessionBrowser, _ = m.SessionBrowser.Update(component.SessionBrowserBusyMsg{SessionID: msg.Row.ID})
-		} else {
-			m.SessionBrowser.Status = fmt.Sprintf("attach failed: %v", msg.Err)
-		}
-		m.resize(m.ViewWidth, m.ViewHeight)
-		return *m, nil
-	}
+// applyAttachedSession hydrates m from an attached hub session (both /sessions
+// view swaps and `golemmus tui --resume` initial startup) and returns the
+// post-attach commands (subagent tab seed, bash jobs seed, and any running
+// spinner/activity ticks).
+func (m *BasicStateModel) applyAttachedSession(
+	attach wire.SessionsAttachResult,
+	window wire.Window,
+	hasMore bool,
+	fallbackRow component.SessionBrowserRow,
+) ([]tea.Cmd, error) {
 	m.resetBackgroundNotices()
 	m.RateTracker.Reset()
 	m.TurnState = TurnState{}
 	m.LatestToken = ""
 	m.StopConfirmationUntil = time.Time{}
 	m.SessionError = ""
-	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(msg.Window))
+	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(window))
 	if err != nil {
-		m.SessionError = "Conversation session switch failed"
-		return *m, nil
+		return nil, err
 	}
 	m.Conversation = conversation
 	m.Subagents = nil
@@ -386,54 +400,94 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	m.BashJobs = nil
 	m.BashJobByCallID = nil
 	m.OutputBox.SetBashStates(nil)
-	title := msg.Row.Title
-	if msg.Attach.Session != nil && msg.Attach.Session.Title != "" {
-		title = msg.Attach.Session.Title
+	title := fallbackRow.Title
+	if attach.Session != nil && attach.Session.Title != "" {
+		title = attach.Session.Title
 	}
 	if title != "" {
 		m.SessionTitle = title
 	}
-	if msg.Attach.Session != nil && msg.Attach.Session.Directory != "" {
-		m.SessionDirectory = msg.Attach.Session.Directory
-	} else if msg.Row.Directory != "" {
-		m.SessionDirectory = msg.Row.Directory
+	if attach.Session != nil && attach.Session.Directory != "" {
+		m.SessionDirectory = attach.Session.Directory
+	} else if fallbackRow.Directory != "" {
+		m.SessionDirectory = fallbackRow.Directory
 	}
-	m.SessionID = msg.Attach.SessionID
-	m.SessionRole = msg.Attach.Role
-	m.PauseState = agent.PauseState(msg.Attach.PauseState)
-	m.PauseBlockers = append([]string(nil), msg.Attach.PauseBlockers...)
+	m.SessionID = attach.SessionID
+	m.SessionRole = attach.Role
+	m.PauseState = agent.PauseState(attach.PauseState)
+	m.PauseBlockers = append([]string(nil), attach.PauseBlockers...)
 	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(nil)
-	var extraCmds []tea.Cmd
-	if msg.Row.State == wire.SessionStateRunning {
+	var postCmds []tea.Cmd
+	isRunning := fallbackRow.State == wire.SessionStateRunning
+	if !isRunning && attach.SessionID != "" {
+		if stateProvider, ok := m.Agent.(interface {
+			SessionState(sessionID string) (wire.SessionStateParams, bool)
+		}); ok {
+			if st, ok := stateProvider.SessionState(attach.SessionID); ok && st.State == wire.SessionStateRunning {
+				isRunning = true
+			}
+		}
+	}
+	if isRunning {
 		m.SessionState = wire.SessionStateRunning
 		m.Receiving = true
 		m.LastActivity = time.Now()
 		if spinCmd := m.ensureSpinnerTick(); spinCmd != nil {
-			extraCmds = append(extraCmds, spinCmd)
+			postCmds = append(postCmds, spinCmd)
 		}
 		if actCmd := m.ensureActivityTick(); actCmd != nil {
-			extraCmds = append(extraCmds, actCmd)
+			postCmds = append(postCmds, actCmd)
 		}
 	} else {
 		m.SessionState = wire.SessionStateAttached
 	}
 	m.tailPaging = &tailPagingState{
-		sessionID: msg.Attach.SessionID,
-		pages:     []wire.Window{msg.Window},
-		hasMore:   msg.HasMore,
+		sessionID: attach.SessionID,
+		pages:     []wire.Window{window},
+		hasMore:   hasMore,
 	}
 	m.bindActiveConversation(true)
 	m.syncSessionTitle()
 	m.updateTurnStatus(time.Now())
+	// A session whose children started before this connection joined has no
+	// lifecycle events in the journal the connection replayed; ask the hub for
+	// its subagent and bash-job snapshots so tabs/widgets are ready immediately.
+	if cmd := m.seedSubagentTabs(attach.SessionID); cmd != nil {
+		postCmds = append(postCmds, cmd)
+	}
+	if cmd := m.seedBashJobs(attach.SessionID); cmd != nil {
+		postCmds = append(postCmds, cmd)
+	}
+	return postCmds, nil
+}
+
+// completeBrowserAttach applies a successful attach as a view swap: the
+// conversation is rebuilt from the baseline window, the paging state starts
+// from it, and a refused busy attach reopens the browser with the viewer
+// offer up.
+func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMsg) (BasicStateModel, tea.Cmd) {
+	if msg.Err != nil {
+		m.SessionBrowserVisible = true
+		m.Focus = FocusSessionBrowser
+		if msg.ErrIsBusy {
+			m.SessionBrowser, _ = m.SessionBrowser.Update(component.SessionBrowserBusyMsg{SessionID: msg.Row.ID})
+		} else {
+			m.SessionBrowser.Status = fmt.Sprintf("attach failed: %v", msg.Err)
+		}
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, nil
+	}
+	postCmds, err := m.applyAttachedSession(msg.Attach, msg.Window, msg.HasMore, msg.Row)
+	if err != nil {
+		m.SessionError = "Conversation session switch failed"
+		return *m, nil
+	}
 	m.resize(m.ViewWidth, m.ViewHeight)
 	// The browser stole key routing and blurred the prompt bar; a completed
 	// attach must hand both back or typed turns land nowhere.
 	m.Focus = FocusInputBox
-	// A session whose children started before this connection joined has no
-	// lifecycle events in the journal the connection replayed; ask the hub for
-	// its subagent snapshot so the tabs are there from the first frame.
-	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus(), m.seedSubagentTabs(msg.Attach.SessionID), m.seedBashJobs(msg.Attach.SessionID)}, extraCmds...)
+	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus()}, postCmds...)
 	return *m, tea.Batch(cmds...)
 }
 
@@ -457,12 +511,12 @@ func (m *BasicStateModel) seedBashJobs(sessionID string) tea.Cmd {
 	}
 }
 
-func (m *BasicStateModel) applyBashJobsSeed(msg bashJobsSeedMsg) (BasicStateModel, tea.Cmd) {
-	if paging := m.tailPaging; paging != nil && msg.SessionID != "" && paging.sessionID != msg.SessionID {
-		return *m, nil
+func (g *GlobalState) applyBashJobsSeedState(msg bashJobsSeedMsg) bool {
+	if current := g.currentSessionID(); current != "" && msg.SessionID != "" && current != msg.SessionID {
+		return false
 	}
 	for _, job := range msg.Jobs {
-		m.applyBashEvent(&agent.BashEvent{
+		g.applyBashEvent(&agent.BashEvent{
 			JobID:       job.JobID,
 			CallID:      job.CallID,
 			Command:     job.Command,
@@ -477,6 +531,13 @@ func (m *BasicStateModel) applyBashJobsSeed(msg bashJobsSeedMsg) (BasicStateMode
 			Reset:       true,
 			Chunks:      job.Chunks,
 		})
+	}
+	return true
+}
+
+func (m *BasicStateModel) applyBashJobsSeed(msg bashJobsSeedMsg) (BasicStateModel, tea.Cmd) {
+	if !m.applyBashJobsSeedState(msg) {
+		return *m, nil
 	}
 	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
 	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
@@ -507,19 +568,19 @@ func (m *BasicStateModel) seedSubagentTabs(sessionID string) tea.Cmd {
 	}
 }
 
-// applySubagentSeed seeds subagent tabs from a hub snapshot. Tabs are keyed by
-// subagent id, so a lifecycle event that arrives later for the same child
-// updates the seeded tab instead of adding a second one — the same
-// ensureSubagentTab dedupe the streamed path uses.
-func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateModel, tea.Cmd) {
-	if paging := m.tailPaging; paging != nil && msg.SessionID != "" && paging.sessionID != msg.SessionID {
-		return *m, nil // the attach this seed answered was superseded
+// applySubagentSeedState seeds subagent tabs on GlobalState from a hub
+// snapshot. Tabs are keyed by subagent id, so a lifecycle event that arrives
+// later for the same child updates the seeded tab instead of adding a second
+// one — the same ensureSubagentTab dedupe the streamed path uses.
+func (g *GlobalState) applySubagentSeedState(msg subagentSeedMsg) bool {
+	if current := g.currentSessionID(); current != "" && msg.SessionID != "" && current != msg.SessionID {
+		return false // the attach this seed answered was superseded
 	}
 	for _, summary := range msg.Subagents {
 		if summary.ID == "" {
 			continue
 		}
-		tab, _ := m.ensureSubagentTab(summary.ID)
+		tab, _ := g.ensureSubagentTab(summary.ID)
 		tab.ParentID = summary.ParentID
 		tab.Name = summary.Description
 		if tab.Name == "" {
@@ -529,7 +590,7 @@ func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateMode
 		tab.ModelID = summary.ModelLabel
 		tab.ExecutorID = summary.ExecutorID
 		if tab.ExecutorID == "" {
-			tab.ExecutorID = m.effectiveExecutorID()
+			tab.ExecutorID = g.effectiveExecutorID()
 		}
 		tab.Status = agent.SubagentStatus(summary.State)
 		tab.Background = summary.Background
@@ -544,6 +605,13 @@ func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateMode
 			}
 		}
 		tab.Receiving = tab.Status == agent.SubagentStatusRunning || tab.Status == agent.SubagentStatusWaitingForSubagent
+	}
+	return true
+}
+
+func (m *BasicStateModel) applySubagentSeed(msg subagentSeedMsg) (BasicStateModel, tea.Cmd) {
+	if !m.applySubagentSeedState(msg) {
+		return *m, nil
 	}
 	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
 	m.resize(m.ViewWidth, m.ViewHeight)

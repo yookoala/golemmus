@@ -153,6 +153,21 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, m.terminateBashCmd(msg)
+	case subagentSeedMsg:
+		if m.applySubagentSeedState(msg) && m.rewindPreview == nil {
+			m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
+			m.syncLiveStatus(time.Now())
+			m.resize(m.ViewWidth, m.ViewHeight)
+		}
+		return m, nil
+	case bashJobsSeedMsg:
+		if m.applyBashJobsSeedState(msg) && m.rewindPreview == nil {
+			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
+			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
+			m.syncLiveStatus(time.Now())
+			return m, m.ensureActivityTick()
+		}
+		return m, nil
 	case subagentTranscriptMsg:
 		if m.applySubagentTranscript(msg) && m.ActiveTabID == msg.SubagentID {
 			m.bindActiveConversation()

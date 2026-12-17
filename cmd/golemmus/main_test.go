@@ -2411,3 +2411,234 @@ func TestResumeOverHubCarriesAgentFlags(t *testing.T) {
 	clientSide.Close()
 	<-responderDone
 }
+
+// TestResumeSessionOverHubColdAndLiveAttach verifies that resumeSessionOverHub
+// runs the shared AttachHubSession handshake for both cold restores
+// (AttachID != "" -> restore_commit -> events_subscribe) and live detached
+// sessions (AttachID == "" -> transcript_tail -> events_subscribe), populating
+// client.InitialAttach() with the full window, HasMore, and session metadata.
+func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
+	t.Run("cold_restore", func(t *testing.T) {
+		clientSide, serverSide := net.Pipe()
+		client := tui.NewRemoteAgentClient(clientSide)
+		defer client.Close()
+
+		row := wire.SessionSummary{
+			ID:        "sess-cold",
+			Directory: "/work/cold",
+			Title:     "Cold Session",
+		}
+		coldWindow := wire.Window{
+			Turns: []transcript.Turn{{ID: "t1", State: transcript.StateSucceeded}},
+			Items: []transcript.Item{{ID: "i1", TurnID: "t1", Kind: transcript.KindUserMessage, Text: "cold prompt", State: transcript.StateSucceeded}},
+		}
+
+		var mu sync.Mutex
+		var methods []string
+		var subParams wire.EventsSubscribeParams
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer serverSide.Close()
+			decoder := json.NewDecoder(serverSide)
+			encoder := json.NewEncoder(serverSide)
+			for {
+				var req wire.Request
+				if err := decoder.Decode(&req); err != nil {
+					return
+				}
+				mu.Lock()
+				methods = append(methods, req.Method)
+				mu.Unlock()
+				var result any
+				switch req.Method {
+				case wire.MethodSessionsNewestAvailable:
+					result = wire.NewestAvailableResult{Session: row, Available: true}
+				case wire.MethodSessionsAttach:
+					result = wire.SessionsAttachResult{
+						SessionID: row.ID,
+						Role:      "controller",
+						AttachSeq: 7,
+						AttachID:  "cold-attach-1",
+					}
+				case wire.MethodRestoreCommit:
+					result = wire.PrepareRestoreResult{
+						AttachID:   "cold-attach-1",
+						Session:    row,
+						Window:     coldWindow,
+						TotalItems: 5,
+					}
+				case wire.MethodEventsSubscribe:
+					mu.Lock()
+					_ = json.Unmarshal(req.Params, &subParams)
+					mu.Unlock()
+					result = wire.EventsSubscribeResult{}
+				default:
+					result = map[string]bool{"ok": true}
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					return
+				}
+				if err := encoder.Encode(wire.Response{ID: req.ID, Result: encoded}); err != nil {
+					return
+				}
+			}
+		}()
+
+		if !resumeSessionOverHub(slog.Default(), client, "/work/cold") {
+			t.Fatal("resumeSessionOverHub returned false for cold restore")
+		}
+		attached, ok := client.InitialAttach()
+		if !ok {
+			t.Fatal("client.InitialAttach() = !ok after cold resume")
+		}
+		if attached.Attach.SessionID != "sess-cold" || attached.Attach.Role != "controller" {
+			t.Fatalf("InitialAttach.Attach = %+v, want sess-cold/controller", attached.Attach)
+		}
+		if attached.Attach.Session == nil || attached.Attach.Session.Title != "Cold Session" {
+			t.Fatalf("InitialAttach.Attach.Session = %+v, want Cold Session", attached.Attach.Session)
+		}
+		if len(attached.Window.Items) != 1 || attached.Window.Items[0].Text != "cold prompt" {
+			t.Fatalf("InitialAttach.Window = %+v, want cold prompt item", attached.Window)
+		}
+		if !attached.HasMore {
+			t.Fatal("InitialAttach.HasMore = false, want true (TotalItems=5 > len=1)")
+		}
+
+		mu.Lock()
+		gotMethods := append([]string(nil), methods...)
+		gotSub := subParams
+		mu.Unlock()
+		wantMethods := []string{
+			wire.MethodSessionsNewestAvailable,
+			wire.MethodSessionsAttach,
+			wire.MethodRestoreCommit,
+			wire.MethodEventsSubscribe,
+		}
+		if len(gotMethods) != len(wantMethods) {
+			t.Fatalf("RPC sequence = %v, want %v", gotMethods, wantMethods)
+		}
+		for i := range wantMethods {
+			if gotMethods[i] != wantMethods[i] {
+				t.Fatalf("RPC[%d] = %q, want %q (full=%v)", i, gotMethods[i], wantMethods[i], gotMethods)
+			}
+		}
+		if gotSub.SessionID != "sess-cold" || gotSub.FromSeq != 7 {
+			t.Fatalf("events_subscribe params = %+v, want session=sess-cold from_seq=7", gotSub)
+		}
+		clientSide.Close()
+		<-done
+	})
+
+	t.Run("live_detached", func(t *testing.T) {
+		clientSide, serverSide := net.Pipe()
+		client := tui.NewRemoteAgentClient(clientSide)
+		defer client.Close()
+
+		row := wire.SessionSummary{
+			ID:        "sess-live",
+			Directory: "/work/live",
+			Title:     "Live Detached Session",
+		}
+		liveWindow := wire.Window{
+			Turns: []transcript.Turn{{ID: "t2", State: transcript.StateSucceeded}},
+			Items: []transcript.Item{{ID: "i2", TurnID: "t2", Kind: transcript.KindAssistantText, Text: "live tail item", State: transcript.StateSucceeded}},
+		}
+
+		var mu sync.Mutex
+		var methods []string
+		var subParams wire.EventsSubscribeParams
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer serverSide.Close()
+			decoder := json.NewDecoder(serverSide)
+			encoder := json.NewEncoder(serverSide)
+			for {
+				var req wire.Request
+				if err := decoder.Decode(&req); err != nil {
+					return
+				}
+				mu.Lock()
+				methods = append(methods, req.Method)
+				mu.Unlock()
+				var result any
+				switch req.Method {
+				case wire.MethodSessionsNewestAvailable:
+					result = wire.NewestAvailableResult{Session: row, Available: true}
+				case wire.MethodSessionsAttach:
+					// Live join: AttachID is empty and Session may be nil.
+					result = wire.SessionsAttachResult{
+						SessionID: row.ID,
+						Role:      "controller",
+						AttachSeq: 42,
+					}
+				case wire.MethodTranscriptTail:
+					result = wire.TranscriptTailResult{
+						Window:  liveWindow,
+						HasMore: true,
+					}
+				case wire.MethodEventsSubscribe:
+					mu.Lock()
+					_ = json.Unmarshal(req.Params, &subParams)
+					mu.Unlock()
+					result = wire.EventsSubscribeResult{}
+				default:
+					result = map[string]bool{"ok": true}
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					return
+				}
+				if err := encoder.Encode(wire.Response{ID: req.ID, Result: encoded}); err != nil {
+					return
+				}
+			}
+		}()
+
+		if !resumeSessionOverHub(slog.Default(), client, "/work/live") {
+			t.Fatal("resumeSessionOverHub returned false for live detached session")
+		}
+		attached, ok := client.InitialAttach()
+		if !ok {
+			t.Fatal("client.InitialAttach() = !ok after live resume")
+		}
+		if attached.Attach.SessionID != "sess-live" || attached.Attach.Role != "controller" {
+			t.Fatalf("InitialAttach.Attach = %+v, want sess-live/controller", attached.Attach)
+		}
+		if attached.Attach.Session == nil || attached.Attach.Session.Title != "Live Detached Session" {
+			t.Fatalf("InitialAttach.Attach.Session = %+v, want backfilled summary with Live Detached Session", attached.Attach.Session)
+		}
+		if len(attached.Window.Items) != 1 || attached.Window.Items[0].Text != "live tail item" {
+			t.Fatalf("InitialAttach.Window = %+v, want live tail item", attached.Window)
+		}
+		if !attached.HasMore {
+			t.Fatal("InitialAttach.HasMore = false, want true")
+		}
+
+		mu.Lock()
+		gotMethods := append([]string(nil), methods...)
+		gotSub := subParams
+		mu.Unlock()
+		wantMethods := []string{
+			wire.MethodSessionsNewestAvailable,
+			wire.MethodSessionsAttach,
+			wire.MethodTranscriptTail,
+			wire.MethodEventsSubscribe,
+		}
+		if len(gotMethods) != len(wantMethods) {
+			t.Fatalf("RPC sequence = %v, want %v", gotMethods, wantMethods)
+		}
+		for i := range wantMethods {
+			if gotMethods[i] != wantMethods[i] {
+				t.Fatalf("RPC[%d] = %q, want %q (full=%v)", i, gotMethods[i], wantMethods[i], gotMethods)
+			}
+		}
+		if gotSub.SessionID != "sess-live" || gotSub.FromSeq != 42 {
+			t.Fatalf("events_subscribe params = %+v, want session=sess-live from_seq=42", gotSub)
+		}
+		clientSide.Close()
+		<-done
+	})
+}

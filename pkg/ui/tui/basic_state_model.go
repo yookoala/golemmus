@@ -20,7 +20,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
-	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -71,6 +70,7 @@ type BasicStateModel struct {
 	quitConfirmUntil          time.Time
 	nowFunc                   func() time.Time
 	modelInspectSeq           uint64
+	pendingInitCmds           []tea.Cmd
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -593,14 +593,46 @@ func runBasicStateModel(m BasicStateModel) error {
 	return err
 }
 
+// newHubBasicStateModel builds the initial BasicStateModel for RunWithHub.
+// When client carries an InitialAttach payload (e.g. `golemmus tui --resume`),
+// it hydrates the model through the same applyAttachedSession path used by
+// /sessions and queues the post-attach commands (subagent/bash-job seeding,
+// ticks) on pendingInitCmds for Init() to dispatch.
+func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataClient) (BasicStateModel, error) {
+	m := newBasicStateModelWithConversation(nil, nil, "")
+	m.GlobalState.Data = seam
+	if dirProvider, ok := client.(interface{ SessionDirectory() string }); ok {
+		m.SessionDirectory = dirProvider.SessionDirectory()
+	}
+	if idProvider, ok := client.(interface{ SessionID() string }); ok {
+		m.SessionID = idProvider.SessionID()
+	}
+	m.Agent = client
+	m.InitialMessage = initialMessage
+	if attacher, ok := client.(interface {
+		InitialAttach() (AttachedSession, bool)
+	}); ok {
+		if attached, hasAttach := attacher.InitialAttach(); hasAttach {
+			cmds, err := m.applyAttachedSession(attached.Attach, attached.Window, attached.HasMore, component.SessionBrowserRow{})
+			if err != nil {
+				return BasicStateModel{}, fmt.Errorf("restore hub conversation baseline: %w", err)
+			}
+			m.pendingInitCmds = cmds
+		}
+	}
+	m.setInitialSessionTitle(m.SessionTitle)
+	m.OutputBox.Title = m.SessionTitle
+	return m, nil
+}
+
 // RunWithHub runs the TUI against a hub client. The hub owns session
 // persistence, so the client issues no persistence traffic of its own.
 // DataClient call sites are wired automatically: when the client itself
 // implements DataClient (the RemoteAgentClient case) prompt history and
 // settings traffic goes through it; an explicit data client takes
-// precedence. When the client carries a restored baseline
-// (prepare_restore/restore_commit ran before startup), the conversation view
-// starts from that snapshot.
+// precedence. When the client carries an InitialAttach payload (the --resume
+// handshake ran before startup), the conversation view and session metadata
+// hydrate identically to a /sessions attach.
 func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) error {
 	seam := DataClient(nil)
 	if len(data) > 0 {
@@ -611,32 +643,11 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			seam = candidate
 		}
 	}
-	var conversation *component.ConversationModel
-	initialTitle := ""
-	if restorer, ok := client.(interface {
-		RestoredBaseline() (transcript.Snapshot, string, bool)
-	}); ok {
-		if baseline, title, restored := restorer.RestoredBaseline(); restored {
-			restoredConversation, err := component.RestoreConversationModel(baseline)
-			if err != nil {
-				return fmt.Errorf("restore hub conversation baseline: %w", err)
-			}
-			conversation, initialTitle = restoredConversation, title
-		}
-	}
 	ResetForceQuit()
-	m := newBasicStateModelWithConversation(nil, conversation, "")
-	m.GlobalState.Data = seam
-	if dirProvider, ok := client.(interface{ SessionDirectory() string }); ok {
-		m.SessionDirectory = dirProvider.SessionDirectory()
+	m, err := newHubBasicStateModel(initialMessage, client, seam)
+	if err != nil {
+		return err
 	}
-	if idProvider, ok := client.(interface{ SessionID() string }); ok {
-		m.SessionID = idProvider.SessionID()
-	}
-	m.setInitialSessionTitle(initialTitle)
-	m.OutputBox.Title = m.SessionTitle
-	m.Agent = client
-	m.InitialMessage = initialMessage
 	p := tea.NewProgram(m)
 	if statusSetter, ok := client.(interface {
 		SetSessionStatusHandler(func(wire.SessionStatus))
@@ -661,7 +672,6 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
-	var err error
 	finalModel, err = p.Run()
 	return err
 }
@@ -684,6 +694,7 @@ func closeFinalSessionModel(final tea.Model, fallback *GlobalState) {
 func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
 	cmds = append(cmds, m.GlobalState.InitCommands()...)
+	cmds = append(cmds, m.pendingInitCmds...)
 	return tea.Batch(cmds...)
 }
 
