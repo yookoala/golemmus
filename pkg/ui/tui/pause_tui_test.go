@@ -237,3 +237,30 @@ func TestBackgroundDrawerPauseIcons(t *testing.T) {
 		t.Fatalf("paused bash drawer row missing ⏸ icon: %q", bashView)
 	}
 }
+
+func TestFocusModePauseStatusAndHubSessionStatusUnpauseTick(t *testing.T) {
+	m := NewBasicStateModel()
+	m.Receiving = true
+	m.PauseState = agent.PauseStatePaused
+
+	// Focus Mode shows ⏸ and "Paused" while paused.
+	fs := NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox)
+	pausedSeg := ansi.Strip(fs.statusSegment(40))
+	if !strings.Contains(pausedSeg, "⏸") || !strings.Contains(pausedSeg, "Paused") {
+		t.Fatalf("Focus Mode paused statusSegment = %q, want ⏸ and Paused", pausedSeg)
+	}
+
+	// Focus Mode shows "Pausing" while pausing.
+	fs.PauseState = agent.PauseStatePausing
+	pausingSeg := ansi.Strip(fs.statusSegment(40))
+	if !strings.Contains(pausingSeg, "Pausing") {
+		t.Fatalf("Focus Mode pausing statusSegment = %q, want Pausing", pausingSeg)
+	}
+
+	// hubSessionStatusMsg transitioning paused -> active while Receiving restarts spinner tick.
+	m.ensureRuntime().spinnerTickScheduled = false
+	_, cmd := m.Update(hubSessionStatusMsg{PauseState: string(agent.PauseStateActive)})
+	if cmd == nil {
+		t.Fatal("expected spinner tick cmd when transitioning paused -> active via hubSessionStatusMsg while Receiving")
+	}
+}

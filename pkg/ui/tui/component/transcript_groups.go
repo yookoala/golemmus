@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
@@ -237,10 +238,10 @@ func pluralize(count int, singular, plural string) string {
 }
 
 func toolGroupSummary(group toolGroupBlock, runner string, expanded bool) string {
-	return toolGroupSummaryWithBash(group, runner, expanded, nil)
+	return toolGroupSummaryWithBash(group, runner, expanded, nil, "")
 }
 
-func toolGroupSummaryWithBash(group toolGroupBlock, runner string, expanded bool, bashStates map[string]BashWidgetStatus) string {
+func toolGroupSummaryWithBash(group toolGroupBlock, runner string, expanded bool, bashStates map[string]BashWidgetStatus, pauseState agent.PauseState) string {
 	state := toolGroupStateWithBash(group.Items, bashStates)
 	running := state == transcript.StateRunning
 	failCount := toolGroupFailureCountWithBash(group.Items, bashStates)
@@ -328,7 +329,7 @@ func toolGroupSummaryWithBash(group toolGroupBlock, runner string, expanded bool
 
 	switch state {
 	case transcript.StateRunning:
-		return renderSpinnerPrefix(runner) + " " + text
+		return RenderPauseAwareSpinner(runner, pauseState) + " " + text
 	case transcript.StateSucceeded:
 		return renderStatusCircle(statusColorSuccess) + " " + text
 	case transcript.StateCanceled:
@@ -347,6 +348,8 @@ func toolGroupCacheKey(group toolGroupBlock, width int, expanded bool, expandedI
 	b.WriteString(strconv.Itoa(width))
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatBool(expanded))
+	b.WriteByte('|')
+	b.WriteString(string(opts.pauseState))
 	b.WriteByte('|')
 	if state == transcript.StateRunning {
 		b.WriteString(runner)
@@ -439,7 +442,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, expandedItems map[st
 		gutterWidth = 2
 	}
 	wrapWidth := max(1, width-gutterWidth)
-	summary := toolGroupSummaryWithBash(group, runner, expanded, bashStates)
+	summary := toolGroupSummaryWithBash(group, runner, expanded, bashStates, opts.pauseState)
 	var headerLines []string
 	if !expanded {
 		headerLines = []string{truncateSingleLine(summary, wrapWidth)}

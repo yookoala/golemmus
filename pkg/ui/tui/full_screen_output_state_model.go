@@ -878,6 +878,10 @@ func (m FullScreenOutputStateModel) activityCell() string {
 		return fullScreenStatusErrorStyle.Render("!")
 	case global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed:
 		return fullScreenStatusErrorStyle.Render("✕")
+	case global.PauseState == agent.PauseStatePaused:
+		return fullScreenStatusBarStyle.Foreground(lipgloss.Color("#F59E0B")).Render("⏸")
+	case global.PauseState == agent.PauseStatePausing:
+		return fullScreenStatusBarStyle.Foreground(lipgloss.Color("#F59E0B")).Render(strings.TrimSpace(ansi.Strip(m.OutputBox.SpinnerView())))
 	case fullScreenTurnIsActive(global):
 		if m.TokenPeekVisible {
 			color := lipgloss.Color("#6B7280")
@@ -959,6 +963,12 @@ func compactFullScreenTurnStatus(global GlobalState) string {
 	}
 	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
 		return "Failed"
+	}
+	if global.PauseState == agent.PauseStatePaused {
+		return "Paused"
+	}
+	if global.PauseState == agent.PauseStatePausing {
+		return "Pausing"
 	}
 	if global.isSandboxInitiating() {
 		return "Sandbox"
@@ -1162,6 +1172,12 @@ func fullScreenTurnStatus(global GlobalState) string {
 	}
 	if global.SessionError != "" || global.TurnPhase == agent.TurnPhaseFailed {
 		return "Failed"
+	}
+	if global.PauseState == agent.PauseStatePaused {
+		return "Paused"
+	}
+	if global.PauseState == agent.PauseStatePausing {
+		return "Pausing..."
 	}
 	if global.isSandboxInitiating() {
 		return "Starting sandbox"

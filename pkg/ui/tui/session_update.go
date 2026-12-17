@@ -186,7 +186,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			g.PauseBlockers = append([]string(nil), msg.PauseBlockers...)
 			if g.PauseState == agent.PauseStatePaused {
 				g.freezeTokenRates(time.Now())
-			} else if g.PauseState == agent.PauseStatePausing {
+			} else {
 				effect.Command = g.ensureSpinnerTick()
 			}
 		}
