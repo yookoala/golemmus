@@ -145,12 +145,6 @@ SubtreePauseConsistency ==
   (pauseState = "paused") =>
     \A c \in Subagents : childPhase[c] \in {"idle", "paused"}
 
-(* Out-of-band control ops are never blocked by operationGate (opActive). *)
-ControlOpsNeverBlocked ==
-  /\ (~sleeping /\ pauseState = "active") => CanIssuePause
-  /\ (~sleeping /\ pauseState \in {"pausing", "paused"}) => CanIssueUnpause
-  /\ (~sleeping /\ opActive /\ ~cancelRequested) => CanIssueCancel
-
 (* Waking from LaptopSleep without an outsider stealing the expired lease
    never triggers lostLease. *)
 LeaseSurvivesSameHolderSleep ==
@@ -788,6 +782,13 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* ========================================================================= *)
 (* Temporal / Liveness Properties                                            *)
 (* ========================================================================= *)
+
+(* Out-of-band control ops are never blocked by operationGate (opActive).
+   Checked over the actual action definitions using ENABLED. *)
+ControlOpsNeverBlocked ==
+  []( /\ (~sleeping /\ pauseState = "active") => ENABLED RequestPause
+      /\ (~sleeping /\ pauseState \in {"pausing", "paused"} /\ ~unpauseIssued) => ENABLED IssueUnpause
+      /\ (~sleeping /\ opActive /\ ~cancelRequested) => ENABLED RequestCancel )
 
 PausingEventuallySettles ==
   (pauseState = "pausing") ~> (pauseState = "paused" \/ pauseState = "active")

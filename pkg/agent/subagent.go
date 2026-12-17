@@ -475,6 +475,9 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	m.records[id] = record
 	m.notifyChangedLocked()
 	m.mu.Unlock()
+	if m.parent != nil && m.parent.IsPausedOrPausing() {
+		child.Pause()
+	}
 	m.emitWithSetup(record, SubagentStatusRunning, nil, true)
 
 	go child.Run()
@@ -486,6 +489,10 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	}
 	if params.Background {
 		return spawnedSubagentResponse(id), nil
+	}
+	if m.parent != nil && m.parent.pause != nil {
+		m.parent.pause.EnterWait()
+		defer m.parent.pause.LeaveWait()
 	}
 	select {
 	case <-record.done:
@@ -856,6 +863,9 @@ func (m *SubagentManager) watchSubagent(record *subagentRecord) {
 			return
 		}
 		if record.agent != nil && record.agent.IsPausedOrPausing() {
+			record.activityMu.Lock()
+			record.lastActivityAt = time.Now()
+			record.activityMu.Unlock()
 			continue
 		}
 		record.activityMu.Lock()
@@ -1131,22 +1141,27 @@ func (m *SubagentManager) PauseAll() {
 	}
 }
 
-// UnpauseAll recursively resumes all active child subagents.
+// UnpauseAll recursively resumes all active child subagents and refreshes
+// their activity timestamps so sleep duration does not trigger stall watchdogs.
 func (m *SubagentManager) UnpauseAll() {
 	if m == nil {
 		return
 	}
 	m.mu.RLock()
-	var active []*Agent
+	var active []*subagentRecord
 	for _, record := range m.records {
 		if record != nil && record.agent != nil &&
 			(record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent) {
-			active = append(active, record.agent)
+			active = append(active, record)
 		}
 	}
 	m.mu.RUnlock()
-	for _, child := range active {
-		child.Unpause()
+	now := time.Now()
+	for _, record := range active {
+		record.activityMu.Lock()
+		record.lastActivityAt = now
+		record.activityMu.Unlock()
+		record.agent.Unpause()
 	}
 }
 

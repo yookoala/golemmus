@@ -37,13 +37,13 @@ func (s PauseStatus) Clone() PauseStatus {
 // pauseController coordinates opportunistic pause/unpause independently of
 // operationGate so control-plane requests never block on an active turn.
 type pauseController struct {
-	mu           sync.Mutex
-	requested    bool
-	parked       bool
-	activity     string
-	unpauseCh    chan struct{}
-	eval         func() (busy bool, childBlockers []string, bgWarnings []string)
-	onChange     func(PauseStatus)
+	mu          sync.Mutex
+	requested   bool
+	parkedCount int
+	activity    string
+	unpauseCh   chan struct{}
+	eval        func() (busy bool, childBlockers []string, bgWarnings []string)
+	onChange    func(PauseStatus)
 	emitMu      sync.Mutex
 	lastEmitted PauseStatus
 }
@@ -127,6 +127,38 @@ func (p *pauseController) SetActivity(activity string) {
 	}
 }
 
+// EnterWait marks the caller as parked while waiting on a pausable child
+// (such as a foreground subagent) so the parent can settle into paused once
+// all active children are paused.
+func (p *pauseController) EnterWait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.parkedCount++
+	requested := p.requested
+	p.mu.Unlock()
+	if requested {
+		p.Refresh()
+	}
+}
+
+// LeaveWait clears a wait registered by EnterWait.
+func (p *pauseController) LeaveWait() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.parkedCount > 0 {
+		p.parkedCount--
+	}
+	requested := p.requested
+	p.mu.Unlock()
+	if requested {
+		p.Refresh()
+	}
+}
+
 // WaitIfPaused parks the caller at a safe checkpoint while pause is requested.
 // It returns nil once Unpause() is called, or ctx.Err() if canceled.
 func (p *pauseController) WaitIfPaused(ctx context.Context) error {
@@ -139,7 +171,7 @@ func (p *pauseController) WaitIfPaused(ctx context.Context) error {
 		return nil
 	}
 	ch := p.unpauseCh
-	p.parked = true
+	p.parkedCount++
 	p.activity = ""
 	p.mu.Unlock()
 	p.Refresh()
@@ -152,7 +184,9 @@ func (p *pauseController) WaitIfPaused(ctx context.Context) error {
 	}
 
 	p.mu.Lock()
-	p.parked = false
+	if p.parkedCount > 0 {
+		p.parkedCount--
+	}
 	p.mu.Unlock()
 	p.Refresh()
 	return err
@@ -166,7 +200,7 @@ func (p *pauseController) Status() PauseStatus {
 	}
 	p.mu.Lock()
 	requested := p.requested
-	parked := p.parked
+	parked := p.parkedCount > 0
 	activity := p.activity
 	eval := p.eval
 	p.mu.Unlock()
@@ -206,20 +240,20 @@ func (p *pauseController) Status() PauseStatus {
 }
 
 // Refresh recomputes PauseStatus and invokes onChange if the status changed.
+// Status evaluation and emission are serialized under emitMu so a stale
+// snapshot cannot overwrite or overtake a newer transition.
 func (p *pauseController) Refresh() PauseStatus {
 	if p == nil {
 		return PauseStatus{State: PauseStateActive}
 	}
-	status := p.Status()
 	p.emitMu.Lock()
-	changed := !p.lastEmitted.Equal(status)
-	if changed {
+	defer p.emitMu.Unlock()
+	status := p.Status()
+	if !p.lastEmitted.Equal(status) {
 		p.lastEmitted = status.Clone()
-	}
-	onChange := p.onChange
-	p.emitMu.Unlock()
-	if changed && onChange != nil {
-		onChange(status.Clone())
+		if p.onChange != nil {
+			p.onChange(status.Clone())
+		}
 	}
 	return status
 }

@@ -488,3 +488,193 @@ func TestPausePropagatesRecursivelyToActiveSubagent(t *testing.T) {
 		t.Fatalf("child tool executed %d times after unpause, want 1", mt.executed.Load())
 	}
 }
+
+func TestPauseWithForegroundSubagentSettlesToPausedAndResumes(t *testing.T) {
+	childStreamStarted := make(chan struct{})
+	releaseChildStream := make(chan struct{})
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		n := reqCount.Add(1)
+		switch n {
+		case 1:
+			// Parent spawns a FOREGROUND subagent.
+			writeSSEToolCall(w, flusher, "", "call-fg-spawn-1", "spawn_subagent", `{"prompt":"fg child task","background":false}`)
+		case 2:
+			// Foreground child starts streaming a tool call.
+			close(childStreamStarted)
+			select {
+			case <-releaseChildStream:
+			case <-r.Context().Done():
+				return
+			}
+			writeSSEToolCall(w, flusher, "", "call-fg-child-tool", "mock_tool", `{}`)
+		case 3:
+			// Child finishes after mock_tool.
+			writeSSEText(w, flusher, "child done")
+		default:
+			// Parent finishes after foreground subagent returns.
+			writeSSEText(w, flusher, "parent done")
+		}
+	}))
+	defer server.Close()
+
+	mt := &pauseMockTool{name: "mock_tool"}
+	a := NewAgent(WithAppConfig(pauseTestConfig(server.URL)), WithTools(tool.NewRegistry(mt)))
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	if err := a.Send(&Request{Content: "run foreground child", TurnID: "turn-fg-subagent"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	<-childStreamStarted
+
+	// Parent pauses while blocked inside foreground Spawn() waiting on child.
+	status := a.Pause()
+	if status.State != PauseStatePausing {
+		t.Fatalf("pause state = %q, want pausing (blockers=%v)", status.State, status.Blockers)
+	}
+
+	// Child finishes stream and parks at CP2 -> parent MUST settle to paused (no livelock).
+	close(releaseChildStream)
+	waitForPauseEvent(t, events, PauseStatePaused)
+	if mt.executed.Load() != 0 {
+		t.Fatalf("child tool executed %d times while paused, want 0", mt.executed.Load())
+	}
+
+	// Unpause -> child executes tool & completes, parent completes turn.
+	a.Unpause()
+	waitForPauseEvent(t, events, PauseStateActive)
+	endEv := waitForTurnEndEvent(t, events)
+	if endEv.Phase != TurnPhaseCompleted {
+		t.Fatalf("parent turn phase = %q, want completed", endEv.Phase)
+	}
+	if mt.executed.Load() != 1 {
+		t.Fatalf("child tool executed %d times after unpause, want 1", mt.executed.Load())
+	}
+}
+
+func TestSubagentSpawnedWhileParentPausingInheritsPause(t *testing.T) {
+	var llmCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		llmCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSEText(w, w.(http.Flusher), "child resumed")
+	}))
+	defer server.Close()
+
+	a := NewAgent(WithAppConfig(pauseTestConfig(server.URL)))
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	// Pause parent first, then spawn a child directly (simulating a Spawn racing with Pause).
+	if st := a.Pause(); st.State != PauseStatePaused {
+		t.Fatalf("parent pause state = %q, want paused", st.State)
+	}
+	if _, err := a.subagents.Spawn(context.Background(), SpawnSubagentParams{
+		Prompt:     "spawned while paused",
+		Background: true,
+	}); err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if llmCalls.Load() != 0 {
+		t.Fatalf("child made %d LLM calls while parent paused, want 0", llmCalls.Load())
+	}
+
+	// Unpause lets child proceed and complete, plus drains parent wakeup.
+	a.Unpause()
+	waitForTurnEndEvent(t, events)
+	if llmCalls.Load() < 1 {
+		t.Fatalf("expected child LLM call after unpause, got %d", llmCalls.Load())
+	}
+}
+
+func TestSubagentWatchdogDoesNotFalseTriggerAfterPauseSleep(t *testing.T) {
+	childStreamStarted := make(chan struct{})
+	releaseChildStream := make(chan struct{})
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		n := reqCount.Add(1)
+		switch n {
+		case 1:
+			writeSSEToolCall(w, flusher, "", "call-wd-spawn", "spawn_subagent", `{"prompt":"sleepy child","background":true}`)
+		case 2:
+			close(childStreamStarted)
+			select {
+			case <-releaseChildStream:
+			case <-r.Context().Done():
+				return
+			}
+			writeSSEToolCall(w, flusher, "", "call-wd-tool", "mock_tool", `{}`)
+		default:
+			writeSSEText(w, flusher, "survived sleep")
+		}
+	}))
+	defer server.Close()
+
+	mt := &pauseMockTool{name: "mock_tool"}
+	a := NewAgent(
+		WithAppConfig(pauseTestConfig(server.URL)),
+		WithTools(tool.NewRegistry(mt)),
+		WithSubagentWatchdogOptions(SubagentWatchdogOptions{
+			StallWarningAfter:   50 * time.Millisecond,
+			StallTerminateAfter: 100 * time.Millisecond,
+		}),
+	)
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	if err := a.Send(&Request{Content: "spawn sleepy child", TurnID: "turn-wd"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	<-childStreamStarted
+	waitForTurnEndEvent(t, events)
+
+	a.Pause()
+	close(releaseChildStream)
+	waitForPauseEvent(t, events, PauseStatePaused)
+
+	// Sleep longer than both StallWarningAfter (50ms) and StallTerminateAfter (100ms).
+	time.Sleep(200 * time.Millisecond)
+
+	a.Unpause()
+	waitForPauseEvent(t, events, PauseStateActive)
+	endEv := waitForTurnEndEvent(t, events)
+	if endEv.Phase != TurnPhaseCompleted {
+		t.Fatalf("turn phase after wake = %q, want completed", endEv.Phase)
+	}
+	if mt.executed.Load() != 1 {
+		t.Fatalf("child tool executed %d times after wake, want 1 (watchdog may have falsely killed child)", mt.executed.Load())
+	}
+}

@@ -176,6 +176,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       setActiveSessionId(res.session_id);
       activeSessionRef.current = res.session_id;
       setActiveRole(res.role);
+      setPauseState(res.pause_state ?? "active");
+      setPauseBlockers(res.pause_blockers ?? []);
       setIsRunning(false);
       setPhase("");
       setStatusBanner(null);
@@ -450,6 +452,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       if (activeSessionId === s.id) {
         setActiveSessionId(null);
         setActiveRole("");
+        setPauseState("active");
+        setPauseBlockers([]);
         setItems([]);
       }
       await refreshSessions(client);
@@ -465,6 +469,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     try {
       const res = await client.sessionsTakeover(activeSessionId);
       setActiveRole(res.role);
+      setPauseState(res.pause_state ?? "active");
+      setPauseBlockers(res.pause_blockers ?? []);
       if (res.attach_id) {
         await client.restoreCommit(res.attach_id);
       }
