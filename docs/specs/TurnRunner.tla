@@ -8,7 +8,8 @@
     - Checkpoints CP1 (pre-compaction / pre-route-resolve),
                   CP2 (post-stream / pre-tool-batch),
                   CP3 (inter-turn hub control plane: turnHook & wakeups)
-    - Subagent subtree recursive pause propagation
+    - Context-carried PauseScope / PauseParticipant protocol (subagents and
+      pause-aware tools joining, reporting draining/paused, and leaving)
     - Sleep-safe DB session lease renewal across LaptopSleep / LaptopWake
 
   Model with:
@@ -19,7 +20,7 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
   ToolCalls,     \* Bounded set of tool call IDs, e.g. {t1, t2}
-  Subagents,     \* Bounded set of child subagents, e.g. {c1}
+  Participants,  \* Bounded set of PauseScope participants (subagents / pause-aware tools), e.g. {p1}
   MaxRounds      \* Max LLM generation rounds per turn, e.g. 2
 
 VARIABLES
@@ -33,7 +34,7 @@ VARIABLES
   pendingToolCalls, \* Tool call IDs held at CP2 before appending to history
   remainingTools,   \* Tool call IDs left to execute in current batch
   stallCheckActive, \* Whether toolStallChecker LLM micro-judge is active
-  childPhase,       \* [Subagents -> {"idle", "running", "paused"}]
+  participantState, \* [Participants -> {"inactive", "active", "draining", "paused"}]
   hookPending,      \* Hub turnHook has work (branch-out / auto-advance)
   hookActive,       \* Hub turnHook is currently executing outbound work
   hookDeferred,     \* Hub turnHook deferred while paused
@@ -47,7 +48,7 @@ VARIABLES
 vars == <<
   turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
   sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-  childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+  participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
   sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
 >>
 
@@ -75,7 +76,7 @@ OutboundParentPhases == {
 }
 
 PauseStates == {"active", "pausing", "paused"}
-ChildPhases == {"idle", "running", "paused"}
+ParticipantStates == {"inactive", "active", "draining", "paused"}
 
 (* History entry constructors *)
 UserMsg == [kind |-> "user", ids |-> {}, id |-> ""]
@@ -108,7 +109,7 @@ TypeOK ==
   /\ pendingToolCalls \subseteq ToolCalls
   /\ remainingTools \subseteq ToolCalls
   /\ stallCheckActive \in BOOLEAN
-  /\ childPhase \in [Subagents -> ChildPhases]
+  /\ participantState \in [Participants -> ParticipantStates]
   /\ hookPending \in BOOLEAN
   /\ hookActive \in BOOLEAN
   /\ hookDeferred \in BOOLEAN
@@ -140,10 +141,11 @@ NoOutboundWhilePaused ==
     /\ ~stallCheckActive
     /\ ~hookActive
 
-(* Parent only reports paused once every active child subagent is paused/idle. *)
+(* Root only reports paused once every joined PauseScope participant has
+   either reported paused or left the scope. *)
 SubtreePauseConsistency ==
   (pauseState = "paused") =>
-    \A c \in Subagents : childPhase[c] \in {"idle", "paused"}
+    \A p \in Participants : participantState[p] \in {"inactive", "paused"}
 
 (* Waking from LaptopSleep without an outsider stealing the expired lease
    never triggers lostLease. *)
@@ -165,7 +167,7 @@ Init ==
   /\ pendingToolCalls = {}
   /\ remainingTools = {}
   /\ stallCheckActive = FALSE
-  /\ childPhase = [c \in Subagents |-> "idle"]
+  /\ participantState = [p \in Participants |-> "inactive"]
   /\ hookPending = FALSE
   /\ hookActive = FALSE
   /\ hookDeferred = FALSE
@@ -185,13 +187,13 @@ RequestPause ==
   /\ IF turnPhase \in SafeParentPhases
         /\ ~hookActive
         /\ ~stallCheckActive
-        /\ (\A c \in Subagents : childPhase[c] \in {"idle", "paused"})
+        /\ (\A p \in Participants : participantState[p] \in {"inactive", "paused"})
      THEN pauseState' = "paused"
      ELSE pauseState' = "pausing"
   /\ unpauseIssued' = FALSE
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, round, sessMessages,
-       pendingToolCalls, remainingTools, stallCheckActive, childPhase,
+       pendingToolCalls, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -203,20 +205,20 @@ IssueUnpause ==
   /\ unpauseIssued' = TRUE
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, round, sessMessages,
-       pendingToolCalls, remainingTools, stallCheckActive, childPhase,
+       pendingToolCalls, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
-(* Complete unpause: return to active, resume paused children, re-arm deferred hook *)
+(* Complete unpause: return to active, resume paused participants, re-arm deferred hook *)
 CompleteUnpause ==
   /\ ~sleeping
   /\ unpauseIssued
   /\ pauseState \in {"pausing", "paused"}
   /\ pauseState' = "active"
   /\ unpauseIssued' = FALSE
-  /\ childPhase' = [c \in Subagents |->
-       IF childPhase[c] = "paused" THEN "running" ELSE childPhase[c]]
+  /\ participantState' = [p \in Participants |->
+       IF participantState[p] \in {"draining", "paused"} THEN "active" ELSE participantState[p]]
   /\ hookPending' = (hookPending \/ hookDeferred)
   /\ hookDeferred' = FALSE
   /\ UNCHANGED <<
@@ -230,23 +232,23 @@ RequestCancel ==
   /\ cancelRequested' = TRUE
   /\ UNCHANGED <<
        turnPhase, opActive, pauseState, unpauseIssued, round, sessMessages,
-       pendingToolCalls, remainingTools, stallCheckActive, childPhase,
+       pendingToolCalls, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
-(* Settle pausing -> paused once parent, hook, stall check, and all children are parked *)
+(* Settle pausing -> paused once root, hook, stall check, and all participants are parked *)
 SettlePaused ==
   /\ ~sleeping
   /\ pauseState = "pausing"
   /\ turnPhase \in SafeParentPhases
   /\ ~hookActive
   /\ ~stallCheckActive
-  /\ \A c \in Subagents : childPhase[c] \in {"idle", "paused"}
+  /\ \A p \in Participants : participantState[p] \in {"inactive", "paused"}
   /\ pauseState' = "paused"
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, unpauseIssued, round, sessMessages,
-       pendingToolCalls, remainingTools, stallCheckActive, childPhase,
+       pendingToolCalls, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -270,7 +272,7 @@ StartTurn ==
   /\ pendingToolCalls' = {}
   /\ remainingTools' = {}
   /\ UNCHANGED <<
-       pauseState, unpauseIssued, stallCheckActive, childPhase,
+       pauseState, unpauseIssued, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -292,7 +294,7 @@ DrainBufferedWakeup ==
   /\ pendingToolCalls' = {}
   /\ remainingTools' = {}
   /\ UNCHANGED <<
-       pauseState, unpauseIssued, stallCheckActive, childPhase,
+       pauseState, unpauseIssued, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -307,7 +309,7 @@ CP1Park ==
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -320,7 +322,7 @@ CP1Cancel ==
   /\ cancelRequested' = FALSE
   /\ UNCHANGED <<
        pauseState, unpauseIssued, round, sessMessages, pendingToolCalls,
-       remainingTools, stallCheckActive, childPhase, hookPending, hookActive,
+       remainingTools, stallCheckActive, participantState, hookPending, hookActive,
        hookDeferred, bufferedWakeup, sleeping, leaseOwner, leaseExpired,
        outsiderStole, lostLease
      >>
@@ -334,7 +336,7 @@ CP1Resume ==
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -347,7 +349,7 @@ CP1StartCompacting ==
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -363,7 +365,7 @@ CompactingFinish ==
        /\ UNCHANGED <<opActive, cancelRequested>>
   /\ UNCHANGED <<
        pauseState, unpauseIssued, round, sessMessages, pendingToolCalls,
-       remainingTools, stallCheckActive, childPhase, hookPending, hookActive,
+       remainingTools, stallCheckActive, participantState, hookPending, hookActive,
        hookDeferred, bufferedWakeup, sleeping, leaseOwner, leaseExpired,
        outsiderStole, lostLease
      >>
@@ -377,7 +379,7 @@ CP1StartRouteResolve ==
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -388,7 +390,7 @@ RouteResolveFinish ==
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -403,7 +405,7 @@ StreamFinishText ==
   /\ hookPending' = TRUE
   /\ UNCHANGED <<
        cancelRequested, pauseState, unpauseIssued, round, pendingToolCalls,
-       remainingTools, stallCheckActive, childPhase, hookActive, hookDeferred,
+       remainingTools, stallCheckActive, participantState, hookActive, hookDeferred,
        bufferedWakeup, sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -416,7 +418,7 @@ StreamFinishWithTools ==
   /\ round' = round + 1
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, sessMessages,
-       pendingToolCalls, remainingTools, stallCheckActive, childPhase,
+       pendingToolCalls, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -431,7 +433,7 @@ StreamCancel ==
   /\ sessMessages' = Append(sessMessages, AssistantTextMsg)
   /\ UNCHANGED <<
        pauseState, unpauseIssued, round, pendingToolCalls, remainingTools,
-       stallCheckActive, childPhase, hookPending, hookActive, hookDeferred,
+       stallCheckActive, participantState, hookPending, hookActive, hookDeferred,
        bufferedWakeup, sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -443,7 +445,7 @@ StreamFail ==
   /\ opActive' = FALSE
   /\ UNCHANGED <<
        cancelRequested, pauseState, unpauseIssued, round, sessMessages,
-       pendingToolCalls, remainingTools, stallCheckActive, childPhase,
+       pendingToolCalls, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -459,7 +461,7 @@ ValidateToolsAndPauseAtCP2(ids) ==
   /\ pendingToolCalls' = ids
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
-       sessMessages, remainingTools, stallCheckActive, childPhase,
+       sessMessages, remainingTools, stallCheckActive, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -474,7 +476,7 @@ ValidateToolsAndExecute(ids) ==
   /\ remainingTools' = ids
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
-       pendingToolCalls, stallCheckActive, childPhase, hookPending, hookActive,
+       pendingToolCalls, stallCheckActive, participantState, hookPending, hookActive,
        hookDeferred, bufferedWakeup, sleeping, leaseOwner, leaseExpired,
        outsiderStole, lostLease
      >>
@@ -491,7 +493,7 @@ CP2Resume ==
   /\ pendingToolCalls' = {}
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
-       stallCheckActive, childPhase, hookPending, hookActive, hookDeferred,
+       stallCheckActive, participantState, hookPending, hookActive, hookDeferred,
        bufferedWakeup, sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -507,7 +509,7 @@ CP2Cancel ==
   /\ sessMessages' = Append(sessMessages, AssistantTextMsg)
   /\ UNCHANGED <<
        pauseState, unpauseIssued, round, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -521,7 +523,7 @@ ExecuteOneTool(t) ==
   /\ sessMessages' = Append(sessMessages, ToolResponseMsg(t))
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
-       pendingToolCalls, stallCheckActive, childPhase, hookPending, hookActive,
+       pendingToolCalls, stallCheckActive, participantState, hookPending, hookActive,
        hookDeferred, bufferedWakeup, sleeping, leaseOwner, leaseExpired,
        outsiderStole, lostLease
      >>
@@ -536,7 +538,7 @@ StartStallCheck ==
   /\ stallCheckActive' = TRUE
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
-       sessMessages, pendingToolCalls, remainingTools, childPhase,
+       sessMessages, pendingToolCalls, remainingTools, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -547,7 +549,7 @@ FinishStallCheck ==
   /\ stallCheckActive' = FALSE
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
-       sessMessages, pendingToolCalls, remainingTools, childPhase,
+       sessMessages, pendingToolCalls, remainingTools, participantState,
        hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
@@ -567,7 +569,7 @@ FinishToolBatch ==
        /\ UNCHANGED <<opActive, cancelRequested>>
   /\ UNCHANGED <<
        pauseState, unpauseIssued, round, sessMessages, pendingToolCalls,
-       remainingTools, stallCheckActive, childPhase, hookPending, hookActive,
+       remainingTools, stallCheckActive, participantState, hookPending, hookActive,
        hookDeferred, bufferedWakeup, sleeping, leaseOwner, leaseExpired,
        outsiderStole, lostLease
      >>
@@ -580,20 +582,21 @@ ReturnToIdle ==
   /\ UNCHANGED <<
        opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
 (* ========================================================================= *)
-(* Subagent Subtree Actions                                                  *)
+(* Context-Carried PauseScope / PauseParticipant Actions                     *)
 (* ========================================================================= *)
 
-SpawnChild(c) ==
+(* A subagent or pause-aware tool joins the session PauseScope *)
+ParticipantJoin(p) ==
   /\ ~sleeping
   /\ turnPhase = "executing_tools"
   /\ pauseState = "active"
-  /\ childPhase[c] = "idle"
-  /\ childPhase' = [childPhase EXCEPT ![c] = "running"]
+  /\ participantState[p] = "inactive"
+  /\ participantState' = [participantState EXCEPT ![p] = "active"]
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
@@ -601,11 +604,12 @@ SpawnChild(c) ==
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
-ChildPause(c) ==
+(* Participant observes PauseScope.RequestPause and reports SetDraining *)
+ParticipantDrain(p) ==
   /\ ~sleeping
-  /\ childPhase[c] = "running"
+  /\ participantState[p] = "active"
   /\ pauseState \in {"pausing", "paused"}
-  /\ childPhase' = [childPhase EXCEPT ![c] = "paused"]
+  /\ participantState' = [participantState EXCEPT ![p] = "draining"]
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
@@ -613,10 +617,24 @@ ChildPause(c) ==
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
-ChildComplete(c) ==
+(* Participant reaches a safe checkpoint and reports SetPaused *)
+ParticipantPause(p) ==
   /\ ~sleeping
-  /\ childPhase[c] = "running"
-  /\ childPhase' = [childPhase EXCEPT ![c] = "idle"]
+  /\ participantState[p] \in {"active", "draining"}
+  /\ pauseState \in {"pausing", "paused"}
+  /\ participantState' = [participantState EXCEPT ![p] = "paused"]
+  /\ UNCHANGED <<
+       turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
+       sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
+       hookPending, hookActive, hookDeferred, bufferedWakeup,
+       sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
+     >>
+
+(* Participant completes and calls defer Leave() *)
+ParticipantLeave(p) ==
+  /\ ~sleeping
+  /\ participantState[p] \in {"active", "draining"}
+  /\ participantState' = [participantState EXCEPT ![p] = "inactive"]
   /\ bufferedWakeup' = IF pauseState \in {"pausing", "paused"} THEN TRUE ELSE bufferedWakeup
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
@@ -640,7 +658,7 @@ HookStart ==
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookDeferred, bufferedWakeup,
+       participantState, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -654,7 +672,7 @@ HookDeferWhilePaused ==
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookActive, bufferedWakeup,
+       participantState, hookActive, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -665,7 +683,7 @@ HookFinish ==
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookDeferred, bufferedWakeup,
        sleeping, leaseOwner, leaseExpired, outsiderStole, lostLease
      >>
 
@@ -681,7 +699,7 @@ LaptopSleep ==
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        leaseOwner, outsiderStole, lostLease
      >>
 
@@ -695,7 +713,7 @@ OutsiderStealLease ==
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        sleeping, lostLease
      >>
 
@@ -712,7 +730,7 @@ LaptopWake ==
   /\ UNCHANGED <<
        turnPhase, opActive, cancelRequested, pauseState, unpauseIssued, round,
        sessMessages, pendingToolCalls, remainingTools, stallCheckActive,
-       childPhase, hookPending, hookActive, hookDeferred, bufferedWakeup,
+       participantState, hookPending, hookActive, hookDeferred, bufferedWakeup,
        leaseOwner, outsiderStole
      >>
 
@@ -748,9 +766,10 @@ Next ==
   \/ FinishStallCheck
   \/ FinishToolBatch
   \/ ReturnToIdle
-  \/ \E c \in Subagents : SpawnChild(c)
-  \/ \E c \in Subagents : ChildPause(c)
-  \/ \E c \in Subagents : ChildComplete(c)
+  \/ \E p \in Participants : ParticipantJoin(p)
+  \/ \E p \in Participants : ParticipantDrain(p)
+  \/ \E p \in Participants : ParticipantPause(p)
+  \/ \E p \in Participants : ParticipantLeave(p)
   \/ HookStart
   \/ HookDeferWhilePaused
   \/ HookFinish
@@ -773,7 +792,7 @@ Fairness ==
   /\ WF_vars(\E t \in ToolCalls : ExecuteOneTool(t))
   /\ WF_vars(FinishStallCheck)
   /\ WF_vars(FinishToolBatch)
-  /\ WF_vars(\E c \in Subagents : ChildPause(c))
+  /\ WF_vars(\E p \in Participants : ParticipantPause(p))
   /\ WF_vars(HookFinish)
   /\ WF_vars(LaptopWake)
 

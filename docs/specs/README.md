@@ -21,9 +21,9 @@ incomplete pairs fail so nothing is silently skipped.
 | --- | --- |
 | `turnPhase`, `sessMessages`, `CP1*`, `CP2*`, `Stream*`, `ExecuteOneTool` | `pkg/agent/turn_runner.go` (`turnRunner.RunTurnWithOutcome`) |
 | `opActive`, `cancelRequested`, `RequestCancel` | `pkg/agent/operation_gate.go` (`operationGate`) |
-| `pauseState`, `unpauseIssued`, `RequestPause`, `IssueUnpause`, `CompleteUnpause`, `SettlePaused` | `pkg/agent/pause.go` (`PauseState`, `pauseController`) |
+| `pauseState`, `unpauseIssued`, `RequestPause`, `IssueUnpause`, `CompleteUnpause`, `SettlePaused` | `pkg/agent/pause.go` (`PauseState`, `pauseController`), `pkg/tool/pause.go` (`PauseScope`) |
 | `stallCheckActive`, `StartStallCheck`, `FinishStallCheck` | `pkg/agent/stall.go` (`toolStallChecker`) |
-| `childPhase`, `SpawnChild`, `ChildPause`, `ChildComplete`, `bufferedWakeup`, `DrainBufferedWakeup` | `pkg/agent/subagent.go` (`SubagentManager`), `pkg/agent/agent.go` (wakeup buffer) |
+| `participantState`, `ParticipantJoin`, `ParticipantDrain`, `ParticipantPause`, `ParticipantLeave`, `bufferedWakeup`, `DrainBufferedWakeup` | `pkg/tool/pause.go` (`PauseScope`, `PauseParticipant`, `WithPauseScope`, `PauseScopeFrom`), `pkg/agent/agent.go`, `pkg/agent/subagent.go` |
 | `hookPending`, `hookActive`, `hookDeferred`, `HookStart`, `HookDeferWhilePaused`, `HookFinish` | `pkg/hub/hook.go` (`turnHook`) |
 | `sleeping`, `leaseOwner`, `leaseExpired`, `outsiderStole`, `lostLease`, `LaptopSleep`, `LaptopWake`, `OutsiderStealLease` | `pkg/db/session.go` (`RenewConversationSessionLease`), `pkg/hub/persistence.go` (`coordinator`) |
 
