@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"sync"
+
+	"github.com/yookoala/golemmus/pkg/tool"
 )
 
 // PauseState represents the opportunistic session pause lifecycle.
@@ -34,14 +36,17 @@ func (s PauseStatus) Clone() PauseStatus {
 	return out
 }
 
-// pauseController coordinates opportunistic pause/unpause independently of
-// operationGate so control-plane requests never block on an active turn.
+// pauseController coordinates opportunistic pause/unpause for an Agent on top
+// of a context-carried *tool.PauseScope, independently of operationGate so
+// control-plane requests never block on an active turn.
 type pauseController struct {
+	scope         *tool.PauseScope
+	isParticipant bool
+
 	mu          sync.Mutex
-	requested   bool
 	parkedCount int
 	activity    string
-	unpauseCh   chan struct{}
+
 	eval        func() (busy bool, childBlockers []string, bgWarnings []string)
 	onChange    func(PauseStatus)
 	emitMu      sync.Mutex
@@ -49,68 +54,49 @@ type pauseController struct {
 }
 
 func newPauseController(
+	scope *tool.PauseScope,
+	isParticipant bool,
 	eval func() (busy bool, childBlockers []string, bgWarnings []string),
 	onChange func(PauseStatus),
 ) *pauseController {
 	return &pauseController{
-		eval:        eval,
-		onChange:    onChange,
-		lastEmitted: PauseStatus{State: PauseStateActive},
+		scope:         scope,
+		isParticipant: isParticipant,
+		eval:          eval,
+		onChange:      onChange,
+		lastEmitted:   PauseStatus{State: PauseStateActive},
 	}
 }
 
-// RequestPause marks pause as requested (idempotent). Returns true if pause
-// transitioned from inactive to requested.
+// RequestPause signals pause on the underlying PauseScope (idempotent).
 func (p *pauseController) RequestPause() bool {
-	if p == nil {
+	if p == nil || p.scope == nil {
 		return false
 	}
-	p.mu.Lock()
-	if p.requested {
-		p.mu.Unlock()
-		p.Refresh()
-		return false
-	}
-	p.requested = true
-	p.unpauseCh = make(chan struct{})
-	p.mu.Unlock()
+	changed := p.scope.RequestPause()
 	p.Refresh()
-	return true
+	return changed
 }
 
-// Unpause clears the pause request and wakes all parked checkpoints (idempotent).
-// Returns true if pause transitioned from requested to active.
+// Unpause clears pause on the underlying PauseScope and wakes parked callers.
 func (p *pauseController) Unpause() bool {
-	if p == nil {
+	if p == nil || p.scope == nil {
 		return false
 	}
-	p.mu.Lock()
-	if !p.requested {
-		p.mu.Unlock()
-		return false
-	}
-	p.requested = false
-	ch := p.unpauseCh
-	p.unpauseCh = nil
-	p.mu.Unlock()
-	if ch != nil {
-		close(ch)
-	}
+	changed := p.scope.Unpause()
 	p.Refresh()
-	return true
+	return changed
 }
 
-// IsRequested reports whether the controller is in pausing or paused state.
+// IsRequested reports whether pause is currently requested on the scope.
 func (p *pauseController) IsRequested() bool {
-	if p == nil {
+	if p == nil || p.scope == nil {
 		return false
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.requested
+	return p.scope.IsRequested()
 }
 
-// SetActivity updates the current in-flight parent activity label (e.g.
+// SetActivity updates the current in-flight activity label (e.g.
 // "streaming response", "running tool: bash"). If pause is requested, any
 // status change is published immediately.
 func (p *pauseController) SetActivity(activity string) {
@@ -120,41 +106,8 @@ func (p *pauseController) SetActivity(activity string) {
 	p.mu.Lock()
 	changed := p.activity != activity
 	p.activity = activity
-	requested := p.requested
 	p.mu.Unlock()
-	if changed && requested {
-		p.Refresh()
-	}
-}
-
-// EnterWait marks the caller as parked while waiting on a pausable child
-// (such as a foreground subagent) so the parent can settle into paused once
-// all active children are paused.
-func (p *pauseController) EnterWait() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	p.parkedCount++
-	requested := p.requested
-	p.mu.Unlock()
-	if requested {
-		p.Refresh()
-	}
-}
-
-// LeaveWait clears a wait registered by EnterWait.
-func (p *pauseController) LeaveWait() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	if p.parkedCount > 0 {
-		p.parkedCount--
-	}
-	requested := p.requested
-	p.mu.Unlock()
-	if requested {
+	if changed && p.IsRequested() {
 		p.Refresh()
 	}
 }
@@ -162,26 +115,16 @@ func (p *pauseController) LeaveWait() {
 // WaitIfPaused parks the caller at a safe checkpoint while pause is requested.
 // It returns nil once Unpause() is called, or ctx.Err() if canceled.
 func (p *pauseController) WaitIfPaused(ctx context.Context) error {
-	if p == nil {
+	if p == nil || p.scope == nil || !p.scope.IsRequested() {
 		return nil
 	}
 	p.mu.Lock()
-	if !p.requested {
-		p.mu.Unlock()
-		return nil
-	}
-	ch := p.unpauseCh
 	p.parkedCount++
 	p.activity = ""
 	p.mu.Unlock()
 	p.Refresh()
 
-	var err error
-	select {
-	case <-ch:
-	case <-ctx.Done():
-		err = ctx.Err()
-	}
+	err := p.scope.WaitIfPaused(ctx)
 
 	p.mu.Lock()
 	if p.parkedCount > 0 {
@@ -193,20 +136,19 @@ func (p *pauseController) WaitIfPaused(ctx context.Context) error {
 }
 
 // Status computes the current PauseStatus without holding p.mu while querying
-// external components (operationGate, SubagentManager, BashJobManager).
+// external components (operationGate, PauseScope participants, BashJobManager).
 func (p *pauseController) Status() PauseStatus {
-	if p == nil {
+	if p == nil || p.scope == nil || !p.scope.IsRequested() {
 		return PauseStatus{State: PauseStateActive}
 	}
 	p.mu.Lock()
-	requested := p.requested
 	parked := p.parkedCount > 0
 	activity := p.activity
 	eval := p.eval
 	p.mu.Unlock()
 
-	if !requested {
-		return PauseStatus{State: PauseStateActive}
+	if !p.isParticipant && p.scope.InWait() {
+		parked = true
 	}
 
 	var (

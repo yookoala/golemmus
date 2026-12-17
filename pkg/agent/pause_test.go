@@ -678,3 +678,105 @@ func TestSubagentWatchdogDoesNotFalseTriggerAfterPauseSleep(t *testing.T) {
 		t.Fatalf("child tool executed %d times after wake, want 1 (watchdog may have falsely killed child)", mt.executed.Load())
 	}
 }
+
+func TestCustomPauseAwareToolUsesContextPauseScope(t *testing.T) {
+	toolStarted := make(chan struct{})
+	allowCheckpoint := make(chan struct{})
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		if reqCount.Add(1) == 1 {
+			writeSSEToolCall(w, flusher, "", "call-custom-1", "custom_indexer", `{}`)
+			return
+		}
+		writeSSEText(w, flusher, "indexing complete")
+	}))
+	defer server.Close()
+
+	var resumed atomic.Bool
+	customTool := &pauseMockTool{
+		name: "custom_indexer",
+		onRun: func(ctx context.Context) (any, error) {
+			scope := tool.PauseScopeFrom(ctx)
+			if scope == nil {
+				return nil, fmt.Errorf("missing PauseScope in tool context")
+			}
+			p := scope.Join("custom_indexer")
+			defer p.Leave()
+			leaveWait := scope.EnterWait()
+			defer leaveWait()
+
+			p.SetDraining("flushing shard")
+			close(toolStarted)
+
+			// Wait for pause signal via scope.PauseCh().
+			select {
+			case <-scope.PauseCh():
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			// Simulate finishing current atomic unit before reaching checkpoint.
+			<-allowCheckpoint
+			p.SetPaused()
+			if err := scope.WaitIfPaused(ctx); err != nil {
+				return nil, err
+			}
+			p.SetActive()
+			resumed.Store(true)
+			return map[string]any{"indexed": true}, nil
+		},
+	}
+
+	a := NewAgent(WithAppConfig(pauseTestConfig(server.URL)), WithTools(tool.NewRegistry(customTool)))
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	if err := a.Send(&Request{Content: "index workspace", TurnID: "turn-custom-tool"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	<-toolStarted
+
+	// Pause while custom tool is draining -> agent reports custom tool's granular blocker.
+	status := a.Pause()
+	if status.State != PauseStatePausing {
+		t.Fatalf("pause state = %q, want pausing (blockers=%v)", status.State, status.Blockers)
+	}
+	foundBlocker := false
+	for _, b := range status.Blockers {
+		if strings.Contains(b, "custom_indexer: flushing shard") {
+			foundBlocker = true
+			break
+		}
+	}
+	if !foundBlocker {
+		t.Fatalf("blockers = %v, want entry containing 'custom_indexer: flushing shard'", status.Blockers)
+	}
+
+	// Let custom tool reach its safe checkpoint -> agent transitions to paused.
+	close(allowCheckpoint)
+	waitForPauseEvent(t, events, PauseStatePaused)
+	if resumed.Load() {
+		t.Fatal("custom tool resumed before Unpause()")
+	}
+
+	// Unpause -> custom tool finishes and turn completes.
+	a.Unpause()
+	waitForPauseEvent(t, events, PauseStateActive)
+	endEv := waitForTurnEndEvent(t, events)
+	if endEv.Phase != TurnPhaseCompleted {
+		t.Fatalf("turn phase = %q, want completed", endEv.Phase)
+	}
+	if !resumed.Load() {
+		t.Fatal("expected custom tool to resume and complete after Unpause()")
+	}
+}

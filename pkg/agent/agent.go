@@ -36,6 +36,9 @@ type Agent struct {
 	events                  EventPublisher
 	gate                    *operationGate
 	pause                   *pauseController
+	pauseScope              *tool.PauseScope
+	pauseParticipant        *tool.PauseParticipant
+	pauseUnsub              func()
 	commands                *commandRouter
 	runner                  *turnRunner
 	chRequests              chan *Request
@@ -335,7 +338,26 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	}
 	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth, a.subagentWatchdogOptions)
 	a.bashJobs = newBashJobManager(a)
-	a.pause = newPauseController(a.evalPauseBlockers, a.handlePauseChange)
+	if inheritedScope := tool.PauseScopeFrom(a.spec.Context()); inheritedScope != nil {
+		a.pauseScope = inheritedScope
+		a.pause = newPauseController(a.pauseScope, true, a.evalPauseBlockers, a.handlePauseChange)
+		label := "subagent"
+		if name := strings.TrimSpace(a.spec.AgentState().Name); name != "" && name != "default" {
+			label = "subagent " + name
+		}
+		a.pauseParticipant = a.pauseScope.Join(label)
+		a.pauseUnsub = a.pauseScope.Subscribe(func(bool) {
+			a.pause.Refresh()
+		})
+	} else {
+		a.pauseScope = tool.NewPauseScope(func() {
+			if a.pause != nil {
+				a.pause.Refresh()
+			}
+		})
+		a.spec.SetContext(tool.WithPauseScope(a.spec.Context(), a.pauseScope))
+		a.pause = newPauseController(a.pauseScope, false, a.evalPauseBlockers, a.handlePauseChange)
+	}
 	a.runner.SetPauseController(a.pause)
 	a.commands.SetEvents(a.events)
 	a.runner.SetEvents(&subagentWaitPublisher{parent: a.events, manager: a.subagents})
@@ -603,6 +625,7 @@ func (a *Agent) Run() {
 }
 
 func (a *Agent) runSubagent() {
+	defer a.leavePauseScope()
 	if a.subagentRecord != nil && a.subagentRecord.cancel != nil {
 		defer a.subagentRecord.cancel()
 	}
@@ -713,27 +736,21 @@ func (a *Agent) Send(req *Request) error {
 	}
 }
 
-// Pause requests opportunistic pause for this agent and recursively for all
-// active child subagents. It never blocks on operationGate.
+// Pause requests opportunistic pause across this agent's PauseScope (signaling
+// all pause-aware tools and nested subagents). It never blocks on operationGate.
 func (a *Agent) Pause() PauseStatus {
 	if a == nil || a.pause == nil {
 		return PauseStatus{State: PauseStateActive}
 	}
 	a.pause.RequestPause()
-	if a.subagents != nil {
-		a.subagents.PauseAll()
-	}
 	return a.pause.Refresh()
 }
 
-// Unpause resumes this agent and all paused child subagents, then drains any
-// buffered background wakeups (subagent/bash completions) asynchronously.
+// Unpause resumes this agent's PauseScope (waking all parked tools and
+// subagents), then drains any buffered background wakeups asynchronously.
 func (a *Agent) Unpause() PauseStatus {
 	if a == nil || a.pause == nil {
 		return PauseStatus{State: PauseStateActive}
-	}
-	if a.subagents != nil {
-		a.subagents.UnpauseAll()
 	}
 	a.pause.Unpause()
 	status := a.pause.Refresh()
@@ -757,12 +774,24 @@ func (a *Agent) IsPausedOrPausing() bool {
 	return a.pause.IsRequested()
 }
 
+func (a *Agent) leavePauseScope() {
+	if a == nil {
+		return
+	}
+	if a.pauseUnsub != nil {
+		a.pauseUnsub()
+	}
+	if a.pauseParticipant != nil {
+		a.pauseParticipant.Leave()
+	}
+}
+
 func (a *Agent) evalPauseBlockers() (busy bool, childBlockers []string, bgWarnings []string) {
 	if a.gate != nil {
 		busy = a.gate.IsBusy()
 	}
-	if a.subagents != nil {
-		childBlockers = a.subagents.pauseBlockers()
+	if a.pauseParticipant == nil && a.pauseScope != nil {
+		childBlockers = a.pauseScope.ActiveBlockers()
 	}
 	if a.bashJobs != nil {
 		if n := a.bashJobs.RunningBackgroundCount(); n == 1 {
@@ -782,8 +811,15 @@ func (a *Agent) handlePauseChange(status PauseStatus) {
 			PauseStatus: &copied,
 		})
 	}
-	if a.subagentParent != nil {
-		a.subagentParent.notifyParentPauseChanged()
+	if a.pauseParticipant != nil {
+		switch status.State {
+		case PauseStatePaused:
+			a.pauseParticipant.SetPaused()
+		case PauseStatePausing:
+			a.pauseParticipant.SetDraining(strings.Join(status.Blockers, ", "))
+		default:
+			a.pauseParticipant.SetActive()
+		}
 	}
 }
 
@@ -817,6 +853,7 @@ func (a *Agent) EnqueueSystemNotice(notice string) {
 
 // Exit signals the agent to stop its main loop and exit gracefully.
 func (a *Agent) Exit() error {
+	a.leavePauseScope()
 	if a.subagents != nil {
 		a.subagents.TerminateAll()
 	}
