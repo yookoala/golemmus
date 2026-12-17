@@ -496,3 +496,74 @@ func TestHubLeaseRevocationSurfacesOwnershipLost(t *testing.T) {
 		t.Fatalf("agent exit: %v", err)
 	}
 }
+
+func TestHubLeaseSurvivesSimulatedSleepSameToken(t *testing.T) {
+	server := streamingMockServer(t, "awake answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	h, err := New(runtime)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	defer h.Close()
+	defer a.Exit()
+
+	client := connectHub(t, h)
+	defer client.Close()
+	if _, err := client.AttachSession(runtime.SessionID()); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	events, cancel := client.Subscribe()
+	defer cancel()
+
+	if err := client.Send(&agent.Request{Content: "before sleep", TurnID: "turn-sleep-1"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if err := waitForTurnEnd(t, events); err != nil {
+		t.Fatalf("turn: %v", err)
+	}
+	sessionID := runtime.SessionID()
+
+	// Simulate host sleep longer than sessionLeaseTTL (lease_expires_at in past, same token).
+	if err := database.Model(&db.ConversationSession{}).
+		Where("id = ?", sessionID).
+		Update("lease_expires_at", time.Now().Add(-time.Hour)).Error; err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+
+	runtime.coordinatorMu.Lock()
+	coord := runtime.coordinator
+	runtime.coordinatorMu.Unlock()
+	if coord == nil {
+		t.Fatal("expected coordinator")
+	}
+
+	// Both Heartbeat() and Save() succeed after wake when the same token still holds the row.
+	if err := coord.Heartbeat(); err != nil {
+		t.Fatalf("heartbeat after simulated sleep failed: %v", err)
+	}
+	if err := coord.Save(); err != nil {
+		t.Fatalf("save after simulated sleep failed: %v", err)
+	}
+	if err := h.PersistenceError(); err != nil {
+		t.Fatalf("unexpected persistence error after wake: %v", err)
+	}
+
+	// Also verify Save() alone recovers if called before Heartbeat() after wake.
+	if err := database.Model(&db.ConversationSession{}).
+		Where("id = ?", sessionID).
+		Update("lease_expires_at", time.Now().Add(-time.Hour)).Error; err != nil {
+		t.Fatalf("expire lease again: %v", err)
+	}
+	if err := coord.Save(); err != nil {
+		t.Fatalf("save-before-heartbeat after simulated sleep failed: %v", err)
+	}
+}

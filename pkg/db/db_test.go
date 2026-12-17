@@ -309,6 +309,38 @@ func TestConversationSessionExpiredOwnerCannotSaveOrRenew(t *testing.T) {
 	}
 }
 
+func TestConversationSessionRenewExpiredLeaseSameHolder(t *testing.T) {
+	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	directory := t.TempDir()
+	session, err := database.CreateConversationSession(directory, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "original"})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := database.LeaseConversationSession(session.ID, directory, "sleep-owner", 30*time.Second); err != nil {
+		t.Fatalf("lease session: %v", err)
+	}
+	// Simulate laptop sleep longer than TTL with no outsider takeover.
+	if err := database.Model(&ConversationSession{}).Where("id = ?", session.ID).Update("lease_expires_at", time.Now().Add(-time.Hour)).Error; err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	if err := database.RenewConversationSessionLease(session.ID, "sleep-owner", 30*time.Second); err != nil {
+		t.Fatalf("same-holder renewal after expiry failed: %v", err)
+	}
+	if err := database.SaveConversationSession(session.ID, "sleep-owner", SessionSnapshot{History: []byte("awake"), Transcript: []byte("awake"), Preview: "awake"}); err != nil {
+		t.Fatalf("save after same-holder renewal failed: %v", err)
+	}
+	// Released lease cannot be renewed even with previous token.
+	if err := database.ReleaseConversationSessionLease(session.ID, "sleep-owner"); err != nil {
+		t.Fatalf("release lease: %v", err)
+	}
+	if err := database.RenewConversationSessionLease(session.ID, "sleep-owner", 30*time.Second); !errors.Is(err, ErrSessionOwnershipLost) {
+		t.Fatalf("renewal after release = %v, want ErrSessionOwnershipLost", err)
+	}
+}
+
 func TestConversationSessionMigrationLocksBeforeLeaseCheck(t *testing.T) {
 	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
 	if err != nil {

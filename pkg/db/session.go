@@ -375,14 +375,17 @@ func (db *DB) LeaseConversationSession(id, directory, leaseToken string, ttl tim
 	return session, nil
 }
 
+// RenewConversationSessionLease extends the session lease when the caller still
+// holds leaseToken. An expired lease can be reclaimed by the same holder (e.g.
+// after host sleep), while a stolen or released lease still fails with
+// ErrSessionOwnershipLost because lease_token no longer matches.
 func (db *DB) RenewConversationSessionLease(id, leaseToken string, ttl time.Duration) error {
 	if leaseToken == "" || ttl <= 0 {
 		return errors.New("lease token and positive TTL are required")
 	}
-	now := time.Now()
-	expiresAt := now.Add(ttl)
+	expiresAt := time.Now().Add(ttl)
 	result := db.Model(&ConversationSession{}).
-		Where("id = ? AND lease_token = ? AND lease_expires_at > ?", id, leaseToken, now).
+		Where("id = ? AND lease_token = ?", id, leaseToken).
 		Updates(map[string]any{"lease_expires_at": expiresAt})
 	if result.Error != nil {
 		return result.Error

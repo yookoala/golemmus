@@ -340,6 +340,13 @@ func (s *coordinator) saveLocked() error {
 		}
 	}
 	err := s.database.SaveConversationSession(s.sessionID, s.leaseToken, s.snapshot)
+	if errors.Is(err, db.ErrSessionOwnershipLost) {
+		// If the lease merely expired while the host slept and nobody else
+		// claimed the row, same-token renewal reclaims it and Save retries once.
+		if renewErr := s.database.RenewConversationSessionLease(s.sessionID, s.leaseToken, sessionLeaseTTL); renewErr == nil {
+			err = s.database.SaveConversationSession(s.sessionID, s.leaseToken, s.snapshot)
+		}
+	}
 	s.recordSaveErrorLocked(err)
 	return err
 }
