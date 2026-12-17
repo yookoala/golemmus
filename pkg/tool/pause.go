@@ -38,16 +38,13 @@ type participantState struct {
 	detail string
 }
 
-// PauseScope coordinates reusable opportunistic pause/unpause cycles across a
-// root agent, pause-aware tools, and nested child subagents via context.Context.
-// External callbacks (onChange and subscribers) are never invoked while holding
-// internal mutexes.
-type PauseScope struct {
+// pauseCore holds the session-wide pause signal, subscribers, and joined
+// participants shared across a root PauseScope and all forked child views.
+type pauseCore struct {
 	mu           sync.Mutex
 	requested    bool
 	pauseCh      chan struct{}
 	unpauseCh    chan struct{}
-	waitCount    int
 	onChange     func()
 	nextSubID    uint64
 	subs         map[uint64]func(requested bool)
@@ -55,35 +52,85 @@ type PauseScope struct {
 	participants map[uint64]*participantState
 }
 
-// NewPauseScope creates an active PauseScope. onChange (optional) is invoked
-// outside the scope's mutex whenever pause state, wait state, or participant
+func (c *pauseCore) isRequested() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.requested
+}
+
+func (c *pauseCore) snapshotSubsLocked() []func(requested bool) {
+	if len(c.subs) == 0 {
+		return nil
+	}
+	out := make([]func(requested bool), 0, len(c.subs))
+	for _, fn := range c.subs {
+		out = append(out, fn)
+	}
+	return out
+}
+
+// PauseScope is a per-agent view over a shared session pause core. Pause/unpause
+// signals, subscribers, and participants are shared across Fork() views, while
+// EnterWait()/InWait() is isolated to each view so a foreground tool wait on one
+// agent never falsely marks another agent as parked.
+// External callbacks are never invoked while holding internal mutexes.
+type PauseScope struct {
+	core         *pauseCore
+	waitMu       sync.Mutex
+	waitCount    int
+	onWaitChange func()
+}
+
+// NewPauseScope creates a root PauseScope. onChange (optional) is invoked
+// outside internal mutexes whenever pause state, wait state, or participant
 // status changes.
 func NewPauseScope(onChange func()) *PauseScope {
-	return &PauseScope{
+	core := &pauseCore{
 		pauseCh:      make(chan struct{}),
 		onChange:     onChange,
 		subs:         make(map[uint64]func(requested bool)),
 		participants: make(map[uint64]*participantState),
 	}
+	return &PauseScope{
+		core:         core,
+		onWaitChange: onChange,
+	}
 }
 
-// RequestPause signals pause across the scope (idempotent). Returns true if
-// pause transitioned from inactive to requested.
+// Fork creates a child PauseScope view sharing the same underlying pause signal,
+// subscribers, and participant registry, but with its own isolated EnterWait /
+// InWait tracking and onWaitChange callback.
+func (s *PauseScope) Fork(onWaitChange func()) *PauseScope {
+	if s == nil || s.core == nil {
+		return nil
+	}
+	return &PauseScope{
+		core:         s.core,
+		onWaitChange: onWaitChange,
+	}
+}
+
+// RequestPause signals pause across the shared scope (idempotent). Returns true
+// if pause transitioned from inactive to requested.
 func (s *PauseScope) RequestPause() bool {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return false
 	}
-	s.mu.Lock()
-	if s.requested {
-		s.mu.Unlock()
+	c := s.core
+	c.mu.Lock()
+	if c.requested {
+		c.mu.Unlock()
 		return false
 	}
-	s.requested = true
-	s.unpauseCh = make(chan struct{})
-	close(s.pauseCh)
-	subs := s.snapshotSubsLocked()
-	onChange := s.onChange
-	s.mu.Unlock()
+	c.requested = true
+	c.unpauseCh = make(chan struct{})
+	close(c.pauseCh)
+	subs := c.snapshotSubsLocked()
+	onChange := c.onChange
+	c.mu.Unlock()
 
 	for _, fn := range subs {
 		fn(true)
@@ -98,21 +145,22 @@ func (s *PauseScope) RequestPause() bool {
 // WaitIfPaused (idempotent). Returns true if pause transitioned from requested
 // to active.
 func (s *PauseScope) Unpause() bool {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return false
 	}
-	s.mu.Lock()
-	if !s.requested {
-		s.mu.Unlock()
+	c := s.core
+	c.mu.Lock()
+	if !c.requested {
+		c.mu.Unlock()
 		return false
 	}
-	s.requested = false
-	ch := s.unpauseCh
-	s.unpauseCh = nil
-	s.pauseCh = make(chan struct{})
-	subs := s.snapshotSubsLocked()
-	onChange := s.onChange
-	s.mu.Unlock()
+	c.requested = false
+	ch := c.unpauseCh
+	c.unpauseCh = nil
+	c.pauseCh = make(chan struct{})
+	subs := c.snapshotSubsLocked()
+	onChange := c.onChange
+	c.mu.Unlock()
 
 	if ch != nil {
 		close(ch)
@@ -128,44 +176,44 @@ func (s *PauseScope) Unpause() bool {
 
 // IsRequested reports whether pause is currently requested on this scope.
 func (s *PauseScope) IsRequested() bool {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.requested
+	return s.core.isRequested()
 }
 
 // PauseCh returns a channel that is closed while pause is requested and open
 // while active. Because a scope supports repeated pause/unpause cycles, callers
 // should re-fetch PauseCh() after an unpause.
 func (s *PauseScope) PauseCh() <-chan struct{} {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.pauseCh
+	c := s.core
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pauseCh
 }
 
 // Subscribe registers a listener invoked on RequestPause (requested=true) and
 // Unpause (requested=false). Returns an idempotent unsubscribe function.
 func (s *PauseScope) Subscribe(fn func(requested bool)) func() {
-	if s == nil || fn == nil {
+	if s == nil || s.core == nil || fn == nil {
 		return func() {}
 	}
-	s.mu.Lock()
-	s.nextSubID++
-	id := s.nextSubID
-	s.subs[id] = fn
-	s.mu.Unlock()
+	c := s.core
+	c.mu.Lock()
+	c.nextSubID++
+	id := c.nextSubID
+	c.subs[id] = fn
+	c.mu.Unlock()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			s.mu.Lock()
-			delete(s.subs, id)
-			s.mu.Unlock()
+			c.mu.Lock()
+			delete(c.subs, id)
+			c.mu.Unlock()
 		})
 	}
 }
@@ -173,16 +221,17 @@ func (s *PauseScope) Subscribe(fn func(requested bool)) func() {
 // WaitIfPaused blocks while pause is requested on this scope, returning nil on
 // Unpause() or ctx.Err() if ctx is canceled.
 func (s *PauseScope) WaitIfPaused(ctx context.Context) error {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return nil
 	}
-	s.mu.Lock()
-	if !s.requested {
-		s.mu.Unlock()
+	c := s.core
+	c.mu.Lock()
+	if !c.requested {
+		c.mu.Unlock()
 		return nil
 	}
-	ch := s.unpauseCh
-	s.mu.Unlock()
+	ch := c.unpauseCh
+	c.mu.Unlock()
 
 	select {
 	case <-ch:
@@ -192,88 +241,91 @@ func (s *PauseScope) WaitIfPaused(ctx context.Context) error {
 	}
 }
 
-// EnterWait marks the primary caller as parked while waiting on a pause-aware
-// foreground tool (e.g. spawn_subagent), returning an idempotent leave closure.
+// EnterWait marks this PauseScope view's owner as parked while waiting on a
+// pause-aware foreground tool (e.g. spawn_subagent), returning an idempotent
+// leave closure. Wait state is isolated to this view and does not affect parent
+// or sibling Fork() views.
 func (s *PauseScope) EnterWait() func() {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return func() {}
 	}
-	s.mu.Lock()
+	s.waitMu.Lock()
 	s.waitCount++
-	req := s.requested
-	onChange := s.onChange
-	s.mu.Unlock()
+	onWaitChange := s.onWaitChange
+	s.waitMu.Unlock()
 
-	if req && onChange != nil {
-		onChange()
+	if s.core.isRequested() && onWaitChange != nil {
+		onWaitChange()
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			s.mu.Lock()
+			s.waitMu.Lock()
 			if s.waitCount > 0 {
 				s.waitCount--
 			}
-			req := s.requested
-			onChange := s.onChange
-			s.mu.Unlock()
-			if req && onChange != nil {
-				onChange()
+			onWaitChange := s.onWaitChange
+			s.waitMu.Unlock()
+			if s.core.isRequested() && onWaitChange != nil {
+				onWaitChange()
 			}
 		})
 	}
 }
 
-// InWait reports whether at least one EnterWait guard is currently active.
+// InWait reports whether at least one EnterWait guard is currently active on
+// this PauseScope view.
 func (s *PauseScope) InWait() bool {
 	if s == nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
 	return s.waitCount > 0
 }
 
-// Join registers a pause-aware tool or child subagent as a participant in this
-// scope. Callers should defer participant.Leave() so completion, cancellation,
-// or panic never leaves a stale blocker behind.
+// Join registers a pause-aware tool or child subagent as a participant in the
+// shared scope. Callers should defer participant.Leave() so completion,
+// cancellation, or panic never leaves a stale blocker behind.
 func (s *PauseScope) Join(name string) *PauseParticipant {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return &PauseParticipant{}
 	}
-	s.mu.Lock()
-	s.nextPartID++
-	id := s.nextPartID
-	s.participants[id] = &participantState{id: id, name: name}
-	req := s.requested
-	onChange := s.onChange
-	s.mu.Unlock()
+	c := s.core
+	c.mu.Lock()
+	c.nextPartID++
+	id := c.nextPartID
+	c.participants[id] = &participantState{id: id, name: name}
+	req := c.requested
+	onChange := c.onChange
+	c.mu.Unlock()
 
 	if req && onChange != nil {
 		onChange()
 	}
-	return &PauseParticipant{scope: s, id: id}
+	return &PauseParticipant{core: c, id: id}
 }
 
 // ActiveBlockers returns human-readable blockers for every participant that has
 // not yet reported SetPaused(), ordered deterministically by join order.
 func (s *PauseScope) ActiveBlockers() []string {
-	if s == nil {
+	if s == nil || s.core == nil {
 		return nil
 	}
-	s.mu.Lock()
-	if len(s.participants) == 0 {
-		s.mu.Unlock()
+	c := s.core
+	c.mu.Lock()
+	if len(c.participants) == 0 {
+		c.mu.Unlock()
 		return nil
 	}
-	states := make([]participantState, 0, len(s.participants))
-	for _, p := range s.participants {
+	states := make([]participantState, 0, len(c.participants))
+	for _, p := range c.participants {
 		if !p.paused {
 			states = append(states, *p)
 		}
 	}
-	s.mu.Unlock()
+	c.mu.Unlock()
 
 	if len(states) == 0 {
 		return nil
@@ -295,21 +347,10 @@ func (s *PauseScope) ActiveBlockers() []string {
 	return blockers
 }
 
-func (s *PauseScope) snapshotSubsLocked() []func(requested bool) {
-	if len(s.subs) == 0 {
-		return nil
-	}
-	out := make([]func(requested bool), 0, len(s.subs))
-	for _, fn := range s.subs {
-		out = append(out, fn)
-	}
-	return out
-}
-
 // PauseParticipant represents a single pause-aware tool or child agent
 // participating in a PauseScope.
 type PauseParticipant struct {
-	scope     *PauseScope
+	core      *pauseCore
 	id        uint64
 	leaveOnce sync.Once
 }
@@ -333,17 +374,17 @@ func (p *PauseParticipant) SetActive() {
 // Leave unregisters the participant from its scope. It is idempotent and safe
 // to defer on tool or subagent exit.
 func (p *PauseParticipant) Leave() {
-	if p == nil || p.scope == nil {
+	if p == nil || p.core == nil {
 		return
 	}
 	p.leaveOnce.Do(func() {
-		s := p.scope
-		s.mu.Lock()
-		_, existed := s.participants[p.id]
-		delete(s.participants, p.id)
-		req := s.requested
-		onChange := s.onChange
-		s.mu.Unlock()
+		c := p.core
+		c.mu.Lock()
+		_, existed := c.participants[p.id]
+		delete(c.participants, p.id)
+		req := c.requested
+		onChange := c.onChange
+		c.mu.Unlock()
 		if existed && req && onChange != nil {
 			onChange()
 		}
@@ -351,22 +392,22 @@ func (p *PauseParticipant) Leave() {
 }
 
 func (p *PauseParticipant) update(paused bool, detail string) {
-	if p == nil || p.scope == nil {
+	if p == nil || p.core == nil {
 		return
 	}
-	s := p.scope
-	s.mu.Lock()
-	state, ok := s.participants[p.id]
+	c := p.core
+	c.mu.Lock()
+	state, ok := c.participants[p.id]
 	if !ok {
-		s.mu.Unlock()
+		c.mu.Unlock()
 		return
 	}
 	changed := state.paused != paused || state.detail != detail
 	state.paused = paused
 	state.detail = detail
-	req := s.requested
-	onChange := s.onChange
-	s.mu.Unlock()
+	req := c.requested
+	onChange := c.onChange
+	c.mu.Unlock()
 
 	if changed && req && onChange != nil {
 		onChange()

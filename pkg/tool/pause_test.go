@@ -176,3 +176,53 @@ func TestPauseScopeEnterWaitAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPauseScopeForkSharesSignalAndIsolatesEnterWait(t *testing.T) {
+	var rootChanges, childWaitChanges atomic.Int32
+	root := NewPauseScope(func() { rootChanges.Add(1) })
+	child := root.Fork(func() { childWaitChanges.Add(1) })
+
+	// Participants joined via child are visible on root.
+	p := child.Join("depth-1")
+	defer p.Leave()
+	p.SetDraining("running")
+	if blockers := root.ActiveBlockers(); len(blockers) != 1 || blockers[0] != "depth-1: running" {
+		t.Fatalf("root.ActiveBlockers() = %v, want [depth-1: running]", blockers)
+	}
+
+	// Pause/unpause is shared between root and child.
+	root.RequestPause()
+	if !child.IsRequested() {
+		t.Fatal("child.IsRequested() = false after root.RequestPause()")
+	}
+
+	// EnterWait on child MUST NOT affect root.InWait(), and vice versa.
+	leaveChildWait := child.EnterWait()
+	if !child.InWait() {
+		t.Fatal("child.InWait() = false after child.EnterWait()")
+	}
+	if root.InWait() {
+		t.Fatal("root.InWait() = true after child.EnterWait(); wait state leaked across Fork")
+	}
+	if childWaitChanges.Load() == 0 {
+		t.Fatal("expected child onWaitChange callback to fire while paused")
+	}
+
+	leaveRootWait := root.EnterWait()
+	if !root.InWait() {
+		t.Fatal("root.InWait() = false after root.EnterWait()")
+	}
+	leaveChildWait()
+	if child.InWait() {
+		t.Fatal("child.InWait() = true after leaveChildWait()")
+	}
+	if !root.InWait() {
+		t.Fatal("root.InWait() = false after leaveChildWait(); wait state leaked across Fork")
+	}
+	leaveRootWait()
+
+	root.Unpause()
+	if child.IsRequested() {
+		t.Fatal("child.IsRequested() = true after root.Unpause()")
+	}
+}

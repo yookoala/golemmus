@@ -147,7 +147,7 @@ func (p *pauseController) Status() PauseStatus {
 	eval := p.eval
 	p.mu.Unlock()
 
-	if !p.isParticipant && p.scope.InWait() {
+	if p.scope.InWait() {
 		parked = true
 	}
 

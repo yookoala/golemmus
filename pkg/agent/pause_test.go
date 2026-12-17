@@ -780,3 +780,237 @@ func TestCustomPauseAwareToolUsesContextPauseScope(t *testing.T) {
 		t.Fatal("expected custom tool to resume and complete after Unpause()")
 	}
 }
+
+func TestPauseWithDepth2NestedForegroundSubagentsSettlesAndResumes(t *testing.T) {
+	depth2StreamStarted := make(chan struct{})
+	releaseDepth2Stream := make(chan struct{})
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		switch reqCount.Add(1) {
+		case 1:
+			// Root spawns depth-1 foreground subagent.
+			writeSSEToolCall(w, flusher, "", "call-d1-spawn", "spawn_subagent", `{"prompt":"depth-1 task","background":false}`)
+		case 2:
+			// Depth-1 spawns depth-2 foreground subagent.
+			writeSSEToolCall(w, flusher, "", "call-d2-spawn", "spawn_subagent", `{"prompt":"depth-2 task","background":false}`)
+		case 3:
+			// Depth-2 starts streaming a tool call.
+			close(depth2StreamStarted)
+			select {
+			case <-releaseDepth2Stream:
+			case <-r.Context().Done():
+				return
+			}
+			writeSSEToolCall(w, flusher, "", "call-d2-tool", "mock_tool", `{}`)
+		default:
+			writeSSEText(w, flusher, "nested done")
+		}
+	}))
+	defer server.Close()
+
+	mt := &pauseMockTool{name: "mock_tool"}
+	a := NewAgent(WithAppConfig(pauseTestConfig(server.URL)), WithTools(tool.NewRegistry(mt)))
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	if err := a.Send(&Request{Content: "run depth-2 nested", TurnID: "turn-depth2"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	<-depth2StreamStarted
+
+	// Root pauses while root -> depth-1 -> depth-2 are all in foreground waits.
+	if st := a.Pause(); st.State != PauseStatePausing {
+		t.Fatalf("pause state = %q, want pausing (blockers=%v)", st.State, st.Blockers)
+	}
+
+	// Depth-2 finishes stream and parks at CP2 -> both depth-1 (InWait) and depth-2 (CP2)
+	// report paused -> root settles cleanly into PauseStatePaused.
+	close(releaseDepth2Stream)
+	waitForPauseEvent(t, events, PauseStatePaused)
+	if mt.executed.Load() != 0 {
+		t.Fatalf("depth-2 tool executed %d times while paused, want 0", mt.executed.Load())
+	}
+
+	// Unpause -> depth-2 executes tool, unwinds depth-1 and root cleanly.
+	a.Unpause()
+	waitForPauseEvent(t, events, PauseStateActive)
+	endEv := waitForTurnEndEvent(t, events)
+	if endEv.Phase != TurnPhaseCompleted {
+		t.Fatalf("root turn phase = %q, want completed", endEv.Phase)
+	}
+	if mt.executed.Load() != 1 {
+		t.Fatalf("depth-2 tool executed %d times after unpause, want 1", mt.executed.Load())
+	}
+}
+
+func TestBackgroundSubagentEnterWaitDoesNotMarkStreamingRootPaused(t *testing.T) {
+	bgToolWaiting := make(chan struct{})
+	rootStreamStarted := make(chan struct{})
+	releaseRootStream := make(chan struct{})
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		switch reqCount.Add(1) {
+		case 1:
+			// Root spawns a background subagent.
+			writeSSEToolCall(w, flusher, "", "call-bg-spawn", "spawn_subagent", `{"prompt":"bg task","background":true}`)
+		case 2:
+			// Background child calls pause-aware tool that calls EnterWait() and pauses.
+			writeSSEToolCall(w, flusher, "", "call-bg-tool", "bg_wait_tool", `{}`)
+		case 3:
+			// Root's second turn is actively streaming when /pause is issued.
+			close(rootStreamStarted)
+			select {
+			case <-releaseRootStream:
+			case <-r.Context().Done():
+				return
+			}
+			writeSSEText(w, flusher, "root stream done")
+		default:
+			writeSSEText(w, flusher, "done")
+		}
+	}))
+	defer server.Close()
+
+	bgTool := &pauseMockTool{
+		name: "bg_wait_tool",
+		onRun: func(ctx context.Context) (any, error) {
+			scope := tool.PauseScopeFrom(ctx)
+			p := scope.Join("bg_wait_tool")
+			defer p.Leave()
+			leaveWait := scope.EnterWait()
+			defer leaveWait()
+			p.SetPaused()
+			close(bgToolWaiting)
+			select {
+			case <-scope.PauseCh():
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if err := scope.WaitIfPaused(ctx); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true}, nil
+		},
+	}
+
+	a := NewAgent(WithAppConfig(pauseTestConfig(server.URL)), WithTools(tool.NewRegistry(bgTool)))
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	// Turn 1: spawn background subagent and wait for turn 1 to finish and bgTool to enter EnterWait().
+	if err := a.Send(&Request{Content: "spawn bg", TurnID: "turn-bg-spawn"}); err != nil {
+		t.Fatalf("send turn 1: %v", err)
+	}
+	waitForTurnEndEvent(t, events)
+	<-bgToolWaiting
+
+	// Turn 2: root starts streaming.
+	if err := a.Send(&Request{Content: "root streaming turn", TurnID: "turn-root-stream"}); err != nil {
+		t.Fatalf("send turn 2: %v", err)
+	}
+	<-rootStreamStarted
+
+	// Root calls Pause() while streaming AND background child is in EnterWait().
+	// Root MUST remain Pausing (NOT Paused!) because root's own stream is still active.
+	st := a.Pause()
+	if st.State != PauseStatePausing {
+		t.Fatalf("root pause state while streaming = %q, want pausing (bg child EnterWait leaked into root!)", st.State)
+	}
+
+	// Once root stream finishes, root settles cleanly into Paused.
+	close(releaseRootStream)
+	waitForPauseEvent(t, events, PauseStatePaused)
+
+	// Unpause cleans up everything.
+	a.Unpause()
+	waitForPauseEvent(t, events, PauseStateActive)
+}
+
+func TestPausedChildSubagentDrainsBufferedWakeupOnRootUnpause(t *testing.T) {
+	childWaiting := make(chan struct{})
+	var childWakeupHandled atomic.Bool
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"test-model"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		switch reqCount.Add(1) {
+		case 1:
+			writeSSEToolCall(w, flusher, "", "call-child-spawn", "spawn_subagent", `{"prompt":"child","background":true}`)
+		case 2:
+			writeSSEToolCall(w, flusher, "", "call-grandchild-spawn", "spawn_subagent", `{"prompt":"grandchild","background":true}`)
+		case 3:
+			// Grandchild runs and finishes quickly after we signal.
+			<-childWaiting
+			writeSSEText(w, flusher, "grandchild finished")
+		default:
+			childWakeupHandled.Store(true)
+			writeSSEText(w, flusher, "handled child wakeup")
+		}
+	}))
+	defer server.Close()
+
+	a := NewAgent(WithAppConfig(pauseTestConfig(server.URL)))
+	go a.Run()
+	defer a.Exit()
+
+	events, cancel := a.Subscribe()
+	defer cancel()
+
+	if err := a.Send(&Request{Content: "spawn tree", TurnID: "turn-child-wakeup"}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	waitForTurnEndEvent(t, events)
+
+	// Wait until grandchild is registered, then pause root so child is paused while waiting on grandchild.
+	deadline := time.Now().Add(3 * time.Second)
+	for reqCount.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	a.Pause()
+	// Let grandchild finish while root & child are paused -> its completion wakeup is buffered on child.
+	close(childWaiting)
+	waitForPauseEvent(t, events, PauseStatePaused)
+	time.Sleep(50 * time.Millisecond)
+	if childWakeupHandled.Load() {
+		t.Fatal("child handled buffered wakeup before root Unpause()")
+	}
+
+	// Root Unpause() must drain child's buffered wakeup via PauseScope.Subscribe!
+	a.Unpause()
+	waitForPauseEvent(t, events, PauseStateActive)
+	deadline = time.Now().Add(5 * time.Second)
+	for !childWakeupHandled.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !childWakeupHandled.Load() {
+		t.Fatal("paused child subagent did not drain buffered wakeup on root Unpause()")
+	}
+}

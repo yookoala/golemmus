@@ -339,15 +339,23 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	a.subagents = newSubagentManager(a, a.subagentDepth, maxDepth, a.subagentWatchdogOptions)
 	a.bashJobs = newBashJobManager(a)
 	if inheritedScope := tool.PauseScopeFrom(a.spec.Context()); inheritedScope != nil {
-		a.pauseScope = inheritedScope
+		a.pauseScope = inheritedScope.Fork(func() {
+			if a.pause != nil {
+				a.pause.Refresh()
+			}
+		})
+		a.spec.SetContext(tool.WithPauseScope(a.spec.Context(), a.pauseScope))
 		a.pause = newPauseController(a.pauseScope, true, a.evalPauseBlockers, a.handlePauseChange)
 		label := "subagent"
 		if name := strings.TrimSpace(a.spec.AgentState().Name); name != "" && name != "default" {
 			label = "subagent " + name
 		}
 		a.pauseParticipant = a.pauseScope.Join(label)
-		a.pauseUnsub = a.pauseScope.Subscribe(func(bool) {
+		a.pauseUnsub = a.pauseScope.Subscribe(func(requested bool) {
 			a.pause.Refresh()
+			if !requested {
+				a.drainBufferedWakeups()
+			}
 		})
 	} else {
 		a.pauseScope = tool.NewPauseScope(func() {
