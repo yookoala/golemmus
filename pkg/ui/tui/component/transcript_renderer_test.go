@@ -29,8 +29,8 @@ func TestFormatPromptTimeLabel(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := now.AddDate(0, 0, -tc.days)
-			if got := formatPromptTimeLabel(at, now); got != tc.want {
-				t.Fatalf("formatPromptTimeLabel(-%d) = %q, want %q", tc.days, got, tc.want)
+			if got := FormatPromptTimeLabel(at, now); got != tc.want {
+				t.Fatalf("FormatPromptTimeLabel(-%d) = %q, want %q", tc.days, got, tc.want)
 			}
 		})
 	}
@@ -2630,6 +2630,87 @@ func TestActionBarButtonsAndTightNestedSubfieldGutter(t *testing.T) {
 	}
 	if strings.ContainsAny(asciiRendered.Content, "▎▌█") {
 		t.Fatalf("ASCII render should not contain Unicode block rail glyphs:\n%s", asciiRendered.Content)
+	}
+}
+
+func TestRenderTurnEndTimestampFocusAndMainBuffer(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	now := time.Date(2026, 12, 19, 15, 30, 0, 0, time.Local)
+	finishedAt := time.Date(2026, 12, 19, 15, 25, 0, 0, time.Local)
+	wantLabel := FormatPromptTimeLabel(finishedAt, now)
+
+	snap := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns: []transcript.Turn{
+			{ID: "turn-done", State: transcript.StateSucceeded, FinishedAt: &finishedAt},
+			{ID: "turn-live", State: transcript.StateRunning},
+		},
+		Generations: []transcript.Generation{
+			{ID: "gen-done", TurnID: "turn-done", State: transcript.StateSucceeded},
+			{ID: "gen-live", TurnID: "turn-live", State: transcript.StateRunning},
+		},
+		Items: []transcript.Item{
+			{ID: "u-done", TurnID: "turn-done", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "finished question"},
+			{ID: "a-done", TurnID: "turn-done", GenerationID: "gen-done", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "finished answer"},
+			{ID: "u-live", TurnID: "turn-live", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "running question"},
+			{ID: "a-live", TurnID: "turn-live", GenerationID: "gen-live", Kind: transcript.KindAssistantText, State: transcript.StateStreaming, Text: "streaming answer"},
+		},
+	}
+
+	const width = 60
+	rendered, err := renderTranscriptWithOptions(snap, width, "", nil, nil, nil, transcriptRenderOptions{now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawLines := strings.Split(rendered.Content, "\n")
+	plainLines := strings.Split(ansi.Strip(rendered.Content), "\n")
+	if len(rendered.RowOwners) != len(plainLines) {
+		t.Fatalf("RowOwners len %d != rendered lines len %d", len(rendered.RowOwners), len(plainLines))
+	}
+	doneSpan := rendered.ItemRows["a-done"]
+	tsRow := doneSpan.End
+	if tsRow >= len(plainLines) {
+		t.Fatalf("expected turn-end timestamp row at %d, only %d lines", tsRow, len(plainLines))
+	}
+	if strings.TrimSpace(plainLines[tsRow]) != wantLabel {
+		t.Fatalf("turn-end timestamp row = %q, want %q", plainLines[tsRow], wantLabel)
+	}
+	if ansi.StringWidth(plainLines[tsRow]) != width || !strings.HasPrefix(plainLines[tsRow], " ") {
+		t.Fatalf("turn-end timestamp row not right-aligned to width %d: %q (width=%d)", width, plainLines[tsRow], ansi.StringWidth(plainLines[tsRow]))
+	}
+	if rendered.RowOwners[tsRow] != "" {
+		t.Fatalf("turn-end timestamp RowOwners[%d] = %q, want empty", tsRow, rendered.RowOwners[tsRow])
+	}
+	// Grey color #4B5563 -> 75;85;99 in TrueColor.
+	if !strings.Contains(rawLines[tsRow], "38;2;75;85;99") {
+		t.Fatalf("turn-end timestamp missing grey #4B5563 styling: %q", rawLines[tsRow])
+	}
+	// Running turn must NOT emit a turn-end timestamp.
+	liveSpan := rendered.ItemRows["a-live"]
+	if liveSpan.End != len(plainLines) {
+		t.Fatalf("running turn emitted extra trailing rows after %d: %q", liveSpan.End, plainLines[liveSpan.End:])
+	}
+
+	// Main Buffer partitioning emits FrozenScrollbackBlock keyed "turn-end:turn-done" once and none for turn-live.
+	finalized, activeTail := PartitionTranscriptForMainBuffer(snap, width, true, false, nil, nil, "", now)
+	var foundTurnEnd *FrozenScrollbackBlock
+	for i := range finalized {
+		if finalized[i].Key == "turn-end:turn-done" {
+			foundTurnEnd = &finalized[i]
+		}
+		if finalized[i].Key == "turn-end:turn-live" {
+			t.Fatal("running turn-live must not emit a finalized turn-end block")
+		}
+	}
+	if foundTurnEnd == nil {
+		t.Fatalf("missing turn-end:turn-done block in finalized scrollback: %+v", finalized)
+	}
+	plainFrozen := ansi.Strip(foundTurnEnd.Content)
+	if strings.TrimSpace(plainFrozen) != wantLabel || ansi.StringWidth(plainFrozen) != width {
+		t.Fatalf("frozen turn-end block = %q (width=%d), want right-aligned %q at width %d", plainFrozen, ansi.StringWidth(plainFrozen), wantLabel, width)
+	}
+	if strings.Contains(ansi.Strip(activeTail), wantLabel) {
+		t.Fatalf("active tail should not contain finished turn-end timestamp: %q", ansi.Strip(activeTail))
 	}
 }
 

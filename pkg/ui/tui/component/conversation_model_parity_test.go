@@ -164,6 +164,11 @@ type script struct {
 }
 
 func normalizeSnapshotTimestamps(snap transcript.Snapshot) transcript.Snapshot {
+	for i := range snap.Turns {
+		if snap.Turns[i].FinishedAt != nil {
+			snap.Turns[i].FinishedAt = &zeroMarkerTime
+		}
+	}
 	for i := range snap.Items {
 		if snap.Items[i].StartedAt != nil {
 			snap.Items[i].StartedAt = &zeroMarkerTime

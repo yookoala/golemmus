@@ -363,7 +363,12 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmd := m.OutputBox.ClickAt(mouse.X, m.OutputBox.Viewport.YOffset+mouse.Y)
 				return m, cmd
 			}
-			if mouse.Y == m.contentHeight() {
+			if m.MouseMode && m.showFollowPill() && mouse.Y == m.ViewHeight-2 {
+				m.OutputBox.MoveFocusToEnd()
+				m.OutputBox.Viewport.GotoBottom()
+				return m, nil
+			}
+			if mouse.Y == m.ViewHeight-1 {
 				return m.handleBottomBarClick(mouse.X)
 			}
 			return m, nil
@@ -399,7 +404,7 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scroll(m.contentHeight())
 		case "home":
 			m.OutputBox.Viewport.SetYOffset(0)
-		case "end":
+		case "end", "G":
 			m.OutputBox.Viewport.GotoBottom()
 		}
 		return m, nil
@@ -484,19 +489,23 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.exitOrPopFocus()
 	case "up", "k":
 		m.OutputBox.MoveFocusRow(-1)
+		m.keepFocusedRowAboveFollowPill()
 	case "down", "j":
 		m.OutputBox.MoveFocusRow(1)
+		m.keepFocusedRowAboveFollowPill()
 	case "'":
 		m.OutputBox.ToggleFocusedWidgetExpansion()
 	case "enter", " ":
 		return m, m.OutputBox.ActivateFocusedLine()
 	case "pgup":
 		m.OutputBox.MoveFocusRow(-max(1, m.contentHeight()))
+		m.keepFocusedRowAboveFollowPill()
 	case "pgdown":
 		m.OutputBox.MoveFocusRow(max(1, m.contentHeight()))
+		m.keepFocusedRowAboveFollowPill()
 	case "home":
 		m.OutputBox.FocusFirstRow()
-	case "end":
+	case "end", "G":
 		m.OutputBox.MoveFocusToEnd()
 	}
 	return m, nil
@@ -511,11 +520,15 @@ func (m FullScreenOutputStateModel) View() string {
 	}
 
 	lines := m.displayLines()
-	start := min(m.OutputBox.Viewport.YOffset, max(0, len(lines)-m.contentHeight()))
-	end := min(len(lines), start+m.contentHeight())
+	contentHeight := m.contentHeight()
+	start := min(m.OutputBox.Viewport.YOffset, max(0, len(lines)-contentHeight))
+	end := min(len(lines), start+contentHeight)
 	visible := append([]string(nil), lines[start:end]...)
-	for len(visible) < m.contentHeight() {
+	for len(visible) < contentHeight {
 		visible = append(visible, "")
+	}
+	if m.showFollowPill() {
+		visible = append(visible, m.followPillBar())
 	}
 	view := strings.Join(append(visible, m.statusBar()), "\n")
 	if m.TableModalVisible {
@@ -596,12 +609,72 @@ func (m FullScreenOutputStateModel) displayLines() []string {
 }
 
 func (m *FullScreenOutputStateModel) scroll(delta int) {
-	maxOffset := max(0, len(m.displayLines())-m.contentHeight())
+	baseHeight := max(0, m.ViewHeight-1)
+	maxOffset := max(0, len(m.displayLines())-baseHeight)
 	m.OutputBox.Viewport.SetYOffset(min(max(0, m.OutputBox.Viewport.YOffset+delta), maxOffset))
 }
 
+// keepFocusedRowAboveFollowPill advances Viewport.YOffset when the follow pill
+// reserves the bottom content row so keyboard focus never sits behind the pill.
+func (m *FullScreenOutputStateModel) keepFocusedRowAboveFollowPill() {
+	if !m.showFollowPill() {
+		return
+	}
+	row := m.OutputBox.FocusedRow
+	if row < 0 {
+		return
+	}
+	visibleHeight := m.contentHeight()
+	if visibleHeight <= 0 {
+		return
+	}
+	if row >= m.OutputBox.Viewport.YOffset+visibleHeight {
+		baseHeight := max(0, m.ViewHeight-1)
+		maxOffset := max(0, len(m.displayLines())-baseHeight)
+		target := min(max(0, row-visibleHeight+1), maxOffset)
+		m.OutputBox.Viewport.SetYOffset(target)
+	}
+}
+
+func (m FullScreenOutputStateModel) showFollowPill() bool {
+	if m.ViewHeight < 3 || m.rewindPreview != nil || m.TableModalVisible || m.HelpVisible || m.ForceQuitPromptVisible || m.OutputBox.CapturedItemID != "" {
+		return false
+	}
+	if len(m.displayLines()) <= m.ViewHeight-1 {
+		return false
+	}
+	return !m.OutputBox.Viewport.AtBottom()
+}
+
 func (m FullScreenOutputStateModel) contentHeight() int {
+	if m.showFollowPill() {
+		return max(0, m.ViewHeight-2)
+	}
 	return max(0, m.ViewHeight-1)
+}
+
+var (
+	followPillActiveStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#FBBF24")).
+				Background(lipgloss.Color("#451A03")).
+				Bold(true).
+				Padding(0, 2)
+	followPillIdleStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("#D1D5DB")).
+				Background(lipgloss.Color("#2D3748")).
+				Padding(0, 2)
+)
+
+func (m FullScreenOutputStateModel) followPillBar() string {
+	label := "↓ Jump to bottom (End / G)"
+	style := followPillIdleStyle
+	if m.hasReceivingActivity() {
+		label = "↓ Follow latest (End / G)"
+		style = followPillActiveStyle
+	}
+	maxLabelWidth := max(1, m.ViewWidth-style.GetHorizontalFrameSize())
+	pill := style.Render(ansi.Truncate(label, maxLabelWidth, "…"))
+	return lipgloss.PlaceHorizontal(m.ViewWidth, lipgloss.Center, pill)
 }
 
 func (m FullScreenOutputStateModel) focusQuitBlockerReason() string {

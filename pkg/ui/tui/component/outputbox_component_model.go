@@ -1595,8 +1595,8 @@ func (m *OutputBoxCompModel) ensureRowVisible(row int) {
 	bottom := top + height
 	if row < top {
 		m.Viewport.SetYOffset(row)
-	} else if row == m.lastNonGapRow() && row+1 >= bottom {
-		m.Viewport.SetYOffset(row - height + 2)
+	} else if row == m.lastNonGapRow() && len(m.RowOwners) >= bottom {
+		m.Viewport.GotoBottom()
 	} else if row >= bottom {
 		m.Viewport.SetYOffset(row - height + 1)
 	}

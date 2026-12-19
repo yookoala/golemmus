@@ -236,7 +236,7 @@ func NewBasicStateModelWithData(data DataClient, initialMessage ...string) Basic
 
 func newStatusSpinner() spinner.Model {
 	return spinner.New(
-		spinner.WithSpinner(component.ClockwiseDot),
+		spinner.WithSpinner(component.StatusPulseBar),
 		spinner.WithStyle(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#5EEAD4"))),
 	)
 }
@@ -2155,7 +2155,21 @@ func (m BasicStateModel) activeStatusBarView(width int) string {
 	}
 	line := flattenSingleLine(strings.Join(parts, footerMutedStyle.Render(" · ")))
 	innerWidth := max(1, width-activeStatusBarStyle.GetHorizontalFrameSize())
-	return activeStatusBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
+	now := m.now()
+	clockLabel := component.FormatPromptTimeLabel(now, now)
+	clockWidth := ansi.StringWidth(clockLabel)
+	if innerWidth <= clockWidth {
+		return activeStatusBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
+	}
+	clock := lipgloss.NewStyle().Foreground(lipgloss.Color(component.PromptTimeColor)).Render(clockLabel)
+	left := line
+	leftWidth := ansi.StringWidth(left)
+	if leftWidth+1+clockWidth > innerWidth {
+		left = ansi.Truncate(left, innerWidth-clockWidth-1, "…")
+		leftWidth = ansi.StringWidth(left)
+	}
+	gap := max(1, innerWidth-leftWidth-clockWidth)
+	return activeStatusBarStyle.Render(left + strings.Repeat(" ", gap) + clock)
 }
 
 func (m BasicStateModel) footerBarView(width int) string {

@@ -11,3 +11,11 @@ var ClockwiseDot = spinner.Spinner{
 	Frames: []string{"⣷ ", "⣯ ", "⣟ ", "⡿ ", "⢿ ", "⣻ ", "⣽ ", "⣾ "},
 	FPS:    spinner.Dot.FPS,
 }
+
+// StatusPulseBar is a horizontal 3-cell pulse bar used on the session status
+// bar above InputBox so it is visually distinct from per-widget ClockwiseDot
+// spinners.
+var StatusPulseBar = spinner.Spinner{
+	Frames: []string{"▰▱▱", "▱▰▱", "▱▱▰", "▱▰▱"},
+	FPS:    spinner.Dot.FPS,
+}

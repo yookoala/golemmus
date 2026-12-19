@@ -11,8 +11,10 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/google/uuid"
+	"github.com/muesli/termenv"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
@@ -3383,6 +3385,70 @@ func TestHubSessionStatusWarningPlumbing(t *testing.T) {
 	}
 	if warning := persistenceWarningText(current.SessionError); warning != "Lease lost" {
 		t.Fatalf("warning badge = %q, want Lease lost", warning)
+	}
+}
+
+func TestActiveStatusBarUsesStatusPulseBarAndRightAlignedClock(t *testing.T) {
+	previousProfile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previousProfile) })
+
+	fixedNow := time.Date(2026, 12, 19, 14, 37, 0, 0, time.Local)
+	wantClock := component.FormatPromptTimeLabel(fixedNow, fixedNow)
+
+	m := NewBasicStateModel()
+	m.nowFunc = func() time.Time { return fixedNow }
+	m.statusActive = true
+	m.StatusText = "Streaming"
+
+	const width = 80
+	bar := m.activeStatusBarView(width)
+	plain := ansi.Strip(bar)
+	if !strings.Contains(plain, component.StatusPulseBar.Frames[0]) {
+		t.Fatalf("activeStatusBarView missing StatusPulseBar frame %q: %q", component.StatusPulseBar.Frames[0], plain)
+	}
+	for _, dot := range component.ClockwiseDot.Frames {
+		if strings.Contains(plain, strings.TrimSpace(dot)) {
+			t.Fatalf("activeStatusBarView should not use ClockwiseDot frame %q: %q", dot, plain)
+		}
+	}
+	if !strings.HasSuffix(strings.TrimRight(plain, " "), wantClock) {
+		t.Fatalf("activeStatusBarView missing right-aligned clock %q: %q", wantClock, plain)
+	}
+	// Verify grey color #4B5563 (75;85;99) is applied to the clock.
+	if !strings.Contains(bar, "38;2;75;85;99") {
+		t.Fatalf("activeStatusBarView clock missing #4B5563 grey styling: %q", bar)
+	}
+	// Verify flush right-alignment within innerWidth.
+	innerWidth := width - activeStatusBarStyle.GetHorizontalFrameSize()
+	trimmedLeft := strings.TrimPrefix(plain, " ")
+	if ansi.StringWidth(trimmedLeft) < innerWidth-1 {
+		t.Fatalf("clock not right-aligned across innerWidth %d: %q (width=%d)", innerWidth, trimmedLeft, ansi.StringWidth(trimmedLeft))
+	}
+
+	// Narrow width truncates left status while keeping the right-aligned clock visible.
+	narrow := ansi.Strip(m.activeStatusBarView(20))
+	if !strings.Contains(narrow, wantClock) || !strings.Contains(narrow, "…") {
+		t.Fatalf("narrow activeStatusBarView should truncate left and keep clock %q: %q", wantClock, narrow)
+	}
+
+	// Very narrow width (<= clockWidth) falls back cleanly without panicking.
+	tiny := ansi.Strip(m.activeStatusBarView(6))
+	if ansi.StringWidth(tiny) > 6 {
+		t.Fatalf("tiny activeStatusBarView exceeded width 6: %q", tiny)
+	}
+
+	// Subagent drawer keeps ClockwiseDot (not StatusPulseBar).
+	subTab := &SubagentTabState{ID: "sub-1", Name: "researcher", Status: agent.SubagentStatusRunning}
+	subTab.Receiving = true
+	m.Subagents = []*SubagentTabState{subTab}
+	m.BackgroundDrawerOpen = true
+	drawerPlain := ansi.Strip(m.backgroundDrawerView(80))
+	if strings.Contains(drawerPlain, component.StatusPulseBar.Frames[0]) {
+		t.Fatalf("subagent drawer should keep ClockwiseDot, not StatusPulseBar: %q", drawerPlain)
+	}
+	if !strings.Contains(drawerPlain, strings.TrimSpace(component.ClockwiseDot.Frames[0])) {
+		t.Fatalf("subagent drawer missing ClockwiseDot spinner: %q", drawerPlain)
 	}
 }
 

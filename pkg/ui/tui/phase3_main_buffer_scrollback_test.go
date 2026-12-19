@@ -126,18 +126,18 @@ func TestMainBufferWatermarkFlushesFinalizedBlocksOnceInOrder(t *testing.T) {
 		t.Fatalf("streaming assistant item missing from active tail View():\n%s", ansi.Strip(m.View()))
 	}
 
-	// 3. Turn finishes -> assistant message flushed once; subsequent flush is a no-op.
+	// 3. Turn finishes -> assistant message and turn-end timestamp flushed once; subsequent flush is a no-op.
 	updated, cmd = m.Update(agentEventMsg{event: &agent.Event{
 		Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1",
 		Phase: agent.TurnPhaseCompleted, End: true,
 	}})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
-	if len(*log) != 2 || !strings.Contains(ansi.Strip((*log)[1].text), "partial answer") {
-		t.Fatalf("expected completed assistant message flushed second, got %+v", *log)
+	if len(*log) != 3 || !strings.Contains(ansi.Strip((*log)[1].text), "partial answer") || strings.TrimSpace(ansi.Strip((*log)[2].text)) == "" {
+		t.Fatalf("expected completed assistant message and turn-end timestamp flushed, got %+v", *log)
 	}
 	runCmdRecording(m.flushFinalizedScrollbackCmd())
-	if len(*log) != 2 {
+	if len(*log) != 3 {
 		t.Fatalf("re-flushing produced duplicate prints: %+v", *log)
 	}
 
@@ -235,11 +235,11 @@ func TestMainBufferSuppressesPrintlnInAltScreenAndCatchesUpOnReturn(t *testing.T
 		t.Fatalf("expected ZERO scrollback prints while in Focus Mode, got %+v", *log)
 	}
 
-	// Exit Focus Mode -> catches up flushing both blocks in exact order!
+	// Exit Focus Mode -> catches up flushing blocks + turn-end timestamp in exact order!
 	backModel, exitCmd := fs.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = backModel.(BasicStateModel)
 	runCmdRecording(exitCmd)
-	if len(*log) != 2 || !strings.Contains(ansi.Strip((*log)[0].text), "asked in focus") || !strings.Contains(ansi.Strip((*log)[1].text), "answered in focus") {
+	if len(*log) != 3 || !strings.Contains(ansi.Strip((*log)[0].text), "asked in focus") || !strings.Contains(ansi.Strip((*log)[1].text), "answered in focus") || strings.TrimSpace(ansi.Strip((*log)[2].text)) == "" {
 		t.Fatalf("Focus Mode exit did not catch up in exact order: %+v", *log)
 	}
 
@@ -523,8 +523,8 @@ func TestMainBufferDoesNotPrematurelyFlushGrowingToolGroup(t *testing.T) {
 	}})
 	m = updated.(BasicStateModel)
 	runCmdRecording(cmd)
-	if len(*log) != 2 {
-		t.Fatalf("expected exactly 1 merged tool-group print after turn completion (total 2), got %d: %+v", len(*log), *log)
+	if len(*log) != 3 {
+		t.Fatalf("expected prompt, merged tool-group, and turn-end timestamp after turn completion (total 3), got %d: %+v", len(*log), *log)
 	}
 	groupText := ansi.Strip((*log)[1].text)
 	if !strings.Contains(groupText, "2") {
@@ -649,8 +649,8 @@ func TestMainBufferCollapsedVsExpandedGapsAndRewriteReset(t *testing.T) {
 
 	runCmdRecording(m.flushFinalizedScrollbackCmd())
 
-	if len(*log) != 5 {
-		t.Fatalf("expected 5 flushed block printlns, got %d: %+v", len(*log), *log)
+	if len(*log) != 7 {
+		t.Fatalf("expected 7 flushed block printlns (5 items + 2 turn-end timestamps), got %d: %+v", len(*log), *log)
 	}
 	// 1. n1 (first block after banner): leading "\n"
 	if !strings.HasPrefix((*log)[0].text, "\n") {
@@ -660,17 +660,25 @@ func TestMainBufferCollapsedVsExpandedGapsAndRewriteReset(t *testing.T) {
 	if strings.HasPrefix((*log)[1].text, "\n") {
 		t.Fatalf("consecutive collapsed block n2 should have 0 blank lines before it, got %q", (*log)[1].text)
 	}
-	// 3. u1 (expanded after collapsed n2): leading "\n"
-	if !strings.HasPrefix((*log)[2].text, "\n") {
-		t.Fatalf("expanded user block u1 should have 1 blank line before it, got %q", (*log)[2].text)
+	// 3. turn-end:turn-1 (compact after collapsed n2): NO leading "\n"
+	if strings.HasPrefix((*log)[2].text, "\n") {
+		t.Fatalf("turn-end timestamp after collapsed n2 should have 0 blank lines before it, got %q", (*log)[2].text)
 	}
-	// 4. t1 (collapsed after expanded u1): leading "\n"
+	// 4. u1 (expanded after turn-end:turn-1): leading "\n"
 	if !strings.HasPrefix((*log)[3].text, "\n") {
-		t.Fatalf("collapsed tool t1 after expanded u1 should have 1 blank line before it, got %q", (*log)[3].text)
+		t.Fatalf("expanded user block u1 should have 1 blank line before it, got %q", (*log)[3].text)
 	}
-	// 5. n3 (collapsed after collapsed t1): NO leading "\n"
-	if strings.HasPrefix((*log)[4].text, "\n") {
-		t.Fatalf("consecutive collapsed block n3 after collapsed t1 should have 0 blank lines before it, got %q", (*log)[4].text)
+	// 5. t1 (collapsed after expanded u1): leading "\n"
+	if !strings.HasPrefix((*log)[4].text, "\n") {
+		t.Fatalf("collapsed tool t1 after expanded u1 should have 1 blank line before it, got %q", (*log)[4].text)
+	}
+	// 6. n3 (collapsed after collapsed t1): NO leading "\n"
+	if strings.HasPrefix((*log)[5].text, "\n") {
+		t.Fatalf("consecutive collapsed block n3 after collapsed t1 should have 0 blank lines before it, got %q", (*log)[5].text)
+	}
+	// 7. turn-end:turn-2 (compact after collapsed n3): NO leading "\n"
+	if strings.HasPrefix((*log)[6].text, "\n") {
+		t.Fatalf("turn-end timestamp after collapsed n3 should have 0 blank lines before it, got %q", (*log)[6].text)
 	}
 
 	// Active tail alignment: a running tool right after collapsed n3 has NO leading blank line.

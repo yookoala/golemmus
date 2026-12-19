@@ -360,12 +360,27 @@ func PartitionTranscriptForMainBuffer(
 		}
 	}
 
+	turnByID := make(map[transcript.TurnID]transcript.Turn, len(snapshot.Turns))
+	for _, turn := range snapshot.Turns {
+		turnByID[turn.ID] = turn
+	}
+	lastVisibleBlockForTurn := make(map[transcript.TurnID]int, len(snapshot.Turns))
+	for i, block := range blocks {
+		if !isTranscriptBlockVisible(block) {
+			continue
+		}
+		if tid := blockTurnID(block); tid != "" {
+			lastVisibleBlockForTurn[tid] = i
+		}
+	}
+
 	// Render each finalized block independently in frozen mode (wrap-safe, ◌ for
 	// started-not-ended background widgets). User prompts render identically to
 	// Focus Mode, including their full-width grey surfaces.
 	finalized = make([]FrozenScrollbackBlock, 0, finalizedCount)
 	for i := 0; i < finalizedCount; i++ {
 		block := blocks[i]
+		emitted := false
 		if block.Group != nil {
 			groupSnap := subsetSnapshotForItems(snapshot, block.Group.Items)
 			rendered, err := renderTranscriptWithOptions(groupSnap, width, "", nil, collapsedMap, nil, transcriptRenderOptions{
@@ -382,6 +397,7 @@ func PartitionTranscriptForMainBuffer(
 					Content:  trimmed,
 					Expanded: strings.Contains(trimmed, "\n") || toolGroupIsExpandedWithBash(*block.Group, nil, bashStates),
 				})
+				emitted = true
 			}
 		} else if block.Item != nil {
 			itemSnap := subsetSnapshotForItems(snapshot, []transcript.Item{*block.Item})
@@ -399,6 +415,20 @@ func PartitionTranscriptForMainBuffer(
 					Content:  trimmed,
 					Expanded: isFinalizedItemExpanded(*block.Item, trimmed, reasoningCollapsed),
 				})
+				emitted = true
+			}
+		}
+		if emitted {
+			if tid := blockTurnID(block); tid != "" {
+				if lastIdx, ok := lastVisibleBlockForTurn[tid]; ok && i == lastIdx {
+					if turn, ok := turnByID[tid]; ok && isTerminalTurnState(turn.State) && turn.FinishedAt != nil {
+						finalized = append(finalized, FrozenScrollbackBlock{
+							Key:      "turn-end:" + string(tid),
+							Content:  renderTurnEndTimestampRow(*turn.FinishedAt, width, now),
+							Expanded: false,
+						})
+					}
+				}
 			}
 		}
 	}
@@ -543,7 +573,45 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			blocks[i] = transcriptRenderBlock{Item: &snapshot.Items[i]}
 		}
 	}
-	for _, block := range blocks {
+	var turnByID map[transcript.TurnID]transcript.Turn
+	var lastVisibleBlockForTurn map[transcript.TurnID]int
+	if !opts.frozen {
+		turnByID = make(map[transcript.TurnID]transcript.Turn, len(snapshot.Turns))
+		for _, turn := range snapshot.Turns {
+			turnByID[turn.ID] = turn
+		}
+		lastVisibleBlockForTurn = make(map[transcript.TurnID]int, len(snapshot.Turns))
+		for i, block := range blocks {
+			if !isTranscriptBlockVisible(block) {
+				continue
+			}
+			if tid := blockTurnID(block); tid != "" {
+				lastVisibleBlockForTurn[tid] = i
+			}
+		}
+	}
+	emitTurnEndTimestamp := func(blockIdx int, block transcriptRenderBlock) {
+		if opts.frozen {
+			return
+		}
+		tid := blockTurnID(block)
+		if tid == "" {
+			return
+		}
+		lastIdx, ok := lastVisibleBlockForTurn[tid]
+		if !ok || blockIdx != lastIdx {
+			return
+		}
+		turn, ok := turnByID[tid]
+		if !ok || !isTerminalTurnState(turn.State) || turn.FinishedAt == nil {
+			return
+		}
+		content.WriteString("\n")
+		content.WriteString(renderTurnEndTimestampRow(*turn.FinishedAt, width, now))
+		rowOwners = append(rowOwners, "")
+		row++
+	}
+	for blockIdx, block := range blocks {
 		if block.Group != nil {
 			entry := renderToolGroupCached(*block.Group, width, expandedItems, cache, runner, opts)
 			currExpanded := entry.isExpanded || entry.rowCount > 1
@@ -632,6 +700,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			}
 			visibleItemCount++
 			prevExpanded = currExpanded
+			emitTurnEndTimestamp(blockIdx, block)
 			continue
 		}
 		item := *block.Item
@@ -978,6 +1047,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 		}
 		visibleItemCount++
 		prevExpanded = currExpanded
+		emitTurnEndTimestamp(blockIdx, block)
 	}
 	if statusBlock := renderLiveStatusBlock(opts.liveStatus, runner, opts.pauseState, width); statusBlock != "" {
 		if visibleItemCount > 0 || hasHeaderBanner {
@@ -1668,13 +1738,14 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, capturedTableI
 	return key
 }
 
-const promptTimeColor = "#4B5563"
+const PromptTimeColor = "#4B5563"
 
-// formatPromptTimeLabel renders a relative timestamp for the prompt widget:
+// FormatPromptTimeLabel renders a relative timestamp for prompt widgets,
+// turn-end timestamps, and the live status bar clock:
 // "HH:MM" for today, "Yesterday, HH:MM" for yesterday, "N days ago, HH:MM"
 // within ten days, and "YYYY-MM-DD, HH:MM" for older dates. All arithmetic is
 // on local-time calendar days.
-func formatPromptTimeLabel(at time.Time, now time.Time) string {
+func FormatPromptTimeLabel(at time.Time, now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -1689,6 +1760,54 @@ func formatPromptTimeLabel(at time.Time, now time.Time) string {
 		return fmt.Sprintf("%d days ago, ", int(nowDay.Sub(atDay)/(24*time.Hour))) + at.Local().Format("15:04")
 	default:
 		return at.Local().Format("2006-01-02, 15:04")
+	}
+}
+
+func renderTurnEndTimestampRow(at time.Time, width int, now time.Time) string {
+	label := FormatPromptTimeLabel(at, now)
+	if width > 0 && ansi.StringWidth(label) > width {
+		label = truncateSingleLine(label, width)
+	}
+	styled := lipgloss.NewStyle().Foreground(lipgloss.Color(PromptTimeColor)).Render(label)
+	pad := max(0, width-ansi.StringWidth(label))
+	return strings.Repeat(" ", pad) + styled
+}
+
+func isTerminalTurnState(state transcript.State) bool {
+	return state == transcript.StateSucceeded ||
+		state == transcript.StateFailed ||
+		state == transcript.StateCanceled ||
+		state == transcript.StateIncomplete
+}
+
+func blockTurnID(block transcriptRenderBlock) transcript.TurnID {
+	if block.Group != nil && len(block.Group.Items) > 0 {
+		return block.Group.Items[len(block.Group.Items)-1].TurnID
+	}
+	if block.Item != nil {
+		return block.Item.TurnID
+	}
+	return ""
+}
+
+func isTranscriptBlockVisible(block transcriptRenderBlock) bool {
+	if block.Group != nil {
+		return len(block.Group.Items) > 0
+	}
+	if block.Item == nil {
+		return false
+	}
+	switch block.Item.Kind {
+	case transcript.KindUserMessage, transcript.KindAssistantText, transcript.KindReasoning:
+		return safeTranscriptText(block.Item.Text) != ""
+	case transcript.KindToolInvocation:
+		return block.Item.Tool != nil
+	case transcript.KindNotice:
+		return strings.TrimSpace(safeTranscriptText(block.Item.Text)) != ""
+	case transcript.KindSubagentSetup:
+		return block.Item.SubagentSetup != nil
+	default:
+		return false
 	}
 }
 
@@ -1723,10 +1842,10 @@ func renderPromptTitleRow(item transcript.Item, width int, now time.Time) string
 	if item.StartedAt == nil {
 		return truncateSingleLine(left, width)
 	}
-	label := formatPromptTimeLabel(*item.StartedAt, now)
+	label := FormatPromptTimeLabel(*item.StartedAt, now)
 	dateWidth := ansi.StringWidth(label)
 	if leftWidth+1+dateWidth <= width {
-		dateStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(promptTimeColor))
+		dateStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(PromptTimeColor))
 		return left + " " + dateStyle.Render(strings.Repeat(" ", width-leftWidth-1-dateWidth)+label)
 	}
 	return truncateSingleLine(left, width)
@@ -1749,7 +1868,7 @@ func renderCollapsedPromptRow(item transcript.Item, highlighted bool, width int,
 	dateLabel := ""
 	dateWidth := 0
 	if item.StartedAt != nil {
-		dateLabel = formatPromptTimeLabel(*item.StartedAt, now)
+		dateLabel = FormatPromptTimeLabel(*item.StartedAt, now)
 		dateWidth = ansi.StringWidth(dateLabel)
 	}
 	previewAvail := avail - labelWidth
@@ -1769,7 +1888,7 @@ func renderCollapsedPromptRow(item transcript.Item, highlighted bool, width int,
 	body := label + lipgloss.NewStyle().Foreground(lipgloss.Color(inputPlaceholder)).Render(previewText)
 	if dateLabel != "" {
 		gap := avail - labelWidth - ansi.StringWidth(previewText) - dateWidth
-		dateStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(promptTimeColor))
+		dateStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(PromptTimeColor))
 		body += strings.Repeat(" ", max(0, gap)) + dateStyle.Render(dateLabel)
 	}
 	return truncateSingleLine(prefix+body, width)

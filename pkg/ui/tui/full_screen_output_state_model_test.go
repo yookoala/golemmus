@@ -508,7 +508,7 @@ func TestFullScreenOutputPreservesReasoningANSIFormattingWhenScrolledPastBlockSt
 	full.OutputBox.Viewport.SetYOffset(rStart + 2)
 
 	viewLines := strings.Split(full.View(), "\n")
-	contentLines := viewLines[:len(viewLines)-1]
+	contentLines := viewLines[:full.contentHeight()]
 	if strings.Contains(ansi.Strip(strings.Join(contentLines, "\n")), "Thinking...") {
 		t.Fatalf("expected Thinking... prefix to be scrolled above view, got %q", contentLines)
 	}
@@ -1673,12 +1673,16 @@ func TestFocusModeBottomBreathingRoomAndMidTranscriptFullHeight(t *testing.T) {
 			t.Fatalf("%s: view rows = %d, want %d", label, len(rows), m.ViewHeight)
 		}
 		// rows[len-1] is statusBar(); rows[len-2] must be the empty breathing-room line;
-		// rows[len-3] must be the last transcript line ("transcript line 40").
+		// rows[len-3] is the right-aligned turn-end timestamp;
+		// rows[len-4] must be the last transcript line ("transcript line 40").
 		if strings.TrimSpace(rows[len(rows)-2]) != "" {
 			t.Fatalf("%s: expected empty breathing-room line directly above statusBar, got %q", label, rows[len(rows)-2])
 		}
-		if !strings.Contains(rows[len(rows)-3], "transcript line 40") {
-			t.Fatalf("%s: expected last transcript line above breathing-room line, got %q", label, rows[len(rows)-3])
+		if strings.TrimSpace(rows[len(rows)-3]) == "" || !strings.HasPrefix(rows[len(rows)-3], " ") {
+			t.Fatalf("%s: expected right-aligned turn-end timestamp above breathing-room line, got %q", label, rows[len(rows)-3])
+		}
+		if !strings.Contains(rows[len(rows)-4], "transcript line 40") {
+			t.Fatalf("%s: expected last transcript line above turn-end timestamp, got %q", label, rows[len(rows)-4])
 		}
 		if pct := m.scrollPercent(); pct != "100%" {
 			t.Fatalf("%s: scrollPercent() = %q, want 100%%", label, pct)
@@ -1902,4 +1906,157 @@ func TestFocusModeForceQuitPrompt(t *testing.T) {
 	if !strings.Contains(modalView, "[ Yes ]") || !strings.Contains(modalView, "[ No ]") {
 		t.Fatalf("Focus Mode TableModal View() hid Force-Quit prompt:\n%s", modalView)
 	}
+}
+
+func TestFocusModeFollowPillVisibilityInteractionAndStability(t *testing.T) {
+	model := NewBasicStateModel()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 80, Height: 14})
+	model = updated.(BasicStateModel)
+
+	if err := model.Conversation.AppendUserMessageForTurn("u1", "turn-1", "long transcript", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Conversation.Transcript.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Conversation.Transcript.StartTextRun("a1", "turn-1", "gen-1", transcript.KindAssistantText); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for i := 1; i <= 40; i++ {
+		lines = append(lines, fmt.Sprintf("focus line %d", i))
+	}
+	if err := model.Conversation.Transcript.AppendText("a1", strings.Join(lines, "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Conversation.Transcript.FinishGeneration("turn-1", "gen-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.Conversation.Transcript.FinishTurn("turn-1", transcript.StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	model.OutputBox.Refresh()
+
+	fsModel, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	fs := fsModel.(FullScreenOutputStateModel)
+	fs.MouseMode = true
+
+	// 1. At bottom initially -> pill is hidden.
+	if fs.showFollowPill() {
+		t.Fatal("follow pill must be hidden when at bottom")
+	}
+	bottomView := ansi.Strip(fs.View())
+	if strings.Contains(bottomView, "Jump to bottom") || strings.Contains(bottomView, "Follow latest") {
+		t.Fatalf("unexpected follow pill when at bottom:\n%s", bottomView)
+	}
+
+	// 2. Scroll 1 line up from bottom -> idle pill appears directly above statusBar(), no square brackets, exact ViewHeight rows.
+	fs.scroll(-1)
+	if !fs.showFollowPill() {
+		t.Fatal("expected follow pill when scrolled 1 line up from bottom")
+	}
+	idleRows := strings.Split(ansi.Strip(fs.View()), "\n")
+	if len(idleRows) != fs.ViewHeight {
+		t.Fatalf("idle pill view rows = %d, want %d", len(idleRows), fs.ViewHeight)
+	}
+	pillRow := idleRows[len(idleRows)-2]
+	if !strings.Contains(pillRow, "↓ Jump to bottom (End / G)") {
+		t.Fatalf("idle follow pill row = %q, want ↓ Jump to bottom (End / G)", pillRow)
+	}
+	if strings.ContainsAny(pillRow, "[]") {
+		t.Fatalf("follow pill must not contain square brackets: %q", pillRow)
+	}
+	// Verify no oscillation when scrolling 1 line back down.
+	fs.scroll(1)
+	if fs.showFollowPill() {
+		t.Fatal("scrolling 1 line back down to bottom should hide follow pill without oscillation")
+	}
+
+	// 3. Active streaming shows distinct pill text "↓ Follow latest (End / G)".
+	fs.Receiving = true
+	fs.scroll(-5)
+	activeRows := strings.Split(ansi.Strip(fs.View()), "\n")
+	activePill := activeRows[len(activeRows)-2]
+	if !strings.Contains(activePill, "↓ Follow latest (End / G)") {
+		t.Fatalf("active follow pill row = %q, want ↓ Follow latest (End / G)", activePill)
+	}
+	if strings.ContainsAny(activePill, "[]") {
+		t.Fatalf("active follow pill must not contain square brackets: %q", activePill)
+	}
+
+	// 4. Pressing 'G' jumps to bottom and hides the pill.
+	next, _ := fs.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	fs = next.(FullScreenOutputStateModel)
+	if fs.showFollowPill() || !fs.OutputBox.Viewport.AtBottom() {
+		t.Fatalf("pressing G should jump to bottom and hide pill: show=%v atBottom=%v", fs.showFollowPill(), fs.OutputBox.Viewport.AtBottom())
+	}
+
+	// 5. Pressing End jumps to bottom and hides the pill.
+	fs.scroll(-8)
+	if !fs.showFollowPill() {
+		t.Fatal("expected follow pill after scrolling up")
+	}
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	fs = next.(FullScreenOutputStateModel)
+	if fs.showFollowPill() || !fs.OutputBox.Viewport.AtBottom() {
+		t.Fatalf("pressing End should jump to bottom and hide pill: show=%v atBottom=%v", fs.showFollowPill(), fs.OutputBox.Viewport.AtBottom())
+	}
+
+	// 6. Clicking the pill row in mouse mode jumps to bottom and hides the pill.
+	fs.scroll(-6)
+	if !fs.showFollowPill() {
+		t.Fatal("expected follow pill before mouse click")
+	}
+	next, _ = fs.Update(tea.MouseMsg{
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+		X:      fs.ViewWidth / 2,
+		Y:      fs.ViewHeight - 2,
+	})
+	fs = next.(FullScreenOutputStateModel)
+	if fs.showFollowPill() || !fs.OutputBox.Viewport.AtBottom() {
+		t.Fatalf("clicking pill row in mouse mode should jump to bottom and hide pill: show=%v atBottom=%v", fs.showFollowPill(), fs.OutputBox.Viewport.AtBottom())
+	}
+
+	// 7. Regression: navigating downward with j/down and pgdown while scrolled up
+	// never occludes FocusedRow behind the follow pill.
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyHome})
+	fs = next.(FullScreenOutputStateModel)
+	if !fs.showFollowPill() {
+		t.Fatal("expected follow pill when scrolled to top")
+	}
+	assertFocusedRowVisibleAbovePill := func(step string, m FullScreenOutputStateModel) {
+		t.Helper()
+		ch := m.contentHeight()
+		if m.OutputBox.FocusedRow < m.OutputBox.Viewport.YOffset || m.OutputBox.FocusedRow >= m.OutputBox.Viewport.YOffset+ch {
+			t.Fatalf("%s: FocusedRow=%d outside visible slice [%d, %d) (showPill=%v)", step, m.OutputBox.FocusedRow, m.OutputBox.Viewport.YOffset, m.OutputBox.Viewport.YOffset+ch, m.showFollowPill())
+		}
+		allLines := m.displayLines()
+		wantLine := ansi.Strip(allLines[m.OutputBox.FocusedRow])
+		viewRows := strings.Split(ansi.Strip(m.View()), "\n")
+		contentRows := viewRows[:ch]
+		rel := m.OutputBox.FocusedRow - m.OutputBox.Viewport.YOffset
+		if contentRows[rel] != wantLine {
+			t.Fatalf("%s: rendered content row[%d] = %q, want focused line %q", step, rel, contentRows[rel], wantLine)
+		}
+	}
+	// Step down enough times to cross YOffset+contentHeight()-1 several times with both 'j' and KeyDown.
+	for i := 0; i < fs.ViewHeight+5; i++ {
+		key := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}}
+		if i%2 == 1 {
+			key = tea.KeyMsg{Type: tea.KeyDown}
+		}
+		next, _ = fs.Update(key)
+		fs = next.(FullScreenOutputStateModel)
+		assertFocusedRowVisibleAbovePill(fmt.Sprintf("step-down-%d", i), fs)
+	}
+	// Jump back to top and press PgDown -> focused row must remain visible above the follow pill.
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyHome})
+	fs = next.(FullScreenOutputStateModel)
+	next, _ = fs.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	fs = next.(FullScreenOutputStateModel)
+	if !fs.showFollowPill() {
+		t.Fatal("expected follow pill to remain visible after single PgDown on 40-line transcript")
+	}
+	assertFocusedRowVisibleAbovePill("pgdown", fs)
 }

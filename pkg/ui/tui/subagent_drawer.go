@@ -339,7 +339,7 @@ func (m BasicStateModel) backgroundDrawerView(width int) string {
 				icon = bashDrawerStatusIcon(item.Status)
 			}
 			if item.Running {
-				icon = component.RenderPauseAwareSpinner(m.statusSpinner.View(), item.PauseState)
+				icon = component.RenderPauseAwareSpinner(m.OutputBox.SpinnerView(), item.PauseState)
 			}
 			modeBadge := ""
 			if item.Kind == bgDrawerSubagent {

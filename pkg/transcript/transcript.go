@@ -129,8 +129,9 @@ type ToolInvocation struct {
 }
 
 type Turn struct {
-	ID    TurnID `json:"id"`
-	State State  `json:"state"`
+	ID         TurnID     `json:"id"`
+	State      State      `json:"state"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
 type Generation struct {
@@ -224,7 +225,9 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 		Generations: make([]Generation, len(snapshot.Generations)),
 		Items:       make([]Item, len(snapshot.Items)),
 	}
-	copy(clone.Turns, snapshot.Turns)
+	for index, turn := range snapshot.Turns {
+		clone.Turns[index] = cloneTurn(turn)
+	}
 	copy(clone.Generations, snapshot.Generations)
 	for index, item := range snapshot.Items {
 		clone.Items[index] = cloneItem(item)
@@ -666,7 +669,12 @@ func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 	if !isTerminalState(outcome) {
 		return fmt.Errorf("state %q is not a terminal outcome", outcome)
 	}
+	now := time.Now()
 	turn.State = outcome
+	if turn.FinishedAt == nil {
+		finished := now
+		turn.FinishedAt = &finished
+	}
 	t.turns[turnID] = turn
 	for id, generation := range t.generations {
 		if generation.TurnID == turnID && generation.State == StateRunning {
@@ -674,7 +682,6 @@ func (t *Transcript) finishTurnLocked(turnID TurnID, outcome State) error {
 			t.generations[id] = generation
 		}
 	}
-	now := time.Now()
 	for index := range t.items {
 		item := &t.items[index]
 		if item.TurnID != turnID {
@@ -710,7 +717,7 @@ func (t *Transcript) snapshotLocked() Snapshot {
 		Items:       make([]Item, len(t.items)),
 	}
 	for _, turn := range t.turns {
-		snapshot.Turns = append(snapshot.Turns, turn)
+		snapshot.Turns = append(snapshot.Turns, cloneTurn(turn))
 	}
 	for _, generation := range t.generations {
 		snapshot.Generations = append(snapshot.Generations, generation)
@@ -832,7 +839,7 @@ func Restore(snapshot Snapshot) (*Transcript, error) {
 	}
 	transcript := New()
 	for _, turn := range snapshot.Turns {
-		transcript.turns[turn.ID] = turn
+		transcript.turns[turn.ID] = cloneTurn(turn)
 	}
 	for _, generation := range snapshot.Generations {
 		transcript.generations[generation.ID] = generation
@@ -936,6 +943,14 @@ func (t *Transcript) validateGeneration(turnID TurnID, generationID GenerationID
 func (t *Transcript) appendItem(item Item) {
 	t.itemIndex[item.ID] = len(t.items)
 	t.items = append(t.items, item)
+}
+
+func cloneTurn(turn Turn) Turn {
+	if turn.FinishedAt != nil {
+		finished := *turn.FinishedAt
+		turn.FinishedAt = &finished
+	}
+	return turn
 }
 
 func cloneItem(item Item) Item {

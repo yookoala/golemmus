@@ -802,3 +802,59 @@ func TestTranscriptAddNoticeWithTargetRoundTripsJSON(t *testing.T) {
 		t.Fatalf("restored notice TargetItemID = %q, want tool-bash-1", restoredSnap.Items[0].TargetItemID)
 	}
 }
+
+func TestTranscriptTurnFinishedAtStampedAndDeepCopied(t *testing.T) {
+	model := New()
+	if err := model.AddUserMessage("u1", "turn-1", "hello", "gpt-5", "openai"); err != nil {
+		t.Fatal(err)
+	}
+	runningSnap := model.Snapshot()
+	if len(runningSnap.Turns) != 1 || runningSnap.Turns[0].FinishedAt != nil {
+		t.Fatalf("running turn should not have FinishedAt, got %+v", runningSnap.Turns)
+	}
+
+	before := time.Now()
+	if err := model.FinishTurn("turn-1", StateSucceeded); err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now()
+
+	snap := model.Snapshot()
+	if len(snap.Turns) != 1 || snap.Turns[0].FinishedAt == nil {
+		t.Fatalf("finished turn missing FinishedAt: %+v", snap.Turns)
+	}
+	origFinished := *snap.Turns[0].FinishedAt
+	if origFinished.Before(before) || origFinished.After(after) {
+		t.Fatalf("Turn.FinishedAt = %v, want between %v and %v", origFinished, before, after)
+	}
+
+	// Mutating the snapshot's FinishedAt pointer must not alias the transcript's copy.
+	mutated := origFinished.Add(-24 * time.Hour)
+	*snap.Turns[0].FinishedAt = mutated
+	freshSnap := model.Snapshot()
+	if !freshSnap.Turns[0].FinishedAt.Equal(origFinished) {
+		t.Fatalf("Snapshot did not deep-copy Turn.FinishedAt: got %v, want %v", *freshSnap.Turns[0].FinishedAt, origFinished)
+	}
+
+	// JSON round-trip and Restore deep-copy Turn.FinishedAt.
+	encoded, err := json.Marshal(freshSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Snapshot
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Turns[0].FinishedAt == nil || !decoded.Turns[0].FinishedAt.Equal(origFinished) {
+		t.Fatalf("JSON round-trip Turn.FinishedAt = %v, want %v", decoded.Turns[0].FinishedAt, origFinished)
+	}
+	restored, err := Restore(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*decoded.Turns[0].FinishedAt = mutated
+	restoredSnap := restored.Snapshot()
+	if restoredSnap.Turns[0].FinishedAt == nil || !restoredSnap.Turns[0].FinishedAt.Equal(origFinished) {
+		t.Fatalf("Restore did not deep-copy Turn.FinishedAt: got %v, want %v", restoredSnap.Turns[0].FinishedAt, origFinished)
+	}
+}
