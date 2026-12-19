@@ -644,7 +644,7 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 		c.respond(*response)
 		return
 	}
-	cancel, replayed, oldestSeq := runtime.Journal.subscribe(params.FromSeq, c.deliverEvent)
+	cancel, replayed, stateSnapshots, oldestSeq := runtime.Journal.subscribe(params.FromSeq, c.deliverEvent)
 	c.replaceSubscribeCancel(cancel)
 	attachSeq := params.FromSeq
 	if len(replayed) > 0 {
@@ -661,6 +661,12 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 	response.Result = result
 	attachResponse := *response
 	queued := c.enqueue(outboundFrame{response: &attachResponse})
+	for _, frame := range stateSnapshots {
+		if !queued {
+			break
+		}
+		queued = c.queueEvent(frame)
+	}
 	for _, frame := range replayed {
 		if !queued {
 			break

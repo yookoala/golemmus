@@ -492,9 +492,10 @@ func (t *hubTransport) abort() {
 
 // resumeSessionOverHub runs the hub-side resume pick: sessions_newest_available
 // followed by the shared AttachHubSession handshake (sessions_attach, then
-// restore_commit or transcript_tail, then events_subscribe). A missing or
-// ineligible row returns false so the caller can fall back to a fresh session
-// without an error.
+// restore_commit or transcript_tail). events_subscribe is deferred until
+// RemoteAgentClient.Subscribe() registers the TUI subscriber so initial state
+// snapshots are not dropped. A missing or ineligible row returns false so the
+// caller can fall back to a fresh session without an error.
 func resumeSessionOverHub(l *slog.Logger, client *tui.RemoteAgentClient, directory string) bool {
 	summary, available, err := client.NewestAvailableSession(directory)
 	if err != nil {

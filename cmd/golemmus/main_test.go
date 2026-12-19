@@ -2414,9 +2414,11 @@ func TestResumeOverHubCarriesAgentFlags(t *testing.T) {
 
 // TestResumeSessionOverHubColdAndLiveAttach verifies that resumeSessionOverHub
 // runs the shared AttachHubSession handshake for both cold restores
-// (AttachID != "" -> restore_commit -> events_subscribe) and live detached
-// sessions (AttachID == "" -> transcript_tail -> events_subscribe), populating
-// client.InitialAttach() with the full window, HasMore, and session metadata.
+// (AttachID != "" -> restore_commit) and live detached sessions
+// (AttachID == "" -> transcript_tail) WITHOUT prematurely sending
+// events_subscribe, and that calling client.Subscribe() afterward sends
+// events_subscribe with FromSeq == AttachSeq and SessionID == session.ID and
+// delivers EventKindModelState snapshots to the subscriber.
 func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 	t.Run("cold_restore", func(t *testing.T) {
 		clientSide, serverSide := net.Pipe()
@@ -2472,7 +2474,7 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 					mu.Lock()
 					_ = json.Unmarshal(req.Params, &subParams)
 					mu.Unlock()
-					result = wire.EventsSubscribeResult{}
+					result = wire.EventsSubscribeResult{AttachSeq: 7}
 				default:
 					result = map[string]bool{"ok": true}
 				}
@@ -2482,6 +2484,20 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 				}
 				if err := encoder.Encode(wire.Response{ID: req.ID, Result: encoded}); err != nil {
 					return
+				}
+				if req.Method == wire.MethodEventsSubscribe {
+					stateFrame, _ := json.Marshal(wire.EventFrame{
+						Seq:  0,
+						Kind: agent.EventKindModelState,
+						ModelState: &agent.ModelState{
+							ProviderKey:  "anthropic",
+							ProviderName: "Anthropic",
+							ModelID:      "claude-sonnet",
+						},
+					})
+					if err := encoder.Encode(wire.Notification{Method: wire.NotifyEvent, Params: stateFrame}); err != nil {
+						return
+					}
 				}
 			}
 		}()
@@ -2506,24 +2522,39 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 			t.Fatal("InitialAttach.HasMore = false, want true (TotalItems=5 > len=1)")
 		}
 
+		// resumeSessionOverHub must NOT send events_subscribe prematurely.
 		mu.Lock()
 		gotMethods := append([]string(nil), methods...)
-		gotSub := subParams
 		mu.Unlock()
-		wantMethods := []string{
+		wantBeforeSub := []string{
 			wire.MethodSessionsNewestAvailable,
 			wire.MethodSessionsAttach,
 			wire.MethodRestoreCommit,
-			wire.MethodEventsSubscribe,
 		}
-		if len(gotMethods) != len(wantMethods) {
-			t.Fatalf("RPC sequence = %v, want %v", gotMethods, wantMethods)
+		if len(gotMethods) != len(wantBeforeSub) {
+			t.Fatalf("RPC sequence before Subscribe = %v, want %v", gotMethods, wantBeforeSub)
 		}
-		for i := range wantMethods {
-			if gotMethods[i] != wantMethods[i] {
-				t.Fatalf("RPC[%d] = %q, want %q (full=%v)", i, gotMethods[i], wantMethods[i], gotMethods)
+		for i := range wantBeforeSub {
+			if gotMethods[i] != wantBeforeSub[i] {
+				t.Fatalf("RPC[%d] = %q, want %q (full=%v)", i, gotMethods[i], wantBeforeSub[i], gotMethods)
 			}
 		}
+
+		// Calling client.Subscribe() sends events_subscribe with AttachSeq and
+		// SessionID and delivers the Seq=0 ModelState snapshot to the subscriber.
+		events, cancel := client.Subscribe()
+		defer cancel()
+		select {
+		case ev := <-events:
+			if ev.Kind != agent.EventKindModelState || ev.ModelState == nil || ev.ModelState.ModelID != "claude-sonnet" || ev.ModelState.ProviderName != "Anthropic" {
+				t.Fatalf("delivered event = %+v, want ModelState Anthropic/claude-sonnet", ev)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ModelState event after Subscribe")
+		}
+		mu.Lock()
+		gotSub := subParams
+		mu.Unlock()
 		if gotSub.SessionID != "sess-cold" || gotSub.FromSeq != 7 {
 			t.Fatalf("events_subscribe params = %+v, want session=sess-cold from_seq=7", gotSub)
 		}
@@ -2583,7 +2614,7 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 					mu.Lock()
 					_ = json.Unmarshal(req.Params, &subParams)
 					mu.Unlock()
-					result = wire.EventsSubscribeResult{}
+					result = wire.EventsSubscribeResult{AttachSeq: 42}
 				default:
 					result = map[string]bool{"ok": true}
 				}
@@ -2593,6 +2624,20 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 				}
 				if err := encoder.Encode(wire.Response{ID: req.ID, Result: encoded}); err != nil {
 					return
+				}
+				if req.Method == wire.MethodEventsSubscribe {
+					stateFrame, _ := json.Marshal(wire.EventFrame{
+						Seq:  0,
+						Kind: agent.EventKindModelState,
+						ModelState: &agent.ModelState{
+							ProviderKey:  "openai",
+							ProviderName: "OpenAI",
+							ModelID:      "gpt-5",
+						},
+					})
+					if err := encoder.Encode(wire.Notification{Method: wire.NotifyEvent, Params: stateFrame}); err != nil {
+						return
+					}
 				}
 			}
 		}()
@@ -2617,24 +2662,39 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 			t.Fatal("InitialAttach.HasMore = false, want true")
 		}
 
+		// resumeSessionOverHub must NOT send events_subscribe prematurely.
 		mu.Lock()
 		gotMethods := append([]string(nil), methods...)
-		gotSub := subParams
 		mu.Unlock()
-		wantMethods := []string{
+		wantBeforeSub := []string{
 			wire.MethodSessionsNewestAvailable,
 			wire.MethodSessionsAttach,
 			wire.MethodTranscriptTail,
-			wire.MethodEventsSubscribe,
 		}
-		if len(gotMethods) != len(wantMethods) {
-			t.Fatalf("RPC sequence = %v, want %v", gotMethods, wantMethods)
+		if len(gotMethods) != len(wantBeforeSub) {
+			t.Fatalf("RPC sequence before Subscribe = %v, want %v", gotMethods, wantBeforeSub)
 		}
-		for i := range wantMethods {
-			if gotMethods[i] != wantMethods[i] {
-				t.Fatalf("RPC[%d] = %q, want %q (full=%v)", i, gotMethods[i], wantMethods[i], gotMethods)
+		for i := range wantBeforeSub {
+			if gotMethods[i] != wantBeforeSub[i] {
+				t.Fatalf("RPC[%d] = %q, want %q (full=%v)", i, gotMethods[i], wantBeforeSub[i], gotMethods)
 			}
 		}
+
+		// Calling client.Subscribe() sends events_subscribe with AttachSeq and
+		// SessionID and delivers the Seq=0 ModelState snapshot to the subscriber.
+		events, cancel := client.Subscribe()
+		defer cancel()
+		select {
+		case ev := <-events:
+			if ev.Kind != agent.EventKindModelState || ev.ModelState == nil || ev.ModelState.ModelID != "gpt-5" || ev.ModelState.ProviderName != "OpenAI" {
+				t.Fatalf("delivered event = %+v, want ModelState OpenAI/gpt-5", ev)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for ModelState event after Subscribe")
+		}
+		mu.Lock()
+		gotSub := subParams
+		mu.Unlock()
 		if gotSub.SessionID != "sess-live" || gotSub.FromSeq != 42 {
 			t.Fatalf("events_subscribe params = %+v, want session=sess-live from_seq=42", gotSub)
 		}

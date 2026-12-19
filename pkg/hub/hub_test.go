@@ -160,7 +160,7 @@ func TestHubServeConnRoundTrip(t *testing.T) {
 	if last := rt.Journal.lastSeq(); last != lastSeq {
 		t.Fatalf("journal last seq = %d, client last seq = %d", last, lastSeq)
 	}
-	_, replayed, oldest := rt.Journal.subscribe(0, nil)
+	_, replayed, _, oldest := rt.Journal.subscribe(0, nil)
 	if oldest != 0 {
 		t.Fatalf("oldest = %d, want 0", oldest)
 	}
@@ -225,4 +225,144 @@ func TestHubServeConnClosesHubSideOnExit(t *testing.T) {
 	if !tracked.closed.Load() {
 		t.Fatal("ServeConn exited without closing the hub end of the stream")
 	}
+}
+
+// TestHubEventsSubscribeStateSnapshots verifies that events_subscribe with
+// FromSeq == AttachSeq delivers cached ModelState, AgentState, and
+// ExecutorState snapshots with Seq == 0 without changing AttachSeq, while
+// FromSeq == 0 replays the sequenced frames without duplicating them.
+func TestHubEventsSubscribeStateSnapshots(t *testing.T) {
+	server := streamingMockServer(t, "noop")
+	defer server.Close()
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	go a.Run()
+	rt := NewRuntime(a)
+	h, err := New(rt)
+	if err != nil {
+		t.Fatalf("hub new: %v", err)
+	}
+	defer func() {
+		h.Close()
+		if err := a.Exit(); err != nil {
+			t.Errorf("agent exit: %v", err)
+		}
+	}()
+
+	// Wait until the runtime has journaled its initial ModelState, AgentState,
+	// and ExecutorState frames.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, replayed, _, _ := rt.Journal.subscribe(0, nil)
+		seen := make(map[agent.EventKind]bool)
+		for _, frame := range replayed {
+			seen[frame.Kind] = true
+		}
+		if seen[agent.EventKindModelState] && seen[agent.EventKindAgentState] && seen[agent.EventKindExecutorState] {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for initial state frames, saw %v", seen)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	attachSeq := rt.Journal.lastSeq()
+	if attachSeq == 0 {
+		t.Fatal("expected non-zero attachSeq after initial state events")
+	}
+
+	// Subscribe with FromSeq == attachSeq over the wire and verify Seq == 0
+	// state snapshots arrive right after EventsSubscribeResult.
+	t.Run("from_attach_seq", func(t *testing.T) {
+		hubSide, clientSide := net.Pipe()
+		go h.ServeConn(hubSide)
+		defer clientSide.Close()
+
+		client := tui.NewRemoteAgentClient(clientSide)
+		defer client.Close()
+		attach, err := client.AttachSession(rt.SessionID())
+		if err != nil {
+			t.Fatalf("attach session: %v", err)
+		}
+		if attach.AttachSeq < attachSeq {
+			t.Fatalf("AttachSeq = %d, want >= %d", attach.AttachSeq, attachSeq)
+		}
+		client.SetInitialAttach(tui.AttachedSession{Attach: attach})
+		events, cancel := client.Subscribe()
+		defer cancel()
+
+		got := make(map[agent.EventKind]*agent.Event)
+		waitDeadline := time.After(5 * time.Second)
+		for len(got) < 3 {
+			select {
+			case ev := <-events:
+				if ev.Kind == agent.EventKindModelState || ev.Kind == agent.EventKindAgentState || ev.Kind == agent.EventKindExecutorState {
+					if ev.Seq != 0 {
+						t.Fatalf("expected Seq == 0 for state snapshot %s, got %d", ev.Kind, ev.Seq)
+					}
+					got[ev.Kind] = ev
+				}
+			case <-waitDeadline:
+				t.Fatalf("timed out waiting for state snapshots; got %v", got)
+			}
+		}
+		if got[agent.EventKindModelState].ModelState == nil || got[agent.EventKindModelState].ModelState.ModelID == "" {
+			t.Fatalf("model_state snapshot missing ModelID: %+v", got[agent.EventKindModelState])
+		}
+		if got[agent.EventKindAgentState].AgentState == nil {
+			t.Fatalf("agent_state snapshot missing payload: %+v", got[agent.EventKindAgentState])
+		}
+		if got[agent.EventKindExecutorState].ExecutorState == nil {
+			t.Fatalf("executor_state snapshot missing payload: %+v", got[agent.EventKindExecutorState])
+		}
+	})
+
+	// Subscribe with FromSeq == 0 and verify state frames are replayed once
+	// with their original non-zero Seq (no duplicate Seq == 0 snapshots).
+	t.Run("from_zero_no_duplicates", func(t *testing.T) {
+		hubSide, clientSide := net.Pipe()
+		go h.ServeConn(hubSide)
+		defer clientSide.Close()
+
+		client := tui.NewRemoteAgentClient(clientSide)
+		defer client.Close()
+		if _, err := client.ViewSession(rt.SessionID()); err != nil {
+			t.Fatalf("view session: %v", err)
+		}
+		events, cancel := client.Subscribe()
+		defer cancel()
+
+		counts := make(map[agent.EventKind]int)
+		waitDeadline := time.After(5 * time.Second)
+		for counts[agent.EventKindModelState] == 0 || counts[agent.EventKindAgentState] == 0 || counts[agent.EventKindExecutorState] == 0 {
+			select {
+			case ev := <-events:
+				if ev.Kind == agent.EventKindModelState || ev.Kind == agent.EventKindAgentState || ev.Kind == agent.EventKindExecutorState {
+					if ev.Seq == 0 {
+						t.Fatalf("unexpected Seq == 0 duplicate snapshot for %s when FromSeq == 0", ev.Kind)
+					}
+					counts[ev.Kind]++
+				}
+			case <-waitDeadline:
+				t.Fatalf("timed out waiting for replayed state frames; counts=%v", counts)
+			}
+		}
+		// Drain briefly to ensure no extra duplicate state frames were queued.
+		drain := time.After(50 * time.Millisecond)
+		for {
+			select {
+			case ev := <-events:
+				if ev.Kind == agent.EventKindModelState || ev.Kind == agent.EventKindAgentState || ev.Kind == agent.EventKindExecutorState {
+					counts[ev.Kind]++
+				}
+			case <-drain:
+				for _, kind := range []agent.EventKind{agent.EventKindModelState, agent.EventKindAgentState, agent.EventKindExecutorState} {
+					if counts[kind] != 1 {
+						t.Fatalf("count[%s] = %d, want 1 (no duplicates)", kind, counts[kind])
+					}
+				}
+				return
+			}
+		}
+	})
 }

@@ -618,3 +618,75 @@ func TestRemoteClientDispatchPreservesTerminalEndEventWhenFull(t *testing.T) {
 		t.Fatal("terminal End=true event was dropped when subscriber channel was full")
 	}
 }
+
+func TestRemoteClientSubscribeUsesInitialAttach(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	client.SetInitialAttach(AttachedSession{
+		Attach: wire.SessionsAttachResult{
+			SessionID: "sess-resumed",
+			Role:      "controller",
+			AttachSeq: 15,
+		},
+	})
+
+	type subscription struct {
+		events <-chan *agent.Event
+		cancel func()
+	}
+	subscribed := make(chan subscription, 1)
+	go func() {
+		events, cancel := client.Subscribe()
+		subscribed <- subscription{events: events, cancel: cancel}
+	}()
+
+	req := fake.awaitRequest(t)
+	if req.Method != wire.MethodEventsSubscribe {
+		t.Fatalf("request method = %q, want %q", req.Method, wire.MethodEventsSubscribe)
+	}
+	var params wire.EventsSubscribeParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		t.Fatalf("unmarshal events_subscribe params: %v", err)
+	}
+	if params.FromSeq != 15 || params.SessionID != "sess-resumed" {
+		t.Fatalf("events_subscribe params = %+v, want FromSeq=15 SessionID=sess-resumed", params)
+	}
+
+	// Respond to events_subscribe and immediately push a Seq=0 ModelState
+	// snapshot (exactly as Hub.handleSubscribe does). Because Subscribe()
+	// registered the local subscriber before sending events_subscribe, the
+	// snapshot must not be dropped.
+	fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 15})})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{
+		Seq:  0,
+		Kind: agent.EventKindModelState,
+		ModelState: &agent.ModelState{
+			ProviderKey:  "openai",
+			ProviderName: "OpenAI",
+			ModelID:      "gpt-5",
+		},
+	})
+	// A stale frame at or below AttachSeq (15) must be ignored, while a newer
+	// frame (16) must be delivered.
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 15, Kind: agent.EventKindTurn, Content: "stale"})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{Seq: 16, Kind: agent.EventKindTurn, Content: "live"})
+
+	var sub subscription
+	select {
+	case sub = <-subscribed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Subscribe did not return after events_subscribe response")
+	}
+	defer sub.cancel()
+
+	first := readEvent(t, sub.events)
+	if first.Kind != agent.EventKindModelState || first.Seq != 0 || first.ModelState == nil || first.ModelState.ModelID != "gpt-5" || first.ModelState.ProviderName != "OpenAI" {
+		t.Fatalf("first event = %+v, want Seq=0 ModelState OpenAI/gpt-5", first)
+	}
+	second := readEvent(t, sub.events)
+	if second.Seq != 16 || second.Content != "live" {
+		t.Fatalf("second event = %+v, want Seq=16 live (Seq=15 should be filtered)", second)
+	}
+}

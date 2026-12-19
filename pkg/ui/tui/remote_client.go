@@ -365,16 +365,22 @@ func (c *RemoteAgentClient) Send(request *agent.Request) error {
 }
 
 // Subscribe returns a channel fed with hub event frames (journal replay plus
-// live events, from sequence 0 on first attach) and a cancel that detaches
-// the local consumer.
+// live events, from sequence 0 on first attach or from InitialAttach's cursor
+// on startup resume) and a cancel that detaches the local consumer.
 func (c *RemoteAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	subscriber := make(chan *agent.Event, 4096)
 	c.eventMu.Lock()
 	c.eventSubs[subscriber] = struct{}{}
 	c.eventMu.Unlock()
 	c.attachOnce.Do(func() {
+		params := wire.EventsSubscribeParams{FromSeq: 0}
+		if attached, ok := c.InitialAttach(); ok {
+			params.FromSeq = attached.Attach.AttachSeq
+			params.SessionID = attached.Attach.SessionID
+			c.lastSeq.Store(attached.Attach.AttachSeq)
+		}
 		var attach wire.EventsSubscribeResult
-		c.attachErr = c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: 0}, &attach)
+		c.attachErr = c.call(wire.MethodEventsSubscribe, params, &attach)
 	})
 	var once sync.Once
 	cancel := func() {

@@ -205,8 +205,10 @@ type AttachedSession struct {
 
 // AttachHubSession performs the RPC sequence of one hub attach (controller
 // claim or viewer join): sessions_attach / sessions_view, then the windowed
-// restore handshake for a cold row or the transcript tail for a live join, and
-// finally WatchSession so the event stream starts at AttachSeq.
+// restore handshake for a cold row or the transcript tail for a live join.
+// Callers that already have a local subscriber registered (e.g. runHubAttach)
+// follow up with client.WatchSession; startup resume defers events_subscribe
+// until RemoteAgentClient.Subscribe registers the TUI subscriber.
 func AttachHubSession(client HubClient, sessionID string, viewer bool) (AttachedSession, error) {
 	var attach wire.SessionsAttachResult
 	var err error
@@ -246,17 +248,17 @@ func AttachHubSession(client HubClient, sessionID string, viewer bool) (Attached
 		result.Window = tail.Window
 		result.HasMore = tail.HasMore
 	}
-	if watchErr := client.WatchSession(result.Attach); watchErr != nil {
-		return AttachedSession{}, watchErr
-	}
 	return result, nil
 }
 
 // runHubAttach performs the RPC sequence of one hub attach (controller claim
-// or viewer join) via AttachHubSession and maps the outcome into a browser
-// attach result message.
+// or viewer join) via AttachHubSession, re-points the event stream via
+// WatchSession, and maps the outcome into a browser attach result message.
 func runHubAttach(client HubClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
 	attached, err := AttachHubSession(client, row.ID, viewer)
+	if err == nil {
+		err = client.WatchSession(attached.Attach)
+	}
 	msg := sessionBrowserAttachResultMsg{
 		Row:     row,
 		Viewer:  viewer,
