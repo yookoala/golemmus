@@ -777,6 +777,7 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 	}
 	h.sup.notifyRuntimeState(runtime, summary.ID, RoleWireController, h.sup.publicState(runtime))
 	ps := runtime.PauseStatus()
+	runtime.pushQueueUpdateTo(c)
 	return wire.SessionsAttachResult{
 		SessionID:     summary.ID,
 		Role:          RoleWireController,
@@ -826,6 +827,7 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 
 	if !cold {
 		ps := runtime.PauseStatus()
+		runtime.pushQueueUpdateTo(c)
 		return wire.SessionsAttachResult{
 			SessionID:     params.SessionID,
 			Role:          RoleWireController,
@@ -874,6 +876,7 @@ func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string
 
 	if !cold {
 		ps := runtime.PauseStatus()
+		runtime.pushQueueUpdateTo(c)
 		return wire.SessionsAttachResult{
 			SessionID:     params.SessionID,
 			Role:          RoleWireController,
@@ -958,6 +961,7 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 	h.sup.reconcileRuntime(runtime)
 	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, h.sup.publicState(runtime))
 	ps := runtime.PauseStatus()
+	runtime.pushQueueUpdateTo(c)
 	return wire.SessionsAttachResult{
 		SessionID:     params.SessionID,
 		Role:          RoleWireViewer,
@@ -1075,12 +1079,6 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			}
 			rt.notifyPauseStatus(ps)
 		}
-		if event.Kind == agent.EventKindTurn && event.SubagentID == "" {
-			// Feed the turn-end hook (decision 012): the recorder already
-			// classifies main-turn events here, so the hook rides the exact
-			// same stream instead of a parallel channel.
-			rt.onTurnEvent(event)
-		}
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)
 		rt.projMu.Unlock()
@@ -1088,6 +1086,12 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			rt.persistSubagent(event.Subagent.SubagentID, event.Subagent)
 		}
 		rt.Journal.append(wire.EventFrameOf(event))
+		if event.Kind == agent.EventKindTurn && event.SubagentID == "" {
+			// Feed the turn-end hook AFTER projecting and journaling the
+			// terminal frame so notices and auto-advanced prompts land strictly
+			// after the completed turn in both projector and live streams.
+			rt.onTurnEvent(event)
+		}
 		if reconcile && rt.hub != nil && rt.hub.sup != nil {
 			rt.hub.sup.reconcileRuntime(rt)
 		}

@@ -95,6 +95,8 @@ const (
 	NotifySessionState    = "session_state"
 	NotifyTranscriptReset = "transcript_reset"
 	NotifyQueueUpdate     = "queue_update"
+	NotifyQueueNotice     = "queue_notice"
+	NotifyQueuePrompt     = "queue_prompt"
 )
 
 type Request struct {
@@ -1096,6 +1098,30 @@ type QueueItemView struct {
 type QueueUpdateParams struct {
 	Paused bool            `json:"paused"`
 	Items  []QueueItemView `json:"items"`
+}
+
+// QueueNoticeParams is the queue_notice notification payload: a hub-originated
+// one-line control notice appended to the canonical transcript (ready/paused,
+// exhausted auto-advance cap, branch-out failure, busy-offer confirmation) so
+// live subscribed clients render it immediately without waiting for reconnect.
+type QueueNoticeParams struct {
+	SessionID string    `json:"session_id,omitempty"`
+	Text      string    `json:"text"`
+	CreatedAt time.Time `json:"created_at,omitempty"`
+}
+
+// QueuePromptParams is the queue_prompt notification payload: a hub-originated
+// user prompt submitted via auto-advance or manual queue_send so live clients
+// render the user message idempotently (keyed by ItemID = "user:"+TurnID)
+// before assistant tokens arrive.
+type QueuePromptParams struct {
+	SessionID    string    `json:"session_id,omitempty"`
+	TurnID       string    `json:"turn_id"`
+	ItemID       string    `json:"item_id"`
+	Text         string    `json:"text"`
+	ModelID      string    `json:"model_id,omitempty"`
+	ProviderName string    `json:"provider_name,omitempty"`
+	CreatedAt    time.Time `json:"created_at,omitempty"`
 }
 
 // QueueAddParams carries a new instruction's text.

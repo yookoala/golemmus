@@ -457,3 +457,46 @@ func TestRewindExecuteRevertsDoneItemAndLeavesUnrelated(t *testing.T) {
 		t.Fatalf("doing item bound to a surviving turn = %v, want doing (untouched)", got)
 	}
 }
+
+// TestRewindExecuteMultiTurnRevertsAllUndoneQueueItems verifies B8: rewinding
+// past multiple turns (T1 normal, T2 done queue item, T3 doing queue item)
+// reverts EVERY queue item bound to any turn in entries[targetIdx:prevPos].
+func TestRewindExecuteMultiTurnRevertsAllUndoneQueueItems(t *testing.T) {
+	rt, ctrl, sendAndWait := newQueueRewindTestRuntime(t)
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-1", Content: "T1 normal prompt"})
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-2", Content: "T2 queued done"})
+	sendAndWait(agent.Request{Kind: agent.RequestKindUser, TurnID: "turn-3", Content: "T3 queued doing"})
+
+	id2, err := rt.Queue.Add("item for T2")
+	if err != nil {
+		t.Fatalf("add T2: %v", err)
+	}
+	if _, err := rt.Queue.MarkSending(id2, "user:turn-2", "turn-2"); err != nil {
+		t.Fatalf("claim T2: %v", err)
+	}
+	if err := rt.Queue.MarkDone(id2); err != nil {
+		t.Fatalf("done T2: %v", err)
+	}
+
+	id3, err := rt.Queue.Add("item for T3")
+	if err != nil {
+		t.Fatalf("add T3: %v", err)
+	}
+	if _, err := rt.Queue.MarkSending(id3, "user:turn-3", "turn-3"); err != nil {
+		t.Fatalf("claim T3: %v", err)
+	}
+
+	tl := rewindTimelineResult(t, ctrl)
+	if len(tl.Entries) < 3 {
+		t.Fatalf("timeline entries = %d, want >= 3", len(tl.Entries))
+	}
+	// Rewind all the way back to T1 (Entries[0]), undoing T1, T2, and T3.
+	rewindToEntry(t, ctrl, tl.Entries[0])
+
+	if got := itemState(t, rt.Queue, id2); got != wire.ItemStateTodo {
+		t.Fatalf("T2 done item after multi-turn rewind to T1 = %v, want todo", got)
+	}
+	if got := itemState(t, rt.Queue, id3); got != wire.ItemStateTodo {
+		t.Fatalf("T3 doing item after multi-turn rewind to T1 = %v, want todo", got)
+	}
+}

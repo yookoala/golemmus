@@ -507,20 +507,35 @@ func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bo
 }
 
 // RewindUndo applies the rewind rules (decision 012 rule 3, QueueStateMachine
-// .tla ActionRewindDemote/ActionRewindRevertDone): an item Doing with a send
-// bound to the rewound turn is demoted to todo; a Done item sent with a turn
-// the rewind reverted (its SentTurnID equals the rewound turn) goes back to
-// todo. Called from rewind_execute.
+// .tla ActionRewindDemote/ActionRewindRevertDone) for a single rewound turn id.
 func (q *Queue) RewindUndo(rewoundTurnID string) bool {
-	q.mu.Lock()
 	if rewoundTurnID == "" {
-		q.mu.Unlock()
 		return false
 	}
+	return q.RewindUndoTurns([]string{rewoundTurnID})
+}
+
+// RewindUndoTurns applies the rewind rules (decision 012 rule 3) across every
+// turn id undone by a rewind: any Doing item bound to an undone turn is demoted
+// to todo (with AutoCount reset), and any Done item bound to an undone turn
+// reverts to todo. Called from rewind_execute with all prompt turns in
+// entries[targetIdx:prevPosition].
+func (q *Queue) RewindUndoTurns(rewoundTurnIDs []string) bool {
+	turnSet := make(map[string]struct{}, len(rewoundTurnIDs))
+	for _, id := range rewoundTurnIDs {
+		if id != "" {
+			turnSet[id] = struct{}{}
+		}
+	}
+	if len(turnSet) == 0 {
+		return false
+	}
+	q.mu.Lock()
 	changed := false
+	now := time.Now()
 	for i := range q.items {
 		item := &q.items[i]
-		if item.SentTurnID != rewoundTurnID {
+		if _, ok := turnSet[item.SentTurnID]; !ok {
 			continue
 		}
 		if item.State == wire.ItemStateDone || item.State == wire.ItemStateDoing {
@@ -532,7 +547,7 @@ func (q *Queue) RewindUndo(rewoundTurnID string) bool {
 			item.DoingSince = time.Time{}
 			item.SentMessageID = ""
 			item.SentTurnID = ""
-			item.UpdatedAt = time.Now()
+			item.UpdatedAt = now
 			changed = true
 		}
 	}

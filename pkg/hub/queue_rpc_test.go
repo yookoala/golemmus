@@ -569,3 +569,160 @@ func TestSessionWithLiveQueueItemNotDeletedOnClose(t *testing.T) {
 		t.Fatal("session with only discarded queue item and no prompts should be deleted on close")
 	}
 }
+
+// TestHubInitialQueuePushOnCreateAttachTakeoverView verifies B9 (hub):
+// sessions_create, warm sessions_attach, warm sessions_takeover, and
+// sessions_view each push an initial queue_update notification immediately.
+func TestHubInitialQueuePushOnCreateAttachTakeoverView(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	// 1. sessions_create pushes initial queue_update (paused=true, empty).
+	ctrl1 := dialRawHub(t, h)
+	createResp, createNotes := rpcRoundTripCollecting(t, ctrl1, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
+	if createResp.Error != "" {
+		t.Fatalf("sessions_create: %s", createResp.Error)
+	}
+	created := decodeAttachResult(t, createResp)
+	createNotif := findOrWaitNotification(t, ctrl1, createNotes, wire.NotifyQueueUpdate)
+	var createQueue wire.QueueUpdateParams
+	if err := json.Unmarshal(createNotif.Params, &createQueue); err != nil {
+		t.Fatalf("decode create queue_update: %v", err)
+	}
+	if !createQueue.Paused || len(createQueue.Items) != 0 {
+		t.Fatalf("create initial queue_update = %+v, want paused=true items=[]", createQueue)
+	}
+
+	// Add an item so subsequent attach/view/takeover pushes carry it.
+	mustRPC(t, ctrl1, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "visible on join"})
+
+	// 2. sessions_view pushes current queue state.
+	viewer := dialRawHub(t, h)
+	viewResp, viewNotes := rpcRoundTripCollecting(t, viewer, "view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: created.SessionID})
+	if viewResp.Error != "" {
+		t.Fatalf("sessions_view: %s", viewResp.Error)
+	}
+	viewNotif := findOrWaitNotification(t, viewer, viewNotes, wire.NotifyQueueUpdate)
+	var viewQueue wire.QueueUpdateParams
+	if err := json.Unmarshal(viewNotif.Params, &viewQueue); err != nil {
+		t.Fatalf("decode view queue_update: %v", err)
+	}
+	if len(viewQueue.Items) != 1 || viewQueue.Items[0].Text != "visible on join" {
+		t.Fatalf("view initial queue_update = %+v", viewQueue)
+	}
+
+	// 3. warm sessions_takeover pushes current queue state.
+	ctrl2 := dialRawHub(t, h)
+	takeResp, takeNotes := rpcRoundTripCollecting(t, ctrl2, "takeover", wire.MethodSessionsTakeover, wire.SessionsTakeoverParams{SessionID: created.SessionID})
+	if takeResp.Error != "" {
+		t.Fatalf("sessions_takeover: %s", takeResp.Error)
+	}
+	takeNotif := findOrWaitNotification(t, ctrl2, takeNotes, wire.NotifyQueueUpdate)
+	var takeQueue wire.QueueUpdateParams
+	if err := json.Unmarshal(takeNotif.Params, &takeQueue); err != nil {
+		t.Fatalf("decode takeover queue_update: %v", err)
+	}
+	if len(takeQueue.Items) != 1 || takeQueue.Items[0].Text != "visible on join" {
+		t.Fatalf("takeover initial queue_update = %+v", takeQueue)
+	}
+
+	// 4. detach ctrl2, then warm sessions_attach from ctrl3 pushes current queue state.
+	mustRPC(t, ctrl2, "detach", wire.MethodSessionsDetach, wire.SessionsSessionParams{SessionID: created.SessionID})
+	ctrl3 := dialRawHub(t, h)
+	attachResp, attachNotes := rpcRoundTripCollecting(t, ctrl3, "attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: created.SessionID})
+	if attachResp.Error != "" {
+		t.Fatalf("warm sessions_attach: %s", attachResp.Error)
+	}
+	attachNotif := findOrWaitNotification(t, ctrl3, attachNotes, wire.NotifyQueueUpdate)
+	var attachQueue wire.QueueUpdateParams
+	if err := json.Unmarshal(attachNotif.Params, &attachQueue); err != nil {
+		t.Fatalf("decode warm attach queue_update: %v", err)
+	}
+	if len(attachQueue.Items) != 1 || attachQueue.Items[0].Text != "visible on join" {
+		t.Fatalf("warm attach initial queue_update = %+v", attachQueue)
+	}
+}
+
+// TestHubLiveQueueNoticeAndPromptNotifications verifies B3 on the hub side:
+// emitQueueNotice broadcasts queue_notice and sendUserPrompt (via queue_send)
+// broadcasts queue_prompt to live connected clients without duplicating entries
+// in the canonical transcript_tail snapshot.
+func TestHubLiveQueueNoticeAndPromptNotifications(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	ctrl := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, ctrl, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	rt := h.sup.runtimeFor(created.SessionID)
+
+	viewer := dialRawHub(t, h)
+	mustRPC(t, viewer, "view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: created.SessionID})
+
+	// 1. Hub-emitted queue notice reaches live viewer immediately.
+	rt.emitQueueNotice("queue: item q-0 ready — /queue_unpause to start, or open /queue")
+	noticeFrame := findOrWaitNotification(t, viewer, nil, wire.NotifyQueueNotice)
+	var notice wire.QueueNoticeParams
+	if err := json.Unmarshal(noticeFrame.Params, &notice); err != nil {
+		t.Fatalf("decode queue_notice: %v", err)
+	}
+	if !strings.Contains(notice.Text, "item q-0 ready") {
+		t.Fatalf("queue_notice text = %q", notice.Text)
+	}
+
+	// 2. Manual queue_send (sendUserPrompt) broadcasts queue_prompt to live clients.
+	added := decodeQueueResult(t, mustRPC(t, ctrl, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "run diagnostic"}))
+	sendResp, sendNotes := rpcRoundTripCollecting(t, ctrl, "q-send", wire.MethodQueueSend, wire.QueueSendParams{
+		ID:     added.Items[0].ID,
+		TurnID: "turn-live-prompt",
+	})
+	if sendResp.Error != "" {
+		t.Fatalf("queue_send: %s", sendResp.Error)
+	}
+	promptFrame := findOrWaitNotification(t, ctrl, sendNotes, wire.NotifyQueuePrompt)
+	var prompt wire.QueuePromptParams
+	if err := json.Unmarshal(promptFrame.Params, &prompt); err != nil {
+		t.Fatalf("decode queue_prompt: %v", err)
+	}
+	if prompt.TurnID != "turn-live-prompt" || prompt.ItemID != "user:turn-live-prompt" || prompt.Text != "run diagnostic" {
+		t.Fatalf("queue_prompt = %+v", prompt)
+	}
+
+	// Wait for the turn to finish and confirm canonical transcript_tail has
+	// exactly one user message for user:turn-live-prompt (no duplicates).
+	waitFor(t, "queue_send turn settles", func() bool {
+		return rt.isIdleForAutoAdvance()
+	})
+	tailResp := mustRPC(t, ctrl, "tail", wire.MethodTranscriptTail, wire.TranscriptTailParams{Limit: 50})
+	var tail wire.TranscriptTailResult
+	if err := json.Unmarshal(tailResp.Result, &tail); err != nil {
+		t.Fatalf("decode transcript_tail: %v", err)
+	}
+	promptCount, noticeCount := 0, 0
+	for _, it := range tail.Window.Items {
+		if it.ID == "user:turn-live-prompt" {
+			promptCount++
+		}
+		if strings.Contains(it.Text, "item q-0 ready") {
+			noticeCount++
+		}
+	}
+	if promptCount != 1 || noticeCount != 1 {
+		t.Fatalf("transcript_tail counts: prompt=%d notice=%d, want 1 and 1", promptCount, noticeCount)
+	}
+}

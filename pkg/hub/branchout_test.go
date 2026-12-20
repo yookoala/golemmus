@@ -347,26 +347,89 @@ func TestBranchOutLLMCallRejectsProse(t *testing.T) {
 	}
 }
 
-// TestBranchOutRequestTailIsCapped: the minimal-context request caps the
-// history tail (system prompt preserved) instead of sending everything.
+// TestBranchOutRequestTailIsCapped verifies H6: branchOutRequest strips
+// leading system messages so branchOutSystemPrompt is the sole system message
+// sent to the LLM, and caps the non-system history tail to branchOutHistoryTail.
 func TestBranchOutRequestTailIsCapped(t *testing.T) {
 	rt := NewRuntime(agent.NewAgent())
 	rt.Agent.InitializeHistory()
-	if _, err := appendTestHistory(rt.Agent, "only a prompt", "an answer"); err != nil {
-		t.Fatalf("install history: %v", err)
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, "session system prompt"),
 	}
-	history, err := rt.Agent.GetHistory()
+	for i := 0; i < branchOutHistoryTail+10; i++ {
+		if i%2 == 0 {
+			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, "human turn"))
+		} else {
+			messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, "ai turn"))
+		}
+	}
+	encoded, err := session.EncodeHistory(messages, len(messages)-2)
 	if err != nil {
-		t.Fatalf("get history: %v", err)
+		t.Fatalf("EncodeHistory: %v", err)
 	}
-	_ = history
+	if err := rt.Agent.RestoreHistory(encoded); err != nil {
+		t.Fatalf("RestoreHistory: %v", err)
+	}
+
 	request := rt.branchOutRequest(QueueItem{ID: "q-x", Text: "review"})
-	if len(request.History) > branchOutHistoryTail+1 {
-		t.Fatalf("history tail = %d, want <= %d", len(request.History), branchOutHistoryTail)
+	if len(request.History) != branchOutHistoryTail {
+		t.Fatalf("history tail = %d, want %d", len(request.History), branchOutHistoryTail)
 	}
-	// System prompt first.
-	if len(request.History) > 0 && request.History[0].Role != llms.ChatMessageTypeSystem {
-		t.Fatalf("history[0] role = %v, want system", request.History[0].Role)
+	for i, msg := range request.History {
+		if msg.Role == llms.ChatMessageTypeSystem {
+			t.Fatalf("request.History[%d] unexpectedly has system role", i)
+		}
+	}
+
+	// Verify the outbound LLM request carries exactly 1 system message.
+	var systemCount int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		var payload struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		for _, m := range payload.Messages {
+			if m.Role == "system" {
+				systemCount++
+			}
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"queue_status","arguments":"{\"item_id\":\"q-x\",\"result\":\"done\"}"}}]},"finish_reason":"tool_calls"}]}`))
+	}))
+	defer server.Close()
+
+	call := branchOutLLMCall(provider.NewCustomOpenAILLM("dummy", server.URL, "test-model"))
+	if _, err := call(context.Background(), request, agent.NewQueueStatusTool("q-x", nil)); err != nil {
+		t.Fatalf("branchOutLLMCall: %v", err)
+	}
+	if systemCount != 1 {
+		t.Fatalf("outbound branch-out system message count = %d, want 1", systemCount)
+	}
+}
+
+// TestBranchOutStaleCheckDiscardsOutcome verifies B1 at the branch-out level:
+// when isStale returns true after the LLM call completes, the outcome is
+// discarded without mutating the queue or emitting a notice.
+func TestBranchOutStaleCheckDiscardsOutcome(t *testing.T) {
+	rt, itemID := newBranchOutTestRuntime(t)
+	stub := &branchOutStubCall{
+		calls: []branchOutStubResult{{outcome: BranchOutOutcome{ItemID: itemID, Result: agent.QueueStatusDone}}},
+	}
+	_, appliedDone, err := rt.runBranchOutWithStaleCheck(claimDoneItem(t, rt.Queue, itemID), time.Second, stub.call, func() bool {
+		return true
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if appliedDone {
+		t.Fatal("stale branch-out must not report appliedDone=true")
+	}
+	if got := itemState(t, rt.Queue, itemID); got != wire.ItemStateDoing {
+		t.Fatalf("stale branch-out mutated item to %v, want doing", got)
 	}
 }
 

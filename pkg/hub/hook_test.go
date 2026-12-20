@@ -6,12 +6,14 @@ package hub
 // dispatch), so these are deterministic without an agent or an LLM.
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -23,32 +25,41 @@ type hookHarness struct {
 	hook  *turnHook
 	queue *Queue
 
-	mu          sync.Mutex
-	branchOuts  []QueueItem
-	notices     []string
-	dispatches  []QueueItem
-	branchErr   error
-	dispatchErr error
-	branchDone  chan struct{}
+	mu           sync.Mutex
+	branchOuts   []QueueItem
+	notices      []string
+	dispatches   []QueueItem
+	branchErr    error
+	dispatchErr  error
+	branchDone   chan struct{}
+	dispatchDone chan struct{}
 }
 
 func newHookHarness(t *testing.T, pause bool) *hookHarness {
 	t.Helper()
-	h := &hookHarness{t: t, branchDone: make(chan struct{}, 4)}
+	h := &hookHarness{
+		t:            t,
+		branchDone:   make(chan struct{}, 8),
+		dispatchDone: make(chan struct{}, 8),
+	}
 	h.queue = NewQueue()
 	if !pause {
 		h.queue.SetPaused(false)
 	}
 	h.hook = newTurnHook(h.queue)
-	h.hook.branchOut = func(item QueueItem) {
+	h.hook.branchOut = func(item QueueItem, isStale func() bool) bool {
 		h.mu.Lock()
 		h.branchOuts = append(h.branchOuts, item)
 		err := h.branchErr
 		h.mu.Unlock()
 		h.branchDone <- struct{}{}
+		if isStale != nil && isStale() {
+			return false
+		}
 		if err != nil {
 			h.applyOutcome(item, BranchOutOutcome{}, err)
 		}
+		return false
 	}
 	h.hook.notice = func(text string) {
 		h.mu.Lock()
@@ -60,6 +71,7 @@ func newHookHarness(t *testing.T, pause bool) *hookHarness {
 		h.dispatches = append(h.dispatches, item)
 		err := h.dispatchErr
 		h.mu.Unlock()
+		h.dispatchDone <- struct{}{}
 		_ = turnID
 		return err
 	}
@@ -103,6 +115,26 @@ func (h *hookHarness) waitBranchOuts(want int) {
 			h.t.Fatalf("timed out waiting for %d branch-outs (got %d)", want, len(h.branchOuts))
 		}
 	}
+}
+
+func (h *hookHarness) waitDispatches(want int) {
+	h.t.Helper()
+	for i := 0; i < want; i++ {
+		select {
+		case <-h.dispatchDone:
+		case <-time.After(2 * time.Second):
+			h.mu.Lock()
+			got := len(h.dispatches)
+			h.mu.Unlock()
+			h.t.Fatalf("timed out waiting for %d dispatches (got %d)", want, got)
+		}
+	}
+}
+
+func (h *hookHarness) dispatchesSnapshot() []QueueItem {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]QueueItem(nil), h.dispatches...)
 }
 
 func (h *hookHarness) addItems(texts ...string) []string {
@@ -261,8 +293,9 @@ func TestHookGraceWindowBeatsAutoAdvance(t *testing.T) {
 	h.hook.lastUserInputAt = time.Now().Add(-2 * userInputGraceWindow)
 	h.hook.mu.Unlock()
 	h.fireEnd(t, "turn-idle-2", agent.TurnPhaseCompleted)
-	if len(h.dispatches) != 1 {
-		t.Fatalf("after the grace window, auto-advance should fire, got %d dispatches", len(h.dispatches))
+	h.waitDispatches(1)
+	if len(h.dispatchesSnapshot()) != 1 {
+		t.Fatalf("after the grace window, auto-advance should fire, got %d dispatches", len(h.dispatchesSnapshot()))
 	}
 }
 
@@ -373,13 +406,15 @@ func TestHookAutoAdvanceSendsEarliestTodo(t *testing.T) {
 	ids := h.addItems("first task", "second task")
 
 	h.fireEnd(t, "turn-idle", agent.TurnPhaseCompleted)
+	h.waitDispatches(1)
 	h.waitNoBranchOut(t)
 
-	if len(h.dispatches) != 1 {
-		t.Fatalf("dispatches = %d, want 1", len(h.dispatches))
+	dispatches := h.dispatchesSnapshot()
+	if len(dispatches) != 1 {
+		t.Fatalf("dispatches = %d, want 1", len(dispatches))
 	}
-	if h.dispatches[0].ID != ids[0] {
-		t.Fatalf("dispatched %q, want earliest todo %q", h.dispatches[0].ID, ids[0])
+	if dispatches[0].ID != ids[0] {
+		t.Fatalf("dispatched %q, want earliest todo %q", dispatches[0].ID, ids[0])
 	}
 	if len(h.noticesSnapshot()) != 0 {
 		t.Fatalf("auto-advance should be silent, got %v", h.noticesSnapshot())
@@ -410,8 +445,9 @@ func TestHookPausedReadyNoticeOnce(t *testing.T) {
 	// Unpause changes the situation: the notice key must be eligible again.
 	h.queue.SetPaused(false)
 	h.fireEnd(t, "turn-3", agent.TurnPhaseCompleted)
-	if len(h.dispatches) != 1 {
-		t.Fatalf("after unpause auto-advance should fire, got %d dispatches", len(h.dispatches))
+	h.waitDispatches(1)
+	if len(h.dispatchesSnapshot()) != 1 {
+		t.Fatalf("after unpause auto-advance should fire, got %d dispatches", len(h.dispatchesSnapshot()))
 	}
 }
 
@@ -471,31 +507,49 @@ func TestHookRepeatedFailuresParkItemViaPublicAPI(t *testing.T) {
 	}
 
 	// Idle boundary 1: auto-advance attempt 1 (AutoCount -> 1).
-	h.fireEnd(t, "prior-turn-1", agent.TurnPhaseCompleted)
-	if len(dispatchedTurns) != 1 {
-		t.Fatalf("expected 1st auto-advance dispatch, got %d", len(dispatchedTurns))
+	h.hook.dispatch = func(item QueueItem, turnID string) error {
+		claimed, err := h.queue.MarkSendingAuto("user:"+turnID, turnID)
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		h.dispatches = append(h.dispatches, claimed)
+		dispatchedTurns = append(dispatchedTurns, turnID)
+		h.mu.Unlock()
+		h.dispatchDone <- struct{}{}
+		return nil
 	}
+
+	h.fireEnd(t, "prior-turn-1", agent.TurnPhaseCompleted)
+	h.waitDispatches(1)
+	h.mu.Lock()
+	turn1 := dispatchedTurns[0]
+	h.mu.Unlock()
 	// Turn 1 fails: demotes back to todo keeping AutoCount = 1.
-	h.fireEnd(t, dispatchedTurns[0], agent.TurnPhaseFailed)
+	h.fireEnd(t, turn1, agent.TurnPhaseFailed)
 	if got := h.state(ids[0]); got != wire.ItemStateTodo {
 		t.Fatalf("after 1st failure: state = %v, want todo", got)
 	}
 
 	// Idle boundary 2: auto-advance attempt 2 (AutoCount -> 2).
 	h.fireEnd(t, "prior-turn-2", agent.TurnPhaseCompleted)
-	if len(dispatchedTurns) != 2 {
-		t.Fatalf("expected 2nd auto-advance dispatch, got %d", len(dispatchedTurns))
-	}
+	h.waitDispatches(1)
+	h.mu.Lock()
+	turn2 := dispatchedTurns[1]
+	h.mu.Unlock()
 	// Turn 2 fails: demotes back to todo keeping AutoCount = 2.
-	h.fireEnd(t, dispatchedTurns[1], agent.TurnPhaseFailed)
+	h.fireEnd(t, turn2, agent.TurnPhaseFailed)
 	if got := h.state(ids[0]); got != wire.ItemStateTodo {
 		t.Fatalf("after 2nd failure: state = %v, want todo", got)
 	}
 
 	// Idle boundary 3: AutoCount == MaxAutoAttempts -> parks in pending_user with notice.
 	h.fireEnd(t, "prior-turn-3", agent.TurnPhaseCompleted)
-	if len(dispatchedTurns) != 2 {
-		t.Fatalf("exhausted item must not dispatch a 3rd time, got %d dispatches", len(dispatchedTurns))
+	h.mu.Lock()
+	totalDispatches := len(dispatchedTurns)
+	h.mu.Unlock()
+	if totalDispatches != 2 {
+		t.Fatalf("exhausted item must not dispatch a 3rd time, got %d dispatches", totalDispatches)
 	}
 	if got := h.state(ids[0]); got != wire.ItemStatePendingUser {
 		t.Fatalf("after 3rd boundary: state = %v, want pending_user", got)
@@ -503,5 +557,223 @@ func TestHookRepeatedFailuresParkItemViaPublicAPI(t *testing.T) {
 	notices := h.noticesSnapshot()
 	if len(notices) != 1 || !contains(notices[0], "needs a human decision") {
 		t.Fatalf("notices = %v, want one human-decision notice", notices)
+	}
+}
+
+// TestHookBranchOutDoneAutoAdvancesNextItem verifies B1: when a doing item's
+// branch-out cleanly marks it done, the next todo item auto-advances (when
+// unpaused) or triggers the paused ready notice (when paused).
+func TestHookBranchOutDoneAutoAdvancesNextItem(t *testing.T) {
+	// Unpaused: q-0 done -> q-1 auto-advances.
+	h := newHookHarness(t, false)
+	ids := h.addItems("first item", "second item")
+	if _, err := h.queue.MarkSending(ids[0], "user:turn-1", "turn-1"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	h.hook.branchOut = func(item QueueItem, isStale func() bool) bool {
+		if isStale != nil && isStale() {
+			return false
+		}
+		if err := h.queue.MarkDone(item.ID); err != nil {
+			t.Errorf("MarkDone: %v", err)
+			return false
+		}
+		h.branchDone <- struct{}{}
+		return true
+	}
+
+	h.fireEnd(t, "turn-1", agent.TurnPhaseCompleted)
+	h.waitBranchOuts(1)
+	h.waitDispatches(1)
+
+	if got := h.state(ids[0]); got != wire.ItemStateDone {
+		t.Fatalf("q-0 state = %v, want done", got)
+	}
+	dispatches := h.dispatchesSnapshot()
+	if len(dispatches) != 1 || dispatches[0].ID != ids[1] {
+		t.Fatalf("dispatches = %+v, want [%s]", dispatches, ids[1])
+	}
+
+	// Paused: q-0 done -> emits paused ready notice for q-1 without dispatching.
+	hp := newHookHarness(t, true)
+	pids := hp.addItems("first paused", "second paused")
+	if _, err := hp.queue.MarkSending(pids[0], "user:turn-p1", "turn-p1"); err != nil {
+		t.Fatalf("MarkSending paused: %v", err)
+	}
+	hp.hook.branchOut = func(item QueueItem, isStale func() bool) bool {
+		if isStale != nil && isStale() {
+			return false
+		}
+		_ = hp.queue.MarkDone(item.ID)
+		hp.branchDone <- struct{}{}
+		return true
+	}
+	hp.fireEnd(t, "turn-p1", agent.TurnPhaseCompleted)
+	hp.waitBranchOuts(1)
+	waitFor(t, "paused notice after branch-out done", func() bool {
+		return len(hp.noticesSnapshot()) == 1
+	})
+	if !contains(hp.noticesSnapshot()[0], pids[1]) {
+		t.Fatalf("paused notice = %q, want item %s", hp.noticesSnapshot()[0], pids[1])
+	}
+	if len(hp.dispatchesSnapshot()) != 0 {
+		t.Fatalf("paused queue must not dispatch, got %d", len(hp.dispatchesSnapshot()))
+	}
+}
+
+// TestHookBranchOutConcurrentUserInputDiscardsOutcome verifies B1: when user
+// input arrives while branch-out is in flight, isStale() becomes true, the
+// branch-out outcome is discarded without mutating the queue, and rule 5
+// auto-advance is suppressed.
+func TestHookBranchOutConcurrentUserInputDiscardsOutcome(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("in-flight item", "waiting next item")
+	if _, err := h.queue.MarkSending(ids[0], "user:turn-1", "turn-1"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	staleObserved := make(chan bool, 1)
+	h.hook.branchOut = func(item QueueItem, isStale func() bool) bool {
+		close(started)
+		<-release
+		stale := isStale != nil && isStale()
+		staleObserved <- stale
+		if stale {
+			return false
+		}
+		_ = h.queue.MarkDone(item.ID)
+		return true
+	}
+
+	h.fireEnd(t, "turn-1", agent.TurnPhaseCompleted)
+	<-started
+	// User submits a prompt while branch-out is in flight.
+	h.hook.noteUserInput("user-preempt-turn")
+	close(release)
+
+	if !<-staleObserved {
+		t.Fatal("expected branch-out to observe stale userInputGen")
+	}
+	waitFor(t, "branchOutInFlight clears", func() bool {
+		return !h.hook.isBranchOutInFlight()
+	})
+	time.Sleep(80 * time.Millisecond)
+
+	if got := h.state(ids[0]); got != wire.ItemStateDoing {
+		t.Fatalf("pre-empted branch-out mutated q-0 to %v, want doing", got)
+	}
+	if len(h.dispatchesSnapshot()) != 0 {
+		t.Fatalf("pre-empted branch-out must not auto-advance, got %d dispatches", len(h.dispatchesSnapshot()))
+	}
+}
+
+// TestRecorderProjectsAndJournalsBeforeHookFires verifies B4: Runtime.record
+// projects and journals the terminal turn event BEFORE calling rt.onTurnEvent,
+// so notices emitted by the hook land strictly after the turn's assistant item
+// in the projector snapshot and after the terminal frame in the journal.
+func TestRecorderProjectsAndJournalsBeforeHookFires(t *testing.T) {
+	rt := NewRuntime(agent.NewAgent())
+	if _, err := rt.Queue.Add("queued work"); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	// Keep paused so the turn-end hook emits a ready/paused notice synchronously.
+	rt.hook = newTurnHook(rt.Queue)
+	var journalSeqAtNotice uint64
+	noticeFired := make(chan struct{}, 1)
+	rt.hook.notice = func(text string) {
+		journalSeqAtNotice = rt.Journal.lastSeq()
+		rt.emitQueueNotice(text)
+		noticeFired <- struct{}{}
+	}
+
+	events := make(chan *agent.Event, 4)
+	done := make(chan struct{})
+	go func() {
+		rt.record(events)
+		close(done)
+	}()
+
+	events <- &agent.Event{Seq: 1, Kind: agent.EventKindTurn, TurnID: "t-order", GenerationID: "gen-1", Phase: agent.TurnPhaseStreamingText, Type: agent.EventTypeText, Content: "final reply"}
+	events <- &agent.Event{Seq: 2, Kind: agent.EventKindTurn, TurnID: "t-order", End: true, Phase: agent.TurnPhaseCompleted}
+	close(events)
+	<-done
+
+	select {
+	case <-noticeFired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected paused ready notice to fire")
+	}
+	if journalSeqAtNotice < 2 {
+		t.Fatalf("journal seq at notice = %d, want >= 2 (terminal frame must be journaled first)", journalSeqAtNotice)
+	}
+	rt.projMu.Lock()
+	snap := rt.Projector.Snapshot()
+	rt.projMu.Unlock()
+	if len(snap.Items) < 2 {
+		t.Fatalf("projector items = %+v, want assistant message followed by notice", snap.Items)
+	}
+	asstIdx, noticeIdx := -1, -1
+	for i, it := range snap.Items {
+		if it.Kind == transcript.KindAssistantText && it.Text == "final reply" {
+			asstIdx = i
+		}
+		if it.Kind == transcript.KindNotice && strings.Contains(it.Text, "ready") {
+			noticeIdx = i
+		}
+	}
+	if asstIdx < 0 || noticeIdx < 0 || noticeIdx <= asstIdx {
+		t.Fatalf("expected notice after assistant message (asstIdx=%d, noticeIdx=%d, items=%+v)", asstIdx, noticeIdx, snap.Items)
+	}
+	if snap.Items[asstIdx].State != transcript.StateSucceeded {
+		t.Fatalf("assistant item state = %v, want succeeded", snap.Items[asstIdx].State)
+	}
+}
+
+// TestHookAsyncDispatchConcurrentRace verifies B4 under -race: repeated
+// consecutive idle boundaries and concurrent autoAdvanceOrNotice triggers
+// serialize via dispatchInFlight without double-dispatching or racing.
+func TestHookAsyncDispatchConcurrentRace(t *testing.T) {
+	h := newHookHarness(t, false)
+	for i := 0; i < 6; i++ {
+		h.addItems(fmt.Sprintf("item-%d", i))
+	}
+	var dispatchMu sync.Mutex
+	var activeDispatches int
+	var maxConcurrent int
+	h.hook.dispatch = func(item QueueItem, turnID string) error {
+		dispatchMu.Lock()
+		activeDispatches++
+		if activeDispatches > maxConcurrent {
+			maxConcurrent = activeDispatches
+		}
+		dispatchMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		if claimed, err := h.queue.MarkSendingAuto("user:"+turnID, turnID); err == nil {
+			_ = h.queue.MarkDone(claimed.ID)
+		}
+		dispatchMu.Lock()
+		activeDispatches--
+		dispatchMu.Unlock()
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			h.fireEnd(t, fmt.Sprintf("race-turn-%d", n), agent.TurnPhaseCompleted)
+		}(i)
+	}
+	wg.Wait()
+	waitFor(t, "async dispatch finishes", func() bool {
+		return !h.hook.isDispatchInFlight()
+	})
+	dispatchMu.Lock()
+	mc := maxConcurrent
+	dispatchMu.Unlock()
+	if mc > 1 {
+		t.Fatalf("max concurrent dispatches = %d, want <= 1 (dispatchInFlight guard)", mc)
 	}
 }

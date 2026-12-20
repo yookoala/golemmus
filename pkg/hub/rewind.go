@@ -157,17 +157,40 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	runtime.Agent.Terminate()
 	runtime.waitForTurnIdle(500 * time.Millisecond)
 
+	// Collect every prompt turn id undone by this rewind (entries[targetIdx:prevPos])
+	// before mutating the timeline so multi-turn rewinds revert every done/doing
+	// queue item sent in the undone range (decision 012 rule 3).
+	var undoneTurnIDs []string
+	if params.Mode == "rewind" {
+		entries, prevPos, _ := tl.Entries()
+		targetIdx := -1
+		for i := range entries {
+			if entries[i].ID == targetID {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx >= 0 && targetIdx < prevPos {
+			for i := targetIdx; i < prevPos; i++ {
+				if entries[i].Kind == session.CheckpointKindPrompt && entries[i].TurnID != "" {
+					undoneTurnIDs = append(undoneTurnIDs, entries[i].TurnID)
+				}
+			}
+		}
+	}
+
 	var targetHistory, targetTranscript []byte
 	var prompt string
 	var isHead bool
-	var rewoundTurnID string
 	if params.Mode == "rewind" {
 		entry, rewindErr := tl.RewindTo(targetID, headHistory, headTranscript)
 		if rewindErr != nil {
 			return nil, rewindErr.Error()
 		}
 		targetHistory, targetTranscript, prompt = entry.History, entry.Transcript, entry.Prompt
-		rewoundTurnID = entry.TurnID
+		if len(undoneTurnIDs) == 0 && entry.TurnID != "" {
+			undoneTurnIDs = []string{entry.TurnID}
+		}
 	} else {
 		var ffErr error
 		targetHistory, targetTranscript, prompt, isHead, ffErr = tl.FastForwardTo(targetID)
@@ -206,13 +229,11 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	runtime.activeTurnID = ""
 	runtime.turnMu.Unlock()
 
-	// Decision 012 rule 3 / plan §7: the rewind undid the target prompt's
-	// turn, so queue items sent with it return to todo. Fast-forward never
-	// applies the rules — rewinding past an item's send is the rewind path's
-	// job, and fast-forwarding restores a later state, so nothing is undone.
-	// A no-op (or a turn with no bound items) leaves the queue untouched.
-	if rewoundTurnID != "" && runtime.Queue != nil {
-		runtime.Queue.RewindUndo(rewoundTurnID)
+	// Decision 012 rule 3 / plan §7: the rewind undid every prompt turn in
+	// entries[targetIdx:prevPos], so all queue items sent with those turns
+	// return to todo. Fast-forward never applies the rules.
+	if len(undoneTurnIDs) > 0 && runtime.Queue != nil {
+		runtime.Queue.RewindUndoTurns(undoneTurnIDs)
 	}
 
 	runtime.coordinatorMu.Lock()

@@ -43,6 +43,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // userInputGraceWindow is how long after the hook fires a user prompt still
@@ -65,8 +66,10 @@ type turnHook struct {
 	// auto-advance dispatch; notices still fire.
 	dispatch func(item QueueItem, turnID string) error
 	// branchOut runs one bounded branch-out for the doing item (production:
-	// Runtime.runBranchOut). nil disables it.
-	branchOut func(item QueueItem)
+	// Runtime.runBranchOutWithStaleCheck) and reports whether the item cleanly
+	// transitioned to done. isStale reports whether user input intervened or a
+	// new turn became active mid-flight. nil disables branch-out.
+	branchOut func(item QueueItem, isStale func() bool) (appliedDone bool)
 	// notice renders a one-line control notice to the canonical transcript
 	// (production: Runtime.emitQueueNotice). nil discards notices.
 	notice func(text string)
@@ -74,6 +77,9 @@ type turnHook struct {
 	// or pausing (CP3 gate). When true, branch-out and auto-advance are
 	// deferred until onUnpause().
 	isPaused func() bool
+	// isTurnActive reports whether a main-conversation turn is currently active
+	// on the runtime (production: Runtime.isTurnActive). nil assumes idle.
+	isTurnActive func() bool
 
 	mu sync.Mutex
 	// deferredIdle records an idle turn boundary skipped while paused so
@@ -83,8 +89,12 @@ type turnHook struct {
 	deferredPhase  agent.TurnPhase
 	// lastUserInputAt/lastUserInputTurnID mirror the runtime's user-input
 	// tracking (noteUserInput) so rules 3–4 test against one clock source.
+	// userInputGen increments monotonically on every real user submission so
+	// in-flight branch-outs and async dispatches can detect concurrent user
+	// input cleanly.
 	lastUserInputAt     time.Time
 	lastUserInputTurnID string
+	userInputGen        uint64
 	// lastNoticeKey is the state the ready/paused notice was last emitted
 	// for; the notice fires exactly once per unchanged situation. The empty
 	// key means "the situation changed, the next notice is eligible".
@@ -94,8 +104,11 @@ type turnHook struct {
 	fired      map[string]bool
 	firedOrder []string
 	// branchOutInFlight serialises branch-outs: two idle boundaries never
-	// stack a second LLM call on the same doing item. It is guarded by mu.
+	// stack a second LLM call on the same doing item. Guarded by mu.
 	branchOutInFlight bool
+	// dispatchInFlight serialises async auto-advance dispatches so concurrent
+	// triggers (turn end, branch-out completion, unpause) cannot double-dispatch.
+	dispatchInFlight bool
 }
 
 func newTurnHook(queue *Queue) *turnHook {
@@ -107,8 +120,10 @@ func newTurnHook(queue *Queue) *turnHook {
 // hub send path, and user input is recorded from handleSend.
 func startTurnHook(rt *Runtime) *turnHook {
 	hook := newTurnHook(rt.Queue)
-	hook.branchOut = func(item QueueItem) {
-		_, _ = rt.runBranchOut(item, rt.branchOutTimeout(), nil)
+	hook.isTurnActive = rt.isTurnActive
+	hook.branchOut = func(item QueueItem, isStale func() bool) bool {
+		_, appliedDone, _ := rt.runBranchOutWithStaleCheck(item, rt.branchOutTimeout(), nil, isStale)
+		return appliedDone
 	}
 	hook.notice = rt.emitQueueNotice
 	hook.dispatch = func(item QueueItem, turnID string) error {
@@ -146,12 +161,13 @@ func (hook *turnHook) onUnpause() {
 // and the reply's own turn boundary later branch-outs on the item (rule 2),
 // the designed self-correction step for a false promotion.
 //
-// Called from the hub send path (handleSend) before the request reaches the
-// agent, i.e. from the canonical user-prompt entry point.
+// Called from the hub send path (handleSend) after Agent.Send succeeds, i.e.
+// from the canonical human user-prompt entry point.
 func (hook *turnHook) noteUserInput(turnID string) {
 	hook.mu.Lock()
 	hook.lastUserInputAt = time.Now()
 	hook.lastUserInputTurnID = turnID
+	hook.userInputGen++
 	hook.mu.Unlock()
 	if hook.queue == nil {
 		return
@@ -161,6 +177,12 @@ func (hook *turnHook) noteUserInput(turnID string) {
 			hook.rememberNotice("")
 		}
 	}
+}
+
+func (hook *turnHook) userInputGeneration() uint64 {
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	return hook.userInputGen
 }
 
 // clearUserInput expires the user-input-supremacy grace window without
@@ -264,7 +286,11 @@ func (hook *turnHook) onTurnIdle(turnID string, phase agent.TurnPhase) {
 
 // fireBranchOut runs one bounded branch-out for the doing item on its own
 // goroutine (the LLM call must not hold the recorder), serialised against
-// other branch-outs of the same runtime.
+// other branch-outs of the same runtime. It snapshots userInputGen before
+// launching; if user input arrived or a new turn started mid-flight, the
+// branch-out outcome is discarded. When the branch-out cleanly marks the item
+// done and no user input intervened, rule 5 runs so the next queued item
+// auto-advances (or emits the paused notice).
 func (hook *turnHook) fireBranchOut() {
 	item, ok := hook.queue.DoingItem()
 	if !ok {
@@ -276,20 +302,41 @@ func (hook *turnHook) fireBranchOut() {
 		return
 	}
 	hook.branchOutInFlight = true
+	startGen := hook.userInputGen
 	hook.mu.Unlock()
+	isStale := func() bool {
+		if hook.userInputGeneration() != startGen {
+			return true
+		}
+		if hook.isTurnActive != nil && hook.isTurnActive() {
+			return true
+		}
+		return false
+	}
 	go func() {
+		var appliedDone bool
 		defer func() {
 			hook.mu.Lock()
 			hook.branchOutInFlight = false
+			genChanged := hook.userInputGen != startGen
 			hook.mu.Unlock()
+			if !appliedDone || genChanged {
+				return
+			}
+			if hook.isTurnActive != nil && hook.isTurnActive() {
+				return
+			}
+			hook.autoAdvanceOrNotice()
 		}()
 		if hook.branchOut != nil {
-			hook.branchOut(item)
+			appliedDone = hook.branchOut(item, isStale)
 		}
 	}()
 }
 
-// autoAdvanceOrNotice applies rule 5.
+// autoAdvanceOrNotice applies rule 5. Dispatch runs asynchronously off the
+// recorder goroutine with an in-flight guard so concurrent triggers cannot
+// double-dispatch and blocking sends never stall event recording.
 func (hook *turnHook) autoAdvanceOrNotice() {
 	queue := hook.queue
 	if queue.Paused() {
@@ -316,13 +363,34 @@ func (hook *turnHook) autoAdvanceOrNotice() {
 			hook.rememberNotice("no-dispatch:" + item.ID)
 			return
 		}
-		if hook.rememberedNotice("dispatched:" + item.ID) {
+		hook.mu.Lock()
+		if hook.dispatchInFlight {
+			hook.mu.Unlock()
 			return
 		}
-		hook.rememberNotice("")
-		if err := hook.dispatch(item, hook.turnID()); err != nil {
-			slog.Warn("queue auto-advance dispatch failed", "item", item.ID, "error", err)
-		}
+		hook.dispatchInFlight = true
+		startGen := hook.userInputGen
+		hook.lastNoticeKey = ""
+		hook.mu.Unlock()
+		go func() {
+			defer func() {
+				hook.mu.Lock()
+				hook.dispatchInFlight = false
+				hook.mu.Unlock()
+			}()
+			if hook.userInputGeneration() != startGen {
+				return
+			}
+			if hook.isTurnActive != nil && hook.isTurnActive() {
+				return
+			}
+			if queue.Paused() || queue.HasDoing() {
+				return
+			}
+			if err := hook.dispatch(item, hook.turnID()); err != nil {
+				slog.Warn("queue auto-advance dispatch failed", "item", item.ID, "error", err)
+			}
+		}()
 		return
 	}
 	// Nothing to send and nothing doing: an idle queue needs no notice at
@@ -399,19 +467,33 @@ func (hook *turnHook) isBranchOutInFlight() bool {
 	return hook.branchOutInFlight
 }
 
+// isDispatchInFlight reports whether an async auto-advance dispatch is running.
+func (hook *turnHook) isDispatchInFlight() bool {
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	return hook.dispatchInFlight
+}
+
+// isTurnActive reports whether a main-conversation turn is currently active.
+func (rt *Runtime) isTurnActive() bool {
+	if rt == nil {
+		return false
+	}
+	rt.turnMu.Lock()
+	defer rt.turnMu.Unlock()
+	return rt.activeTurnID != ""
+}
+
 // isIdleForAutoAdvance reports whether the runtime has no active turn, no
-// doing queue item, and no in-flight branch-out.
+// doing queue item, no in-flight branch-out, and no in-flight dispatch.
 func (rt *Runtime) isIdleForAutoAdvance() bool {
 	if rt == nil || rt.Queue == nil {
 		return false
 	}
-	rt.turnMu.Lock()
-	busy := rt.activeTurnID != ""
-	rt.turnMu.Unlock()
-	if busy || rt.Queue.HasDoing() {
+	if rt.isTurnActive() || rt.Queue.HasDoing() {
 		return false
 	}
-	if rt.hook != nil && rt.hook.isBranchOutInFlight() {
+	if rt.hook != nil && (rt.hook.isBranchOutInFlight() || rt.hook.isDispatchInFlight()) {
 		return false
 	}
 	return true
@@ -479,16 +561,26 @@ func (rt *Runtime) sendUserPrompt(turnID, text string) (accepted bool, err error
 	preSnap := rt.Projector.Snapshot()
 	rt.projMu.Unlock()
 	preTranscript, _ := json.Marshal(preSnap)
+	now := time.Now()
+	itemID := "user:" + turnID
 	model := rt.Agent.ActiveModelState()
 	rt.projMu.Lock()
-	if err := rt.Projector.AppendUserMessageForTurn("user:"+turnID, turnID, text, model.ModelID, model.ProviderName); err != nil {
+	if err := rt.Projector.AppendUserMessageForTurn(itemID, turnID, text, model.ModelID, model.ProviderName); err != nil {
 		rt.Projector.AppendError(err)
 	}
 	rt.projMu.Unlock()
+	rt.notifyQueuePrompt(wire.QueuePromptParams{
+		SessionID:    rt.SessionID(),
+		TurnID:       turnID,
+		ItemID:       itemID,
+		Text:         text,
+		ModelID:      model.ModelID,
+		ProviderName: model.ProviderName,
+		CreatedAt:    now,
+	})
 	if err := rt.Agent.Send(&agent.Request{Kind: agent.RequestKindUser, Content: text, TurnID: turnID}); err != nil {
 		return false, err
 	}
-	rt.noteUserInput(turnID)
 	if tl := rt.currentTimeline(); tl != nil {
 		tl.RecordPrompt(turnID, text, preHistory, preTranscript)
 	}

@@ -164,12 +164,64 @@ func (rt *Runtime) notifyQueueUpdate(result wire.QueueUpdateResult) {
 	if rt.hub == nil {
 		return
 	}
-	params := wire.QueueUpdateParams{Paused: result.Paused, Items: result.Items}
+	items := result.Items
+	if items == nil {
+		items = []wire.QueueItemView{}
+	}
+	params := wire.QueueUpdateParams{Paused: result.Paused, Items: items}
 	rt.hub.connMu.Lock()
 	defer rt.hub.connMu.Unlock()
 	for c := range rt.hub.conns {
 		if c.attachesTo(rt) {
 			c.notify(wire.NotifyQueueUpdate, params)
+		}
+	}
+}
+
+// pushQueueUpdateTo sends the current queue state to a single attaching
+// connection so clients hydrate immediately on create/attach/takeover/view
+// without requiring a separate queue_list RPC.
+func (rt *Runtime) pushQueueUpdateTo(c *conn) {
+	if rt == nil || rt.Queue == nil || c == nil {
+		return
+	}
+	update := rt.Queue.LastUpdate()
+	items := update.Items
+	if items == nil {
+		items = []wire.QueueItemView{}
+	}
+	c.notify(wire.NotifyQueueUpdate, wire.QueueUpdateParams{
+		Paused: update.Paused,
+		Items:  items,
+	})
+}
+
+// notifyQueueNotice fans a hub-originated queue control notice to every
+// connection attached to this runtime.
+func (rt *Runtime) notifyQueueNotice(params wire.QueueNoticeParams) {
+	if rt.hub == nil {
+		return
+	}
+	rt.hub.connMu.Lock()
+	defer rt.hub.connMu.Unlock()
+	for c := range rt.hub.conns {
+		if c.attachesTo(rt) {
+			c.notify(wire.NotifyQueueNotice, params)
+		}
+	}
+}
+
+// notifyQueuePrompt fans a hub-originated user prompt (auto-advance or manual
+// queue_send) to every connection attached to this runtime.
+func (rt *Runtime) notifyQueuePrompt(params wire.QueuePromptParams) {
+	if rt.hub == nil {
+		return
+	}
+	rt.hub.connMu.Lock()
+	defer rt.hub.connMu.Unlock()
+	for c := range rt.hub.conns {
+		if c.attachesTo(rt) {
+			c.notify(wire.NotifyQueuePrompt, params)
 		}
 	}
 }

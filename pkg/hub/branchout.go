@@ -31,6 +31,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 // DefaultBranchOutTimeout bounds one branch-out LLM call: a provider that
@@ -118,8 +119,19 @@ func branchOutLLMCall(model llms.Model) BranchOutCall {
 // call is injectable for tests; when nil, the production llms.Model path is
 // built from the conversation's route (see branchOutRoute).
 func (rt *Runtime) runBranchOut(item QueueItem, timeout time.Duration, call BranchOutCall) (BranchOutOutcome, error) {
+	outcome, _, err := rt.runBranchOutWithStaleCheck(item, timeout, call, nil)
+	return outcome, err
+}
+
+// runBranchOutWithStaleCheck runs one bounded branch-out and, before mutating
+// the queue, consults isStale (decision 012 user-input supremacy: if user
+// input arrived or a new turn started while the branch-out LLM call was in
+// flight, discard the branch-out outcome without mutating the queue). It
+// returns (outcome, appliedDone, err), where appliedDone is true iff the item
+// cleanly transitioned to done.
+func (rt *Runtime) runBranchOutWithStaleCheck(item QueueItem, timeout time.Duration, call BranchOutCall, isStale func() bool) (BranchOutOutcome, bool, error) {
 	if rt.Queue == nil {
-		return BranchOutOutcome{}, errors.New("branch-out: no queue on this runtime")
+		return BranchOutOutcome{}, false, errors.New("branch-out: no queue on this runtime")
 	}
 	if timeout <= 0 {
 		timeout = DefaultBranchOutTimeout
@@ -133,17 +145,19 @@ func (rt *Runtime) runBranchOut(item QueueItem, timeout time.Duration, call Bran
 		call = rt.branchOutDefaultCall()
 	}
 	outcome, err := call(ctx, request, statusTool)
-	rt.applyBranchOutOutcome(item.ID, outcome, err)
-	return outcome, err
+	if isStale != nil && isStale() {
+		return outcome, false, err
+	}
+	appliedDone := rt.applyBranchOutOutcome(item.ID, outcome, err)
+	return outcome, appliedDone, err
 }
 
 // applyBranchOutOutcome flips the doing item on success and demotes it to
-// pending_user with a notice on failure. A write that fails after a
-// successful call (item discarded mid-flight, say) also demotes: the doing
-// item must never linger.
-func (rt *Runtime) applyBranchOutOutcome(itemID string, outcome BranchOutOutcome, err error) {
+// pending_user with a notice on failure. It reports whether the item cleanly
+// transitioned to done.
+func (rt *Runtime) applyBranchOutOutcome(itemID string, outcome BranchOutOutcome, err error) bool {
 	if rt.Queue == nil {
-		return
+		return false
 	}
 	if err == nil && (outcome.Result == agent.QueueStatusDone || outcome.Result == agent.QueueStatusPendingUser) {
 		var writeErr error
@@ -153,7 +167,7 @@ func (rt *Runtime) applyBranchOutOutcome(itemID string, outcome BranchOutOutcome
 			writeErr = rt.Queue.MarkPendingUser(itemID)
 		}
 		if writeErr == nil {
-			return
+			return outcome.Result == agent.QueueStatusDone
 		}
 		err = writeErr
 	}
@@ -164,9 +178,10 @@ func (rt *Runtime) applyBranchOutOutcome(itemID string, outcome BranchOutOutcome
 	// rewound mid-flight no longer exists in the doing state, so there is
 	// nothing to await a reply on and no notice should fire.
 	if writeErr := rt.Queue.MarkPendingUser(itemID); writeErr != nil {
-		return
+		return false
 	}
 	rt.emitQueueNotice(fmt.Sprintf("queue: item %s could not be classified (%s); it now awaits your reply", itemID, describeBranchOutFailure(err)))
+	return false
 }
 
 // describeBranchOutFailure collapses a branch-out failure into one clause for
@@ -186,33 +201,45 @@ func describeBranchOutFailure(err error) string {
 }
 
 // emitQueueNotice appends a one-line control notice to the canonical
-// transcript (never to history) under projMu, mirroring the subagent/bash
-// completion notice pattern. When a notice sink is installed (tests observe
-// the failure notices without a projector) it is invoked too.
+// transcript (never to history) under projMu and broadcasts a live
+// queue_notice notification to all connections attached to this runtime. When
+// a notice sink is installed (tests observe notices without a projector) it is
+// invoked too.
 func (rt *Runtime) emitQueueNotice(text string) {
+	now := time.Now()
 	rt.projMu.Lock()
-	defer rt.projMu.Unlock()
 	rt.Projector.AppendNoticeWithTarget(text, transcript.StateSucceeded, "")
-	if rt.noticeSink != nil {
-		rt.noticeSink(text)
+	sink := rt.noticeSink
+	rt.projMu.Unlock()
+	if sink != nil {
+		sink(text)
 	}
+	rt.notifyQueueNotice(wire.QueueNoticeParams{
+		SessionID: rt.SessionID(),
+		Text:      text,
+		CreatedAt: now,
+	})
 }
 
 // branchOutRequest builds the minimal-context request: the tail of the
-// session history (the system prompt first when history starts with one) plus
-// nothing else — the item text and the review instructions live in the
-// branch-out call itself, never in the conversation history.
+// non-system session history plus nothing else — leading system messages are
+// stripped so branchOutSystemPrompt is the sole system message in the
+// control-plane call.
 func (rt *Runtime) branchOutRequest(item QueueItem) BranchOutRequest {
 	var history []llms.MessageContent
 	if rt.Agent != nil {
 		if messages, err := rt.Agent.GetHistory(); err == nil && len(messages) > 0 {
-			if len(messages) > branchOutHistoryTail {
-				tail := make([]llms.MessageContent, 0, branchOutHistoryTail)
-				tail = append(tail, messages[0]) // keep the system prompt
-				tail = append(tail, messages[len(messages)-branchOutHistoryTail+1:]...)
-				messages = tail
+			nonSystem := make([]llms.MessageContent, 0, len(messages))
+			for _, msg := range messages {
+				if msg.Role == llms.ChatMessageTypeSystem {
+					continue
+				}
+				nonSystem = append(nonSystem, msg)
 			}
-			history = messages
+			if len(nonSystem) > branchOutHistoryTail {
+				nonSystem = nonSystem[len(nonSystem)-branchOutHistoryTail:]
+			}
+			history = nonSystem
 		}
 	}
 	return BranchOutRequest{ItemID: item.ID, Text: item.Text, History: history}
