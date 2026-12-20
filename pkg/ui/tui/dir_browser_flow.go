@@ -1,0 +1,300 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/yookoala/golemmus/pkg/ui/tui/component"
+	"github.com/yookoala/golemmus/pkg/wire"
+)
+
+// dirBrowserSwitchResultMsg delivers the outcome of creating or resuming a hub
+// session bound to the directory selected in the inline Directory Browser or
+// passed to `/chdir <path>`.
+type dirBrowserSwitchResultMsg struct {
+	Directory string
+	Resumed   bool
+	Attach    wire.SessionsAttachResult
+	Window    wire.Window
+	HasMore   bool
+	Err       error
+}
+
+// dirChdirDirectResultMsg delivers the hub_dirs validation result for `/chdir <path>`.
+type dirChdirDirectResultMsg struct {
+	RequestedPath string
+	Result        wire.HubDirsResult
+	Err           error
+}
+
+func fetchHubDirsCmd(client HubClient, request uint64, path string, showHidden bool) tea.Cmd {
+	return func() tea.Msg {
+		res, err := client.HubDirs(wire.HubDirsParams{
+			Path:       path,
+			ShowHidden: showHidden,
+		})
+		if err != nil {
+			return component.DirBrowserLoadedMsg{
+				Request: request,
+				Err:     err,
+			}
+		}
+		entries := make([]component.DirBrowserEntry, 0, len(res.Entries))
+		for _, entry := range res.Entries {
+			entries = append(entries, component.DirBrowserEntry{
+				Name:   entry.Name,
+				Path:   entry.Path,
+				Hidden: entry.Hidden,
+			})
+		}
+		return component.DirBrowserLoadedMsg{
+			Request: request,
+			Path:    res.Path,
+			Parent:  res.Parent,
+			Home:    res.Home,
+			Entries: entries,
+		}
+	}
+}
+
+// openDirBrowser opens the inline Directory Browser below InputBox.
+func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errNotice string) (BasicStateModel, tea.Cmd) {
+	m.ModelSelectorVisible = false
+	m.Selection = nil
+	m.SettingsPaletteVisible = false
+	m.SessionBrowserVisible = false
+	m.BackgroundDrawerOpen = false
+	m.ContextPanelVisible = false
+
+	client, ok := m.hubClient()
+	if !ok {
+		m.OutputBox.AppendError(errors.New("directory browsing requires a hub connection"))
+		return *m, nil
+	}
+	m.DirBrowser = component.NewDirBrowserModel(initialPath, required)
+	m.pendingDirWarning = strings.TrimSpace(errNotice)
+	if m.pendingDirWarning != "" {
+		m.DirBrowser.Warning = m.pendingDirWarning
+	}
+	m.DirBrowserVisible = true
+	m.Focus = FocusDirBrowser
+	m.InputBox.Blur()
+	m.resize(m.ViewWidth, m.ViewHeight)
+	m.DirBrowser.Request++
+	return *m, fetchHubDirsCmd(client, m.DirBrowser.Request, initialPath, m.DirBrowser.ShowHidden)
+}
+
+// closeDirBrowser dismisses the inline Directory Browser unless no working
+// directory has been selected yet (Required mode).
+func (m *BasicStateModel) closeDirBrowser() (BasicStateModel, tea.Cmd) {
+	if m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "" {
+		m.DirBrowser.Warning = component.DirBrowserRequiredNotice
+		m.DirBrowserVisible = true
+		m.Focus = FocusDirBrowser
+		return *m, nil
+	}
+	m.DirBrowserVisible = false
+	m.pendingDirWarning = ""
+	m.Focus = FocusInputBox
+	m.resize(m.ViewWidth, m.ViewHeight)
+	return *m, m.InputBox.Focus()
+}
+
+// handleChdirCommand handles `/chdir` (interactive browser) and `/chdir <path>`
+// (direct hub_dirs validation and switch, falling back to browser on error).
+func (m *BasicStateModel) handleChdirCommand(targetPath string) (BasicStateModel, tea.Cmd) {
+	targetPath = strings.TrimSpace(targetPath)
+	if targetPath == "" {
+		startPath := strings.TrimSpace(m.SessionDirectory)
+		return m.openDirBrowser(startPath, startPath == "", "")
+	}
+	client, ok := m.hubClient()
+	if !ok {
+		m.OutputBox.AppendError(errors.New("directory browsing requires a hub connection"))
+		return *m, nil
+	}
+	return *m, func() tea.Msg {
+		res, err := client.HubDirs(wire.HubDirsParams{Path: targetPath})
+		return dirChdirDirectResultMsg{
+			RequestedPath: targetPath,
+			Result:        res,
+			Err:           err,
+		}
+	}
+}
+
+func (m *BasicStateModel) handleChdirDirectResult(msg dirChdirDirectResultMsg) (BasicStateModel, tea.Cmd) {
+	if msg.Err != nil {
+		fallback := strings.TrimSpace(m.SessionDirectory)
+		return m.openDirBrowser(fallback, fallback == "", fmt.Sprintf("chdir %s: %v", msg.RequestedPath, msg.Err))
+	}
+	resolved := strings.TrimSpace(msg.Result.Path)
+	if resolved == "" {
+		resolved = strings.TrimSpace(msg.RequestedPath)
+	}
+	return m.selectDirBrowserDirectory(resolved)
+}
+
+func (m *BasicStateModel) handleDirBrowserLoad(msg component.DirBrowserLoadMsg) (BasicStateModel, tea.Cmd) {
+	if !m.DirBrowserVisible {
+		return *m, nil
+	}
+	client, ok := m.hubClient()
+	if !ok {
+		m.DirBrowser, _ = m.DirBrowser.Update(component.DirBrowserLoadedMsg{
+			Request: msg.Request,
+			Err:     errors.New("directory browsing requires a hub connection"),
+		})
+		return *m, nil
+	}
+	return *m, fetchHubDirsCmd(client, msg.Request, msg.Path, msg.ShowHidden)
+}
+
+func (m *BasicStateModel) handleDirBrowserLoaded(msg component.DirBrowserLoadedMsg) (BasicStateModel, tea.Cmd) {
+	if !m.DirBrowserVisible {
+		return *m, nil
+	}
+	m.DirBrowser, _ = m.DirBrowser.Update(msg)
+	if msg.Err == nil && m.pendingDirWarning != "" {
+		m.DirBrowser.Warning = m.pendingDirWarning
+		m.pendingDirWarning = ""
+	}
+	m.resize(m.ViewWidth, m.ViewHeight)
+	return *m, nil
+}
+
+// selectDirBrowserDirectory switches the TUI to a hub session in directory.
+// Selecting the currently attached directory is a clean no-op with a status notice.
+func (m *BasicStateModel) selectDirBrowserDirectory(directory string) (BasicStateModel, tea.Cmd) {
+	selectedDir := strings.TrimSpace(directory)
+	if selectedDir == "" {
+		return *m, nil
+	}
+	if selectedDir == strings.TrimSpace(m.SessionDirectory) && m.currentSessionID() != "" {
+		m.DirBrowserVisible = false
+		m.pendingDirWarning = ""
+		m.Focus = FocusInputBox
+		m.StatusText = "Already in " + selectedDir
+		m.APIStatusText = "-"
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, m.InputBox.Focus()
+	}
+	client, ok := m.hubClient()
+	if !ok {
+		if m.DirBrowserVisible {
+			m.DirBrowser.Warning = "session create needs a hub connection"
+		} else {
+			m.OutputBox.AppendError(errors.New("session create needs a hub connection"))
+		}
+		return *m, nil
+	}
+	if m.Receiving || m.HasRunningSubagents() || m.runningBackgroundBashCount() > 0 {
+		if prevID := m.currentSessionID(); prevID != "" {
+			m.setRunningSession(prevID, true)
+		}
+	}
+	tryResume := m.pendingDirResume && strings.TrimSpace(m.SessionDirectory) == "" && m.currentSessionID() == ""
+	m.dirBrowserSwitchInFlight = true
+	if m.DirBrowserVisible {
+		m.DirBrowser.Warning = ""
+		m.DirBrowser.Status = "Opening session in " + selectedDir + "…"
+		m.resize(m.ViewWidth, m.ViewHeight)
+	}
+	return *m, func() tea.Msg {
+		return runHubDirSwitch(client, selectedDir, tryResume)
+	}
+}
+
+func runHubDirSwitch(client HubClient, directory string, tryResume bool) dirBrowserSwitchResultMsg {
+	if tryResume {
+		if resumer, ok := client.(interface {
+			NewestAvailableSession(directory string) (wire.SessionSummary, bool, error)
+		}); ok {
+			if summary, available, err := resumer.NewestAvailableSession(directory); err == nil && available {
+				if attached, attachErr := AttachHubSession(client, summary.ID, false); attachErr == nil {
+					if watchErr := client.WatchSession(attached.Attach); watchErr == nil {
+						if attached.Attach.Session == nil {
+							summaryCopy := summary
+							attached.Attach.Session = &summaryCopy
+						}
+						return dirBrowserSwitchResultMsg{
+							Directory: directory,
+							Resumed:   true,
+							Attach:    attached.Attach,
+							Window:    attached.Window,
+							HasMore:   attached.HasMore,
+						}
+					}
+				}
+			}
+		}
+	}
+	msg := dirBrowserSwitchResultMsg{Directory: directory}
+	attach, err := client.CreateSession(directory)
+	msg.Attach = attach
+	if err != nil {
+		msg.Err = err
+		return msg
+	}
+	if attach.SessionID == "" {
+		msg.Err = errors.New("session create returned no session id")
+		return msg
+	}
+	if watchErr := client.WatchSession(attach); watchErr != nil {
+		msg.Err = watchErr
+		return msg
+	}
+	return msg
+}
+
+func (m *BasicStateModel) completeDirBrowserSwitch(msg dirBrowserSwitchResultMsg) (BasicStateModel, tea.Cmd) {
+	m.dirBrowserSwitchInFlight = false
+	if msg.Err != nil {
+		errText := fmt.Sprintf("open session failed: %v", msg.Err)
+		if !m.DirBrowserVisible {
+			fallback := strings.TrimSpace(m.SessionDirectory)
+			return m.openDirBrowser(fallback, fallback == "", errText)
+		}
+		m.DirBrowser.Status = ""
+		m.DirBrowser.Warning = errText
+		m.Focus = FocusDirBrowser
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, nil
+	}
+	m.pendingDirResume = false
+	m.pendingDirWarning = ""
+	if !msg.Resumed {
+		m.SessionTitle = ""
+	}
+	postCmds, err := m.applyAttachedSession(
+		msg.Attach,
+		msg.Window,
+		msg.HasMore,
+		component.SessionBrowserRow{ID: msg.Attach.SessionID, Directory: msg.Directory},
+	)
+	if err != nil {
+		m.DirBrowserVisible = true
+		m.Focus = FocusDirBrowser
+		m.DirBrowser.Status = ""
+		m.DirBrowser.Warning = fmt.Sprintf("open session failed: %v", err)
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, nil
+	}
+	m.DirBrowserVisible = false
+	m.DirBrowser.Required = false
+	m.DirBrowser.Status = ""
+	m.DirBrowser.Warning = ""
+	m.Focus = FocusInputBox
+	m.CommandsLoaded = true
+	m.syncAgentCommands()
+	m.resize(m.ViewWidth, m.ViewHeight)
+	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus()}, postCmds...)
+	if held := m.pendingDirInitialMessage; strings.TrimSpace(held) != "" {
+		m.pendingDirInitialMessage = ""
+		m.InitialMessage = held
+		cmds = append(cmds, func() tea.Msg { return initialPromptMsg{content: held} })
+	}
+	return *m, tea.Batch(cmds...)
+}

@@ -39,6 +39,7 @@ type BasicStateModel struct {
 	SettingsPalette           component.SettingsPaletteModel
 	ExecutorsPopup            component.ExecutorsPopupModel
 	SessionBrowser            component.SessionBrowserModel
+	DirBrowser                component.DirBrowserModel
 	RewindPicker              component.RewindPickerModel
 	ContextPanel              component.ContextPanelCompModel
 	StatusText                string
@@ -56,6 +57,11 @@ type BasicStateModel struct {
 	SettingsPaletteVisible    bool
 	ExecutorsPopupVisible     bool
 	SessionBrowserVisible     bool
+	DirBrowserVisible         bool
+	dirBrowserSwitchInFlight  bool
+	pendingDirResume          bool
+	pendingDirInitialMessage  string
+	pendingDirWarning         string
 	RewindPickerVisible       bool
 	ContextPanelVisible       bool
 	executorFlow              *executorFlowState
@@ -79,6 +85,7 @@ const quitConfirmRunningWindow = 5 * time.Second
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
+const tuiChdirCommand = agent.CommandName("chdir")
 const tuiRewindCommand = agent.CommandName("rewind")
 const tuiPauseCommand = agent.CommandName("pause")
 const tuiUnpauseCommand = agent.CommandName("unpause")
@@ -100,6 +107,7 @@ const (
 	FocusSettingsPalette
 	FocusExecutorsPopup
 	FocusSessionBrowser
+	FocusDirBrowser
 	FocusRewindPicker
 	FocusBackgroundDrawer
 	FocusContextPanel
@@ -388,6 +396,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	m.SettingsPaletteVisible = false
 	m.BackgroundDrawerOpen = false
 	m.SessionBrowserVisible = false
+	m.DirBrowserVisible = false
 	m.ContextPanelVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
@@ -435,6 +444,7 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.ModelSelectorVisible = false
 	m.Selection = nil
 	m.SessionBrowserVisible = false
+	m.DirBrowserVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
 	m.SettingsPaletteVisible = true
@@ -609,6 +619,9 @@ func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataC
 	}
 	m.Agent = client
 	m.InitialMessage = initialMessage
+	if resumer, ok := client.(interface{ PendingResume() bool }); ok && resumer.PendingResume() {
+		m.pendingDirResume = true
+	}
 	if attacher, ok := client.(interface {
 		InitialAttach() (AttachedSession, bool)
 	}); ok {
@@ -618,6 +631,19 @@ func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataC
 				return BasicStateModel{}, fmt.Errorf("restore hub conversation baseline: %w", err)
 			}
 			m.pendingInitCmds = cmds
+		}
+	}
+	if strings.TrimSpace(m.SessionDirectory) == "" {
+		if hub, ok := m.hubClient(); ok {
+			m.pendingDirInitialMessage = initialMessage
+			m.InitialMessage = ""
+			m.DirBrowser = component.NewDirBrowserModel("", true)
+			m.DirBrowserVisible = true
+			m.Focus = FocusDirBrowser
+			m.InputBox.Blur()
+			m.DirBrowser.Request++
+			req := m.DirBrowser.Request
+			m.pendingInitCmds = append(m.pendingInitCmds, fetchHubDirsCmd(hub, req, "", false))
 		}
 	}
 	m.setInitialSessionTitle(m.SessionTitle)
@@ -699,7 +725,7 @@ func (m BasicStateModel) Init() tea.Cmd {
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if !m.CommandsLoaded {
+	if !m.CommandsLoaded && !(m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "") {
 		m.CommandsLoaded = true
 		m.syncAgentCommands()
 	}
@@ -781,6 +807,15 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 			m.restoreCtrlPPaletteDraft(false)
 			return m.requestSessionPause(false)
+		}
+		if trimmed == "/"+string(tuiChdirCommand) || strings.HasPrefix(trimmed, "/"+string(tuiChdirCommand)+" ") {
+			targetPath := strings.TrimSpace(strings.TrimPrefix(trimmed, "/"+string(tuiChdirCommand)))
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.handleChdirCommand(targetPath)
 		}
 	}
 	switch msg := msg.(type) {
@@ -888,6 +923,18 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.completeBrowserAttach(msg)
 	case sessionBrowserDeleteResultMsg:
 		return m.completeBrowserDelete(msg)
+	case component.DirBrowserLoadMsg:
+		return m.handleDirBrowserLoad(msg)
+	case component.DirBrowserLoadedMsg:
+		return m.handleDirBrowserLoaded(msg)
+	case component.DirBrowserSelectMsg:
+		return m.selectDirBrowserDirectory(msg.Directory)
+	case component.DirBrowserCloseMsg:
+		return m.closeDirBrowser()
+	case dirBrowserSwitchResultMsg:
+		return m.completeDirBrowserSwitch(msg)
+	case dirChdirDirectResultMsg:
+		return m.handleChdirDirectResult(msg)
 	case subagentSeedMsg:
 		return m.applySubagentSeed(msg)
 	case bashJobsSeedMsg:
@@ -1139,6 +1186,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.Selection = nil
 		m.SettingsPaletteVisible = false
 		m.SessionBrowserVisible = false
+		m.DirBrowserVisible = false
 		m.BackgroundDrawerOpen = false
 		m.ContextPanel = component.NewContextPanelModel(msg.usage)
 		m.ContextPanel.SpeedStats = m.RateTracker.Summary()
@@ -1171,7 +1219,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
 			}
-			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible || m.ContextPanelVisible {
+			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible || m.ContextPanelVisible || m.DirBrowserVisible {
 				return m, nil
 			}
 			m.BackgroundDrawerOpen = false
@@ -1185,6 +1233,14 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.RewindPickerVisible {
 			var cmd tea.Cmd
 			m.RewindPicker, cmd = m.RewindPicker.Update(msg)
+			return m, cmd
+		}
+		if m.DirBrowserVisible {
+			if m.dirBrowserSwitchInFlight {
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.DirBrowser, cmd = m.DirBrowser.Update(msg)
 			return m, cmd
 		}
 		if msg.String() == "ctrl+b" && m.Receiving {
@@ -1239,7 +1295,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m.handleBackgroundDrawerKey(msg)
 		}
-		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.RewindPickerVisible && !m.ContextPanelVisible && m.hasAnyBackgroundEntries() {
+		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.DirBrowserVisible && !m.RewindPickerVisible && !m.ContextPanelVisible && m.hasAnyBackgroundEntries() {
 			m.openBackgroundDrawer()
 			return m, nil
 		}
@@ -1714,7 +1770,7 @@ func (m BasicStateModel) quitBlockerReason() string {
 		return "Cancellation is still waiting on the hub"
 	case m.GlobalState.isSandboxInitiating():
 		return "Sandbox is still starting"
-	case m.SessionBrowserVisible || m.RewindPickerVisible:
+	case m.SessionBrowserVisible || m.RewindPickerVisible || m.DirBrowserVisible:
 		return "Waiting for hub response"
 	case m.SessionError != "":
 		return "Hub connection dropped or unresponsive"
@@ -1726,7 +1782,7 @@ func (m BasicStateModel) quitBlockerReason() string {
 func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd) {
 	if shortcut == "ctrl+c" {
 		if m.Receiving && !m.CancelRequested &&
-			!m.SessionBrowserVisible && !m.RewindPickerVisible &&
+			!m.SessionBrowserVisible && !m.RewindPickerVisible && !m.DirBrowserVisible &&
 			!m.GlobalState.isSandboxInitiating() && m.SessionError == "" {
 			m.clearQuitConfirm()
 			cmd := m.GlobalState.requestCancellation()
@@ -1742,7 +1798,7 @@ func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd
 	if shortcut == "ctrl+c" {
 		if m.Focus == FocusInputBox &&
 			!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
-			!m.ExecutorsPopupVisible && !m.SessionBrowserVisible &&
+			!m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.DirBrowserVisible &&
 			!m.RewindPickerVisible && !m.BackgroundDrawerOpen && !m.ContextPanelVisible &&
 			m.InputBox.Value() != "" {
 			m.clearQuitConfirm()
@@ -1951,6 +2007,22 @@ func (m BasicStateModel) inlineSessionBrowserHeight(viewHeight int) int {
 	return min(desired, maxH)
 }
 
+func (m BasicStateModel) inlineDirBrowserHeight(viewHeight int) int {
+	if !m.DirBrowserVisible {
+		return 0
+	}
+	maxH := m.inlinePickerMaxHeight(viewHeight)
+	if maxH <= 0 {
+		return 0
+	}
+	rowCount := len(m.DirBrowser.Entries) + 1
+	if m.DirBrowser.Parent != "" {
+		rowCount++
+	}
+	desired := max(4, rowCount+2)
+	return min(desired, maxH)
+}
+
 func (m BasicStateModel) inlineContextPanelHeight(viewHeight int) int {
 	if !m.ContextPanelVisible {
 		return 0
@@ -1981,7 +2053,7 @@ func (m *BasicStateModel) resize(width, height int) {
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineContextPanelHeight(height)
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height)
 	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
@@ -2014,6 +2086,10 @@ func (m *BasicStateModel) resize(width, height int) {
 		m.SessionBrowser.Width = max(1, width)
 		m.SessionBrowser.Height = max(1, m.inlineSessionBrowserHeight(height))
 	}
+	if m.DirBrowserVisible {
+		m.DirBrowser.Width = max(1, width)
+		m.DirBrowser.Height = max(1, m.inlineDirBrowserHeight(height))
+	}
 	if m.RewindPickerVisible {
 		m.RewindPicker.SetSize(width, height)
 	}
@@ -2034,6 +2110,7 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiContextCommand, Description: "Visualize current context window usage"},
 		agent.CommandInfo{Name: tuiPauseCommand, Description: "Opportunistically pause the session at the next safe checkpoint (safe for sleep)"},
 		agent.CommandInfo{Name: tuiUnpauseCommand, Description: "Resume a paused session"},
+		agent.CommandInfo{Name: tuiChdirCommand, Description: "Browse and change the working directory"},
 	)
 	m.InputBox.SetCommands(commands)
 }
@@ -2322,8 +2399,9 @@ func (m BasicStateModel) View() string {
 	modelSelectorHeight := m.inlineModelSelectorHeight(height)
 	settingsHeight := m.inlineSettingsPaletteHeight(height)
 	sessionBrowserHeight := m.inlineSessionBrowserHeight(height)
+	dirBrowserHeight := m.inlineDirBrowserHeight(height)
 	contextPanelHeight := m.inlineContextPanelHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-contextPanelHeight)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -2349,6 +2427,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.SessionBrowserVisible && sessionBrowserHeight > 0 {
 		parts = append(parts, m.SessionBrowser.View())
+	}
+	if m.DirBrowserVisible && dirBrowserHeight > 0 {
+		parts = append(parts, m.DirBrowser.View())
 	}
 	if m.SettingsPaletteVisible && settingsHeight > 0 {
 		parts = append(parts, m.SettingsPalette.View())

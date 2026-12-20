@@ -27,6 +27,9 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 	}
 	var cmds []tea.Cmd
 	if !m.WelcomeBannerPrinted {
+		if m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "" {
+			return nil
+		}
 		m.WelcomeBannerPrinted = true
 		cmds = append(cmds, mainBufferPrintln(renderWelcomeBanner(AppVersion(), m.welcomeDirectory(), m.ViewWidth)))
 	}

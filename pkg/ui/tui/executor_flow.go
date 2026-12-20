@@ -78,6 +78,7 @@ func (m *BasicStateModel) hasActiveSubagents() bool {
 
 func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 	m.ContextPanelVisible = false
+	m.DirBrowserVisible = false
 	if m.GlobalState.isSandboxInitiating() {
 		m.ensureConversation()
 		m.Conversation.AppendError(errors.New("cannot switch executor while a sandbox is starting"))

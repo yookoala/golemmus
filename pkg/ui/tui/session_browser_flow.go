@@ -108,6 +108,7 @@ func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	m.SettingsPaletteVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
+	m.DirBrowserVisible = false
 	listing := component.SessionBrowserClient(noHubListing{})
 	current := m.SessionDirectory
 	if client, ok := m.hubClient(); ok {
