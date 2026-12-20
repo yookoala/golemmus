@@ -44,11 +44,10 @@ var remotePresetNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,6
 // alphanumerics, '.', '_', or '-' so they never collide with CLI flags,
 // relative paths, socket paths, host:port addresses, or ssh:// URIs.
 func ValidateRemotePresetName(name string) error {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
+	if strings.TrimSpace(name) == "" {
 		return fmt.Errorf("remote preset name must not be empty")
 	}
-	if !remotePresetNamePattern.MatchString(trimmed) {
+	if !remotePresetNamePattern.MatchString(name) {
 		return fmt.Errorf("invalid remote preset name %q: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", name)
 	}
 	return nil

@@ -104,17 +104,21 @@ func TestValidateRemotePresetName(t *testing.T) {
 			t.Errorf("ValidateRemotePresetName(%q) unexpected error: %v", name, err)
 		}
 	}
-	invalid := []string{"", "   ", "-flag", ".hidden", "..", "_under", "a/b", "host:22", "ssh://h", "has space", strings.Repeat("a", 65)}
+	invalid := []string{"", "   ", " devbox", "devbox ", " devbox ", "-flag", ".hidden", "..", "_under", "a/b", "host:22", "ssh://h", "has space", strings.Repeat("a", 65)}
 	for _, name := range invalid {
 		if err := ValidateRemotePresetName(name); err == nil {
 			t.Errorf("ValidateRemotePresetName(%q) = nil, want error", name)
 		}
 	}
 
-	// LoadBytes rejects invalid preset names in hub.remotes.
+	// LoadBytes rejects invalid preset names in hub.remotes, including whitespace-padded keys.
 	badYAML := []byte("hub:\n  remotes:\n    -bad:\n      host: devbox\n")
 	if _, err := LoadBytes(badYAML); err == nil {
 		t.Fatal("LoadBytes accepted invalid preset name '-bad'")
+	}
+	paddedYAML := []byte("hub:\n  remotes:\n    \" devbox \":\n      host: devbox\n")
+	if _, err := LoadBytes(paddedYAML); err == nil {
+		t.Fatal("LoadBytes accepted whitespace-padded preset name ' devbox '")
 	}
 	if _, err := UpsertHubRemoteBytes([]byte("providers: {}\n"), "bad/name", HubRemoteConfig{Host: "devbox"}); err == nil {
 		t.Fatal("UpsertHubRemoteBytes accepted invalid preset name 'bad/name'")

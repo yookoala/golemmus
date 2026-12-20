@@ -428,3 +428,37 @@ func TestHubSetupTargetValidationAndSlugPreset(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHostSpecIPv6AndPorts(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    remote.Target
+		wantErr bool
+	}{
+		{raw: "devbox", want: remote.Target{Host: "devbox"}},
+		{raw: "alice@devbox:2222", want: remote.Target{Host: "devbox", User: "alice", Port: 2222}},
+		{raw: "2001:db8::1", want: remote.Target{Host: "2001:db8::1"}},
+		{raw: "alice@2001:db8::1", want: remote.Target{Host: "2001:db8::1", User: "alice"}},
+		{raw: "fe80::a", want: remote.Target{Host: "fe80::a"}},
+		{raw: "[::1]", want: remote.Target{Host: "::1"}},
+		{raw: "[::1]:2222", want: remote.Target{Host: "::1", Port: 2222}},
+		{raw: "alice@[2001:db8::1]:2200", want: remote.Target{Host: "2001:db8::1", User: "alice", Port: 2200}},
+		{raw: "[::1", wantErr: true},
+		{raw: "[]", wantErr: true},
+		{raw: "[::1]:99999", wantErr: true},
+		{raw: "[::1]extra", wantErr: true},
+		{raw: "devbox:99999", wantErr: true},
+		{raw: "devbox:abc", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		got, err := parseHostSpec(tc.raw)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("parseHostSpec(%q) err=%v, wantErr=%v", tc.raw, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Errorf("parseHostSpec(%q) = %+v, want %+v", tc.raw, got, tc.want)
+		}
+	}
+}

@@ -998,8 +998,35 @@ func parseHostSpec(raw string) (remote.Target, error) {
 		user = s[:at]
 		s = s[at+1:]
 	}
+	if s == "" {
+		return remote.Target{}, fmt.Errorf("SSH host is required")
+	}
 	var port int
-	if colon := strings.LastIndexByte(s, ':'); colon >= 0 {
+	switch {
+	case strings.HasPrefix(s, "["):
+		end := strings.IndexByte(s, ']')
+		if end < 0 {
+			return remote.Target{}, fmt.Errorf("invalid SSH host %q: missing closing ']'", raw)
+		}
+		host := s[1:end]
+		if host == "" {
+			return remote.Target{}, fmt.Errorf("SSH host is required")
+		}
+		rest := s[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return remote.Target{}, fmt.Errorf("invalid SSH host %q", raw)
+			}
+			portStr := rest[1:]
+			p, err := strconv.Atoi(portStr)
+			if err != nil || p < 1 || p > 65535 {
+				return remote.Target{}, fmt.Errorf("invalid SSH port %q", portStr)
+			}
+			port = p
+		}
+		s = host
+	case strings.Count(s, ":") == 1:
+		colon := strings.LastIndexByte(s, ':')
 		portStr := s[colon+1:]
 		p, err := strconv.Atoi(portStr)
 		if err != nil || p < 1 || p > 65535 {
