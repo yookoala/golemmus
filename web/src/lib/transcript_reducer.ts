@@ -1,6 +1,8 @@
 import {
   EventType,
   type EventFrame,
+  type QueueNoticeParams,
+  type QueuePromptParams,
   type ToolCallState,
   type TranscriptItem,
   type TranscriptState,
@@ -196,6 +198,66 @@ export function applyEventToTranscript(
   }
 
   return items;
+}
+
+/**
+ * Appends a live hub-originated queue control notice to the transcript list.
+ */
+export function applyQueueNoticeToTranscript(
+  items: TranscriptItem[],
+  notice: QueueNoticeParams
+): TranscriptItem[] {
+  const text = notice.text.trim();
+  if (!text) {
+    return items;
+  }
+  const ts = notice.created_at || new Date().toISOString();
+  return [
+    ...items,
+    {
+      id: `live-qnotice-${ts}-${items.length}`,
+      turn_id: `qnotice-${items.length}`,
+      kind: "notice",
+      state: "succeeded",
+      text,
+      started_at: ts,
+      finished_at: ts,
+    },
+  ];
+}
+
+/**
+ * Appends a hub-originated user prompt (auto-advance or manual queue_send)
+ * idempotently, keyed by item_id ("user:" + turn_id) so duplicate deliveries
+ * or local submissions never render twice.
+ */
+export function applyQueuePromptToTranscript(
+  items: TranscriptItem[],
+  prompt: QueuePromptParams
+): TranscriptItem[] {
+  const text = prompt.text.trim();
+  if (!text) {
+    return items;
+  }
+  const itemId = prompt.item_id || (prompt.turn_id ? `user:${prompt.turn_id}` : "");
+  if (itemId && items.some((it) => it.id === itemId)) {
+    return items;
+  }
+  const ts = prompt.created_at || new Date().toISOString();
+  return [
+    ...items,
+    {
+      id: itemId || `live-qprompt-${items.length}`,
+      turn_id: prompt.turn_id,
+      kind: "user_message",
+      state: "succeeded",
+      text,
+      model: prompt.model_id,
+      provider: prompt.provider_name,
+      started_at: ts,
+      finished_at: ts,
+    },
+  ];
 }
 
 function finishStreamingReasoning(

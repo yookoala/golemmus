@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { applyEventToTranscript } from "./transcript_reducer";
+import {
+  applyEventToTranscript,
+  applyQueueNoticeToTranscript,
+  applyQueuePromptToTranscript,
+} from "./transcript_reducer";
 import { ActorType, EventType, type EventFrame, type TranscriptItem } from "../wire/types";
 
 const baseEvent = (overrides: Partial<EventFrame>): EventFrame => ({
@@ -116,5 +120,35 @@ describe("applyEventToTranscript", () => {
       baseEvent({ seq: 1, subagent_id: "sub-1", content: "child text" })
     );
     expect(items).toHaveLength(0);
+  });
+
+  it("appends live queue notices via applyQueueNoticeToTranscript", () => {
+    const items = applyQueueNoticeToTranscript([], {
+      session_id: "s1",
+      text: "queue: item q-0 ready — /queue_unpause to start, or open /queue",
+      created_at: "2026-12-20T12:00:00Z",
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0].kind).toBe("notice");
+    expect(items[0].state).toBe("succeeded");
+    expect(items[0].text).toContain("item q-0 ready");
+  });
+
+  it("appends hub-originated queue prompts idempotently keyed by user:turn_id", () => {
+    const prompt = {
+      session_id: "s1",
+      turn_id: "turn-auto-1",
+      item_id: "user:turn-auto-1",
+      text: "run full verification",
+      model_id: "gpt-4o",
+      provider_name: "OpenAI",
+      created_at: "2026-12-20T12:00:01Z",
+    };
+    let items = applyQueuePromptToTranscript([], prompt);
+    items = applyQueuePromptToTranscript(items, prompt);
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe("user:turn-auto-1");
+    expect(items[0].kind).toBe("user_message");
+    expect(items[0].text).toBe("run full verification");
   });
 });

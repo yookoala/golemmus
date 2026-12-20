@@ -5,6 +5,8 @@ import {
   ActorType,
   EventType,
   type EventFrame,
+  type QueueNoticeParams,
+  type QueuePromptParams,
   type QueueUpdateParams,
   type SessionStateParams,
 } from "./types";
@@ -216,6 +218,48 @@ describe("WireClient", () => {
     expect(updates[0]).toMatchObject({ paused: true });
     expect(updates[0].items[0]).toMatchObject({ id: "q-1", state: "todo" });
     expect(updates[1]).toMatchObject({ paused: false, items: [] });
+  });
+
+  it("dispatches queue_notice and queue_prompt notifications and ignores malformed payloads", () => {
+    const transport = new MockTransport();
+    const client = new WireClient(transport);
+
+    const notices: QueueNoticeParams[] = [];
+    const prompts: QueuePromptParams[] = [];
+    client.onQueueNotice((n) => notices.push(n));
+    client.onQueuePrompt((p) => prompts.push(p));
+
+    transport.emitFrame({
+      method: "queue_notice",
+      params: { session_id: "s1", text: "queue: item q-0 ready" },
+    });
+    transport.emitFrame({
+      method: "queue_notice",
+      params: { session_id: "s1" }, // malformed: missing text
+    });
+    transport.emitFrame({
+      method: "queue_prompt",
+      params: {
+        session_id: "s1",
+        turn_id: "t-1",
+        item_id: "user:t-1",
+        text: "auto-sent instruction",
+      },
+    });
+    transport.emitFrame({
+      method: "queue_prompt",
+      params: { session_id: "s1", text: "missing turn_id" }, // malformed
+    });
+
+    expect(notices).toEqual([{ session_id: "s1", text: "queue: item q-0 ready" }]);
+    expect(prompts).toEqual([
+      {
+        session_id: "s1",
+        turn_id: "t-1",
+        item_id: "user:t-1",
+        text: "auto-sent instruction",
+      },
+    ]);
   });
 
   it("queues RPC methods carry exact wire method names and params", async () => {

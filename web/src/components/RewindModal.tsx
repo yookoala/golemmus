@@ -22,6 +22,7 @@ export function RewindModal({
   const [executingId, setExecutingId] = useState<string | null>(null);
 
   const entries: RewindEntry[] = timeline?.entries ?? [];
+  const queued: RewindEntry[] = timeline?.queued ?? [];
   const position = timeline?.position ?? entries.length;
 
   const handlePreview = async () => {
@@ -62,56 +63,77 @@ export function RewindModal({
         <div class="modal-body">
           {loading ? (
             <div class="muted modal-loading">Loading rewind timeline…</div>
-          ) : entries.length === 0 ? (
-            <div class="muted empty-hint">No rewind checkpoints recorded yet.</div>
           ) : (
-            <div class="rewind-list">
-              {entries.map((entry, idx) => {
-                const isAfterCursor = idx >= position;
-                const mode: "rewind" | "fast-forward" = isAfterCursor ? "fast-forward" : "rewind";
-                const isCompaction = entry.kind === "compaction";
-                return (
-                  <div key={entry.id} class="parity-row">
-                    <div class="parity-row-top">
-                      <span>
-                        <code>{entry.id}</code>{" "}
-                        <strong>{entry.prompt || `(${entry.kind})`}</strong>
-                      </span>
-                      <span class="tool-badge badge-ok">{entry.kind}</span>
-                    </div>
-                    {!isCompaction && (
-                      <div class="parity-row-actions">
-                        <button
-                          type="button"
-                          class="btn-primary btn-xs"
-                          disabled={!isController || executingId !== null}
-                          onClick={() => void handleRun(entry.id, mode)}
-                        >
-                          {executingId === entry.id
-                            ? "Working…"
-                            : mode === "rewind"
-                              ? "Rewind here"
-                              : "Fast-forward here"}
-                        </button>
+            <>
+              {entries.length === 0 ? (
+                <div class="muted empty-hint">No rewind checkpoints recorded yet.</div>
+              ) : (
+                <div class="rewind-list">
+                  {entries.map((entry, idx) => {
+                    const isAfterCursor = idx >= position;
+                    const mode: "rewind" | "fast-forward" = isAfterCursor ? "fast-forward" : "rewind";
+                    const isCompaction = entry.kind === "compaction";
+                    return (
+                      <div key={entry.id} class="parity-row">
+                        <div class="parity-row-top">
+                          <span>
+                            <code>{entry.id}</code>{" "}
+                            <strong>{entry.prompt || `(${entry.kind})`}</strong>
+                          </span>
+                          <span class="tool-badge badge-ok">{entry.kind}</span>
+                        </div>
+                        {!isCompaction && (
+                          <div class="parity-row-actions">
+                            <button
+                              type="button"
+                              class="btn-primary btn-xs"
+                              disabled={!isController || executingId !== null}
+                              onClick={() => void handleRun(entry.id, mode)}
+                            >
+                              {executingId === entry.id
+                                ? "Working…"
+                                : mode === "rewind"
+                                  ? "Rewind here"
+                                  : "Fast-forward here"}
+                            </button>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
+                    );
+                  })}
 
-              {timeline?.has_forward && (
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn-primary btn-sm"
-                    disabled={!isController || executingId !== null}
-                    onClick={() => void handleRun("head", "fast-forward")}
-                  >
-                    Fast-forward to Head
-                  </button>
+                  {timeline?.has_forward && (
+                    <div class="modal-footer">
+                      <button
+                        type="button"
+                        class="btn-primary btn-sm"
+                        disabled={!isController || executingId !== null}
+                        onClick={() => void handleRun("head", "fast-forward")}
+                      >
+                        Fast-forward to Head
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
+
+              {queued.length > 0 && (
+                <div class="rewind-queued-section">
+                  <div class="muted">Queued instructions (not rewind targets)</div>
+                  {queued.map((entry) => (
+                    <div key={entry.id} class="parity-row">
+                      <div class="parity-row-top">
+                        <span>
+                          <code>{entry.id}</code>{" "}
+                          <span>{entry.prompt || "(empty instruction)"}</span>
+                        </span>
+                        <span class="tool-badge badge-todo">{entry.kind || "queued"}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           )}
 
           {previewText && (

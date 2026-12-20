@@ -444,6 +444,7 @@ export interface RewindEntry {
 
 export interface RewindTimelineResult {
   entries: RewindEntry[];
+  queued?: RewindEntry[];
   position: number;
   has_forward: boolean;
 }
@@ -582,6 +583,22 @@ export interface QueueItemView {
 export interface QueueUpdateParams {
   paused: boolean;
   items: QueueItemView[];
+}
+
+export interface QueueNoticeParams {
+  session_id?: string;
+  text: string;
+  created_at?: string;
+}
+
+export interface QueuePromptParams {
+  session_id?: string;
+  turn_id: string;
+  item_id: string;
+  text: string;
+  model_id?: string;
+  provider_name?: string;
+  created_at?: string;
 }
 
 export interface QueueUpdateResult {

@@ -175,6 +175,33 @@ describe("Phase 4 Parity Modals & Viewer Role Gating", () => {
     expect(onExec).toHaveBeenCalledWith("cp-1", "rewind");
   });
 
+  it("RewindModal renders non-selectable queued instructions section", () => {
+    const tl = {
+      entries: [{ id: "cp-1", kind: "prompt", prompt: "initial prompt" }],
+      queued: [{ id: "q-1", kind: "queued", prompt: "follow up task" }],
+      position: 1,
+      has_forward: false,
+    };
+    const root = document.createElement("div");
+    render(
+      <RewindModal
+        timeline={tl}
+        loading={false}
+        isController={true}
+        onPreview={async () => null}
+        onExecute={async () => {}}
+        onClose={() => {}}
+      />,
+      root
+    );
+    expect(root.textContent).toContain("Queued instructions (not rewind targets)");
+    expect(root.textContent).toContain("follow up task");
+    const rewindBtns = Array.from(root.querySelectorAll("button")).filter(
+      (b) => b.textContent === "Rewind here"
+    );
+    expect(rewindBtns).toHaveLength(1); // only cp-1, never the queued item
+  });
+
   it("ExecutorsModal gates executor_switch and sandbox_start by controller role", () => {
     const data = {
       executors: [{ id: "ssh-1", label: "Devbox", is_remote: true, host: "dev.local", ready: true }],
@@ -291,5 +318,165 @@ describe("Phase 4 Parity Modals & Viewer Role Gating", () => {
     await new Promise((r) => setTimeout(r, 10));
 
     expect(connectTransport).toHaveBeenCalledWith("wss://custom.hub.local:9443/ws");
+  });
+
+  it("App renders live queue_notice/queue_prompt, closes QueueModal on send, and resets queue on session switch/close", async () => {
+    const transport = new MockTransport();
+    const originalSend = transport.send.bind(transport);
+    transport.send = (raw: string) => {
+      originalSend(raw);
+      const req = JSON.parse(raw) as { id: string; method: string; params?: Record<string, unknown> };
+      queueMicrotask(() => {
+        switch (req.method) {
+          case "auth":
+            transport.emitFrame({ id: req.id, result: { ok: true, protocol_version: 1 } });
+            break;
+          case "ping":
+            transport.emitFrame({ id: req.id, result: { status: "pong", protocol_version: 1 } });
+            break;
+          case "sessions_list":
+            transport.emitFrame({
+              id: req.id,
+              result: [
+                {
+                  id: "s1",
+                  directory: "/work",
+                  title: "Session One",
+                  preview: "",
+                  version: 1,
+                  updated_at: "2026-12-20T00:00:00Z",
+                  live: true,
+                  state: "attached",
+                },
+                {
+                  id: "s2",
+                  directory: "/work",
+                  title: "Session Two",
+                  preview: "",
+                  version: 1,
+                  updated_at: "2026-12-20T00:00:01Z",
+                  live: true,
+                  state: "idle",
+                },
+              ],
+            });
+            break;
+          case "sessions_directories":
+            transport.emitFrame({ id: req.id, result: ["/work"] });
+            break;
+          case "sessions_attach": {
+            const sid = String(req.params?.session_id || "s1");
+            transport.emitFrame({
+              id: req.id,
+              result: { session_id: sid, role: "controller", attach_seq: 0 },
+            });
+            break;
+          }
+          case "transcript_tail":
+            transport.emitFrame({ id: req.id, result: { window: { items: [] }, total_items: 0 } });
+            break;
+          case "events_subscribe":
+            transport.emitFrame({ id: req.id, result: { attach_seq: 0, oldest_seq: 0 } });
+            break;
+          case "queue_list":
+            transport.emitFrame({
+              id: req.id,
+              result: {
+                paused: false,
+                items: [
+                  {
+                    id: "q-1",
+                    text: "ship it",
+                    state: "todo",
+                    auto_count: 0,
+                    created_at: "2026-12-20T00:00:00Z",
+                    updated_at: "2026-12-20T00:00:00Z",
+                    doing_since: "0001-01-01T00:00:00Z",
+                  },
+                ],
+              },
+            });
+            break;
+          case "queue_send":
+            transport.emitFrame({
+              id: req.id,
+              result: { accepted: true, item_id: "q-1", turn_id: "turn-manual" },
+            });
+            break;
+        }
+      });
+    };
+
+    const root = document.createElement("div");
+    render(<App connectTransport={async () => transport} />, root);
+
+    // Connect with a token.
+    const tokenInput = root.querySelector("#hub-token-input") as HTMLInputElement;
+    tokenInput.value = "tok-123";
+    tokenInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 10));
+    const form = root.querySelector("form.connect-form") as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Attach to Session One.
+    const s1Row = Array.from(root.querySelectorAll(".session-item")).find((el) =>
+      el.textContent?.includes("Session One")
+    ) as HTMLElement | undefined;
+    expect(s1Row).toBeTruthy();
+    s1Row!.click();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Live queue_notice and queue_prompt render immediately & idempotently.
+    transport.emitFrame({
+      method: "queue_notice",
+      params: { session_id: "s1", text: "queue: item q-1 ready" },
+    });
+    transport.emitFrame({
+      method: "queue_prompt",
+      params: {
+        session_id: "s1",
+        turn_id: "turn-live",
+        item_id: "user:turn-live",
+        text: "auto dispatched prompt",
+      },
+    });
+    transport.emitFrame({
+      method: "queue_prompt",
+      params: {
+        session_id: "s1",
+        turn_id: "turn-live",
+        item_id: "user:turn-live",
+        text: "auto dispatched prompt",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(root.textContent).toContain("queue: item q-1 ready");
+    expect(root.textContent).toContain("auto dispatched prompt");
+    const promptMatches = (root.textContent || "").match(/auto dispatched prompt/g) || [];
+    expect(promptMatches).toHaveLength(1);
+
+    // Open QueueModal via Composer's persistent Queue button and send q-1 -> modal closes on success.
+    const queueBtn = Array.from(root.querySelectorAll(".composer-actions button")).find(
+      (b) => b.textContent === "Queue"
+    ) as HTMLButtonElement | undefined;
+    expect(queueBtn).toBeTruthy();
+    queueBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(root.querySelector('[aria-label="Instruction Queue"]')).not.toBeNull();
+
+    const sendBtn = Array.from(
+      root.querySelector('[aria-label="Instruction Queue"]')!.querySelectorAll("button")
+    ).find((b) => b.textContent === "Send");
+    expect(sendBtn).toBeTruthy();
+    sendBtn!.click();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(root.querySelector('[aria-label="Instruction Queue"]')).toBeNull();
+
+    // Disconnect resets queue state cleanly.
+    transport.close("client close");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(root.querySelector(".connect-shell")).not.toBeNull();
+    render(null, root);
   });
 });

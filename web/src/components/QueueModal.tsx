@@ -1,11 +1,11 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import type { QueueItemView } from "../wire/types";
-import { queueLiveItems } from "../lib/queue_view";
 
 export interface QueueModalProps {
   items: QueueItemView[];
   paused: boolean;
   isController: boolean;
+  onAdd?: (text: string) => Promise<void>;
   onEdit: (id: string, text: string) => Promise<void>;
   onRemove: (id: string) => Promise<void>;
   onReorder: (id: string, to: number) => Promise<void>;
@@ -26,19 +26,42 @@ function summarizeInstruction(raw: string): string {
   return collapsed || "(empty instruction)";
 }
 
+function parseDoingSinceMs(doingSince: string): number | null {
+  if (!doingSince || doingSince.startsWith("0001-01-01")) {
+    return null;
+  }
+  const parsed = Date.parse(doingSince);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatDoingElapsed(sinceMs: number, nowMs: number): string {
+  const totalSec = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}h ${mins}m ${secs}s`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${secs}s`;
+  }
+  return `${secs}s`;
+}
+
 /**
  * The WebUI /queue overlay (plan §10). It mirrors the TUI queue overlay
  * (pkg/ui/tui/component/queue_overlay_model.go): discarded items are hidden
  * (the terminal sink is history, not a queue position), done items are shown
- * but not editable/reorderable/sent, reorder arrows target full-list indices
- * exactly like queue_reorder's To, and every mutation comes back through the
- * authoritative queue_update broadcast. Manual send only offers todo items,
- * matching the TUI's send key.
+ * but not editable/reorderable/sent, reorder arrows target the adjacent visible
+ * neighbor's full-list index so discarded items never swallow a click, doing
+ * items show live elapsed duration, inline add enqueues new instructions, and
+ * Escape closes the modal when not editing.
  */
 export function QueueModal({
   items,
   paused,
   isController,
+  onAdd,
   onEdit,
   onRemove,
   onReorder,
@@ -48,21 +71,41 @@ export function QueueModal({
 }: QueueModalProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
+  const [newText, setNewText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const liveItems = queueLiveItems(items);
+  const liveEntries = items
+    .map((item, fullIdx) => ({ item, fullIdx }))
+    .filter(({ item }) => item.state !== "discarded");
   const canAct = isController && !busy;
 
-  // The queue_reorder RPC indexes the full item list (discarded items occupy
-  // slots but never render or auto-advance), exactly like the TUI's
-  // queueReorderTarget — so a visible row's target is its full-list position
-  // shifted by the delta, not its rendered row index.
-  const fullIndex = (item: QueueItemView): number =>
-    items.findIndex((it) => it.id === item.id);
-  const reorderTarget = (item: QueueItemView, delta: number): number => {
-    const pos = fullIndex(item);
-    if (pos < 0) return 0;
-    return Math.max(0, Math.min(items.length - 1, pos + delta));
+  const hasTimedDoing = liveEntries.some(
+    ({ item }) => item.state === "doing" && parseDoingSinceMs(item.doing_since) !== null
+  );
+
+  useEffect(() => {
+    if (!hasTimedDoing) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasTimedDoing]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && editingId === null) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [editingId, onClose]);
+
+  // Target the adjacent visible (non-discarded) neighbor's full-list index so
+  // interleaved discarded items never absorb a ↑/↓ reorder click.
+  const reorderTarget = (liveIdx: number, delta: number): number => {
+    const targetLive = Math.max(0, Math.min(liveEntries.length - 1, liveIdx + delta));
+    return liveEntries[targetLive]?.fullIdx ?? 0;
   };
 
   const run = async (fn: () => Promise<void>) => {
@@ -87,6 +130,15 @@ export function QueueModal({
   };
 
   const cancelEdit = () => setEditingId(null);
+
+  const submitAdd = async () => {
+    if (!onAdd || !newText.trim()) return;
+    const trimmed = newText.trim();
+    await run(async () => {
+      await onAdd(trimmed);
+      setNewText("");
+    });
+  };
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
@@ -125,16 +177,50 @@ export function QueueModal({
         </div>
 
         <div class="modal-body">
-          {liveItems.length === 0 ? (
+          {isController && onAdd && (
+            <div class="parity-row-actions queue-modal-add">
+              <input
+                class="input input-sm"
+                type="text"
+                placeholder="Add instruction to queue…"
+                aria-label="Add instruction to queue"
+                value={newText}
+                disabled={busy}
+                onInput={(e) => setNewText((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void submitAdd();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="btn-primary btn-xs"
+                disabled={!canAct || !newText.trim()}
+                onClick={() => void submitAdd()}
+              >
+                Add
+              </button>
+            </div>
+          )}
+
+          {liveEntries.length === 0 ? (
             <div class="muted empty-hint">
-              Queue is empty — type while the conversation is busy to queue
-              instructions.
+              Queue is empty — add an instruction above or type while the
+              conversation is busy.
             </div>
           ) : (
             <div class="queue-modal-list">
-              {liveItems.map((item, idx) => {
+              {liveEntries.map(({ item }, idx) => {
                 const editable = item.state !== "done" && item.state !== "discarded";
                 const isEditing = editingId === item.id;
+                const doingSinceMs =
+                  item.state === "doing" ? parseDoingSinceMs(item.doing_since) : null;
+                const badgeText =
+                  doingSinceMs !== null
+                    ? `doing · ${formatDoingElapsed(doingSinceMs, nowMs)}`
+                    : item.state;
                 return (
                   <div key={item.id} class="parity-row">
                     <div class="parity-row-top">
@@ -144,7 +230,7 @@ export function QueueModal({
                       <span
                         class={`tool-badge ${STATE_CHIP_CLASS[item.state] || "badge-ok"}`}
                       >
-                        {item.state}
+                        {badgeText}
                       </span>
                     </div>
                     {isEditing ? (
@@ -159,7 +245,10 @@ export function QueueModal({
                           }
                           onKeyDown={(e) => {
                             if (e.key === "Enter") void submitEdit();
-                            if (e.key === "Escape") cancelEdit();
+                            if (e.key === "Escape") {
+                              e.stopPropagation();
+                              cancelEdit();
+                            }
                           }}
                         />
                         <button
@@ -184,9 +273,9 @@ export function QueueModal({
                         <button
                           type="button"
                           class="btn-ghost btn-xs"
-                          disabled={!canAct || !editable || fullIndex(item) === 0}
+                          disabled={!canAct || !editable || idx === 0}
                           onClick={() =>
-                            void run(() => onReorder(item.id, reorderTarget(item, -1)))
+                            void run(() => onReorder(item.id, reorderTarget(idx, -1)))
                           }
                           title="Move up (queue_reorder)"
                         >
@@ -195,9 +284,9 @@ export function QueueModal({
                         <button
                           type="button"
                           class="btn-ghost btn-xs"
-                          disabled={!canAct || !editable || fullIndex(item) === items.length - 1}
+                          disabled={!canAct || !editable || idx === liveEntries.length - 1}
                           onClick={() =>
-                            void run(() => onReorder(item.id, reorderTarget(item, 1)))
+                            void run(() => onReorder(item.id, reorderTarget(idx, 1)))
                           }
                           title="Move down (queue_reorder)"
                         >

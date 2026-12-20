@@ -16,6 +16,8 @@ import {
   type PingResult,
   type QueueAddParams,
   type QueueEditParams,
+  type QueueNoticeParams,
+  type QueuePromptParams,
   type QueueReorderParams,
   type QueueRemoveParams,
   type QueueSendParams,
@@ -86,6 +88,8 @@ export class WireClient {
   private sessionStateListeners = new Set<(state: SessionStateParams) => void>();
   private transcriptResetListeners = new Set<(reset: TranscriptResetParams) => void>();
   private queueUpdateListeners = new Set<(update: QueueUpdateParams) => void>();
+  private queueNoticeListeners = new Set<(notice: QueueNoticeParams) => void>();
+  private queuePromptListeners = new Set<(prompt: QueuePromptParams) => void>();
   private closeListeners = new Set<(reason?: string) => void>();
 
   constructor(transport: WireTransport, opts: WireClientOptions = {}) {
@@ -138,6 +142,16 @@ export class WireClient {
   onQueueUpdate(fn: (update: QueueUpdateParams) => void): () => void {
     this.queueUpdateListeners.add(fn);
     return () => this.queueUpdateListeners.delete(fn);
+  }
+
+  onQueueNotice(fn: (notice: QueueNoticeParams) => void): () => void {
+    this.queueNoticeListeners.add(fn);
+    return () => this.queueNoticeListeners.delete(fn);
+  }
+
+  onQueuePrompt(fn: (prompt: QueuePromptParams) => void): () => void {
+    this.queuePromptListeners.add(fn);
+    return () => this.queuePromptListeners.delete(fn);
   }
 
   onClose(fn: (reason?: string) => void): () => void {
@@ -539,6 +553,26 @@ export class WireClient {
         }
         for (const fn of this.queueUpdateListeners) {
           fn(update);
+        }
+        break;
+      }
+      case "queue_notice": {
+        const notice = notif.params as QueueNoticeParams;
+        if (!notice || typeof notice.text !== "string") {
+          return;
+        }
+        for (const fn of this.queueNoticeListeners) {
+          fn(notice);
+        }
+        break;
+      }
+      case "queue_prompt": {
+        const prompt = notif.params as QueuePromptParams;
+        if (!prompt || typeof prompt.text !== "string" || typeof prompt.turn_id !== "string") {
+          return;
+        }
+        for (const fn of this.queuePromptListeners) {
+          fn(prompt);
         }
         break;
       }

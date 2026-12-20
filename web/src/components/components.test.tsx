@@ -180,6 +180,38 @@ describe("Core UI Components", () => {
     expect(onTakeControl).toHaveBeenCalledTimes(1);
   });
 
+  it("Composer shows persistent Queue button when session is active", () => {
+    const onOpenQueue = vi.fn();
+    const root = document.createElement("div");
+    render(
+      <Composer
+        role="controller"
+        isRunning={false}
+        phase=""
+        elapsedSec={0}
+        tokensPerSec={0}
+        activeModel={null}
+        disabled={false}
+        takingOver={false}
+        hasActiveSession={true}
+        onSend={() => {}}
+        onTerminate={() => {}}
+        onTakeControl={() => {}}
+        onOpenModels={() => {}}
+        onOpenContext={() => {}}
+        onOpenQueue={onOpenQueue}
+      />,
+      root
+    );
+
+    const queueBtn = Array.from(root.querySelectorAll("button")).find(
+      (b) => b.textContent === "Queue"
+    );
+    expect(queueBtn).toBeTruthy();
+    queueBtn!.click();
+    expect(onOpenQueue).toHaveBeenCalledTimes(1);
+  });
+
   it("ContextPanelModal renders absolute tokens, ratio, 100-cell grid, and Compact button", () => {
     const onCompact = vi.fn();
     const root = document.createElement("div");

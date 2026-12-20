@@ -16,6 +16,8 @@ export interface ComposerProps {
   onTakeControl: () => void;
   onOpenModels: () => void;
   onOpenContext: () => void;
+  hasActiveSession?: boolean;
+  onOpenQueue?: () => void;
 }
 
 export function Composer({
@@ -32,6 +34,8 @@ export function Composer({
   onTakeControl,
   onOpenModels,
   onOpenContext,
+  hasActiveSession,
+  onOpenQueue,
 }: ComposerProps) {
   const [text, setText] = useState("");
   const [ctrlEnterMode, setCtrlEnterMode] = useState(false);
@@ -116,6 +120,17 @@ export function Composer({
             >
               Context
             </button>
+            {hasActiveSession && onOpenQueue && (
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                onClick={onOpenQueue}
+                disabled={disabled}
+                title="Open instruction queue (/queue)"
+              >
+                Queue
+              </button>
+            )}
             <label class="checkbox-inline muted" title="Require Ctrl+Enter / Cmd+Enter to submit">
               <input
                 type="checkbox"

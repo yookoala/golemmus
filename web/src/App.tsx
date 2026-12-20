@@ -30,7 +30,11 @@ import {
   type SavedHubProfile,
 } from "./storage/hubs";
 import { extractAndScrubPairingFragment } from "./lib/auth_fragment";
-import { applyEventToTranscript } from "./lib/transcript_reducer";
+import {
+  applyEventToTranscript,
+  applyQueueNoticeToTranscript,
+  applyQueuePromptToTranscript,
+} from "./lib/transcript_reducer";
 import { ConnectView, type ConnectSubmitPayload } from "./components/ConnectView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { TranscriptView } from "./components/TranscriptView";
@@ -81,7 +85,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const [executorsLoading, setExecutorsLoading] = useState(false);
   const [executorsData, setExecutorsData] = useState<ExecutorsListResult | null>(null);
 
-  const [queuePaused, setQueuePaused] = useState(false);
+  const [queuePaused, setQueuePaused] = useState(true);
   const [queueItems, setQueueItems] = useState<QueueItemView[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
 
@@ -188,6 +192,9 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       setIsRunning(false);
       setPhase("");
       setStatusBanner(null);
+      setQueueItems([]);
+      setQueuePaused(true);
+      setQueueOpen(false);
 
       if (res.attach_id) {
         const initialItems = res.window?.items || [];
@@ -343,10 +350,28 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           setQueueItems(update.items || []);
         });
 
+        client.onQueueNotice((notice) => {
+          if (notice.session_id && activeSessionRef.current && notice.session_id !== activeSessionRef.current) {
+            return;
+          }
+          setItems((prev) => applyQueueNoticeToTranscript(prev, notice));
+        });
+
+        client.onQueuePrompt((prompt) => {
+          if (prompt.session_id && activeSessionRef.current && prompt.session_id !== activeSessionRef.current) {
+            return;
+          }
+          setItems((prev) => applyQueuePromptToTranscript(prev, prompt));
+          setIsRunning(true);
+        });
+
         client.onClose((reason) => {
           setConnected(false);
           setIsRunning(false);
           setConnectStatus(null);
+          setQueueItems([]);
+          setQueuePaused(true);
+          setQueueOpen(false);
           if (reason && reason !== "client close") {
             setAuthError((prev) => prev || `Disconnected: ${reason}`);
           }
@@ -997,6 +1022,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           onTakeControl={() => void handleTakeControl()}
           onOpenModels={() => void handleOpenModels()}
           onOpenContext={handleOpenContext}
+          hasActiveSession={Boolean(activeSessionId)}
+          onOpenQueue={() => setQueueOpen(true)}
         />
       </main>
 
@@ -1131,6 +1158,15 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           items={queueItems}
           paused={queuePaused}
           isController={activeRole === "controller"}
+          onAdd={async (text) => {
+            const c = clientRef.current;
+            if (!c) return;
+            try {
+              await c.queueAdd(text);
+            } catch (err) {
+              setStatusBanner(err instanceof Error ? err.message : String(err));
+            }
+          }}
           onEdit={async (id, text) => {
             const c = clientRef.current;
             if (!c) return;
@@ -1172,6 +1208,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             if (!c) return;
             try {
               await c.queueSend(id);
+              setQueueOpen(false);
             } catch (err) {
               setStatusBanner(err instanceof Error ? err.message : String(err));
             }
