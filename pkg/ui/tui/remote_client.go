@@ -45,6 +45,7 @@ type RemoteAgentClient struct {
 	statusHandler   func(wire.SessionStatus)
 	initialAttachMu sync.Mutex
 	initialAttach   *AttachedSession
+	pendingResume   atomic.Bool
 	// attachParams carries the TUI-side agent configuration (the hub-path
 	// --system-prompt/--agent flags) forwarded with every sessions_attach;
 	// the hub applies it only when it constructs the session's runtime.
@@ -954,6 +955,20 @@ func (c *RemoteAgentClient) InitialAttach() (AttachedSession, bool) {
 		return AttachedSession{}, false
 	}
 	return *c.initialAttach, true
+}
+
+// SetPendingResume records that CLI startup requested --resume before a
+// working directory was selected (remote SSH hub without --dir), so the TUI
+// attempts to resume the newest available session in the directory chosen via
+// the Directory Browser before falling back to a fresh session.
+func (c *RemoteAgentClient) SetPendingResume(resume bool) {
+	c.pendingResume.Store(resume)
+}
+
+// PendingResume reports whether startup --resume is deferred until the user
+// selects a working directory in the inline Directory Browser.
+func (c *RemoteAgentClient) PendingResume() bool {
+	return c.pendingResume.Load()
 }
 
 // TranscriptTail fetches one page of the hub conversation transcript. limit

@@ -690,18 +690,27 @@ func runTUICommandWithContext(ctx context.Context, firstMessage, systemPrompt st
 		attachParams.AgentProfile = strings.TrimSpace(agentName[0])
 	}
 	transport.client.SetAttachParams(attachParams)
-	resumed := false
-	if resume {
-		resumed = resumeSessionOverHub(l, transport.client, directory)
-		if !resumed {
-			fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
+	if sshTarget != nil && directory == "" {
+		// Remote SSH hub connected without --dir (or ssh://.../path): skip
+		// pre-TUI session creation so RunWithHub opens the inline Directory
+		// Browser at the hub's $HOME first. Preserve --resume intent if set.
+		if resume {
+			transport.client.SetPendingResume(true)
 		}
-	}
-	if !resumed {
-		if _, err := transport.client.CreateSession(directory); err != nil {
-			l.Error("Hub session creation failed", "error", err)
-			fmt.Fprintf(os.Stderr, "Error creating hub session: %v\n", err)
-			return
+	} else {
+		resumed := false
+		if resume {
+			resumed = resumeSessionOverHub(l, transport.client, directory)
+			if !resumed {
+				fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
+			}
+		}
+		if !resumed {
+			if _, err := transport.client.CreateSession(directory); err != nil {
+				l.Error("Hub session creation failed", "error", err)
+				fmt.Fprintf(os.Stderr, "Error creating hub session: %v\n", err)
+				return
+			}
 		}
 	}
 	if err := runHubTUI(firstMessage, transport.client); err != nil {
