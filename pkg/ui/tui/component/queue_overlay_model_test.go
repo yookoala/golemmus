@@ -1,10 +1,13 @@
 package component
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -150,4 +153,120 @@ func TestQueueOverlayOpenEditorFor(t *testing.T) {
 		t.Fatalf("mode = %v, target = %q", m.Mode, m.EditTarget)
 	}
 	_ = cmd()
+}
+
+// TestQueueOverlayRendersElapsedDoingDuration verifies H1 (TUI): doing items
+// with a valid DoingSince timestamp render their elapsed duration next to the
+// doing badge, using the injectable Now clock for deterministic output.
+func TestQueueOverlayRendersElapsedDoingDuration(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	m := NewQueueOverlayModel()
+	m.Now = func() time.Time { return now }
+	m.SetItems([]wire.QueueItemView{
+		{ID: "q-1", Text: "active task", State: wire.ItemStateDoing, DoingSince: now.Add(-83 * time.Second)},
+		{ID: "q-2", Text: "pending task", State: wire.ItemStateTodo},
+	}, false)
+	m.SetSize(90, 18)
+
+	if !m.HasDoingItem() {
+		t.Fatal("HasDoingItem() = false, want true")
+	}
+	view := m.View()
+	if !strings.Contains(view, "[doing 1m23s]") {
+		t.Fatalf("view missing elapsed doing badge [doing 1m23s]:\n%s", view)
+	}
+}
+
+// TestQueueOverlayAddModeEmitsAddMsg verifies H4 (TUI): pressing 'a' enters
+// inline add mode, Enter emits QueueOverlayAddMsg with trimmed text, and Esc
+// cancels cleanly.
+func TestQueueOverlayAddModeEmitsAddMsg(t *testing.T) {
+	m := newTestOverlay()
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	if cmd == nil {
+		t.Fatal("a key should return input focus cmd")
+	}
+	if m.Mode != QueueOverlayModeAdd {
+		t.Fatalf("mode after 'a' = %v, want QueueOverlayModeAdd", m.Mode)
+	}
+	if !strings.Contains(m.View(), "new instruction") {
+		t.Fatalf("add mode view missing prompt:\n%s", m.View())
+	}
+
+	// Type text and submit with Enter.
+	for _, r := range "  check  logs  " {
+		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("Enter in add mode should emit QueueOverlayAddMsg")
+	}
+	addMsg, ok := cmd().(QueueOverlayAddMsg)
+	if !ok || addMsg.Text != "check  logs" {
+		t.Fatalf("addMsg = %#v (ok=%t), want Text=\"check  logs\"", addMsg, ok)
+	}
+	if m.Mode != QueueOverlayModeList {
+		t.Fatalf("mode after Enter = %v, want list", m.Mode)
+	}
+
+	// Esc cancels add mode without emitting a message.
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmd != nil || m.Mode != QueueOverlayModeList {
+		t.Fatalf("Esc in add mode = (mode=%v, cmd=%#v), want list + nil cmd", m.Mode, cmd)
+	}
+}
+
+// TestQueueOverlayViewScrollsTallQueuesWithinHeight verifies H5 (TUI): tall
+// queues window vertically around Cursor so the rendered overlay never exceeds
+// Height + border lines and scrolling down reveals later items.
+func TestQueueOverlayViewScrollsTallQueuesWithinHeight(t *testing.T) {
+	m := NewQueueOverlayModel()
+	items := make([]wire.QueueItemView, 30)
+	for i := range items {
+		items[i] = wire.QueueItemView{
+			ID:    fmt.Sprintf("q-%d", i),
+			Text:  fmt.Sprintf("task-number-%02d", i+1),
+			State: wire.ItemStateTodo,
+		}
+	}
+	m.SetSize(90, 16) // sets m.Height = 10
+	m.SetItems(items, false)
+
+	topView := m.View()
+	if h := lipgloss.Height(topView); h != m.Height+2 {
+		t.Fatalf("rendered height = %d, want %d (Height+2 border)", h, m.Height+2)
+	}
+	if !strings.Contains(topView, "task-number-01") {
+		t.Fatalf("initial view should show first item:\n%s", topView)
+	}
+	if strings.Contains(topView, "task-number-30") {
+		t.Fatalf("initial view should window out item 30:\n%s", topView)
+	}
+
+	// Move cursor up once (wraps to item 30).
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	bottomView := m.View()
+	if h := lipgloss.Height(bottomView); h != m.Height+2 {
+		t.Fatalf("scrolled rendered height = %d, want %d", h, m.Height+2)
+	}
+	if !strings.Contains(bottomView, "task-number-30") {
+		t.Fatalf("scrolled view should show item 30:\n%s", bottomView)
+	}
+	if strings.Contains(bottomView, "task-number-01") {
+		t.Fatalf("scrolled view should window out item 01:\n%s", bottomView)
+	}
+}
+
+// TestQueueOverlayEditUsesTrimSpace verifies M2 (TUI): inline edit trims outer
+// whitespace with strings.TrimSpace without collapsing intentional inner spaces.
+func TestQueueOverlayEditUsesTrimSpace(t *testing.T) {
+	m := NewQueueOverlayModel()
+	m.SetItems([]wire.QueueItemView{{ID: "q-1", Text: "  keep  double  spaces  ", State: wire.ItemStateTodo}}, false)
+	m.OpenEditorFor("q-1")
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	submit, ok := cmd().(QueueOverlayEditSubmitMsg)
+	if !ok || submit.Text != "keep  double  spaces" {
+		t.Fatalf("edit submit = %#v, want inner spaces preserved", submit)
+	}
 }

@@ -118,9 +118,8 @@ func (m *RewindPickerModel) buildRows() {
 	// timeline; they are never rewind targets (the queue exists outside the
 	// timeline) but they ARE actionable in place: left/right on a queued row
 	// opens the /queue editor (Edit) or manually sends the item (Send,
-	// wire.MethodQueueSend). They are not rewind-row selectable, so the
-	// up/down cursor search skips them, but the queued block is reachable by
-	// moving up from the head/current marker (see move).
+	// wire.MethodQueueSend). Up/down visits both selectable timeline rows and
+	// queued rows, while Enter and preview refuse queued rows.
 	if len(m.Queued) > 0 {
 		m.rows = append(m.rows, rewindRow{
 			selectable: false,
@@ -252,9 +251,7 @@ func (m *RewindPickerModel) move(delta int) {
 
 // handleQueueAction implements plan §9's rewind-mode actions on a queued
 // instruction: left opens the /queue editor (Edit), right manually sends the
-// item (Send). Queued rows are actionable only when the cursor rests on one;
-// the up/down cursor skips them by design, so a queued row is reached by
-// moving up from the timeline (see move).
+// item (Send). Queued rows are actionable only when the cursor rests on one.
 func (m RewindPickerModel) handleQueueAction(action string) (RewindPickerModel, tea.Cmd) {
 	if m.cursor < 0 || m.cursor >= len(m.rows) || !m.rows[m.cursor].queued {
 		return m, nil

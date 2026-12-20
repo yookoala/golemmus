@@ -7,10 +7,15 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -19,6 +24,7 @@ import (
 // in for *RemoteAgentClient's generic Call surface (queueCommandClient).
 type queueCallTestClient struct {
 	*testAgentClient
+	mu      sync.Mutex
 	calls   []wire.Request
 	callErr error
 }
@@ -26,11 +32,22 @@ type queueCallTestClient struct {
 func (c *queueCallTestClient) Call(method string, params any, _ any) error {
 	encoded, err := json.Marshal(params)
 	if err != nil {
+		c.mu.Lock()
 		c.callErr = err
+		c.mu.Unlock()
 		return err
 	}
+	c.mu.Lock()
 	c.calls = append(c.calls, wire.Request{Method: method, Params: encoded})
-	return c.callErr
+	callErr := c.callErr
+	c.mu.Unlock()
+	return callErr
+}
+
+func (c *queueCallTestClient) snapshotCalls() []wire.Request {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]wire.Request(nil), c.calls...)
 }
 
 func newQueueFlowTestModel(t *testing.T, client *queueCallTestClient) BasicStateModel {
@@ -142,9 +159,14 @@ func TestQueueStripRendersUnderInputBox(t *testing.T) {
 
 // TestQueuePauseCommandsShareOneMechanism: /queue_pause and /queue_unpause
 // both route to the one toggle (queue_set_paused) — decision 012 "Commands".
+// Fresh models default to QueuePaused=true, and explicit /queue_pause or
+// /queue_unpause commands always send the RPC so the hub remains authoritative.
 func TestQueuePauseCommandsShareOneMechanism(t *testing.T) {
 	client := &queueCallTestClient{testAgentClient: &testAgentClient{}}
 	model := newQueueFlowTestModel(t, client)
+	if !model.QueuePaused {
+		t.Fatal("fresh BasicStateModel should default to QueuePaused=true (decision 012)")
+	}
 
 	updated, cmd := model.Update(component.InputSubmitMsg{Value: "/queue_pause"})
 	model = updated.(BasicStateModel)
@@ -163,15 +185,17 @@ func TestQueuePauseCommandsShareOneMechanism(t *testing.T) {
 		t.Fatalf("/queue_pause sent paused = %t, want true", params.Paused)
 	}
 
-	// While paused, /queue_pause is a no-op (the flag already matches).
+	// Explicit /queue_pause while local QueuePaused is already true still sends
+	// the RPC (no client-side equality short-circuit — hub is authoritative).
 	model.QueuePaused = true
 	updated, cmd = model.Update(component.InputSubmitMsg{Value: "/queue_pause"})
 	model = updated.(BasicStateModel)
-	if cmd != nil {
-		_ = cmd()
+	if cmd == nil {
+		t.Fatal("explicit /queue_pause must always send queue_set_paused")
 	}
-	if len(client.calls) != 1 {
-		t.Fatalf("a redundant /queue_pause must not re-issue: calls = %+v", client.calls)
+	_ = cmd()
+	if len(client.calls) != 2 {
+		t.Fatalf("explicit /queue_pause must issue RPC: calls = %+v", client.calls)
 	}
 
 	// /queue_unpause flips it back.
@@ -181,11 +205,11 @@ func TestQueuePauseCommandsShareOneMechanism(t *testing.T) {
 		t.Fatal("/queue_unpause produced no command")
 	}
 	_ = cmd()
-	if len(client.calls) != 2 || client.calls[1].Method != wire.MethodQueueSetPaused {
-		t.Fatalf("calls = %+v, want the second call to be queue_set_paused", client.calls)
+	if len(client.calls) != 3 || client.calls[2].Method != wire.MethodQueueSetPaused {
+		t.Fatalf("calls = %+v, want the third call to be queue_set_paused", client.calls)
 	}
-	if err := json.Unmarshal(client.calls[1].Params, &params); err != nil {
-		t.Fatalf("decode second queue_set_paused: %v", err)
+	if err := json.Unmarshal(client.calls[2].Params, &params); err != nil {
+		t.Fatalf("decode third queue_set_paused: %v", err)
 	}
 	if params.Paused {
 		t.Fatal("/queue_unpause must send paused = false")
@@ -289,7 +313,9 @@ func TestQueueReorderTargetClamps(t *testing.T) {
 	if got := model.queueReorderTarget("missing", 1); got != 0 {
 		t.Fatalf("reorder target for an unknown item = %d, want 0", got)
 	}
-}// TestQueueOverlayRendersOnView: the phase-4 review finding — the overlay was
+}
+
+// TestQueueOverlayRendersOnView: the phase-4 review finding — the overlay was
 // wired into Update but View() never rendered it, so /queue showed nothing
 // while its keystrokes were swallowed. Opening /queue must render the overlay
 // content full-screen (centred placement like the ExecutorsPopup); closing
@@ -367,11 +393,11 @@ func TestRewindQueueEditAltScreenHandoff(t *testing.T) {
 
 	updated, cmd := model.Update(component.RewindQueueEditMsg{Entry: component.RewindPickerEntry{ID: "q-1"}})
 	model = updated.(BasicStateModel)
-	// handleRewindQueueEdit ends with enterAltScreenOverlayCmd, which is a
-	// no-op (returns nil) while the picker already holds the alt screen.
-	if cmd != nil {
-		_ = cmd()
-		t.Fatal("handleRewindQueueEdit's enterAltScreenOverlayCmd must be a no-op while the picker holds the alt screen")
+	// handleRewindQueueEdit batches the editor's focus/blink cmd + refreshQueue
+	// while preserving the existing alt-screen hold (enterAltScreenOverlayCmd is
+	// a no-op because the picker already holds it).
+	if cmd == nil {
+		t.Fatal("handleRewindQueueEdit should batch editor focus and queue refresh commands")
 	}
 	if !model.QueueOverlayVisible || model.RewindPickerVisible {
 		t.Fatalf("rewind queue edit state = overlay:%t picker:%t, want overlay:true picker:false", model.QueueOverlayVisible, model.RewindPickerVisible)
@@ -437,5 +463,300 @@ func TestRewindQueueEditAltScreenHandoff(t *testing.T) {
 	_ = cmd()
 	if model.QueueOverlayVisible || model.RewindPickerVisible || model.InAltScreenOverlay {
 		t.Fatalf("rewind queue send state = overlay:%t picker:%t alt:%t, want all false", model.QueueOverlayVisible, model.RewindPickerVisible, model.InAltScreenOverlay)
+	}
+}
+
+// TestQueueHydrationOnInitAndSessionSwitch verifies B9 (TUI): Init() triggers
+// queue_list refresh, and completeBrowserAttach resets stale queue state and
+// fires a fresh queue_list refresh.
+func TestQueueHydrationOnInitAndSessionSwitch(t *testing.T) {
+	client := &queueCallTestClient{testAgentClient: &testAgentClient{}}
+	model := newQueueFlowTestModel(t, client)
+
+	initCmd := model.Init()
+	if initCmd == nil {
+		t.Fatal("Init() should return batched commands including refreshQueue")
+	}
+	// Execute batched Init commands (with bounded wait since Init also
+	// includes long-lived cmds like waitForAgentEventStream and blink) and
+	// confirm queue_list was issued.
+	executeBatchCmdsBounded(initCmd)
+	sawList := false
+	for _, call := range client.snapshotCalls() {
+		if call.Method == wire.MethodQueueList {
+			sawList = true
+		}
+	}
+	if !sawList {
+		t.Fatalf("Init() did not call queue_list; calls = %+v", client.snapshotCalls())
+	}
+
+	// Populate stale queue state and open overlay before session switch.
+	client.mu.Lock()
+	client.calls = nil
+	client.mu.Unlock()
+	model.QueueItems = sampleQueueUpdate().Items
+	model.QueuePaused = false
+	model.QueueOverlayVisible = true
+
+	switched, attachCmd := model.completeBrowserAttach(sessionBrowserAttachResultMsg{
+		Row:    component.SessionBrowserRow{ID: "sess-2"},
+		Attach: wire.SessionsAttachResult{SessionID: "sess-2", Role: "controller"},
+		Window: wire.Window{},
+	})
+	if len(switched.QueueItems) != 0 || !switched.QueuePaused || switched.QueueOverlayVisible {
+		t.Fatalf("completeBrowserAttach did not reset queue state: items=%d paused=%t visible=%t",
+			len(switched.QueueItems), switched.QueuePaused, switched.QueueOverlayVisible)
+	}
+	executeBatchCmdsBounded(attachCmd)
+	sawListAfterSwitch := false
+	for _, call := range client.snapshotCalls() {
+		if call.Method == wire.MethodQueueList {
+			sawListAfterSwitch = true
+		}
+	}
+	if !sawListAfterSwitch {
+		t.Fatalf("completeBrowserAttach did not call queue_list; calls = %+v", client.snapshotCalls())
+	}
+}
+
+func executeBatchCmdsBounded(cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- cmd()
+	}()
+	select {
+	case msg := <-done:
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				executeBatchCmdsBounded(sub)
+			}
+		}
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// TestRewindQueueEditFallsBackToEntryPromptWhenUnhydrated verifies B9 (TUI):
+// if QueueItems has not been hydrated yet, handleRewindQueueEdit seeds the
+// editor with msg.Entry.Prompt and requests a queue refresh.
+func TestRewindQueueEditFallsBackToEntryPromptWhenUnhydrated(t *testing.T) {
+	client := &queueCallTestClient{testAgentClient: &testAgentClient{}}
+	model := newQueueFlowTestModel(t, client)
+	model.RewindPickerVisible = true
+
+	updated, cmd := model.Update(component.RewindQueueEditMsg{
+		Entry: component.RewindPickerEntry{ID: "q-unhydrated", Prompt: "fallback prompt text"},
+	})
+	model = updated.(BasicStateModel)
+	if !model.QueueOverlayVisible || model.QueueOverlay.Mode != component.QueueOverlayModeEdit {
+		t.Fatalf("expected edit overlay open, visible=%t mode=%v", model.QueueOverlayVisible, model.QueueOverlay.Mode)
+	}
+	// Submitting immediately with Enter must submit the fallback text.
+	_, submitCmd := model.QueueOverlay.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	submitMsg, ok := submitCmd().(component.QueueOverlayEditSubmitMsg)
+	if !ok || submitMsg.ID != "q-unhydrated" || submitMsg.Text != "fallback prompt text" {
+		t.Fatalf("submitMsg = %#v, want fallback prompt text", submitMsg)
+	}
+	executeBatchCmdsBounded(cmd)
+	sawList := false
+	for _, call := range client.snapshotCalls() {
+		if call.Method == wire.MethodQueueList {
+			sawList = true
+		}
+	}
+	if !sawList {
+		t.Fatalf("handleRewindQueueEdit did not kick off refreshQueue; calls = %+v", client.snapshotCalls())
+	}
+}
+
+// TestQueueLiveNoticeAndPromptDelivery verifies B3 (TUI): live hub queue_notice
+// and queue_prompt notifications render immediately and idempotently, and
+// RemoteAgentClient dispatches both wire notifications to registered handlers.
+func TestQueueLiveNoticeAndPromptDelivery(t *testing.T) {
+	model := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	model.SessionID = "sess-1"
+
+	// Live notice appends to transcript.
+	updated, _ := model.Update(hubQueueNoticeMsg{
+		SessionID: "sess-1",
+		Text:      "queue: item q-0 ready — /queue_unpause to start, or open /queue",
+	})
+	model = updated.(BasicStateModel)
+	foundNotice := false
+	for _, it := range model.Conversation.Snapshot().Items {
+		if strings.Contains(it.Text, "item q-0 ready") {
+			foundNotice = true
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("hubQueueNoticeMsg did not append notice to Conversation: %+v", model.Conversation.Snapshot().Items)
+	}
+
+	// Live prompt appends idempotently keyed by "user:"+turnID.
+	promptMsg := hubQueuePromptMsg{
+		SessionID: "sess-1",
+		TurnID:    "turn-auto-1",
+		ItemID:    "user:turn-auto-1",
+		Text:      "auto-advanced instruction",
+	}
+	updated, _ = model.Update(promptMsg)
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(promptMsg) // duplicate delivery must be ignored
+	model = updated.(BasicStateModel)
+
+	promptCount := 0
+	for _, it := range model.Conversation.Snapshot().Items {
+		if string(it.ID) == "user:turn-auto-1" && it.Text == "auto-advanced instruction" {
+			promptCount++
+		}
+	}
+	if promptCount != 1 {
+		t.Fatalf("prompt count for user:turn-auto-1 = %d, want 1", promptCount)
+	}
+
+	// Verify RemoteAgentClient dispatches wire queue_notice and queue_prompt.
+	serverSide, clientSide := net.Pipe()
+	defer serverSide.Close()
+	remote := NewRemoteAgentClient(clientSide)
+	defer remote.Close()
+
+	noticeCh := make(chan wire.QueueNoticeParams, 1)
+	promptCh := make(chan wire.QueuePromptParams, 1)
+	remote.SetQueueNoticeHandler(func(n wire.QueueNoticeParams) { noticeCh <- n })
+	remote.SetQueuePromptHandler(func(p wire.QueuePromptParams) { promptCh <- p })
+
+	_, _ = serverSide.Write([]byte(`{"method":"queue_notice","params":{"session_id":"s1","text":"hello notice"}}` + "\n"))
+	_, _ = serverSide.Write([]byte(`{"method":"queue_prompt","params":{"session_id":"s1","turn_id":"t1","item_id":"user:t1","text":"hello prompt"}}` + "\n"))
+
+	select {
+	case got := <-noticeCh:
+		if got.Text != "hello notice" {
+			t.Fatalf("RemoteAgentClient notice = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queue_notice")
+	}
+	select {
+	case got := <-promptCh:
+		if got.ItemID != "user:t1" || got.Text != "hello prompt" {
+			t.Fatalf("RemoteAgentClient prompt = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for queue_prompt")
+	}
+}
+
+// TestQueueReorderTargetSkipsDiscardedNeighbors verifies H3 (TUI): reorder
+// targets compute the full-list index of the adjacent visible (non-discarded)
+// neighbor so discarded items between live rows never absorb a move.
+func TestQueueReorderTargetSkipsDiscardedNeighbors(t *testing.T) {
+	model := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	model.QueueItems = []wire.QueueItemView{
+		{ID: "q-0", Text: "first", State: wire.ItemStateTodo},
+		{ID: "q-1", Text: "dropped-a", State: wire.ItemStateDiscarded},
+		{ID: "q-2", Text: "second", State: wire.ItemStateTodo},
+		{ID: "q-3", Text: "dropped-b", State: wire.ItemStateDiscarded},
+		{ID: "q-4", Text: "third", State: wire.ItemStateTodo},
+	}
+	if got := model.queueReorderTarget("q-0", 1); got != 2 {
+		t.Fatalf("q-0 +1 = %d, want 2", got)
+	}
+	if got := model.queueReorderTarget("q-2", -1); got != 0 {
+		t.Fatalf("q-2 -1 = %d, want 0", got)
+	}
+	if got := model.queueReorderTarget("q-2", 1); got != 4 {
+		t.Fatalf("q-2 +1 = %d, want 4", got)
+	}
+	if got := model.queueReorderTarget("q-4", -1); got != 2 {
+		t.Fatalf("q-4 -1 = %d, want 2", got)
+	}
+	if got := model.queueReorderTarget("q-0", -1); got != 0 {
+		t.Fatalf("q-0 -1 = %d, want 0 (clamped)", got)
+	}
+	if got := model.queueReorderTarget("q-4", 1); got != 4 {
+		t.Fatalf("q-4 +1 = %d, want 4 (clamped)", got)
+	}
+}
+
+// TestQueueOverlayAddIssuesQueueAddRPC verifies H4 (TUI): QueueOverlayAddMsg
+// routes to wire.MethodQueueAdd.
+func TestQueueOverlayAddIssuesQueueAddRPC(t *testing.T) {
+	client := &queueCallTestClient{testAgentClient: &testAgentClient{}}
+	model := newQueueFlowTestModel(t, client)
+	updated, cmd := model.Update(component.QueueOverlayAddMsg{Text: "add from overlay"})
+	_ = updated
+	if cmd == nil {
+		t.Fatal("QueueOverlayAddMsg produced no command")
+	}
+	_ = cmd()
+	if len(client.calls) != 1 || client.calls[0].Method != wire.MethodQueueAdd {
+		t.Fatalf("calls = %+v, want queue_add", client.calls)
+	}
+	var p wire.QueueAddParams
+	if err := json.Unmarshal(client.calls[0].Params, &p); err != nil || p.Text != "add from overlay" {
+		t.Fatalf("queue_add params = %+v (err=%v)", p, err)
+	}
+}
+
+// TestQueueOverlayH5Fixes verifies H5 (TUI): CancelRequested precedes queue
+// status text, openModelSelector dismisses QueueOverlay and releases alt-screen,
+// RPC errors surface in QueueOverlay.Status when open, and successful manual
+// queue_send closes the overlay.
+func TestQueueOverlayH5Fixes(t *testing.T) {
+	// 1. CancelRequested wins over queueStatusText.
+	model := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	model.QueueItems = sampleQueueUpdate().Items
+	model.Receiving = true
+	model.CancelRequested = true
+	model.updateTurnStatus(model.now())
+	if model.StatusText != "Canceling" {
+		t.Fatalf("StatusText when CancelRequested=true = %q, want Canceling", model.StatusText)
+	}
+
+	// 2. openModelSelector closes QueueOverlayVisible and exits alt screen.
+	model.QueueOverlayVisible = true
+	model.InAltScreenOverlay = true
+	exitCmd := model.openModelSelector(&agent.SelectionRequest{
+		Name:    agent.CommandModel,
+		Title:   "Models",
+		Options: []agent.SelectionOption{{ID: "m1", Label: "m1"}},
+	})
+	if model.QueueOverlayVisible {
+		t.Fatal("openModelSelector must clear QueueOverlayVisible")
+	}
+	if model.InAltScreenOverlay || exitCmd == nil {
+		t.Fatalf("openModelSelector must exit alt screen when QueueOverlay held it (alt=%t cmd=%v)", model.InAltScreenOverlay, exitCmd != nil)
+	}
+
+	// 3. Queue RPC errors surface in QueueOverlay.Status when open.
+	model.QueueOverlay = component.NewQueueOverlayModel()
+	model.QueueOverlayVisible = true
+	for _, msg := range []tea.Msg{
+		queueItemRemovedMsg{itemID: "q-1", err: errors.New("remove failed")},
+		queueItemReorderedMsg{itemID: "q-1", err: errors.New("reorder failed")},
+		queueItemEditedMsg{itemID: "q-1", err: errors.New("edit failed")},
+		queueItemSentMsg{itemID: "q-1", err: errors.New("send failed")},
+		queuePausedSetMsg{paused: false, err: errors.New("pause failed")},
+		queueItemAddedMsg{err: errors.New("add failed")},
+	} {
+		model.QueueOverlay.Status = ""
+		updated, _ := model.Update(msg)
+		model = updated.(BasicStateModel)
+		if !strings.Contains(model.QueueOverlay.Status, "failed") {
+			t.Fatalf("error msg %T did not populate QueueOverlay.Status: %q", msg, model.QueueOverlay.Status)
+		}
+	}
+
+	// 4. Successful queue_send closes QueueOverlay and releases alt-screen.
+	model.QueueOverlayVisible = true
+	model.InAltScreenOverlay = true
+	updated, closeCmd := model.Update(queueItemSentMsg{itemID: "q-1", turnID: "t-1"})
+	model = updated.(BasicStateModel)
+	if model.QueueOverlayVisible || model.InAltScreenOverlay || closeCmd == nil {
+		t.Fatalf("successful queue_send should close overlay and exit alt screen (visible=%t alt=%t cmd=%v)",
+			model.QueueOverlayVisible, model.InAltScreenOverlay, closeCmd != nil)
 	}
 }

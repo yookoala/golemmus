@@ -270,6 +270,7 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		PromptDraft:      initMsg,
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
 		TokenPeekVisible: true,
+		QueuePaused:      true,
 		HubMode:          hubMode,
 		HubExternal:      hubExternal,
 		SaveHubMode:      saveHubMode,
@@ -406,6 +407,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	m.ContextPanelVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
+	m.QueueOverlayVisible = false
 	m.executorFlow = nil
 	m.sessionSandbox = nil
 	exitAltCmd := m.exitAltScreenOverlayCmd()
@@ -715,6 +717,20 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			p.Send(hubQueueUpdateMsg{update: update})
 		})
 	}
+	if queueNoticeSetter, ok := client.(interface {
+		SetQueueNoticeHandler(func(wire.QueueNoticeParams))
+	}); ok {
+		queueNoticeSetter.SetQueueNoticeHandler(func(notice wire.QueueNoticeParams) {
+			p.Send(hubQueueNoticeMsg(notice))
+		})
+	}
+	if queuePromptSetter, ok := client.(interface {
+		SetQueuePromptHandler(func(wire.QueuePromptParams))
+	}); ok {
+		queuePromptSetter.SetQueuePromptHandler(func(prompt wire.QueuePromptParams) {
+			p.Send(hubQueuePromptMsg(prompt))
+		})
+	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	finalModel, err = p.Run()
@@ -740,6 +756,11 @@ func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
 	cmds = append(cmds, m.GlobalState.InitCommands()...)
 	cmds = append(cmds, m.pendingInitCmds...)
+	if !(m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "") {
+		if cmd := m.refreshQueue(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -970,14 +991,22 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.completeBrowserCreate(msg)
 	case hubQueueUpdateMsg:
 		if msg.err != nil {
-			m.OutputBox.AppendError(msg.err)
+			m.reportQueueError(msg.err)
 			return m, nil
 		}
 		return m.applyQueueUpdate(msg.update)
+	case hubQueueNoticeMsg:
+		return m.applyQueueNotice(msg)
+	case hubQueuePromptMsg:
+		return m.applyQueuePrompt(msg)
+	case queueOverlayTickMsg:
+		return m, m.ensureQueueOverlayTick()
 	case queuePausedSetMsg:
 		return m.handleQueuePausedSet(msg)
 	case queueItemSentMsg:
 		return m.handleQueueItemSent(msg)
+	case queueItemAddedMsg:
+		return m.handleQueueItemAdded(msg)
 	case queueItemEditedMsg:
 		return m.handleQueueItemEdited(msg)
 	case queueItemRemovedMsg:
@@ -994,6 +1023,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.toggleQueuePause(!m.GlobalState.QueuePaused)
 	case component.QueueOverlaySendMsg:
 		return m.sendQueueItem(msg.ID)
+	case component.QueueOverlayAddMsg:
+		return m.addQueueItem(msg.Text)
 	case component.QueueOverlayEditSubmitMsg:
 		return m.editQueueItem(msg.ID, msg.Text)
 	case component.SessionBrowserRowsMsg, component.SessionBrowserStatusMsg, component.SessionBrowserBusyMsg:
@@ -1603,24 +1634,24 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 		}
 		return
 	}
+	if state.Receiving && state.CancelRequested {
+		m.StatusText = "Canceling"
+		m.APIStatusText = "Stopping current response"
+		return
+	}
 	if state.Receiving && queueStatusText(state) != "" {
 		// Plan §9: while receiving, the busy-state status line carries the
 		// queue summary ("queue: N" / "queue: N (paused)") so a queued
 		// instruction is never mistaken for a lost prompt. It outranks the
 		// phase text — the queue state is the actionable fact during a busy
 		// turn — and never applies while idle (nothing to await). Cancelling
-		// keeps its own text below.
+		// is checked above so it always wins when the user asks to stop.
 		m.StatusText = queueStatusText(state)
 		if elapsed := queueStatusElapsed(state, now); elapsed > 0 {
 			m.APIStatusText = "Active · " + elapsed.String()
 		} else {
 			m.APIStatusText = "Active"
 		}
-		return
-	}
-	if state.Receiving && state.CancelRequested {
-		m.StatusText = "Canceling"
-		m.APIStatusText = "Stopping current response"
 		return
 	}
 	m.StopConfirmationUntil = time.Time{}

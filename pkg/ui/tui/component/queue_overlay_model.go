@@ -3,6 +3,7 @@ package component
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -16,7 +17,6 @@ import (
 // arrives back as a queue_update notification, so the overlay only needs to
 // render the state it is given.
 type QueueOverlayCloseMsg struct{}
-type QueueOverlayMoveMsg struct{ ID string }
 type QueueOverlayReorderMsg struct {
 	ID    string
 	Delta int
@@ -24,6 +24,7 @@ type QueueOverlayReorderMsg struct {
 type QueueOverlayDiscardMsg struct{ ID string }
 type QueueOverlayPauseToggleMsg struct{}
 type QueueOverlaySendMsg struct{ ID string }
+type QueueOverlayAddMsg struct{ Text string }
 type QueueOverlayEditSubmitMsg struct {
 	ID   string
 	Text string
@@ -31,18 +32,20 @@ type QueueOverlayEditSubmitMsg struct {
 
 // QueueOverlayMode selects the overlay's sub-view: list mode shows the items
 // with their action hints; edit mode is an inline single-line editor for one
-// item (the /queue editor the rewind mode's Edit action reuses).
+// item (the /queue editor the rewind mode's Edit action reuses); add mode
+// lets the user enqueue a new instruction inline.
 type QueueOverlayMode int
 
 const (
 	QueueOverlayModeList QueueOverlayMode = iota
 	QueueOverlayModeEdit
+	QueueOverlayModeAdd
 )
 
 // QueueOverlayModel is the inline /queue overlay: an ordered item list with
-// state chips, reorder arrows, discard, the pause toggle, and the manual send.
-// It is a pure renderer plus key router — every mutation it emits travels to
-// the hub as an RPC and comes back as the authoritative queue_update.
+// state chips, reorder arrows, discard, inline add/edit, pause toggle, and
+// manual send. It is a pure renderer plus key router — every mutation it emits
+// travels to the hub as an RPC and comes back as the authoritative queue_update.
 type QueueOverlayModel struct {
 	Mode       QueueOverlayMode
 	Items      []wire.QueueItemView
@@ -51,7 +54,9 @@ type QueueOverlayModel struct {
 	Height     int
 	Status     string
 	Cursor     int
+	Scroll     int
 	EditTarget string
+	Now        func() time.Time
 	editing    textinput.Model
 }
 
@@ -60,24 +65,47 @@ func NewQueueOverlayModel() QueueOverlayModel {
 	input.Prompt = "✎ "
 	input.CharLimit = 4096
 	input.Width = 60
-	m := QueueOverlayModel{editing: input}
+	m := QueueOverlayModel{editing: input, Now: time.Now}
 	m.SetSize(80, 24)
 	return m
 }
 
+func (m QueueOverlayModel) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+// HasDoingItem reports whether any live item is currently in the doing state
+// with a valid DoingSince timestamp (so the caller knows whether to run a 1 Hz
+// elapsed-time tick while the overlay is open).
+func (m QueueOverlayModel) HasDoingItem() bool {
+	for _, item := range m.Items {
+		if item.State == wire.ItemStateDoing && !item.DoingSince.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
 // SetItems installs the authoritative queue view (one notification's worth)
-// and clamps the cursor to the live items.
+// and clamps the cursor and scroll offset to the live items.
 func (m *QueueOverlayModel) SetItems(items []wire.QueueItemView, paused bool) {
 	m.Items = append([]wire.QueueItemView(nil), items...)
 	m.Paused = paused
 	live := m.liveCount()
 	if live == 0 {
 		m.Cursor = 0
-	} else if m.Cursor >= live {
+		m.Scroll = 0
+		return
+	}
+	if m.Cursor >= live {
 		m.Cursor = live - 1
 	} else if m.Cursor < 0 {
 		m.Cursor = 0
 	}
+	m.ensureCursorVisible()
 }
 
 // liveCount is the number of items the cursor may rest on: everything except
@@ -121,33 +149,85 @@ func (m *QueueOverlayModel) move(delta int) {
 		return
 	}
 	m.Cursor = (m.Cursor + delta + live) % live
+	m.ensureCursorVisible()
+}
+
+func (m QueueOverlayModel) visibleRows() int {
+	reserved := 3 // title, hint bar, divider
+	if m.Status != "" {
+		reserved++
+	}
+	return max(1, m.Height-reserved)
+}
+
+func (m *QueueOverlayModel) ensureCursorVisible() {
+	live := m.liveCount()
+	visible := m.visibleRows()
+	if live == 0 {
+		m.Scroll = 0
+		return
+	}
+	if m.Cursor < m.Scroll {
+		m.Scroll = m.Cursor
+	}
+	if m.Cursor >= m.Scroll+visible {
+		m.Scroll = m.Cursor - visible + 1
+	}
+	maxScroll := max(0, live-visible)
+	if m.Scroll > maxScroll {
+		m.Scroll = maxScroll
+	}
+	if m.Scroll < 0 {
+		m.Scroll = 0
+	}
 }
 
 // openEdit installs the inline editor for one item — the /queue editor the
 // rewind mode's Edit action reuses on a queued instruction.
-func (m *QueueOverlayModel) openEdit(itemID string) {
+func (m *QueueOverlayModel) openEdit(itemID string, fallbackText string) {
 	m.Mode = QueueOverlayModeEdit
 	m.EditTarget = itemID
+	m.editing.Prompt = "✎ "
+	initial := ""
 	for _, item := range m.Items {
 		if item.ID == itemID {
-			m.editing.SetValue(item.Text)
+			initial = item.Text
 			break
 		}
 	}
+	if initial == "" {
+		initial = fallbackText
+	}
+	m.editing.SetValue(initial)
 	m.editing.CursorEnd()
 }
 
 // OpenEditorFor installs the inline editor for one item (the /queue editor
 // the rewind mode's Edit action reuses on a queued instruction) and returns
-// the focus command so the caller can batch it.
-func (m *QueueOverlayModel) OpenEditorFor(itemID string) tea.Cmd {
-	m.openEdit(itemID)
+// the focus command so the caller can batch it. An optional fallback text is
+// used when the item is not yet hydrated in m.Items.
+func (m *QueueOverlayModel) OpenEditorFor(itemID string, fallbackText ...string) tea.Cmd {
+	fb := ""
+	if len(fallbackText) > 0 {
+		fb = fallbackText[0]
+	}
+	m.openEdit(itemID, fb)
 	return m.editing.Focus()
 }
 
-func (m *QueueOverlayModel) closeEdit() {
+func (m *QueueOverlayModel) openAdd() tea.Cmd {
+	m.Mode = QueueOverlayModeAdd
+	m.EditTarget = ""
+	m.editing.Prompt = "+ "
+	m.editing.SetValue("")
+	m.editing.CursorEnd()
+	return m.editing.Focus()
+}
+
+func (m *QueueOverlayModel) closeInputMode() {
 	m.Mode = QueueOverlayModeList
 	m.EditTarget = ""
+	m.editing.Blur()
 }
 
 func (m *QueueOverlayModel) SetSize(width, height int) {
@@ -158,21 +238,24 @@ func (m *QueueOverlayModel) SetSize(width, height int) {
 		m.Height = min(max(10, height-6), 28)
 	}
 	m.editing.Width = max(20, m.Width-10)
+	m.ensureCursorVisible()
 }
 
 func (m QueueOverlayModel) Update(msg tea.Msg) (QueueOverlayModel, tea.Cmd) {
-	if m.Mode == QueueOverlayModeEdit {
+	if m.Mode == QueueOverlayModeEdit || m.Mode == QueueOverlayModeAdd {
 		if key, ok := msg.(tea.KeyMsg); ok {
 			switch key.String() {
 			case "esc":
-				m.closeEdit()
+				m.closeInputMode()
 				return m, nil
 			case "enter":
-				// The editor accepts one collapsed line; multi-line text is
-				// trimmed on submit (the hub normalises whitespace anyway).
+				text := strings.TrimSpace(m.editing.Value())
+				if m.Mode == QueueOverlayModeAdd {
+					m.closeInputMode()
+					return m, func() tea.Msg { return QueueOverlayAddMsg{Text: text} }
+				}
 				target := m.EditTarget
-				text := strings.Join(strings.Fields(m.editing.Value()), " ")
-				m.closeEdit()
+				m.closeInputMode()
 				return m, func() tea.Msg { return QueueOverlayEditSubmitMsg{ID: target, Text: text} }
 			}
 		}
@@ -204,6 +287,8 @@ func (m QueueOverlayModel) Update(msg tea.Msg) (QueueOverlayModel, tea.Cmd) {
 			return m, func() tea.Msg { return QueueOverlayReorderMsg{ID: item.ID, Delta: 1} }
 		}
 		return m, nil
+	case "a":
+		return m, m.openAdd()
 	case "x", "d":
 		if hasCursor && item.State != wire.ItemStateDone {
 			return m, func() tea.Msg { return QueueOverlayDiscardMsg{ID: item.ID} }
@@ -211,7 +296,7 @@ func (m QueueOverlayModel) Update(msg tea.Msg) (QueueOverlayModel, tea.Cmd) {
 		return m, nil
 	case "e":
 		if hasCursor && queueItemEditable(item) {
-			m.openEdit(item.ID)
+			m.openEdit(item.ID, "")
 			return m, m.editing.Focus()
 		}
 		return m, nil
@@ -245,41 +330,64 @@ func (m QueueOverlayModel) View() string {
 		header += "  " + pausedStyle.Render("[PAUSED]")
 	}
 	lines = append(lines, titleStyle.Render(header))
-	lines = append(lines, dimStyle.Render("↑/↓ move · ←/→ reorder · x discard · e edit · s send · p pause · Esc close"))
+	lines = append(lines, dimStyle.Render(ansi.Truncate("↑/↓ move · ←/→ reorder · a add · x discard · e edit · s send · p pause · Esc close", innerWidth, "…")))
 	lines = append(lines, dimStyle.Render(strings.Repeat("─", innerWidth)))
 
-	if m.Mode == QueueOverlayModeEdit {
-		lines = append(lines, dimStyle.Render("editing: "+summarizeQueuePrompt(m.itemText(m.EditTarget))))
+	bodySlots := m.visibleRows()
+	switch m.Mode {
+	case QueueOverlayModeEdit:
+		label := m.itemText(m.EditTarget)
+		if label == "" {
+			label = m.editing.Value()
+		}
+		lines = append(lines, dimStyle.Render(ansi.Truncate("editing: "+summarizeQueuePrompt(label), innerWidth, "…")))
 		lines = append(lines, m.editing.View())
-		for len(lines) < max(4, m.Height-4) {
-			lines = append(lines, strings.Repeat(" ", innerWidth))
-		}
-	} else {
-		row := 0
-		number := 0
+	case QueueOverlayModeAdd:
+		lines = append(lines, dimStyle.Render("new instruction (Enter to queue · Esc to cancel):"))
+		lines = append(lines, m.editing.View())
+	default:
+		liveItems := make([]wire.QueueItemView, 0, len(m.Items))
 		for _, item := range m.Items {
-			if item.State == wire.ItemStateDiscarded {
-				continue
+			if item.State != wire.ItemStateDiscarded {
+				liveItems = append(liveItems, item)
 			}
-			number++
-			prefix := "  "
-			if row == m.Cursor {
-				prefix = "▸ "
+		}
+		if len(liveItems) == 0 {
+			lines = append(lines, dimStyle.Render(ansi.Truncate("queue is empty — press a to add or type while busy", innerWidth, "…")))
+		} else {
+			start := min(max(0, m.Scroll), max(0, len(liveItems)-bodySlots))
+			if m.Cursor < start {
+				start = m.Cursor
+			} else if m.Cursor >= start+bodySlots {
+				start = m.Cursor - bodySlots + 1
 			}
-			chip := stateChip(item.State)
-			text := fmt.Sprintf("%d. %s %s", number, chip, summarizeQueuePrompt(item.Text))
-			lines = append(lines, queueRowRender(innerWidth, prefix, text, chip, row == m.Cursor))
-			row++
+			end := min(len(liveItems), start+bodySlots)
+			now := m.now()
+			for row := start; row < end; row++ {
+				item := liveItems[row]
+				prefix := "  "
+				if row == m.Cursor {
+					prefix = "▸ "
+				}
+				chip := itemStateChip(item, now)
+				text := fmt.Sprintf("%d. %s %s", row+1, chip, summarizeQueuePrompt(item.Text))
+				lines = append(lines, queueRowRender(innerWidth, prefix, text, chip, row == m.Cursor))
+			}
 		}
-		if row == 0 {
-			lines = append(lines, dimStyle.Render("queue is empty — type while the conversation is busy to queue instructions"))
-		}
+	}
+
+	targetBeforeStatus := m.Height
+	if m.Status != "" {
+		targetBeforeStatus = max(len(lines), m.Height-1)
+	}
+	for len(lines) < targetBeforeStatus {
+		lines = append(lines, strings.Repeat(" ", innerWidth))
 	}
 	if m.Status != "" {
-		lines = append(lines, dimStyle.Render(m.Status))
+		lines = append(lines, dimStyle.Render(ansi.Truncate(m.Status, innerWidth, "…")))
 	}
-	for len(lines) < m.Height {
-		lines = append(lines, strings.Repeat(" ", innerWidth))
+	if len(lines) > m.Height {
+		lines = lines[:m.Height]
 	}
 
 	box := lipgloss.NewStyle().
@@ -312,6 +420,31 @@ func (m QueueOverlayModel) itemText(id string) string {
 		}
 	}
 	return ""
+}
+
+func itemStateChip(item wire.QueueItemView, now time.Time) string {
+	if item.State == wire.ItemStateDoing && !item.DoingSince.IsZero() {
+		return fmt.Sprintf("[doing %s]", formatDoingElapsed(item.DoingSince, now))
+	}
+	return stateChip(item.State)
+}
+
+func formatDoingElapsed(since, now time.Time) string {
+	d := now.Sub(since)
+	if d < 0 {
+		d = 0
+	}
+	totalSeconds := int(d / time.Second)
+	hours := totalSeconds / 3600
+	minutes := (totalSeconds % 3600) / 60
+	seconds := totalSeconds % 60
+	if hours > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", hours, minutes, seconds)
+	}
+	if minutes > 0 {
+		return fmt.Sprintf("%dm%02ds", minutes, seconds)
+	}
+	return fmt.Sprintf("%ds", seconds)
 }
 
 func stateChip(state wire.ItemState) string {

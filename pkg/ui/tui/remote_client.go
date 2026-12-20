@@ -24,30 +24,32 @@ import (
 // Subscribe channels, so the existing agent event pipeline consumes hub
 // events unchanged.
 type RemoteAgentClient struct {
-	conn      io.ReadWriteCloser
-	writeMu   sync.Mutex
-	pendingMu sync.Mutex
-	pending   map[string]chan remoteOutcome
-	nextID    atomic.Uint64
+	conn            io.ReadWriteCloser
+	writeMu         sync.Mutex
+	pendingMu       sync.Mutex
+	pending         map[string]chan remoteOutcome
+	nextID          atomic.Uint64
 	closed          chan struct{}
 	closeOnce       sync.Once
 	closingByClient atomic.Bool
 	terminal        error
 
-	eventMu       sync.Mutex
-	eventSubs     map[chan *agent.Event]struct{}
-	lastSeq       atomic.Uint64
-	gapMu         sync.Mutex
-	gapRetries    int
-	attachOnce    sync.Once
-	attachErr     error
-	statusMu        sync.Mutex
-	statusHandler   func(wire.SessionStatus)
-	queueMu         sync.Mutex
-	queueHandler    func(wire.QueueUpdateParams)
-	initialAttachMu sync.Mutex
-	initialAttach   *AttachedSession
-	pendingResume   atomic.Bool
+	eventMu            sync.Mutex
+	eventSubs          map[chan *agent.Event]struct{}
+	lastSeq            atomic.Uint64
+	gapMu              sync.Mutex
+	gapRetries         int
+	attachOnce         sync.Once
+	attachErr          error
+	statusMu           sync.Mutex
+	statusHandler      func(wire.SessionStatus)
+	queueMu            sync.Mutex
+	queueHandler       func(wire.QueueUpdateParams)
+	queueNoticeHandler func(wire.QueueNoticeParams)
+	queuePromptHandler func(wire.QueuePromptParams)
+	initialAttachMu    sync.Mutex
+	initialAttach      *AttachedSession
+	pendingResume      atomic.Bool
 	// attachParams carries the TUI-side agent configuration (the hub-path
 	// --system-prompt/--agent flags) forwarded with every sessions_attach;
 	// the hub applies it only when it constructs the session's runtime.
@@ -104,6 +106,22 @@ func (c *RemoteAgentClient) SetSessionStatusHandler(handler func(wire.SessionSta
 func (c *RemoteAgentClient) SetQueueUpdateHandler(handler func(wire.QueueUpdateParams)) {
 	c.queueMu.Lock()
 	c.queueHandler = handler
+	c.queueMu.Unlock()
+}
+
+// SetQueueNoticeHandler registers the callback for hub queue_notice
+// notifications (ready/paused, exhausted cap, branch-out failure, busy-offer).
+func (c *RemoteAgentClient) SetQueueNoticeHandler(handler func(wire.QueueNoticeParams)) {
+	c.queueMu.Lock()
+	c.queueNoticeHandler = handler
+	c.queueMu.Unlock()
+}
+
+// SetQueuePromptHandler registers the callback for hub queue_prompt
+// notifications (hub-originated auto-advance or manual queue_send user prompts).
+func (c *RemoteAgentClient) SetQueuePromptHandler(handler func(wire.QueuePromptParams)) {
+	c.queueMu.Lock()
+	c.queuePromptHandler = handler
 	c.queueMu.Unlock()
 }
 
@@ -247,6 +265,28 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		c.queueMu.Unlock()
 		if handler != nil {
 			handler(update)
+		}
+	case wire.NotifyQueueNotice:
+		var notice wire.QueueNoticeParams
+		if err := json.Unmarshal(params, &notice); err != nil {
+			return
+		}
+		c.queueMu.Lock()
+		handler := c.queueNoticeHandler
+		c.queueMu.Unlock()
+		if handler != nil {
+			handler(notice)
+		}
+	case wire.NotifyQueuePrompt:
+		var prompt wire.QueuePromptParams
+		if err := json.Unmarshal(params, &prompt); err != nil {
+			return
+		}
+		c.queueMu.Lock()
+		handler := c.queuePromptHandler
+		c.queueMu.Unlock()
+		if handler != nil {
+			handler(prompt)
 		}
 	}
 }

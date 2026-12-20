@@ -383,6 +383,9 @@ func (m *BasicStateModel) applyAttachedSession(
 	m.LatestToken = ""
 	m.StopConfirmationUntil = time.Time{}
 	m.SessionError = ""
+	m.QueueItems = nil
+	m.QueuePaused = true
+	m.QueueOverlayVisible = false
 	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(window))
 	if err != nil {
 		return nil, err
@@ -460,6 +463,9 @@ func (m *BasicStateModel) applyAttachedSession(
 		postCmds = append(postCmds, cmd)
 	}
 	if cmd := m.seedBashJobs(attach.SessionID); cmd != nil {
+		postCmds = append(postCmds, cmd)
+	}
+	if cmd := m.refreshQueue(); cmd != nil {
 		postCmds = append(postCmds, cmd)
 	}
 	return postCmds, nil
