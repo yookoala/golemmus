@@ -228,7 +228,7 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	for {
 		select {
 		case frame := <-healthy.frames:
-			if frame.Method == wire.NotifySessionState {
+			if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifyQueueUpdate {
 				continue
 			}
 			if frame.ID != "sub-healthy" || frame.Method != "" {

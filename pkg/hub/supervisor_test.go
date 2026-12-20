@@ -390,7 +390,7 @@ func TestConnWriteDeadlineDisconnectsStalledConnection(t *testing.T) {
 	}
 	for {
 		frame := nextFrame(t, healthy, 5*time.Second)
-		if frame.Method == wire.NotifySessionState {
+		if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifyQueueUpdate {
 			continue
 		}
 		if frame.ID != "sub-healthy" {
