@@ -464,8 +464,9 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     setConnected(false);
     setActiveSessionId(null);
     setItems([]);
-    setQueuePaused(false);
+    setQueuePaused(true);
     setQueueItems([]);
+    setQueueOpen(false);
   };
 
   const handleSelectSession = (s: SessionRuntimeInfo) => {

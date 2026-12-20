@@ -377,6 +377,10 @@ func (m *BasicStateModel) applyAttachedSession(
 	hasMore bool,
 	fallbackRow component.SessionBrowserRow,
 ) ([]tea.Cmd, error) {
+	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(window))
+	if err != nil {
+		return nil, err
+	}
 	m.resetBackgroundNotices()
 	m.RateTracker.Reset()
 	m.TurnState = TurnState{}
@@ -386,10 +390,6 @@ func (m *BasicStateModel) applyAttachedSession(
 	m.QueueItems = nil
 	m.QueuePaused = true
 	m.QueueOverlayVisible = false
-	conversation, err := component.RestoreConversationModel(wire.SnapshotFromWindow(window))
-	if err != nil {
-		return nil, err
-	}
 	m.Conversation = conversation
 	m.Subagents = nil
 	m.ActiveTabID = ""
@@ -463,6 +463,9 @@ func (m *BasicStateModel) applyAttachedSession(
 		postCmds = append(postCmds, cmd)
 	}
 	if cmd := m.seedBashJobs(attach.SessionID); cmd != nil {
+		postCmds = append(postCmds, cmd)
+	}
+	if cmd := m.exitAltScreenOverlayCmd(); cmd != nil {
 		postCmds = append(postCmds, cmd)
 	}
 	if cmd := m.refreshQueue(); cmd != nil {

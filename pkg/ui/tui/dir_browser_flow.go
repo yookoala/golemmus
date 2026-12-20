@@ -69,11 +69,12 @@ func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errN
 	m.QueueOverlayVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
+	exitAltCmd := m.exitAltScreenOverlayCmd()
 
 	client, ok := m.hubClient()
 	if !ok {
 		m.OutputBox.AppendError(errors.New("directory browsing requires a hub connection"))
-		return *m, nil
+		return *m, exitAltCmd
 	}
 	m.DirBrowser = component.NewDirBrowserModel(initialPath, required)
 	m.pendingDirWarning = strings.TrimSpace(errNotice)
@@ -85,7 +86,11 @@ func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errN
 	m.InputBox.Blur()
 	m.resize(m.ViewWidth, m.ViewHeight)
 	m.DirBrowser.Request++
-	return *m, fetchHubDirsCmd(client, m.DirBrowser.Request, initialPath, m.DirBrowser.ShowHidden)
+	fetchCmd := fetchHubDirsCmd(client, m.DirBrowser.Request, initialPath, m.DirBrowser.ShowHidden)
+	if exitAltCmd != nil {
+		return *m, tea.Batch(exitAltCmd, fetchCmd)
+	}
+	return *m, fetchCmd
 }
 
 // closeDirBrowser dismisses the inline Directory Browser unless no working

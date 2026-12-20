@@ -837,3 +837,89 @@ func TestQueueStatusSessionPauseOutranksQueueStatus(t *testing.T) {
 		t.Fatalf("StatusText while paused = %q, want Paused", model.StatusText)
 	}
 }
+
+func cmdContainsExitAltScreen(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	want := tea.ExitAltScreen()
+	var visit func(c tea.Cmd) bool
+	visit = func(c tea.Cmd) bool {
+		if c == nil {
+			return false
+		}
+		done := make(chan tea.Msg, 1)
+		go func() { done <- c() }()
+		var msg tea.Msg
+		select {
+		case msg = <-done:
+		case <-time.After(50 * time.Millisecond):
+			return false
+		}
+		if msg == want {
+			return true
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				if visit(sub) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return visit(cmd)
+}
+
+// TestQueueAltScreenExitOnDirBrowserAndSessionAttach verifies that dismissing
+// an open /queue overlay via openDirBrowser (both hub-connected and hub-error
+// paths) or applyAttachedSession / completeDirBrowserSwitch releases the
+// alt-screen hold and emits tea.ExitAltScreen.
+func TestQueueAltScreenExitOnDirBrowserAndSessionAttach(t *testing.T) {
+	// 1. openDirBrowser without a hub connection (error path) must still exit alt screen.
+	noHub := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	noHub.QueueOverlayVisible = true
+	noHub.InAltScreenOverlay = true
+	afterErr, errCmd := noHub.openDirBrowser("/tmp", false, "")
+	if afterErr.QueueOverlayVisible || afterErr.InAltScreenOverlay {
+		t.Fatalf("openDirBrowser (no hub) leaked overlay/alt state: overlay=%t alt=%t",
+			afterErr.QueueOverlayVisible, afterErr.InAltScreenOverlay)
+	}
+	if !cmdContainsExitAltScreen(errCmd) {
+		t.Fatalf("openDirBrowser (no hub) did not return ExitAltScreen cmd")
+	}
+
+	// 2. openDirBrowser with a hub connection must release alt screen and batch ExitAltScreen.
+	hubClient := newDirBrowserFlowTestClient()
+	hubClient.sessionID = "sess-1"
+	withHub := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	withHub.Agent = hubClient
+	withHub.QueueOverlayVisible = true
+	withHub.InAltScreenOverlay = true
+	afterOpen, openCmd := withHub.openDirBrowser("/tmp", false, "")
+	if afterOpen.QueueOverlayVisible || afterOpen.InAltScreenOverlay || !afterOpen.DirBrowserVisible {
+		t.Fatalf("openDirBrowser (hub) unexpected state: overlay=%t alt=%t dirBrowser=%t",
+			afterOpen.QueueOverlayVisible, afterOpen.InAltScreenOverlay, afterOpen.DirBrowserVisible)
+	}
+	if !cmdContainsExitAltScreen(openCmd) {
+		t.Fatalf("openDirBrowser (hub) did not return ExitAltScreen cmd")
+	}
+
+	// 3. completeDirBrowserSwitch / applyAttachedSession must release alt screen and emit ExitAltScreen.
+	attaching := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	attaching.Agent = hubClient
+	attaching.QueueOverlayVisible = true
+	attaching.InAltScreenOverlay = true
+	afterSwitch, switchCmd := attaching.completeDirBrowserSwitch(dirBrowserSwitchResultMsg{
+		Directory: "/work/next",
+		Attach:    wire.SessionsAttachResult{SessionID: "sess-2", Role: "controller"},
+		Window:    wire.Window{},
+	})
+	if afterSwitch.QueueOverlayVisible || afterSwitch.InAltScreenOverlay {
+		t.Fatalf("completeDirBrowserSwitch leaked overlay/alt state: overlay=%t alt=%t",
+			afterSwitch.QueueOverlayVisible, afterSwitch.InAltScreenOverlay)
+	}
+	if !cmdContainsExitAltScreen(switchCmd) {
+		t.Fatalf("completeDirBrowserSwitch did not return ExitAltScreen cmd")
+	}
+}
