@@ -130,16 +130,20 @@ func (h *hookHarness) state(id string) wire.ItemState {
 }
 
 // TestHookCancelDemoteBeatsBranchOut: rule 1 — a cancelled or errored turn
-// with a doing item demotes it to todo with the counter reset and fires no
-// branch-out, even though a doing item exists (rule 2 would otherwise fire).
-// The doing item must be bound to the cancelled turn (the queue keys the
-// binding as "user:"+turnID, as noteUserInput/dispatchAutoSend do).
+// with a doing item demotes it to todo and fires no branch-out, even though a
+// doing item exists (rule 2 would otherwise fire). User cancellations reset
+// AutoCount to 0, while turn failures preserve AutoCount so repeated failures
+// can hit MaxAutoAttempts (B7).
 func TestHookCancelDemoteBeatsBranchOut(t *testing.T) {
-	for _, phase := range []agent.TurnPhase{agent.TurnPhaseCanceled, agent.TurnPhaseFailed} {
+	for _, tc := range []struct {
+		phase     agent.TurnPhase
+		wantCount int
+	}{
+		{phase: agent.TurnPhaseCanceled, wantCount: 0},
+		{phase: agent.TurnPhaseFailed, wantCount: MaxAutoAttempts},
+	} {
 		h := newHookHarness(t, true)
 		ids := h.addItems("first", "second")
-		// Claim "first" as doing with an exhausted counter, proving the demote
-		// resets it.
 		if _, err := h.queue.MarkSending(ids[0], "user:turn-1", "turn-1"); err != nil {
 			t.Fatalf("mark sending: %v", err)
 		}
@@ -147,17 +151,17 @@ func TestHookCancelDemoteBeatsBranchOut(t *testing.T) {
 		h.queue.items[0].AutoCount = MaxAutoAttempts
 		h.queue.mu.Unlock()
 
-		h.fireEnd(t, "turn-1", phase)
+		h.fireEnd(t, "turn-1", tc.phase)
 		h.waitNoBranchOut(t)
 
 		if got := h.state(ids[0]); got != wire.ItemStateTodo {
-			t.Fatalf("cancelled turn: item state = %v, want todo", got)
+			t.Fatalf("%s turn: item state = %v, want todo", tc.phase, got)
 		}
 		h.queue.mu.Lock()
 		attempts := h.queue.items[0].AutoCount
 		h.queue.mu.Unlock()
-		if attempts != 0 {
-			t.Fatalf("cancelled turn: auto count = %d, want reset to 0", attempts)
+		if attempts != tc.wantCount {
+			t.Fatalf("%s turn: auto count = %d, want %d", tc.phase, attempts, tc.wantCount)
 		}
 		// Rule 2 must not fire; nothing doing means no auto-advance either
 		// (paused harness). No notice about the doing item.
@@ -439,6 +443,62 @@ func TestHookExhaustedItemParksWithNotice(t *testing.T) {
 	}
 	if len(h.dispatches) != 0 {
 		t.Fatalf("exhausted item must not be auto-sent, got %d dispatches", len(h.dispatches))
+	}
+	notices := h.noticesSnapshot()
+	if len(notices) != 1 || !contains(notices[0], "needs a human decision") {
+		t.Fatalf("notices = %v, want one human-decision notice", notices)
+	}
+}
+
+// TestHookRepeatedFailuresParkItemViaPublicAPI verifies B7 end-to-end without
+// mutating Queue internals: two consecutive TurnPhaseFailed auto-advance runs
+// preserve AutoCount across demotions, and the third idle boundary parks the
+// item in pending_user with the human-decision notice.
+func TestHookRepeatedFailuresParkItemViaPublicAPI(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("repeatedly failing task")
+	var dispatchedTurns []string
+	h.hook.dispatch = func(item QueueItem, turnID string) error {
+		claimed, err := h.queue.MarkSendingAuto("user:"+turnID, turnID)
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		h.dispatches = append(h.dispatches, claimed)
+		dispatchedTurns = append(dispatchedTurns, turnID)
+		h.mu.Unlock()
+		return nil
+	}
+
+	// Idle boundary 1: auto-advance attempt 1 (AutoCount -> 1).
+	h.fireEnd(t, "prior-turn-1", agent.TurnPhaseCompleted)
+	if len(dispatchedTurns) != 1 {
+		t.Fatalf("expected 1st auto-advance dispatch, got %d", len(dispatchedTurns))
+	}
+	// Turn 1 fails: demotes back to todo keeping AutoCount = 1.
+	h.fireEnd(t, dispatchedTurns[0], agent.TurnPhaseFailed)
+	if got := h.state(ids[0]); got != wire.ItemStateTodo {
+		t.Fatalf("after 1st failure: state = %v, want todo", got)
+	}
+
+	// Idle boundary 2: auto-advance attempt 2 (AutoCount -> 2).
+	h.fireEnd(t, "prior-turn-2", agent.TurnPhaseCompleted)
+	if len(dispatchedTurns) != 2 {
+		t.Fatalf("expected 2nd auto-advance dispatch, got %d", len(dispatchedTurns))
+	}
+	// Turn 2 fails: demotes back to todo keeping AutoCount = 2.
+	h.fireEnd(t, dispatchedTurns[1], agent.TurnPhaseFailed)
+	if got := h.state(ids[0]); got != wire.ItemStateTodo {
+		t.Fatalf("after 2nd failure: state = %v, want todo", got)
+	}
+
+	// Idle boundary 3: AutoCount == MaxAutoAttempts -> parks in pending_user with notice.
+	h.fireEnd(t, "prior-turn-3", agent.TurnPhaseCompleted)
+	if len(dispatchedTurns) != 2 {
+		t.Fatalf("exhausted item must not dispatch a 3rd time, got %d dispatches", len(dispatchedTurns))
+	}
+	if got := h.state(ids[0]); got != wire.ItemStatePendingUser {
+		t.Fatalf("after 3rd boundary: state = %v, want pending_user", got)
 	}
 	notices := h.noticesSnapshot()
 	if len(notices) != 1 || !contains(notices[0], "needs a human decision") {

@@ -208,8 +208,11 @@ func (q *Queue) Reorder(id string, to int) error {
 	moved := append([]QueueItem(nil), rest[:to]...)
 	moved = append(moved, item)
 	moved = append(moved, rest[to:]...)
+	now := time.Now()
 	for i := range moved {
-		moved[i].UpdatedAt = time.Now()
+		if moved[i].ID != q.items[i].ID {
+			moved[i].UpdatedAt = now
+		}
 	}
 	q.items = moved
 	result := q.snapshotLocked()
@@ -219,49 +222,65 @@ func (q *Queue) Reorder(id string, to int) error {
 	return nil
 }
 
-// SetPaused toggles the session-level auto-advance pause flag. Pause
-// suppresses only auto-advance; item states are untouched (decision 012).
-func (q *Queue) SetPaused(paused bool) {
+// SetPaused toggles the session-level auto-advance pause flag and reports its
+// previous value. Pause suppresses only auto-advance; item states are
+// untouched (decision 012).
+func (q *Queue) SetPaused(paused bool) bool {
 	q.mu.Lock()
+	wasPaused := q.paused
 	q.paused = paused
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
 	q.notify(result)
+	return wasPaused
 }
 
 // MarkSending claims the item with the given ID for a manual send (the
 // /queue Send button). It returns a copy of the claimed item; the item must
-// be todo. The one-Doing invariant is enforced: a stale Doing item left by a
-// discard is repaired to todo before the new claim.
+// be todo and no other item may already be doing (QueueStateMachine.tla
+// SendOK).
 func (q *Queue) MarkSending(id string, messageID, turnID string) (QueueItem, error) {
 	q.mu.Lock()
+	if doingIdx := q.doingIndexLocked(); doingIdx >= 0 {
+		doingID := q.items[doingIdx].ID
+		q.mu.Unlock()
+		return QueueItem{}, fmt.Errorf("queue send: item %q is already doing", doingID)
+	}
 	idx := q.indexLocked(id)
 	if idx < 0 {
 		q.mu.Unlock()
 		return QueueItem{}, fmt.Errorf("queue item %q not found", id)
 	}
 	if q.items[idx].State != wire.ItemStateTodo {
+		state := q.items[idx].State
 		q.mu.Unlock()
-		return QueueItem{}, fmt.Errorf("queue item %q is %s and cannot be sent", id, q.items[idx].State)
+		return QueueItem{}, fmt.Errorf("queue item %q is %s and cannot be sent", id, state)
 	}
 	q.claimLocked(idx, messageID, turnID)
 	// TLA ActionSend resets the counter on any send; only auto-advance
 	// bumps it (via MarkSendingAuto). Manual sends restart the budget.
 	q.items[idx].AutoCount = 0
+	claimed := q.items[idx]
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
 	q.notify(result)
-	return q.items[idx], nil
+	return claimed, nil
 }
 
 // MarkSendingAuto claims the earliest todo item for auto-advance, enforcing
-// the pause flag and the auto-advance cap: with AutoCount at MaxAutoAttempts
-// the item parks in pending_user instead of being sent (QueueStateMachine.tla
-// ActionPark). It returns a copy of the claimed item.
+// the one-doing invariant (SendOK), the pause flag, and the auto-advance cap:
+// with AutoCount at MaxAutoAttempts the item parks in pending_user instead of
+// being sent (QueueStateMachine.tla ActionPark). It returns a copy of the
+// claimed item.
 func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
 	q.mu.Lock()
+	if doingIdx := q.doingIndexLocked(); doingIdx >= 0 {
+		doingID := q.items[doingIdx].ID
+		q.mu.Unlock()
+		return QueueItem{}, fmt.Errorf("queue auto-advance: item %q is already doing", doingID)
+	}
 	for i := range q.items {
 		item := &q.items[i]
 		if item.State != wire.ItemStateTodo {
@@ -272,6 +291,7 @@ func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
 			return QueueItem{}, fmt.Errorf("queue is paused")
 		}
 		if item.AutoCount >= MaxAutoAttempts {
+			itemID := item.ID
 			item.State = wire.ItemStatePendingUser
 			item.DoingSince = time.Time{}
 			item.UpdatedAt = time.Now()
@@ -279,31 +299,26 @@ func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
 			q.lastUpdate = result
 			q.mu.Unlock()
 			q.notify(result)
-			return QueueItem{}, fmt.Errorf("queue item %q exhausted %d auto attempts and needs a human decision", item.ID, MaxAutoAttempts)
+			return QueueItem{}, fmt.Errorf("queue item %q exhausted %d auto attempts and needs a human decision", itemID, MaxAutoAttempts)
 		}
 		// Auto-advance claim: bump the counter AFTER claimLocked so the
 		// in-flight attempt is counted (attempt 1 sets AutoCount to 1).
 		q.claimLocked(i, messageID, turnID)
 		q.items[i].AutoCount++
+		claimed := q.items[i]
 		result := q.snapshotLocked()
 		q.lastUpdate = result
 		q.mu.Unlock()
 		q.notify(result)
-		return q.items[i], nil
+		return claimed, nil
 	}
 	q.mu.Unlock()
 	return QueueItem{}, fmt.Errorf("queue has no todo item to auto-advance")
 }
 
-// claimLocked transitions item i to Doing, repairing any stale Doing item
-// (the TLA OneDoing invariant requires any Doing item to equal the claimed
-// one) and bumping the auto-attempt counter for the claim.
+// claimLocked transitions item i to Doing. Callers must hold q.mu and have
+// already enforced the SendOK precondition (doingIndexLocked() < 0).
 func (q *Queue) claimLocked(i int, messageID, turnID string) {
-	if idx := q.doingIndexLocked(); idx >= 0 {
-		q.items[idx].State = wire.ItemStateTodo
-		q.items[idx].DoingSince = time.Time{}
-		q.items[idx].UpdatedAt = time.Now()
-	}
 	item := &q.items[i]
 	item.State = wire.ItemStateDoing
 	item.DoingSince = time.Now()
@@ -387,6 +402,17 @@ func (q *Queue) MarkDone(id string) error {
 // ID. It reports whether an item was demoted; a no-op when nothing is Doing
 // or the message ID matches no bound send.
 func (q *Queue) DemoteDoingToTodo(messageID string) bool {
+	return q.demoteDoingToTodo(messageID, true)
+}
+
+// DemoteDoingToTodoOnError returns the Doing item to todo after a send or turn
+// error without resetting its auto-attempt counter, so repeated failures hit
+// MaxAutoAttempts and park in pending_user (decision 012 "Auto-advance cap").
+func (q *Queue) DemoteDoingToTodoOnError(messageID string) bool {
+	return q.demoteDoingToTodo(messageID, false)
+}
+
+func (q *Queue) demoteDoingToTodo(messageID string, resetAutoCount bool) bool {
 	q.mu.Lock()
 	idx := q.doingIndexLocked()
 	if idx < 0 {
@@ -397,7 +423,7 @@ func (q *Queue) DemoteDoingToTodo(messageID string) bool {
 		q.mu.Unlock()
 		return false
 	}
-	q.demoteLocked(idx)
+	q.demoteLocked(idx, resetAutoCount)
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -413,13 +439,24 @@ func (q *Queue) DemoteDoingToTodo(messageID string) bool {
 // message-id binding convention. A no-op when the item is not doing or no
 // longer exists.
 func (q *Queue) DemoteDoingItem(id string) bool {
+	return q.demoteDoingItem(id, true)
+}
+
+// DemoteDoingItemOnError demotes the doing item with the given id to todo
+// after a failed turn while preserving its AutoCount so the auto-advance cap
+// can park repeatedly failing items in pending_user.
+func (q *Queue) DemoteDoingItemOnError(id string) bool {
+	return q.demoteDoingItem(id, false)
+}
+
+func (q *Queue) demoteDoingItem(id string, resetAutoCount bool) bool {
 	q.mu.Lock()
 	idx := q.indexLocked(id)
 	if idx < 0 || q.items[idx].State != wire.ItemStateDoing {
 		q.mu.Unlock()
 		return false
 	}
-	q.demoteLocked(idx)
+	q.demoteLocked(idx, resetAutoCount)
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -427,12 +464,14 @@ func (q *Queue) DemoteDoingItem(id string) bool {
 	return true
 }
 
-// demoteLocked returns item i to todo with its counter and send binding
-// cleared. Callers hold q.mu.
-func (q *Queue) demoteLocked(i int) {
+// demoteLocked returns item i to todo with its send binding cleared and its
+// auto-attempt counter optionally reset. Callers hold q.mu.
+func (q *Queue) demoteLocked(i int, resetAutoCount bool) {
 	item := &q.items[i]
 	item.State = wire.ItemStateTodo
-	item.AutoCount = 0
+	if resetAutoCount {
+		item.AutoCount = 0
+	}
 	item.DoingSince = time.Time{}
 	item.SentMessageID = ""
 	item.SentTurnID = ""
@@ -456,11 +495,12 @@ func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bo
 			continue
 		}
 		q.claimLocked(i, messageID, turnID)
+		flipped := q.items[i]
 		result := q.snapshotLocked()
 		q.lastUpdate = result
 		q.mu.Unlock()
 		q.notify(result)
-		return q.items[i], true
+		return flipped, true
 	}
 	q.mu.Unlock()
 	return QueueItem{}, false
@@ -623,6 +663,67 @@ func (q *Queue) HasDoing() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.doingIndexLocked() >= 0
+}
+
+// HasLiveItems reports whether the queue contains at least one non-discarded
+// item. Used during session close cleanup so a session holding queued work is
+// not treated as empty and deleted.
+func (q *Queue) HasLiveItems() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i := range q.items {
+		if q.items[i].State != wire.ItemStateDiscarded {
+			return true
+		}
+	}
+	return false
+}
+
+// RestoreFrom replaces this queue's items, pause flag, and ID sequence in
+// place under q.mu from other, preserving the Queue pointer so existing
+// collaborators (such as the runtime's turn-end hook) stay attached without
+// races. It returns the resulting snapshot for the caller to broadcast once
+// restore installation finishes.
+func (q *Queue) RestoreFrom(other *Queue) wire.QueueUpdateResult {
+	var items []QueueItem
+	paused := true
+	nextID := 0
+	if other != nil {
+		other.mu.Lock()
+		paused = other.paused
+		nextID = other.nextID
+		if len(other.items) > 0 {
+			items = make([]QueueItem, len(other.items))
+			copy(items, other.items)
+		}
+		other.mu.Unlock()
+	}
+	q.mu.Lock()
+	q.items = items
+	q.paused = paused
+	q.nextID = nextID
+	result := q.snapshotLocked()
+	q.lastUpdate = result
+	q.mu.Unlock()
+	return result
+}
+
+// queueDataHasLiveItems reports whether a persisted queue JSON payload
+// contains at least one non-discarded item.
+func queueDataHasLiveItems(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var persisted queuePersisted
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		return false
+	}
+	for _, item := range persisted.Items {
+		if wire.ItemState(item.State) != wire.ItemStateDiscarded {
+			return true
+		}
+	}
+	return false
 }
 
 // SetNotifier registers the callback fired after every mutation with a value

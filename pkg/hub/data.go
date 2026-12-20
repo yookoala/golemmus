@@ -106,7 +106,7 @@ func (h *Hub) handleSessionsNewestAvailable(request wire.Request) (any, string) 
 	}
 	now := time.Now()
 	for _, conversation := range listed {
-		if !sessionHasPrompt(conversation.History, conversation.Transcript) {
+		if !sessionHasContent(conversation.History, conversation.Transcript, conversation.Queue) {
 			continue
 		}
 		if session.Validate(conversation, now) != nil {
@@ -159,7 +159,7 @@ func (h *Hub) handleSessionsList(request wire.Request) (any, string) {
 	now := time.Now()
 	visible := make([]db.ConversationSession, 0, len(listed))
 	for _, row := range listed {
-		if !sessionHasPrompt(row.History, row.Transcript) {
+		if !sessionHasContent(row.History, row.Transcript, row.Queue) {
 			if h.sup.runtimeFor(row.ID) == nil && (row.LeaseExpiresAt == nil || !row.LeaseExpiresAt.After(now)) {
 				_ = database.DeleteConversationSession(row.ID, "")
 			}
@@ -184,7 +184,7 @@ func (h *Hub) handleSessionsDirectories(request wire.Request) (any, string) {
 	seen := make(map[string]struct{})
 	directories := make([]string, 0)
 	for _, row := range listed {
-		if !sessionHasPrompt(row.History, row.Transcript) {
+		if !sessionHasContent(row.History, row.Transcript, row.Queue) {
 			continue
 		}
 		if _, ok := seen[row.Directory]; ok {

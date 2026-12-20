@@ -566,12 +566,11 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 				turnID = uuid.NewString()
 				params.Request.TurnID = turnID
 			}
-			// Human prompt going to the agent: this submission IS a user
-			// message, so it keys the hook's rules — grace window plus the
-			// reply reset (a pending_user item awaiting a reply returns to
-			// doing) — then commit its user message under the turn and
-			// capture the rewind checkpoint, as the TUI's submitPrompt does.
-			runtime.noteUserInput(turnID)
+			// Human prompt going to the agent: commit its user message under
+			// the turn and capture the rewind checkpoint, as the TUI's
+			// submitPrompt does. noteUserInput runs only after Agent.Send
+			// succeeds so a failed send never flips pending_user or opens the
+			// grace window.
 			runtime.Agent.InitializeHistory()
 			preHistory, _ = runtime.Agent.EncodeHistory()
 			runtime.projMu.Lock()
@@ -590,6 +589,7 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 		return nil, err.Error()
 	}
 	if isHumanPrompt && params.Request.TurnID != "" {
+		runtime.noteUserInput(params.Request.TurnID)
 		if tl := runtime.currentTimeline(); tl != nil {
 			tl.RecordPrompt(params.Request.TurnID, params.Request.Content, preHistory, preTranscript)
 		}

@@ -14,19 +14,6 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
-// queueRPCMethods are the queue RPCs: queue_list is read-only (no role gate
-// beyond an attached session); the mutations require the controller so a
-// viewer cannot drive the queue.
-var queueRPCMethods = map[string]bool{
-	wire.MethodQueueList:      true,
-	wire.MethodQueueAdd:       true,
-	wire.MethodQueueEdit:      true,
-	wire.MethodQueueRemove:    true,
-	wire.MethodQueueReorder:   true,
-	wire.MethodQueueSetPaused: true,
-	wire.MethodQueueSend:      true,
-}
-
 // handleQueueRPC applies one queue method against the runtime's queue and
 // returns the resulting full state.
 func (h *Hub) handleQueueRPC(c *conn, method string, request wire.Request) (any, string) {
@@ -78,7 +65,10 @@ func (h *Hub) handleQueueRPC(c *conn, method string, request wire.Request) (any,
 		if err := json.Unmarshal(request.Params, &p); err != nil {
 			return nil, fmt.Sprintf("invalid %s params: %v", method, err)
 		}
-		runtime.Queue.SetPaused(p.Paused)
+		wasPaused := runtime.Queue.SetPaused(p.Paused)
+		if wasPaused && !p.Paused {
+			runtime.triggerAutoAdvanceIfIdle()
+		}
 	case wire.MethodQueueSend:
 		return h.handleQueueSend(c, request)
 	default:
@@ -116,6 +106,12 @@ func (h *Hub) handleQueueSend(c *conn, request wire.Request) (any, string) {
 	}
 	if runtime.Agent == nil {
 		return nil, "queue_send: runtime is not fully wired"
+	}
+	runtime.turnMu.Lock()
+	busy := runtime.activeTurnID != ""
+	runtime.turnMu.Unlock()
+	if busy {
+		return nil, "queue_send: a turn is already in progress"
 	}
 	// MarkSending binds the claim's SentMessageID/SentTurnID (plan §6: manual
 	// sends bind so rewind can demote the item); the claim is then sent

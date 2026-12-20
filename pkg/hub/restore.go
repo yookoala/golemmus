@@ -168,11 +168,17 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 	rt.Projector = restored
 	rt.timeline = restoredTimeline
 	rt.projMu.Unlock()
-	// Swap in the restored instruction queue: the pause flag and item states
-	// survive the restore exactly as saved (decision 012: a hub restart must
-	// not silently unpause a paused queue).
-	rt.Queue = restoredQueue
+	// Replace the runtime's instruction queue state in place under q.mu so
+	// rt.Queue keeps its pointer identity (preserving rt.hook.queue without
+	// races) while pause flag and item states survive restore (decision 012).
+	if rt.Queue == nil {
+		rt.Queue = NewQueue()
+	}
+	restoredQueueSnapshot := rt.Queue.RestoreFrom(restoredQueue)
 	rt.wireQueueNotifier()
+	if rt.hook != nil {
+		rt.hook.rememberNotice("")
+	}
 	rt.coordinatorMu.Lock()
 	outgoingCoordinator = rt.coordinator
 	rt.coordinator = adopted
@@ -199,6 +205,7 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 		rt.hub.sup.indexRuntime(rt, restoredID)
 	}
 	rt.restoreLightSandboxExecutor(conversation.ID, conversation.Directory)
+	rt.notifyQueueUpdate(restoredQueueSnapshot)
 	return nil
 }
 

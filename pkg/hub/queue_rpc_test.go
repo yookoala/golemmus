@@ -12,9 +12,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -126,9 +128,18 @@ func TestQueuePausePersistedThroughCoordinator(t *testing.T) {
 	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
 	sessionID := created.SessionID
 
-	// Add an item while paused (default), then unpause: both mutations must
-	// have driven the notifier → coordinator save.
-	mustRPC(t, controller, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "persist me"})
+	// Add an item while paused (default), then park it in pending_user so
+	// unpausing tests pause-flag persistence cleanly without auto-advancing
+	// during teardown (auto-advance on unpause is tested separately in
+	// TestQueueUnpauseAutoAdvancesWhenIdle).
+	added := decodeQueueResult(t, mustRPC(t, controller, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "persist me"}))
+	rt := h.sup.runtimeFor(sessionID)
+	if _, err := rt.Queue.MarkSending(added.Items[0].ID, "user:seed", "seed"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	if err := rt.Queue.MarkPendingUser(added.Items[0].ID); err != nil {
+		t.Fatalf("MarkPendingUser: %v", err)
+	}
 	mustRPC(t, controller, "q-unpause", wire.MethodQueueSetPaused, wire.QueueSetPausedParams{Paused: false})
 
 	row := queueRow(t, database, sessionID)
@@ -139,7 +150,7 @@ func TestQueuePausePersistedThroughCoordinator(t *testing.T) {
 	if stored.Paused {
 		t.Fatal("stored queue should carry paused=false after queue_set_paused(false)")
 	}
-	if len(stored.Items) != 1 || stored.Items[0].Text != "persist me" || stored.Items[0].State != string(wire.ItemStateTodo) {
+	if len(stored.Items) != 1 || stored.Items[0].Text != "persist me" || stored.Items[0].State != string(wire.ItemStatePendingUser) {
 		t.Fatalf("stored queue items = %+v", stored.Items)
 	}
 
@@ -258,5 +269,303 @@ func TestUnpauseDoesNotAutoSendParkedItem(t *testing.T) {
 	flipped, ok := q.ResetPendingUserOnReply("m5", "t5")
 	if !ok || flipped.ID != id {
 		t.Fatalf("ResetPendingUserOnReply = %+v, ok=%v, want the parked item", flipped, ok)
+	}
+}
+
+// TestQueueUnpauseAutoAdvancesWhenIdle verifies H2: transitioning paused from
+// true to false on an idle session immediately claims and dispatches a todo
+// item, while a pending_user item remains parked.
+func TestQueueUnpauseAutoAdvancesWhenIdle(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	rt := h.sup.runtimeFor(created.SessionID)
+	mustRPC(t, controller, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "run when unpaused"})
+	mustRPC(t, controller, "q-unpause", wire.MethodQueueSetPaused, wire.QueueSetPausedParams{Paused: false})
+
+	waitFor(t, "unpause auto-advances and settles waiting todo item", func() bool {
+		items := rt.Queue.List()
+		return len(items) == 1 && items[0].State == wire.ItemStatePendingUser
+	})
+	waitFor(t, "turn and branch-out idle", func() bool {
+		rt.turnMu.Lock()
+		busy := rt.activeTurnID != ""
+		rt.turnMu.Unlock()
+		return !busy && !rt.hook.isBranchOutInFlight()
+	})
+
+	// Pending_user item stays parked on pause->unpause.
+	mustRPC(t, controller, "q-pause-2", wire.MethodQueueSetPaused, wire.QueueSetPausedParams{Paused: true})
+	journalBefore := rt.Journal.lastSeq()
+	mustRPC(t, controller, "q-unpause-2", wire.MethodQueueSetPaused, wire.QueueSetPausedParams{Paused: false})
+	time.Sleep(150 * time.Millisecond)
+	if items := rt.Queue.List(); items[0].State != wire.ItemStatePendingUser {
+		t.Fatalf("pending_user item should remain parked on unpause, got %+v", items[0].State)
+	}
+	if rt.Journal.lastSeq() != journalBefore {
+		t.Fatal("unpausing with only pending_user should not dispatch a turn")
+	}
+}
+
+// TestQueueSendRejectedWhileTurnActive verifies B6 on the hub RPC path:
+// queue_send is rejected while an active turn is in flight.
+func TestQueueSendRejectedWhileTurnActive(t *testing.T) {
+	server := slowCompletionServer(t, "still busy", 2, 500*time.Millisecond)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	rt := h.sup.runtimeFor(created.SessionID)
+	added := decodeQueueResult(t, mustRPC(t, controller, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "queued while busy"}))
+	itemID := added.Items[0].ID
+
+	mustRPC(t, controller, "send-1", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "busy turn", TurnID: "busy-turn-1"},
+	})
+	waitFor(t, "turn active", func() bool {
+		rt.turnMu.Lock()
+		defer rt.turnMu.Unlock()
+		return rt.activeTurnID != ""
+	})
+
+	resp := rpcRoundTrip(t, controller, "q-send", wire.MethodQueueSend, wire.QueueSendParams{ID: itemID})
+	if resp.Error == "" || !strings.Contains(resp.Error, "turn is already in progress") {
+		t.Fatalf("queue_send while busy error = %q, want turn-in-progress rejection", resp.Error)
+	}
+	if got := stateOf(t, rt.Queue, itemID); got != wire.ItemStateTodo {
+		t.Fatalf("item state after rejected queue_send = %v, want todo", got)
+	}
+}
+
+// rpcRoundTripCollecting sends one RPC request and returns its response along
+// with any notifications delivered before the response frame.
+func rpcRoundTripCollecting(t *testing.T, client *rawWireClient, id, method string, params any) (rawWireFrame, []rawWireFrame) {
+	t.Helper()
+	if err := client.send(hubRequest(id, method, params)); err != nil {
+		t.Fatalf("%s send: %v", method, err)
+	}
+	var notes []rawWireFrame
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case frame, ok := <-client.frames:
+			if !ok {
+				t.Fatalf("%s response: the hub closed the stream", method)
+			}
+			if frame.ID == id {
+				return frame, notes
+			}
+			if frame.ID == "" {
+				notes = append(notes, frame)
+			}
+		case <-deadline:
+			t.Fatalf("%s: no response within the deadline", method)
+		}
+	}
+}
+
+// findOrWaitNotification returns the first matching notification from prior or
+// waits for one to arrive on client.frames.
+func findOrWaitNotification(t *testing.T, client *rawWireClient, prior []rawWireFrame, method string) rawWireFrame {
+	t.Helper()
+	for _, f := range prior {
+		if f.Method == method {
+			return f
+		}
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case frame, ok := <-client.frames:
+			if !ok {
+				t.Fatalf("stream closed while waiting for %s notification", method)
+			}
+			if frame.ID == "" && frame.Method == method {
+				return frame
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s notification", method)
+		}
+	}
+}
+
+// TestQueueRestorePreservesHookAndBroadcasts verifies B2: after persisting
+// queued items, closing the hub, and restoring the session on a fresh hub,
+// rt.hook stays attached to rt.Queue (pointer preserved via RestoreFrom),
+// clients receive queue_update, and user replies act on the restored queue.
+func TestQueueRestorePreservesHookAndBroadcasts(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	// Hub 1: create session, add a pending_user item + todo item, close.
+	h1, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("hub 1: %v", err)
+	}
+	ctrl1 := dialRawHub(t, h1)
+	created := decodeAttachResult(t, mustRPC(t, ctrl1, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	sessionID := created.SessionID
+	rt1 := h1.sup.runtimeFor(sessionID)
+
+	added := decodeQueueResult(t, mustRPC(t, ctrl1, "q-add-1", wire.MethodQueueAdd, wire.QueueAddParams{Text: "needs reply"}))
+	pendingID := added.Items[0].ID
+	if _, err := rt1.Queue.MarkSending(pendingID, "user:old-turn", "old-turn"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	if err := rt1.Queue.MarkPendingUser(pendingID); err != nil {
+		t.Fatalf("MarkPendingUser: %v", err)
+	}
+	mustRPC(t, ctrl1, "q-add-2", wire.MethodQueueAdd, wire.QueueAddParams{Text: "second task"})
+	// Also record a prompt so session has history too.
+	mustRPC(t, ctrl1, "send-seed", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "hello", TurnID: "seed-turn"},
+	})
+	waitFor(t, "seed turn finishes", func() bool {
+		rt1.turnMu.Lock()
+		busy := rt1.activeTurnID != ""
+		rt1.turnMu.Unlock()
+		return !busy && !rt1.hook.isBranchOutInFlight()
+	})
+	// Re-park pendingID as pending_user (seed-turn reply flipped it -> branch-out parked it back to pending_user).
+	waitFor(t, "pending item settled in pending_user", func() bool {
+		return stateOf(t, rt1.Queue, pendingID) == wire.ItemStatePendingUser
+	})
+	h1.Close()
+
+	// Hub 2: cold-attach and restore_commit.
+	h2, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("hub 2: %v", err)
+	}
+	defer h2.Close()
+
+	ctrl2 := dialRawHub(t, h2)
+	attachRes := decodeAttachResult(t, mustRPC(t, ctrl2, "attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}))
+	if attachRes.AttachID == "" {
+		t.Fatal("expected cold attach with non-empty AttachID")
+	}
+	commitResp, notes := rpcRoundTripCollecting(t, ctrl2, "commit", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attachRes.AttachID})
+	if commitResp.Error != "" {
+		t.Fatalf("restore_commit: %q", commitResp.Error)
+	}
+
+	// Verify queue_update notification was pushed with the restored items.
+	notif := findOrWaitNotification(t, ctrl2, notes, wire.NotifyQueueUpdate)
+	var update wire.QueueUpdateParams
+	if err := json.Unmarshal(notif.Params, &update); err != nil {
+		t.Fatalf("decode queue_update notification: %v", err)
+	}
+	if len(update.Items) != 2 || update.Items[0].ID != pendingID || update.Items[0].State != wire.ItemStatePendingUser {
+		t.Fatalf("restored queue_update items = %+v", update.Items)
+	}
+
+	// Verify rt2.hook.queue points to rt2.Queue and acts on the restored queue.
+	rt2 := h2.sup.runtimeFor(sessionID)
+	if rt2 == nil || rt2.hook == nil || rt2.hook.queue != rt2.Queue {
+		t.Fatal("rt.hook.queue must stay attached to rt.Queue after restore")
+	}
+	// A user reply flips the restored pending_user item to doing via rt2.hook.
+	rt2.noteUserInput("after-restore-turn")
+	if got := stateOf(t, rt2.Queue, pendingID); got != wire.ItemStateDoing {
+		t.Fatalf("restored pending_user item state after reply = %v, want doing", got)
+	}
+}
+
+// TestHandleSendFailureDoesNotMutatePendingUser verifies H7: when Agent.Send
+// returns an error, handleSend does not call noteUserInput and leaves any
+// pending_user item untouched.
+func TestHandleSendFailureDoesNotMutatePendingUser(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	rt := h.sup.runtimeFor(created.SessionID)
+	added := decodeQueueResult(t, mustRPC(t, controller, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "waiting"}))
+	itemID := added.Items[0].ID
+	if _, err := rt.Queue.MarkSending(itemID, "user:t1", "t1"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	if err := rt.Queue.MarkPendingUser(itemID); err != nil {
+		t.Fatalf("MarkPendingUser: %v", err)
+	}
+
+	// Stop the agent so Agent.Send returns an error ("agent is done").
+	_ = rt.Agent.Exit()
+
+	resp := rpcRoundTrip(t, controller, "send-fail", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "reply that fails", TurnID: "failed-reply"},
+	})
+	if resp.Error == "" {
+		t.Fatal("expected send to fail after agent exit")
+	}
+	if got := stateOf(t, rt.Queue, itemID); got != wire.ItemStatePendingUser {
+		t.Fatalf("failed send mutated pending_user item to %v", got)
+	}
+	if rt.hook.userInputRecently() {
+		t.Fatal("failed send must not open the user-input grace window")
+	}
+}
+
+// TestSessionWithLiveQueueItemNotDeletedOnClose verifies M5: a session with
+// live (non-discarded) queued items is treated as non-empty on close and kept
+// in persistence, whereas a session with only discarded items and no prompts
+// is still cleaned up.
+func TestSessionWithLiveQueueItemNotDeletedOnClose(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	h1, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("hub 1: %v", err)
+	}
+	ctrl1 := dialRawHub(t, h1)
+	keepSession := decodeAttachResult(t, mustRPC(t, ctrl1, "c1", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})).SessionID
+	mustRPC(t, ctrl1, "q1", wire.MethodQueueAdd, wire.QueueAddParams{Text: "keep this session"})
+
+	ctrl2 := dialRawHub(t, h1)
+	dropSession := decodeAttachResult(t, mustRPC(t, ctrl2, "c2", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})).SessionID
+	addedDrop := decodeQueueResult(t, mustRPC(t, ctrl2, "q2", wire.MethodQueueAdd, wire.QueueAddParams{Text: "discard me"}))
+	mustRPC(t, ctrl2, "q2-rm", wire.MethodQueueRemove, wire.QueueRemoveParams{ID: addedDrop.Items[0].ID})
+
+	h1.Close()
+
+	if _, err := database.GetConversationSession(keepSession, directory); err != nil {
+		t.Fatalf("session with live queue item should survive close: %v", err)
+	}
+	if _, err := database.GetConversationSession(dropSession, directory); err == nil {
+		t.Fatal("session with only discarded queue item and no prompts should be deleted on close")
 	}
 }

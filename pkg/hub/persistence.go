@@ -459,7 +459,11 @@ func (s *coordinator) Close() error {
 		s.mu.Unlock()
 		return nil
 	}
-	empty := !sessionHasPrompt(s.snapshot.History, s.snapshot.Transcript)
+	hasLiveQueue := queueDataHasLiveItems(s.snapshot.Queue)
+	if !hasLiveQueue && s.projector.runtime != nil && s.projector.runtime.Queue != nil {
+		hasLiveQueue = s.projector.runtime.Queue.HasLiveItems()
+	}
+	empty := !sessionHasPrompt(s.snapshot.History, s.snapshot.Transcript) && !hasLiveQueue
 	var saveErr error
 	if !empty {
 		saveErr = s.saveLocked()
@@ -585,6 +589,12 @@ func sessionPreview(snapshot transcript.Snapshot) string {
 		}
 	}
 	return "New conversation"
+}
+
+// sessionHasContent reports whether a conversation session has at least one
+// user prompt or at least one live (non-discarded) queued instruction.
+func sessionHasContent(historyData, transcriptData, queueData []byte) bool {
+	return sessionHasPrompt(historyData, transcriptData) || queueDataHasLiveItems(queueData)
 }
 
 // sessionHasPrompt reports whether a conversation session has at least one

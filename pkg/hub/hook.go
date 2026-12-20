@@ -215,8 +215,16 @@ func (hook *turnHook) onTurnIdle(turnID string, phase agent.TurnPhase) {
 		if item, ok := queue.DoingItemBySentTurnID(turnID); ok {
 			// Demote by the item, not by the message binding, so the binding
 			// the manual-send path wrote (MarkSending with any message id)
-			// still matches.
-			if queue.DemoteDoingItem(item.ID) {
+			// still matches. Failed turns preserve AutoCount so repeated
+			// failures hit MaxAutoAttempts and park in pending_user; explicit
+			// cancellations reset AutoCount.
+			var demoted bool
+			if phase == agent.TurnPhaseFailed {
+				demoted = queue.DemoteDoingItemOnError(item.ID)
+			} else {
+				demoted = queue.DemoteDoingItem(item.ID)
+			}
+			if demoted {
 				hook.rememberNotice("")
 			}
 		}
@@ -384,6 +392,46 @@ func (rt *Runtime) noteUserInput(turnID string) {
 	rt.hook.noteUserInput(turnID)
 }
 
+// isBranchOutInFlight reports whether a branch-out LLM call is currently running.
+func (hook *turnHook) isBranchOutInFlight() bool {
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+	return hook.branchOutInFlight
+}
+
+// isIdleForAutoAdvance reports whether the runtime has no active turn, no
+// doing queue item, and no in-flight branch-out.
+func (rt *Runtime) isIdleForAutoAdvance() bool {
+	if rt == nil || rt.Queue == nil {
+		return false
+	}
+	rt.turnMu.Lock()
+	busy := rt.activeTurnID != ""
+	rt.turnMu.Unlock()
+	if busy || rt.Queue.HasDoing() {
+		return false
+	}
+	if rt.hook != nil && rt.hook.isBranchOutInFlight() {
+		return false
+	}
+	return true
+}
+
+// triggerAutoAdvanceIfIdle asynchronously runs the hook's rule 5 when the
+// session is idle (used when queue_set_paused transitions paused to false so
+// waiting todo items start immediately without needing another turn boundary).
+func (rt *Runtime) triggerAutoAdvanceIfIdle() {
+	if rt == nil || rt.hook == nil || !rt.isIdleForAutoAdvance() {
+		return
+	}
+	go func() {
+		if !rt.isIdleForAutoAdvance() {
+			return
+		}
+		rt.hook.autoAdvanceOrNotice()
+	}()
+}
+
 // dispatchAutoSend is the production dispatcher for the hook's rule 5: claim
 // the earliest todo as a new turn and send the instruction through the normal
 // user-prompt path so it enters history, the transcript, the journal, and the
@@ -407,7 +455,7 @@ func (rt *Runtime) dispatchAutoSend(item QueueItem, turnID string) error {
 // paths.
 func (rt *Runtime) dispatchClaimed(queue *Queue, item QueueItem, turnID string) error {
 	if _, err := rt.sendUserPrompt(turnID, item.Text); err != nil {
-		queue.DemoteDoingToTodo("user:" + turnID)
+		queue.DemoteDoingToTodoOnError("user:" + turnID)
 		return err
 	}
 	return nil

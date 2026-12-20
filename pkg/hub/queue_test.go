@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -177,55 +178,56 @@ func TestMarkSendingRequiresTodo(t *testing.T) {
 }
 
 // TestOneDoingInvariantCoversClaimPaths checks that every path that produces a
-// Doing item leaves at most one doing item: manual send, auto-advance, reply
-// reset, and repair of a stale Doing item (e.g. a restored queue that still
-// shows a doing item from a crashed run).
+// Doing item enforces SendOK (QueueStateMachine.tla: doingItem == NoItem):
+// manual send, auto-advance, and reply reset reject or ignore attempts when an
+// item is already doing rather than silently demoting a live doing item.
 func TestOneDoingInvariantCoversClaimPaths(t *testing.T) {
 	q := NewQueue()
 
-	// Stale doing: manually leave item A doing (as a restored queue could),
-	// then a manual send over another item must repair A rather than create a
-	// second doing item.
 	idA, _ := q.Add("alpha")
 	idB, _ := q.Add("beta")
-	q.mu.Lock()
-	q.items[q.indexLocked(idA)].State = wire.ItemStateDoing
-	q.mu.Unlock()
-	if _, err := q.MarkSending(idB, "msg-b", "turn-b"); err != nil {
-		t.Fatalf("MarkSending B over stale doing: %v", err)
+	if _, err := q.MarkSending(idA, "msg-a", "turn-a"); err != nil {
+		t.Fatalf("MarkSending A: %v", err)
+	}
+	// Manual send while A is doing must fail and leave A doing.
+	if _, err := q.MarkSending(idB, "msg-b", "turn-b"); err == nil {
+		t.Fatal("MarkSending B while A is doing should fail (SendOK)")
 	}
 	requireDoingCount(t, q, 1)
-	if got := stateOf(t, q, idA); got != wire.ItemStateTodo {
-		t.Fatalf("stale doing A repaired to %v, want todo", got)
+	if got := stateOf(t, q, idA); got != wire.ItemStateDoing {
+		t.Fatalf("A state = %v, want doing", got)
 	}
-	if got := stateOf(t, q, idB); got != wire.ItemStateDoing {
-		t.Fatalf("B state = %v, want doing", got)
+	if got := stateOf(t, q, idB); got != wire.ItemStateTodo {
+		t.Fatalf("B state = %v, want todo", got)
 	}
 
-	// Auto-advance over another stale doing item also repairs it. Demote B
-	// first so only the stale A remains doing.
-	if err := q.MarkDone(idB); err != nil {
-		t.Fatalf("complete B: %v", err)
-	}
-	q.mu.Lock()
-	q.items[q.indexLocked(idA)].State = wire.ItemStateDoing
-	q.mu.Unlock()
+	// Auto-advance while A is doing must also fail and leave A doing.
 	q.SetPaused(false)
 	idC, _ := q.Add("gamma")
-	if _, err := q.MarkSendingAuto("msg-g", "turn-g"); err != nil {
-		t.Fatalf("MarkSendingAuto over stale doing: %v", err)
+	if _, err := q.MarkSendingAuto("msg-g", "turn-g"); err == nil {
+		t.Fatal("MarkSendingAuto while A is doing should fail (SendOK)")
 	}
 	requireDoingCount(t, q, 1)
-	if got := stateOf(t, q, idA); got != wire.ItemStateTodo {
-		t.Fatalf("stale doing A repaired to %v, want todo", got)
-	}
-	if got := stateOf(t, q, idC); got != wire.ItemStateDoing {
-		t.Fatalf("C state = %v, want doing", got)
+	if got := stateOf(t, q, idA); got != wire.ItemStateDoing {
+		t.Fatalf("A state = %v, want doing", got)
 	}
 
+	// Completing A frees the doing slot; next auto-advance claims B.
+	if err := q.MarkDone(idA); err != nil {
+		t.Fatalf("complete A: %v", err)
+	}
+	claimed, err := q.MarkSendingAuto("msg-b", "turn-b")
+	if err != nil {
+		t.Fatalf("MarkSendingAuto after A done: %v", err)
+	}
+	if claimed.ID != idB {
+		t.Fatalf("claimed = %q, want %q", claimed.ID, idB)
+	}
+	requireDoingCount(t, q, 1)
+
 	// Reply reset must not create a second doing.
-	if err := q.MarkPendingUser(idC); err != nil {
-		t.Fatalf("MarkPendingUser C: %v", err)
+	if err := q.MarkPendingUser(idB); err != nil {
+		t.Fatalf("MarkPendingUser B: %v", err)
 	}
 	requireDoingCount(t, q, 0)
 	if _, flipped := q.ResetPendingUserOnReply("msg-r", "turn-r"); !flipped {
@@ -237,6 +239,7 @@ func TestOneDoingInvariantCoversClaimPaths(t *testing.T) {
 		t.Fatal("ResetPendingUserOnReply with a doing item should be a no-op")
 	}
 	requireDoingCount(t, q, 1)
+	_ = idC
 }
 
 func TestMarkSendingAutoAdvancesEarliestTodo(t *testing.T) {
@@ -520,26 +523,19 @@ func TestRewindUndo(t *testing.T) {
 	idDoing := addItems(t, q, "doing task")[0]
 	idOther := addItems(t, q, "other task")[0]
 
-	// Claim the doing item on turn-r1. MarkSendingAuto picks the earliest
-	// todo (idDone), so demote it back and claim the intended item manually.
-	if _, err := q.MarkSendingAuto("m1", "turn-r1"); err != nil {
-		t.Fatalf("claim doing: %v", err)
+	// Claim and finish idDone on turn-r2 first (respecting SendOK: at most one
+	// doing item at a time), then claim idDoing on turn-r1.
+	if _, err := q.MarkSending(idDone, "m2", "turn-r2"); err != nil {
+		t.Fatalf("claim done: %v", err)
 	}
-	if !q.DemoteDoingToTodo("") {
-		t.Fatal("demote wrong claim")
+	if err := q.MarkDone(idDone); err != nil {
+		t.Fatalf("MarkDone: %v", err)
 	}
 	if _, err := q.MarkSending(idDoing, "m1", "turn-r1"); err != nil {
 		t.Fatalf("claim doing: %v", err)
 	}
 	if got := stateOf(t, q, idDoing); got != wire.ItemStateDoing {
 		t.Fatalf("state = %v, want doing", got)
-	}
-	// Claim the done item manually on turn-r2.
-	if _, err := q.MarkSending(idDone, "m2", "turn-r2"); err != nil {
-		t.Fatalf("claim done: %v", err)
-	}
-	if err := q.MarkDone(idDone); err != nil {
-		t.Fatalf("MarkDone: %v", err)
 	}
 
 	// Rewind an empty turn id: no-op.
@@ -562,11 +558,7 @@ func TestRewindUndo(t *testing.T) {
 		t.Fatalf("done state = %v, want todo", got)
 	}
 
-	// Rewind turn-r1 would demote the doing item; bind it again first (a
-	// manual send so the claim is deterministic, not earliest-todo).
-	if _, err := q.MarkSending(idDoing, "m3", "turn-r1"); err != nil {
-		t.Fatalf("re-claim on turn-r1: %v", err)
-	}
+	// Rewind turn-r1: the doing item bound to it demotes to todo.
 	if !q.RewindUndo("turn-r1") {
 		t.Fatal("RewindUndo(turn-r1) should demote the doing item")
 	}
@@ -644,8 +636,9 @@ func TestQueuePersistenceRoundTrip(t *testing.T) {
 	if err := q.MarkPendingUser(idA); err != nil {
 		t.Fatalf("park A: %v", err)
 	}
-	// Claim B manually; give B a non-zero auto counter and an old timestamp
-	// directly so the round-trip exercises AutoCount and CreatedAt.
+	// Claim B manually, demote it on error keeping a non-zero auto counter and
+	// an old timestamp, then claim C so the round-trip exercises pending_user,
+	// todo+AutoCount, and doing+DoingSince simultaneously.
 	if _, err := q.MarkSending(idB, "msg-2", "turn-2"); err != nil {
 		t.Fatalf("claim B: %v", err)
 	}
@@ -653,14 +646,13 @@ func TestQueuePersistenceRoundTrip(t *testing.T) {
 	idx := q.indexLocked(idB)
 	q.items[idx].AutoCount = 2
 	q.items[idx].CreatedAt = q.items[idx].CreatedAt.Add(-10 * time.Minute)
-	// A second manual send resets AutoCount, so bump it again afterwards.
 	q.mu.Unlock()
+	if !q.DemoteDoingToTodoOnError("msg-2") {
+		t.Fatal("demote B on error")
+	}
 	if _, err := q.MarkSending(idC, "msg-3", "turn-3"); err != nil {
 		t.Fatalf("claim C: %v", err)
 	}
-	q.mu.Lock()
-	q.items[q.indexLocked(idB)].AutoCount = 2
-	q.mu.Unlock()
 
 	data, err := q.EncodeQueueState()
 	if err != nil {
@@ -854,5 +846,157 @@ func TestQueueReorderSingleItem(t *testing.T) {
 	}
 	if len(q.List()) != 1 {
 		t.Fatalf("single-item queue corrupted: %+v", q.List())
+	}
+}
+
+// TestQueueClaimAndResetConcurrentRace exercises B5 under -race: concurrent
+// Add and Reorder mutations running alongside MarkSending, MarkSendingAuto,
+// and ResetPendingUserOnReply must never race on q.items after q.mu unlocks.
+func TestQueueClaimAndResetConcurrentRace(t *testing.T) {
+	q := NewQueue()
+	q.SetPaused(false)
+	seedIDs := addItems(t, q, "seed-0", "seed-1", "seed-2", "seed-3")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Background mutators continuously reallocating and replacing q.items.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 150; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = q.Add("concurrent-add")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 150; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = q.Reorder(seedIDs[i%len(seedIDs)], (i+2)%len(seedIDs))
+			}
+		}
+	}()
+
+	// Drive MarkSending, MarkSendingAuto, and ResetPendingUserOnReply in a tight loop.
+	for i := 0; i < 80; i++ {
+		if claimed, err := q.MarkSendingAuto("m-auto", "t-auto"); err == nil {
+			if claimed.ID == "" || claimed.State != wire.ItemStateDoing {
+				t.Errorf("invalid MarkSendingAuto copy: %+v", claimed)
+			}
+			_ = q.MarkPendingUser(claimed.ID)
+			if flipped, ok := q.ResetPendingUserOnReply("m-reply", "t-reply"); ok {
+				if flipped.ID == "" || flipped.State != wire.ItemStateDoing {
+					t.Errorf("invalid ResetPendingUserOnReply copy: %+v", flipped)
+				}
+				_ = q.DemoteDoingToTodo("")
+			}
+		}
+		if claimed, err := q.MarkSending(seedIDs[i%len(seedIDs)], "m-manual", "t-manual"); err == nil {
+			if claimed.ID == "" || claimed.State != wire.ItemStateDoing {
+				t.Errorf("invalid MarkSending copy: %+v", claimed)
+			}
+			_ = q.DemoteDoingToTodo("")
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+// TestQueueDemoteOnErrorPreservesAutoCount verifies B7 at the Queue level:
+// error demotions keep AutoCount intact so MaxAutoAttempts is reachable,
+// whereas cancel/rewind demotions reset AutoCount to 0.
+func TestQueueDemoteOnErrorPreservesAutoCount(t *testing.T) {
+	q := NewQueue()
+	q.SetPaused(false)
+	id := addItems(t, q, "flaky")[0]
+
+	claimed1, err := q.MarkSendingAuto("m1", "t1")
+	if err != nil || claimed1.AutoCount != 1 {
+		t.Fatalf("attempt 1 = (%+v, %v), want AutoCount=1", claimed1, err)
+	}
+	if !q.DemoteDoingItemOnError(id) {
+		t.Fatal("DemoteDoingItemOnError should demote doing item")
+	}
+	if got := q.itemByID(id).AutoCount; got != 1 {
+		t.Fatalf("AutoCount after DemoteDoingItemOnError = %d, want 1", got)
+	}
+
+	claimed2, err := q.MarkSendingAuto("m2", "t2")
+	if err != nil || claimed2.AutoCount != 2 {
+		t.Fatalf("attempt 2 = (%+v, %v), want AutoCount=2", claimed2, err)
+	}
+	if !q.DemoteDoingToTodoOnError("m2") {
+		t.Fatal("DemoteDoingToTodoOnError should demote doing item")
+	}
+	if got := q.itemByID(id).AutoCount; got != 2 {
+		t.Fatalf("AutoCount after DemoteDoingToTodoOnError = %d, want 2", got)
+	}
+
+	// 3rd auto attempt now parks in pending_user through public APIs alone.
+	if _, err := q.MarkSendingAuto("m3", "t3"); err == nil {
+		t.Fatal("3rd auto attempt should park the item")
+	}
+	if got := stateOf(t, q, id); got != wire.ItemStatePendingUser {
+		t.Fatalf("state after 3rd attempt = %v, want pending_user", got)
+	}
+}
+
+// TestQueueReorderOnlyBumpsMovedUpdatedAt verifies M4: items whose index did
+// not change keep their original UpdatedAt timestamp.
+func TestQueueReorderOnlyBumpsMovedUpdatedAt(t *testing.T) {
+	q := NewQueue()
+	ids := addItems(t, q, "a", "b", "c", "d")
+	before := q.List()
+	time.Sleep(10 * time.Millisecond)
+
+	// Move index 1 ("b") to index 2: only indices 1 and 2 change; indices 0
+	// ("a") and 3 ("d") stay put and must keep their original UpdatedAt.
+	if err := q.Reorder(ids[1], 2); err != nil {
+		t.Fatalf("Reorder: %v", err)
+	}
+	after := q.List()
+	if !after[0].UpdatedAt.Equal(before[0].UpdatedAt) {
+		t.Fatalf("unmoved item 0 UpdatedAt changed: %v -> %v", before[0].UpdatedAt, after[0].UpdatedAt)
+	}
+	if !after[3].UpdatedAt.Equal(before[3].UpdatedAt) {
+		t.Fatalf("unmoved item 3 UpdatedAt changed: %v -> %v", before[3].UpdatedAt, after[3].UpdatedAt)
+	}
+	if !after[1].UpdatedAt.After(before[2].UpdatedAt) || !after[2].UpdatedAt.After(before[1].UpdatedAt) {
+		t.Fatalf("moved items should have refreshed UpdatedAt: before=%+v after=%+v", before, after)
+	}
+}
+
+// TestQueueRestoreFromPreservesPointerAndReplacesState verifies B2 at the
+// Queue level: RestoreFrom mutates q in place so existing pointers remain valid.
+func TestQueueRestoreFromPreservesPointerAndReplacesState(t *testing.T) {
+	live := NewQueue()
+	_, _ = live.Add("stale")
+
+	other := NewQueue()
+	other.SetPaused(false)
+	_, _ = other.Add("restored-1")
+	_, _ = other.Add("restored-2")
+
+	snap := live.RestoreFrom(other)
+	if live.Paused() {
+		t.Fatal("RestoreFrom should copy paused=false")
+	}
+	if len(snap.Items) != 2 || snap.Items[0].Text != "restored-1" || snap.Items[1].Text != "restored-2" {
+		t.Fatalf("RestoreFrom snapshot = %+v", snap)
+	}
+	id3, err := live.Add("restored-3")
+	if err != nil {
+		t.Fatalf("Add after RestoreFrom: %v", err)
+	}
+	if id3 == snap.Items[0].ID || id3 == snap.Items[1].ID {
+		t.Fatalf("Add after RestoreFrom collided with restored ID %q", id3)
 	}
 }
