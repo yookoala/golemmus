@@ -509,8 +509,9 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         setPauseState("active");
         setPauseBlockers([]);
         setItems([]);
-        setQueuePaused(false);
+        setQueuePaused(true);
         setQueueItems([]);
+        setQueueOpen(false);
       }
       await refreshSessions(client);
     } catch (err) {

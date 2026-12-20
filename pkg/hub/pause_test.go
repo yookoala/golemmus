@@ -169,10 +169,12 @@ func TestTurnHookDefersBranchOutAndAutoAdvanceWhilePaused(t *testing.T) {
 	paused.Store(true)
 
 	var dispatched atomic.Int32
+	dispatchedCh := make(chan struct{}, 4)
 	hook := newTurnHook(q)
 	hook.isPaused = paused.Load
 	hook.dispatch = func(item QueueItem, turnID string) error {
 		dispatched.Add(1)
+		dispatchedCh <- struct{}{}
 		return nil
 	}
 
@@ -182,9 +184,14 @@ func TestTurnHookDefersBranchOutAndAutoAdvanceWhilePaused(t *testing.T) {
 		t.Fatalf("dispatched %d times while paused, want 0", dispatched.Load())
 	}
 
-	// Unpause -> deferred idle boundary re-evaluates and dispatches.
+	// Unpause -> deferred idle boundary re-evaluates and dispatches asynchronously.
 	paused.Store(false)
 	hook.onUnpause()
+	select {
+	case <-dispatchedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async dispatch after unpause (dispatched=%d)", dispatched.Load())
+	}
 	if dispatched.Load() != 1 {
 		t.Fatalf("dispatched %d times after unpause, want 1", dispatched.Load())
 	}

@@ -760,3 +760,80 @@ func TestQueueOverlayH5Fixes(t *testing.T) {
 			model.QueueOverlayVisible, model.InAltScreenOverlay, closeCmd != nil)
 	}
 }
+
+// unattachedQueueTestClient implements both queueCommandClient and SessionID()
+// so tests can simulate deferred remote SSH startup before a session exists.
+type unattachedQueueTestClient struct {
+	*queueCallTestClient
+	sessionID string
+}
+
+func (c *unattachedQueueTestClient) SessionID() string { return c.sessionID }
+
+// TestQueueInitSkipsRefreshWhenUnattachedDeferredStartup verifies that Init()
+// does not issue a doomed queue_list RPC when the TUI starts in deferred
+// directory-selection mode (unattached hub client), and that switching into a
+// session via completeDirBrowserSwitch resets stale queue state and refreshes.
+func TestQueueInitSkipsRefreshWhenUnattachedDeferredStartup(t *testing.T) {
+	base := &queueCallTestClient{testAgentClient: &testAgentClient{}}
+	client := &unattachedQueueTestClient{queueCallTestClient: base}
+	model := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	model.Agent = client
+	model.DirBrowser = component.NewDirBrowserModel("", true)
+	model.DirBrowserVisible = true
+
+	// Init must skip queue_list while unattached in required startup DirBrowser.
+	executeBatchCmdsBounded(model.Init())
+	if calls := base.snapshotCalls(); len(calls) != 0 {
+		t.Fatalf("unattached Init() issued unexpected queue RPCs: %+v", calls)
+	}
+
+	// /queue must not open while required startup DirBrowser is blocking.
+	opened, _ := model.openQueueOverlay()
+	if opened.QueueOverlayVisible {
+		t.Fatal("openQueueOverlay must not open while required startup DirBrowser is active")
+	}
+
+	// Once a session attaches via completeDirBrowserSwitch, queue state resets
+	// and queue_list runs cleanly.
+	model.QueueItems = sampleQueueUpdate().Items
+	model.QueuePaused = false
+	client.sessionID = "sess-chdir"
+	switched, cmd := model.completeDirBrowserSwitch(dirBrowserSwitchResultMsg{
+		Directory: "/work/project",
+		Attach:    wire.SessionsAttachResult{SessionID: "sess-chdir", Role: "controller"},
+		Window:    wire.Window{},
+	})
+	if len(switched.QueueItems) != 0 || !switched.QueuePaused || switched.QueueOverlayVisible {
+		t.Fatalf("completeDirBrowserSwitch did not reset queue state: items=%d paused=%t visible=%t",
+			len(switched.QueueItems), switched.QueuePaused, switched.QueueOverlayVisible)
+	}
+	executeBatchCmdsBounded(cmd)
+	sawList := false
+	for _, call := range base.snapshotCalls() {
+		if call.Method == wire.MethodQueueList {
+			sawList = true
+		}
+	}
+	if !sawList {
+		t.Fatalf("completeDirBrowserSwitch did not call queue_list; calls = %+v", base.snapshotCalls())
+	}
+}
+
+// TestQueueStatusSessionPauseOutranksQueueStatus verifies that opportunistic
+// session pause (/pause) status outranks queue: N status in updateTurnStatus.
+func TestQueueStatusSessionPauseOutranksQueueStatus(t *testing.T) {
+	model := newBasicStateModelWithConversation(nil, component.NewConversationModel(), "")
+	model.QueueItems = sampleQueueUpdate().Items
+	model.Receiving = true
+	model.PauseState = agent.PauseStatePausing
+	model.updateTurnStatus(model.now())
+	if !strings.Contains(model.StatusText, "Pausing") {
+		t.Fatalf("StatusText while pausing = %q, want Pausing", model.StatusText)
+	}
+	model.PauseState = agent.PauseStatePaused
+	model.updateTurnStatus(model.now())
+	if !strings.Contains(model.StatusText, "Paused") {
+		t.Fatalf("StatusText while paused = %q, want Paused", model.StatusText)
+	}
+}

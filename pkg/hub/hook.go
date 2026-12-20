@@ -221,6 +221,23 @@ func (hook *turnHook) onTurnEvent(event *agent.Event) {
 	hook.onTurnIdle(event.TurnID, event.Phase)
 }
 
+// deferIfSessionPaused enforces the CP3 inter-turn pause gate: if the owning
+// session is opportunistically pausing or paused, record deferredIdle so
+// onUnpause() re-evaluates branch-out / auto-advance once active again.
+func (hook *turnHook) deferIfSessionPaused(turnID string, phase agent.TurnPhase) bool {
+	if hook.isPaused == nil || !hook.isPaused() {
+		return false
+	}
+	hook.mu.Lock()
+	hook.deferredIdle = true
+	if turnID != "" {
+		hook.deferredTurnID = turnID
+		hook.deferredPhase = phase
+	}
+	hook.mu.Unlock()
+	return true
+}
+
 // onTurnIdle applies the decision-012 rule order at one idle boundary.
 // cancelledOrErrored is derived from the turn's own terminal phase; turnID is
 // the cancelled/errored turn's id, which rule 1 binds the demote to so a
@@ -255,12 +272,7 @@ func (hook *turnHook) onTurnIdle(turnID string, phase agent.TurnPhase) {
 
 	// CP3 (Inter-Turn Pause Gate): defer branch-out and auto-advance while
 	// the session is pausing or paused; re-evaluate on /unpause.
-	if hook.isPaused != nil && hook.isPaused() {
-		hook.mu.Lock()
-		hook.deferredIdle = true
-		hook.deferredTurnID = turnID
-		hook.deferredPhase = phase
-		hook.mu.Unlock()
+	if hook.deferIfSessionPaused(turnID, phase) {
 		return
 	}
 
@@ -326,6 +338,9 @@ func (hook *turnHook) fireBranchOut() {
 			if hook.isTurnActive != nil && hook.isTurnActive() {
 				return
 			}
+			if hook.deferIfSessionPaused("", "") {
+				return
+			}
 			hook.autoAdvanceOrNotice()
 		}()
 		if hook.branchOut != nil {
@@ -338,6 +353,9 @@ func (hook *turnHook) fireBranchOut() {
 // recorder goroutine with an in-flight guard so concurrent triggers cannot
 // double-dispatch and blocking sends never stall event recording.
 func (hook *turnHook) autoAdvanceOrNotice() {
+	if hook.deferIfSessionPaused("", "") {
+		return
+	}
 	queue := hook.queue
 	if queue.Paused() {
 		if item, ok := queue.FirstTodo(); ok {
@@ -382,6 +400,9 @@ func (hook *turnHook) autoAdvanceOrNotice() {
 				return
 			}
 			if hook.isTurnActive != nil && hook.isTurnActive() {
+				return
+			}
+			if hook.deferIfSessionPaused("", "") {
 				return
 			}
 			if queue.Paused() || queue.HasDoing() {
@@ -485,12 +506,13 @@ func (rt *Runtime) isTurnActive() bool {
 }
 
 // isIdleForAutoAdvance reports whether the runtime has no active turn, no
-// doing queue item, no in-flight branch-out, and no in-flight dispatch.
+// doing queue item, no in-flight branch-out, no in-flight dispatch, and is
+// not opportunistically pausing or paused.
 func (rt *Runtime) isIdleForAutoAdvance() bool {
 	if rt == nil || rt.Queue == nil {
 		return false
 	}
-	if rt.isTurnActive() || rt.Queue.HasDoing() {
+	if rt.isTurnActive() || rt.Queue.HasDoing() || rt.IsPausedOrPausing() {
 		return false
 	}
 	if rt.hook != nil && (rt.hook.isBranchOutInFlight() || rt.hook.isDispatchInFlight()) {
@@ -502,11 +524,24 @@ func (rt *Runtime) isIdleForAutoAdvance() bool {
 // triggerAutoAdvanceIfIdle asynchronously runs the hook's rule 5 when the
 // session is idle (used when queue_set_paused transitions paused to false so
 // waiting todo items start immediately without needing another turn boundary).
+// When the session is opportunistically pausing or paused (CP3), it defers
+// the evaluation until session /unpause calls hook.onUnpause().
 func (rt *Runtime) triggerAutoAdvanceIfIdle() {
-	if rt == nil || rt.hook == nil || !rt.isIdleForAutoAdvance() {
+	if rt == nil || rt.hook == nil {
+		return
+	}
+	if rt.IsPausedOrPausing() {
+		rt.hook.deferIfSessionPaused("", "")
+		return
+	}
+	if !rt.isIdleForAutoAdvance() {
 		return
 	}
 	go func() {
+		if rt.IsPausedOrPausing() {
+			rt.hook.deferIfSessionPaused("", "")
+			return
+		}
 		if !rt.isIdleForAutoAdvance() {
 			return
 		}

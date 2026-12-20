@@ -66,6 +66,7 @@ func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errN
 	m.Selection = nil
 	m.SettingsPaletteVisible = false
 	m.SessionBrowserVisible = false
+	m.QueueOverlayVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
 

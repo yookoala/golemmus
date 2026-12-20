@@ -777,3 +777,101 @@ func TestHookAsyncDispatchConcurrentRace(t *testing.T) {
 		t.Fatalf("max concurrent dispatches = %d, want <= 1 (dispatchInFlight guard)", mc)
 	}
 }
+
+// TestHookBranchOutDoneDefersAutoAdvanceWhenSessionPaused verifies the CP3
+// session pause gate during branch-out chaining: if the session enters
+// pausing/paused while branch-out is in flight, completing q-0 as done must
+// defer auto-advancing q-1 until hook.onUnpause() runs.
+func TestHookBranchOutDoneDefersAutoAdvanceWhenSessionPaused(t *testing.T) {
+	h := newHookHarness(t, false)
+	ids := h.addItems("first item", "second item")
+	if _, err := h.queue.MarkSending(ids[0], "user:turn-1", "turn-1"); err != nil {
+		t.Fatalf("MarkSending: %v", err)
+	}
+	var pauseMu sync.Mutex
+	sessionPaused := false
+	h.hook.isPaused = func() bool {
+		pauseMu.Lock()
+		defer pauseMu.Unlock()
+		return sessionPaused
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	h.hook.branchOut = func(item QueueItem, isStale func() bool) bool {
+		close(started)
+		<-release
+		if isStale != nil && isStale() {
+			return false
+		}
+		_ = h.queue.MarkDone(item.ID)
+		h.branchDone <- struct{}{}
+		return true
+	}
+
+	h.fireEnd(t, "turn-1", agent.TurnPhaseCompleted)
+	<-started
+	pauseMu.Lock()
+	sessionPaused = true
+	pauseMu.Unlock()
+	close(release)
+	h.waitBranchOuts(1)
+	waitFor(t, "branchOutInFlight clears", func() bool {
+		return !h.hook.isBranchOutInFlight()
+	})
+	time.Sleep(80 * time.Millisecond)
+
+	if got := h.state(ids[0]); got != wire.ItemStateDone {
+		t.Fatalf("q-0 state = %v, want done", got)
+	}
+	if got := len(h.dispatchesSnapshot()); got != 0 {
+		t.Fatalf("session pause must defer q-1 auto-advance, got %d dispatches", got)
+	}
+
+	// Session /unpause clears pause and replays the deferred idle boundary.
+	pauseMu.Lock()
+	sessionPaused = false
+	pauseMu.Unlock()
+	h.hook.onUnpause()
+	h.waitDispatches(1)
+
+	dispatches := h.dispatchesSnapshot()
+	if len(dispatches) != 1 || dispatches[0].ID != ids[1] {
+		t.Fatalf("dispatches after session unpause = %+v, want [%s]", dispatches, ids[1])
+	}
+}
+
+// TestHookQueueUnpauseDefersWhileSessionPausedAndRunsOnSessionUnpause verifies
+// that /queue_unpause on an idle opportunistically-paused session defers
+// auto-advance until session /unpause calls hook.onUnpause().
+func TestHookQueueUnpauseDefersWhileSessionPausedAndRunsOnSessionUnpause(t *testing.T) {
+	h := newHookHarness(t, true)
+	ids := h.addItems("waiting task")
+
+	var pauseMu sync.Mutex
+	sessionPaused := true
+	h.hook.isPaused = func() bool {
+		pauseMu.Lock()
+		defer pauseMu.Unlock()
+		return sessionPaused
+	}
+
+	// Unpause the queue while the session itself is paused.
+	h.queue.SetPaused(false)
+	h.hook.autoAdvanceOrNotice()
+	time.Sleep(80 * time.Millisecond)
+	if got := len(h.dispatchesSnapshot()); got != 0 {
+		t.Fatalf("queue unpause while session paused must not dispatch, got %d", got)
+	}
+
+	// Session /unpause triggers the deferred auto-advance immediately.
+	pauseMu.Lock()
+	sessionPaused = false
+	pauseMu.Unlock()
+	h.hook.onUnpause()
+	h.waitDispatches(1)
+	dispatches := h.dispatchesSnapshot()
+	if len(dispatches) != 1 || dispatches[0].ID != ids[0] {
+		t.Fatalf("dispatches after session unpause = %+v, want [%s]", dispatches, ids[0])
+	}
+}

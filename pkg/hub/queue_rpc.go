@@ -107,6 +107,9 @@ func (h *Hub) handleQueueSend(c *conn, request wire.Request) (any, string) {
 	if runtime.Agent == nil {
 		return nil, "queue_send: runtime is not fully wired"
 	}
+	if runtime.IsPausedOrPausing() {
+		return nil, "session is paused — run /unpause to resume"
+	}
 	runtime.turnMu.Lock()
 	busy := runtime.activeTurnID != ""
 	runtime.turnMu.Unlock()

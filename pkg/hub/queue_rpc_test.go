@@ -726,3 +726,51 @@ func TestHubLiveQueueNoticeAndPromptNotifications(t *testing.T) {
 		t.Fatalf("transcript_tail counts: prompt=%d notice=%d, want 1 and 1", promptCount, noticeCount)
 	}
 }
+
+// TestQueueSendRejectedWhileSessionPaused verifies that manual queue_send
+// respects the opportunistic session pause gate (CP3) just like handleSend,
+// and /queue_unpause while paused defers auto-advance until /unpause.
+func TestQueueSendRejectedWhileSessionPaused(t *testing.T) {
+	server := okMockServer(t)
+	defer server.Close()
+
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, directory))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	ctrl := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, ctrl, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory}))
+	rt := h.sup.runtimeFor(created.SessionID)
+
+	added := decodeQueueResult(t, mustRPC(t, ctrl, "q-add", wire.MethodQueueAdd, wire.QueueAddParams{Text: "paused task"}))
+	itemID := added.Items[0].ID
+
+	// Pause the session.
+	mustRPC(t, ctrl, "pause", wire.MethodPause, struct{}{})
+
+	// Manual queue_send must be rejected while session is paused.
+	sendResp := rpcRoundTrip(t, ctrl, "q-send", wire.MethodQueueSend, wire.QueueSendParams{ID: itemID})
+	if sendResp.Error == "" || !strings.Contains(sendResp.Error, "session is paused") {
+		t.Fatalf("queue_send while session paused error = %q, want session-paused rejection", sendResp.Error)
+	}
+	if got := stateOf(t, rt.Queue, itemID); got != wire.ItemStateTodo {
+		t.Fatalf("item state after rejected queue_send = %v, want todo", got)
+	}
+
+	// Queue unpause while session is paused must defer auto-advance until session /unpause.
+	mustRPC(t, ctrl, "q-unpause", wire.MethodQueueSetPaused, wire.QueueSetPausedParams{Paused: false})
+	time.Sleep(100 * time.Millisecond)
+	if got := stateOf(t, rt.Queue, itemID); got != wire.ItemStateTodo {
+		t.Fatalf("queue_unpause while session paused dispatched early: state = %v, want todo", got)
+	}
+
+	// Session /unpause replays the deferred idle boundary and claims the item.
+	mustRPC(t, ctrl, "unpause", wire.MethodUnpause, struct{}{})
+	waitFor(t, "deferred item claimed after session /unpause", func() bool {
+		return stateOf(t, rt.Queue, itemID) != wire.ItemStateTodo
+	})
+}

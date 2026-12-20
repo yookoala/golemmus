@@ -245,12 +245,16 @@ func (m *BasicStateModel) queueReorderTarget(itemID string, delta int) int {
 // openQueueOverlay opens the /queue overlay: state chips, reorder arrows,
 // inline add/edit, discard, pause toggle, and send controls.
 func (m *BasicStateModel) openQueueOverlay() (BasicStateModel, tea.Cmd) {
+	if m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "" {
+		return *m, nil
+	}
 	m.ModelSelectorVisible = false
 	m.Selection = nil
 	m.SettingsPaletteVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
 	m.SessionBrowserVisible = false
+	m.DirBrowserVisible = false
 	m.QueueOverlay = component.NewQueueOverlayModel()
 	m.QueueOverlay.SetItems(m.GlobalState.QueueItems, m.GlobalState.QueuePaused)
 	m.QueueOverlay.SetSize(m.ViewWidth, m.ViewHeight)
@@ -275,6 +279,13 @@ func (m *BasicStateModel) closeQueueOverlay() (BasicStateModel, tea.Cmd) {
 func (m *BasicStateModel) refreshQueue() tea.Cmd {
 	client := m.queueClient()
 	if client == nil {
+		return nil
+	}
+	if m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "" {
+		return nil
+	}
+	if idProvider, ok := m.Agent.(interface{ SessionID() string }); ok &&
+		strings.TrimSpace(m.SessionID) == "" && strings.TrimSpace(idProvider.SessionID()) == "" {
 		return nil
 	}
 	return func() tea.Msg {
