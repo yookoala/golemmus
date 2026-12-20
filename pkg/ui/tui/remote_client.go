@@ -367,22 +367,28 @@ func (c *RemoteAgentClient) Send(request *agent.Request) error {
 
 // Subscribe returns a channel fed with hub event frames (journal replay plus
 // live events, from sequence 0 on first attach or from InitialAttach's cursor
-// on startup resume) and a cancel that detaches the local consumer.
+// on startup resume) and a cancel that detaches the local consumer. When the
+// client has neither an attached session nor an InitialAttach yet (e.g. remote
+// SSH startup before directory selection), Subscribe registers the local
+// subscriber and skips events_subscribe until WatchSession runs.
 func (c *RemoteAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	subscriber := make(chan *agent.Event, 4096)
 	c.eventMu.Lock()
 	c.eventSubs[subscriber] = struct{}{}
 	c.eventMu.Unlock()
-	c.attachOnce.Do(func() {
-		params := wire.EventsSubscribeParams{FromSeq: 0}
-		if attached, ok := c.InitialAttach(); ok {
-			params.FromSeq = attached.Attach.AttachSeq
-			params.SessionID = attached.Attach.SessionID
-			c.lastSeq.Store(attached.Attach.AttachSeq)
-		}
-		var attach wire.EventsSubscribeResult
-		c.attachErr = c.call(wire.MethodEventsSubscribe, params, &attach)
-	})
+	attached, hasInitial := c.InitialAttach()
+	if hasInitial || c.SessionID() != "" {
+		c.attachOnce.Do(func() {
+			params := wire.EventsSubscribeParams{FromSeq: 0}
+			if hasInitial {
+				params.FromSeq = attached.Attach.AttachSeq
+				params.SessionID = attached.Attach.SessionID
+				c.lastSeq.Store(attached.Attach.AttachSeq)
+			}
+			var attach wire.EventsSubscribeResult
+			c.attachErr = c.call(wire.MethodEventsSubscribe, params, &attach)
+		})
+	}
 	var once sync.Once
 	cancel := func() {
 		once.Do(func() {

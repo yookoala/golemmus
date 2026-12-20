@@ -590,6 +590,12 @@ func RunWithConversation(initialMessage, initialTitle string, agentClient AgentC
 	m.setInitialSessionTitle(initialTitle)
 	m.OutputBox.Title = m.SessionTitle
 	m.Agent = agentClient
+	if dirProvider, ok := agentClient.(interface{ SessionDirectory() string }); ok {
+		m.SessionDirectory = dirProvider.SessionDirectory()
+	}
+	if idProvider, ok := agentClient.(interface{ SessionID() string }); ok {
+		m.SessionID = idProvider.SessionID()
+	}
 	m.InitialMessage = initialMessage
 	return runBasicStateModel(m)
 }

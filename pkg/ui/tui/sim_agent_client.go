@@ -256,6 +256,8 @@ type SimAgentClient struct {
 	simDirs            map[string][]string
 	simKnownDirs       map[string]bool
 	simActiveExecutor  agent.ExecutorState
+	simSessionDir      string
+	simSessionID       string
 
 	events              chan *agent.Event
 	subscriptionContext context.Context
@@ -313,12 +315,21 @@ func NewSimAgentClient(config SimAgentConfig) *SimAgentClient {
 	}
 	config.Words = words
 	random := rand.New(rand.NewSource(config.Seed))
+	simDir := string(os.PathSeparator)
+	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
+		if resolved, evalErr := filepath.EvalSymlinks(cwd); evalErr == nil && resolved != "" {
+			cwd = resolved
+		}
+		simDir = cwd
+	}
 	return &SimAgentClient{
 		config:                      config,
 		random:                      random,
 		simDirs:                     map[string][]string{"~/": {"~/workspace"}},
 		simKnownDirs:                map[string]bool{"~/": true, "~/workspace": true},
 		simActiveExecutor:           agent.ExecutorState{ID: "local", Label: "local"},
+		simSessionDir:               simDir,
+		simSessionID:                "sim-session-1",
 		traditionalChineseParagraph: random.Intn(2) == 1,
 	}
 }
@@ -463,10 +474,36 @@ func (c *SimAgentClient) Unpause() (agent.PauseStatus, error) {
 
 func (c *SimAgentClient) HasActiveSubagents() bool { return false }
 
-func (c *SimAgentClient) SessionDirectory() string { return "" }
+func (c *SimAgentClient) SessionDirectory() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.simSessionDir
+}
 
-func (c *SimAgentClient) CreateSession(string) (wire.SessionsAttachResult, error) {
-	return wire.SessionsAttachResult{}, errors.New("session creation is unavailable in simulation mode")
+func (c *SimAgentClient) SessionID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.simSessionID
+}
+
+func (c *SimAgentClient) CreateSession(directory string) (wire.SessionsAttachResult, error) {
+	dir := strings.TrimSpace(directory)
+	if dir == "" {
+		dir = c.SessionDirectory()
+	}
+	c.mu.Lock()
+	c.simSessionDir = dir
+	c.simSessionID = "sim-session-" + uuid.NewString()[:8]
+	id := c.simSessionID
+	c.mu.Unlock()
+	return wire.SessionsAttachResult{
+		SessionID: id,
+		Role:      "controller",
+		Session: &wire.SessionSummary{
+			ID:        id,
+			Directory: dir,
+		},
+	}, nil
 }
 
 func (c *SimAgentClient) AttachSession(string) (wire.SessionsAttachResult, error) {

@@ -82,6 +82,7 @@ func TestRemoteClientDemultiplex(t *testing.T) {
 	fake, client := newFakeHub(t)
 	defer client.Close()
 	defer fake.close()
+	client.setSessionID("sess-demux")
 
 	// Two concurrent calls; the hub answers them out of order. The pending
 	// ID map must route each response to its own waiter.
@@ -277,6 +278,9 @@ func TestRemoteClientEventGapResubscribesOnce(t *testing.T) {
 // returns the subscribed event channel.
 func attachClient(t *testing.T, fake *fakeHub, client *RemoteAgentClient) (<-chan *agent.Event, func()) {
 	t.Helper()
+	if client.SessionID() == "" {
+		client.setSessionID("sess-attached")
+	}
 	type subscription struct {
 		events <-chan *agent.Event
 		cancel func()
@@ -689,4 +693,69 @@ func TestRemoteClientSubscribeUsesInitialAttach(t *testing.T) {
 	if second.Seq != 16 || second.Content != "live" {
 		t.Fatalf("second event = %+v, want Seq=16 live (Seq=15 should be filtered)", second)
 	}
+}
+
+func TestRemoteClientSubscribeGuardWithoutAndWithSession(t *testing.T) {
+	t.Run("skips_events_subscribe_when_no_session_attached_then_watch_delivers", func(t *testing.T) {
+		fake, client := newFakeHub(t)
+		defer client.Close()
+		defer fake.close()
+
+		events, cancel := client.Subscribe()
+		defer cancel()
+
+		assertNoRequestWithin(t, fake, 150*time.Millisecond, "events_subscribe without session")
+
+		// After directory selection, WatchSession sends events_subscribe and
+		// notifications flow into the previously registered subscriber channel.
+		watchDone := make(chan error, 1)
+		go func() {
+			watchDone <- client.WatchSession(wire.SessionsAttachResult{
+				SessionID: "sess-picked",
+				AttachSeq: 0,
+			})
+		}()
+		req := fake.awaitRequest(t)
+		if req.Method != wire.MethodEventsSubscribe {
+			t.Fatalf("watch method = %q, want %q", req.Method, wire.MethodEventsSubscribe)
+		}
+		fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 0})})
+		if err := <-watchDone; err != nil {
+			t.Fatalf("WatchSession: %v", err)
+		}
+
+		fake.notify(wire.NotifyEvent, wire.EventFrame{
+			Seq:        0,
+			Kind:       agent.EventKindModelState,
+			ModelState: &agent.ModelState{ModelID: "gpt-4o", ProviderName: "openai"},
+		})
+		ev := readEvent(t, events)
+		if ev.Kind != agent.EventKindModelState || ev.ModelState == nil || ev.ModelState.ModelID != "gpt-4o" {
+			t.Fatalf("unexpected event after WatchSession: %+v", ev)
+		}
+	})
+
+	t.Run("sends_events_subscribe_when_session_attached", func(t *testing.T) {
+		fake, client := newFakeHub(t)
+		defer client.Close()
+		defer fake.close()
+
+		client.setSessionID("sess-ready")
+		subscribed := make(chan func(), 1)
+		go func() {
+			_, cancel := client.Subscribe()
+			subscribed <- cancel
+		}()
+		req := fake.awaitRequest(t)
+		if req.Method != wire.MethodEventsSubscribe {
+			t.Fatalf("method = %q, want %q", req.Method, wire.MethodEventsSubscribe)
+		}
+		fake.respond(wire.Response{ID: req.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 0})})
+		select {
+		case cancel := <-subscribed:
+			cancel()
+		case <-time.After(3 * time.Second):
+			t.Fatal("Subscribe did not return after response")
+		}
+	})
 }

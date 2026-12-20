@@ -2,6 +2,8 @@ package tui
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -605,5 +607,121 @@ func TestDirBrowserForceQuitInRequiredAndNonRequiredModes(t *testing.T) {
 				t.Fatal("expected WasForceQuit() == true")
 			}
 		})
+	}
+}
+
+func TestChdirInSimulationModeWorksEndToEnd(t *testing.T) {
+	baseDir := t.TempDir()
+	if eval, err := filepath.EvalSymlinks(baseDir); err == nil && eval != "" {
+		baseDir = eval
+	}
+	subDir := filepath.Join(baseDir, "subproj")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subproj: %v", err)
+	}
+
+	client := NewSimAgentClient(SimAgentConfig{})
+	if client.SessionDirectory() == "" || client.SessionID() == "" {
+		t.Fatalf("SimAgentClient should initialize non-empty dir/id, got dir=%q id=%q", client.SessionDirectory(), client.SessionID())
+	}
+
+	m := NewBasicStateModel()
+	m.Agent = client
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// /chdir in sim mode must open non-required browser so Esc closes cleanly.
+	updated, openCmd := m.Update(component.InputSubmitMsg{Value: "/chdir"})
+	m = updated.(BasicStateModel)
+	if !m.DirBrowserVisible || m.DirBrowser.Required || m.Focus != FocusDirBrowser {
+		t.Fatalf("sim /chdir state: visible=%v required=%v focus=%v", m.DirBrowserVisible, m.DirBrowser.Required, m.Focus)
+	}
+	if openCmd != nil {
+		updated, _ = m.Update(openCmd())
+		m = updated.(BasicStateModel)
+	}
+	updated, closeCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(BasicStateModel)
+	if closeCmd == nil {
+		t.Fatal("Esc in sim /chdir must emit DirBrowserCloseMsg (must not soft-lock)")
+	}
+	updated, _ = m.Update(closeCmd())
+	m = updated.(BasicStateModel)
+	if m.DirBrowserVisible || m.Focus != FocusInputBox {
+		t.Fatalf("Esc did not close sim /chdir: visible=%v focus=%v", m.DirBrowserVisible, m.Focus)
+	}
+
+	// Selecting a directory via /chdir <path> succeeds and updates SimAgentClient.
+	updated, directCmd := m.Update(component.InputSubmitMsg{Value: "/chdir " + subDir})
+	m = updated.(BasicStateModel)
+	updated, switchCmd := m.Update(directCmd())
+	m = updated.(BasicStateModel)
+	if switchCmd == nil {
+		t.Fatal("sim /chdir <path> did not return switch command")
+	}
+	updated, _ = m.Update(switchCmd())
+	m = updated.(BasicStateModel)
+	if m.DirBrowserVisible || m.Focus != FocusInputBox {
+		t.Fatalf("sim /chdir <path> left browser open: visible=%v focus=%v warn=%q", m.DirBrowserVisible, m.Focus, m.DirBrowser.Warning)
+	}
+	if m.SessionDirectory != subDir || client.SessionDirectory() != subDir {
+		t.Fatalf("sim dir = %q / client=%q, want %q", m.SessionDirectory, client.SessionDirectory(), subDir)
+	}
+}
+
+func TestChdirRelativePathResolvesAgainstSessionDirectory(t *testing.T) {
+	client := newDirBrowserFlowTestClient()
+	client.sessionID = "sess-a"
+	client.sessionDir = "/work/org/repo-a"
+	client.hubDirsByPath["/work/org"] = wire.HubDirsResult{Path: "/work/org", Parent: "/work", Home: "/home/alice"}
+	client.hubDirsByPath["/work/org/repo-b"] = wire.HubDirsResult{Path: "/work/org/repo-b", Parent: "/work/org", Home: "/home/alice"}
+	client.hubDirsByPath["/work/org/repo-a/subdir"] = wire.HubDirsResult{Path: "/work/org/repo-a/subdir", Parent: "/work/org/repo-a", Home: "/home/alice"}
+	client.hubDirsByPath["/work/org/repo-a"] = wire.HubDirsResult{Path: "/work/org/repo-a", Parent: "/work/org", Home: "/home/alice"}
+	client.hubDirsErrs["/work/org/repo-a/missing"] = errors.New("no such file or directory")
+
+	m, err := newHubBasicStateModel("", client, nil)
+	if err != nil {
+		t.Fatalf("newHubBasicStateModel: %v", err)
+	}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	cases := []struct {
+		input     string
+		wantQuery string
+		wantDir   string
+	}{
+		{input: "/chdir subdir", wantQuery: "/work/org/repo-a/subdir", wantDir: "/work/org/repo-a/subdir"},
+		{input: "/chdir ..", wantQuery: "/work/org/repo-a", wantDir: "/work/org/repo-a"},
+		{input: "/chdir ../repo-b", wantQuery: "/work/org/repo-b", wantDir: "/work/org/repo-b"},
+		{input: "/chdir ..", wantQuery: "/work/org", wantDir: "/work/org"},
+	}
+
+	for _, tc := range cases {
+		before := len(client.hubDirsCalls)
+		updated, directCmd := m.Update(component.InputSubmitMsg{Value: tc.input})
+		m = updated.(BasicStateModel)
+		updated, switchCmd := m.Update(directCmd())
+		m = updated.(BasicStateModel)
+		updated, _ = m.Update(switchCmd())
+		m = updated.(BasicStateModel)
+		if len(client.hubDirsCalls) != before+1 || client.hubDirsCalls[before].Path != tc.wantQuery {
+			t.Fatalf("%q queried HubDirs path = %+v, want %q", tc.input, client.hubDirsCalls[before:], tc.wantQuery)
+		}
+		if m.SessionDirectory != tc.wantDir {
+			t.Fatalf("%q resulting SessionDirectory = %q, want %q", tc.input, m.SessionDirectory, tc.wantDir)
+		}
+	}
+
+	// Reset back to /work/org/repo-a and verify invalid relative path preserves user input in error.
+	m.SessionDirectory = "/work/org/repo-a"
+	updated, badCmd := m.Update(component.InputSubmitMsg{Value: "/chdir missing"})
+	m = updated.(BasicStateModel)
+	updated, fallbackCmd := m.Update(badCmd())
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(fallbackCmd())
+	m = updated.(BasicStateModel)
+	if !m.DirBrowserVisible || !strings.Contains(m.DirBrowser.Warning, "chdir missing:") {
+		t.Fatalf("invalid relative /chdir warning = %q (visible=%v), want 'chdir missing:'", m.DirBrowser.Warning, m.DirBrowserVisible)
 	}
 }

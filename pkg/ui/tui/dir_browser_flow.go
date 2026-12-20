@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -102,21 +103,49 @@ func (m *BasicStateModel) closeDirBrowser() (BasicStateModel, tea.Cmd) {
 	return *m, m.InputBox.Focus()
 }
 
+// resolveChdirQueryPath resolves relative `/chdir <path>` arguments against
+// sessionDir so the hub does not interpret them relative to the hub daemon's
+// process working directory.
+func resolveChdirQueryPath(targetPath, sessionDir string) string {
+	target := strings.TrimSpace(targetPath)
+	base := strings.TrimSpace(sessionDir)
+	if target == "" || base == "" {
+		return target
+	}
+	if strings.HasPrefix(target, "/") || target == "~" || strings.HasPrefix(target, "~/") {
+		return target
+	}
+	return path.Join(base, target)
+}
+
 // handleChdirCommand handles `/chdir` (interactive browser) and `/chdir <path>`
 // (direct hub_dirs validation and switch, falling back to browser on error).
 func (m *BasicStateModel) handleChdirCommand(targetPath string) (BasicStateModel, tea.Cmd) {
-	targetPath = strings.TrimSpace(targetPath)
-	if targetPath == "" {
-		startPath := strings.TrimSpace(m.SessionDirectory)
-		return m.openDirBrowser(startPath, startPath == "", "")
-	}
 	client, ok := m.hubClient()
 	if !ok {
 		m.OutputBox.AppendError(errors.New("directory browsing requires a hub connection"))
 		return *m, nil
 	}
+	if strings.TrimSpace(m.SessionDirectory) == "" {
+		if dir := strings.TrimSpace(client.SessionDirectory()); dir != "" {
+			m.SessionDirectory = dir
+		}
+	}
+	if strings.TrimSpace(m.SessionID) == "" {
+		if idProvider, hasID := m.Agent.(interface{ SessionID() string }); hasID {
+			if id := strings.TrimSpace(idProvider.SessionID()); id != "" {
+				m.SessionID = id
+			}
+		}
+	}
+	targetPath = strings.TrimSpace(targetPath)
+	if targetPath == "" {
+		startPath := strings.TrimSpace(m.SessionDirectory)
+		return m.openDirBrowser(startPath, startPath == "", "")
+	}
+	queryPath := resolveChdirQueryPath(targetPath, m.SessionDirectory)
 	return *m, func() tea.Msg {
-		res, err := client.HubDirs(wire.HubDirsParams{Path: targetPath})
+		res, err := client.HubDirs(wire.HubDirsParams{Path: queryPath})
 		return dirChdirDirectResultMsg{
 			RequestedPath: targetPath,
 			Result:        res,
