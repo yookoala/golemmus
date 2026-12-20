@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
@@ -232,7 +233,7 @@ func assertWindowContext(t *testing.T, window wire.Window, full transcript.Snaps
 	// carried with its full metadata.
 	for _, turn := range window.Turns {
 		for _, fullTurn := range full.Turns {
-			if fullTurn.ID == turn.ID && fullTurn != turn {
+			if fullTurn.ID == turn.ID && (fullTurn.State != turn.State || !equalTimePtr(fullTurn.FinishedAt, turn.FinishedAt)) {
 				t.Fatalf("window turn %q = %+v, want the canonical turn metadata %+v", turn.ID, turn, fullTurn)
 			}
 		}
@@ -252,6 +253,13 @@ func assertWindowContext(t *testing.T, window wire.Window, full transcript.Snaps
 	if _, err := transcript.Restore(wire.SnapshotFromWindow(window)); err != nil {
 		t.Fatalf("window+context fails transcript.Restore validation: %v", err)
 	}
+}
+
+func equalTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }
 
 func equalIDs(got, want []transcript.ItemID) bool {
