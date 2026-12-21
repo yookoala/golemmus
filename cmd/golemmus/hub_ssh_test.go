@@ -460,4 +460,54 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 	if len(runner.calls) < 4 || !strings.Contains(out.String(), "restarted cleanly") {
 		t.Fatalf("expected probe + hub upload + exec upload + re-probe + shutdown; calls=%d out=%q", len(runner.calls), out.String())
 	}
+
+	// 8. Same version+commit but differing SHA-256 prompts for update.
+	probeSHAMismatch := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"HUB_SHA256=" + strings.Repeat("1", 64),
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+		"EXEC_SHA256=" + strings.Repeat("2", 64),
+	}, "\n")
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeSHAMismatch}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader("c\n"), out, true, false); err != nil {
+		t.Fatalf("sha mismatch continue err = %v", err)
+	}
+	if !strings.Contains(out.String(), "checksum differs") || !strings.Contains(out.String(), "[U]pdate") {
+		t.Fatalf("expected SHA-256 mismatch prompt, got:\n%s", out.String())
+	}
+
+	// 9. Cross-OS remote without local source prints explicit notice and proceeds when versions match.
+	otherOS := "darwin"
+	if runtime.GOOS == "darwin" {
+		otherOS = "linux"
+	}
+	probeCrossOS := strings.Join([]string{
+		"OS=" + otherOS,
+		"ARCH=arm64",
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+	}, "\n")
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeCrossOS}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader(""), out, true, false); err != nil {
+		t.Fatalf("cross-OS up-to-date err = %v", err)
+	}
+	if !strings.Contains(out.String(), "verified by version/commit only") {
+		t.Fatalf("expected cross-OS notice in output, got:\n%s", out.String())
+	}
 }

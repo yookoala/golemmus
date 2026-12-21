@@ -73,8 +73,9 @@ var providerTypes = []string{"openai", "llama-server", "ollama", "lmstudio", "st
 
 // Messages returned by async setup commands.
 type probeDoneMsg struct {
-	probe *remote.RemoteProbe
-	err   error
+	probe    *remote.RemoteProbe
+	prepared *remote.PreparedBinaries
+	err      error
 }
 
 type installDoneMsg struct {
@@ -131,6 +132,7 @@ type Model struct {
 
 	// Step 2: Probe & Binary
 	probe            *remote.RemoteProbe
+	prepared         *remote.PreparedBinaries
 	compatStatus     remote.CompatStatus
 	compatReason     string
 	execCompatStatus remote.CompatStatus
@@ -250,8 +252,21 @@ func bytesTrimSpace(b []byte) []byte {
 // Run launches the interactive setup wizard in alt-screen mode.
 func Run(opts Options) error {
 	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen())
-	_, err := p.Run()
+	finalModel, err := p.Run()
+	if fm, ok := finalModel.(Model); ok && fm.prepared != nil {
+		_ = fm.prepared.Close()
+	}
 	return err
+}
+
+// Close releases any temporary prepared binaries held by the model.
+func (m *Model) Close() error {
+	if m.prepared != nil {
+		err := m.prepared.Close()
+		m.prepared = nil
+		return err
+	}
+	return nil
 }
 
 func (m Model) Init() tea.Cmd {
@@ -271,13 +286,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	case probeDoneMsg:
 		if msg.err != nil {
+			if msg.prepared != nil {
+				_ = msg.prepared.Close()
+			}
 			m.errMsg = msg.err.Error()
 			m.step = stepTarget
 			return m, nil
 		}
+		if m.prepared != nil {
+			_ = m.prepared.Close()
+		}
 		m.probe = msg.probe
-		m.compatStatus, m.compatReason = remote.CheckCompatibility(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit)
-		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibility(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit))
+		m.prepared = msg.prepared
+		var hubSHA, execSHA string
+		if m.prepared != nil {
+			hubSHA = m.prepared.HubSHA256
+			execSHA = m.prepared.ExecutorSHA256
+		}
+		m.compatStatus, m.compatReason = remote.CheckCompatibilityWithSHA256(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit, hubSHA)
+		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibilityWithSHA256(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit), execSHA)
 		m.errMsg = ""
 		m.step = stepBinaryReview
 		return m, nil
@@ -288,8 +315,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.probe = msg.probe
-		m.compatStatus, m.compatReason = remote.CheckCompatibility(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit)
-		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibility(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit))
+		var hubSHA, execSHA string
+		if m.prepared != nil {
+			hubSHA = m.prepared.HubSHA256
+			execSHA = m.prepared.ExecutorSHA256
+			_ = m.prepared.Close()
+			m.prepared = nil
+		}
+		m.compatStatus, m.compatReason = remote.CheckCompatibilityWithSHA256(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit, hubSHA)
+		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibilityWithSHA256(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit), execSHA)
 		m.shutdownWarning = msg.shutdownWarning
 		m.errMsg = ""
 		return m.enterConfigStep()
@@ -352,6 +386,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
+			_ = m.Close()
 			m.quitting = true
 			return m, tea.Quit
 		}
@@ -378,6 +413,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleProviderResultKey(msg)
 	case stepDone:
 		if msg.String() == "enter" || msg.String() == "q" || msg.String() == "esc" {
+			_ = m.Close()
 			m.quitting = true
 			return m, tea.Quit
 		}
@@ -392,6 +428,7 @@ func (m Model) handleTargetKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch msg.String() {
 	case "esc":
+		_ = m.Close()
 		m.quitting = true
 		return m, tea.Quit
 	case "tab", "down":
@@ -741,11 +778,29 @@ func (m Model) enterSaveVerifyStep() (tea.Model, tea.Cmd) {
 func (m Model) runProbeCmd() tea.Cmd {
 	runner := m.opts.Runner
 	target := m.target
+	installOpts := remote.InstallOptions{
+		LocalHubPath:           m.opts.LocalHubPath,
+		LocalExecutorPath:      m.opts.LocalExecutorPath,
+		LocalSourceDir:         m.opts.LocalSourceDir,
+		LocalVersion:           m.opts.LocalVersion,
+		LocalCommit:            m.opts.LocalCommit,
+		CrossCompileFn:         m.opts.CrossCompileFn,
+		CrossCompileExecutorFn: m.opts.CrossCompileExecutorFn,
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		probe, err := remote.ProbeRemote(ctx, runner, target)
-		return probeDoneMsg{probe: probe, err: err}
+		cancel()
+		if err != nil {
+			return probeDoneMsg{err: err}
+		}
+		prepCtx, cancelPrep := context.WithTimeout(context.Background(), 2*time.Minute)
+		prepared, prepErr := remote.PrepareRemoteCheck(prepCtx, probe, installOpts)
+		cancelPrep()
+		if prepErr != nil {
+			return probeDoneMsg{probe: probe, err: prepErr}
+		}
+		return probeDoneMsg{probe: probe, prepared: prepared}
 	}
 }
 
@@ -753,9 +808,16 @@ func (m Model) runInstallCmd() tea.Cmd {
 	runner := m.opts.Runner
 	target := m.target
 	probe := m.probe
+	var prepHub, prepExec string
+	if m.prepared != nil {
+		prepHub = m.prepared.HubPath
+		prepExec = m.prepared.ExecutorPath
+	}
 	opts := remote.InstallOptions{
 		LocalHubPath:           m.opts.LocalHubPath,
 		LocalExecutorPath:      m.opts.LocalExecutorPath,
+		PreparedHubPath:        prepHub,
+		PreparedExecutorPath:   prepExec,
 		LocalSourceDir:         m.opts.LocalSourceDir,
 		LocalVersion:           m.opts.LocalVersion,
 		LocalCommit:            m.opts.LocalCommit,
@@ -907,6 +969,9 @@ func (m Model) View() string {
 			b.WriteString(fmt.Sprintf("Install Dir:  %s\n", m.probe.BinDir))
 			b.WriteString(fmt.Sprintf("Hub:          %s — %s\n", m.compatStatus, m.compatReason))
 			b.WriteString(fmt.Sprintf("Executor:     %s — %s\n", m.execCompatStatus, m.execCompatReason))
+			if m.prepared != nil && m.prepared.SHA256Notice != "" {
+				b.WriteString(mutedStyle.Render("Note: "+m.prepared.SHA256Notice) + "\n")
+			}
 		}
 		b.WriteString("\n")
 		if m.binariesUpToDate() {

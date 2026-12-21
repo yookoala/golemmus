@@ -247,4 +247,60 @@ func TestHubUpdateCommandCheckUpdateForceAndAll(t *testing.T) {
 	if !strings.Contains(out.String(), "==> devbox") || !strings.Contains(out.String(), "==> gpu") {
 		t.Fatalf("expected both presets in --all output:\n%s", out.String())
 	}
+
+	// 5. Same version+commit but differing SHA-256 is flagged as outdated.
+	probeMismatchSHA := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"HUB_SHA256=" + strings.Repeat("a", 64),
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+		"EXEC_SHA256=" + strings.Repeat("b", 64),
+	}, "\n")
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeMismatchSHA}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	cmd = newHubCommand()
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"update", "devbox", "--check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("hub update --check sha mismatch: %v", err)
+	}
+	if !strings.Contains(out.String(), "outdated") || !strings.Contains(out.String(), "checksum differs") {
+		t.Fatalf("expected checksum mismatch to mark outdated:\n%s", out.String())
+	}
+
+	// 6. Cross-OS remote without local source prints explicit SHA-256 notice.
+	otherOS := "darwin"
+	if runtime.GOOS == "darwin" {
+		otherOS = "linux"
+	}
+	probeCrossOS := strings.Join([]string{
+		"OS=" + otherOS,
+		"ARCH=arm64",
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+	}, "\n")
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeCrossOS}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	cmd = newHubCommand()
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"update", "devbox", "--check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("hub update --check cross-OS: %v", err)
+	}
+	if !strings.Contains(out.String(), "verified by version/commit only") {
+		t.Fatalf("expected cross-OS SHA-256 notice in output:\n%s", out.String())
+	}
 }

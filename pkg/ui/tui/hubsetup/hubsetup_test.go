@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -514,5 +515,148 @@ func TestParseHostSpecIPv6AndPorts(t *testing.T) {
 		if !tc.wantErr && got != tc.want {
 			t.Errorf("parseHostSpec(%q) = %+v, want %+v", tc.raw, got, tc.want)
 		}
+	}
+}
+
+func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) {
+	dir := t.TempDir()
+	localCfgPath := filepath.Join(dir, "config.yaml")
+
+	// 1. Cross-OS with custom cross-compile hooks detects SHA-256 mismatch even when version+commit match,
+	// and reuses the prepared binaries on install without double-compiling.
+	otherOS := "darwin"
+	if runtime.GOOS == "darwin" {
+		otherOS = "linux"
+	}
+	hubCompiles, execCompiles := 0, 0
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=" + otherOS,
+			"ARCH=arm64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"HUB_SHA256=" + strings.Repeat("a", 64),
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
+			"EXEC_SHA256=" + strings.Repeat("b", 64),
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+		probeAfter: strings.Join([]string{
+			"OS=" + otherOS,
+			"ARCH=arm64",
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialPresetName: "devbox",
+		CrossCompileFn: func(_ context.Context, _, _, outPath string) error {
+			hubCompiles++
+			return os.WriteFile(outPath, []byte("CROSS-HUB"), 0o755)
+		},
+		CrossCompileExecutorFn: func(_ context.Context, _, _, outPath string) error {
+			execCompiles++
+			return os.WriteFile(outPath, []byte("CROSS-EXEC"), 0o755)
+		},
+	})
+	defer m.Close()
+
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepBinaryReview {
+		t.Fatalf("step = %v, want stepBinaryReview", m.Step())
+	}
+	if m.compatStatus != remote.CompatOutdated || m.execCompatStatus != remote.CompatOutdated {
+		t.Fatalf("expected SHA-256 mismatch to mark both outdated, got hub=%v exec=%v", m.compatStatus, m.execCompatStatus)
+	}
+	if !strings.Contains(m.View(), "checksum differs") {
+		t.Fatalf("expected checksum mismatch in binary review view:\n%s", m.View())
+	}
+
+	// Press Enter to install -> should reuse prepared binaries (still 1 compile each!).
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepConfigMissing {
+		t.Fatalf("step after install = %v (err=%q), want stepConfigMissing", m.Step(), m.errMsg)
+	}
+	if hubCompiles != 1 || execCompiles != 1 {
+		t.Fatalf("expected zero double-compile, got hub=%d exec=%d", hubCompiles, execCompiles)
+	}
+
+	// 2. Cross-OS without local source or custom hooks displays SHA256Notice on stepBinaryReview.
+	m2 := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialPresetName: "devbox",
+	})
+	defer m2.Close()
+	runner.probeCount = 0
+	m2, cmd = sendKey(m2, tea.KeyMsg{Type: tea.KeyEnter})
+	m2, _ = runCmd(m2, cmd)
+	if m2.Step() != stepBinaryReview {
+		t.Fatalf("step = %v, want stepBinaryReview", m2.Step())
+	}
+	if !strings.Contains(m2.View(), "verified by version/commit only") {
+		t.Fatalf("expected cross-OS no-source notice in stepBinaryReview:\n%s", m2.View())
+	}
+
+	// 3. Pressing Esc from stepBinaryReview -> stepTarget -> Esc quits and cleans up prepared temp files.
+	m3 := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   localCfgPath,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+		InitialPresetName: "devbox",
+		CrossCompileFn: func(_ context.Context, _, _, outPath string) error {
+			return os.WriteFile(outPath, []byte("CROSS-HUB-ESC"), 0o755)
+		},
+		CrossCompileExecutorFn: func(_ context.Context, _, _, outPath string) error {
+			return os.WriteFile(outPath, []byte("CROSS-EXEC-ESC"), 0o755)
+		},
+	})
+	runner.probeCount = 0
+	m3, cmd = sendKey(m3, tea.KeyMsg{Type: tea.KeyEnter})
+	m3, _ = runCmd(m3, cmd)
+	if m3.prepared == nil || m3.prepared.HubPath == "" || m3.prepared.ExecutorPath == "" {
+		t.Fatalf("expected prepared temp files to be populated, got %+v", m3.prepared)
+	}
+	hubTmp, execTmp := m3.prepared.HubPath, m3.prepared.ExecutorPath
+	m3, _ = sendKey(m3, tea.KeyMsg{Type: tea.KeyEsc})
+	if m3.Step() != stepTarget {
+		t.Fatalf("step after Esc from binary review = %v, want stepTarget", m3.Step())
+	}
+	m3, _ = sendKey(m3, tea.KeyMsg{Type: tea.KeyEsc})
+	if !m3.quitting {
+		t.Fatal("expected m3.quitting to be true after Esc on stepTarget")
+	}
+	if _, err := os.Stat(hubTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected temp hub file %s to be deleted on Esc quit", hubTmp)
+	}
+	if _, err := os.Stat(execTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected temp exec file %s to be deleted on Esc quit", execTmp)
 	}
 }

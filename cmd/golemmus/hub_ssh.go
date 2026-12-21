@@ -384,8 +384,33 @@ func checkAndPromptRemoteHubUpdate(
 
 	localVer, localCommit := currentVersionParts()
 	localFullVer := currentVersion()
-	hubStatus, hubReason := remote.CheckCompatibility(probe, localVer, localCommit)
-	execStatus, execReason := remote.CheckExecutorCompatibility(probe, localFullVer)
+	localHub, _ := hubBinaryPath()
+	localExec, _ := executorBinaryPath()
+	sourceDir := hubLocalSourceDir()
+
+	prepCtx, cancelPrep := context.WithTimeout(ctx, 2*time.Minute)
+	prepared, prepErr := remote.PrepareRemoteCheck(prepCtx, probe, remote.InstallOptions{
+		LocalHubPath:      localHub,
+		LocalExecutorPath: localExec,
+		LocalSourceDir:    sourceDir,
+		LocalVersion:      localVer,
+		LocalCommit:       localCommit,
+	})
+	cancelPrep()
+	if prepErr != nil {
+		if l != nil {
+			l.Debug("pre-connect SHA-256 prepare failed; falling back to version check", "host", target.Host, "error", prepErr)
+		}
+		prepared = &remote.PreparedBinaries{}
+	}
+	defer prepared.Close()
+
+	if prepared.SHA256Notice != "" {
+		fmt.Fprintf(out, "Note: %s\n", prepared.SHA256Notice)
+	}
+
+	hubStatus, hubReason := remote.CheckCompatibilityWithSHA256(probe, localVer, localCommit, prepared.HubSHA256)
+	execStatus, execReason := remote.CheckExecutorCompatibilityWithSHA256(probe, localFullVer, prepared.ExecutorSHA256)
 	if hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate {
 		return nil
 	}
@@ -412,16 +437,16 @@ func checkAndPromptRemoteHubUpdate(
 	choice := strings.ToLower(strings.TrimSpace(line))
 	switch choice {
 	case "", "u", "update":
-		localHub, _ := hubBinaryPath()
-		localExec, _ := executorBinaryPath()
 		installCtx, cancelInstall := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancelInstall()
 		after, installErr := remote.InstallOrUpdateRemoteBinaries(installCtx, runner, rt, probe, remote.InstallOptions{
-			LocalHubPath:      localHub,
-			LocalExecutorPath: localExec,
-			LocalSourceDir:    hubLocalSourceDir(),
-			LocalVersion:      localVer,
-			LocalCommit:       localCommit,
+			LocalHubPath:         localHub,
+			LocalExecutorPath:    localExec,
+			PreparedHubPath:      prepared.HubPath,
+			PreparedExecutorPath: prepared.ExecutorPath,
+			LocalSourceDir:       sourceDir,
+			LocalVersion:         localVer,
+			LocalCommit:          localCommit,
 			Progress: func(stage string) {
 				fmt.Fprintf(out, "  %s\n", stage)
 			},
