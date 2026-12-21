@@ -852,7 +852,7 @@ func TestHubNoPromotedRuntimeState(t *testing.T) {
 	}
 	for _, name := range []string{
 		"rt", "Agent", "Projector", "Journal", "Database", "Directory",
-		"coordinator", "coordinatorMu", "projMu", "recorderCancel",
+		"coordinator", "coordinatorMu", "projMu", "recorderCancel", "recorderDone",
 		"heartbeatDone", "restores", "controller", "cooldownTimer",
 		"activeTurnID", "agentExitOnce",
 	} {

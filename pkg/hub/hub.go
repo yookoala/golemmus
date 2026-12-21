@@ -67,6 +67,7 @@ type Runtime struct {
 	coordinator    *coordinator
 	coordinatorMu  sync.Mutex
 	recorderCancel func()
+	recorderDone   chan struct{}
 	heartbeatDone  chan struct{}
 	closeOnce      sync.Once
 	restoreMu      sync.Mutex

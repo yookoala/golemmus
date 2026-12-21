@@ -58,7 +58,8 @@ type coordinator struct {
 	titleTimeout   time.Duration
 	titleRequested bool
 
-	mu sync.Mutex
+	persistWG sync.WaitGroup
+	mu        sync.Mutex
 }
 
 // projectorRef re-resolves the runtime's canonical projector so restore swaps
@@ -250,8 +251,13 @@ func (s *coordinator) receiveHistory(mutation session.HistoryMutation) {
 	err := s.saveLocked()
 	sessionID := s.sessionID
 	rt := s.projector.runtime
+	persist := err == nil && !s.closed && !s.paused && rt != nil && sessionID != ""
+	if persist {
+		s.persistWG.Add(1)
+	}
 	s.mu.Unlock()
-	if err == nil && rt != nil && sessionID != "" {
+	if persist {
+		defer s.persistWG.Done()
 		rt.persistAllSubagentsForSession(sessionID)
 	}
 }
@@ -311,8 +317,13 @@ func (s *coordinator) Save() error {
 	err := s.saveLocked()
 	sessionID := s.sessionID
 	rt := s.projector.runtime
+	persist := err == nil && !s.closed && !s.paused && rt != nil && sessionID != ""
+	if persist {
+		s.persistWG.Add(1)
+	}
 	s.mu.Unlock()
-	if err == nil && rt != nil && sessionID != "" {
+	if persist {
+		defer s.persistWG.Done()
 		rt.persistAllSubagentsForSession(sessionID)
 	}
 	return err
@@ -479,6 +490,7 @@ func (s *coordinator) Close() error {
 	if cancelTranscript != nil {
 		cancelTranscript()
 	}
+	s.persistWG.Wait()
 	if !empty && !lostLease && s.projector.runtime != nil && s.sessionID != "" {
 		s.projector.runtime.persistAllSubagentsForSession(s.sessionID)
 	}
@@ -577,6 +589,9 @@ func (rt *Runtime) close() error {
 		}
 		if rt.recorderCancel != nil {
 			rt.recorderCancel()
+		}
+		if rt.recorderDone != nil {
+			<-rt.recorderDone
 		}
 	})
 	return failure

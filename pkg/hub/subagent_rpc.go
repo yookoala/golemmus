@@ -175,6 +175,9 @@ func (rt *Runtime) buildSubagentSessionRow(sessionID, subagentID string, meta *a
 }
 
 func (rt *Runtime) persistSubagent(subagentID string, ev *agent.SubagentEvent) {
+	if rt.isClosed() {
+		return
+	}
 	sessionID := rt.persistedSessionID()
 	if sessionID == "" || rt.Database == nil {
 		return
@@ -237,7 +240,7 @@ func (rt *Runtime) persistAllSubagents() {
 
 func (rt *Runtime) persistAllSubagentsForSession(sessionID string) {
 	sessionID = strings.TrimSpace(sessionID)
-	if rt == nil || rt.Database == nil || sessionID == "" {
+	if rt == nil || rt.isClosed() || rt.Database == nil || sessionID == "" {
 		return
 	}
 	for _, row := range rt.liveSubagentSessions(sessionID) {
