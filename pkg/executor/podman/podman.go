@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -378,10 +380,6 @@ func EnsureHostExecutorBinary(ctx context.Context, goArch, expectedVersion strin
 	cacheDir := filepath.Join(home, ".local", "share", "golemmus", "bin")
 	cachePath := filepath.Join(cacheDir, "golemmus-executor-linux-"+goArch)
 
-	if binaryMatchesVersion(ctx, cachePath, expectedVersion) {
-		return cachePath, nil
-	}
-
 	if runtime.GOOS == "linux" && goArch == runtime.GOARCH {
 		var candidates []string
 		if exe, err := os.Executable(); err == nil {
@@ -392,11 +390,23 @@ func EnsureHostExecutorBinary(ctx context.Context, goArch, expectedVersion strin
 		}
 		for _, candidate := range candidates {
 			if binaryMatchesVersion(ctx, candidate, expectedVersion) && isStaticBinary(candidate) {
+				if filepath.Clean(candidate) == filepath.Clean(cachePath) {
+					return cachePath, nil
+				}
+				candHash, candErr := fileSHA256(candidate)
+				cacheHash, cacheErr := fileSHA256(cachePath)
+				if candErr == nil && cacheErr == nil && candHash == cacheHash {
+					return cachePath, nil
+				}
 				if err := copyExecutableAtomically(candidate, cachePath); err == nil {
 					return cachePath, nil
 				}
 			}
 		}
+	}
+
+	if binaryMatchesVersion(ctx, cachePath, expectedVersion) {
+		return cachePath, nil
 	}
 
 	sourceDir := ssh.NewExecRunner().FindLocalSourceDir()
@@ -463,6 +473,19 @@ func isStaticBinary(binPath string) bool {
 		return false
 	}
 	return !bytes.Contains(data, []byte("/ld-linux"))
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func copyExecutableAtomically(src, dst string) error {

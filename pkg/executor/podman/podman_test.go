@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -577,6 +578,48 @@ func TestEnsureHostExecutorBinaryReusesMatchingCache(t *testing.T) {
 	}
 	if got != cacheBin {
 		t.Fatalf("EnsureHostExecutorBinary = %q, want %q", got, cacheBin)
+	}
+}
+
+func TestEnsureHostExecutorBinaryRefreshesCacheOnSHA256Mismatch(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux-only sibling binary cache refresh test")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	cacheDir := filepath.Join(home, ".local", "share", "golemmus", "bin")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheBin := filepath.Join(cacheDir, "golemmus-executor-linux-"+runtime.GOARCH)
+	oldScript := "#!/bin/sh\n# old build\nif [ \"$1\" = \"version\" ]; then echo \"v-same-123\"; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(cacheBin, []byte(oldScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a newer sibling golemmus-executor on PATH with the SAME version string but different bytes.
+	pathDir := t.TempDir()
+	siblingBin := filepath.Join(pathDir, "golemmus-executor")
+	newScript := "#!/bin/sh\n# new build with different sha256\nif [ \"$1\" = \"version\" ]; then echo \"v-same-123\"; exit 0; fi\nexit 1\n"
+	if err := os.WriteFile(siblingBin, []byte(newScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", pathDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got, err := podman.EnsureHostExecutorBinary(context.Background(), runtime.GOARCH, "v-same-123", nil)
+	if err != nil {
+		t.Fatalf("EnsureHostExecutorBinary: %v", err)
+	}
+	if got != cacheBin {
+		t.Fatalf("EnsureHostExecutorBinary = %q, want %q", got, cacheBin)
+	}
+	refreshed, err := os.ReadFile(cacheBin)
+	if err != nil {
+		t.Fatalf("read refreshed cache binary: %v", err)
+	}
+	if string(refreshed) != newScript {
+		t.Fatalf("cached executor binary was not refreshed when sibling SHA-256 differed:\ngot:\n%s\nwant:\n%s", string(refreshed), newScript)
 	}
 }
 
