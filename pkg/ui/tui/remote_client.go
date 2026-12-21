@@ -611,6 +611,22 @@ func (c *RemoteAgentClient) ModelInfo(_ context.Context, providerKey, modelID st
 	return result.Details, nil
 }
 
+func (c *RemoteAgentClient) SessionSkills(_ context.Context) (agent.SkillsSnapshot, error) {
+	var result wire.SessionSkillsResult
+	if err := c.call(wire.MethodSessionSkills, wire.SessionSkillsParams{}, &result); err != nil {
+		return agent.SkillsSnapshot{}, err
+	}
+	return result.Snapshot, nil
+}
+
+func (c *RemoteAgentClient) SessionTools(_ context.Context) (agent.ToolsSnapshot, error) {
+	var result wire.SessionToolsResult
+	if err := c.call(wire.MethodSessionTools, wire.SessionToolsParams{}, &result); err != nil {
+		return agent.ToolsSnapshot{}, err
+	}
+	return result.Snapshot, nil
+}
+
 // SessionState reports the latest session_state notification the hub sent for
 // one conversation session, if any.
 func (c *RemoteAgentClient) SessionState(sessionID string) (wire.SessionStateParams, bool) {

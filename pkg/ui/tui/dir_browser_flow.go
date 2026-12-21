@@ -116,6 +116,7 @@ func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errN
 	m.QueueOverlayVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
 	exitAltCmd := m.exitAltScreenOverlayCmd()
 
 	client, ok := m.hubClient()

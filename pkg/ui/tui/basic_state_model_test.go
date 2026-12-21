@@ -166,6 +166,8 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 		agent.CommandInfo{Name: "fast-forward", Description: "Fast-forward conversation history after a rewind"},
 		agent.CommandInfo{Name: "rename", Description: "Rename the current conversation session"},
 		agent.CommandInfo{Name: "context", Description: "Visualize current context window usage"},
+		agent.CommandInfo{Name: "skills", Description: "Inspect loaded skills for this session"},
+		agent.CommandInfo{Name: "tools", Description: "Inspect available tools for this session"},
 		agent.CommandInfo{Name: "pause", Description: "Opportunistically pause the session at the next safe checkpoint (safe for sleep)"},
 		agent.CommandInfo{Name: "unpause", Description: "Resume a paused session"},
 		agent.CommandInfo{Name: "chdir", Description: "Browse and change the working directory"},

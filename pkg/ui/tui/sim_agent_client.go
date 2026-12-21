@@ -18,6 +18,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -371,6 +372,37 @@ func (c *SimAgentClient) ContextUsage(_ context.Context) (agent.ContextUsageSnap
 		ToolCallCount:    31,
 		ToolSchemaCount:  20,
 		Estimated:        true,
+	}, nil
+}
+
+func (c *SimAgentClient) SessionSkills(_ context.Context) (agent.SkillsSnapshot, error) {
+	workDir, _ := os.Getwd()
+	candidates := tool.SkillDirsForWorkdir(workDir)
+	existing := make([]string, 0, len(candidates))
+	for _, dir := range candidates {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			existing = append(existing, dir)
+		}
+	}
+	skills, _ := tool.DiscoverSkills(existing...)
+	ag := agent.NewAgent(agent.WithSkills(skills))
+	return ag.LoadedSkills(workDir), nil
+}
+
+func (c *SimAgentClient) SessionTools(_ context.Context) (agent.ToolsSnapshot, error) {
+	return agent.ToolsSnapshot{
+		AgentProfile: "default",
+		Executor:     "local (sim)",
+		Tools: []agent.ToolInspectionEntry{
+			{Name: "bash", Description: "Execute shell commands in the active workspace."},
+			{Name: "edit_file", Description: "Apply targeted text replacements to an existing file."},
+			{Name: "glob_search", Description: "Find files matching a glob pattern."},
+			{Name: "grep", Description: "Search file contents with regular expressions."},
+			{Name: "list_skills", Description: "List available skills."},
+			{Name: "read", Description: "Read file contents from the workspace."},
+			{Name: "skill", Description: "Load instructions for a named skill."},
+			{Name: "write_file", Description: "Create or overwrite a file in the workspace."},
+		},
 	}, nil
 }
 

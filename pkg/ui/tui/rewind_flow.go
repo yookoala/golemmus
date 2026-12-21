@@ -107,6 +107,8 @@ func (m *BasicStateModel) handleRewindTimelineLoaded(msg rewindTimelineLoadedMsg
 		}
 		return *m, nil
 	}
+	m.InspectPanelVisible = false
+	m.ContextPanelVisible = false
 	picker.SetSize(m.ViewWidth, m.ViewHeight)
 	m.RewindPicker = picker
 	m.RewindPickerVisible = true

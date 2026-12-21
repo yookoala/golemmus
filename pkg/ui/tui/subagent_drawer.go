@@ -110,6 +110,7 @@ func (m *BasicStateModel) openBackgroundDrawer() {
 	m.SessionBrowserVisible = false
 	m.DirBrowserVisible = false
 	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
 	m.BackgroundDrawerOpen = true
 	m.BackgroundDrawerTab = m.defaultBackgroundDrawerTab()
 	m.BackgroundDrawerIndex = 0

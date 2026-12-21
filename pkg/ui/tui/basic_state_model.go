@@ -44,6 +44,7 @@ type BasicStateModel struct {
 	QueueOverlay              component.QueueOverlayModel
 	QueueOverlayVisible       bool
 	ContextPanel              component.ContextPanelCompModel
+	InspectPanel              component.InspectPanelModel
 	StatusText                string
 	APIStatusText             string
 	statusActive              bool
@@ -66,6 +67,7 @@ type BasicStateModel struct {
 	pendingDirWarning         string
 	RewindPickerVisible       bool
 	ContextPanelVisible       bool
+	InspectPanelVisible       bool
 	executorFlow              *executorFlowState
 	sessionSandbox            *wire.SandboxSessionStateInfo
 	CommandsLoaded            bool
@@ -99,6 +101,8 @@ type hubPauseResultMsg struct {
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
 const tuiRenameCommand = agent.CommandName("rename")
 const tuiContextCommand = agent.CommandName("context")
+const tuiSkillsCommand = agent.CommandName("skills")
+const tuiToolsCommand = agent.CommandName("tools")
 const tuiQueueCommand = agent.CommandName("queue")
 const tuiQueuePauseCommand = agent.CommandName("queue_pause")
 const tuiQueueUnpauseCommand = agent.CommandName("queue_unpause")
@@ -116,6 +120,7 @@ const (
 	FocusRewindPicker
 	FocusBackgroundDrawer
 	FocusContextPanel
+	FocusInspectPanel
 	FocusQueueOverlay
 )
 
@@ -405,6 +410,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	m.SessionBrowserVisible = false
 	m.DirBrowserVisible = false
 	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
 	m.QueueOverlayVisible = false
@@ -455,6 +461,7 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.DirBrowserVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
 	m.SettingsPaletteVisible = true
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
@@ -778,6 +785,26 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.resize(m.ViewWidth, m.ViewHeight)
 		m.restoreCtrlPPaletteDraft(false)
 		updated, cmd := m.openContextPanel()
+		return updated, cmd
+	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok &&
+		strings.TrimSpace(submit.Value) == "/"+string(tuiSkillsCommand) {
+		m.InputBox.SetValue("")
+		m.PromptDraft = ""
+		m.resetPromptHistoryNavigation()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
+		updated, cmd := m.openSkillsPanel()
+		return updated, cmd
+	}
+	if submit, ok := msg.(component.InputSubmitMsg); ok &&
+		strings.TrimSpace(submit.Value) == "/"+string(tuiToolsCommand) {
+		m.InputBox.SetValue("")
+		m.PromptDraft = ""
+		m.resetPromptHistoryNavigation()
+		m.resize(m.ViewWidth, m.ViewHeight)
+		m.restoreCtrlPPaletteDraft(false)
+		updated, cmd := m.openToolsPanel()
 		return updated, cmd
 	}
 	if submit, ok := msg.(component.InputSubmitMsg); ok &&
@@ -1304,6 +1331,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.SettingsPaletteVisible = false
 		m.SessionBrowserVisible = false
 		m.DirBrowserVisible = false
+		m.InspectPanelVisible = false
 		m.BackgroundDrawerOpen = false
 		m.ContextPanel = component.NewContextPanelModel(msg.usage)
 		m.ContextPanel.SpeedStats = m.RateTracker.Summary()
@@ -1322,6 +1350,20 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		nextModel, compactCmd := updated.Update(component.InputSubmitMsg{Value: "/" + string(agent.CommandCompact)})
 		return nextModel, tea.Batch(focusCmd, compactCmd)
+	case sessionSkillsLoadedMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		return m.showInspectPanel(component.NewSkillsPanelModel(msg.snapshot))
+	case sessionToolsLoadedMsg:
+		if msg.err != nil {
+			m.OutputBox.AppendError(msg.err)
+			return m, nil
+		}
+		return m.showInspectPanel(component.NewToolsPanelModel(msg.snapshot))
+	case component.InspectPanelCloseMsg:
+		return m.closeInspectPanel()
 	case tea.KeyMsg:
 		if handled, cmd := m.GlobalState.handleForceQuitPromptKey(msg); handled {
 			return m, cmd
@@ -1336,7 +1378,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.SessionBrowserVisible {
 				return m.closeSessionBrowser()
 			}
-			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible || m.ContextPanelVisible || m.DirBrowserVisible {
+			if m.ModelSelectorVisible || m.SettingsPaletteVisible || m.ExecutorsPopupVisible || m.RewindPickerVisible || m.ContextPanelVisible || m.DirBrowserVisible || m.InspectPanelVisible {
 				return m, nil
 			}
 			m.BackgroundDrawerOpen = false
@@ -1358,6 +1400,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			m.DirBrowser, cmd = m.DirBrowser.Update(msg)
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, cmd
+		}
+		if m.InspectPanelVisible {
+			var cmd tea.Cmd
+			m.InspectPanel, cmd = m.InspectPanel.Update(msg)
 			m.resize(m.ViewWidth, m.ViewHeight)
 			return m, cmd
 		}
@@ -1413,7 +1461,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m.handleBackgroundDrawerKey(msg)
 		}
-		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.DirBrowserVisible && !m.RewindPickerVisible && !m.ContextPanelVisible && m.hasAnyBackgroundEntries() {
+		if msg.String() == "ctrl+a" && !m.ModelSelectorVisible && !m.SettingsPaletteVisible && !m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.DirBrowserVisible && !m.RewindPickerVisible && !m.ContextPanelVisible && !m.InspectPanelVisible && m.hasAnyBackgroundEntries() {
 			m.openBackgroundDrawer()
 			return m, nil
 		}
@@ -1973,6 +2021,7 @@ func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd
 			!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
 			!m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.DirBrowserVisible &&
 			!m.RewindPickerVisible && !m.BackgroundDrawerOpen && !m.ContextPanelVisible &&
+			!m.InspectPanelVisible &&
 			m.InputBox.Value() != "" {
 			m.clearQuitConfirm()
 			m.resetPromptHistoryNavigation()
@@ -2219,11 +2268,12 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.SettingsPalette.Width = min(56, width)
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, max(1, maxPickerH))
 	m.ContextPanel.SetSize(max(1, width), max(1, maxPickerH))
+	m.InspectPanel.SetSize(max(1, width), max(1, maxPickerH))
 
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height)
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height) + m.inlineInspectPanelHeight(height)
 	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
@@ -2281,6 +2331,8 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiFastForwardCommand, Description: "Fast-forward conversation history after a rewind"},
 		agent.CommandInfo{Name: tuiRenameCommand, Description: "Rename the current conversation session"},
 		agent.CommandInfo{Name: tuiContextCommand, Description: "Visualize current context window usage"},
+		agent.CommandInfo{Name: tuiSkillsCommand, Description: "Inspect loaded skills for this session"},
+		agent.CommandInfo{Name: tuiToolsCommand, Description: "Inspect available tools for this session"},
 		agent.CommandInfo{Name: tuiPauseCommand, Description: "Opportunistically pause the session at the next safe checkpoint (safe for sleep)"},
 		agent.CommandInfo{Name: tuiUnpauseCommand, Description: "Resume a paused session"},
 		agent.CommandInfo{Name: tuiChdirCommand, Description: "Browse and change the working directory"},
@@ -2585,7 +2637,8 @@ func (m BasicStateModel) View() string {
 	sessionBrowserHeight := m.inlineSessionBrowserHeight(height)
 	dirBrowserHeight := m.inlineDirBrowserHeight(height)
 	contextPanelHeight := m.inlineContextPanelHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight)
+	inspectPanelHeight := m.inlineInspectPanelHeight(height)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight-inspectPanelHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -2623,6 +2676,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.ContextPanelVisible && contextPanelHeight > 0 {
 		parts = append(parts, m.ContextPanel.View())
+	}
+	if m.InspectPanelVisible && inspectPanelHeight > 0 {
+		parts = append(parts, m.InspectPanel.View())
 	}
 	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
 		parts = append(parts, m.backgroundDrawerView(width))

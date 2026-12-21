@@ -253,6 +253,7 @@ func (m *BasicStateModel) openQueueOverlay() (BasicStateModel, tea.Cmd) {
 	m.SettingsPaletteVisible = false
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
 	m.SessionBrowserVisible = false
 	m.DirBrowserVisible = false
 	m.QueueOverlay = component.NewQueueOverlayModel()
