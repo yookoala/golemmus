@@ -722,3 +722,46 @@ func TestRemoveProviderBytesHandlesNullAndFlowMappings(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigHubExecutorDefaultsAndOverrides(t *testing.T) {
+	// Zero value defaults
+	var zero Config
+	if zero.AllowLocalExecutor() {
+		t.Fatal("default AllowLocalExecutor() = true, want false")
+	}
+	if got := zero.DefaultLightSandboxImage(); got != DefaultLightSandboxImage {
+		t.Fatalf("default DefaultLightSandboxImage() = %q, want %q", got, DefaultLightSandboxImage)
+	}
+
+	// Minimal YAML preserves defaults
+	cfg, err := LoadBytes([]byte("providers: {}\n"))
+	if err != nil {
+		t.Fatalf("LoadBytes default: %v", err)
+	}
+	if cfg.AllowLocalExecutor() {
+		t.Fatal("loaded default AllowLocalExecutor() = true, want false")
+	}
+	if got := cfg.DefaultLightSandboxImage(); got != DefaultLightSandboxImage {
+		t.Fatalf("loaded default DefaultLightSandboxImage() = %q, want %q", got, DefaultLightSandboxImage)
+	}
+
+	// Explicit YAML overrides
+	overrideYAML := `
+providers: {}
+hub:
+  executor:
+    allow_local: true
+    light_sandbox:
+      default_image: "  ghcr.io/example/custom-dev:v1  "
+`
+	cfg, err = LoadBytes([]byte(overrideYAML))
+	if err != nil {
+		t.Fatalf("LoadBytes override: %v", err)
+	}
+	if !cfg.AllowLocalExecutor() {
+		t.Fatal("overridden AllowLocalExecutor() = false, want true")
+	}
+	if got := cfg.DefaultLightSandboxImage(); got != "ghcr.io/example/custom-dev:v1" {
+		t.Fatalf("overridden DefaultLightSandboxImage() = %q, want %q", got, "ghcr.io/example/custom-dev:v1")
+	}
+}

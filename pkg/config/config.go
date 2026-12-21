@@ -35,6 +35,9 @@ const (
 	// HubModeEphemeral runs a private hub per TUI process and terminates it
 	// immediately when the client exits.
 	HubModeEphemeral = "ephemeral"
+	// DefaultLightSandboxImage is the default container image used by the hub's
+	// built-in Light Sandbox devcontainer profile.
+	DefaultLightSandboxImage = "ghcr.io/golemmus/devcontainer:latest"
 )
 
 var remotePresetNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -72,12 +75,33 @@ type HubWebRTCConfig struct {
 	ICEServers []ICEServerConfig `yaml:"ice_servers,omitempty"`
 }
 
+type HubLightSandboxConfig struct {
+	DefaultImage string `yaml:"default_image,omitempty"`
+}
+
+type HubExecutorConfig struct {
+	AllowLocal   bool                  `yaml:"allow_local,omitempty"`
+	LightSandbox HubLightSandboxConfig `yaml:"light_sandbox,omitempty"`
+}
+
 type HubConfig struct {
-	Token   string                     `yaml:"token,omitempty"`
-	WorkDir string                     `yaml:"work_dir,omitempty"`
-	Mode    string                     `yaml:"mode,omitempty"`
-	Remotes map[string]HubRemoteConfig `yaml:"remotes,omitempty"`
-	WebRTC  HubWebRTCConfig            `yaml:"webrtc,omitempty"`
+	Token    string                     `yaml:"token,omitempty"`
+	WorkDir  string                     `yaml:"work_dir,omitempty"`
+	Mode     string                     `yaml:"mode,omitempty"`
+	Remotes  map[string]HubRemoteConfig `yaml:"remotes,omitempty"`
+	WebRTC   HubWebRTCConfig            `yaml:"webrtc,omitempty"`
+	Executor HubExecutorConfig          `yaml:"executor,omitempty"`
+}
+
+func (cfg Config) AllowLocalExecutor() bool {
+	return cfg.Hub.Executor.AllowLocal
+}
+
+func (cfg Config) DefaultLightSandboxImage() string {
+	if img := strings.TrimSpace(cfg.Hub.Executor.LightSandbox.DefaultImage); img != "" {
+		return img
+	}
+	return DefaultLightSandboxImage
 }
 
 func (cfg Config) HubMode() (string, error) {
