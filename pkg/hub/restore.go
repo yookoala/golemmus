@@ -52,12 +52,13 @@ func (h *Hub) handleRestoreCommit(c *conn, request wire.Request) (any, string) {
 	if err != nil {
 		return nil, err.Error()
 	}
+	attachSeq, _, _, _, _ := runtime.Journal.attachSnapshot()
 	return wire.PrepareRestoreResult{
 		AttachID:   params.AttachID,
 		Session:    sessionSummaryOf(handoff.Session()),
 		Window:     window,
 		TotalItems: totalItems,
-		AttachSeq:  runtime.Journal.lastSeq(),
+		AttachSeq:  attachSeq,
 	}, ""
 }
 

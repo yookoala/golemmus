@@ -838,3 +838,85 @@ func TestAttachedSessionFinishDoesNotMarkUnread(t *testing.T) {
 		t.Fatalf("DB row unread = %v (err=%v), want false", row.Unread, err)
 	}
 }
+
+func TestEventsSubscribeReturnsSnapshotOnRingBufferGap(t *testing.T) {
+	server := streamingMockServer(t, "gap test reply")
+	defer server.Close()
+	database := openTestDatabase(t)
+	dir := testSessionDirectory(t)
+	h, err := newSupervisedHub(supervisorConfigFor(server.URL, database, dir))
+	if err != nil {
+		t.Fatalf("supervised hub: %v", err)
+	}
+	defer h.Close()
+
+	controller := dialRawHub(t, h)
+	created := decodeAttachResult(t, mustRPC(t, controller, "create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: dir}))
+	sessionID := created.SessionID
+	rt := h.sup.runtimeFor(sessionID)
+	if rt == nil {
+		t.Fatalf("runtimeFor(%q) = nil", sessionID)
+	}
+
+	// Replace with a small ring buffer so we can trigger eviction deterministically.
+	rt.Journal = newJournal(8)
+	rt.Journal.append(wire.EventFrame{Seq: 1, Kind: agent.EventKindTurn, TurnID: "turn-1"})
+	rt.Journal.append(wire.EventFrame{
+		Seq:           2,
+		Kind:          agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{ID: "sb-1", State: agent.SandboxStateRunning},
+	})
+	rt.Journal.append(wire.EventFrame{Seq: 3, Kind: agent.EventKindTurn, TurnID: "turn-1", End: true})
+	for seq := uint64(4); seq <= 23; seq++ {
+		rt.Journal.append(wire.EventFrame{Seq: seq, Kind: agent.EventKindModelState})
+	}
+
+	// Subscribing from FromSeq=2 hits a ring-buffer eviction gap (OldestSeq=16).
+	// The response must carry the current snapshot: turn-1 already ended, sb-1 is still running.
+	resp := mustRPC(t, controller, "sub-gap-1", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{
+		FromSeq:   2,
+		SessionID: sessionID,
+	})
+	var sub1 wire.EventsSubscribeResult
+	if err := json.Unmarshal(resp.Result, &sub1); err != nil {
+		t.Fatalf("decode events_subscribe result 1: %v", err)
+	}
+	if sub1.OldestSeq != 16 || sub1.AttachSeq != 23 {
+		t.Fatalf("sub1 cursors = (oldest=%d, attach=%d), want (16, 23)", sub1.OldestSeq, sub1.AttachSeq)
+	}
+	if sub1.ActiveTurnID != "" {
+		t.Fatalf("sub1.ActiveTurnID = %q, want empty (turn-1 ended before eviction)", sub1.ActiveTurnID)
+	}
+	if !sub1.SandboxInitiating || sub1.SandboxInitID != "sb-1" {
+		t.Fatalf("sub1 sandbox = (%v, %q), want (true, sb-1)", sub1.SandboxInitiating, sub1.SandboxInitID)
+	}
+
+	// Now finish sb-1, start turn-2, and evict again.
+	rt.Journal.append(wire.EventFrame{
+		Seq:           24,
+		Kind:          agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{ID: "sb-1", State: agent.SandboxStateSucceeded},
+	})
+	rt.Journal.append(wire.EventFrame{Seq: 25, Kind: agent.EventKindTurn, TurnID: "turn-2"})
+	for seq := uint64(26); seq <= 35; seq++ {
+		rt.Journal.append(wire.EventFrame{Seq: seq, Kind: agent.EventKindModelState})
+	}
+
+	resp2 := mustRPC(t, controller, "sub-gap-2", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{
+		FromSeq:   2,
+		SessionID: sessionID,
+	})
+	var sub2 wire.EventsSubscribeResult
+	if err := json.Unmarshal(resp2.Result, &sub2); err != nil {
+		t.Fatalf("decode events_subscribe result 2: %v", err)
+	}
+	if sub2.OldestSeq != 28 || sub2.AttachSeq != 35 {
+		t.Fatalf("sub2 cursors = (oldest=%d, attach=%d), want (28, 35)", sub2.OldestSeq, sub2.AttachSeq)
+	}
+	if sub2.ActiveTurnID != "turn-2" {
+		t.Fatalf("sub2.ActiveTurnID = %q, want turn-2", sub2.ActiveTurnID)
+	}
+	if sub2.SandboxInitiating || sub2.SandboxInitID != "" {
+		t.Fatalf("sub2 sandbox = (%v, %q), want (false, \"\")", sub2.SandboxInitiating, sub2.SandboxInitID)
+	}
+}

@@ -333,10 +333,15 @@ type EventsSubscribeParams struct {
 
 // EventsSubscribeResult reports the journal position the subscription starts
 // from; OldestSeq is non-zero when from_seq predates the buffered ring (the
-// durable transcript snapshot covers the gap).
+// durable transcript snapshot covers the gap). ActiveTurnID, SandboxInitiating,
+// and SandboxInitID carry the journal's atomic snapshot so the client can
+// reconcile live state when an eviction gap (OldestSeq > FromSeq) occurs.
 type EventsSubscribeResult struct {
-	AttachSeq uint64 `json:"attach_seq"`
-	OldestSeq uint64 `json:"oldest_seq"`
+	AttachSeq         uint64 `json:"attach_seq"`
+	OldestSeq         uint64 `json:"oldest_seq"`
+	ActiveTurnID      string `json:"active_turn_id,omitempty"`
+	SandboxInitiating bool   `json:"sandbox_initiating,omitempty"`
+	SandboxInitID     string `json:"sandbox_init_id,omitempty"`
 }
 
 // EventGapParams is the payload of the event_gap notification: the hub dropped

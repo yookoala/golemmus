@@ -204,7 +204,7 @@ func (j *journal) subscribe(fromSeq uint64, emit func(wire.EventFrame)) (cancel 
 		snapshot.Seq = 0
 		stateSnapshots = append(stateSnapshots, snapshot)
 	}
-	if fromSeq > 0 && j.count > 0 && fromSeq < oldestBuffered {
+	if j.count > 0 && ((fromSeq > 0 && fromSeq < oldestBuffered) || (fromSeq == 0 && oldestBuffered > 1)) {
 		oldestSeq = oldestBuffered
 	}
 	j.nextSubID++

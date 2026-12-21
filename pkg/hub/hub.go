@@ -662,13 +662,20 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 	}
 	cancel, replayed, stateSnapshots, oldestSeq := runtime.Journal.subscribe(params.FromSeq, c.deliverEvent)
 	c.replaceSubscribeCancel(cancel)
+	lastSeq, _, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
 	attachSeq := params.FromSeq
 	if len(replayed) > 0 {
 		attachSeq = replayed[len(replayed)-1].Seq
-	} else if last := runtime.Journal.lastSeq(); last > attachSeq {
-		attachSeq = last
+	} else if lastSeq > attachSeq {
+		attachSeq = lastSeq
 	}
-	result, err := json.Marshal(wire.EventsSubscribeResult{AttachSeq: attachSeq, OldestSeq: oldestSeq})
+	result, err := json.Marshal(wire.EventsSubscribeResult{
+		AttachSeq:         attachSeq,
+		OldestSeq:         oldestSeq,
+		ActiveTurnID:      activeTurnID,
+		SandboxInitiating: sandboxInitiating,
+		SandboxInitID:     sandboxInitID,
+	})
 	if err != nil {
 		response.Error = fmt.Sprintf("encode result: %v", err)
 		c.respond(*response)
