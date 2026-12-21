@@ -20,6 +20,7 @@ const (
 	contextColorToolSchema = "#FBBF24"
 	contextColorUser       = "#38BDF8"
 	contextColorAssistant  = "#5EEAD4"
+	contextColorReasoning  = "#F472B6"
 	contextColorToolIO     = "#C084FC"
 	contextColorFree       = "#64748B"
 	contextColorCompact    = "#F59E0B"
@@ -136,9 +137,9 @@ func (m ContextPanelCompModel) View() string {
 	speedLine := m.renderSpeed(innerWidth, ascii)
 
 	// Determine whether we can afford top+bottom 1-line padding.
-	minPadBudget := 11
+	minPadBudget := 12
 	if speedLine != "" {
-		minPadBudget = 12
+		minPadBudget = 13
 	}
 	verticalPad := budget >= minPadBudget
 	contentBudget := budget
@@ -301,6 +302,7 @@ func (m ContextPanelCompModel) renderAdaptiveGrid(innerWidth, maxGridRows int, a
 		{label: "Tool schemas", short: "Tools", color: contextColorToolSchema, tokens: max(0, u.ToolSchemaTokens)},
 		{label: "User messages", short: "User", color: contextColorUser, tokens: max(0, u.UserTokens)},
 		{label: "Assistant", short: "Asst", color: contextColorAssistant, tokens: max(0, u.AssistantTokens)},
+		{label: "Reasoning", short: "Think", color: contextColorReasoning, tokens: max(0, u.ReasoningTokens)},
 		{label: "Tool I/O", short: "IO", color: contextColorToolIO, tokens: max(0, u.ToolIOTokens)},
 	}
 
@@ -576,6 +578,7 @@ func (m ContextPanelCompModel) breakdownEntries() []contextCategory {
 		{label: "Tool schemas", short: "Tools", color: contextColorToolSchema, tokens: max(0, u.ToolSchemaTokens), count: pluralizeCount(u.ToolSchemaCount, "tool", "tools")},
 		{label: "User messages", short: "User", color: contextColorUser, tokens: max(0, u.UserTokens), count: pluralizeCount(u.UserCount, "msg", "msgs")},
 		{label: "Assistant", short: "Asst", color: contextColorAssistant, tokens: max(0, u.AssistantTokens), count: pluralizeCount(u.AssistantCount, "msg", "msgs")},
+		{label: "Reasoning", short: "Think", color: contextColorReasoning, tokens: max(0, u.ReasoningTokens)},
 		{label: "Tool I/O", short: "IO", color: contextColorToolIO, tokens: max(0, u.ToolIOTokens), count: pluralizeCount(u.ToolCallCount, "call", "calls")},
 	}
 	if u.ContextSize > 0 {

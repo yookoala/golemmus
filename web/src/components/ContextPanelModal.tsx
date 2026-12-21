@@ -31,6 +31,7 @@ export function ContextPanelModal({
         { key: "tools", label: "Tool Schemas", tokens: usage.tool_schema_tokens, color: "ctx-schema" },
         { key: "user", label: "User", tokens: usage.user_tokens, color: "ctx-user" },
         { key: "assistant", label: "Assistant", tokens: usage.assistant_tokens, color: "ctx-asst" },
+        { key: "reasoning", label: "Reasoning", tokens: usage.reasoning_tokens || 0, color: "ctx-reasoning" },
         { key: "toolio", label: "Tool I/O", tokens: usage.tool_io_tokens, color: "ctx-toolio" },
       ]
     : [];

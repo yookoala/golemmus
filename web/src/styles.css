@@ -218,6 +218,7 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .ctx-schema { background: #a78bfa; }
 .ctx-user { background: #4ec98b; }
 .ctx-asst { background: #38bdf8; }
+.ctx-reasoning { background: #f472b6; }
 .ctx-toolio { background: #e5b567; }
 .ctx-free { background: var(--bg-panel); }
 .ctx-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.4rem 0.8rem; font-size: 12px; }

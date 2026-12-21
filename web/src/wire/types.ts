@@ -358,6 +358,7 @@ export interface ContextUsageSnapshot {
   tool_schema_tokens: number;
   user_tokens: number;
   assistant_tokens: number;
+  reasoning_tokens?: number;
   tool_io_tokens: number;
   message_count: number;
   user_count: number;

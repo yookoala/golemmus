@@ -226,7 +226,8 @@ describe("Core UI Components", () => {
           system_tokens: 2000,
           tool_schema_tokens: 3000,
           user_tokens: 5000,
-          assistant_tokens: 10000,
+          assistant_tokens: 8000,
+          reasoning_tokens: 2000,
           tool_io_tokens: 5000,
           message_count: 14,
           user_count: 5,
@@ -247,7 +248,9 @@ describe("Core UI Components", () => {
     expect(root.textContent).toContain("25.0k");
     expect(root.textContent).toContain("100.0k");
     expect(root.textContent).toContain("25.0%");
+    expect(root.textContent).toContain("Reasoning");
     expect(root.querySelectorAll(".ctx-cell")).toHaveLength(100);
+    expect(root.querySelectorAll(".ctx-cell.ctx-reasoning").length).toBeGreaterThan(0);
     const compactBtn = Array.from(root.querySelectorAll("button")).find(
       (b) => b.textContent === "Compact Conversation"
     );
