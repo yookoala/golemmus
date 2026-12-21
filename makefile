@@ -7,10 +7,10 @@ GO_TEST_FLAGS ?=
 all: bin/golemmus bin/golemmus-hub bin/golemmus-executor
 
 bin/golemmus: bin
-	go build -ldflags "-X main.versionTag=$(VERSION_TAG) -X main.commitHash=$(COMMIT_HASH)" -o $@ -v ./cmd/golemmus
+	CGO_ENABLED=0 go build -ldflags "-X main.versionTag=$(VERSION_TAG) -X main.commitHash=$(COMMIT_HASH)" -o $@ -v ./cmd/golemmus
 
 bin/golemmus-hub: bin
-	go build -ldflags "-X main.versionTag=$(VERSION_TAG) -X main.commitHash=$(COMMIT_HASH)" -o $@ -v ./cmd/golemmus-hub
+	CGO_ENABLED=0 go build -ldflags "-X main.versionTag=$(VERSION_TAG) -X main.commitHash=$(COMMIT_HASH)" -o $@ -v ./cmd/golemmus-hub
 
 bin/golemmus-executor: bin
 	CGO_ENABLED=0 go build -ldflags "-X main.versionTag=$(VERSION_TAG) -X main.commitHash=$(COMMIT_HASH)" -o $@ -v ./cmd/golemmus-executor
