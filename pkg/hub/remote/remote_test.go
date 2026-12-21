@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -594,5 +595,267 @@ func TestShutdownRemoteDaemonAndLdflags(t *testing.T) {
 	}
 	if strings.Contains(runner.calls[1].script, "--if-idle") || !strings.Contains(runner.calls[1].script, "shutdown --json") {
 		t.Fatalf("expected force shutdown without --if-idle: %s", runner.calls[1].script)
+	}
+}
+
+func TestProbeRemoteSHA256ScriptAndCompatibility(t *testing.T) {
+	// 1. Verify remoteProbeScript executes cleanly in POSIX sh and computes real SHA-256 digests.
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hubPath := filepath.Join(binDir, "golemmus-hub")
+	hubScript := "#!/bin/sh\necho '{\"version\":\"v0.12.5\",\"commit\":\"abc1234\",\"protocol\":1}'\n"
+	if err := os.WriteFile(hubPath, []byte(hubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	execPath := filepath.Join(binDir, "golemmus-executor")
+	execScript := "#!/bin/sh\necho 'v0.12.5 (abc1234)'\n"
+	if err := os.WriteFile(execPath, []byte(execScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Stub `go` so `remoteProbeScript` does not invoke the real Go toolchain
+	// against a temporary HOME (which can race with t.TempDir() cleanup via Go telemetry).
+	goStubPath := filepath.Join(binDir, "go")
+	if err := os.WriteFile(goStubPath, []byte("#!/bin/sh\necho 'go version go1.24.0 linux/amd64'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	wantHubSHA, err := FileSHA256(hubPath)
+	if err != nil {
+		t.Fatalf("FileSHA256(hub): %v", err)
+	}
+	wantExecSHA, err := FileSHA256(execPath)
+	if err != nil {
+		t.Fatalf("FileSHA256(exec): %v", err)
+	}
+
+	runner := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			cmd := exec.Command("sh", "-c", call.script)
+			cmd.Env = append(os.Environ(),
+				"HOME="+home,
+				"XDG_USER_BIN="+binDir,
+				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			)
+			out, runErr := cmd.Output()
+			return SSHResult{Stdout: string(out)}, runErr
+		},
+	}
+	probe, err := ProbeRemote(context.Background(), runner, Target{Host: "devbox"})
+	if err != nil {
+		t.Fatalf("ProbeRemote via local sh: %v", err)
+	}
+	if probe.InstalledSHA256 != wantHubSHA {
+		t.Fatalf("InstalledSHA256 = %q, want %q", probe.InstalledSHA256, wantHubSHA)
+	}
+	if probe.ExecutorSHA256 != wantExecSHA {
+		t.Fatalf("ExecutorSHA256 = %q, want %q", probe.ExecutorSHA256, wantExecSHA)
+	}
+
+	// 2. CheckCompatibilityWithSHA256 & CheckExecutorCompatibilityWithSHA256.
+	st, _ := CheckCompatibilityWithSHA256(probe, "v0.12.5", "abc1234", wantHubSHA)
+	if st != CompatUpToDate {
+		t.Fatalf("matching hub SHA-256 status = %q, want %q", st, CompatUpToDate)
+	}
+	st, reason := CheckCompatibilityWithSHA256(probe, "v0.12.5", "abc1234", strings.Repeat("0", 64))
+	if st != CompatOutdated || !strings.Contains(reason, "checksum differs") {
+		t.Fatalf("mismatched hub SHA-256 = (%q, %q), want outdated + checksum differs", st, reason)
+	}
+	st, _ = CheckExecutorCompatibilityWithSHA256(probe, "v0.12.5 (abc1234)", wantExecSHA)
+	if st != CompatUpToDate {
+		t.Fatalf("matching exec SHA-256 status = %q, want %q", st, CompatUpToDate)
+	}
+	st, reason = CheckExecutorCompatibilityWithSHA256(probe, "v0.12.5 (abc1234)", strings.Repeat("f", 64))
+	if st != CompatOutdated || !strings.Contains(reason, "checksum differs") {
+		t.Fatalf("mismatched exec SHA-256 = (%q, %q), want outdated + checksum differs", st, reason)
+	}
+}
+
+func TestPrepareRemoteCheckSameArchCrossCompileReuseAndNoSource(t *testing.T) {
+	dir := t.TempDir()
+	localHub := filepath.Join(dir, "golemmus-hub")
+	localExec := filepath.Join(dir, "golemmus-executor")
+	if err := os.WriteFile(localHub, []byte("LOCAL-HUB-BYTES"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localExec, []byte("LOCAL-STATIC-EXEC"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantHubSHA, _ := FileSHA256(localHub)
+	wantExecSHA, _ := FileSHA256(localExec)
+
+	// 1. Same OS/arch hashes local binaries directly.
+	sameProbe := &RemoteProbe{OS: "linux", GoArch: "amd64", BinDir: "/home/u/.local/bin"}
+	prep, err := PrepareRemoteCheck(context.Background(), sameProbe, InstallOptions{
+		LocalHubPath:      localHub,
+		LocalExecutorPath: localExec,
+		LocalGOOS:         "linux",
+		LocalGOARCH:       "amd64",
+	})
+	if err != nil {
+		t.Fatalf("PrepareRemoteCheck same-arch: %v", err)
+	}
+	defer prep.Close()
+	if prep.HubSHA256 != wantHubSHA || prep.ExecutorSHA256 != wantExecSHA || prep.SHA256Notice != "" {
+		t.Fatalf("same-arch prepared = %+v", prep)
+	}
+
+	// 2. Cross OS/arch with custom cross-compile hooks hashes and reuses temp files without double-compiling.
+	hubCompiles, execCompiles := 0, 0
+	crossProbe := &RemoteProbe{
+		OS:                "linux",
+		GoArch:            "arm64",
+		BinDir:            "/home/u/.local/bin",
+		BinaryExists:      true,
+		InstalledVersion:  "v0.12.5",
+		InstalledCommit:   "abc1234",
+		InstalledProtocol: 1,
+		InstalledSHA256:   strings.Repeat("1", 64),
+		ExecutorExists:    true,
+		ExecutorVersion:   "v0.12.5 (abc1234)",
+		ExecutorSHA256:    strings.Repeat("2", 64),
+	}
+	crossHubFn := func(_ context.Context, goos, goarch, outPath string) error {
+		hubCompiles++
+		if goos != "linux" || goarch != "arm64" {
+			t.Fatalf("unexpected target %s/%s", goos, goarch)
+		}
+		return os.WriteFile(outPath, []byte("CROSS-HUB-ARM64"), 0o755)
+	}
+	crossExecFn := func(_ context.Context, goos, goarch, outPath string) error {
+		execCompiles++
+		return os.WriteFile(outPath, []byte("CROSS-EXEC-ARM64"), 0o755)
+	}
+	prepCross, err := PrepareRemoteCheck(context.Background(), crossProbe, InstallOptions{
+		LocalGOOS:              "darwin",
+		LocalGOARCH:            "arm64",
+		CrossCompileFn:         crossHubFn,
+		CrossCompileExecutorFn: crossExecFn,
+	})
+	if err != nil {
+		t.Fatalf("PrepareRemoteCheck cross-compile: %v", err)
+	}
+	if hubCompiles != 1 || execCompiles != 1 {
+		t.Fatalf("expected 1 compile each during PrepareRemoteCheck, got hub=%d exec=%d", hubCompiles, execCompiles)
+	}
+
+	// Matching remote SHA-256 -> CompatUpToDate (skip upload).
+	matchingProbe := *crossProbe
+	matchingProbe.InstalledSHA256 = prepCross.HubSHA256
+	matchingProbe.ExecutorSHA256 = prepCross.ExecutorSHA256
+	if st, _ := CheckCompatibilityWithSHA256(&matchingProbe, "v0.12.5", "abc1234", prepCross.HubSHA256); st != CompatUpToDate {
+		t.Fatalf("cross-compiled matching hub status = %q, want %q", st, CompatUpToDate)
+	}
+
+	// Mismatched remote SHA-256 -> InstallOrUpdateRemoteBinaries reuses prepared files (still 1 compile each!).
+	runner := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "uname -s") {
+				return SSHResult{Stdout: "OS=linux\nARCH=aarch64\nBIN_DIR=/home/u/.local/bin\nBIN_EXISTS=1\nVER_JSON={\"version\":\"v0.12.5\",\"commit\":\"abc1234\",\"protocol\":1}\nEXEC_EXISTS=1\nEXEC_VER=v0.12.5 (abc1234)\n"}, nil
+			}
+			return SSHResult{}, nil
+		},
+	}
+	_, err = InstallOrUpdateRemoteBinaries(context.Background(), runner, Target{Host: "devbox"}, crossProbe, InstallOptions{
+		LocalGOOS:              "darwin",
+		LocalGOARCH:            "arm64",
+		PreparedHubPath:        prepCross.HubPath,
+		PreparedExecutorPath:   prepCross.ExecutorPath,
+		CrossCompileFn:         crossHubFn,
+		CrossCompileExecutorFn: crossExecFn,
+	})
+	if err != nil {
+		t.Fatalf("InstallOrUpdateRemoteBinaries reusing prepared: %v", err)
+	}
+	if hubCompiles != 1 || execCompiles != 1 {
+		t.Fatalf("expected prepared binaries to be reused without double-compiling, got hub=%d exec=%d", hubCompiles, execCompiles)
+	}
+	if string(runner.calls[0].stdin) != "CROSS-HUB-ARM64" || string(runner.calls[1].stdin) != "CROSS-EXEC-ARM64" {
+		t.Fatalf("unexpected uploaded payloads: hub=%q exec=%q", string(runner.calls[0].stdin), string(runner.calls[1].stdin))
+	}
+
+	hubTmpPath, execTmpPath := prepCross.HubPath, prepCross.ExecutorPath
+	if err := prepCross.Close(); err != nil {
+		t.Fatalf("prepCross.Close(): %v", err)
+	}
+	if _, err := os.Stat(hubTmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp hub file %s to be deleted on Close", hubTmpPath)
+	}
+	if _, err := os.Stat(execTmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp exec file %s to be deleted on Close", execTmpPath)
+	}
+
+	// 3. Cross OS/arch without local source or hooks returns clear notice.
+	prepNoSrc, err := PrepareRemoteCheck(context.Background(), crossProbe, InstallOptions{
+		LocalGOOS:   "darwin",
+		LocalGOARCH: "arm64",
+	})
+	if err != nil {
+		t.Fatalf("PrepareRemoteCheck no-source: %v", err)
+	}
+	defer prepNoSrc.Close()
+	if prepNoSrc.HubSHA256 != "" || prepNoSrc.ExecutorSHA256 != "" {
+		t.Fatalf("expected empty SHA256 without local source, got %+v", prepNoSrc)
+	}
+	if !strings.Contains(prepNoSrc.SHA256Notice, "cross-OS remote (linux/arm64)") || !strings.Contains(prepNoSrc.SHA256Notice, "version/commit only") {
+		t.Fatalf("unexpected SHA256Notice: %q", prepNoSrc.SHA256Notice)
+	}
+}
+
+func TestUploadRemoteBinaryAtomicVerifiesSHA256(t *testing.T) {
+	localDir := t.TempDir()
+	localBin := filepath.Join(localDir, "golemmus-hub")
+	payload := []byte("EXACT-BINARY-PAYLOAD-FOR-SHA256-TEST")
+	if err := os.WriteFile(localBin, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runLocalSh := func(corrupt bool) (string, error) {
+		remoteBinDir := t.TempDir()
+		runner := &fakeSSHRunner{
+			runFn: func(call fakeSSHCall) (SSHResult, error) {
+				if strings.Contains(call.script, "\n") {
+					t.Errorf("upload script must be single-line: %q", call.script)
+				}
+				data := call.stdin
+				if corrupt {
+					data = append([]byte("CORRUPTED-"), data...)
+				}
+				cmd := exec.Command("sh", "-c", call.script)
+				cmd.Stdin = bytes.NewReader(data)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				err := cmd.Run()
+				return SSHResult{Stdout: stdout.String(), Stderr: stderr.String()}, err
+			},
+		}
+		err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, remoteBinDir, "golemmus-hub", localBin)
+		return remoteBinDir, err
+	}
+
+	// 1. Clean transfer succeeds and installs atomically.
+	okDir, err := runLocalSh(false)
+	if err != nil {
+		t.Fatalf("valid upload failed: %v", err)
+	}
+	installed, err := os.ReadFile(filepath.Join(okDir, "golemmus-hub"))
+	if err != nil || !bytes.Equal(installed, payload) {
+		t.Fatalf("installed binary = %q, err=%v", string(installed), err)
+	}
+
+	// 2. Corrupted transfer fails with checksum mismatch, leaves no target file, and cleans up temp file.
+	badDir, err := runLocalSh(true)
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("corrupted upload err = %v, want checksum mismatch", err)
+	}
+	entries, err := os.ReadDir(badDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected failed upload to leave remote dir clean (no target or .tmp files), found %d entries", len(entries))
 	}
 }

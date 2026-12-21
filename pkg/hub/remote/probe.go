@@ -2,8 +2,12 @@ package remote
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 
@@ -21,6 +25,7 @@ type RemoteProbe struct {
 	InstalledVersion  string
 	InstalledCommit   string
 	InstalledProtocol int
+	InstalledSHA256   string
 	LegacyBinary      bool
 	GoVersion         string
 	ConfigPath        string
@@ -28,6 +33,7 @@ type RemoteProbe struct {
 	ExecutorPath      string
 	ExecutorExists    bool
 	ExecutorVersion   string
+	ExecutorSHA256    string
 }
 
 // CompatStatus classifies the remote golemmus-hub binary against the local client.
@@ -43,7 +49,7 @@ const (
 // remoteProbeScript is intentionally a single-line POSIX script (no literal
 // newlines) so it can be safely passed through any remote login shell,
 // including csh/tcsh, via `sh -lc '...'`.
-const remoteProbeScript = `OS=$(uname -s | tr '[:upper:]' '[:lower:]'); ARCH=$(uname -m); BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"; BIN_PATH="$BIN_DIR/golemmus-hub"; BIN_EXISTS=0; FOUND_BIN=""; if [ -x "$BIN_PATH" ]; then BIN_EXISTS=1; FOUND_BIN="$BIN_PATH"; elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then BIN_EXISTS=1; FOUND_BIN="$FOUND_PATH"; fi; VER_JSON=""; VER_PLAIN=""; if [ "$BIN_EXISTS" = "1" ]; then VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true); if [ -z "$VER_JSON" ]; then VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true); fi; fi; EXEC_PATH="$BIN_DIR/golemmus-executor"; EXEC_EXISTS=0; FOUND_EXEC=""; if [ -x "$EXEC_PATH" ]; then EXEC_EXISTS=1; FOUND_EXEC="$EXEC_PATH"; elif FOUND_EP=$(command -v golemmus-executor 2>/dev/null); then EXEC_EXISTS=1; FOUND_EXEC="$FOUND_EP"; else CASE_ARCH="$ARCH"; case "$ARCH" in x86_64) CASE_ARCH=amd64;; aarch64) CASE_ARCH=arm64;; esac; CACHE_EXEC="${XDG_DATA_HOME:-$HOME/.local/share}/golemmus/bin/golemmus-executor-linux-$CASE_ARCH"; if [ -x "$CACHE_EXEC" ]; then EXEC_EXISTS=1; FOUND_EXEC="$CACHE_EXEC"; fi; fi; EXEC_VER=""; if [ "$EXEC_EXISTS" = "1" ]; then EXEC_VER=$("$FOUND_EXEC" version 2>/dev/null || true); fi; GO_VER=$(go version 2>/dev/null || true); CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"; CFG_EXISTS=0; if [ -f "$CFG_PATH" ]; then CFG_EXISTS=1; fi; printf 'OS=%s\nARCH=%s\nBIN_DIR=%s\nBIN_PATH=%s\nBIN_EXISTS=%s\nVER_JSON=%s\nVER_PLAIN=%s\nEXEC_PATH=%s\nEXEC_EXISTS=%s\nEXEC_VER=%s\nGO_VER=%s\nCFG_PATH=%s\nCFG_EXISTS=%s\n' "$OS" "$ARCH" "$BIN_DIR" "${FOUND_BIN:-$BIN_PATH}" "$BIN_EXISTS" "$VER_JSON" "$VER_PLAIN" "${FOUND_EXEC:-$EXEC_PATH}" "$EXEC_EXISTS" "$EXEC_VER" "$GO_VER" "$CFG_PATH" "$CFG_EXISTS"`
+const remoteProbeScript = `sha256_of() { if [ -r "$1" ]; then if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" 2>/dev/null | { read -r h _ && printf '%s' "$h"; }; elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" 2>/dev/null | { read -r h _ && printf '%s' "$h"; }; fi; fi; }; OS=$(uname -s | tr '[:upper:]' '[:lower:]'); ARCH=$(uname -m); BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"; BIN_PATH="$BIN_DIR/golemmus-hub"; BIN_EXISTS=0; FOUND_BIN=""; if [ -x "$BIN_PATH" ]; then BIN_EXISTS=1; FOUND_BIN="$BIN_PATH"; elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then BIN_EXISTS=1; FOUND_BIN="$FOUND_PATH"; fi; VER_JSON=""; VER_PLAIN=""; HUB_SHA256=""; if [ "$BIN_EXISTS" = "1" ]; then VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true); if [ -z "$VER_JSON" ]; then VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true); fi; HUB_SHA256=$(sha256_of "$FOUND_BIN"); fi; EXEC_PATH="$BIN_DIR/golemmus-executor"; EXEC_EXISTS=0; FOUND_EXEC=""; if [ -x "$EXEC_PATH" ]; then EXEC_EXISTS=1; FOUND_EXEC="$EXEC_PATH"; elif FOUND_EP=$(command -v golemmus-executor 2>/dev/null); then EXEC_EXISTS=1; FOUND_EXEC="$FOUND_EP"; else CASE_ARCH="$ARCH"; case "$ARCH" in x86_64) CASE_ARCH=amd64;; aarch64) CASE_ARCH=arm64;; esac; CACHE_EXEC="${XDG_DATA_HOME:-$HOME/.local/share}/golemmus/bin/golemmus-executor-linux-$CASE_ARCH"; if [ -x "$CACHE_EXEC" ]; then EXEC_EXISTS=1; FOUND_EXEC="$CACHE_EXEC"; fi; fi; EXEC_VER=""; EXEC_SHA256=""; if [ "$EXEC_EXISTS" = "1" ]; then EXEC_VER=$("$FOUND_EXEC" version 2>/dev/null || true); EXEC_SHA256=$(sha256_of "$FOUND_EXEC"); fi; GO_VER=$(go version 2>/dev/null || true); CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"; CFG_EXISTS=0; if [ -f "$CFG_PATH" ]; then CFG_EXISTS=1; fi; printf 'OS=%s\nARCH=%s\nBIN_DIR=%s\nBIN_PATH=%s\nBIN_EXISTS=%s\nVER_JSON=%s\nVER_PLAIN=%s\nHUB_SHA256=%s\nEXEC_PATH=%s\nEXEC_EXISTS=%s\nEXEC_VER=%s\nEXEC_SHA256=%s\nGO_VER=%s\nCFG_PATH=%s\nCFG_EXISTS=%s\n' "$OS" "$ARCH" "$BIN_DIR" "${FOUND_BIN:-$BIN_PATH}" "$BIN_EXISTS" "$VER_JSON" "$VER_PLAIN" "$HUB_SHA256" "${FOUND_EXEC:-$EXEC_PATH}" "$EXEC_EXISTS" "$EXEC_VER" "$EXEC_SHA256" "$GO_VER" "$CFG_PATH" "$CFG_EXISTS"`
 
 // MapGoArch translates `uname -m` values to Go GOARCH names.
 func MapGoArch(unameArch string) string {
@@ -105,6 +111,10 @@ func ProbeRemote(ctx context.Context, runner SSHRunner, target Target) (*RemoteP
 			probe.ExecutorExists = strings.TrimSpace(v) == "1"
 		case "EXEC_VER":
 			probe.ExecutorVersion = strings.TrimSpace(v)
+		case "HUB_SHA256":
+			probe.InstalledSHA256 = strings.ToLower(strings.TrimSpace(v))
+		case "EXEC_SHA256":
+			probe.ExecutorSHA256 = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
 	if probe.BinaryExists {
@@ -189,6 +199,58 @@ func CheckExecutorCompatibility(probe *RemoteProbe, localVersion string) (Compat
 		return CompatOutdated, fmt.Sprintf("installed %s differs from local %s", remoteVer, wantVer)
 	}
 	return CompatUpToDate, fmt.Sprintf("installed %s is compatible", remoteVer)
+}
+
+// FileSHA256 computes the lowercase hex-encoded SHA-256 digest of the file at path.
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func shortSHA256(sum string) string {
+	if len(sum) > 12 {
+		return sum[:12]
+	}
+	return sum
+}
+
+// CheckCompatibilityWithSHA256 classifies the remote golemmus-hub binary using
+// CheckCompatibility and additionally marks CompatUpToDate as CompatOutdated
+// when both expectedSHA256 and probe.InstalledSHA256 are non-empty and differ.
+func CheckCompatibilityWithSHA256(probe *RemoteProbe, localVersion, localCommit, expectedSHA256 string) (CompatStatus, string) {
+	status, reason := CheckCompatibility(probe, localVersion, localCommit)
+	if status == CompatUpToDate && probe != nil {
+		want := strings.ToLower(strings.TrimSpace(expectedSHA256))
+		got := strings.ToLower(strings.TrimSpace(probe.InstalledSHA256))
+		if want != "" && got != "" && want != got {
+			return CompatOutdated, fmt.Sprintf("installed binary checksum differs from local (remote %s != local %s)", shortSHA256(got), shortSHA256(want))
+		}
+	}
+	return status, reason
+}
+
+// CheckExecutorCompatibilityWithSHA256 classifies the remote golemmus-executor
+// binary using CheckExecutorCompatibility and additionally marks CompatUpToDate
+// as CompatOutdated when both expectedSHA256 and probe.ExecutorSHA256 are
+// non-empty and differ.
+func CheckExecutorCompatibilityWithSHA256(probe *RemoteProbe, localVersion, expectedSHA256 string) (CompatStatus, string) {
+	status, reason := CheckExecutorCompatibility(probe, localVersion)
+	if status == CompatUpToDate && probe != nil {
+		want := strings.ToLower(strings.TrimSpace(expectedSHA256))
+		got := strings.ToLower(strings.TrimSpace(probe.ExecutorSHA256))
+		if want != "" && got != "" && want != got {
+			return CompatOutdated, fmt.Sprintf("installed binary checksum differs from local (remote %s != local %s)", shortSHA256(got), shortSHA256(want))
+		}
+	}
+	return status, reason
 }
 
 func extractVersionCommit(raw string) string {

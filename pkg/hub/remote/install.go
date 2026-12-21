@@ -45,6 +45,8 @@ type ConfigCheckReport struct {
 type InstallOptions struct {
 	LocalHubPath           string
 	LocalExecutorPath      string
+	PreparedHubPath        string
+	PreparedExecutorPath   string
 	LocalSourceDir         string
 	LocalVersion           string
 	LocalCommit            string
@@ -53,6 +55,170 @@ type InstallOptions struct {
 	CrossCompileFn         func(ctx context.Context, goos, goarch, outPath string) error
 	CrossCompileExecutorFn func(ctx context.Context, goos, goarch, outPath string) error
 	Progress               func(stage string)
+}
+
+// PreparedBinaries holds expected SHA-256 digests and any temporary binaries
+// cross-compiled during pre-check so that a subsequent install/update can
+// upload those exact files without compiling twice.
+type PreparedBinaries struct {
+	HubPath        string
+	HubSHA256      string
+	ExecutorPath   string
+	ExecutorSHA256 string
+	SHA256Notice   string
+	tempFiles      []string
+}
+
+// Close deletes any temporary files created during PrepareRemoteCheck.
+func (p *PreparedBinaries) Close() error {
+	if p == nil {
+		return nil
+	}
+	var errs []error
+	for _, f := range p.tempFiles {
+		if f != "" {
+			if err := os.Remove(f); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	p.tempFiles = nil
+	return errors.Join(errs...)
+}
+
+// PrepareRemoteCheck resolves expected SHA-256 digests for golemmus-hub and
+// golemmus-executor against probe:
+//   - Same OS/arch: hashes LocalHubPath and (if static) LocalExecutorPath directly.
+//   - Cross OS/arch with local source (or custom cross-compile hooks):
+//     cross-compiles with -trimpath, CGO_ENABLED=0, and matching -ldflags into
+//     temporary files, hashes them, and retains those paths so
+//     InstallOrUpdateRemoteBinaries can upload them without double-compiling.
+//   - Cross OS/arch without local source: skips SHA-256 comparison, falls back
+//     to version+commit matching, and populates SHA256Notice.
+//
+// Callers must invoke Close() on the returned PreparedBinaries when done.
+func PrepareRemoteCheck(ctx context.Context, probe *RemoteProbe, opts InstallOptions) (*PreparedBinaries, error) {
+	prepared := &PreparedBinaries{}
+	if probe == nil {
+		return prepared, nil
+	}
+	localGOOS := opts.LocalGOOS
+	if localGOOS == "" {
+		localGOOS = runtime.GOOS
+	}
+	localGOARCH := opts.LocalGOARCH
+	if localGOARCH == "" {
+		localGOARCH = runtime.GOARCH
+	}
+
+	samePlatform := localGOOS == probe.OS && localGOARCH == probe.GoArch
+	if samePlatform {
+		if opts.LocalHubPath != "" {
+			if info, err := os.Stat(opts.LocalHubPath); err == nil && !info.IsDir() {
+				if sum, err := FileSHA256(opts.LocalHubPath); err == nil {
+					prepared.HubPath = opts.LocalHubPath
+					prepared.HubSHA256 = sum
+				}
+			}
+		}
+		if opts.LocalExecutorPath != "" {
+			if info, err := os.Stat(opts.LocalExecutorPath); err == nil && !info.IsDir() && isStaticBinaryFile(opts.LocalExecutorPath) {
+				if sum, err := FileSHA256(opts.LocalExecutorPath); err == nil {
+					prepared.ExecutorPath = opts.LocalExecutorPath
+					prepared.ExecutorSHA256 = sum
+				}
+			}
+		}
+		return prepared, nil
+	}
+
+	canCrossHub := probe.OS != "" && probe.GoArch != "" && (opts.CrossCompileFn != nil || opts.LocalSourceDir != "")
+	canCrossExec := probe.OS != "" && probe.GoArch != "" && (opts.CrossCompileExecutorFn != nil || opts.LocalSourceDir != "")
+	if !canCrossHub && !canCrossExec {
+		platform := strings.Trim(probe.OS+"/"+probe.GoArch, "/")
+		if platform == "" {
+			platform = "unknown"
+		}
+		prepared.SHA256Notice = fmt.Sprintf("cross-OS remote (%s) without local source: verified by version/commit only (SHA-256 binary check unavailable)", platform)
+		return prepared, nil
+	}
+
+	buildAndHash := func(binName, pkgPath string, customFn func(ctx context.Context, goos, goarch, outPath string) error) (string, string, error) {
+		opts.emit(fmt.Sprintf("Cross-compiling %s for %s/%s...", binName, probe.OS, probe.GoArch))
+		tmpFile, err := os.CreateTemp("", binName+"-prep-*")
+		if err != nil {
+			return "", "", fmt.Errorf("create temp build file: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+
+		buildFn := customFn
+		if buildFn == nil {
+			buildFn = defaultCrossCompileFn(opts.LocalSourceDir, binName, pkgPath, opts.LocalVersion, opts.LocalCommit)
+		}
+		if err := buildFn(ctx, probe.OS, probe.GoArch, tmpPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", "", err
+		}
+		sum, err := FileSHA256(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			return "", "", fmt.Errorf("hash cross-compiled %s: %w", binName, err)
+		}
+		prepared.tempFiles = append(prepared.tempFiles, tmpPath)
+		return tmpPath, sum, nil
+	}
+
+	if canCrossHub {
+		p, sum, err := buildAndHash("golemmus-hub", "./cmd/golemmus-hub", opts.CrossCompileFn)
+		if err != nil {
+			if probe.GoVersion == "" {
+				_ = prepared.Close()
+				return nil, err
+			}
+			prepared.SHA256Notice = fmt.Sprintf("cross-compile for %s/%s failed (%v): verified by version/commit only", probe.OS, probe.GoArch, err)
+		} else {
+			prepared.HubPath = p
+			prepared.HubSHA256 = sum
+		}
+	}
+
+	if canCrossExec {
+		p, sum, err := buildAndHash("golemmus-executor", "./cmd/golemmus-executor", opts.CrossCompileExecutorFn)
+		if err != nil {
+			if probe.GoVersion == "" {
+				_ = prepared.Close()
+				return nil, err
+			}
+			if prepared.SHA256Notice == "" {
+				prepared.SHA256Notice = fmt.Sprintf("cross-compile for %s/%s failed (%v): verified by version/commit only", probe.OS, probe.GoArch, err)
+			}
+		} else {
+			prepared.ExecutorPath = p
+			prepared.ExecutorSHA256 = sum
+		}
+	}
+
+	return prepared, nil
+}
+
+func defaultCrossCompileFn(sourceDir, binName, pkgPath, localVersion, localCommit string) func(ctx context.Context, goos, goarch, outPath string) error {
+	ldflags := buildVersionLdflags(localVersion, localCommit)
+	return func(ctx context.Context, goos, goarch, outPath string) error {
+		args := []string{"build", "-trimpath"}
+		if ldflags != "" {
+			args = append(args, "-ldflags", ldflags)
+		}
+		args = append(args, "-o", outPath, pkgPath)
+		cmd := exec.CommandContext(ctx, "go", args...)
+		cmd.Dir = sourceDir
+		cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("cross-compile %s failed: %w (%s)", binName, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
 }
 
 // RemoteDaemonShutdownReport mirrors the JSON report returned by
@@ -79,7 +245,7 @@ func (o InstallOptions) emit(stage string) {
 //
 // It then re-probes the remote host to verify `version --json`.
 func InstallOrUpdateHubBinary(ctx context.Context, runner SSHRunner, target Target, probe *RemoteProbe, opts InstallOptions) (*RemoteProbe, error) {
-	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-hub", "./cmd/golemmus-hub", opts.LocalHubPath, opts.CrossCompileFn, false); err != nil {
+	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-hub", "./cmd/golemmus-hub", opts.PreparedHubPath, opts.LocalHubPath, opts.CrossCompileFn, false); err != nil {
 		return nil, err
 	}
 	opts.emit("Verifying installed golemmus-hub...")
@@ -90,10 +256,10 @@ func InstallOrUpdateHubBinary(ctx context.Context, runner SSHRunner, target Targ
 // static golemmus-executor into probe.BinDir, then re-probes the remote host
 // to verify both installed versions.
 func InstallOrUpdateRemoteBinaries(ctx context.Context, runner SSHRunner, target Target, probe *RemoteProbe, opts InstallOptions) (*RemoteProbe, error) {
-	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-hub", "./cmd/golemmus-hub", opts.LocalHubPath, opts.CrossCompileFn, false); err != nil {
+	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-hub", "./cmd/golemmus-hub", opts.PreparedHubPath, opts.LocalHubPath, opts.CrossCompileFn, false); err != nil {
 		return nil, err
 	}
-	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-executor", "./cmd/golemmus-executor", opts.LocalExecutorPath, opts.CrossCompileExecutorFn, true); err != nil {
+	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-executor", "./cmd/golemmus-executor", opts.PreparedExecutorPath, opts.LocalExecutorPath, opts.CrossCompileExecutorFn, true); err != nil {
 		return nil, err
 	}
 	opts.emit("Verifying installed golemmus-hub and golemmus-executor...")
@@ -108,6 +274,7 @@ func installOneRemoteBinary(
 	opts InstallOptions,
 	binName string,
 	pkgPath string,
+	preparedPath string,
 	localBinPath string,
 	crossCompileFn func(ctx context.Context, goos, goarch, outPath string) error,
 	requireStatic bool,
@@ -129,8 +296,21 @@ func installOneRemoteBinary(
 
 	installed := false
 
+	// 0. Prepared binary fast path (e.g. already cross-compiled during PrepareRemoteCheck).
+	if preparedPath != "" {
+		if info, err := os.Stat(preparedPath); err == nil && !info.IsDir() {
+			if !requireStatic || isStaticBinaryFile(preparedPath) {
+				opts.emit(fmt.Sprintf("Uploading %s (%s/%s) to %s...", binName, probe.OS, probe.GoArch, probe.BinDir))
+				if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, preparedPath); err != nil {
+					return err
+				}
+				installed = true
+			}
+		}
+	}
+
 	// 1. Same-arch direct upload fast path.
-	if localGOOS == probe.OS && localGOARCH == probe.GoArch && localBinPath != "" {
+	if !installed && localGOOS == probe.OS && localGOARCH == probe.GoArch && localBinPath != "" {
 		if info, err := os.Stat(localBinPath); err == nil && !info.IsDir() {
 			if !requireStatic || isStaticBinaryFile(localBinPath) {
 				opts.emit(fmt.Sprintf("Uploading local %s (%s/%s) to %s...", binName, probe.OS, probe.GoArch, probe.BinDir))
@@ -155,22 +335,7 @@ func installOneRemoteBinary(
 
 		buildFn := crossCompileFn
 		if buildFn == nil {
-			ldflags := buildVersionLdflags(opts.LocalVersion, opts.LocalCommit)
-			buildFn = func(ctx context.Context, goos, goarch, outPath string) error {
-				args := []string{"build"}
-				if ldflags != "" {
-					args = append(args, "-ldflags", ldflags)
-				}
-				args = append(args, "-o", outPath, pkgPath)
-				cmd := exec.CommandContext(ctx, "go", args...)
-				cmd.Dir = opts.LocalSourceDir
-				cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					return fmt.Errorf("cross-compile %s failed: %w (%s)", binName, err, strings.TrimSpace(string(out)))
-				}
-				return nil
-			}
+			buildFn = defaultCrossCompileFn(opts.LocalSourceDir, binName, pkgPath, opts.LocalVersion, opts.LocalCommit)
 		}
 		if err := buildFn(ctx, probe.OS, probe.GoArch, tmpPath); err == nil {
 			opts.emit(fmt.Sprintf("Uploading cross-compiled %s to %s...", binName, probe.BinDir))
@@ -264,6 +429,10 @@ func isStaticBinaryFile(binPath string) bool {
 }
 
 func uploadRemoteBinaryAtomic(ctx context.Context, runner SSHRunner, target Target, binDir, binName, localPath string) error {
+	expectedSHA256, err := FileSHA256(localPath)
+	if err != nil {
+		return fmt.Errorf("checksum local binary %s: %w", localPath, err)
+	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("open local binary %s: %w", localPath, err)
@@ -272,10 +441,14 @@ func uploadRemoteBinaryAtomic(ctx context.Context, runner SSHRunner, target Targ
 
 	dest := path.Join(binDir, binName)
 	// $$ must expand in remote sh so concurrent uploads use distinct temp files.
+	// Verify the remote temp file SHA-256 (when sha256sum or shasum is available)
+	// before chmod + atomic mv -f; remove "$TMP" and fail on mismatch.
 	script := fmt.Sprintf(
-		"set -e; mkdir -p -- %s; TMP=%s\".tmp.$$\"; cat > \"$TMP\"; chmod 0755 \"$TMP\"; mv -f \"$TMP\" %s",
+		`set -e; mkdir -p -- %s; TMP=%s".tmp.$$"; cat > "$TMP"; WANT=%s; GOT=""; if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$TMP" 2>/dev/null | { read -r h _ && printf '%%s' "$h"; }); elif command -v shasum >/dev/null 2>&1; then GOT=$(shasum -a 256 "$TMP" 2>/dev/null | { read -r h _ && printf '%%s' "$h"; }); fi; if [ -n "$GOT" ] && [ "$GOT" != "$WANT" ]; then rm -f "$TMP"; printf 'checksum mismatch for %%s: remote %%s != expected %%s\n' %s "$GOT" "$WANT" >&2; exit 1; fi; chmod 0755 "$TMP"; mv -f "$TMP" %s`,
 		ShellSingleQuote(binDir),
 		ShellSingleQuote(dest),
+		ShellSingleQuote(expectedSHA256),
+		ShellSingleQuote(binName),
 		ShellSingleQuote(dest),
 	)
 	res, err := runner.RunSSH(ctx, target, script, f)
