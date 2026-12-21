@@ -178,6 +178,28 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 	if len(runner.wroteConfig) == 0 || !runner.pinged {
 		t.Fatalf("expected remote config written and bridge pinged; wrote=%d pinged=%v", len(runner.wroteConfig), runner.pinged)
 	}
+	wroteYAML := string(runner.wroteConfig)
+	wantYAML := strings.Join([]string{
+		"default_provider: default",
+		"providers:",
+		"  default:",
+		"    name: default",
+		"    type: openai",
+		"    base_url: https://api.openai.com/v1",
+		"    api_key: ${OPENAI_API_KEY}",
+		"    model: gpt-4o",
+		"",
+	}, "\n")
+	if wroteYAML != wantYAML {
+		t.Fatalf("remote config YAML mismatch:\ngot:\n%s\nwant:\n%s", wroteYAML, wantYAML)
+	}
+	remoteCfg, err := config.ParseBytes(runner.wroteConfig)
+	if err != nil {
+		t.Fatalf("ParseBytes(wroteConfig): %v\n%s", err, wroteYAML)
+	}
+	if remoteCfg.DefaultProvider != "default" || remoteCfg.Providers["default"].BaseURL != "https://api.openai.com/v1" || remoteCfg.Providers["default"].Model != "gpt-4o" {
+		t.Fatalf("parsed remote config = %+v\n%s", remoteCfg, wroteYAML)
+	}
 	cfg, err := config.Load(localCfgPath)
 	if err != nil {
 		t.Fatalf("load saved local config: %v", err)

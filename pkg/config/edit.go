@@ -101,9 +101,13 @@ func UpsertProviderBytes(data []byte, key string, p provider.ProviderConfig) ([]
 	if providerNode == nil {
 		providerNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 		appendMapping(providers, scalarNode(key), providerNode)
+	} else if providerNode.Kind == yaml.ScalarNode && providerNode.Tag == "!!null" {
+		providerNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapping(providers, key, providerNode)
 	} else if providerNode.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("providers.%s must be a mapping", key)
 	}
+	providerNode.Style &^= yaml.FlowStyle
 	setString(providerNode, "name", p.Name)
 	setString(providerNode, "type", p.Type)
 	setString(providerNode, "base_url", p.BaseURL)
@@ -205,9 +209,13 @@ func UpsertHubRemoteBytes(data []byte, name string, remote HubRemoteConfig) ([]b
 	if entry == nil {
 		entry = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 		appendMapping(remotesNode, scalarNode(name), entry)
+	} else if entry.Kind == yaml.ScalarNode && entry.Tag == "!!null" {
+		entry = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapping(remotesNode, name, entry)
 	} else if entry.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("hub.remotes.%s must be a mapping", name)
 	}
+	entry.Style &^= yaml.FlowStyle
 	setString(entry, "host", strings.TrimSpace(remote.Host))
 	removeMapping(entry, "dir")
 	if user := strings.TrimSpace(remote.User); user != "" {
@@ -336,6 +344,7 @@ func AddSessionRuleBytes(data []byte, rule SessionRuleInput) ([]byte, error) {
 	} else if rules.Kind != yaml.SequenceNode {
 		return nil, fmt.Errorf("session.rules must be a sequence")
 	}
+	rules.Style &^= yaml.FlowStyle
 	ruleNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	match := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 	for _, entry := range rule.Match {
@@ -415,6 +424,7 @@ func parseMappingDocument(data []byte) (*yaml.Node, *yaml.Node, error) {
 	if root.Kind != yaml.MappingNode {
 		return nil, nil, fmt.Errorf("root of config is not a mapping node")
 	}
+	root.Style &^= yaml.FlowStyle
 	return doc, root, nil
 }
 
@@ -458,9 +468,15 @@ func ensureMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		appendMapping(parent, scalarNode(key), value)
 		return value, nil
 	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		replacement := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapping(parent, key, replacement)
+		return replacement, nil
+	}
 	if value.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("%s must be a mapping", key)
 	}
+	value.Style &^= yaml.FlowStyle
 	return value, nil
 }
 

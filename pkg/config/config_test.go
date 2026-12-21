@@ -529,3 +529,115 @@ func TestSessionMaxToolGenerationsConfig(t *testing.T) {
 		t.Fatal("LoadBytes accepted negative session.max_tool_generations")
 	}
 }
+
+func TestUpsertProviderEmitsBlockYAMLFromFlowAndNullMappings(t *testing.T) {
+	p := provider.ProviderConfig{
+		Name:    "openai",
+		Type:    "openai",
+		BaseURL: "https://api.openai.com/v1",
+		APIKey:  "sk-test",
+		Model:   "gpt-4o",
+	}
+
+	t.Run("empty flow-style providers map", func(t *testing.T) {
+		updated, err := UpsertProviderBytes([]byte("default_provider: \"\"\nproviders: {}\n"), "openai", p)
+		if err != nil {
+			t.Fatalf("UpsertProviderBytes: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "providers:\n  openai:\n") {
+			t.Fatalf("expected block-style providers mapping, got:\n%s", got)
+		}
+		if strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected no flow-style braces in output, got:\n%s", got)
+		}
+		parsed, err := ParseBytes(updated)
+		if err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+		if parsed.DefaultProvider != "openai" || parsed.Providers["openai"].BaseURL != p.BaseURL {
+			t.Fatalf("round-trip mismatch: %+v", parsed)
+		}
+	})
+
+	t.Run("null providers mapping preserves comments", func(t *testing.T) {
+		raw := []byte("# header comment\ndefault_provider: \"\"\nproviders: # providers comment\n")
+		updated, err := UpsertProviderBytes(raw, "openai", p)
+		if err != nil {
+			t.Fatalf("UpsertProviderBytes on null providers: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "# header comment") || !strings.Contains(got, "# providers comment") {
+			t.Fatalf("comments lost:\n%s", got)
+		}
+		if !strings.Contains(got, "providers:") || !strings.Contains(got, "\n  openai:\n") {
+			t.Fatalf("expected block-style providers mapping, got:\n%s", got)
+		}
+		if strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected no flow-style braces in output, got:\n%s", got)
+		}
+		if _, err := ParseBytes(updated); err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+	})
+
+	t.Run("AddOrUpdateProvider on non-existent file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := AddOrUpdateProvider(path, "openai", p); err != nil {
+			t.Fatalf("AddOrUpdateProvider: %v", err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		got := string(raw)
+		if !strings.Contains(got, "providers:\n  openai:\n") || strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected block-style YAML on new file, got:\n%s", got)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.DefaultProvider != "openai" || cfg.Providers["openai"].Model != "gpt-4o" {
+			t.Fatalf("loaded config mismatch: %+v", cfg)
+		}
+	})
+
+	t.Run("repairs existing flow-style provider and preserves unknown fields and comments", func(t *testing.T) {
+		raw := []byte("# keep comment\nproviders: {openai: {type: openai, base_url: http://old, vendor_option: keep}}\n")
+		updated, err := UpsertProviderBytes(raw, "openai", p)
+		if err != nil {
+			t.Fatalf("UpsertProviderBytes on flow-style provider: %v", err)
+		}
+		got := string(updated)
+		for _, want := range []string{
+			"# keep comment",
+			"providers:\n  openai:\n",
+			"    vendor_option: keep",
+			"    base_url: https://api.openai.com/v1",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("expected %q in output, got:\n%s", want, got)
+			}
+		}
+		if strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected no flow-style braces in repaired output, got:\n%s", got)
+		}
+		parsed, err := ParseBytes(updated)
+		if err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+		if parsed.Providers["openai"].BaseURL != p.BaseURL {
+			t.Fatalf("round-trip base_url = %q, want %q", parsed.Providers["openai"].BaseURL, p.BaseURL)
+		}
+	})
+
+	t.Run("non-null scalar providers still returns error", func(t *testing.T) {
+		if _, err := UpsertProviderBytes([]byte("providers: \"bad\"\n"), "openai", p); err == nil || !strings.Contains(err.Error(), "providers must be a mapping") {
+			t.Fatalf("UpsertProviderBytes(providers: \"bad\") err = %v, want providers must be a mapping", err)
+		}
+		if _, err := UpsertProviderBytes([]byte("providers:\n  openai: \"bad\"\n"), "openai", p); err == nil || !strings.Contains(err.Error(), "providers.openai must be a mapping") {
+			t.Fatalf("UpsertProviderBytes(providers.openai: \"bad\") err = %v, want providers.openai must be a mapping", err)
+		}
+	})
+}

@@ -124,3 +124,58 @@ func TestValidateRemotePresetName(t *testing.T) {
 		t.Fatal("UpsertHubRemoteBytes accepted invalid preset name 'bad/name'")
 	}
 }
+
+func TestUpsertHubRemoteBytesConvertsFlowStyleAndNullToBlockYAML(t *testing.T) {
+	remote := HubRemoteConfig{
+		Host: "devbox.internal",
+		User: "alice",
+		Port: 2222,
+	}
+
+	t.Run("flow-style hub and remotes maps", func(t *testing.T) {
+		updated, err := UpsertHubRemoteBytes([]byte("hub: {remotes: {}}\n"), "devbox", remote)
+		if err != nil {
+			t.Fatalf("UpsertHubRemoteBytes: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "hub:\n  remotes:\n    devbox:\n      host: devbox.internal\n") {
+			t.Fatalf("expected block-style hub.remotes mapping, got:\n%s", got)
+		}
+		if strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected no flow-style braces in output, got:\n%s", got)
+		}
+		parsed, err := ParseBytes(updated)
+		if err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+		if parsed.Hub.Remotes["devbox"].Host != "devbox.internal" || parsed.Hub.Remotes["devbox"].Port != 2222 {
+			t.Fatalf("round-trip mismatch: %+v", parsed.Hub.Remotes["devbox"])
+		}
+	})
+
+	t.Run("repairs existing flow-style remote entry", func(t *testing.T) {
+		raw := []byte("hub: {remotes: {devbox: {host: old.internal, user: bob}}}\n")
+		updated, err := UpsertHubRemoteBytes(raw, "devbox", remote)
+		if err != nil {
+			t.Fatalf("UpsertHubRemoteBytes on flow-style entry: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "hub:\n  remotes:\n    devbox:\n      host: devbox.internal\n") {
+			t.Fatalf("expected block-style repaired entry, got:\n%s", got)
+		}
+		if strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected no flow-style braces in repaired output, got:\n%s", got)
+		}
+	})
+
+	t.Run("null hub and remotes mappings", func(t *testing.T) {
+		updated, err := UpsertHubRemoteBytes([]byte("hub:\n  remotes:\n"), "devbox", remote)
+		if err != nil {
+			t.Fatalf("UpsertHubRemoteBytes on null remotes: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "hub:\n  remotes:\n    devbox:\n      host: devbox.internal\n") {
+			t.Fatalf("expected block-style YAML from null remotes, got:\n%s", got)
+		}
+	})
+}

@@ -619,7 +619,7 @@ func (m Model) handleProviderFormKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		base := m.candidateYAML
 		if len(base) == 0 {
-			base = []byte("default_provider: \"\"\nproviders: {}\n")
+			base = []byte("default_provider: \"\"\n")
 		}
 		updated, err := config.UpsertProviderBytes(base, name, provider.ProviderConfig{
 			Name:    name,
