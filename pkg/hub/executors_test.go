@@ -333,6 +333,7 @@ func TestExecutorSwitchBindsRuntimeAndRejectsSubagents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
+	defer h.Close()
 	profile, err := database.SaveRemoteExecutorProfile(db.RemoteExecutorProfile{
 		Host: "switch.test", User: "tester", Nickname: "switch",
 	})
@@ -413,6 +414,7 @@ func TestExecutorRoleGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("supervised hub: %v", err)
 	}
+	defer h.Close()
 	profile, err := database.SaveRemoteExecutorProfile(db.RemoteExecutorProfile{
 		Host: "gate.test", User: "tester", Nickname: "gate",
 	})
