@@ -86,7 +86,7 @@ ToolResponseMsg(tid) == [kind |-> "tool_response", ids |-> {}, id |-> tid]
 
 HistoryEntries ==
   {UserMsg, AssistantTextMsg}
-  \cup {AssistantToolCallsMsg(S) : S \in (SUBSET ToolCalls \ {{}})}
+  \cup {AssistantToolCallsMsg(S) : S \in ((SUBSET ToolCalls) \ {{}})}
   \cup {ToolResponseMsg(t) : t \in ToolCalls}
 
 (* Control-op enabling predicates — deliberately independent of opActive *)
@@ -455,7 +455,7 @@ StreamFail ==
 ValidateToolsAndPauseAtCP2(ids) ==
   /\ ~sleeping
   /\ turnPhase = "validating_tools"
-  /\ ids \in (SUBSET ToolCalls \ {{}})
+  /\ ids \in ((SUBSET ToolCalls) \ {{}})
   /\ pauseState \in {"pausing", "paused"}
   /\ turnPhase' = "cp2_paused"
   /\ pendingToolCalls' = ids
@@ -469,7 +469,7 @@ ValidateToolsAndPauseAtCP2(ids) ==
 ValidateToolsAndExecute(ids) ==
   /\ ~sleeping
   /\ turnPhase = "validating_tools"
-  /\ ids \in (SUBSET ToolCalls \ {{}})
+  /\ ids \in ((SUBSET ToolCalls) \ {{}})
   /\ pauseState = "active"
   /\ turnPhase' = "executing_tools"
   /\ sessMessages' = Append(sessMessages, AssistantToolCallsMsg(ids))
@@ -757,8 +757,8 @@ Next ==
   \/ StreamFinishWithTools
   \/ StreamCancel
   \/ StreamFail
-  \/ \E ids \in (SUBSET ToolCalls \ {{}}) : ValidateToolsAndPauseAtCP2(ids)
-  \/ \E ids \in (SUBSET ToolCalls \ {{}}) : ValidateToolsAndExecute(ids)
+  \/ \E ids \in ((SUBSET ToolCalls) \ {{}}) : ValidateToolsAndPauseAtCP2(ids)
+  \/ \E ids \in ((SUBSET ToolCalls) \ {{}}) : ValidateToolsAndExecute(ids)
   \/ CP2Resume
   \/ CP2Cancel
   \/ \E t \in ToolCalls : ExecuteOneTool(t)
@@ -788,7 +788,7 @@ Fairness ==
   /\ WF_vars(StreamFinishText)
   /\ WF_vars(StreamFinishWithTools)
   /\ WF_vars(StreamCancel)
-  /\ WF_vars(\E ids \in (SUBSET ToolCalls \ {{}}) : ValidateToolsAndPauseAtCP2(ids))
+  /\ WF_vars(\E ids \in ((SUBSET ToolCalls) \ {{}}) : ValidateToolsAndPauseAtCP2(ids))
   /\ WF_vars(\E t \in ToolCalls : ExecuteOneTool(t))
   /\ WF_vars(FinishStallCheck)
   /\ WF_vars(FinishToolBatch)

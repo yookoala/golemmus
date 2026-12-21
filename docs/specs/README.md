@@ -14,6 +14,7 @@ incomplete pairs fail so nothing is silently skipped.
 | --- | --- | --- |
 | `QueueStateMachine.tla` | Instruction queue state machine (states, transitions, scheduler rules) | `docs/decisions/012-queue-state-machine.md`, `docs/plans/2026-12-16.001-queue-design-and-plan.md` (in the parent repository) |
 | `TurnRunner.tla` | `turnRunner` loop, opportunistic session pause (`active` -> `pausing` -> `paused`) with Checkpoints CP1/CP2/CP3, subagent subtree pause, hub `turnHook`, and sleep-safe DB lease renewal | `docs/plans/2026-12-17.001-opportunistic-session-pause-and-tla-spec-plan.md` (in the parent repository) |
+| `SessionAttachLifecycle.tla` | Hub session attach lifecycle, atomic journal attach snapshot, event replay, and TUI `Receiving` / `sandboxInitiating` convergence | `docs/plans/2026-12-22.001-fix-attach-receiving-stuck-and-tla-spec-plan.md` (in the parent repository) |
 
 ## `TurnRunner.tla` <-> Go Correspondence
 
@@ -26,6 +27,17 @@ incomplete pairs fail so nothing is silently skipped.
 | `participantState`, `ParticipantJoin`, `ParticipantDrain`, `ParticipantPause`, `ParticipantLeave`, `bufferedWakeup`, `DrainBufferedWakeup` | `pkg/tool/pause.go` (`PauseScope`, `PauseParticipant`, `WithPauseScope`, `PauseScopeFrom`), `pkg/agent/agent.go`, `pkg/agent/subagent.go` |
 | `hookPending`, `hookActive`, `hookDeferred`, `HookStart`, `HookDeferWhilePaused`, `HookFinish` | `pkg/hub/hook.go` (`turnHook`) |
 | `sleeping`, `leaseOwner`, `leaseExpired`, `outsiderStole`, `lostLease`, `LaptopSleep`, `LaptopWake`, `OutsiderStealLease` | `pkg/db/session.go` (`RenewConversationSessionLease`), `pkg/hub/persistence.go` (`coordinator`) |
+
+## `SessionAttachLifecycle.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `turnRunning`, `sandboxStarting`, `journalSeq`, `journalEvent`, `StartTurn`, `EndTurn`, `StartSandbox`, `FinishSandbox` | `pkg/hub/journal.go` (`journal.append`, `activeTurnID`, `sandboxInitiating`, `sandboxInitID`) |
+| `bgWork`, `PublicState`, `StartBgWork`, `FinishBgWork` | `pkg/hub/supervisor.go` (`Runtime.hasActiveWork`, `computePublicState`) |
+| `ClientAttach` | `pkg/hub/journal.go` (`journal.attachSnapshot`), `pkg/hub/hub.go` (`handleSessionsCreate`, `handleSessionsAttach`, `handleSessionsTakeover`, `prepareColdAttach`, `handleSessionsView`), `pkg/ui/tui/session_browser_flow.go` (`BasicStateModel.applyAttachedSession`) |
+| `ClientReplayEvent`, `clientSeq`, `clientReceiving`, `clientSandboxInit` | `pkg/hub/journal.go` (`journal.subscribe`), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `agentEventMsg`) |
+| `ClientReceiveSessionState`, `clientPublicState` | `pkg/hub/supervisor.go` (`notifyRuntimeState`), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `hubSessionStateMsg`) |
+| `NoPhantomWaitingForModel`, `ReceivingHasLiveOrPendingEnd`, `SandboxInitConverges` | `pkg/ui/tui/basic_state_model.go` (`updateTurnStatus`), `pkg/ui/tui/session_browser_flow.go` (`applyAttachedSession`) |
 
 ## Running TLC locally
 
