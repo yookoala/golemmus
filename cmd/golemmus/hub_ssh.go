@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/hub/remote"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -340,4 +342,109 @@ func connectSSHHubTransport(ctx context.Context, l *slog.Logger, target sshHubTa
 		child:    cmd,
 		waitDone: waitDone,
 	}, nil
+}
+
+// errRemoteHubUpdateAborted is returned when the user chooses [A]bort at the
+// pre-TUI remote binary mismatch prompt.
+var errRemoteHubUpdateAborted = errors.New("aborted by user")
+
+// checkAndPromptRemoteHubUpdate probes an SSH hub target before entering raw
+// TUI mode. When stdin is a TTY and either golemmus-hub or golemmus-executor
+// is missing, incompatible, or outdated, it prompts the user to update,
+// continue (if compatible), or abort.
+func checkAndPromptRemoteHubUpdate(
+	ctx context.Context,
+	l *slog.Logger,
+	target sshHubTarget,
+	in io.Reader,
+	out io.Writer,
+	isTTY bool,
+	skipCheck bool,
+) error {
+	if skipCheck || !isTTY {
+		return nil
+	}
+	runner := newHubRemoteRunner()
+	rt := remote.Target{
+		Host:    target.Host,
+		User:    target.User,
+		Port:    target.Port,
+		KeyFile: target.KeyFile,
+	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 15*time.Second)
+	probe, err := remote.ProbeRemote(probeCtx, runner, rt)
+	cancelProbe()
+	if err != nil {
+		// Let connectSSHHubTransport surface the primary SSH connection error.
+		if l != nil {
+			l.Debug("pre-connect remote probe failed; continuing to bridge", "host", target.Host, "error", err)
+		}
+		return nil
+	}
+
+	localVer, localCommit := currentVersionParts()
+	localFullVer := currentVersion()
+	hubStatus, hubReason := remote.CheckCompatibility(probe, localVer, localCommit)
+	execStatus, execReason := remote.CheckExecutorCompatibility(probe, localFullVer)
+	if hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate {
+		return nil
+	}
+
+	allowContinue := hubStatus != remote.CompatMissing && hubStatus != remote.CompatIncompatible
+	label := target.PresetName
+	if label == "" {
+		label = target.Host
+	}
+
+	fmt.Fprintf(out, "\nRemote host %s (%s/%s) binaries do not match local %s:\n", label, probe.OS, probe.GoArch, localFullVer)
+	fmt.Fprintf(out, "  golemmus-hub:      %s — %s\n", hubStatus, hubReason)
+	fmt.Fprintf(out, "  golemmus-executor: %s — %s\n", execStatus, execReason)
+	if allowContinue {
+		fmt.Fprint(out, "[U]pdate remote binaries now / [C]ontinue anyway / [A]bort [U]: ")
+	} else {
+		fmt.Fprint(out, "[U]pdate remote binaries now / [A]bort [U]: ")
+	}
+
+	line, readErr := bufio.NewReader(in).ReadString('\n')
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return fmt.Errorf("read update prompt response: %w", readErr)
+	}
+	choice := strings.ToLower(strings.TrimSpace(line))
+	switch choice {
+	case "", "u", "update":
+		localHub, _ := hubBinaryPath()
+		localExec, _ := executorBinaryPath()
+		installCtx, cancelInstall := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancelInstall()
+		after, installErr := remote.InstallOrUpdateRemoteBinaries(installCtx, runner, rt, probe, remote.InstallOptions{
+			LocalHubPath:      localHub,
+			LocalExecutorPath: localExec,
+			LocalSourceDir:    hubLocalSourceDir(),
+			LocalVersion:      localVer,
+			LocalCommit:       localCommit,
+			Progress: func(stage string) {
+				fmt.Fprintf(out, "  %s\n", stage)
+			},
+		})
+		if installErr != nil {
+			return fmt.Errorf("update remote binaries on %s: %w", label, installErr)
+		}
+		shutCtx, cancelShut := context.WithTimeout(ctx, 15*time.Second)
+		defer cancelShut()
+		if rep, shutErr := remote.ShutdownRemoteDaemon(shutCtx, runner, rt, after.BinaryPath, false); shutErr == nil && rep != nil {
+			if rep.Busy {
+				fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted; continuing with existing daemon.\n", rep.BusySessions)
+			} else if rep.Shutdown {
+				fmt.Fprintln(out, "  Remote golemmus-hub daemon restarted cleanly.")
+			}
+		}
+		return nil
+	case "c", "continue":
+		if allowContinue {
+			return nil
+		}
+		return errRemoteHubUpdateAborted
+	default:
+		return errRemoteHubUpdateAborted
+	}
 }

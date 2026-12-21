@@ -782,11 +782,12 @@ func TestTUICommandFlags(t *testing.T) {
 		"system-prompt": {"", "string"},
 		"resume":        {"false", "bool"},
 		"agent":         {"", "string"},
-		"hub":           {"", "string"},
-		"hub-mode":      {"", "string"},
-		"dir":           {"", "string"},
-		"proxy":         {"", "string"},
-		"proxy-api-key": {"", "string"},
+		"hub":                {"", "string"},
+		"hub-mode":           {"", "string"},
+		"dir":                {"", "string"},
+		"skip-version-check": {"false", "bool"},
+		"proxy":              {"", "string"},
+		"proxy-api-key":      {"", "string"},
 	}
 	flags := command.Flags()
 	count := 0

@@ -39,6 +39,10 @@ const (
 // children; tests override it with a freshly built golemmus-hub binary.
 var hubBinaryPath = resolveHubBinary
 
+// executorBinaryPath resolves the golemmus-executor executable used for remote
+// hub uploads; tests may override it.
+var executorBinaryPath = resolveExecutorBinary
+
 // resolveHubBinary locates the golemmus-hub binary, checking for a sibling
 // executable next to the running golemmus binary first and falling back to
 // PATH via exec.LookPath.
@@ -47,7 +51,17 @@ func resolveHubBinary() (string, error) {
 }
 
 func resolveHubBinaryWith(executable func() (string, error), lookPath func(string) (string, error)) (string, error) {
-	const name = "golemmus-hub"
+	return resolveSiblingBinaryWith("golemmus-hub", executable, lookPath)
+}
+
+// resolveExecutorBinary locates the golemmus-executor binary, checking for a
+// sibling executable next to the running golemmus binary first and falling
+// back to PATH via exec.LookPath.
+func resolveExecutorBinary() (string, error) {
+	return resolveSiblingBinaryWith("golemmus-executor", os.Executable, exec.LookPath)
+}
+
+func resolveSiblingBinaryWith(name string, executable func() (string, error), lookPath func(string) (string, error)) (string, error) {
 	if executable != nil {
 		if exe, err := executable(); err == nil && exe != "" {
 			candidates := []string{filepath.Join(filepath.Dir(exe), name)}

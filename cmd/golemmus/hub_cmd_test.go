@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/hub/remote"
 	"github.com/yookoala/golemmus/pkg/ui/tui/hubsetup"
 )
 
@@ -78,5 +83,168 @@ func TestHubSetupCommandRequiresTTYAndForwardsArgs(t *testing.T) {
 	}
 	if captured.InitialHost != "devbox" || captured.InitialUser != "alice" || captured.InitialPort != 2222 || captured.InitialPresetName != "mydev" {
 		t.Fatalf("captured hubsetup options = %+v", captured)
+	}
+}
+
+type fakeHubCmdSSHRunner struct {
+	calls        []string
+	probeBefore  string
+	probeAfter   string
+	probeCount   int
+	shutdownResp string
+}
+
+func (f *fakeHubCmdSSHRunner) RunSSH(_ context.Context, _ remote.Target, script string, _ io.Reader) (remote.SSHResult, error) {
+	f.calls = append(f.calls, script)
+	switch {
+	case strings.Contains(script, "uname -s"):
+		f.probeCount++
+		if f.probeCount == 1 {
+			return remote.SSHResult{Stdout: f.probeBefore}, nil
+		}
+		return remote.SSHResult{Stdout: f.probeAfter}, nil
+	case strings.Contains(script, "shutdown"):
+		if f.shutdownResp != "" {
+			return remote.SSHResult{Stdout: f.shutdownResp}, nil
+		}
+		return remote.SSHResult{Stdout: `{"running":true,"shutdown":true}`}, nil
+	default:
+		return remote.SSHResult{}, nil
+	}
+}
+
+func (f *fakeHubCmdSSHRunner) StartSSHStream(_ context.Context, _ remote.Target, _ string) (io.ReadWriteCloser, error) {
+	return nil, io.EOF
+}
+
+func TestHubUpdateCommandCheckUpdateForceAndAll(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	origRunner := newHubRemoteRunner
+	origHubBin := hubBinaryPath
+	origExecBin := executorBinaryPath
+	origSrcDir := hubLocalSourceDir
+	origTag, origCommit := versionTag, commitHash
+	t.Cleanup(func() {
+		newHubRemoteRunner = origRunner
+		hubBinaryPath = origHubBin
+		executorBinaryPath = origExecBin
+		hubLocalSourceDir = origSrcDir
+		versionTag, commitHash = origTag, origCommit
+	})
+
+	versionTag, commitHash = "v0.12.5", "abc1234"
+	binDir := t.TempDir()
+	localHub := filepath.Join(binDir, "golemmus-hub")
+	localExec := filepath.Join(binDir, "golemmus-executor")
+	if err := os.WriteFile(localHub, []byte("FAKE-HUB"), 0755); err != nil {
+		t.Fatalf("write hub: %v", err)
+	}
+	if err := os.WriteFile(localExec, []byte("FAKE-STATIC-EXEC"), 0755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+	hubBinaryPath = func() (string, error) { return localHub, nil }
+	executorBinaryPath = func() (string, error) { return localExec, nil }
+	hubLocalSourceDir = func() string { return "" }
+
+	// Seed two remote presets.
+	cfgPath := filepath.Join(home, ".config", "golemmus", "config.yaml")
+	if err := config.UpsertHubRemoteFile(cfgPath, "devbox", config.HubRemoteConfig{Host: "devbox.internal", User: "alice"}); err != nil {
+		t.Fatalf("upsert devbox: %v", err)
+	}
+	if err := config.UpsertHubRemoteFile(cfgPath, "gpu", config.HubRemoteConfig{Host: "gpu.internal", Port: 2222}); err != nil {
+		t.Fatalf("upsert gpu: %v", err)
+	}
+
+	probeOutdated := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.1","commit":"1111111","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=0",
+		"EXEC_VER=",
+	}, "\n")
+	probeCurrent := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+	}, "\n")
+
+	// 1. --check only probes without uploading or shutting down.
+	runner := &fakeHubCmdSSHRunner{probeBefore: probeOutdated}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out := &bytes.Buffer{}
+	cmd := newHubCommand()
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"update", "devbox", "--check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("hub update --check: %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("expected 1 SSH call for --check, got %d", len(runner.calls))
+	}
+	if !strings.Contains(out.String(), "outdated") || !strings.Contains(out.String(), "missing") {
+		t.Fatalf("unexpected --check output:\n%s", out.String())
+	}
+
+	// 2. Normal update uploads both binaries and runs --if-idle shutdown (reporting busy warning).
+	runner = &fakeHubCmdSSHRunner{
+		probeBefore:  probeOutdated,
+		probeAfter:   probeCurrent,
+		shutdownResp: `{"running":true,"busy":true,"busy_sessions":1,"shutdown":false}`,
+	}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	cmd = newHubCommand()
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"update", "ssh://devbox.internal"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("hub update ssh://: %v", err)
+	}
+	if !strings.Contains(out.String(), "active session(s)") || !strings.Contains(out.String(), "--force") {
+		t.Fatalf("expected busy daemon warning in output:\n%s", out.String())
+	}
+
+	// 3. --force updates even when up-to-date and omits --if-idle on shutdown.
+	runner = &fakeHubCmdSSHRunner{
+		probeBefore:  probeCurrent,
+		probeAfter:   probeCurrent,
+		shutdownResp: `{"running":true,"shutdown":true}`,
+	}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	cmd = newHubCommand()
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"update", "devbox", "--force"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("hub update --force: %v", err)
+	}
+	lastCall := runner.calls[len(runner.calls)-1]
+	if strings.Contains(lastCall, "--if-idle") || !strings.Contains(lastCall, "shutdown --json") {
+		t.Fatalf("expected force shutdown without --if-idle, got %q", lastCall)
+	}
+
+	// 4. --all checks all presets.
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeCurrent, probeAfter: probeCurrent}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	cmd = newHubCommand()
+	cmd.SetOut(out)
+	cmd.SetArgs([]string{"update", "--all", "--check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("hub update --all --check: %v", err)
+	}
+	if !strings.Contains(out.String(), "==> devbox") || !strings.Contains(out.String(), "==> gpu") {
+		t.Fatalf("expected both presets in --all output:\n%s", out.String())
 	}
 }

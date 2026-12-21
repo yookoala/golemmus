@@ -25,18 +25,20 @@ import (
 // Options configures the hub setup wizard. Zero values fall back to production
 // defaults; tests inject a fake Runner and temporary file paths.
 type Options struct {
-	Runner            remote.SSHRunner
-	SSHConfigPath     string
-	LocalConfigPath   string
-	LocalHubPath      string
-	LocalSourceDir    string
-	LocalVersion      string
-	LocalCommit       string
-	InitialHost       string
-	InitialUser       string
-	InitialPort       int
-	InitialPresetName string
-	CrossCompileFn    func(ctx context.Context, goos, goarch, outPath string) error
+	Runner                 remote.SSHRunner
+	SSHConfigPath          string
+	LocalConfigPath        string
+	LocalHubPath           string
+	LocalExecutorPath      string
+	LocalSourceDir         string
+	LocalVersion           string
+	LocalCommit            string
+	InitialHost            string
+	InitialUser            string
+	InitialPort            int
+	InitialPresetName      string
+	CrossCompileFn         func(ctx context.Context, goos, goarch, outPath string) error
+	CrossCompileExecutorFn func(ctx context.Context, goos, goarch, outPath string) error
 }
 
 type step int
@@ -76,8 +78,9 @@ type probeDoneMsg struct {
 }
 
 type installDoneMsg struct {
-	probe *remote.RemoteProbe
-	err   error
+	probe           *remote.RemoteProbe
+	shutdownWarning string
+	err             error
 }
 
 type checkConfigDoneMsg struct {
@@ -127,9 +130,12 @@ type Model struct {
 	presetName string
 
 	// Step 2: Probe & Binary
-	probe        *remote.RemoteProbe
-	compatStatus remote.CompatStatus
-	compatReason string
+	probe            *remote.RemoteProbe
+	compatStatus     remote.CompatStatus
+	compatReason     string
+	execCompatStatus remote.CompatStatus
+	execCompatReason string
+	shutdownWarning  string
 
 	// Step 3: Remote Config & Provider
 	localConfigExists bool
@@ -271,6 +277,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.probe = msg.probe
 		m.compatStatus, m.compatReason = remote.CheckCompatibility(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit)
+		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibility(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit))
 		m.errMsg = ""
 		m.step = stepBinaryReview
 		return m, nil
@@ -282,6 +289,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.probe = msg.probe
 		m.compatStatus, m.compatReason = remote.CheckCompatibility(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit)
+		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibility(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit))
+		m.shutdownWarning = msg.shutdownWarning
 		m.errMsg = ""
 		return m.enterConfigStep()
 	case checkConfigDoneMsg:
@@ -478,6 +487,25 @@ func (m *Model) syncTargetFocus() {
 	}
 }
 
+func (m Model) binariesUpToDate() bool {
+	return m.compatStatus == remote.CompatUpToDate && m.execCompatStatus == remote.CompatUpToDate
+}
+
+func formatLocalVersion(ver, commit string) string {
+	ver = strings.TrimSpace(ver)
+	commit = strings.TrimSpace(commit)
+	switch {
+	case ver != "" && commit != "":
+		return fmt.Sprintf("%s (%s)", ver, commit)
+	case ver != "":
+		return ver
+	case commit != "":
+		return commit
+	default:
+		return "dev"
+	}
+}
+
 func (m Model) handleBinaryReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
@@ -485,11 +513,11 @@ func (m Model) handleBinaryReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		return m, nil
 	case "enter":
-		if m.compatStatus == remote.CompatUpToDate {
+		if m.binariesUpToDate() {
 			return m.enterConfigStep()
 		}
 		m.step = stepInstalling
-		m.statusMsg = "Installing/updating golemmus-hub..."
+		m.statusMsg = "Installing/updating golemmus-hub and golemmus-executor..."
 		m.errMsg = ""
 		return m, m.runInstallCmd()
 	case "s":
@@ -726,16 +754,26 @@ func (m Model) runInstallCmd() tea.Cmd {
 	target := m.target
 	probe := m.probe
 	opts := remote.InstallOptions{
-		LocalHubPath:   m.opts.LocalHubPath,
-		LocalSourceDir: m.opts.LocalSourceDir,
-		LocalVersion:   m.opts.LocalVersion,
-		CrossCompileFn: m.opts.CrossCompileFn,
+		LocalHubPath:           m.opts.LocalHubPath,
+		LocalExecutorPath:      m.opts.LocalExecutorPath,
+		LocalSourceDir:         m.opts.LocalSourceDir,
+		LocalVersion:           m.opts.LocalVersion,
+		LocalCommit:            m.opts.LocalCommit,
+		CrossCompileFn:         m.opts.CrossCompileFn,
+		CrossCompileExecutorFn: m.opts.CrossCompileExecutorFn,
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		after, err := remote.InstallOrUpdateHubBinary(ctx, runner, target, probe, opts)
-		return installDoneMsg{probe: after, err: err}
+		after, err := remote.InstallOrUpdateRemoteBinaries(ctx, runner, target, probe, opts)
+		if err != nil {
+			return installDoneMsg{probe: after, err: err}
+		}
+		var shutdownWarning string
+		if rep, shutErr := remote.ShutdownRemoteDaemon(ctx, runner, target, after.BinaryPath, false); shutErr == nil && rep != nil && rep.Busy {
+			shutdownWarning = fmt.Sprintf("Remote daemon has %d active session(s) and was not restarted; run 'golemmus hub update %s --force' to restart it.", rep.BusySessions, m.presetName)
+		}
+		return installDoneMsg{probe: after, shutdownWarning: shutdownWarning}
 	}
 }
 
@@ -867,13 +905,14 @@ func (m Model) View() string {
 		if m.probe != nil {
 			b.WriteString(fmt.Sprintf("Host:         %s (%s/%s)\n", m.target.Host, m.probe.OS, m.probe.GoArch))
 			b.WriteString(fmt.Sprintf("Install Dir:  %s\n", m.probe.BinDir))
-			b.WriteString(fmt.Sprintf("Status:       %s — %s\n", m.compatStatus, m.compatReason))
+			b.WriteString(fmt.Sprintf("Hub:          %s — %s\n", m.compatStatus, m.compatReason))
+			b.WriteString(fmt.Sprintf("Executor:     %s — %s\n", m.execCompatStatus, m.execCompatReason))
 		}
 		b.WriteString("\n")
-		if m.compatStatus == remote.CompatUpToDate {
+		if m.binariesUpToDate() {
 			b.WriteString(okStyle.Render("Enter continue to config check"))
 		} else {
-			b.WriteString(mutedStyle.Render("Enter install/update golemmus-hub · Esc back"))
+			b.WriteString(mutedStyle.Render("Enter install/update golemmus-hub & golemmus-executor · Esc back"))
 		}
 
 	case stepInstalling:
@@ -961,6 +1000,9 @@ func (m Model) View() string {
 		b.WriteString("Step 4/4 — Setup Complete\n\n")
 		if m.errMsg == "" {
 			b.WriteString(okStyle.Render("Remote hub is configured and verified!") + "\n\n")
+		}
+		if m.shutdownWarning != "" {
+			b.WriteString(mutedStyle.Render("Note: "+m.shutdownWarning) + "\n\n")
 		}
 		b.WriteString(fmt.Sprintf("Connect anytime with:\n  golemmus tui --hub %s\n", m.presetName))
 		b.WriteString(mutedStyle.Render("  (pass --dir <remote-path> to skip the directory browser)") + "\n")

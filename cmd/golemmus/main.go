@@ -48,6 +48,9 @@ var tuiHubMode string
 // used as override for remote SSH hubs; overrides cwd for local hubs).
 var tuiDir string
 
+// tuiSkipVersionCheck skips the pre-connect remote SSH version probe/prompt.
+var tuiSkipVersionCheck bool
+
 // runHubTUI is the hub-backed TUI launcher seam; production defaults to
 // tui.RunWithHub and tests can stub it to avoid opening /dev/tty.
 var runHubTUI = tui.RunWithHub
@@ -472,6 +475,7 @@ func newTUICommand() *cobra.Command {
 	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to a hub preset name, ssh://[user@]host[:port][/path] URI, unix socket path, or host:port address")
 	command.Flags().StringVar(&tuiHubMode, "hub-mode", "", "Local hub lifecycle mode: semi-persistent (default) or ephemeral")
 	command.Flags().StringVar(&tuiDir, "dir", "", "Working directory for the session (remote project directory for SSH hubs)")
+	command.Flags().BoolVar(&tuiSkipVersionCheck, "skip-version-check", false, "Skip pre-connect remote hub/executor version check for SSH targets")
 	command.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	command.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")
 	command.AddCommand(newTUICommandMock())
@@ -647,6 +651,12 @@ func runTUICommandWithContext(ctx context.Context, firstMessage, systemPrompt st
 	var directory string
 	var transport *hubTransport
 	if sshTarget != nil {
+		if checkErr := checkAndPromptRemoteHubUpdate(ctx, l, *sshTarget, os.Stdin, os.Stderr, hubSetupIsTTY(), tuiSkipVersionCheck); checkErr != nil {
+			if !errors.Is(checkErr, errRemoteHubUpdateAborted) {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", checkErr)
+			}
+			return
+		}
 		directory = resolvedDir
 		tui.SetHubRemoteHost(sshTarget.Host)
 		defer tui.SetHubRemoteHost("")

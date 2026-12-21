@@ -23,6 +23,7 @@ type fakeWizardRunner struct {
 	testOut        string
 	wroteConfig    []byte
 	pinged         bool
+	shutdownCalled bool
 }
 
 func (f *fakeWizardRunner) RunSSH(_ context.Context, _ remote.Target, script string, stdin io.Reader) (remote.SSHResult, error) {
@@ -33,6 +34,9 @@ func (f *fakeWizardRunner) RunSSH(_ context.Context, _ remote.Target, script str
 			return remote.SSHResult{Stdout: f.probeBefore}, nil
 		}
 		return remote.SSHResult{Stdout: f.probeAfter}, nil
+	case strings.Contains(script, "shutdown --if-idle --json"):
+		f.shutdownCalled = true
+		return remote.SSHResult{Stdout: `{"running":false,"shutdown":false}`}, nil
 	case strings.Contains(script, "check-config --json"):
 		return remote.SSHResult{Stdout: f.checkOut}, nil
 	case strings.HasPrefix(script, "cat -- "):
@@ -83,6 +87,10 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 	if err := os.WriteFile(localBin, []byte("FAKE-HUB"), 0755); err != nil {
 		t.Fatalf("write fake hub binary: %v", err)
 	}
+	localExec := filepath.Join(dir, "golemmus-executor")
+	if err := os.WriteFile(localExec, []byte("FAKE-STATIC-EXEC"), 0755); err != nil {
+		t.Fatalf("write fake executor binary: %v", err)
+	}
 
 	runner := &fakeWizardRunner{
 		probeBefore: strings.Join([]string{
@@ -91,6 +99,8 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 			"BIN_DIR=/home/alice/.local/bin",
 			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
 			"BIN_EXISTS=0",
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=0",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -101,6 +111,9 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
 			"BIN_EXISTS=1",
 			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -112,12 +125,16 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
 		LocalConfigPath:   localCfgPath,
 		LocalHubPath:      localBin,
+		LocalExecutorPath: localExec,
 		LocalVersion:      "v0.12.5",
 		LocalCommit:       "abc1234",
 		InitialHost:       "alice@devbox:2222",
 		InitialPresetName: "devbox",
 		CrossCompileFn: func(_ context.Context, _, _, outPath string) error {
 			return os.WriteFile(outPath, []byte("CROSS"), 0755)
+		},
+		CrossCompileExecutorFn: func(_ context.Context, _, _, outPath string) error {
+			return os.WriteFile(outPath, []byte("CROSS-EXEC"), 0755)
 		},
 	})
 
@@ -127,18 +144,24 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		t.Fatalf("step = %v, want stepProbing", m.Step())
 	}
 	m, _ = runCmd(m, cmd)
-	if m.Step() != stepBinaryReview || m.compatStatus != remote.CompatMissing {
-		t.Fatalf("after probe: step=%v compat=%v", m.Step(), m.compatStatus)
+	if m.Step() != stepBinaryReview || m.compatStatus != remote.CompatMissing || m.execCompatStatus != remote.CompatMissing {
+		t.Fatalf("after probe: step=%v compat=%v execCompat=%v", m.Step(), m.compatStatus, m.execCompatStatus)
+	}
+	if !strings.Contains(m.View(), "Hub:") || !strings.Contains(m.View(), "Executor:") {
+		t.Fatalf("binary review should show both Hub and Executor status:\n%s", m.View())
 	}
 
-	// Step 2 -> Enter installs binary and lands on stepConfigMissing.
+	// Step 2 -> Enter installs binaries + idle daemon shutdown and lands on stepConfigMissing.
 	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.Step() != stepInstalling {
 		t.Fatalf("step = %v, want stepInstalling", m.Step())
 	}
 	m, _ = runCmd(m, cmd)
 	if m.Step() != stepConfigMissing {
-		t.Fatalf("after install: step=%v, want stepConfigMissing", m.Step())
+		t.Fatalf("after install: step=%v err=%q, want stepConfigMissing", m.Step(), m.errMsg)
+	}
+	if !runner.shutdownCalled {
+		t.Fatal("expected idle remote daemon shutdown to be called after binary install")
 	}
 	// Because local config does NOT exist, "Copy from local" must NOT appear.
 	if strings.Contains(m.View(), "Copy from local") {
@@ -225,6 +248,9 @@ func TestHubSetupLocalCopyIsOptionalAndSkipWorks(t *testing.T) {
 			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
 			"BIN_EXISTS=1",
 			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -276,6 +302,9 @@ func TestHubSetupExistingConfigKeepAndVerify(t *testing.T) {
 			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
 			"BIN_EXISTS=1",
 			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=1",
 		}, "\n"),
@@ -333,6 +362,9 @@ hub:
 			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
 			"BIN_EXISTS=1",
 			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=1",
 		}, "\n"),

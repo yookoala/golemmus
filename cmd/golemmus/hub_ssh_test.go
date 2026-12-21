@@ -1,14 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/hub/remote"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 )
 
@@ -316,4 +322,142 @@ done
 			t.Fatalf("remote with path: dir=%q id=%q, want /srv/app / sess-remote-1", gotDir, gotID)
 		}
 	})
+}
+
+func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
+	origRunner := newHubRemoteRunner
+	origHubBin := hubBinaryPath
+	origExecBin := executorBinaryPath
+	origSrcDir := hubLocalSourceDir
+	origTag, origCommit := versionTag, commitHash
+	t.Cleanup(func() {
+		newHubRemoteRunner = origRunner
+		hubBinaryPath = origHubBin
+		executorBinaryPath = origExecBin
+		hubLocalSourceDir = origSrcDir
+		versionTag, commitHash = origTag, origCommit
+	})
+
+	versionTag, commitHash = "v0.12.5", "abc1234"
+	binDir := t.TempDir()
+	localHub := filepath.Join(binDir, "golemmus-hub")
+	localExec := filepath.Join(binDir, "golemmus-executor")
+	if err := os.WriteFile(localHub, []byte("HUB"), 0755); err != nil {
+		t.Fatalf("write hub: %v", err)
+	}
+	if err := os.WriteFile(localExec, []byte("STATIC-EXEC"), 0755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+	hubBinaryPath = func() (string, error) { return localHub, nil }
+	executorBinaryPath = func() (string, error) { return localExec, nil }
+	hubLocalSourceDir = func() string { return "" }
+
+	probeOutdated := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.1","commit":"1111111","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=0",
+		"EXEC_VER=",
+	}, "\n")
+	probeMissingHub := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=0",
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=0",
+	}, "\n")
+	probeCurrent := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+	}, "\n")
+
+	target := sshHubTarget{PresetName: "devbox", Host: "devbox.internal"}
+
+	// 1. Non-TTY skips probe and prompt completely.
+	runner := &fakeHubCmdSSHRunner{probeBefore: probeOutdated}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out := &bytes.Buffer{}
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader(""), out, false, false); err != nil {
+		t.Fatalf("non-TTY err = %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("non-TTY should not run SSH probe, got %d calls", len(runner.calls))
+	}
+
+	// 2. --skip-version-check skips probe and prompt even on TTY.
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader(""), out, true, true); err != nil {
+		t.Fatalf("skipCheck err = %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("skipCheck should not run SSH probe, got %d calls", len(runner.calls))
+	}
+
+	// 3. Up-to-date remote returns nil silently without prompting.
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeCurrent}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader(""), out, true, false); err != nil {
+		t.Fatalf("up-to-date err = %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("up-to-date should not prompt, got %q", out.String())
+	}
+
+	// 4. Outdated remote + user chooses [C]ontinue proceeds without uploading.
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeOutdated}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader("c\n"), out, true, false); err != nil {
+		t.Fatalf("continue err = %v", err)
+	}
+	if len(runner.calls) != 1 || !strings.Contains(out.String(), "[C]ontinue") {
+		t.Fatalf("expected 1 probe call and [C]ontinue option; calls=%d out=%q", len(runner.calls), out.String())
+	}
+
+	// 5. Outdated remote + user chooses [A]bort returns errRemoteHubUpdateAborted.
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeOutdated}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader("a\n"), out, true, false); !errors.Is(err, errRemoteHubUpdateAborted) {
+		t.Fatalf("abort err = %v, want errRemoteHubUpdateAborted", err)
+	}
+
+	// 6. Missing hub disallows [C]ontinue.
+	runner = &fakeHubCmdSSHRunner{probeBefore: probeMissingHub}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader("c\n"), out, true, false); !errors.Is(err, errRemoteHubUpdateAborted) {
+		t.Fatalf("missing hub + 'c' err = %v, want errRemoteHubUpdateAborted", err)
+	}
+	if strings.Contains(out.String(), "[C]ontinue") {
+		t.Fatalf("missing hub should not offer [C]ontinue:\n%s", out.String())
+	}
+
+	// 7. Outdated remote + Enter (default U) installs both binaries and runs idle shutdown.
+	runner = &fakeHubCmdSSHRunner{
+		probeBefore:  probeOutdated,
+		probeAfter:   probeCurrent,
+		shutdownResp: `{"running":true,"shutdown":true}`,
+	}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader("\n"), out, true, false); err != nil {
+		t.Fatalf("default U update err = %v", err)
+	}
+	if len(runner.calls) < 4 || !strings.Contains(out.String(), "restarted cleanly") {
+		t.Fatalf("expected probe + hub upload + exec upload + re-probe + shutdown; calls=%d out=%q", len(runner.calls), out.String())
+	}
 }
