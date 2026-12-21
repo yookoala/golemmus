@@ -228,6 +228,9 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	runtime.turnMu.Lock()
 	runtime.activeTurnID = ""
 	runtime.turnMu.Unlock()
+	if runtime.Journal != nil {
+		runtime.Journal.clearActiveTurn()
+	}
 
 	// Decision 012 rule 3 / plan §7: the rewind undid every prompt turn in
 	// entries[targetIdx:prevPos], so all queue items sent with those turns

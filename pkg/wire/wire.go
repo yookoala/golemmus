@@ -605,16 +605,19 @@ type SessionsSessionParams struct {
 // restore handoff in the PrepareRestoreResult shape — the client completes it
 // through restore_commit/restore_reject before the runtime turns live.
 type SessionsAttachResult struct {
-	SessionID  string          `json:"session_id"`
-	Role       string          `json:"role"`
-	AttachSeq  uint64          `json:"attach_seq"`
-	OldestSeq  uint64          `json:"oldest_seq,omitempty"`
-	AttachID   string          `json:"attach_id,omitempty"`
-	Session       *SessionSummary `json:"session,omitempty"`
-	Window        *Window         `json:"window,omitempty"`
-	TotalItems    int             `json:"total_items,omitempty"`
-	PauseState    string          `json:"pause_state,omitempty"`
-	PauseBlockers []string        `json:"pause_blockers,omitempty"`
+	SessionID         string          `json:"session_id"`
+	Role              string          `json:"role"`
+	AttachSeq         uint64          `json:"attach_seq"`
+	OldestSeq         uint64          `json:"oldest_seq,omitempty"`
+	AttachID          string          `json:"attach_id,omitempty"`
+	Session           *SessionSummary `json:"session,omitempty"`
+	Window            *Window         `json:"window,omitempty"`
+	TotalItems        int             `json:"total_items,omitempty"`
+	PauseState        string          `json:"pause_state,omitempty"`
+	PauseBlockers     []string        `json:"pause_blockers,omitempty"`
+	ActiveTurnID      string          `json:"active_turn_id,omitempty"`
+	SandboxInitiating bool            `json:"sandbox_initiating,omitempty"`
+	SandboxInitID     string          `json:"sandbox_init_id,omitempty"`
 }
 
 // SessionStateParams is the payload of the session_state notification the hub

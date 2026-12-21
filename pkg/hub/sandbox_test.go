@@ -617,3 +617,101 @@ func TestHubDefaultLightSandboxEagerStartAndNoLocalFallback(t *testing.T) {
 		t.Fatalf("cold-restored ActiveExecutorState with allow_local=false = %+v, want default LightSandbox (no local fallback)", state2)
 	}
 }
+
+func TestAttachWhileSandboxStartingReportsNoActiveTurn(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakeHubPodmanRunner()
+	runner.blockPullCh = make(chan struct{})
+	runner.pullStarted = make(chan struct{})
+
+	server := slowStreamingMockServer(t, "turn reply", 4, 80*time.Millisecond)
+	defer server.Close()
+	database := openTestDatabase(t)
+
+	cfg := supervisorConfigFor(server.URL, database, workDir)
+	cfg.DefaultLocalExecutor = false
+	cfg.PodmanRunner = runner
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("newSupervisedHub: %v", err)
+	}
+	defer h.Close()
+
+	c := dialRawHub(t, h)
+	sess := decodeAttachResult(t, mustRPC(t, c, "sess-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: workDir}))
+	if sess.ActiveTurnID != "" {
+		t.Fatalf("sessions_create ActiveTurnID = %q, want empty while only sandbox is starting", sess.ActiveTurnID)
+	}
+
+	select {
+	case <-runner.pullStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background default sandbox pull to start")
+	}
+
+	// Wait until the journal has recorded the initial SandboxStateRunning frame.
+	rt := h.sup.runtimeFor(sess.SessionID)
+	if rt == nil {
+		t.Fatal("runtime not found")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		_, _, _, initiating, _ := rt.Journal.attachSnapshot()
+		if initiating {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Viewing/attaching while the default sandbox is starting must report
+	// SandboxInitiating=true, SandboxInitID!="", and ActiveTurnID=="".
+	viewer := dialRawHub(t, h)
+	viewRes := decodeAttachResult(t, mustRPC(t, viewer, "view-1", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sess.SessionID}))
+	if viewRes.ActiveTurnID != "" {
+		t.Fatalf("sessions_view during sandbox start: ActiveTurnID = %q, want empty", viewRes.ActiveTurnID)
+	}
+	if !viewRes.SandboxInitiating || viewRes.SandboxInitID == "" {
+		t.Fatalf("sessions_view during sandbox start: SandboxInitiating=%v SandboxInitID=%q, want true / non-empty", viewRes.SandboxInitiating, viewRes.SandboxInitID)
+	}
+
+	// Unblock sandbox pull and wait for SandboxStateSucceeded.
+	mustRPC(t, c, "sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: sess.AttachSeq})
+	close(runner.blockPullCh)
+	waitForEventFrame(t, c, 3*time.Second, "SandboxStateSucceeded", func(ef wire.EventFrame) bool {
+		return ef.Kind == agent.EventKindSandboxStatus && ef.SandboxStatus != nil &&
+			ef.SandboxStatus.State == agent.SandboxStateSucceeded
+	})
+
+	viewAfterSandbox := decodeAttachResult(t, mustRPC(t, viewer, "view-2", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sess.SessionID}))
+	if viewAfterSandbox.ActiveTurnID != "" || viewAfterSandbox.SandboxInitiating || viewAfterSandbox.SandboxInitID != "" {
+		t.Fatalf("sessions_view after sandbox succeeded: ActiveTurnID=%q SandboxInitiating=%v SandboxInitID=%q, want empty/false/empty",
+			viewAfterSandbox.ActiveTurnID, viewAfterSandbox.SandboxInitiating, viewAfterSandbox.SandboxInitID)
+	}
+
+	// Start a real main LLM turn and confirm sessions_view reports ActiveTurnID != "".
+	mustRPC(t, c, "send-1", wire.MethodSend, wire.SendParams{
+		Request: agent.Request{Content: "hello", TurnID: "turn-real-1"},
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	var observedTurnID string
+	for time.Now().Before(deadline) {
+		res := decodeAttachResult(t, mustRPC(t, viewer, "view-turn", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sess.SessionID}))
+		if res.ActiveTurnID != "" {
+			observedTurnID = res.ActiveTurnID
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if observedTurnID != "turn-real-1" {
+		t.Fatalf("sessions_view during real turn: ActiveTurnID = %q, want %q", observedTurnID, "turn-real-1")
+	}
+
+	// Wait for turn to finish and confirm ActiveTurnID clears.
+	waitForEventFrame(t, c, 5*time.Second, "turn end", func(ef wire.EventFrame) bool {
+		return ef.Kind == agent.EventKindTurn && ef.End && ef.TurnID == "turn-real-1"
+	})
+	viewAfterTurn := decodeAttachResult(t, mustRPC(t, viewer, "view-3", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sess.SessionID}))
+	if viewAfterTurn.ActiveTurnID != "" {
+		t.Fatalf("sessions_view after turn end: ActiveTurnID = %q, want empty", viewAfterTurn.ActiveTurnID)
+	}
+}

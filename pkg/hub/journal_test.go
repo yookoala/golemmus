@@ -189,3 +189,86 @@ func TestJournalStateSnapshots(t *testing.T) {
 		t.Fatalf("snapshotsPartial kinds = [%s, %s], want [agent_state, executor_state]", snapshotsPartial[0].Kind, snapshotsPartial[1].Kind)
 	}
 }
+
+func TestJournalAttachSnapshotTracksTurnAndSandboxAtomically(t *testing.T) {
+	j := newJournal(16)
+
+	lastSeq, oldestSeq, turnID, sandboxInit, sandboxID := j.attachSnapshot()
+	if lastSeq != 0 || oldestSeq != 0 || turnID != "" || sandboxInit || sandboxID != "" {
+		t.Fatalf("empty snapshot = (%d, %d, %q, %v, %q), want zeroes", lastSeq, oldestSeq, turnID, sandboxInit, sandboxID)
+	}
+
+	// Sandbox startup sets sandboxInitiating without setting activeTurnID.
+	j.append(wire.EventFrame{
+		Seq:  1,
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "init-1",
+			State: agent.SandboxStateRunning,
+		},
+	})
+	lastSeq, oldestSeq, turnID, sandboxInit, sandboxID = j.attachSnapshot()
+	if lastSeq != 1 || oldestSeq != 1 || turnID != "" || !sandboxInit || sandboxID != "init-1" {
+		t.Fatalf("sandbox running snapshot = (%d, %d, %q, %v, %q), want (1, 1, \"\", true, \"init-1\")", lastSeq, oldestSeq, turnID, sandboxInit, sandboxID)
+	}
+
+	// Subagent turn events must NOT set main activeTurnID.
+	j.append(wire.EventFrame{
+		Seq:        2,
+		Kind:       agent.EventKindTurn,
+		SubagentID: "sub-1",
+		TurnID:     "sub-turn-1",
+	})
+	_, _, turnID, sandboxInit, _ = j.attachSnapshot()
+	if turnID != "" || !sandboxInit {
+		t.Fatalf("after subagent turn event: turnID=%q sandboxInit=%v, want \"\" / true", turnID, sandboxInit)
+	}
+
+	// Sandbox completion clears sandboxInitiating.
+	j.append(wire.EventFrame{
+		Seq:  3,
+		Kind: agent.EventKindSandboxStatus,
+		SandboxStatus: &agent.SandboxStatusEvent{
+			ID:    "init-1",
+			State: agent.SandboxStateSucceeded,
+		},
+	})
+	lastSeq, _, turnID, sandboxInit, sandboxID = j.attachSnapshot()
+	if lastSeq != 3 || turnID != "" || sandboxInit || sandboxID != "" {
+		t.Fatalf("after sandbox succeeded: (%d, %q, %v, %q), want (3, \"\", false, \"\")", lastSeq, turnID, sandboxInit, sandboxID)
+	}
+
+	// Main turn start sets activeTurnID; terminal End clears it atomically with seq.
+	j.append(wire.EventFrame{
+		Seq:    4,
+		Kind:   agent.EventKindTurn,
+		TurnID: "turn-main-1",
+	})
+	lastSeq, _, turnID, _, _ = j.attachSnapshot()
+	if lastSeq != 4 || turnID != "turn-main-1" {
+		t.Fatalf("after main turn start: (%d, %q), want (4, \"turn-main-1\")", lastSeq, turnID)
+	}
+
+	j.append(wire.EventFrame{
+		Seq:    5,
+		Kind:   agent.EventKindTurn,
+		TurnID: "turn-main-1",
+		End:    true,
+	})
+	lastSeq, _, turnID, _, _ = j.attachSnapshot()
+	if lastSeq != 5 || turnID != "" {
+		t.Fatalf("after main turn end: (%d, %q), want (5, \"\")", lastSeq, turnID)
+	}
+
+	// clearActiveTurn clears an active turn explicitly (rewind path).
+	j.append(wire.EventFrame{
+		Seq:    6,
+		Kind:   agent.EventKindTurn,
+		TurnID: "turn-main-2",
+	})
+	j.clearActiveTurn()
+	_, _, turnID, _, _ = j.attachSnapshot()
+	if turnID != "" {
+		t.Fatalf("after clearActiveTurn: turnID=%q, want empty", turnID)
+	}
+}

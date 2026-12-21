@@ -824,13 +824,17 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 	h.sup.notifyRuntimeState(runtime, summary.ID, RoleWireController, h.sup.publicState(runtime))
 	ps := runtime.PauseStatus()
 	runtime.pushQueueUpdateTo(c)
+	attachSeq, _, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
 	return wire.SessionsAttachResult{
-		SessionID:     summary.ID,
-		Role:          RoleWireController,
-		AttachSeq:     runtime.Journal.lastSeq(),
-		Session:       &summary,
-		PauseState:    string(ps.State),
-		PauseBlockers: ps.Blockers,
+		SessionID:         summary.ID,
+		Role:              RoleWireController,
+		AttachSeq:         attachSeq,
+		Session:           &summary,
+		PauseState:        string(ps.State),
+		PauseBlockers:     ps.Blockers,
+		ActiveTurnID:      activeTurnID,
+		SandboxInitiating: sandboxInitiating,
+		SandboxInitID:     sandboxInitID,
 	}, ""
 }
 
@@ -874,14 +878,18 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 	if !cold {
 		ps := runtime.PauseStatus()
 		runtime.pushQueueUpdateTo(c)
+		attachSeq, oldestSeq, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
 		return wire.SessionsAttachResult{
-			SessionID:     params.SessionID,
-			Role:          RoleWireController,
-			AttachSeq:     runtime.Journal.lastSeq(),
-			OldestSeq:     runtime.Journal.oldest(),
-			Session:       runtime.sessionSummary(params.SessionID),
-			PauseState:    string(ps.State),
-			PauseBlockers: ps.Blockers,
+			SessionID:         params.SessionID,
+			Role:              RoleWireController,
+			AttachSeq:         attachSeq,
+			OldestSeq:         oldestSeq,
+			Session:           runtime.sessionSummary(params.SessionID),
+			PauseState:        string(ps.State),
+			PauseBlockers:     ps.Blockers,
+			ActiveTurnID:      activeTurnID,
+			SandboxInitiating: sandboxInitiating,
+			SandboxInitID:     sandboxInitID,
 		}, ""
 	}
 
@@ -923,14 +931,18 @@ func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string
 	if !cold {
 		ps := runtime.PauseStatus()
 		runtime.pushQueueUpdateTo(c)
+		attachSeq, oldestSeq, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
 		return wire.SessionsAttachResult{
-			SessionID:     params.SessionID,
-			Role:          RoleWireController,
-			AttachSeq:     runtime.Journal.lastSeq(),
-			OldestSeq:     runtime.Journal.oldest(),
-			Session:       runtime.sessionSummary(params.SessionID),
-			PauseState:    string(ps.State),
-			PauseBlockers: ps.Blockers,
+			SessionID:         params.SessionID,
+			Role:              RoleWireController,
+			AttachSeq:         attachSeq,
+			OldestSeq:         oldestSeq,
+			Session:           runtime.sessionSummary(params.SessionID),
+			PauseState:        string(ps.State),
+			PauseBlockers:     ps.Blockers,
+			ActiveTurnID:      activeTurnID,
+			SandboxInitiating: sandboxInitiating,
+			SandboxInitID:     sandboxInitID,
 		}, ""
 	}
 	return h.prepareColdAttach(c, runtime, params.SessionID, "sessions_takeover")
@@ -964,14 +976,18 @@ func (h *Hub) prepareColdAttach(c *conn, runtime *Runtime, sessionID, method str
 		return nil, fmt.Sprintf("%s: baseline window: %v", method, windowErr)
 	}
 	summary := sessionSummaryOf(handoff.Session())
+	attachSeq, _, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
 	return wire.SessionsAttachResult{
-		SessionID:  sessionID,
-		Role:       RoleWireController,
-		AttachID:   attachID,
-		Session:    &summary,
-		Window:     &window,
-		TotalItems: totalItems,
-		AttachSeq:  runtime.Journal.lastSeq(),
+		SessionID:         sessionID,
+		Role:              RoleWireController,
+		AttachID:          attachID,
+		Session:           &summary,
+		Window:            &window,
+		TotalItems:        totalItems,
+		AttachSeq:         attachSeq,
+		ActiveTurnID:      activeTurnID,
+		SandboxInitiating: sandboxInitiating,
+		SandboxInitID:     sandboxInitID,
 	}, ""
 }
 
@@ -1008,14 +1024,18 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, h.sup.publicState(runtime))
 	ps := runtime.PauseStatus()
 	runtime.pushQueueUpdateTo(c)
+	attachSeq, oldestSeq, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
 	return wire.SessionsAttachResult{
-		SessionID:     params.SessionID,
-		Role:          RoleWireViewer,
-		AttachSeq:     runtime.Journal.lastSeq(),
-		OldestSeq:     runtime.Journal.oldest(),
-		Session:       runtime.sessionSummary(params.SessionID),
-		PauseState:    string(ps.State),
-		PauseBlockers: ps.Blockers,
+		SessionID:         params.SessionID,
+		Role:              RoleWireViewer,
+		AttachSeq:         attachSeq,
+		OldestSeq:         oldestSeq,
+		Session:           runtime.sessionSummary(params.SessionID),
+		PauseState:        string(ps.State),
+		PauseBlockers:     ps.Blockers,
+		ActiveTurnID:      activeTurnID,
+		SandboxInitiating: sandboxInitiating,
+		SandboxInitID:     sandboxInitID,
 	}, ""
 }
 
