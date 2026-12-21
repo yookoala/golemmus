@@ -359,3 +359,240 @@ func TestRemoteProbeScriptIsSingleLineAndReadRemoteConfig(t *testing.T) {
 		t.Fatalf("ReadRemoteConfig = %q, err=%v", string(got), err)
 	}
 }
+
+func TestProbeExecutorAndCompatibility(t *testing.T) {
+	target := Target{Host: "devbox"}
+	cases := []struct {
+		name       string
+		probeOut   string
+		localVer   string
+		wantStatus CompatStatus
+		wantPath   string
+	}{
+		{
+			name: "missing executor",
+			probeOut: strings.Join([]string{
+				"OS=linux",
+				"ARCH=x86_64",
+				"BIN_DIR=/home/alice/.local/bin",
+				"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+				"BIN_EXISTS=1",
+				`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+				"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+				"EXEC_EXISTS=0",
+				"EXEC_VER=",
+			}, "\n"),
+			localVer:   "v0.12.5 (abc1234)",
+			wantStatus: CompatMissing,
+			wantPath:   "/home/alice/.local/bin/golemmus-executor",
+		},
+		{
+			name: "outdated executor semver",
+			probeOut: strings.Join([]string{
+				"OS=linux",
+				"ARCH=x86_64",
+				"BIN_DIR=/home/alice/.local/bin",
+				"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+				"EXEC_EXISTS=1",
+				"EXEC_VER=v0.12.1 (1111111)",
+			}, "\n"),
+			localVer:   "v0.12.5 (abc1234)",
+			wantStatus: CompatOutdated,
+			wantPath:   "/home/alice/.local/bin/golemmus-executor",
+		},
+		{
+			name: "different executor commit",
+			probeOut: strings.Join([]string{
+				"OS=linux",
+				"ARCH=x86_64",
+				"BIN_DIR=/home/alice/.local/bin",
+				"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+				"EXEC_EXISTS=1",
+				"EXEC_VER=v0.12.5 (oldhash)",
+			}, "\n"),
+			localVer:   "v0.12.5 (abc1234)",
+			wantStatus: CompatOutdated,
+			wantPath:   "/home/alice/.local/bin/golemmus-executor",
+		},
+		{
+			name: "up to date executor",
+			probeOut: strings.Join([]string{
+				"OS=linux",
+				"ARCH=x86_64",
+				"BIN_DIR=/home/alice/.local/bin",
+				"EXEC_PATH=/home/alice/.local/share/golemmus/bin/golemmus-executor-linux-amd64",
+				"EXEC_EXISTS=1",
+				"EXEC_VER=v0.12.5 (abc1234)",
+			}, "\n"),
+			localVer:   "v0.12.5 (abc1234)",
+			wantStatus: CompatUpToDate,
+			wantPath:   "/home/alice/.local/share/golemmus/bin/golemmus-executor-linux-amd64",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeSSHRunner{
+				runFn: func(call fakeSSHCall) (SSHResult, error) {
+					return SSHResult{Stdout: tc.probeOut}, nil
+				},
+			}
+			probe, err := ProbeRemote(context.Background(), runner, target)
+			if err != nil {
+				t.Fatalf("ProbeRemote: %v", err)
+			}
+			if probe.ExecutorPath != tc.wantPath {
+				t.Fatalf("ExecutorPath = %q, want %q", probe.ExecutorPath, tc.wantPath)
+			}
+			status, _ := CheckExecutorCompatibility(probe, tc.localVer)
+			if status != tc.wantStatus {
+				t.Fatalf("CheckExecutorCompatibility = %q, want %q", status, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestInstallOrUpdateRemoteBinariesAndStaticCheck(t *testing.T) {
+	target := Target{Host: "devbox"}
+	verifiedOut := strings.Join([]string{
+		"OS=linux",
+		"ARCH=x86_64",
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+	}, "\n")
+
+	// 1. Direct upload of both binaries when executor is static.
+	dir := t.TempDir()
+	localHub := filepath.Join(dir, "golemmus-hub")
+	localExec := filepath.Join(dir, "golemmus-executor")
+	if err := os.WriteFile(localHub, []byte("HUB-BIN"), 0755); err != nil {
+		t.Fatalf("write hub: %v", err)
+	}
+	if err := os.WriteFile(localExec, []byte("STATIC-EXEC-BIN"), 0755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+
+	runner := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "uname -s") {
+				return SSHResult{Stdout: verifiedOut}, nil
+			}
+			return SSHResult{}, nil
+		},
+	}
+	probe := &RemoteProbe{OS: "linux", Arch: "x86_64", GoArch: "amd64", BinDir: "/home/alice/.local/bin"}
+	after, err := InstallOrUpdateRemoteBinaries(context.Background(), runner, target, probe, InstallOptions{
+		LocalHubPath:      localHub,
+		LocalExecutorPath: localExec,
+		LocalGOOS:         "linux",
+		LocalGOARCH:       "amd64",
+	})
+	if err != nil {
+		t.Fatalf("InstallOrUpdateRemoteBinaries: %v", err)
+	}
+	if !after.BinaryExists || !after.ExecutorExists || after.ExecutorVersion != "v0.12.5 (abc1234)" {
+		t.Fatalf("post-install probe = %+v", after)
+	}
+	if len(runner.calls) != 3 {
+		t.Fatalf("expected 3 SSH calls (hub upload, executor upload, re-probe), got %d", len(runner.calls))
+	}
+	if string(runner.calls[0].stdin) != "HUB-BIN" || !strings.Contains(runner.calls[0].script, "golemmus-hub") {
+		t.Fatalf("unexpected hub upload call: %+v", runner.calls[0])
+	}
+	if string(runner.calls[1].stdin) != "STATIC-EXEC-BIN" || !strings.Contains(runner.calls[1].script, "golemmus-executor") {
+		t.Fatalf("unexpected executor upload call: %+v", runner.calls[1])
+	}
+
+	// 2. Dynamic local executor binary (containing /ld-linux) is rejected for direct upload and falls back to cross-compile.
+	dynExec := filepath.Join(dir, "golemmus-executor-dyn")
+	if err := os.WriteFile(dynExec, []byte("ELF.../lib64/ld-linux-x86-64.so.2..."), 0755); err != nil {
+		t.Fatalf("write dyn exec: %v", err)
+	}
+	runner2 := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "uname -s") {
+				return SSHResult{Stdout: verifiedOut}, nil
+			}
+			return SSHResult{}, nil
+		},
+	}
+	crossExecCalled := false
+	_, err = InstallOrUpdateRemoteBinaries(context.Background(), runner2, target, probe, InstallOptions{
+		LocalHubPath:      localHub,
+		LocalExecutorPath: dynExec,
+		LocalGOOS:         "linux",
+		LocalGOARCH:       "amd64",
+		CrossCompileExecutorFn: func(_ context.Context, goos, goarch, outPath string) error {
+			crossExecCalled = goos == "linux" && goarch == "amd64"
+			return os.WriteFile(outPath, []byte("CROSS-STATIC-EXEC"), 0755)
+		},
+	})
+	if err != nil || !crossExecCalled {
+		t.Fatalf("expected dynamic executor to fall back to cross-compile: err=%v crossExecCalled=%v", err, crossExecCalled)
+	}
+	if string(runner2.calls[1].stdin) != "CROSS-STATIC-EXEC" {
+		t.Fatalf("uploaded executor stdin = %q, want CROSS-STATIC-EXEC", string(runner2.calls[1].stdin))
+	}
+
+	// 3. Remote go install fallback uses CGO_ENABLED=0 for golemmus-executor.
+	runner3 := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "uname -s") {
+				return SSHResult{Stdout: verifiedOut}, nil
+			}
+			return SSHResult{}, nil
+		},
+	}
+	probeGo := &RemoteProbe{OS: "linux", Arch: "x86_64", GoArch: "amd64", BinDir: "/home/alice/bin", GoVersion: "go version go1.24.0 linux/amd64"}
+	_, err = InstallOrUpdateRemoteBinaries(context.Background(), runner3, target, probeGo, InstallOptions{
+		LocalGOOS:    "darwin",
+		LocalGOARCH:  "arm64",
+		LocalVersion: "v0.12.5",
+	})
+	if err != nil {
+		t.Fatalf("remote go install dual binaries: %v", err)
+	}
+	if !strings.Contains(runner3.calls[1].script, "CGO_ENABLED=0 GOBIN='/home/alice/bin' go install 'github.com/yookoala/golemmus/cmd/golemmus-executor@v0.12.5'") {
+		t.Fatalf("unexpected remote executor go install script: %s", runner3.calls[1].script)
+	}
+}
+
+func TestShutdownRemoteDaemonAndLdflags(t *testing.T) {
+	if got := buildVersionLdflags("v0.12.5", "abc1234"); got != "-X main.versionTag=v0.12.5 -X main.commitHash=abc1234" {
+		t.Fatalf("buildVersionLdflags = %q", got)
+	}
+	if got := buildVersionLdflags("v0.12.5 (abc1234)", ""); got != "-X main.versionTag=v0.12.5 -X main.commitHash=abc1234" {
+		t.Fatalf("buildVersionLdflags with parens = %q", got)
+	}
+
+	target := Target{Host: "devbox"}
+	runner := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "--if-idle") {
+				return SSHResult{Stdout: `{"running":true,"busy":true,"busy_sessions":2,"shutdown":false,"message":"busy"}`}, nil
+			}
+			return SSHResult{Stdout: `{"running":true,"shutdown":true,"message":"shut down"}`}, nil
+		},
+	}
+
+	rep, err := ShutdownRemoteDaemon(context.Background(), runner, target, "/home/a/.local/bin/golemmus-hub", false)
+	if err != nil || !rep.Running || !rep.Busy || rep.BusySessions != 2 || rep.Shutdown {
+		t.Fatalf("idle shutdown report = %+v, err=%v", rep, err)
+	}
+	if !strings.Contains(runner.calls[0].script, "shutdown --if-idle --json") {
+		t.Fatalf("expected --if-idle in script: %s", runner.calls[0].script)
+	}
+
+	rep2, err := ShutdownRemoteDaemon(context.Background(), runner, target, "/home/a/.local/bin/golemmus-hub", true)
+	if err != nil || !rep2.Running || !rep2.Shutdown {
+		t.Fatalf("force shutdown report = %+v, err=%v", rep2, err)
+	}
+	if strings.Contains(runner.calls[1].script, "--if-idle") || !strings.Contains(runner.calls[1].script, "shutdown --json") {
+		t.Fatalf("expected force shutdown without --if-idle: %s", runner.calls[1].script)
+	}
+}

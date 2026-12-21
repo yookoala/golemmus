@@ -25,6 +25,9 @@ type RemoteProbe struct {
 	GoVersion         string
 	ConfigPath        string
 	ConfigExists      bool
+	ExecutorPath      string
+	ExecutorExists    bool
+	ExecutorVersion   string
 }
 
 // CompatStatus classifies the remote golemmus-hub binary against the local client.
@@ -40,7 +43,7 @@ const (
 // remoteProbeScript is intentionally a single-line POSIX script (no literal
 // newlines) so it can be safely passed through any remote login shell,
 // including csh/tcsh, via `sh -lc '...'`.
-const remoteProbeScript = `OS=$(uname -s | tr '[:upper:]' '[:lower:]'); ARCH=$(uname -m); BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"; BIN_PATH="$BIN_DIR/golemmus-hub"; BIN_EXISTS=0; FOUND_BIN=""; if [ -x "$BIN_PATH" ]; then BIN_EXISTS=1; FOUND_BIN="$BIN_PATH"; elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then BIN_EXISTS=1; FOUND_BIN="$FOUND_PATH"; fi; VER_JSON=""; VER_PLAIN=""; if [ "$BIN_EXISTS" = "1" ]; then VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true); if [ -z "$VER_JSON" ]; then VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true); fi; fi; GO_VER=$(go version 2>/dev/null || true); CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"; CFG_EXISTS=0; if [ -f "$CFG_PATH" ]; then CFG_EXISTS=1; fi; printf 'OS=%s\nARCH=%s\nBIN_DIR=%s\nBIN_PATH=%s\nBIN_EXISTS=%s\nVER_JSON=%s\nVER_PLAIN=%s\nGO_VER=%s\nCFG_PATH=%s\nCFG_EXISTS=%s\n' "$OS" "$ARCH" "$BIN_DIR" "${FOUND_BIN:-$BIN_PATH}" "$BIN_EXISTS" "$VER_JSON" "$VER_PLAIN" "$GO_VER" "$CFG_PATH" "$CFG_EXISTS"`
+const remoteProbeScript = `OS=$(uname -s | tr '[:upper:]' '[:lower:]'); ARCH=$(uname -m); BIN_DIR="${XDG_USER_BIN:-$HOME/.local/bin}"; BIN_PATH="$BIN_DIR/golemmus-hub"; BIN_EXISTS=0; FOUND_BIN=""; if [ -x "$BIN_PATH" ]; then BIN_EXISTS=1; FOUND_BIN="$BIN_PATH"; elif FOUND_PATH=$(command -v golemmus-hub 2>/dev/null); then BIN_EXISTS=1; FOUND_BIN="$FOUND_PATH"; fi; VER_JSON=""; VER_PLAIN=""; if [ "$BIN_EXISTS" = "1" ]; then VER_JSON=$("$FOUND_BIN" version --json 2>/dev/null || true); if [ -z "$VER_JSON" ]; then VER_PLAIN=$("$FOUND_BIN" version 2>/dev/null || true); fi; fi; EXEC_PATH="$BIN_DIR/golemmus-executor"; EXEC_EXISTS=0; FOUND_EXEC=""; if [ -x "$EXEC_PATH" ]; then EXEC_EXISTS=1; FOUND_EXEC="$EXEC_PATH"; elif FOUND_EP=$(command -v golemmus-executor 2>/dev/null); then EXEC_EXISTS=1; FOUND_EXEC="$FOUND_EP"; else CASE_ARCH="$ARCH"; case "$ARCH" in x86_64) CASE_ARCH=amd64;; aarch64) CASE_ARCH=arm64;; esac; CACHE_EXEC="${XDG_DATA_HOME:-$HOME/.local/share}/golemmus/bin/golemmus-executor-linux-$CASE_ARCH"; if [ -x "$CACHE_EXEC" ]; then EXEC_EXISTS=1; FOUND_EXEC="$CACHE_EXEC"; fi; fi; EXEC_VER=""; if [ "$EXEC_EXISTS" = "1" ]; then EXEC_VER=$("$FOUND_EXEC" version 2>/dev/null || true); fi; GO_VER=$(go version 2>/dev/null || true); CFG_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/golemmus/config.yaml"; CFG_EXISTS=0; if [ -f "$CFG_PATH" ]; then CFG_EXISTS=1; fi; printf 'OS=%s\nARCH=%s\nBIN_DIR=%s\nBIN_PATH=%s\nBIN_EXISTS=%s\nVER_JSON=%s\nVER_PLAIN=%s\nEXEC_PATH=%s\nEXEC_EXISTS=%s\nEXEC_VER=%s\nGO_VER=%s\nCFG_PATH=%s\nCFG_EXISTS=%s\n' "$OS" "$ARCH" "$BIN_DIR" "${FOUND_BIN:-$BIN_PATH}" "$BIN_EXISTS" "$VER_JSON" "$VER_PLAIN" "${FOUND_EXEC:-$EXEC_PATH}" "$EXEC_EXISTS" "$EXEC_VER" "$GO_VER" "$CFG_PATH" "$CFG_EXISTS"`
 
 // MapGoArch translates `uname -m` values to Go GOARCH names.
 func MapGoArch(unameArch string) string {
@@ -96,6 +99,12 @@ func ProbeRemote(ctx context.Context, runner SSHRunner, target Target) (*RemoteP
 			probe.ConfigPath = strings.TrimSpace(v)
 		case "CFG_EXISTS":
 			probe.ConfigExists = strings.TrimSpace(v) == "1"
+		case "EXEC_PATH":
+			probe.ExecutorPath = strings.TrimSpace(v)
+		case "EXEC_EXISTS":
+			probe.ExecutorExists = strings.TrimSpace(v) == "1"
+		case "EXEC_VER":
+			probe.ExecutorVersion = strings.TrimSpace(v)
 		}
 	}
 	if probe.BinaryExists {
@@ -146,6 +155,49 @@ func CheckCompatibility(probe *RemoteProbe, localVersion, localCommit string) (C
 		return CompatOutdated, fmt.Sprintf("installed commit %s differs from local %s", probe.InstalledCommit, localCommit)
 	}
 	return CompatUpToDate, fmt.Sprintf("installed %s (protocol v%d) is compatible", nonEmpty(probe.InstalledVersion, "dev"), probe.InstalledProtocol)
+}
+
+// CheckExecutorCompatibility classifies the remote golemmus-executor binary
+// relative to the expected local version string (e.g. "v0.12.5 (abc1234)" or "v0.12.5").
+func CheckExecutorCompatibility(probe *RemoteProbe, localVersion string) (CompatStatus, string) {
+	if probe == nil || !probe.ExecutorExists {
+		return CompatMissing, "golemmus-executor is not installed on the remote host"
+	}
+	remoteVer := strings.TrimSpace(probe.ExecutorVersion)
+	wantVer := strings.TrimSpace(localVersion)
+	if remoteVer == "" {
+		return CompatOutdated, "installed golemmus-executor version could not be determined"
+	}
+	if wantVer != "" && remoteVer == wantVer {
+		return CompatUpToDate, fmt.Sprintf("installed %s is up to date", remoteVer)
+	}
+	localSem, localOK := parseSemver(wantVer)
+	remoteSem, remoteOK := parseSemver(remoteVer)
+	localCommit := extractVersionCommit(wantVer)
+	remoteCommit := extractVersionCommit(remoteVer)
+	if localOK && remoteOK {
+		cmp := compareSemver(remoteSem, localSem)
+		if cmp < 0 {
+			return CompatOutdated, fmt.Sprintf("installed %s is older than local %s", remoteVer, wantVer)
+		}
+		if cmp == 0 && localCommit != "" && remoteCommit != "" && remoteCommit != localCommit {
+			return CompatOutdated, fmt.Sprintf("installed %s differs from local %s", remoteVer, wantVer)
+		}
+		return CompatUpToDate, fmt.Sprintf("installed %s is up to date", remoteVer)
+	}
+	if wantVer != "" && wantVer != "dev" && remoteVer != wantVer {
+		return CompatOutdated, fmt.Sprintf("installed %s differs from local %s", remoteVer, wantVer)
+	}
+	return CompatUpToDate, fmt.Sprintf("installed %s is compatible", remoteVer)
+}
+
+func extractVersionCommit(raw string) string {
+	start := strings.LastIndexByte(raw, '(')
+	end := strings.LastIndexByte(raw, ')')
+	if start >= 0 && end > start+1 {
+		return strings.TrimSpace(raw[start+1 : end])
+	}
+	return ""
 }
 
 func nonEmpty(v, fallback string) string {
