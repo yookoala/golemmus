@@ -108,6 +108,7 @@ func deduplicateMounts(mounts []executor.MountSpec) []executor.MountSpec {
 type Runner interface {
 	HostArch(ctx context.Context) (unameArch, goArch string, err error)
 	EnsureExecutorBinary(ctx context.Context, goArch, expectedVersion string, onLine func(string)) (string, error)
+	ImageExists(ctx context.Context, imageRef string) (bool, error)
 	PullImage(ctx context.Context, imageRef string, onLine func(string)) error
 	BuildContainerfile(ctx context.Context, containerfilePath, imageTag string, onLine func(string)) error
 	RunContainer(ctx context.Context, spec ContainerRunSpec, onLine func(string)) (string, error)
@@ -135,6 +136,24 @@ func (ExecRunner) HostArch(_ context.Context) (string, string, error) {
 
 func (ExecRunner) EnsureExecutorBinary(ctx context.Context, goArch, expectedVersion string, onLine func(string)) (string, error) {
 	return EnsureHostExecutorBinary(ctx, goArch, expectedVersion, onLine)
+}
+
+func (ExecRunner) ImageExists(ctx context.Context, imageRef string) (bool, error) {
+	if strings.TrimSpace(imageRef) == "" {
+		return false, nil
+	}
+	err := exec.CommandContext(ctx, "podman", "image", "exists", imageRef).Run()
+	if err == nil {
+		return true, nil
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, fmt.Errorf("podman image exists %s: %w", imageRef, err)
 }
 
 func (ExecRunner) PullImage(ctx context.Context, imageRef string, onLine func(string)) error {

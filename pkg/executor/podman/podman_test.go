@@ -387,6 +387,7 @@ func TestCloseStopsAndRemovesPodmanContainer(t *testing.T) {
 type fakePodmanRunner struct {
 	mu           sync.Mutex
 	binPath      string
+	existingImgs map[string]bool
 	pullLines    []string
 	buildLines   []string
 	pulledImages []string
@@ -398,6 +399,9 @@ type fakePodmanRunner struct {
 	lastCID      string
 	removed      []string
 	runErr       error
+	blockPullCh  chan struct{}
+	pullStarted  chan struct{}
+	pullOnce     sync.Once
 }
 
 type fakeContainer struct {
@@ -433,14 +437,32 @@ func (r *fakePodmanRunner) EnsureExecutorBinary(context.Context, string, string,
 	return r.binPath, nil
 }
 
-func (r *fakePodmanRunner) PullImage(_ context.Context, imageRef string, onLine func(string)) error {
+func (r *fakePodmanRunner) ImageExists(_ context.Context, imageRef string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.existingImgs[imageRef], nil
+}
+
+func (r *fakePodmanRunner) PullImage(ctx context.Context, imageRef string, onLine func(string)) error {
 	r.mu.Lock()
 	r.pulledImages = append(r.pulledImages, imageRef)
 	lines := append([]string(nil), r.pullLines...)
+	blockCh := r.blockPullCh
+	startedCh := r.pullStarted
 	r.mu.Unlock()
+	if startedCh != nil {
+		r.pullOnce.Do(func() { close(startedCh) })
+	}
 	for _, l := range lines {
 		if onLine != nil {
 			onLine(l)
+		}
+	}
+	if blockCh != nil {
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	return nil
@@ -555,5 +577,189 @@ func TestEnsureHostExecutorBinaryReusesMatchingCache(t *testing.T) {
 	}
 	if got != cacheBin {
 		t.Fatalf("EnsureHostExecutorBinary = %q, want %q", got, cacheBin)
+	}
+}
+
+func TestPullOnlyWhenImageMissing(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakePodmanRunner(t)
+	runner.existingImgs = map[string]bool{
+		"ghcr.io/golemmus/devcontainer:latest": true,
+	}
+
+	sbCached, err := podman.NewLightSandboxExecutor(podman.Config{
+		Profile: db.LightSandboxProfile{
+			ID:         "prof-cached",
+			Name:       "Cached",
+			SourceType: db.SandboxSourceImage,
+			ImageRef:   "ghcr.io/golemmus/devcontainer:latest",
+		},
+		LocalSessionKey: "sess-cached",
+		WorkDir:         workDir,
+		ExpectedVersion: "test-version",
+		Runner:          runner,
+	})
+	if err != nil {
+		t.Fatalf("NewLightSandboxExecutor(cached): %v", err)
+	}
+	defer sbCached.Close()
+
+	if _, err := sbCached.StartInitial(context.Background(), nil); err != nil {
+		t.Fatalf("StartInitial(cached): %v", err)
+	}
+	if len(runner.pulledImages) != 0 {
+		t.Fatalf("expected 0 pulls for cached image, got %#v", runner.pulledImages)
+	}
+
+	sbMissing, err := podman.NewLightSandboxExecutor(podman.Config{
+		Profile: db.LightSandboxProfile{
+			ID:         "prof-missing-img",
+			Name:       "Missing",
+			SourceType: db.SandboxSourceImage,
+			ImageRef:   "ghcr.io/golemmus/other:latest",
+		},
+		LocalSessionKey: "sess-missing-img",
+		WorkDir:         workDir,
+		ExpectedVersion: "test-version",
+		Runner:          runner,
+	})
+	if err != nil {
+		t.Fatalf("NewLightSandboxExecutor(missing): %v", err)
+	}
+	defer sbMissing.Close()
+
+	if _, err := sbMissing.StartInitial(context.Background(), nil); err != nil {
+		t.Fatalf("StartInitial(missing): %v", err)
+	}
+	if len(runner.pulledImages) != 1 || runner.pulledImages[0] != "ghcr.io/golemmus/other:latest" {
+		t.Fatalf("expected 1 pull for missing image, got %#v", runner.pulledImages)
+	}
+}
+
+func TestLightSandboxExecutorBashRunnerForwarding(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakePodmanRunner(t)
+	runner.existingImgs = map[string]bool{"ghcr.io/golemmus/devcontainer:latest": true}
+
+	sb, err := podman.NewLightSandboxExecutor(podman.Config{
+		Profile: db.LightSandboxProfile{
+			ID:         "prof-bash",
+			Name:       "Bash Sandbox",
+			SourceType: db.SandboxSourceImage,
+			ImageRef:   "ghcr.io/golemmus/devcontainer:latest",
+		},
+		LocalSessionKey: "sess-bash",
+		WorkDir:         workDir,
+		ExpectedVersion: "test-version",
+		Runner:          runner,
+	})
+	if err != nil {
+		t.Fatalf("NewLightSandboxExecutor: %v", err)
+	}
+	defer sb.Close()
+
+	jobID, err := sb.StartBash(context.Background(), executor.BashStartRequest{
+		Command: "echo hello-sandbox-bash",
+		WorkDir: workDir,
+	})
+	if err != nil {
+		t.Fatalf("StartBash: %v", err)
+	}
+	snap, err := sb.ReadBash(context.Background(), jobID, 0, 2*time.Second)
+	if err != nil {
+		t.Fatalf("ReadBash: %v", err)
+	}
+	var out strings.Builder
+	for _, ch := range snap.Chunks {
+		out.WriteString(ch.Data)
+	}
+	if !strings.Contains(out.String(), "hello-sandbox-bash") {
+		t.Fatalf("ReadBash output = %q, want hello-sandbox-bash", out.String())
+	}
+
+	// Start a long-running job and terminate it cleanly.
+	sleepJobID, err := sb.StartBash(context.Background(), executor.BashStartRequest{
+		Command: "sleep 30",
+		WorkDir: workDir,
+	})
+	if err != nil {
+		t.Fatalf("StartBash(sleep): %v", err)
+	}
+	if err := sb.TerminateBash(context.Background(), sleepJobID); err != nil {
+		t.Fatalf("TerminateBash: %v", err)
+	}
+}
+
+func TestStartBackgroundSingleFlightWaitAndContextCancel(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakePodmanRunner(t)
+	runner.blockPullCh = make(chan struct{})
+	runner.pullStarted = make(chan struct{})
+
+	sb, err := podman.NewLightSandboxExecutor(podman.Config{
+		Profile: db.LightSandboxProfile{
+			ID:         "prof-bg",
+			Name:       "Background Sandbox",
+			SourceType: db.SandboxSourceImage,
+			ImageRef:   "ghcr.io/golemmus/devcontainer:latest",
+		},
+		LocalSessionKey: "sess-bg",
+		WorkDir:         workDir,
+		ExpectedVersion: "test-version",
+		Runner:          runner,
+	})
+	if err != nil {
+		t.Fatalf("NewLightSandboxExecutor: %v", err)
+	}
+	defer sb.Close()
+
+	doneCh := sb.StartBackground(context.Background(), nil)
+
+	select {
+	case <-runner.pullStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background pull to start")
+	}
+
+	// 1. A caller with a cancelled context unblocks without aborting background startup.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelWait()
+	if _, err := sb.ExecuteWorkspaceTool(waitCtx, "bash", `{"command":"pwd"}`); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancelled caller err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 2. Two concurrent callers wait for background startup to complete.
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, callErr := sb.ExecuteWorkspaceTool(context.Background(), "bash", `{"command":"echo ready"}`)
+			if callErr != nil {
+				errs[idx] = callErr
+				return
+			}
+			if res.Status != "success" {
+				errs[idx] = errors.New(res.Message)
+			}
+		}(i)
+	}
+
+	// Release the background pull so startup completes.
+	close(runner.blockPullCh)
+
+	res := <-doneCh
+	if res.Err != nil {
+		t.Fatalf("StartBackground failed: %v", res.Err)
+	}
+	wg.Wait()
+	for i, callErr := range errs {
+		if callErr != nil {
+			t.Fatalf("waiting caller %d failed: %v", i, callErr)
+		}
+	}
+	if len(runner.runSpecs) != 1 {
+		t.Fatalf("expected exactly 1 container started via single-flight, got %d", len(runner.runSpecs))
 	}
 }

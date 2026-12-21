@@ -251,11 +251,16 @@ func (m *BashJobManager) resolveRunner() (executor.BashRunner, tool.ToolExecutor
 				if runner, ok := exec.(executor.BashRunner); ok {
 					return runner, nil
 				}
+				if raw, ok := exec.(executor.Executor); ok {
+					if runner, ok := unwrapExecutor(raw).(executor.BashRunner); ok {
+						return runner, nil
+					}
+				}
 				return nil, exec
 			}
 		}
 		if exec := m.agent.spec.ActiveExecutor(); exec != nil {
-			if runner, ok := exec.(executor.BashRunner); ok {
+			if runner, ok := unwrapExecutor(exec).(executor.BashRunner); ok {
 				return runner, nil
 			}
 			return nil, exec

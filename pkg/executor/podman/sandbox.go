@@ -39,6 +39,21 @@ type Config struct {
 	Hooks           RestartHooks
 }
 
+// StartResult reports the outcome of a background sandbox startup.
+type StartResult struct {
+	Warnings string
+	Err      error
+}
+
+type sandboxStartFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	remote   *executor.RemoteExecutor
+	warnings string
+	output   string
+	err      error
+}
+
 // LightSandboxExecutor runs workspace tools inside a local Podman container via
 // the golemmus-executor JSON-RPC bridge, checking container liveness before
 // every operation and automatically restarting with identical configuration.
@@ -61,7 +76,10 @@ type LightSandboxExecutor struct {
 	closed      bool
 	containerID string
 	remote      *executor.RemoteExecutor
+	starting    *sandboxStartFlight
 }
+
+var _ executor.BashRunner = (*LightSandboxExecutor)(nil)
 
 func NewLightSandboxExecutor(cfg Config) (*LightSandboxExecutor, error) {
 	var containerfilePath string
@@ -219,12 +237,151 @@ func (e *LightSandboxExecutor) Identity() executor.Identity {
 // connects the JSON-RPC bridge, and creates the initial workspace session.
 func (e *LightSandboxExecutor) StartInitial(ctx context.Context, onProgress func(stage, warnings string)) (string, error) {
 	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
 	if e.closed {
+		e.lifecycleMu.Unlock()
 		return "", errors.New("sandbox executor is closed")
 	}
-	warnings, _, err := e.startContainerLocked(ctx, onProgress)
-	return warnings, err
+	flight := e.starting
+	if flight == nil {
+		flight = e.launchFlightLocked(ctx, onProgress, false)
+	}
+	e.lifecycleMu.Unlock()
+
+	select {
+	case <-flight.done:
+		return flight.warnings, flight.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// StartBackground kicks off container startup in a background goroutine if not
+// already running or starting. Concurrent workspace tool calls wait on the
+// same in-flight startup until it completes. Returns a channel that receives
+// one StartResult and closes once startup finishes.
+func (e *LightSandboxExecutor) StartBackground(ctx context.Context, onProgress func(stage, warnings string)) <-chan StartResult {
+	resCh := make(chan StartResult, 1)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.lifecycleMu.Lock()
+	if e.closed {
+		e.lifecycleMu.Unlock()
+		resCh <- StartResult{Err: errors.New("sandbox executor is closed")}
+		close(resCh)
+		return resCh
+	}
+	if e.containerID != "" && e.remote != nil && e.starting == nil {
+		e.lifecycleMu.Unlock()
+		resCh <- StartResult{}
+		close(resCh)
+		return resCh
+	}
+	flight := e.starting
+	if flight == nil {
+		flight = e.launchFlightLocked(ctx, onProgress, false)
+	}
+	e.lifecycleMu.Unlock()
+
+	go func() {
+		<-flight.done
+		resCh <- StartResult{Warnings: flight.warnings, Err: flight.err}
+		close(resCh)
+	}()
+	return resCh
+}
+
+// launchFlightLocked starts a single-flight container startup goroutine.
+// Caller must hold e.lifecycleMu.
+func (e *LightSandboxExecutor) launchFlightLocked(parentCtx context.Context, onProgress func(stage, warnings string), emitRestartHooks bool) *sandboxStartFlight {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	startCtx, cancel := context.WithCancel(parentCtx)
+	flight := &sandboxStartFlight{
+		done:   make(chan struct{}),
+		cancel: cancel,
+	}
+	e.starting = flight
+
+	go func() {
+		defer cancel()
+		cid, remote, warnings, output, err := e.buildAndStartContainer(startCtx, onProgress)
+
+		var oldRemote *executor.RemoteExecutor
+		var oldCID string
+		var hooks RestartHooks
+		var updatedIdentity executor.Identity
+		var wasClosed bool
+
+		e.lifecycleMu.Lock()
+		wasClosed = e.closed
+		if wasClosed {
+			if remote != nil {
+				oldRemote = remote
+			}
+			if cid != "" {
+				oldCID = cid
+			}
+			flight.warnings = warnings
+			flight.output = output
+			flight.err = errors.New("sandbox executor is closed")
+		} else if err != nil {
+			flight.warnings = warnings
+			flight.output = output
+			flight.err = err
+			if emitRestartHooks {
+				hooks = e.getHooks()
+			}
+		} else {
+			oldRemote = e.remote
+			oldCID = e.containerID
+			e.containerID = cid
+			e.remote = remote
+			flight.remote = remote
+			flight.warnings = warnings
+			flight.output = output
+			if emitRestartHooks {
+				hooks = e.getHooks()
+				updatedIdentity = e.Identity()
+			}
+		}
+		if e.starting == flight {
+			e.starting = nil
+		}
+		e.lifecycleMu.Unlock()
+
+		if oldRemote != nil {
+			_ = oldRemote.Close()
+		}
+		if oldCID != "" && (wasClosed || oldCID != cid) {
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = e.runner.RemoveContainer(rmCtx, oldCID)
+			rmCancel()
+		}
+
+		if emitRestartHooks {
+			if err != nil {
+				if hooks.OnFailed != nil {
+					hooks.OnFailed(err, output)
+				}
+			} else if !wasClosed {
+				if hooks.OnRestarted != nil {
+					hooks.OnRestarted(warnings, updatedIdentity)
+				}
+			}
+		}
+
+		close(flight.done)
+	}()
+
+	return flight
+}
+
+func (e *LightSandboxExecutor) isClosed() bool {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	return e.closed
 }
 
 func (e *LightSandboxExecutor) ExecuteWorkspaceTool(ctx context.Context, name, input string) (tool.ToolExecutionResult, error) {
@@ -249,6 +406,31 @@ func (e *LightSandboxExecutor) ExecuteTool(ctx context.Context, req executor.Too
 	return remote.ExecuteTool(ctx, req)
 }
 
+func (e *LightSandboxExecutor) StartBash(ctx context.Context, req executor.BashStartRequest) (string, error) {
+	remote, err := e.ensureRunning(ctx)
+	if err != nil {
+		return "", err
+	}
+	req.Security = ensureSnapshotAllowedPaths(req.Security, e.allowedPaths())
+	return remote.StartBash(ctx, req)
+}
+
+func (e *LightSandboxExecutor) ReadBash(ctx context.Context, jobID string, fromSeq int64, wait time.Duration) (executor.BashJobSnapshot, error) {
+	remote, err := e.ensureRunning(ctx)
+	if err != nil {
+		return executor.BashJobSnapshot{}, err
+	}
+	return remote.ReadBash(ctx, jobID, fromSeq, wait)
+}
+
+func (e *LightSandboxExecutor) TerminateBash(ctx context.Context, jobID string) error {
+	remote, err := e.ensureRunning(ctx)
+	if err != nil {
+		return err
+	}
+	return remote.TerminateBash(ctx, jobID)
+}
+
 func (e *LightSandboxExecutor) ListDirectories(ctx context.Context, prefix string) ([]string, bool, error) {
 	remote, err := e.ensureRunning(ctx)
 	if err != nil {
@@ -267,14 +449,21 @@ func (e *LightSandboxExecutor) MakeDirectory(ctx context.Context, path string) e
 
 func (e *LightSandboxExecutor) Close() error {
 	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
 	e.closed = true
-	if e.remote != nil {
-		_ = e.remote.Close()
-		e.remote = nil
-	}
+	flight := e.starting
+	remote := e.remote
+	e.remote = nil
 	cid := e.containerID
 	e.containerID = ""
+	e.lifecycleMu.Unlock()
+
+	if flight != nil {
+		flight.cancel()
+		<-flight.done
+	}
+	if remote != nil {
+		_ = remote.Close()
+	}
 	if cid == "" {
 		return nil
 	}
@@ -284,41 +473,84 @@ func (e *LightSandboxExecutor) Close() error {
 }
 
 func (e *LightSandboxExecutor) ensureRunning(ctx context.Context) (*executor.RemoteExecutor, error) {
-	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	if e.closed {
-		return nil, errors.New("sandbox executor is closed")
-	}
-	if e.containerID != "" && e.remote != nil {
-		running, err := e.runner.IsContainerRunning(ctx, e.containerID)
-		if err != nil && ctx.Err() != nil {
+	for {
+		e.lifecycleMu.Lock()
+		if e.closed {
+			e.lifecycleMu.Unlock()
+			return nil, errors.New("sandbox executor is closed")
+		}
+		if e.starting != nil {
+			flight := e.starting
+			e.lifecycleMu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					return nil, flight.err
+				}
+				if flight.remote == nil {
+					return nil, errors.New("sandbox executor is closed")
+				}
+				return flight.remote, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		cid := e.containerID
+		remote := e.remote
+		if cid != "" && remote != nil {
+			e.lifecycleMu.Unlock()
+			running, err := e.runner.IsContainerRunning(ctx, cid)
+			if err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err == nil && running {
+				return remote, nil
+			}
+			// Container stopped; re-acquire lock and start a single-flight restart.
+			e.lifecycleMu.Lock()
+			if e.closed {
+				e.lifecycleMu.Unlock()
+				return nil, errors.New("sandbox executor is closed")
+			}
+			if e.starting != nil {
+				// Another goroutine started a restart; loop to wait on it.
+				e.lifecycleMu.Unlock()
+				continue
+			}
+			if e.containerID != cid && e.containerID != "" && e.remote != nil {
+				// Another goroutine already restarted the container.
+				restarted := e.remote
+				e.lifecycleMu.Unlock()
+				return restarted, nil
+			}
+		}
+
+		// Launch a single-flight restart/lazy-start.
+		hooks := e.getHooks()
+		if hooks.OnRestarting != nil {
+			hooks.OnRestarting(fmt.Sprintf("Sandbox container ended; restarting %s...", e.Identity().Label))
+		}
+		flight := e.launchFlightLocked(context.Background(), nil, true)
+		e.lifecycleMu.Unlock()
+
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return nil, flight.err
+			}
+			if flight.remote == nil {
+				return nil, errors.New("sandbox executor is closed")
+			}
+			return flight.remote, nil
+		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if err == nil && running {
-			return e.remote, nil
-		}
 	}
-
-	hooks := e.getHooks()
-	if hooks.OnRestarting != nil {
-		hooks.OnRestarting(fmt.Sprintf("Sandbox container ended; restarting %s...", e.Identity().Label))
-	}
-	warnings, output, err := e.startContainerLocked(ctx, nil)
-	if err != nil {
-		if hooks.OnFailed != nil {
-			hooks.OnFailed(err, output)
-		}
-		return nil, err
-	}
-	if hooks.OnRestarted != nil {
-		hooks.OnRestarted(warnings, e.Identity())
-	}
-	return e.remote, nil
 }
 
-func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgress func(stage, warnings string)) (warnings string, diagOutput string, err error) {
+func (e *LightSandboxExecutor) buildAndStartContainer(ctx context.Context, onProgress func(stage, warnings string)) (cid string, remote *executor.RemoteExecutor, warnings string, diagOutput string, err error) {
 	if err := e.validateHostPaths(); err != nil {
-		return "", "", err
+		return "", nil, "", "", err
 	}
 
 	var lineMu sync.Mutex
@@ -361,7 +593,7 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 
 	_, goArch, err := e.runner.HostArch(ctx)
 	if err != nil {
-		return currentWarnings(), currentOutput(), fmt.Errorf("detect host architecture: %w", err)
+		return "", nil, currentWarnings(), currentOutput(), fmt.Errorf("detect host architecture: %w", err)
 	}
 	if strings.TrimSpace(goArch) == "" {
 		goArch = runtime.GOARCH
@@ -370,36 +602,29 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 	emitProgress("Preparing golemmus-executor binary...")
 	binPath, err := e.runner.EnsureExecutorBinary(ctx, goArch, e.expectedVersion, recordLine("Building executor"))
 	if err != nil {
-		return currentWarnings(), currentOutput(), err
+		return "", nil, currentWarnings(), currentOutput(), err
 	}
 
 	var imageRef string
 	switch e.profile.SourceType {
 	case db.SandboxSourceImage:
 		imageRef = e.profile.ImageRef
-		emitProgress(fmt.Sprintf("Pulling image %s...", imageRef))
-		if err := e.runner.PullImage(ctx, imageRef, recordLine("Pulling image")); err != nil {
-			return currentWarnings(), currentOutput(), err
+		exists, existsErr := e.runner.ImageExists(ctx, imageRef)
+		if existsErr != nil {
+			return "", nil, currentWarnings(), currentOutput(), existsErr
+		}
+		if !exists {
+			emitProgress(fmt.Sprintf("Pulling image %s...", imageRef))
+			if err := e.runner.PullImage(ctx, imageRef, recordLine("Pulling image")); err != nil {
+				return "", nil, currentWarnings(), currentOutput(), err
+			}
 		}
 	case db.SandboxSourceContainerfile:
 		imageRef = "localhost/golemmus-sandbox:" + sanitizeTag(e.profile.ID)
 		emitProgress(fmt.Sprintf("Building Containerfile %s...", e.containerfilePath))
 		if err := e.runner.BuildContainerfile(ctx, e.containerfilePath, imageRef, recordLine("Building image")); err != nil {
-			return currentWarnings(), currentOutput(), err
+			return "", nil, currentWarnings(), currentOutput(), err
 		}
-	}
-
-	// Clean up any previous client/container before launching the replacement.
-	if e.remote != nil {
-		_ = e.remote.Close()
-		e.remote = nil
-	}
-	if e.containerID != "" {
-		oldCID := e.containerID
-		e.containerID = ""
-		rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = e.runner.RemoveContainer(rmCtx, oldCID)
-		cancel()
 	}
 
 	_, fuseErr := os.Stat("/dev/fuse")
@@ -414,9 +639,9 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 	}
 
 	emitProgress("Starting Podman sandbox container...")
-	cid, err := e.runner.RunContainer(ctx, spec, recordLine("Starting container"))
+	cid, err = e.runner.RunContainer(ctx, spec, recordLine("Starting container"))
 	if err != nil {
-		return currentWarnings(), currentOutput(), err
+		return "", nil, currentWarnings(), currentOutput(), err
 	}
 
 	dialer := e.newBridgeDialer(cid)
@@ -426,7 +651,7 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 		rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = e.runner.RemoveContainer(rmCtx, cid)
 		cancel()
-		return currentWarnings(), currentOutput(), fmt.Errorf("connect to sandbox executor daemon: %w", err)
+		return "", nil, currentWarnings(), currentOutput(), fmt.Errorf("connect to sandbox executor daemon: %w", err)
 	}
 
 	password, err := randomSecret()
@@ -435,7 +660,7 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 		rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = e.runner.RemoveContainer(rmCtx, cid)
 		cancel()
-		return currentWarnings(), currentOutput(), err
+		return "", nil, currentWarnings(), currentOutput(), err
 	}
 	agentID := "sandbox-" + e.localSessionKey
 	summary, err := client.CreateSession(ctx, agentID, password, e.workDir)
@@ -444,7 +669,7 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 		rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = e.runner.RemoveContainer(rmCtx, cid)
 		cancel()
-		return currentWarnings(), currentOutput(), fmt.Errorf("create sandbox workspace session: %w", err)
+		return "", nil, currentWarnings(), currentOutput(), fmt.Errorf("create sandbox workspace session: %w", err)
 	}
 
 	e.stateMu.Lock()
@@ -458,9 +683,8 @@ func (e *LightSandboxExecutor) startContainerLocked(ctx context.Context, onProgr
 	updatedIdentity.Mounts = append([]executor.MountSpec(nil), e.identity.Mounts...)
 	e.stateMu.Unlock()
 
-	e.containerID = cid
-	e.remote = executor.NewRemoteExecutor(updatedIdentity, summary, password, dialer, client)
-	return currentWarnings(), currentOutput(), nil
+	remote = executor.NewRemoteExecutor(updatedIdentity, summary, password, dialer, client)
+	return cid, remote, currentWarnings(), currentOutput(), nil
 }
 
 func (e *LightSandboxExecutor) validateHostPaths() error {
