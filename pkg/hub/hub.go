@@ -470,6 +470,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleContextUsage(c, request)
 	case wire.MethodModelInfo:
 		result, response.Error = h.handleModelInfo(c, request)
+	case wire.MethodSessionSkills:
+		result, response.Error = h.handleSessionSkills(c, request)
+	case wire.MethodSessionTools:
+		result, response.Error = h.handleSessionTools(c, request)
 	case wire.MethodQueueList, wire.MethodQueueAdd, wire.MethodQueueEdit, wire.MethodQueueRemove, wire.MethodQueueReorder, wire.MethodQueueSetPaused:
 		result, response.Error = h.handleQueueRPC(c, request.Method, request)
 	case wire.MethodShutdown:
@@ -703,6 +707,44 @@ func (h *Hub) handleContextUsage(c *conn, request wire.Request) (any, string) {
 	}
 	return wire.ContextUsageResult{
 		Usage: runtime.Agent.ContextUsage(context.Background()),
+	}, ""
+}
+
+func (h *Hub) handleSessionSkills(c *conn, request wire.Request) (any, string) {
+	var params wire.SessionSkillsParams
+	if len(request.Params) > 0 {
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+		}
+	}
+	runtime, reason := h.executorTargetRuntime(c, params.SessionID)
+	if reason != "" {
+		return nil, fmt.Sprintf("%s: %s", request.Method, reason)
+	}
+	if runtime == nil || runtime.Agent == nil {
+		return wire.SessionSkillsResult{Snapshot: agent.SkillsSnapshot{Skills: []agent.SkillInspectionEntry{}}}, ""
+	}
+	return wire.SessionSkillsResult{
+		Snapshot: runtime.Agent.LoadedSkills(runtime.Directory),
+	}, ""
+}
+
+func (h *Hub) handleSessionTools(c *conn, request wire.Request) (any, string) {
+	var params wire.SessionToolsParams
+	if len(request.Params) > 0 {
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
+		}
+	}
+	runtime, reason := h.executorTargetRuntime(c, params.SessionID)
+	if reason != "" {
+		return nil, fmt.Sprintf("%s: %s", request.Method, reason)
+	}
+	if runtime == nil || runtime.Agent == nil {
+		return wire.SessionToolsResult{Snapshot: agent.ToolsSnapshot{Tools: []agent.ToolInspectionEntry{}}}, ""
+	}
+	return wire.SessionToolsResult{
+		Snapshot: runtime.Agent.LoadedTools(),
 	}, ""
 }
 

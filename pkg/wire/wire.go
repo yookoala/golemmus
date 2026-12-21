@@ -77,6 +77,8 @@ const (
 	MethodRewindExecute           = "rewind_execute"
 	MethodContextUsage            = "context_usage"
 	MethodModelInfo               = "model_info"
+	MethodSessionSkills           = "session_skills"
+	MethodSessionTools            = "session_tools"
 	MethodQueueList               = "queue_list"
 	MethodQueueAdd                = "queue_add"
 	MethodQueueEdit               = "queue_edit"
@@ -1094,6 +1096,26 @@ type ModelInfoParams struct {
 // ModelInfoResult carries the inspected model metadata.
 type ModelInfoResult struct {
 	Details agent.ModelDetails `json:"details"`
+}
+
+// SessionSkillsParams requests a point-in-time snapshot of a session's loaded skills.
+type SessionSkillsParams struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// SessionSkillsResult carries the session's loaded skills snapshot.
+type SessionSkillsResult struct {
+	Snapshot agent.SkillsSnapshot `json:"snapshot"`
+}
+
+// SessionToolsParams requests a point-in-time snapshot of a session's available tools.
+type SessionToolsParams struct {
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// SessionToolsResult carries the session's available tools snapshot.
+type SessionToolsResult struct {
+	Snapshot agent.ToolsSnapshot `json:"snapshot"`
 }
 
 // --- Instruction queue RPCs (decision 012, pkg/hub/queue.go) -----------------
