@@ -140,10 +140,22 @@ func RemoveProviderBytes(data []byte, key string) ([]byte, error) {
 		return nil, err
 	}
 	if providers := mappingValue(root, "providers"); providers != nil {
+		if providers.Kind == yaml.ScalarNode && providers.Tag == "!!null" {
+			return encodeDocument(doc)
+		}
 		if providers.Kind != yaml.MappingNode {
 			return nil, fmt.Errorf("providers must be a mapping")
 		}
+		wasFlow := providers.Style&yaml.FlowStyle != 0
+		providers.Style &^= yaml.FlowStyle
 		removeMapping(providers, key)
+		if wasFlow {
+			for index := 1; index < len(providers.Content); index += 2 {
+				if child := providers.Content[index]; child != nil && child.Kind == yaml.MappingNode {
+					child.Style &^= yaml.FlowStyle
+				}
+			}
+		}
 	}
 	return encodeDocument(doc)
 }

@@ -632,12 +632,93 @@ func TestUpsertProviderEmitsBlockYAMLFromFlowAndNullMappings(t *testing.T) {
 		}
 	})
 
+	t.Run("null provider entry converts to block mapping", func(t *testing.T) {
+		raw := []byte("providers:\n  openai:\n")
+		updated, err := UpsertProviderBytes(raw, "openai", p)
+		if err != nil {
+			t.Fatalf("UpsertProviderBytes on null provider entry: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "providers:\n  openai:\n") || strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected block-style YAML for null provider entry, got:\n%s", got)
+		}
+		parsed, err := ParseBytes(updated)
+		if err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+		if parsed.Providers["openai"].BaseURL != p.BaseURL {
+			t.Fatalf("round-trip base_url = %q, want %q", parsed.Providers["openai"].BaseURL, p.BaseURL)
+		}
+	})
+
+	t.Run("flow-style root converts to block YAML", func(t *testing.T) {
+		raw := []byte("{providers: {openai: {type: openai, base_url: http://old}}}\n")
+		updated, err := UpsertProviderBytes(raw, "openai", p)
+		if err != nil {
+			t.Fatalf("UpsertProviderBytes on flow-style root: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "providers:\n  openai:\n") || strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected block-style YAML from flow-style root, got:\n%s", got)
+		}
+		parsed, err := ParseBytes(updated)
+		if err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+		if parsed.DefaultProvider != "openai" || parsed.Providers["openai"].BaseURL != p.BaseURL {
+			t.Fatalf("round-trip mismatch: %+v", parsed)
+		}
+	})
+
 	t.Run("non-null scalar providers still returns error", func(t *testing.T) {
 		if _, err := UpsertProviderBytes([]byte("providers: \"bad\"\n"), "openai", p); err == nil || !strings.Contains(err.Error(), "providers must be a mapping") {
 			t.Fatalf("UpsertProviderBytes(providers: \"bad\") err = %v, want providers must be a mapping", err)
 		}
 		if _, err := UpsertProviderBytes([]byte("providers:\n  openai: \"bad\"\n"), "openai", p); err == nil || !strings.Contains(err.Error(), "providers.openai must be a mapping") {
 			t.Fatalf("UpsertProviderBytes(providers.openai: \"bad\") err = %v, want providers.openai must be a mapping", err)
+		}
+	})
+}
+
+func TestRemoveProviderBytesHandlesNullAndFlowMappings(t *testing.T) {
+	t.Run("null providers is a no-op", func(t *testing.T) {
+		updated, err := RemoveProviderBytes([]byte("default_provider: \"\"\nproviders:\n"), "openai")
+		if err != nil {
+			t.Fatalf("RemoveProviderBytes on null providers: %v", err)
+		}
+		if _, err := ParseBytes(updated); err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, updated)
+		}
+	})
+
+	t.Run("flow-style providers converts remaining entries to block YAML", func(t *testing.T) {
+		raw := []byte("providers: {a: {type: openai, base_url: http://a}, b: {type: openai, base_url: http://b}}\n")
+		updated, err := RemoveProviderBytes(raw, "a")
+		if err != nil {
+			t.Fatalf("RemoveProviderBytes on flow-style providers: %v", err)
+		}
+		got := string(updated)
+		if !strings.Contains(got, "providers:\n  b:\n    type: openai\n    base_url: http://b\n") {
+			t.Fatalf("expected block-style remaining provider b, got:\n%s", got)
+		}
+		if strings.ContainsAny(got, "{}") {
+			t.Fatalf("expected no flow-style braces in output, got:\n%s", got)
+		}
+		parsed, err := ParseBytes(updated)
+		if err != nil {
+			t.Fatalf("ParseBytes: %v\n%s", err, got)
+		}
+		if _, ok := parsed.Providers["a"]; ok {
+			t.Fatalf("removed provider a still present: %+v", parsed.Providers)
+		}
+		if parsed.Providers["b"].BaseURL != "http://b" {
+			t.Fatalf("remaining provider b mismatch: %+v", parsed.Providers["b"])
+		}
+	})
+
+	t.Run("non-null scalar providers still returns error", func(t *testing.T) {
+		if _, err := RemoveProviderBytes([]byte("providers: \"bad\"\n"), "openai"); err == nil || !strings.Contains(err.Error(), "providers must be a mapping") {
+			t.Fatalf("RemoveProviderBytes(providers: \"bad\") err = %v, want providers must be a mapping", err)
 		}
 	})
 }
