@@ -716,7 +716,7 @@ func runTUICommandWithContext(ctx context.Context, firstMessage, systemPrompt st
 			}
 		}
 		if !resumed {
-			if _, err := transport.client.CreateSession(directory); err != nil {
+			if err := createSessionOverHub(transport.client, directory); err != nil {
 				l.Error("Hub session creation failed", "error", err)
 				fmt.Fprintf(os.Stderr, "Error creating hub session: %v\n", err)
 				return

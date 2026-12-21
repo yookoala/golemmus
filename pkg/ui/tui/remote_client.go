@@ -29,20 +29,26 @@ type RemoteAgentClient struct {
 	conn            io.ReadWriteCloser
 	writeMu         sync.Mutex
 	pendingMu       sync.Mutex
-	pending         map[string]chan remoteOutcome
+	pending         map[string]pendingCall
 	nextID          atomic.Uint64
 	closed          chan struct{}
 	closeOnce       sync.Once
 	closingByClient atomic.Bool
 	terminal        error
 
-	eventMu            sync.Mutex
-	eventSubs          map[chan *agent.Event]struct{}
-	lastSeq            atomic.Uint64
-	gapMu              sync.Mutex
-	gapRetries         int
-	attachOnce         sync.Once
-	attachErr          error
+	eventMu              sync.Mutex
+	eventSubs            map[chan *agent.Event]struct{}
+	lastSeq              atomic.Uint64
+	gapMu                sync.Mutex
+	gapRetries           int
+	subscribeGapHandler  func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult)
+	initialSubMu         sync.Mutex
+	initialSubSessionID  string
+	initialSubFromSeq    uint64
+	initialSubResult     wire.EventsSubscribeResult
+	hasInitialSub        bool
+	attachOnce           sync.Once
+	attachErr            error
 	statusMu           sync.Mutex
 	statusHandler      func(wire.SessionStatus)
 	queueMu            sync.Mutex
@@ -68,6 +74,11 @@ type RemoteAgentClient struct {
 	sessionID              string
 }
 
+type pendingCall struct {
+	waiter     chan remoteOutcome
+	onResponse func(wire.Response)
+}
+
 type remoteOutcome struct {
 	response wire.Response
 	err      error
@@ -84,12 +95,33 @@ const remoteGapRetryBudget = 1
 func NewRemoteAgentClient(conn io.ReadWriteCloser) *RemoteAgentClient {
 	client := &RemoteAgentClient{
 		conn:      conn,
-		pending:   make(map[string]chan remoteOutcome),
+		pending:   make(map[string]pendingCall),
 		closed:    make(chan struct{}),
 		eventSubs: make(map[chan *agent.Event]struct{}),
 	}
 	go client.readFrames()
 	return client
+}
+
+// SetSubscribeGapHandler registers the callback invoked when a background
+// re-subscribe (e.g. after event_gap) detects a journal ring-buffer eviction
+// gap (OldestSeq > FromSeq) and returns a fresh hub state snapshot.
+func (c *RemoteAgentClient) SetSubscribeGapHandler(handler func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult)) {
+	c.gapMu.Lock()
+	c.subscribeGapHandler = handler
+	c.gapMu.Unlock()
+}
+
+// InitialSubscribeResult reports the outcome of the initial events_subscribe
+// performed by Subscribe(), if any, so the TUI can reconcile live state when
+// an eviction gap occurred between attach and subscribe.
+func (c *RemoteAgentClient) InitialSubscribeResult() (sessionID string, fromSeq uint64, result wire.EventsSubscribeResult, ok bool) {
+	c.initialSubMu.Lock()
+	defer c.initialSubMu.Unlock()
+	if !c.hasInitialSub {
+		return "", 0, wire.EventsSubscribeResult{}, false
+	}
+	return c.initialSubSessionID, c.initialSubFromSeq, c.initialSubResult, true
 }
 
 // SetSessionStatusHandler registers the callback for hub session_status
@@ -155,11 +187,15 @@ func (c *RemoteAgentClient) readFrames() {
 				c.dispatchNotification(frame.Method, frame.Params)
 			} else {
 				c.pendingMu.Lock()
-				waiter := c.pending[frame.ID]
+				entry, ok := c.pending[frame.ID]
 				delete(c.pending, frame.ID)
 				c.pendingMu.Unlock()
-				if waiter != nil {
-					waiter <- remoteOutcome{response: wire.Response{ID: frame.ID, Result: frame.Result, Error: frame.Error}}
+				if ok {
+					resp := wire.Response{ID: frame.ID, Result: frame.Result, Error: frame.Error}
+					if entry.onResponse != nil {
+						entry.onResponse(resp)
+					}
+					entry.waiter <- remoteOutcome{response: resp}
 				} else {
 					slog.Warn("hub response frame has no matching request", "request_id", frame.ID)
 				}
@@ -174,6 +210,22 @@ func (c *RemoteAgentClient) readFrames() {
 			return
 		}
 	}
+}
+
+func isTerminalAgentEvent(event *agent.Event) bool {
+	if event == nil {
+		return false
+	}
+	if event.End {
+		return true
+	}
+	if event.Kind == agent.EventKindSandboxStatus && event.SandboxStatus != nil {
+		switch event.SandboxStatus.State {
+		case agent.SandboxStateSucceeded, agent.SandboxStateFailed, agent.SandboxStateCanceled:
+			return true
+		}
+	}
+	return false
 }
 
 func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawMessage) {
@@ -198,10 +250,10 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 			select {
 			case subscriber <- event:
 			default:
-				// Never silently drop a terminal End=true event: evict one
-				// oldest queued event to make room so turn completion or
-				// cancellation always reaches the TUI.
-				if event.End {
+				// Never silently drop a terminal event (turn End=true or
+				// terminal sandbox status): evict one oldest queued event to
+				// make room so completion or cancellation always reaches the TUI.
+				if isTerminalAgentEvent(event) {
 					select {
 					case <-subscriber:
 					default:
@@ -311,11 +363,21 @@ func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
 	c.gapRetries++
 	c.gapMu.Unlock()
 	fromSeq := c.lastSeq.Load()
+	sessionID := c.SessionID()
 	go func() {
 		var result wire.EventsSubscribeResult
 		if err := c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: fromSeq}, &result); err != nil {
 			c.terminate(fmt.Errorf("hub event resubscribe after event_gap failed: %w", err))
 			_ = c.conn.Close()
+			return
+		}
+		if result.OldestSeq > fromSeq {
+			c.gapMu.Lock()
+			handler := c.subscribeGapHandler
+			c.gapMu.Unlock()
+			if handler != nil {
+				handler(sessionID, fromSeq, result)
+			}
 		}
 	}()
 }
@@ -328,9 +390,9 @@ func (c *RemoteAgentClient) terminate(err error) {
 		c.pendingMu.Lock()
 		c.terminal = err
 		close(c.closed)
-		for id, waiter := range c.pending {
+		for id, entry := range c.pending {
 			delete(c.pending, id)
-			waiter <- remoteOutcome{err: err}
+			entry.waiter <- remoteOutcome{err: err}
 		}
 		c.pendingMu.Unlock()
 		if !c.closingByClient.Load() {
@@ -369,6 +431,10 @@ func (c *RemoteAgentClient) call(method string, params any, result any) error {
 }
 
 func (c *RemoteAgentClient) callWithTimeout(method string, params any, result any, timeout time.Duration) error {
+	return c.callWithHook(method, params, result, timeout, nil)
+}
+
+func (c *RemoteAgentClient) callWithHook(method string, params any, result any, timeout time.Duration, onResponse func(wire.Response)) error {
 	encodedParams, err := json.Marshal(params)
 	if err != nil {
 		return fmt.Errorf("encode %s params: %w", method, err)
@@ -390,7 +456,7 @@ func (c *RemoteAgentClient) callWithTimeout(method string, params any, result an
 		return err
 	default:
 	}
-	c.pending[id] = waiter
+	c.pending[id] = pendingCall{waiter: waiter, onResponse: onResponse}
 	c.pendingMu.Unlock()
 	c.writeMu.Lock()
 	_, writeErr := c.conn.Write(append(encoded, '\n'))
@@ -454,13 +520,28 @@ func (c *RemoteAgentClient) Subscribe() (<-chan *agent.Event, func()) {
 	if hasInitial || c.SessionID() != "" {
 		c.attachOnce.Do(func() {
 			params := wire.EventsSubscribeParams{FromSeq: 0}
+			sessionID := c.SessionID()
 			if hasInitial {
 				params.FromSeq = attached.Attach.AttachSeq
 				params.SessionID = attached.Attach.SessionID
-				c.lastSeq.Store(attached.Attach.AttachSeq)
+				if params.SessionID != "" {
+					sessionID = params.SessionID
+				}
 			}
-			var attach wire.EventsSubscribeResult
-			c.attachErr = c.call(wire.MethodEventsSubscribe, params, &attach)
+			var subResult wire.EventsSubscribeResult
+			c.attachErr = c.callWithHook(wire.MethodEventsSubscribe, params, &subResult, 0, func(resp wire.Response) {
+				if resp.Error == "" {
+					c.lastSeq.Store(params.FromSeq)
+				}
+			})
+			if c.attachErr == nil {
+				c.initialSubMu.Lock()
+				c.initialSubSessionID = sessionID
+				c.initialSubFromSeq = params.FromSeq
+				c.initialSubResult = subResult
+				c.hasInitialSub = true
+				c.initialSubMu.Unlock()
+			}
 		})
 	}
 	var once sync.Once
@@ -724,21 +805,25 @@ func (c *RemoteAgentClient) DeleteSession(sessionID string) error {
 
 // WatchSession re-points the event stream at the session one attach just
 // claimed: the subscription starts at the attach's journal cursor, and the
-// client's last-delivered sequence is re-based to the same point so the new
-// session's journal replays instead of reading as already delivered.
-func (c *RemoteAgentClient) WatchSession(attach wire.SessionsAttachResult) error {
+// client's last-delivered sequence is re-based synchronously inside
+// readFrames() when the events_subscribe response arrives — strictly before
+// the first replayed frame of the new session is read from the wire.
+func (c *RemoteAgentClient) WatchSession(attach wire.SessionsAttachResult) (wire.EventsSubscribeResult, error) {
 	var result wire.EventsSubscribeResult
-	if err := c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{
+	if err := c.callWithHook(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{
 		FromSeq:   attach.AttachSeq,
 		SessionID: attach.SessionID,
-	}, &result); err != nil {
-		return err
+	}, &result, 0, func(resp wire.Response) {
+		if resp.Error == "" {
+			c.lastSeq.Store(attach.AttachSeq)
+		}
+	}); err != nil {
+		return wire.EventsSubscribeResult{}, err
 	}
 	// Consume the one-shot attach so a later Subscribe() does not overwrite
 	// this session-scoped subscription with a plain FromSeq-0 one.
 	c.attachOnce.Do(func() {})
-	c.lastSeq.Store(attach.AttachSeq)
-	return nil
+	return result, nil
 }
 
 // TranscriptWindow asks one transcript page of one conversation session; an

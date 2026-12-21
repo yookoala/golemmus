@@ -3590,9 +3590,9 @@ func (c *browserFlowTestClient) DetachSession(sessionID string) error {
 	return nil
 }
 
-func (c *browserFlowTestClient) WatchSession(attach wire.SessionsAttachResult) error {
+func (c *browserFlowTestClient) WatchSession(attach wire.SessionsAttachResult) (wire.EventsSubscribeResult, error) {
 	c.watchedFor = attach.SessionID
-	return nil
+	return wire.EventsSubscribeResult{AttachSeq: attach.AttachSeq}, nil
 }
 
 func (c *browserFlowTestClient) CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error) {
@@ -3841,6 +3841,13 @@ func TestSessionBrowserFlowSwitchesConversationView(t *testing.T) {
 	if len(client.commits) != 1 || client.commits[0] != "flow-attach" {
 		t.Fatalf("restore commits = %v, want the attach handoff committed", client.commits)
 	}
+	if client.watchedFor != "" {
+		t.Fatalf("WatchSession ran before post-attach cmd: %q", client.watchedFor)
+	}
+	for _, postMsg := range collectBatchMsgs(cmd) {
+		updated, _ := m.Update(postMsg)
+		m = updated.(BasicStateModel)
+	}
 	if client.watchedFor != "foreign-row" {
 		t.Fatalf("event watch = %q, want the attached session", client.watchedFor)
 	}
@@ -3906,6 +3913,13 @@ func TestSessionBrowserCreateSwitchesConversationView(t *testing.T) {
 	}
 	if len(client.tailCalls) != 0 {
 		t.Fatalf("TranscriptWindow calls during create = %v, want 0 (brand-new session skips redundant TranscriptWindow RPC)", client.tailCalls)
+	}
+	if client.watchedFor != "" {
+		t.Fatalf("WatchSession ran before post-attach cmd: %q", client.watchedFor)
+	}
+	for _, postMsg := range collectBatchMsgs(cmd) {
+		updated, _ := m.Update(postMsg)
+		m = updated.(BasicStateModel)
 	}
 	if client.watchedFor != "new-session" {
 		t.Fatalf("event watch = %q, want the new session", client.watchedFor)
@@ -5555,5 +5569,85 @@ func TestForceQuitPromptOnStuckCancelOverlaySandboxAndError(t *testing.T) {
 	execView := ansi.Strip(m.View())
 	if !m.ForceQuitPromptVisible || !strings.Contains(execView, "[ Yes ]") || !strings.Contains(execView, "[ No ]") || !strings.Contains(execView, "Sandbox is still starting") {
 		t.Fatalf("ExecutorsPopup View() missing Force-Quit prompt (visible=%v):\n%s", m.ForceQuitPromptVisible, execView)
+	}
+}
+
+func TestPostAttachWatchSessionGapReconciliation(t *testing.T) {
+	client := &browserFlowTestClient{}
+	m := NewBasicStateModel()
+	m.Agent = client
+	m.CommandsLoaded = true
+	m.Initialized = true
+	m.ViewWidth, m.ViewHeight = 120, 40
+
+	// 1. completeBrowserAttach hydrates Receiving=true and sandboxInitiating=true
+	// BEFORE WatchSession runs.
+	m, postCmd := m.completeBrowserAttach(sessionBrowserAttachResultMsg{
+		Row: component.SessionBrowserRow{ID: "sess-gap", Directory: "/work/a", State: wire.SessionStateRunning},
+		Attach: wire.SessionsAttachResult{
+			SessionID:         "sess-gap",
+			Role:              "controller",
+			AttachSeq:         5,
+			ActiveTurnID:      "turn-1",
+			SandboxInitiating: true,
+			SandboxInitID:     "sb-1",
+		},
+	})
+	if client.watchedFor != "" {
+		t.Fatalf("WatchSession ran before post-attach cmd: %q", client.watchedFor)
+	}
+	if !m.Receiving || m.ActiveTurnID != "turn-1" || !m.isSandboxInitiating() {
+		t.Fatalf("hydrated state mismatch: receiving=%v turn=%q sandbox=%v", m.Receiving, m.ActiveTurnID, m.isSandboxInitiating())
+	}
+	if postCmd == nil {
+		t.Fatal("completeBrowserAttach returned nil postCmd")
+	}
+
+	// 2. A hubWatchSessionResultMsg reporting a ring-buffer eviction gap
+	// (OldestSeq=20 > FromSeq=5) reconciles both Receiving and sandboxInitiating
+	// from the fresh subscribe snapshot.
+	updated, _ := m.Update(hubWatchSessionResultMsg{
+		SessionID: "sess-gap",
+		FromSeq:   5,
+		Result: wire.EventsSubscribeResult{
+			AttachSeq:         30,
+			OldestSeq:         20,
+			ActiveTurnID:      "",
+			SandboxInitiating: false,
+			SandboxInitID:     "",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.Receiving || m.ActiveTurnID != "" || m.isSandboxInitiating() {
+		t.Fatalf("after gap reconciliation: receiving=%v turn=%q sandbox=%v, want all cleared", m.Receiving, m.ActiveTurnID, m.isSandboxInitiating())
+	}
+
+	// 3. If a newer live turn event (Seq=31 > AttachSeq=30) already landed
+	// before hubWatchSessionResultMsg, gap reconciliation must NOT clobber it.
+	evCh := make(chan *agent.Event, 1)
+	updated, _ = m.Update(agentEventMsg{
+		events: evCh,
+		event: &agent.Event{
+			Seq:    31,
+			Kind:   agent.EventKindTurn,
+			TurnID: "turn-live-2",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if !m.Receiving || m.ActiveTurnID != "turn-live-2" {
+		t.Fatalf("live turn event not applied: receiving=%v turn=%q", m.Receiving, m.ActiveTurnID)
+	}
+	updated, _ = m.Update(hubWatchSessionResultMsg{
+		SessionID: "sess-gap",
+		FromSeq:   5,
+		Result: wire.EventsSubscribeResult{
+			AttachSeq:    30,
+			OldestSeq:    20,
+			ActiveTurnID: "",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if !m.Receiving || m.ActiveTurnID != "turn-live-2" {
+		t.Fatalf("stale gap reconciliation clobbered newer live turn: receiving=%v turn=%q", m.Receiving, m.ActiveTurnID)
 	}
 }

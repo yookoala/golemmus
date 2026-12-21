@@ -39,6 +39,8 @@ type sessionRuntime struct {
 	titleEligible            bool // Set from the launch transcript; commands do not consume the hook.
 	sandboxInitiating        bool
 	sandboxInitID            string
+	lastTurnEventSeq         uint64
+	lastSandboxEventSeq      uint64
 }
 
 func (g *GlobalState) isSandboxInitiating() bool {
@@ -100,6 +102,19 @@ func (g *GlobalState) InitCommands() []tea.Cmd {
 		runtime.events, runtime.cancelSubscription = g.Agent.Subscribe()
 		runtime.subscriptionStarted = true
 		commands = append(commands, waitForAgentEventStream(runtime.events))
+		if gapProvider, ok := g.Agent.(interface {
+			InitialSubscribeResult() (sessionID string, fromSeq uint64, result wire.EventsSubscribeResult, ok bool)
+		}); ok {
+			if sid, fromSeq, res, hasRes := gapProvider.InitialSubscribeResult(); hasRes && res.OldestSeq > fromSeq {
+				commands = append(commands, func() tea.Msg {
+					return hubWatchSessionResultMsg{
+						SessionID: sid,
+						FromSeq:   fromSeq,
+						Result:    res,
+					}
+				})
+			}
+		}
 	}
 	if !runtime.initialMessageDispatched {
 		runtime.initialMessageDispatched = true
@@ -491,10 +506,18 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
 			return effect
 		}
-		if msg.event.SubagentID == "" && (msg.event.Kind == "" || msg.event.Kind == agent.EventKindTurn) && !msg.event.End && !g.Receiving {
-			g.Receiving = true
-			g.ActiveTurnID = msg.event.TurnID
-			g.CancelRequested = false
+		if msg.event.SubagentID == "" && (msg.event.Kind == "" || msg.event.Kind == agent.EventKindTurn) {
+			if msg.event.Seq > 0 {
+				runtime := g.ensureRuntime()
+				if msg.event.Seq > runtime.lastTurnEventSeq {
+					runtime.lastTurnEventSeq = msg.event.Seq
+				}
+			}
+			if !msg.event.End && !g.Receiving {
+				g.Receiving = true
+				g.ActiveTurnID = msg.event.TurnID
+				g.CancelRequested = false
+			}
 		}
 		if msg.event.Kind == agent.EventKindCommand {
 			g.handleCommandEvent(msg.event.Command)
@@ -531,6 +554,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				g.Conversation.AppendError(err)
 			}
 			runtime := g.ensureRuntime()
+			if msg.event.Seq > runtime.lastSandboxEventSeq {
+				runtime.lastSandboxEventSeq = msg.event.Seq
+			}
 			if msg.event.SandboxStatus.State == agent.SandboxStateRunning {
 				runtime.sandboxInitiating = true
 				runtime.sandboxInitID = msg.event.SandboxStatus.ID

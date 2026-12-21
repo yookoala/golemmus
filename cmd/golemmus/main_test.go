@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -2702,4 +2703,75 @@ func TestResumeSessionOverHubColdAndLiveAttach(t *testing.T) {
 		clientSide.Close()
 		<-done
 	})
+}
+
+func TestCreateSessionOverHubSetsInitialAttach(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	client := tui.NewRemoteAgentClient(clientSide)
+	defer client.Close()
+
+	var mu sync.Mutex
+	var subParams wire.EventsSubscribeParams
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer serverSide.Close()
+		reader := bufio.NewReader(serverSide)
+		encoder := json.NewEncoder(serverSide)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req wire.Request
+			if err := json.Unmarshal(line, &req); err != nil {
+				return
+			}
+			switch req.Method {
+			case wire.MethodSessionsCreate:
+				res, _ := json.Marshal(wire.SessionsAttachResult{
+					SessionID:         "sess-fresh",
+					Role:              "controller",
+					AttachSeq:         7,
+					SandboxInitiating: true,
+					SandboxInitID:     "sb-fresh",
+					Session:           &wire.SessionSummary{ID: "sess-fresh", Directory: "/work/fresh"},
+				})
+				_ = encoder.Encode(wire.Response{ID: req.ID, Result: res})
+			case wire.MethodEventsSubscribe:
+				var params wire.EventsSubscribeParams
+				_ = json.Unmarshal(req.Params, &params)
+				mu.Lock()
+				subParams = params
+				mu.Unlock()
+				res, _ := json.Marshal(wire.EventsSubscribeResult{AttachSeq: params.FromSeq})
+				_ = encoder.Encode(wire.Response{ID: req.ID, Result: res})
+			}
+		}
+	}()
+
+	if err := createSessionOverHub(client, "/work/fresh"); err != nil {
+		t.Fatalf("createSessionOverHub: %v", err)
+	}
+	attached, ok := client.InitialAttach()
+	if !ok {
+		t.Fatal("client.InitialAttach() = !ok after fresh createSessionOverHub")
+	}
+	if attached.Attach.SessionID != "sess-fresh" || attached.Attach.Role != "controller" || attached.Attach.AttachSeq != 7 {
+		t.Fatalf("InitialAttach.Attach = %+v, want sess-fresh/controller/seq=7", attached.Attach)
+	}
+	if !attached.Attach.SandboxInitiating || attached.Attach.SandboxInitID != "sb-fresh" {
+		t.Fatalf("InitialAttach sandbox = (%v, %q), want (true, sb-fresh)", attached.Attach.SandboxInitiating, attached.Attach.SandboxInitID)
+	}
+
+	_, cancel := client.Subscribe()
+	defer cancel()
+	mu.Lock()
+	gotSub := subParams
+	mu.Unlock()
+	if gotSub.SessionID != "sess-fresh" || gotSub.FromSeq != 7 {
+		t.Fatalf("events_subscribe params = %+v, want session=sess-fresh from_seq=7", gotSub)
+	}
+	clientSide.Close()
+	<-done
 }

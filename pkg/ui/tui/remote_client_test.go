@@ -3,6 +3,7 @@ package tui
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -710,10 +711,11 @@ func TestRemoteClientSubscribeGuardWithoutAndWithSession(t *testing.T) {
 		// notifications flow into the previously registered subscriber channel.
 		watchDone := make(chan error, 1)
 		go func() {
-			watchDone <- client.WatchSession(wire.SessionsAttachResult{
+			_, err := client.WatchSession(wire.SessionsAttachResult{
 				SessionID: "sess-picked",
 				AttachSeq: 0,
 			})
+			watchDone <- err
 		}()
 		req := fake.awaitRequest(t)
 		if req.Method != wire.MethodEventsSubscribe {
@@ -756,6 +758,221 @@ func TestRemoteClientSubscribeGuardWithoutAndWithSession(t *testing.T) {
 			cancel()
 		case <-time.After(3 * time.Second):
 			t.Fatal("Subscribe did not return after response")
+		}
+	})
+}
+
+func TestRemoteClientWatchSessionHighToLowSeqDoesNotDropReplayedFrames(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	client.setSessionID("sess-high")
+	subDone := make(chan (<-chan *agent.Event), 1)
+	cancelDone := make(chan func(), 1)
+	go func() {
+		ch, cancel := client.Subscribe()
+		subDone <- ch
+		cancelDone <- cancel
+	}()
+	reqA := fake.awaitRequest(t)
+	fake.respond(wire.Response{ID: reqA.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 0})})
+	events := <-subDone
+	cancel := <-cancelDone
+	defer cancel()
+
+	// Deliver a high-sequence frame on Session A so client.lastSeq == 500.
+	fake.notify(wire.NotifyEvent, wire.EventFrame{
+		Seq:     500,
+		Kind:    agent.EventKindTurn,
+		TurnID:  "turn-a",
+		Content: "from session A",
+		End:     true,
+	})
+	evA := readEvent(t, events)
+	if evA.Seq != 500 {
+		t.Fatalf("session A event seq = %d, want 500", evA.Seq)
+	}
+
+	// Switch to Session B whose AttachSeq is 0. Immediately send the
+	// events_subscribe response followed back-to-back by Session B's replayed
+	// frames (Seq 1 and Seq 2) before WatchSession even returns.
+	watchResCh := make(chan wire.EventsSubscribeResult, 1)
+	watchErrCh := make(chan error, 1)
+	go func() {
+		res, err := client.WatchSession(wire.SessionsAttachResult{
+			SessionID: "sess-low",
+			AttachSeq: 0,
+		})
+		watchResCh <- res
+		watchErrCh <- err
+	}()
+	reqB := fake.awaitRequest(t)
+	if reqB.Method != wire.MethodEventsSubscribe {
+		t.Fatalf("method = %q, want %q", reqB.Method, wire.MethodEventsSubscribe)
+	}
+	fake.respond(wire.Response{ID: reqB.ID, Result: mustJSON(t, wire.EventsSubscribeResult{AttachSeq: 2})})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{
+		Seq:     1,
+		Kind:    agent.EventKindTurn,
+		TurnID:  "turn-b",
+		Content: "session B start",
+	})
+	fake.notify(wire.NotifyEvent, wire.EventFrame{
+		Seq:    2,
+		Kind:   agent.EventKindTurn,
+		TurnID: "turn-b",
+		End:    true,
+	})
+
+	if err := <-watchErrCh; err != nil {
+		t.Fatalf("WatchSession: %v", err)
+	}
+	if res := <-watchResCh; res.AttachSeq != 2 {
+		t.Fatalf("WatchSession result = %+v, want AttachSeq=2", res)
+	}
+
+	evB1 := readEvent(t, events)
+	if evB1.Seq != 1 || evB1.TurnID != "turn-b" {
+		t.Fatalf("first replayed event on Session B = %+v, want Seq=1 turn-b", evB1)
+	}
+	evB2 := readEvent(t, events)
+	if evB2.Seq != 2 || !evB2.End {
+		t.Fatalf("second replayed event on Session B = %+v, want Seq=2 End=true", evB2)
+	}
+}
+
+func TestRemoteClientOverflowPreservesTerminalSandboxStatus(t *testing.T) {
+	fake, client := newFakeHub(t)
+	defer client.Close()
+	defer fake.close()
+
+	events, cancel := client.Subscribe()
+	defer cancel()
+
+	// Fill the subscriber buffer (cap 4096) completely with non-terminal frames.
+	for seq := uint64(1); seq <= 4096; seq++ {
+		fake.notify(wire.NotifyEvent, wire.EventFrame{
+			Seq:     seq,
+			Kind:    agent.EventKindTurn,
+			TurnID:  "turn-flood",
+			Content: "chunk",
+		})
+	}
+	// Send all three terminal sandbox status states while the channel is full.
+	terminalStates := []agent.SandboxStatusState{
+		agent.SandboxStateSucceeded,
+		agent.SandboxStateFailed,
+		agent.SandboxStateCanceled,
+	}
+	for i, st := range terminalStates {
+		fake.notify(wire.NotifyEvent, wire.EventFrame{
+			Seq:  uint64(4097 + i),
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    fmt.Sprintf("sb-%d", i),
+				State: st,
+			},
+		})
+	}
+	// Send a sentinel RPC so we know readFrames has processed all preceding notifications.
+	pingDone := make(chan error, 1)
+	go func() {
+		pingDone <- client.Call(wire.MethodPing, nil, nil)
+	}()
+	pingReq := fake.awaitRequest(t)
+	fake.respond(wire.Response{ID: pingReq.ID, Result: mustJSON(t, map[string]string{"status": "pong"})})
+	if err := <-pingDone; err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+
+	// Drain the subscriber channel and confirm all three terminal sandbox events survived.
+	found := make(map[agent.SandboxStatusState]bool, len(terminalStates))
+	for len(events) > 0 {
+		ev := <-events
+		if ev.Kind == agent.EventKindSandboxStatus && ev.SandboxStatus != nil {
+			found[ev.SandboxStatus.State] = true
+		}
+	}
+	for _, st := range terminalStates {
+		if !found[st] {
+			t.Fatalf("terminal sandbox status %q was dropped on channel overflow; found=%v", st, found)
+		}
+	}
+}
+
+func TestRemoteClientWatchSessionAndInitialSubscribeReturnGapSnapshot(t *testing.T) {
+	t.Run("watch_session_gap", func(t *testing.T) {
+		fake, client := newFakeHub(t)
+		defer client.Close()
+		defer fake.close()
+
+		resCh := make(chan wire.EventsSubscribeResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			res, err := client.WatchSession(wire.SessionsAttachResult{
+				SessionID: "sess-gap",
+				AttachSeq: 5,
+			})
+			resCh <- res
+			errCh <- err
+		}()
+		req := fake.awaitRequest(t)
+		fake.respond(wire.Response{
+			ID: req.ID,
+			Result: mustJSON(t, wire.EventsSubscribeResult{
+				AttachSeq:         5000,
+				OldestSeq:         905,
+				ActiveTurnID:      "",
+				SandboxInitiating: true,
+				SandboxInitID:     "sb-99",
+			}),
+		})
+		if err := <-errCh; err != nil {
+			t.Fatalf("WatchSession: %v", err)
+		}
+		res := <-resCh
+		if res.OldestSeq != 905 || res.AttachSeq != 5000 || res.ActiveTurnID != "" || !res.SandboxInitiating || res.SandboxInitID != "sb-99" {
+			t.Fatalf("WatchSession gap result = %+v, want oldest=905 attach=5000 turn='' sandbox=(true, sb-99)", res)
+		}
+	})
+
+	t.Run("initial_subscribe_gap", func(t *testing.T) {
+		fake, client := newFakeHub(t)
+		defer client.Close()
+		defer fake.close()
+
+		client.SetInitialAttach(AttachedSession{
+			Attach: wire.SessionsAttachResult{
+				SessionID:    "sess-init-gap",
+				AttachSeq:    10,
+				ActiveTurnID: "turn-old",
+			},
+		})
+		subDone := make(chan func(), 1)
+		go func() {
+			_, cancel := client.Subscribe()
+			subDone <- cancel
+		}()
+		req := fake.awaitRequest(t)
+		fake.respond(wire.Response{
+			ID: req.ID,
+			Result: mustJSON(t, wire.EventsSubscribeResult{
+				AttachSeq:         5010,
+				OldestSeq:         915,
+				ActiveTurnID:      "",
+				SandboxInitiating: false,
+			}),
+		})
+		cancel := <-subDone
+		defer cancel()
+
+		sid, fromSeq, res, ok := client.InitialSubscribeResult()
+		if !ok {
+			t.Fatal("InitialSubscribeResult() = !ok, want true")
+		}
+		if sid != "sess-init-gap" || fromSeq != 10 || res.OldestSeq != 915 || res.AttachSeq != 5010 || res.ActiveTurnID != "" {
+			t.Fatalf("InitialSubscribeResult() = (%q, %d, %+v), want (sess-init-gap, 10, oldest=915 attach=5010)", sid, fromSeq, res)
 		}
 	})
 }

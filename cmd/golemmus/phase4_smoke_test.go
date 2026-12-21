@@ -399,7 +399,7 @@ func TestPhase4MultiClientHubSmoke(t *testing.T) {
 	defer cancelCrossEvents()
 	// Re-point the event stream at the attached session's journal, the way
 	// the TUI's browser flow does after a cold attach.
-	if err := cross.WatchSession(coldAttach); err != nil {
+	if _, err := cross.WatchSession(coldAttach); err != nil {
 		t.Fatalf("watch attached session: %v", err)
 	}
 	turnD := startSmokeTurn(t, cross, "cross directory prompt delta")

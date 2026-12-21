@@ -531,3 +531,15 @@ func resumeSessionOverHub(l *slog.Logger, client *tui.RemoteAgentClient, directo
 	client.SetInitialAttach(attached)
 	return true
 }
+
+// createSessionOverHub creates a fresh hub session in directory and records
+// its SessionsAttachResult via SetInitialAttach so RunWithHub hydrates through
+// applyAttachedSession identically to --resume and /sessions.
+func createSessionOverHub(client *tui.RemoteAgentClient, directory string) error {
+	attach, err := client.CreateSession(directory)
+	if err != nil {
+		return err
+	}
+	client.SetInitialAttach(tui.AttachedSession{Attach: attach})
+	return nil
+}

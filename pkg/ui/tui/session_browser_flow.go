@@ -53,6 +53,17 @@ func (noHubListing) SessionsDirectories() ([]string, error) { return nil, nil }
 // model (the client's notification handler sends it, like hubSessionStatusMsg).
 type hubSessionStateMsg wire.SessionStateParams
 
+// hubWatchSessionResultMsg delivers the outcome of the post-attach
+// events_subscribe RPC (WatchSession, initial Subscribe gap, or event_gap
+// resubscribe) so errors are surfaced and journal ring-buffer eviction gaps
+// (OldestSeq > FromSeq) reconcile TUI Receiving/sandboxInitiating state.
+type hubWatchSessionResultMsg struct {
+	SessionID string
+	FromSeq   uint64
+	Result    wire.EventsSubscribeResult
+	Err       error
+}
+
 // sessionBrowserAttachResultMsg is one browser attach outcome: the claimed
 // attach, the baseline window the conversation view is rebuilt from (a cold
 // attach's committed restore baseline, a live join's transcript tail), and
@@ -208,9 +219,9 @@ type AttachedSession struct {
 // AttachHubSession performs the RPC sequence of one hub attach (controller
 // claim or viewer join): sessions_attach / sessions_view, then the windowed
 // restore handshake for a cold row or the transcript tail for a live join.
-// Callers that already have a local subscriber registered (e.g. runHubAttach)
-// follow up with client.WatchSession; startup resume defers events_subscribe
-// until RemoteAgentClient.Subscribe registers the TUI subscriber.
+// WatchSession / events_subscribe is ALWAYS deferred until after
+// applyAttachedSession hydrates the TUI model (post-attach tea.Cmd for
+// interactive switches; RemoteAgentClient.Subscribe for startup).
 func AttachHubSession(client HubClient, sessionID string, viewer bool) (AttachedSession, error) {
 	var attach wire.SessionsAttachResult
 	var err error
@@ -254,13 +265,11 @@ func AttachHubSession(client HubClient, sessionID string, viewer bool) (Attached
 }
 
 // runHubAttach performs the RPC sequence of one hub attach (controller claim
-// or viewer join) via AttachHubSession, re-points the event stream via
-// WatchSession, and maps the outcome into a browser attach result message.
+// or viewer join) via AttachHubSession and maps the outcome into a browser
+// attach result message. WatchSession is deferred until completeBrowserAttach
+// has hydrated the TUI model via applyAttachedSession.
 func runHubAttach(client HubClient, row component.SessionBrowserRow, viewer bool) sessionBrowserAttachResultMsg {
 	attached, err := AttachHubSession(client, row.ID, viewer)
-	if err == nil {
-		err = client.WatchSession(attached.Attach)
-	}
 	msg := sessionBrowserAttachResultMsg{
 		Row:     row,
 		Viewer:  viewer,
@@ -323,9 +332,10 @@ func (m *BasicStateModel) createBrowserSession(directory string) (BasicStateMode
 	return *m, func() tea.Msg { return runHubCreate(client, directory) }
 }
 
-// runHubCreate performs the RPC sequence of one create: sessions_create and
-// the subscription re-point. A freshly created session has an empty transcript,
-// so the redundant TranscriptWindow RPC is skipped.
+// runHubCreate performs the RPC sequence of one create: sessions_create.
+// A freshly created session has an empty transcript, so the redundant
+// TranscriptWindow RPC is skipped. WatchSession is deferred until
+// completeBrowserAttach has hydrated the TUI model via applyAttachedSession.
 func runHubCreate(client HubClient, directory string) sessionBrowserCreateResultMsg {
 	msg := sessionBrowserCreateResultMsg{Directory: directory}
 	attach, err := client.CreateSession(directory)
@@ -338,10 +348,6 @@ func runHubCreate(client HubClient, directory string) sessionBrowserCreateResult
 		// A create with no id would otherwise tail whatever runtime the
 		// connection already holds instead of the fresh one.
 		msg.Err = errors.New("session create returned no session id")
-		return msg
-	}
-	if watchErr := client.WatchSession(attach); watchErr != nil {
-		msg.Err = watchErr
 		return msg
 	}
 	return msg
@@ -429,6 +435,8 @@ func (m *BasicStateModel) applyAttachedSession(
 	runtime := m.ensureRuntime()
 	runtime.sandboxInitiating = attach.SandboxInitiating
 	runtime.sandboxInitID = attach.SandboxInitID
+	runtime.lastTurnEventSeq = attach.AttachSeq
+	runtime.lastSandboxEventSeq = attach.AttachSeq
 	m.ActiveTurnID = attach.ActiveTurnID
 	m.Receiving = attach.ActiveTurnID != ""
 
@@ -508,7 +516,72 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 	// attach must hand both back or typed turns land nowhere.
 	m.Focus = FocusInputBox
 	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus()}, postCmds...)
+	if watchCmd := m.watchSessionCmd(msg.Attach); watchCmd != nil {
+		cmds = append(cmds, watchCmd)
+	}
 	return *m, tea.Batch(cmds...)
+}
+
+// watchSessionCmd schedules events_subscribe strictly AFTER
+// applyAttachedSession has hydrated the TUI model, so replayed terminal frames
+// can never be overwritten by an out-of-order attach snapshot.
+func (m *BasicStateModel) watchSessionCmd(attach wire.SessionsAttachResult) tea.Cmd {
+	client, ok := m.hubClient()
+	if !ok || attach.SessionID == "" {
+		return nil
+	}
+	return func() tea.Msg {
+		res, err := client.WatchSession(attach)
+		return hubWatchSessionResultMsg{
+			SessionID: attach.SessionID,
+			FromSeq:   attach.AttachSeq,
+			Result:    res,
+			Err:       err,
+		}
+	}
+}
+
+// handleWatchSessionResult surfaces WatchSession errors and reconciles live
+// TUI Receiving / sandboxInitiating state when events_subscribe reports a
+// journal ring-buffer eviction gap (OldestSeq > FromSeq).
+func (m *BasicStateModel) handleWatchSessionResult(msg hubWatchSessionResultMsg) (BasicStateModel, tea.Cmd) {
+	if msg.SessionID != "" && m.currentSessionID() != "" && msg.SessionID != m.currentSessionID() {
+		return *m, nil
+	}
+	if msg.Err != nil {
+		m.SessionError = fmt.Sprintf("Session event stream failed: %v", msg.Err)
+		m.updateTurnStatus(time.Now())
+		return *m, nil
+	}
+	if msg.Result.OldestSeq > msg.FromSeq {
+		runtime := m.ensureRuntime()
+		if runtime.lastTurnEventSeq <= msg.Result.AttachSeq {
+			m.ActiveTurnID = msg.Result.ActiveTurnID
+			m.Receiving = msg.Result.ActiveTurnID != ""
+			if !m.Receiving {
+				m.CancelRequested = false
+			}
+		}
+		if runtime.lastSandboxEventSeq <= msg.Result.AttachSeq {
+			runtime.sandboxInitiating = msg.Result.SandboxInitiating
+			runtime.sandboxInitID = msg.Result.SandboxInitID
+		}
+		var cmds []tea.Cmd
+		if m.Receiving || m.isSandboxInitiating() {
+			m.LastActivity = time.Now()
+			if spinCmd := m.ensureSpinnerTick(); spinCmd != nil {
+				cmds = append(cmds, spinCmd)
+			}
+			if actCmd := m.ensureActivityTick(); actCmd != nil {
+				cmds = append(cmds, actCmd)
+			}
+		}
+		m.updateTurnStatus(time.Now())
+		if len(cmds) > 0 {
+			return *m, tea.Batch(cmds...)
+		}
+	}
+	return *m, nil
 }
 
 // bashJobsSeedMsg carries one hub bash_jobs_state response back to the model.

@@ -739,6 +739,17 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			p.Send(hubQueuePromptMsg(prompt))
 		})
 	}
+	if gapSetter, ok := client.(interface {
+		SetSubscribeGapHandler(func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult))
+	}); ok {
+		gapSetter.SetSubscribeGapHandler(func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult) {
+			p.Send(hubWatchSessionResultMsg{
+				SessionID: sessionID,
+				FromSeq:   fromSeq,
+				Result:    result,
+			})
+		})
+	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	finalModel, err = p.Run()
@@ -1059,6 +1070,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.routeSessionBrowserMsg(msg)
 	case sessionBrowserAttachResultMsg:
 		return m.completeBrowserAttach(msg)
+	case hubWatchSessionResultMsg:
+		return m.handleWatchSessionResult(msg)
 	case sessionBrowserDeleteResultMsg:
 		return m.completeBrowserDelete(msg)
 	case component.DirBrowserLoadMsg:

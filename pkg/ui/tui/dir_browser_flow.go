@@ -334,18 +334,16 @@ func runHubDirSwitch(client HubClient, directory string, tryResume bool) dirBrow
 		}); ok {
 			if summary, available, err := resumer.NewestAvailableSession(directory); err == nil && available {
 				if attached, attachErr := AttachHubSession(client, summary.ID, false); attachErr == nil {
-					if watchErr := client.WatchSession(attached.Attach); watchErr == nil {
-						if attached.Attach.Session == nil {
-							summaryCopy := summary
-							attached.Attach.Session = &summaryCopy
-						}
-						return dirBrowserSwitchResultMsg{
-							Directory: directory,
-							Resumed:   true,
-							Attach:    attached.Attach,
-							Window:    attached.Window,
-							HasMore:   attached.HasMore,
-						}
+					if attached.Attach.Session == nil {
+						summaryCopy := summary
+						attached.Attach.Session = &summaryCopy
+					}
+					return dirBrowserSwitchResultMsg{
+						Directory: directory,
+						Resumed:   true,
+						Attach:    attached.Attach,
+						Window:    attached.Window,
+						HasMore:   attached.HasMore,
 					}
 				}
 			}
@@ -360,10 +358,6 @@ func runHubDirSwitch(client HubClient, directory string, tryResume bool) dirBrow
 	}
 	if attach.SessionID == "" {
 		msg.Err = errors.New("session create returned no session id")
-		return msg
-	}
-	if watchErr := client.WatchSession(attach); watchErr != nil {
-		msg.Err = watchErr
 		return msg
 	}
 	return msg
@@ -411,6 +405,9 @@ func (m *BasicStateModel) completeDirBrowserSwitch(msg dirBrowserSwitchResultMsg
 	m.syncAgentCommands()
 	m.resize(m.ViewWidth, m.ViewHeight)
 	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus()}, postCmds...)
+	if watchCmd := m.watchSessionCmd(msg.Attach); watchCmd != nil {
+		cmds = append(cmds, watchCmd)
+	}
 	if held := m.pendingDirInitialMessage; strings.TrimSpace(held) != "" {
 		m.pendingDirInitialMessage = ""
 		m.InitialMessage = held

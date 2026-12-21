@@ -125,9 +125,9 @@ func (c *dirBrowserFlowTestClient) CreateSession(directory string) (wire.Session
 	}, nil
 }
 
-func (c *dirBrowserFlowTestClient) WatchSession(attach wire.SessionsAttachResult) error {
+func (c *dirBrowserFlowTestClient) WatchSession(attach wire.SessionsAttachResult) (wire.EventsSubscribeResult, error) {
 	c.watchCalls = append(c.watchCalls, attach)
-	return nil
+	return wire.EventsSubscribeResult{AttachSeq: attach.AttachSeq}, nil
 }
 
 func (c *dirBrowserFlowTestClient) NewestAvailableSession(directory string) (wire.SessionSummary, bool, error) {
@@ -293,8 +293,8 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 	if len(client.createCalls) != 1 || client.createCalls[0] != "/home/alice/project" {
 		t.Fatalf("CreateSession calls = %v, want [/home/alice/project]", client.createCalls)
 	}
-	if len(client.watchCalls) != 1 {
-		t.Fatalf("WatchSession calls = %d, want 1", len(client.watchCalls))
+	if len(client.watchCalls) != 0 {
+		t.Fatalf("WatchSession called before post-attach cmd ran: %d", len(client.watchCalls))
 	}
 	if client.commandsCalls == 0 {
 		t.Fatal("expected agent commands to sync after session creation")
@@ -303,7 +303,7 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 		t.Fatalf("welcome banner did not print remote host + selected dir: %v", printed)
 	}
 
-	// Held InitialMessage must now be dispatched and sent to the new session!
+	// Held InitialMessage and deferred WatchSession must now be dispatched!
 	var dispatchedInitial bool
 	for _, msg := range collectBatchMsgs(postCmd) {
 		if initMsg, ok := msg.(initialPromptMsg); ok {
@@ -318,6 +318,9 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 				m = updated.(BasicStateModel)
 			}
 		}
+	}
+	if len(client.watchCalls) != 1 {
+		t.Fatalf("WatchSession calls after post-attach cmd = %d, want 1", len(client.watchCalls))
 	}
 	if !dispatchedInitial {
 		t.Fatal("held InitialMessage was not dispatched after directory selection")
@@ -366,7 +369,7 @@ func TestDirBrowserAutoOpenWithPendingResumeAndFallback(t *testing.T) {
 	}
 	updated, switchCmd := m.Update(component.DirBrowserSelectMsg{Directory: "/home/alice/app"})
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(switchCmd())
+	updated, postCmd := m.Update(switchCmd())
 	m = updated.(BasicStateModel)
 
 	if len(client.createCalls) != 0 {
@@ -374,6 +377,13 @@ func TestDirBrowserAutoOpenWithPendingResumeAndFallback(t *testing.T) {
 	}
 	if m.SessionID != "sess-resumed" || m.SessionDirectory != "/home/alice/app" || m.SessionTitle != "Previous Work" {
 		t.Fatalf("resumed session state mismatch: id=%q dir=%q title=%q", m.SessionID, m.SessionDirectory, m.SessionTitle)
+	}
+	if len(client.watchCalls) != 0 {
+		t.Fatalf("WatchSession called before post-attach cmd ran: %+v", client.watchCalls)
+	}
+	for _, msg := range collectBatchMsgs(postCmd) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
 	}
 	if len(client.watchCalls) != 1 || client.watchCalls[0].SessionID != "sess-resumed" {
 		t.Fatalf("WatchSession calls = %+v, want sess-resumed", client.watchCalls)

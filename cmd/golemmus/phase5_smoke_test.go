@@ -695,7 +695,7 @@ func TestPhase5SessionParityHubSmoke(t *testing.T) {
 	if prepared.Session.ID != foreignRow.ID {
 		t.Fatalf("restore baseline session = %+v, want the foreign row %s", prepared.Session, foreignRow.ID)
 	}
-	if err := resumer.WatchSession(coldAttach); err != nil {
+	if _, err := resumer.WatchSession(coldAttach); err != nil {
 		t.Fatalf("watch resumed session: %v", err)
 	}
 	resumeTurn := startSmokeTurn(t, resumer, "p5 foreign resume turn")

@@ -552,7 +552,9 @@ func (c *SimAgentClient) DeleteSession(string) error {
 	return errors.New("session delete is unavailable in simulation mode")
 }
 
-func (c *SimAgentClient) WatchSession(wire.SessionsAttachResult) error { return nil }
+func (c *SimAgentClient) WatchSession(wire.SessionsAttachResult) (wire.EventsSubscribeResult, error) {
+	return wire.EventsSubscribeResult{}, nil
+}
 
 func (c *SimAgentClient) CommitHubRestore(string) (wire.PrepareRestoreResult, error) {
 	return wire.PrepareRestoreResult{}, errors.New("session restore is unavailable in simulation mode")

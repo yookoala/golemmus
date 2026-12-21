@@ -19,7 +19,7 @@ type HubClient interface {
 	ViewSession(sessionID string) (wire.SessionsAttachResult, error)
 	DetachSession(sessionID string) error
 	DeleteSession(sessionID string) error
-	WatchSession(attach wire.SessionsAttachResult) error
+	WatchSession(attach wire.SessionsAttachResult) (wire.EventsSubscribeResult, error)
 	CommitHubRestore(attachID string) (wire.PrepareRestoreResult, error)
 	TranscriptWindow(sessionID string, limit int, beforeItemID string) (wire.TranscriptTailResult, error)
 	SessionsList(directory string) ([]component.SessionBrowserRow, error)
