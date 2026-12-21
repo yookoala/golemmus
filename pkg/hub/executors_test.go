@@ -129,6 +129,7 @@ func TestHubExecutorRegistryLifecycle(t *testing.T) {
 	runner := newFakeExecutorRunner(t)
 
 	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.AppConfig.Hub.Executor.AllowLocal = true
 	cfg.ExecutorRunner = runner
 	h, err := newSupervisedHub(cfg)
 	if err != nil {
@@ -326,6 +327,7 @@ func TestExecutorSwitchBindsRuntimeAndRejectsSubagents(t *testing.T) {
 	directory := testSessionDirectory(t)
 	runner := newFakeExecutorRunner(t)
 	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.AppConfig.Hub.Executor.AllowLocal = true
 	cfg.ExecutorRunner = runner
 	h, err := newSupervisedHub(cfg)
 	if err != nil {
@@ -405,6 +407,7 @@ func TestExecutorRoleGate(t *testing.T) {
 	runner := newFakeExecutorRunner(t)
 
 	cfg := supervisorConfigFor(server.URL, database, directory)
+	cfg.AppConfig.Hub.Executor.AllowLocal = true
 	cfg.ExecutorRunner = runner
 	h, err := newSupervisedHub(cfg)
 	if err != nil {
@@ -452,4 +455,63 @@ func TestExecutorRoleGate(t *testing.T) {
 	if state := h.sup.runtimeFor(sessionID).Agent.ActiveExecutorState(); state.ID != profile.ID {
 		t.Fatalf("active executor after controller switch = %+v, want profile %s", state, profile.ID)
 	}
+}
+
+func TestExecutorSwitchLocalGateAndListAllowLocal(t *testing.T) {
+	server := streamingMockServer(t, "ok")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	// Default config: allow_local == false.
+	cfg := supervisorConfigFor(server.URL, database, directory)
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("newSupervisedHub(default): %v", err)
+	}
+	defer h.Close()
+
+	c := dialRawHub(t, h)
+	mustRPC(t, c, "sess-1", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
+
+	listFrame := mustRPC(t, c, "list-1", wire.MethodExecutorsList, struct{}{})
+	var list wire.ExecutorsListResult
+	if err := json.Unmarshal(listFrame.Result, &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if list.AllowLocal {
+		t.Fatal("AllowLocal = true, want false by default")
+	}
+	if len(list.SandboxProfiles) == 0 || list.SandboxProfiles[0].ID != DefaultLightSandboxProfileID {
+		t.Fatalf("expected built-in default sandbox profile in SandboxProfiles, got %+v", list.SandboxProfiles)
+	}
+
+	for _, id := range []string{"local", ""} {
+		resp := rpcRoundTrip(t, c, "sw-denied-"+id, wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: id})
+		if !strings.Contains(resp.Error, localDisabledReason) {
+			t.Fatalf("executor_switch(%q) error = %q, want %q", id, resp.Error, localDisabledReason)
+		}
+	}
+
+	// Explicit allow_local == true.
+	cfgAllowed := supervisorConfigFor(server.URL, database, directory)
+	cfgAllowed.AppConfig.Hub.Executor.AllowLocal = true
+	hAllowed, err := newSupervisedHub(cfgAllowed)
+	if err != nil {
+		t.Fatalf("newSupervisedHub(allow_local=true): %v", err)
+	}
+	defer hAllowed.Close()
+
+	cAllowed := dialRawHub(t, hAllowed)
+	mustRPC(t, cAllowed, "sess-2", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: directory})
+
+	listFrame2 := mustRPC(t, cAllowed, "list-2", wire.MethodExecutorsList, struct{}{})
+	var list2 wire.ExecutorsListResult
+	if err := json.Unmarshal(listFrame2.Result, &list2); err != nil {
+		t.Fatalf("decode list2: %v", err)
+	}
+	if !list2.AllowLocal {
+		t.Fatal("AllowLocal = false, want true when configured")
+	}
+	mustRPC(t, cAllowed, "sw-ok", wire.MethodExecutorSwitch, wire.ExecutorSwitchParams{ExecutorID: "local"})
 }

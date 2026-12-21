@@ -35,6 +35,7 @@ const ExecutorRPCTimeout = 30 * time.Second
 const (
 	subagentsRunningReason = "subagents_running"
 	viewerReadonlyReason   = "viewer_readonly"
+	localDisabledReason    = "local_disabled"
 )
 
 // executorEntry is one live remote-executor connection in the hub-owned
@@ -364,7 +365,11 @@ func (h *Hub) connControlsRuntime(c *conn, runtime *Runtime) bool {
 // session's saved Light Sandbox state (if any), and a summary of the
 // daemon-side SSH config hosts.
 func (h *Hub) handleExecutorsList(c *conn, request wire.Request) (any, string) {
-	result := wire.ExecutorsListResult{Executors: h.sup.executorSummaries()}
+	result := wire.ExecutorsListResult{
+		AllowLocal:      h.sup.allowLocalExecutor(),
+		Executors:       h.sup.executorSummaries(),
+		SandboxProfiles: []wire.SandboxProfileInfo{sandboxProfileToDTO(h.sup.defaultLightSandboxProfile())},
+	}
 	if database := h.sup.database(); database != nil {
 		profiles, err := database.ListRemoteExecutorProfiles()
 		if err != nil {
@@ -381,6 +386,9 @@ func (h *Hub) handleExecutorsList(c *conn, request wire.Request) (any, string) {
 			return nil, fmt.Sprintf("executors_list: %v", err)
 		}
 		for _, profile := range sandboxProfiles {
+			if profile.ID == DefaultLightSandboxProfileID {
+				continue
+			}
 			result.SandboxProfiles = append(result.SandboxProfiles, sandboxProfileToDTO(profile))
 		}
 		if c != nil {
@@ -629,6 +637,9 @@ func (h *Hub) handleExecutorSwitch(c *conn, request wire.Request) (any, string) 
 	}
 	var next executor.Executor
 	if params.ExecutorID == "" || params.ExecutorID == "local" {
+		if !h.sup.allowLocalExecutor() {
+			return nil, fmt.Sprintf("executor_switch: %s: local host executor is disabled by hub configuration", localDisabledReason)
+		}
 		// Local fallback rebuilds a local executor bound to the runtime's
 		// directory (the plan's semantics); pkg/agent's SwitchExecutor then
 		// reports the agent's local work dir in the state DTO.

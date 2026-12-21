@@ -26,9 +26,10 @@ import (
 // its supervisor: application config, database, and the default work dir.
 func supervisorConfigFor(serverURL string, database *db.DB, directory string) supervisorConfig {
 	return supervisorConfig{
-		AppConfig: mockAgentConfig(serverURL),
-		DB:        database,
-		WorkDir:   directory,
+		AppConfig:            mockAgentConfig(serverURL),
+		DB:                   database,
+		WorkDir:              directory,
+		DefaultLocalExecutor: true,
 	}
 }
 

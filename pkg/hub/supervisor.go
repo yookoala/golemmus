@@ -184,15 +184,16 @@ func (rt *Runtime) hasActiveWork() bool {
 // overrides the daemon-side SSH runner used for remote executors (tests
 // inject a fake); nil uses the real ssh command runner.
 type supervisorConfig struct {
-	Context         context.Context
-	AppConfig       *config.Config
-	DB              *db.DB
-	Logger          *slog.Logger
-	WorkDir         string
-	DetachGrace     time.Duration
-	MaxLiveRuntimes int
-	ExecutorRunner  ssh.Runner
-	PodmanRunner    podman.Runner
+	Context              context.Context
+	AppConfig            *config.Config
+	DB                   *db.DB
+	Logger               *slog.Logger
+	WorkDir              string
+	DetachGrace          time.Duration
+	MaxLiveRuntimes      int
+	ExecutorRunner       ssh.Runner
+	PodmanRunner         podman.Runner
+	DefaultLocalExecutor bool
 
 	// TitleSummarizeTimeout bounds one hub-side session title summarization
 	// (summarizer.go); zero selects DefaultTitleSummarizeTimeout.
@@ -340,6 +341,9 @@ func (s *supervisor) createSession(directory string, params wire.AttachParams, c
 	runtime.controller = c
 	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 	s.mu.Unlock()
+	if !s.cfg.DefaultLocalExecutor {
+		runtime.bindAndStartDefaultLightSandbox(canonical)
+	}
 	return runtime, summary, nil
 }
 

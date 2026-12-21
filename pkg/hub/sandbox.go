@@ -12,16 +12,55 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/executor/podman"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
+// DefaultLightSandboxProfileID is the stable ID of the hub's built-in default
+// Light Sandbox profile backed by the configured devcontainer image.
+const DefaultLightSandboxProfileID = "default-devcontainer"
+
 type sandboxInitState struct {
 	id     string
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+func (s *supervisor) allowLocalExecutor() bool {
+	if s != nil && s.cfg.AppConfig != nil {
+		return s.cfg.AppConfig.AllowLocalExecutor()
+	}
+	return false
+}
+
+func (s *supervisor) defaultLightSandboxImage() string {
+	if s != nil && s.cfg.AppConfig != nil {
+		return s.cfg.AppConfig.DefaultLightSandboxImage()
+	}
+	return config.DefaultLightSandboxImage
+}
+
+func (s *supervisor) defaultLightSandboxProfile() db.LightSandboxProfile {
+	return db.LightSandboxProfile{
+		ID:         DefaultLightSandboxProfileID,
+		Name:       "Default Devcontainer",
+		SourceType: db.SandboxSourceImage,
+		ImageRef:   s.defaultLightSandboxImage(),
+	}
+}
+
+func (s *supervisor) resolveSandboxProfile(profileID string) (db.LightSandboxProfile, error) {
+	if strings.TrimSpace(profileID) == DefaultLightSandboxProfileID {
+		return s.defaultLightSandboxProfile(), nil
+	}
+	database := s.database()
+	if database == nil {
+		return db.LightSandboxProfile{}, errors.New("the hub has no database")
+	}
+	return database.GetLightSandboxProfile(profileID)
 }
 
 // podmanRunner reports the hub-side Podman command runner: the injected test
@@ -31,6 +70,126 @@ func (s *supervisor) podmanRunner() podman.Runner {
 		return s.cfg.PodmanRunner
 	}
 	return podman.NewExecRunner()
+}
+
+// bindAndStartDefaultLightSandbox binds the built-in default Light Sandbox
+// executor to rt and kicks off eager background container startup so the
+// frontend is never blocked while workspace tool calls wait until ready.
+func (rt *Runtime) bindAndStartDefaultLightSandbox(workDir string) {
+	if rt == nil || rt.Agent == nil || rt.hub == nil || rt.hub.sup == nil {
+		return
+	}
+	profile := rt.hub.sup.defaultLightSandboxProfile()
+	if strings.TrimSpace(workDir) == "" {
+		workDir = rt.Directory
+	}
+	sessionKey := rt.SessionID()
+	if sessionKey == "" {
+		sessionKey = rt.Agent.LocalSessionKey()
+	}
+	hooks := rt.Agent.SandboxRestartHooks("sandbox-restart-"+profile.ID, profile.Label())
+	sandbox, err := podman.NewLightSandboxExecutor(podman.Config{
+		Profile:         profile,
+		LocalSessionKey: sessionKey,
+		WorkDir:         workDir,
+		ExpectedVersion: hubExecutorBuildVersion(),
+		Runner:          rt.hub.sup.podmanRunner(),
+		Hooks:           hooks,
+	})
+	if err != nil {
+		rt.hub.sup.cfg.Logger.Warn("failed to initialize default light sandbox executor", "error", err, "work_dir", workDir)
+		return
+	}
+	if err := rt.Agent.RestoreExecutor(sandbox); err != nil {
+		_ = sandbox.Close()
+		rt.hub.sup.cfg.Logger.Warn("failed to bind default light sandbox executor", "error", err, "work_dir", workDir)
+		return
+	}
+	rt.Agent.EmitExecutorState()
+
+	rt.cancelSandboxInit()
+	initID := uuid.NewString()
+	ctx, cancel := context.WithCancel(supervisorBaseContext(rt.hub))
+	initState := &sandboxInitState{
+		id:     initID,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	rt.sandboxInitMu.Lock()
+	rt.sandboxInit = initState
+	rt.sandboxInitMu.Unlock()
+	rt.hub.sup.reconcileRuntime(rt)
+
+	header := fmt.Sprintf("Starting sandbox %s (%s)...", profile.Label(), profile.SourceSummary())
+	rt.Agent.EmitSandboxStatus(agent.SandboxStatusEvent{
+		ID:    initID,
+		Label: profile.Label(),
+		State: agent.SandboxStateRunning,
+		Text:  header,
+	})
+
+	onProgress := func(stage, warnings string) {
+		if ctx.Err() != nil || rt.isClosing() {
+			return
+		}
+		lines := []string{header}
+		if s := strings.TrimSpace(stage); s != "" {
+			lines = append(lines, s)
+		}
+		if w := strings.TrimSpace(warnings); w != "" {
+			lines = append(lines, w)
+		}
+		rt.Agent.EmitSandboxStatus(agent.SandboxStatusEvent{
+			ID:    initID,
+			Label: profile.Label(),
+			State: agent.SandboxStateRunning,
+			Text:  strings.Join(lines, "\n"),
+		})
+	}
+
+	resCh := sandbox.StartBackground(ctx, onProgress)
+	go func() {
+		defer close(initState.done)
+		defer cancel()
+
+		res := <-resCh
+		rt.clearSandboxInitIf(initState)
+
+		if ctx.Err() != nil || rt.isClosing() || errors.Is(res.Err, context.Canceled) {
+			rt.Agent.EmitSandboxStatus(agent.SandboxStatusEvent{
+				ID:    initID,
+				Label: profile.Label(),
+				State: agent.SandboxStateCanceled,
+				Text:  fmt.Sprintf("Sandbox initiation canceled: %s", profile.Label()),
+			})
+			return
+		}
+		if res.Err != nil {
+			failText := fmt.Sprintf("Failed to start sandbox %s: %v", profile.Label(), res.Err)
+			if w := strings.TrimSpace(res.Warnings); w != "" && !strings.Contains(failText, w) {
+				failText += "\n" + w
+			}
+			rt.Agent.EmitSandboxStatus(agent.SandboxStatusEvent{
+				ID:    initID,
+				Label: profile.Label(),
+				State: agent.SandboxStateFailed,
+				Text:  failText,
+			})
+			return
+		}
+
+		rt.Agent.EmitExecutorState()
+		readyText := fmt.Sprintf("Sandbox ready: %s (%s)", profile.Label(), profile.SourceSummary())
+		if w := strings.TrimSpace(res.Warnings); w != "" {
+			readyText += "\n" + w
+		}
+		rt.Agent.EmitSandboxStatus(agent.SandboxStatusEvent{
+			ID:    initID,
+			Label: profile.Label(),
+			State: agent.SandboxStateSucceeded,
+			Text:  readyText,
+		})
+	}()
 }
 
 func (rt *Runtime) cancelSandboxInit() bool {
@@ -156,14 +315,18 @@ func (h *Hub) handleSandboxProfileDelete(request wire.Request) (any, string) {
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	if strings.TrimSpace(params.ProfileID) == "" {
+	profileID := strings.TrimSpace(params.ProfileID)
+	if profileID == "" {
 		return nil, "sandbox_profile_delete: profile_id is required"
+	}
+	if profileID == DefaultLightSandboxProfileID {
+		return nil, "sandbox_profile_delete: cannot delete built-in default sandbox profile"
 	}
 	database := h.sup.database()
 	if database == nil {
 		return nil, "sandbox_profile_delete: the hub has no database"
 	}
-	if err := database.DeleteLightSandboxProfile(params.ProfileID); err != nil {
+	if err := database.DeleteLightSandboxProfile(profileID); err != nil {
 		return nil, fmt.Sprintf("sandbox_profile_delete: %v", err)
 	}
 	return map[string]bool{"deleted": true}, ""
@@ -216,11 +379,11 @@ func (h *Hub) handleSandboxStart(c *conn, request wire.Request) (any, string) {
 		return nil, fmt.Sprintf("sandbox_start: %s: %v", subagentsRunningReason, agent.ErrSubagentsRunning)
 	}
 	database := h.sup.database()
-	if database == nil {
-		return nil, "sandbox_start: the hub has no database"
-	}
-	profile, err := database.GetLightSandboxProfile(params.ProfileID)
+	profile, err := h.sup.resolveSandboxProfile(params.ProfileID)
 	if err != nil {
+		if database == nil && strings.TrimSpace(params.ProfileID) != DefaultLightSandboxProfileID {
+			return nil, "sandbox_start: the hub has no database"
+		}
 		return nil, fmt.Sprintf("sandbox_start: unknown profile %q", params.ProfileID)
 	}
 
@@ -369,8 +532,10 @@ func (h *Hub) handleSandboxStart(c *conn, request wire.Request) (any, string) {
 			return
 		}
 
-		if sessionID := runtime.SessionID(); sessionID != "" {
-			_ = database.SaveLightSandboxSessionState(sessionID, profile.ID, workDir, dbMounts)
+		if database != nil {
+			if sessionID := runtime.SessionID(); sessionID != "" {
+				_ = database.SaveLightSandboxSessionState(sessionID, profile.ID, workDir, dbMounts)
+			}
 		}
 
 		readyText := fmt.Sprintf("Sandbox ready: %s (%s)", profile.Label(), profile.SourceSummary())
@@ -417,7 +582,14 @@ func (rt *Runtime) restoreLightSandboxExecutor(sessionID, fallbackDir string) {
 	}
 	if rt.Database != nil && sessionID != "" {
 		if state, err := rt.Database.GetLightSandboxSessionState(sessionID); err == nil && state != nil {
-			if profile, err := rt.Database.GetLightSandboxProfile(state.ProfileID); err == nil {
+			var profile db.LightSandboxProfile
+			var profErr error
+			if rt.hub != nil && rt.hub.sup != nil {
+				profile, profErr = rt.hub.sup.resolveSandboxProfile(state.ProfileID)
+			} else {
+				profile, profErr = rt.Database.GetLightSandboxProfile(state.ProfileID)
+			}
+			if profErr == nil {
 				workDir := state.WorkDir
 				mounts := state.Mounts()
 				if workDir == "" {
@@ -452,6 +624,12 @@ func (rt *Runtime) restoreLightSandboxExecutor(sessionID, fallbackDir string) {
 				}
 			}
 		}
+	}
+	allowLocal := rt.hub != nil && rt.hub.sup != nil && rt.hub.sup.allowLocalExecutor()
+	defaultLocal := rt.hub != nil && rt.hub.sup != nil && rt.hub.sup.cfg.DefaultLocalExecutor
+	if !allowLocal && !defaultLocal {
+		rt.bindAndStartDefaultLightSandbox(fallbackDir)
+		return
 	}
 	active := rt.Agent.ActiveExecutorState()
 	alreadyLocal := active.ID == "local" && (active.Kind == "" || active.Kind == executor.KindLocal) && !active.IsRemote

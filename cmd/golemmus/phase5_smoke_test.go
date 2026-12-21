@@ -530,7 +530,7 @@ func TestPhase5ExecutorSwitchHubSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("subagent_inspect on the live child: %v", err)
 	}
-	if switchErr := mustFailSwitch(t, controller, "local"); !strings.Contains(switchErr.Error(), "subagents_running") {
+	if switchErr := mustFailSwitch(t, controller, profile.ID); !strings.Contains(switchErr.Error(), "subagents_running") {
 		t.Fatalf("executor_switch during a live subagent = %v, want the subagents_running refusal", switchErr)
 	}
 

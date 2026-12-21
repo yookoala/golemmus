@@ -49,6 +49,10 @@ func (r *fakeHubPodmanRunner) EnsureExecutorBinary(context.Context, string, stri
 	return "/fake/golemmus-executor", nil
 }
 
+func (r *fakeHubPodmanRunner) ImageExists(context.Context, string) (bool, error) {
+	return false, nil
+}
+
 func (r *fakeHubPodmanRunner) PullImage(ctx context.Context, imageRef string, onLine func(string)) error {
 	r.mu.Lock()
 	lines := append([]string(nil), r.pullLines...)
@@ -186,14 +190,20 @@ func TestHubSandboxProfileCRUDAndLocalPathRPCs(t *testing.T) {
 		t.Fatal("expected error for missing Containerfile")
 	}
 
-	// List profiles via executors_list
+	// List profiles via executors_list (includes built-in default profile + 2 created)
 	listResp := mustRPC(t, c, "list", wire.MethodExecutorsList, struct{}{})
 	var list wire.ExecutorsListResult
 	if err := json.Unmarshal(listResp.Result, &list); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
-	if len(list.SandboxProfiles) != 2 {
-		t.Fatalf("SandboxProfiles count = %d, want 2", len(list.SandboxProfiles))
+	if len(list.SandboxProfiles) != 3 || list.SandboxProfiles[0].ID != DefaultLightSandboxProfileID {
+		t.Fatalf("SandboxProfiles = %+v, want default + 2 created", list.SandboxProfiles)
+	}
+
+	// Built-in default profile cannot be deleted
+	delDefault := rpcRoundTrip(t, c, "del-default", wire.MethodSandboxProfileDelete, wire.SandboxProfileDeleteParams{ProfileID: DefaultLightSandboxProfileID})
+	if delDefault.Error == "" {
+		t.Fatal("expected error deleting built-in default sandbox profile")
 	}
 
 	// Hub-host local path autocomplete & validation
@@ -233,8 +243,8 @@ func TestHubSandboxProfileCRUDAndLocalPathRPCs(t *testing.T) {
 	listResp2 := mustRPC(t, c, "list-2", wire.MethodExecutorsList, struct{}{})
 	var list2 wire.ExecutorsListResult
 	_ = json.Unmarshal(listResp2.Result, &list2)
-	if len(list2.SandboxProfiles) != 1 {
-		t.Fatalf("SandboxProfiles after delete = %d, want 1", len(list2.SandboxProfiles))
+	if len(list2.SandboxProfiles) != 2 {
+		t.Fatalf("SandboxProfiles after delete = %d, want 2 (default + 1 remaining)", len(list2.SandboxProfiles))
 	}
 }
 
@@ -250,6 +260,7 @@ func TestHubSandboxStartProjectsNoticesViewerRoleSwitchAwayAndCloseCleanup(t *te
 		"WARN[0001] rootless overlay warning",
 	}
 	h, database := openTestSandboxHub(t, workDir, runner)
+	h.sup.cfg.AppConfig.Hub.Executor.AllowLocal = true
 
 	controller := dialRawHub(t, h)
 	viewer := dialRawHub(t, h)
@@ -427,6 +438,7 @@ func TestHubSandboxColdRestoreLazyBindingAndAutoRestart(t *testing.T) {
 	workDir := t.TempDir()
 	runner := newFakeHubPodmanRunner()
 	h, database := openTestSandboxHub(t, workDir, runner)
+	h.sup.cfg.AppConfig.Hub.Executor.AllowLocal = true
 
 	profile, err := database.SaveLightSandboxProfile(db.LightSandboxProfile{
 		Name:       "Restored Sandbox",
@@ -491,5 +503,117 @@ func TestHubSandboxColdRestoreLazyBindingAndAutoRestart(t *testing.T) {
 	h.Close()
 	if _, removed, _ := runner.stats(); removed != 1 {
 		t.Fatalf("expected 1 container removed on hub close, got %d", removed)
+	}
+}
+
+func TestHubDefaultLightSandboxEagerStartAndNoLocalFallback(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakeHubPodmanRunner()
+	runner.blockPullCh = make(chan struct{})
+	runner.pullStarted = make(chan struct{})
+
+	server := streamingMockServer(t, "default sandbox answer")
+	defer server.Close()
+	database := openTestDatabase(t)
+
+	// Production default: DefaultLocalExecutor=false, AllowLocal=false.
+	cfg := supervisorConfigFor(server.URL, database, workDir)
+	cfg.DefaultLocalExecutor = false
+	cfg.PodmanRunner = runner
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("newSupervisedHub: %v", err)
+	}
+	defer h.Close()
+
+	c := dialRawHub(t, h)
+	sess := decodeAttachResult(t, mustRPC(t, c, "sess-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: workDir}))
+	mustRPC(t, c, "sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{})
+
+	// Runtime must immediately report the default LightSandbox executor without blocking sessions_create.
+	rt := h.sup.runtimeFor(sess.SessionID)
+	if rt == nil {
+		t.Fatal("runtime not found")
+	}
+	state := rt.Agent.ActiveExecutorState()
+	if state.Kind != executor.KindLightSandbox || state.ID != DefaultLightSandboxProfileID {
+		t.Fatalf("default ActiveExecutorState = %+v, want LightSandbox id=%q", state, DefaultLightSandboxProfileID)
+	}
+
+	// Background eager startup should have started pulling.
+	select {
+	case <-runner.pullStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background default sandbox pull to start")
+	}
+
+	// A concurrent workspace tool call should wait until background startup completes.
+	toolDone := make(chan error, 1)
+	go func() {
+		_, _, err := rt.Agent.ActiveExecutor().ListDirectories(context.Background(), workDir)
+		toolDone <- err
+	}()
+
+	select {
+	case err := <-toolDone:
+		t.Fatalf("tool call returned prematurely while pull was blocked: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(runner.blockPullCh)
+	select {
+	case err := <-toolDone:
+		if err != nil {
+			t.Fatalf("waiting tool call failed after background start finished: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tool call to unblock after sandbox startup")
+	}
+
+	waitForEventFrame(t, c, 3*time.Second, "SandboxStateSucceeded", func(ef wire.EventFrame) bool {
+		return ef.Kind == agent.EventKindSandboxStatus && ef.SandboxStatus != nil &&
+			ef.SandboxStatus.State == agent.SandboxStateSucceeded
+	})
+
+	// sandbox_start with DefaultLightSandboxProfileID must resolve without a DB row.
+	startResp := mustRPC(t, c, "start-default", wire.MethodSandboxStart, wire.SandboxStartParams{
+		ProfileID: DefaultLightSandboxProfileID,
+		WorkDir:   workDir,
+	})
+	var startRes wire.SandboxStartResult
+	if err := json.Unmarshal(startResp.Result, &startRes); err != nil || startRes.InitID == "" {
+		t.Fatalf("sandbox_start(default) = %s, err=%v", string(startResp.Result), err)
+	}
+
+	// Cold restore of a session with NO saved LightSandboxSessionState must NOT fall back to local when allow_local=false.
+	seedAgent := agent.NewAgent(agent.WithDB(database), agent.WithSessionDirectory(workDir))
+	seedAgent.InitializeHistory()
+	historyBytes, err := seedAgent.EncodeHistory()
+	if err != nil {
+		t.Fatalf("EncodeHistory: %v", err)
+	}
+	_ = seedAgent.Exit()
+	seedTranscript, _ := json.Marshal(transcript.Snapshot{Version: transcript.SnapshotVersion})
+	conv, err := database.CreateConversationSession(workDir, db.SessionSnapshot{
+		Title:      "No Sandbox Row",
+		Preview:    "hello",
+		History:    historyBytes,
+		Transcript: seedTranscript,
+	})
+	if err != nil {
+		t.Fatalf("CreateConversationSession: %v", err)
+	}
+
+	c2 := dialRawHub(t, h)
+	attach := decodeAttachResult(t, mustRPC(t, c2, "attach-2", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: conv.ID}))
+	mustRPC(t, c2, "commit-2", wire.MethodRestoreCommit, wire.RestoreCommitParams{AttachID: attach.AttachID})
+
+	rt2 := h.sup.runtimeFor(conv.ID)
+	if rt2 == nil {
+		t.Fatal("restored runtime not found")
+	}
+	state2 := rt2.Agent.ActiveExecutorState()
+	if state2.Kind != executor.KindLightSandbox || state2.ID != DefaultLightSandboxProfileID {
+		t.Fatalf("cold-restored ActiveExecutorState with allow_local=false = %+v, want default LightSandbox (no local fallback)", state2)
 	}
 }

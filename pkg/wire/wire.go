@@ -697,6 +697,7 @@ type SandboxSessionStateInfo struct {
 // saved remote profiles, host hints, Light Sandbox profiles, and the attached
 // session's saved Light Sandbox state (if any).
 type ExecutorsListResult struct {
+	AllowLocal      bool                     `json:"allow_local"`
 	Executors       []ExecutorSummary        `json:"executors"`
 	Profiles        []ExecutorProfileInfo    `json:"profiles"`
 	Hints           []ExecutorHostHint       `json:"host_hints,omitempty"`
