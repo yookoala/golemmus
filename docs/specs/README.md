@@ -34,9 +34,10 @@ incomplete pairs fail so nothing is silently skipped.
 | --- | --- |
 | `turnRunning`, `sandboxStarting`, `journalSeq`, `journalEvent`, `StartTurn`, `EndTurn`, `StartSandbox`, `FinishSandbox` | `pkg/hub/journal.go` (`journal.append`, `activeTurnID`, `sandboxInitiating`, `sandboxInitID`) |
 | `bgWork`, `PublicState`, `StartBgWork`, `FinishBgWork` | `pkg/hub/supervisor.go` (`Runtime.hasActiveWork`, `computePublicState`) |
-| `ClientAttach` | `pkg/hub/journal.go` (`journal.attachSnapshot`), `pkg/hub/hub.go` (`handleSessionsCreate`, `handleSessionsAttach`, `handleSessionsTakeover`, `prepareColdAttach`, `handleSessionsView`), `pkg/ui/tui/session_browser_flow.go` (`BasicStateModel.applyAttachedSession`) |
-| `ClientReplayEvent`, `clientSeq`, `clientReceiving`, `clientSandboxInit` | `pkg/hub/journal.go` (`journal.subscribe`), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `agentEventMsg`) |
-| `ClientReceiveSessionState`, `clientPublicState` | `pkg/hub/supervisor.go` (`notifyRuntimeState`), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `hubSessionStateMsg`) |
+| `ClientAttach` | `pkg/hub/journal.go` (`journal.attachSnapshot`), `pkg/hub/hub.go` (`handleSessionsCreate`, `handleSessionsAttach`, `handleSessionsTakeover`, `prepareColdAttach`, `handleSessionsView`), `pkg/ui/tui/session_browser_flow.go` (`BasicStateModel.applyAttachedSession`), `cmd/golemmus/main.go` (`SetInitialAttach`) |
+| `ClientReplayEvent`, `clientSeq`, `clientReceiving`, `clientHasTurnID`, `clientSandboxInit` | `pkg/hub/journal.go` (`journal.subscribe`), `pkg/ui/tui/remote_client.go` (`WatchSession` synchronous `lastSeq` reset + terminal overflow protection), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `agentEventMsg`) |
+| `ClientSubscribeGapReconcile`, `JournalWindow`, `OldestBufferedSeq`, `HasEvictionGap` | `pkg/hub/hub.go` (`handleSubscribe`), `pkg/ui/tui/session_browser_flow.go` (`watchSessionCmd`, `handleWatchSessionResult`), `pkg/ui/tui/session_update.go` (`InitCommands` initial subscribe gap) |
+| `ClientReceiveSessionState`, `clientPublicState` | `pkg/hub/supervisor.go` (`notifyRuntimeState`), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `hubSessionStateMsg` with `ActiveTurnID == ""` guard) |
 | `NoPhantomWaitingForModel`, `ReceivingHasLiveOrPendingEnd`, `SandboxInitConverges` | `pkg/ui/tui/basic_state_model.go` (`updateTurnStatus`), `pkg/ui/tui/session_browser_flow.go` (`applyAttachedSession`) |
 
 ## Running TLC locally
