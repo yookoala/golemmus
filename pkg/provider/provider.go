@@ -5,7 +5,24 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/yookoala/golemmus/pkg/session"
 )
+
+// ReasoningRetention controls how reasoning content is preserved and replayed
+// across conversation turns.
+type ReasoningRetention = session.ReasoningRetention
+
+const (
+	ReasoningRetentionFullHistory   = session.ReasoningRetentionFullHistory
+	ReasoningRetentionIntraTurnOnly = session.ReasoningRetentionIntraTurnOnly
+	ReasoningRetentionDiscarded     = session.ReasoningRetentionDiscarded
+)
+
+// ModelOptionConfig holds per-model overrides on a ProviderConfig.
+type ModelOptionConfig struct {
+	ReasoningRetention string `yaml:"reasoning_retention,omitempty" json:"reasoning_retention,omitempty"`
+}
 
 func trimProviderV1URL(rawBaseURL string) (*url.URL, error) {
 	u, err := url.Parse(rawBaseURL)
@@ -43,14 +60,50 @@ func trimProviderV1BaseURL(rawBaseURL string) string {
 }
 
 type ProviderConfig struct {
-	Name                string                 `yaml:"name" json:"name,omitempty"` // Optional: Human-readable name. Will default to the provider's key if empty.
-	Type                string                 `yaml:"type" json:"type,omitempty"` // e.g., "openai", "ollama", "strata"
-	BaseURL             string                 `yaml:"base_url" json:"base_url,omitempty"`
-	APIKey              string                 `yaml:"api_key" json:"api_key,omitempty"`
-	Models              []string               `yaml:"models" json:"models,omitempty"` // Optional: Hardcoded list of models.
-	Model               string                 `yaml:"model" json:"model,omitempty"`
-	Extra               map[string]interface{} `yaml:"extra,omitempty" json:"extra,omitempty"`
-	ModelSelfManagement bool                   `yaml:"model_self_management" json:"model_self_management,omitempty"`
+	Name                string                       `yaml:"name" json:"name,omitempty"` // Optional: Human-readable name. Will default to the provider's key if empty.
+	Type                string                       `yaml:"type" json:"type,omitempty"` // e.g., "openai", "ollama", "strata"
+	BaseURL             string                       `yaml:"base_url" json:"base_url,omitempty"`
+	APIKey              string                       `yaml:"api_key" json:"api_key,omitempty"`
+	Models              []string                     `yaml:"models" json:"models,omitempty"` // Optional: Hardcoded list of models.
+	Model               string                       `yaml:"model" json:"model,omitempty"`
+	Extra               map[string]interface{}       `yaml:"extra,omitempty" json:"extra,omitempty"`
+	ModelSelfManagement bool                         `yaml:"model_self_management" json:"model_self_management,omitempty"`
+	ReasoningRetention  string                       `yaml:"reasoning_retention,omitempty" json:"reasoning_retention,omitempty"`
+	ModelOptions        map[string]ModelOptionConfig `yaml:"model_options,omitempty" json:"model_options,omitempty"`
+}
+
+// ResolveReasoningRetention resolves the effective reasoning retention policy
+// for model: ModelOptions[model].ReasoningRetention -> ProviderConfig.ReasoningRetention -> "full-history".
+func (p *ProviderConfig) ResolveReasoningRetention(model string) (ReasoningRetention, error) {
+	if p == nil {
+		return ReasoningRetentionFullHistory, nil
+	}
+	if model != "" && p.ModelOptions != nil {
+		if opt, ok := p.ModelOptions[model]; ok && strings.TrimSpace(opt.ReasoningRetention) != "" {
+			return session.ParseReasoningRetention(opt.ReasoningRetention)
+		}
+	}
+	return session.ParseReasoningRetention(p.ReasoningRetention)
+}
+
+// ValidateReasoningRetention validates provider-level and all model-level
+// reasoning_retention values.
+func (p *ProviderConfig) ValidateReasoningRetention() error {
+	if p == nil {
+		return nil
+	}
+	if _, err := session.ParseReasoningRetention(p.ReasoningRetention); err != nil {
+		return err
+	}
+	for modelID, opt := range p.ModelOptions {
+		if strings.TrimSpace(opt.ReasoningRetention) == "" {
+			continue
+		}
+		if _, err := session.ParseReasoningRetention(opt.ReasoningRetention); err != nil {
+			return fmt.Errorf("model_options.%s: %w", modelID, err)
+		}
+	}
+	return nil
 }
 
 // ProviderType defines the interface that all provider types must implement.

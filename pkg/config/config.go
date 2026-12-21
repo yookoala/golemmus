@@ -545,11 +545,14 @@ func LoadBytes(data []byte) (*Config, error) {
 		}
 	}
 
-	// Post-process to set default names from map keys
-	for key, provider := range cfg.Providers {
-		if provider.Name == "" {
-			provider.Name = key
-			cfg.Providers[key] = provider
+	// Post-process to set default names from map keys and validate provider options
+	for key, providerCfg := range cfg.Providers {
+		if err := providerCfg.ValidateReasoningRetention(); err != nil {
+			return nil, fmt.Errorf("providers.%s: %w", key, err)
+		}
+		if providerCfg.Name == "" {
+			providerCfg.Name = key
+			cfg.Providers[key] = providerCfg
 		}
 	}
 

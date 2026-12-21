@@ -360,6 +360,33 @@ func (r *modelRegistry) SnapshotActiveRoute() (*provider.ProviderConfig, string,
 	return cfg, r.activeModel, r.ioLock.RUnlock
 }
 
+// ActiveRouteIdentity returns the active provider key, a copy of the active
+// provider configuration (or nil), and the active model ID.
+func (r *modelRegistry) ActiveRouteIdentity() (string, *provider.ProviderConfig, string) {
+	r.ioLock.RLock()
+	defer r.ioLock.RUnlock()
+	var cfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		cfg = &copyCfg
+	}
+	return r.activeProviderKey, cfg, r.activeModel
+}
+
+// ActiveReasoningRetention resolves the active route's provider key, model ID,
+// and effective reasoning retention policy.
+func (r *modelRegistry) ActiveReasoningRetention() (string, string, provider.ReasoningRetention) {
+	providerKey, cfg, modelID := r.ActiveRouteIdentity()
+	if cfg == nil {
+		return providerKey, modelID, provider.ReasoningRetentionFullHistory
+	}
+	policy, err := cfg.ResolveReasoningRetention(modelID)
+	if err != nil {
+		return providerKey, modelID, provider.ReasoningRetentionFullHistory
+	}
+	return providerKey, modelID, policy
+}
+
 // --- candidates ---
 
 // modelDiscoveryTimeout bounds how long a model discovery waits for provider

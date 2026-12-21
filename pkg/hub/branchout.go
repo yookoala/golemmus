@@ -29,6 +29,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/provider"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -55,7 +56,7 @@ type BranchOutRequest struct {
 	// Text is the doing item's instruction text.
 	Text string
 	// History is the tail of the session history (system prompt first).
-	History []llms.MessageContent
+	History []session.Message
 }
 
 // BranchOutOutcome is the tool-reported result of one branch-out call.
@@ -76,9 +77,10 @@ type BranchOutCall func(ctx context.Context, req BranchOutRequest, tool tool.Too
 // failure so the item demotes to pending_user instead of silently vanishing).
 func branchOutLLMCall(model llms.Model) BranchOutCall {
 	return func(ctx context.Context, req BranchOutRequest, tool tool.Tool) (BranchOutOutcome, error) {
-		messages := make([]llms.MessageContent, 0, len(req.History)+2)
+		strippedHistory := session.StripReasoning(req.History)
+		messages := make([]llms.MessageContent, 0, len(strippedHistory)+2)
 		messages = append(messages, llms.TextParts(llms.ChatMessageTypeSystem, branchOutSystemPrompt))
-		messages = append(messages, req.History...)
+		messages = append(messages, provider.ToLLMSMessages(strippedHistory)...)
 		messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, fmt.Sprintf(
 			"Queued instruction under review:\n%s", req.Text)))
 		response, err := model.GenerateContent(ctx, messages, llms.WithTools([]llms.Tool{tool.Info()}), llms.WithMaxTokens(128))
@@ -226,16 +228,17 @@ func (rt *Runtime) emitQueueNotice(text string) {
 // stripped so branchOutSystemPrompt is the sole system message in the
 // control-plane call.
 func (rt *Runtime) branchOutRequest(item QueueItem) BranchOutRequest {
-	var history []llms.MessageContent
+	var history []session.Message
 	if rt.Agent != nil {
 		if messages, err := rt.Agent.GetHistory(); err == nil && len(messages) > 0 {
-			nonSystem := make([]llms.MessageContent, 0, len(messages))
+			nonSystem := make([]session.Message, 0, len(messages))
 			for _, msg := range messages {
-				if msg.Role == llms.ChatMessageTypeSystem {
+				if msg.Role == session.RoleSystem {
 					continue
 				}
 				nonSystem = append(nonSystem, msg)
 			}
+			nonSystem = session.StripReasoning(nonSystem)
 			if len(nonSystem) > branchOutHistoryTail {
 				nonSystem = nonSystem[len(nonSystem)-branchOutHistoryTail:]
 			}

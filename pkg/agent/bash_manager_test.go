@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
 )
@@ -285,11 +285,11 @@ WakeEnded:
 	}
 	foundWait := false
 	for _, msg := range history {
-		if msg.Role != llms.ChatMessageTypeAI {
+		if msg.Role != session.RoleAssistant {
 			continue
 		}
 		for _, part := range msg.Parts {
-			if tc, ok := part.(llms.TextContent); ok && tc.Text == "[Background bash command running; waiting for completion notification.]" {
+			if tc, ok := part.(session.TextPart); ok && tc.Text == "[Background bash command running; waiting for completion notification.]" {
 				foundWait = true
 			}
 		}
@@ -516,11 +516,11 @@ func TestBashLifecycle_MixedBackgroundAndForegroundBatches(t *testing.T) {
 	}
 	foundCombined := false
 	for _, msg := range history {
-		if msg.Role != llms.ChatMessageTypeAI {
+		if msg.Role != session.RoleAssistant {
 			continue
 		}
 		for _, part := range msg.Parts {
-			if tc, ok := part.(llms.TextContent); ok && tc.Text == "[Background tasks running; waiting for completion notification.]" {
+			if tc, ok := part.(session.TextPart); ok && tc.Text == "[Background tasks running; waiting for completion notification.]" {
 				foundCombined = true
 			}
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -48,6 +49,9 @@ func ParseBytes(data []byte) (*Config, error) {
 		}
 	}
 	for key, providerConfig := range cfg.Providers {
+		if err := providerConfig.ValidateReasoningRetention(); err != nil {
+			return nil, fmt.Errorf("providers.%s: %w", key, err)
+		}
 		if providerConfig.Name == "" {
 			providerConfig.Name = key
 			cfg.Providers[key] = providerConfig
@@ -126,6 +130,30 @@ func UpsertProviderBytes(data []byte, key string, p provider.ProviderConfig) ([]
 		setMapping(providerNode, "model_self_management", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
 	} else {
 		removeMapping(providerNode, "model_self_management")
+	}
+	if strings.TrimSpace(p.ReasoningRetention) != "" {
+		setString(providerNode, "reasoning_retention", strings.TrimSpace(p.ReasoningRetention))
+	}
+	if len(p.ModelOptions) > 0 {
+		modelOptionsNode, err := ensureMapping(providerNode, "model_options")
+		if err != nil {
+			return nil, err
+		}
+		modelKeys := make([]string, 0, len(p.ModelOptions))
+		for modelID := range p.ModelOptions {
+			modelKeys = append(modelKeys, modelID)
+		}
+		sort.Strings(modelKeys)
+		for _, modelID := range modelKeys {
+			opt := p.ModelOptions[modelID]
+			optNode, err := ensureMapping(modelOptionsNode, modelID)
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(opt.ReasoningRetention) != "" {
+				setString(optNode, "reasoning_retention", strings.TrimSpace(opt.ReasoningRetention))
+			}
+		}
 	}
 	if scalarValue(mappingValue(root, "default_provider")) == "" {
 		setString(root, "default_provider", key)

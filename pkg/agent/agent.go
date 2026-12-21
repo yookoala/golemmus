@@ -503,16 +503,23 @@ func (a *Agent) ContextUsage(ctx context.Context) ContextUsageSnapshot {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var messages []llms.MessageContent
+	var messages []session.Message
+	lastUserIndex := -1
 	if a.sess != nil {
-		messages = a.sess.Messages()
+		messages, lastUserIndex, _ = a.sess.Snapshot()
 	}
 	var tools []llms.Tool
 	if a.tools != nil {
 		toolCtx := tool.WithSecurityContext(ctx, a.spec.SecurityContext())
 		tools = a.tools.InfoForContext(toolCtx)
 	}
-	usage := EstimateContextUsage(messages, tools)
+	activeProviderKey := ""
+	activeModelID := ""
+	activeRetention := provider.ReasoningRetentionFullHistory
+	if a.modelRegistry != nil {
+		activeProviderKey, activeModelID, activeRetention = a.modelRegistry.ActiveReasoningRetention()
+	}
+	usage := EstimateContextUsageForPolicy(messages, tools, lastUserIndex, activeRetention, activeProviderKey, activeModelID)
 	if a.modelRegistry != nil {
 		state := a.modelRegistry.ActiveModelState()
 		usage.ProviderName = state.ProviderName
@@ -569,7 +576,7 @@ func (a *Agent) HasTool(name string) bool {
 }
 
 // GetHistory returns a cloned snapshot of the conversation history.
-func (a *Agent) GetHistory() ([]llms.MessageContent, error) {
+func (a *Agent) GetHistory() ([]session.Message, error) {
 	messages := a.sess.Messages()
 	if messages == nil {
 		return nil, fmt.Errorf("no history available")
@@ -596,11 +603,11 @@ func (a *Agent) SubscribeHistory(listener func(session.HistoryMutation)) func() 
 	return a.sess.Subscribe(listener)
 }
 
-func (a *Agent) historySnapshot() ([]llms.MessageContent, int, uint64) {
+func (a *Agent) historySnapshot() ([]session.Message, int, uint64) {
 	return a.sess.Snapshot()
 }
 
-func (a *Agent) appendHistory(message llms.MessageContent) {
+func (a *Agent) appendHistory(message session.Message) {
 	a.sess.Append(message)
 }
 
@@ -937,11 +944,11 @@ func (a *Agent) HasActiveBashJobs() bool {
 }
 
 // Peek returns the last generated message, or an error if there's no history.
-func (a *Agent) Peek() (llms.MessageContent, error) {
+func (a *Agent) Peek() (session.Message, error) {
 	return a.sess.Peek()
 }
 
 // Pop removes and returns the last generated message from the state. Error if no history.
-func (a *Agent) Pop() (llms.MessageContent, error) {
+func (a *Agent) Pop() (session.Message, error) {
 	return a.sess.Pop()
 }

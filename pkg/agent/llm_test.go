@@ -177,7 +177,7 @@ func (monitor outcomeTurnMonitor) Monitor(_ context.Context, _ <-chan struct{}, 
 	}
 }
 
-func runTurnWithOutcomeTest(t *testing.T, handler http.HandlerFunc, stub tool.Tool, maxToolGenerations int, monitor TurnMonitor) (TurnOutcome, []*Event, []llms.MessageContent) {
+func runTurnWithOutcomeTest(t *testing.T, handler http.HandlerFunc, stub tool.Tool, maxToolGenerations int, monitor TurnMonitor) (TurnOutcome, []*Event, []session.Message) {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -247,14 +247,14 @@ func TestRunTurnAutoCompactsBeforeStartingGeneration(t *testing.T) {
 		WithContext(ctx),
 		WithAppConfig(&appConfig),
 		WithConversationCompactor(compactor),
-		WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }),
+		WithTokenEstimator(func([]session.Message, []llms.Tool) int { return 100 }),
 		WithTools(tool.NewRegistry()),
 	)
 	a.InitializeHistory()
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "old prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "old answer"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "old prompt"),
+		session.TextMessage(session.RoleAssistant, "old answer"),
 	}, 2)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
@@ -321,7 +321,7 @@ func TestRunTurnAutoCompactsToolWorkBeforeFollowupGeneration(t *testing.T) {
 	compactor := &fixedConversationCompactor{result: session.CompactionResult{PriorContext: "prior summary", PostPromptWork: "recent summary"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry(readTool)))
+	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]session.Message, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry(readTool)))
 	a.InitializeHistory()
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
@@ -375,12 +375,12 @@ func TestRunTurnContinuesWhenAutoCompactionFails(t *testing.T) {
 	compactor := &fixedConversationCompactor{err: fmt.Errorf("summary service unavailable")}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry()))
+	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]session.Message, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry()))
 	a.InitializeHistory()
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "old prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "old answer"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "old prompt"),
+		session.TextMessage(session.RoleAssistant, "old answer"),
 	}, 2)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
@@ -429,12 +429,12 @@ func TestRunTurnCancellationDuringAutoCompactionEndsTurnWithoutGeneration(t *tes
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	compactor := cancelingConversationCompactor{started: make(chan struct{})}
-	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]llms.MessageContent, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry()))
+	a := NewAgent(WithContext(ctx), WithAppConfig(&appConfig), WithConversationCompactor(compactor), WithTokenEstimator(func([]session.Message, []llms.Tool) int { return 100 }), WithTools(tool.NewRegistry()))
 	a.InitializeHistory()
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "old prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "old answer"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "old prompt"),
+		session.TextMessage(session.RoleAssistant, "old answer"),
 	}, 2)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
@@ -512,7 +512,7 @@ func testCall(id, name, arguments string) map[string]any {
 	return map[string]any{"index": 0, "id": id, "type": "function", "function": map[string]any{"name": name, "arguments": arguments}}
 }
 
-func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, onEvent func(*Agent, *Event), requestedTurnID ...string) ([]*Event, []llms.MessageContent, string) {
+func runTestAgentTurn(t *testing.T, handler http.HandlerFunc, stub tool.Tool, onEvent func(*Agent, *Event), requestedTurnID ...string) ([]*Event, []session.Message, string) {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -589,8 +589,8 @@ func TestAgentReplaysOnlyTextAndAllStructuredCalls(t *testing.T) {
 		t.Fatalf("expected system, user, assistant, and two results: %+v", replay.Messages)
 	}
 	assistant := replay.Messages[2]
-	if assistant.Content != "Reading files." || len(assistant.ToolCalls) != 2 || assistant.ReasoningContent != "" {
-		t.Fatalf("contaminated assistant history: %+v", assistant)
+	if assistant.Content != "Reading files." || len(assistant.ToolCalls) != 2 || assistant.ReasoningContent != "private thought" {
+		t.Fatalf("unexpected assistant replay history: %+v", assistant)
 	}
 	for index, id := range []string{"call_a", "call_b"} {
 		if replay.Messages[index+3].Role != "tool" || replay.Messages[index+3].ToolCallID != id {
@@ -761,7 +761,7 @@ func TestAgentBoundsMalformedCallRecovery(t *testing.T) {
 				t.Fatalf("requests=%d, inputs=%v, describe inputs=%v, last=%+v, logs=%s", requests.Load(), stub.inputs, stub.describeInputs, last, logs)
 			}
 			for _, message := range history {
-				if message.Role == llms.ChatMessageTypeAI || message.Role == llms.ChatMessageTypeTool {
+				if message.Role == session.RoleAssistant || message.Role == session.RoleTool {
 					t.Fatalf("invalid call entered history: %+v", message)
 				}
 			}
@@ -826,7 +826,7 @@ func TestAgentReportsAndBoundsToolErrors(t *testing.T) {
 	if structuredFailures != 3 || len(stub.inputs) != 3 || len(stub.describeInputs) != 3 || events[len(events)-1].Phase != TurnPhaseFailed || !strings.Contains(logs, "Tool execution failed") {
 		t.Fatalf("tool errors not handled: structured=%d calls=%v descriptions=%v logs=%s", structuredFailures, stub.inputs, stub.describeInputs, logs)
 	}
-	result := history[len(history)-1].Parts[0].(llms.ToolCallResponse)
+	result := history[len(history)-1].Parts[0].(session.ToolResultPart)
 	if !strings.Contains(result.Content, "file not found") {
 		t.Fatalf("missing error feedback: %+v", result)
 	}
@@ -857,7 +857,7 @@ func TestAgentCancellationDoesNotReplayArgumentsOrReasoning(t *testing.T) {
 	if events[len(events)-1].Phase != TurnPhaseCanceled || len(stub.inputs) != 0 {
 		t.Fatalf("cancellation failed: %+v", events)
 	}
-	last := history[len(history)-1].Parts[0].(llms.TextContent).Text
+	last := history[len(history)-1].Parts[0].(session.TextPart).Text
 	if last != "partial text[UNFINISHED]" {
 		t.Fatalf("contaminated cancellation history: %q", last)
 	}
@@ -899,7 +899,7 @@ func TestAgentCancellationDuringToolSkipsRemainingCalls(t *testing.T) {
 		t.Fatalf("canceled tool intent changed: started=%q canceled=%q", startedIntent, canceledIntent)
 	}
 	for _, message := range history[3:] {
-		result := message.Parts[0].(llms.ToolCallResponse)
+		result := message.Parts[0].(session.ToolResultPart)
 		if !strings.Contains(result.Content, "context canceled") {
 			t.Fatalf("missing cancellation result: %+v", result)
 		}
@@ -1123,6 +1123,182 @@ func TestRunTurnMaxToolGenerationsDefaultUnlimitedAndConfigurable(t *testing.T) 
 		assertInfiniteLoopOutcome(t, outcome, events)
 		if !strings.Contains(outcome.Error, "tool generation limit exceeded (2)") {
 			t.Fatalf("outcome.Error = %q, want tool generation limit exceeded (2)", outcome.Error)
+		}
+	})
+}
+
+func TestAgentReasoningRetentionPoliciesAndModelSwitch(t *testing.T) {
+	runTwoTurns := func(t *testing.T, retention string) (turn1Replay, turn2Replay sasha.ChatCompletionRequest, turn1Outcome TurnOutcome, hist []session.Message) {
+		t.Helper()
+		var reqNum atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.Method != http.MethodPost {
+				http.NotFound(writer, request)
+				return
+			}
+			var captured sasha.ChatCompletionRequest
+			if err := json.NewDecoder(request.Body).Decode(&captured); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			switch reqNum.Add(1) {
+			case 1:
+				writeTestCompletion(writer, map[string]any{
+					"content":           "calling read",
+					"reasoning_content": "turn1-tool-thought",
+					"tool_calls":        []any{testCall("c1", "read", `{"filename":"a"}`)},
+				}, "tool_calls")
+			case 2:
+				turn1Replay = captured
+				writeTestCompletion(writer, map[string]any{
+					"content":           "turn1-answer",
+					"reasoning_content": "turn1-final-thought",
+				}, "stop")
+			case 3:
+				turn2Replay = captured
+				writeTestCompletion(writer, map[string]any{
+					"content":           "turn2-answer",
+					"reasoning_content": "turn2-final-thought",
+				}, "stop")
+			default:
+				t.Errorf("unexpected request %d", reqNum.Load())
+			}
+		}))
+		defer server.Close()
+
+		appConfig := &config.Config{
+			DefaultProvider: "p1",
+			Providers: map[string]provider.ProviderConfig{
+				"p1": {
+					Type:               "openai",
+					BaseURL:            server.URL + "/v1",
+					APIKey:             "dummy",
+					Model:              "m1",
+					Models:             []string{"m1", "m2"},
+					ReasoningRetention: retention,
+				},
+			},
+		}
+		a := NewAgent(
+			WithContext(context.Background()),
+			WithAppConfig(appConfig),
+			WithTools(tool.NewRegistry(&recordingReadTool{})),
+		)
+		a.InitializeHistory()
+		turn1Outcome = a.runner.RunTurnWithOutcome(&Request{Content: "first question", TurnID: "t1"})
+		if turn1Outcome.Status != "success" {
+			t.Fatalf("turn 1 failed: %+v", turn1Outcome)
+		}
+		if turn1Outcome.FinalOutput != "turn1-answer" {
+			t.Fatalf("FinalOutput = %q, want %q (must never leak reasoning)", turn1Outcome.FinalOutput, "turn1-answer")
+		}
+		turn2Outcome := a.runner.RunTurnWithOutcome(&Request{Content: "second question", TurnID: "t2"})
+		if turn2Outcome.Status != "success" {
+			t.Fatalf("turn 2 failed: %+v", turn2Outcome)
+		}
+		var err error
+		hist, err = a.GetHistory()
+		if err != nil {
+			t.Fatalf("GetHistory: %v", err)
+		}
+		return
+	}
+
+	t.Run("full-history", func(t *testing.T) {
+		t1, t2, _, _ := runTwoTurns(t, "full-history")
+		if t1.Messages[2].ReasoningContent != "turn1-tool-thought" {
+			t.Fatalf("turn 1 intra-turn replay reasoning = %q, want %q", t1.Messages[2].ReasoningContent, "turn1-tool-thought")
+		}
+		if t2.Messages[2].ReasoningContent != "turn1-tool-thought" || t2.Messages[4].ReasoningContent != "turn1-final-thought" {
+			t.Fatalf("turn 2 full-history replay reasoning = (%q, %q)", t2.Messages[2].ReasoningContent, t2.Messages[4].ReasoningContent)
+		}
+	})
+
+	t.Run("intra-turn-only", func(t *testing.T) {
+		t1, t2, _, _ := runTwoTurns(t, "intra-turn-only")
+		if t1.Messages[2].ReasoningContent != "turn1-tool-thought" {
+			t.Fatalf("intra-turn-only did not replay within turn 1: %q", t1.Messages[2].ReasoningContent)
+		}
+		if t2.Messages[2].ReasoningContent != "" || t2.Messages[4].ReasoningContent != "" {
+			t.Fatalf("intra-turn-only leaked previous turn reasoning into turn 2: (%q, %q)", t2.Messages[2].ReasoningContent, t2.Messages[4].ReasoningContent)
+		}
+	})
+
+	t.Run("discarded", func(t *testing.T) {
+		t1, t2, _, hist := runTwoTurns(t, "discarded")
+		if t1.Messages[2].ReasoningContent != "" {
+			t.Fatalf("discarded replayed reasoning in turn 1: %q", t1.Messages[2].ReasoningContent)
+		}
+		if t2.Messages[2].ReasoningContent != "" || t2.Messages[4].ReasoningContent != "" {
+			t.Fatalf("discarded replayed reasoning in turn 2: (%q, %q)", t2.Messages[2].ReasoningContent, t2.Messages[4].ReasoningContent)
+		}
+		for i, m := range hist {
+			for _, p := range m.Parts {
+				if _, ok := p.(session.ReasoningPart); ok {
+					t.Fatalf("discarded stored ReasoningPart in history[%d]", i)
+				}
+			}
+		}
+	})
+
+	t.Run("cross-model-switch", func(t *testing.T) {
+		var capturedReqs []sasha.ChatCompletionRequest
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.Method != http.MethodPost {
+				http.NotFound(writer, request)
+				return
+			}
+			var captured sasha.ChatCompletionRequest
+			if err := json.NewDecoder(request.Body).Decode(&captured); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			capturedReqs = append(capturedReqs, captured)
+			writeTestCompletion(writer, map[string]any{
+				"content":           "ok",
+				"reasoning_content": "thought-" + captured.Model,
+			}, "stop")
+		}))
+		defer server.Close()
+
+		appConfig := &config.Config{
+			DefaultProvider: "p1",
+			Providers: map[string]provider.ProviderConfig{
+				"p1": {
+					Type:    "openai",
+					BaseURL: server.URL + "/v1",
+					APIKey:  "dummy",
+					Model:   "m1",
+					Models:  []string{"m1", "m2"},
+				},
+			},
+		}
+		a := NewAgent(WithContext(context.Background()), WithAppConfig(appConfig), WithTools(tool.NewRegistry()))
+		a.InitializeHistory()
+		// Turn 1 on m1
+		if out := a.runner.RunTurnWithOutcome(&Request{Content: "q1", TurnID: "t1"}); out.Status != "success" {
+			t.Fatalf("turn 1 failed: %+v", out)
+		}
+		// Switch to m2 -> m1's reasoning must NOT be sent
+		if err := a.modelRegistry.switchActiveModel("p1", "m2"); err != nil {
+			t.Fatalf("switch to m2: %v", err)
+		}
+		if out := a.runner.RunTurnWithOutcome(&Request{Content: "q2", TurnID: "t2"}); out.Status != "success" {
+			t.Fatalf("turn 2 failed: %+v", out)
+		}
+		if got := capturedReqs[1].Messages[2].ReasoningContent; got != "" {
+			t.Fatalf("m2 received m1 reasoning_content: %q", got)
+		}
+		// Switch back to m1 -> m1's reasoning IS replayed, m2's is NOT
+		if err := a.modelRegistry.switchActiveModel("p1", "m1"); err != nil {
+			t.Fatalf("switch back to m1: %v", err)
+		}
+		if out := a.runner.RunTurnWithOutcome(&Request{Content: "q3", TurnID: "t3"}); out.Status != "success" {
+			t.Fatalf("turn 3 failed: %+v", out)
+		}
+		if got := capturedReqs[2].Messages[2].ReasoningContent; got != "thought-m1" {
+			t.Fatalf("m1 turn 3 reasoning_content for msg 2 = %q, want %q", got, "thought-m1")
+		}
+		if got := capturedReqs[2].Messages[4].ReasoningContent; got != "" {
+			t.Fatalf("m1 turn 3 received m2 reasoning_content for msg 4: %q", got)
 		}
 	})
 }

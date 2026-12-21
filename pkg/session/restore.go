@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
@@ -39,7 +38,7 @@ type SessionRestoreHandoff struct {
 	manager       *Manager
 	session       db.ConversationSession
 	leaseToken    string
-	messages      []llms.MessageContent
+	messages      []Message
 	lastUserIndex int
 	transcript    *transcript.Transcript
 	target        *Session

@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -215,8 +214,8 @@ func TestHubSessionsNewestAvailableSkipsIneligibleRows(t *testing.T) {
 
 func seedValidRow(t *testing.T, database *db.DB, directory, text string) db.ConversationSession {
 	t.Helper()
-	history, err := session.EncodeHistory([]llms.MessageContent{
-		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: text}}},
+	history, err := session.EncodeHistory([]session.Message{
+		session.TextMessage(session.RoleUser, text),
 	}, 0)
 	if err != nil {
 		t.Fatalf("encode history: %v", err)

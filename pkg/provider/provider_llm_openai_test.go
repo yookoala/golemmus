@@ -2,13 +2,16 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 )
 
 func TestStreamAssemblesAllCallsAndContent(t *testing.T) {
@@ -176,5 +179,105 @@ func TestStreamEmitsToolNameBeforeArgumentsArrive(t *testing.T) {
 	}
 	if got[1].info.Name != "write_file" || got[1].chunk != `{"path":"a.txt"}` {
 		t.Fatalf("second frame = %+v, want name=write_file with args chunk", got[1])
+	}
+}
+
+func TestGenerateChatSerializesReasoningContentWhenPresentAndOmitsWhenEmpty(t *testing.T) {
+	var capturedBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var err error
+		capturedBody, err = io.ReadAll(request.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(writer, `{"choices":[{"message":{"role":"assistant","content":"done","reasoning_content":"fresh thought"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	msgs := []session.Message{
+		session.TextMessage(session.RoleSystem, "sys"),
+		session.TextMessage(session.RoleUser, "q1"),
+		{
+			Role: session.RoleAssistant,
+			Parts: []session.Part{
+				session.ReasoningPart{Text: "first thought", Provider: "p", Model: "m"},
+				session.TextPart{Text: "a1"},
+			},
+		},
+		session.TextMessage(session.RoleUser, "q2"),
+		{
+			Role: session.RoleAssistant,
+			Parts: []session.Part{
+				session.TextPart{Text: "a2 without reasoning"},
+			},
+		},
+	}
+
+	resp, err := NewCustomOpenAILLM("dummy", server.URL, "m").GenerateChat(context.Background(), msgs)
+	if err != nil {
+		t.Fatalf("GenerateChat: %v", err)
+	}
+	if resp == nil || len(resp.Choices) != 1 || resp.Choices[0].ReasoningContent != "fresh thought" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	var payload struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal(capturedBody, &payload); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	if len(payload.Messages) != 5 {
+		t.Fatalf("len(messages) = %d, want 5", len(payload.Messages))
+	}
+	if got := payload.Messages[2]["reasoning_content"]; got != "first thought" {
+		t.Fatalf("assistant[2].reasoning_content = %#v, want %q", got, "first thought")
+	}
+	if _, exists := payload.Messages[4]["reasoning_content"]; exists {
+		t.Fatalf("assistant[4] unexpectedly included reasoning_content: %#v", payload.Messages[4])
+	}
+}
+
+func TestProviderConfigResolveReasoningRetention(t *testing.T) {
+	// Default when unset
+	cfg := ProviderConfig{Type: "openai"}
+	got, err := cfg.ResolveReasoningRetention("m1")
+	if err != nil || got != ReasoningRetentionFullHistory {
+		t.Fatalf("default = (%q, %v), want (%q, nil)", got, err, ReasoningRetentionFullHistory)
+	}
+
+	// Provider override
+	cfg.ReasoningRetention = "intra-turn-only"
+	got, err = cfg.ResolveReasoningRetention("m1")
+	if err != nil || got != ReasoningRetentionIntraTurnOnly {
+		t.Fatalf("provider override = (%q, %v), want (%q, nil)", got, err, ReasoningRetentionIntraTurnOnly)
+	}
+
+	// Model override beats provider override
+	cfg.ModelOptions = map[string]ModelOptionConfig{
+		"m1": {ReasoningRetention: "discarded"},
+		"m2": {ReasoningRetention: "full-history"},
+	}
+	got, err = cfg.ResolveReasoningRetention("m1")
+	if err != nil || got != ReasoningRetentionDiscarded {
+		t.Fatalf("model override m1 = (%q, %v), want (%q, nil)", got, err, ReasoningRetentionDiscarded)
+	}
+	got, err = cfg.ResolveReasoningRetention("m2")
+	if err != nil || got != ReasoningRetentionFullHistory {
+		t.Fatalf("model override m2 = (%q, %v), want (%q, nil)", got, err, ReasoningRetentionFullHistory)
+	}
+	got, err = cfg.ResolveReasoningRetention("m3")
+	if err != nil || got != ReasoningRetentionIntraTurnOnly {
+		t.Fatalf("fallback to provider for m3 = (%q, %v), want (%q, nil)", got, err, ReasoningRetentionIntraTurnOnly)
+	}
+
+	// Invalid value rejected
+	cfg.ModelOptions["bad"] = ModelOptionConfig{ReasoningRetention: "never"}
+	if _, err := cfg.ResolveReasoningRetention("bad"); err == nil {
+		t.Fatal("expected error for invalid model reasoning_retention")
+	}
+	if err := cfg.ValidateReasoningRetention(); err == nil {
+		t.Fatal("expected ValidateReasoningRetention error for invalid model option")
 	}
 }

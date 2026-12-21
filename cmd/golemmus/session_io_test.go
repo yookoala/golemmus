@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -20,9 +19,9 @@ import (
 
 func seedCLISession(t *testing.T, database *db.DB, dir, prompt string, withCheckpoints bool) db.ConversationSession {
 	t.Helper()
-	history, err := session.EncodeHistory([]llms.MessageContent{
-		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: prompt}}},
-		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "answer: " + prompt}}},
+	history, err := session.EncodeHistory([]session.Message{
+		session.TextMessage(session.RoleUser, prompt),
+		session.TextMessage(session.RoleAssistant, "answer: "+prompt),
 	}, 0)
 	if err != nil {
 		t.Fatalf("encode history: %v", err)

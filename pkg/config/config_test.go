@@ -765,3 +765,82 @@ hub:
 		t.Fatalf("overridden DefaultLightSandboxImage() = %q, want %q", got, "ghcr.io/example/custom-dev:v1")
 	}
 }
+
+func TestReasoningRetentionConfigValidationAndEditPreservation(t *testing.T) {
+	validYAML := []byte(`default_provider: main
+providers:
+  main:
+    type: openai
+    base_url: http://localhost:8080/v1
+    model: default-m
+    reasoning_retention: intra-turn-only
+    model_options:
+      fast-m:
+        reasoning_retention: discarded
+      deep-m:
+        reasoning_retention: full-history
+`)
+	cfg, err := LoadBytes(validYAML)
+	if err != nil {
+		t.Fatalf("LoadBytes valid: %v", err)
+	}
+	p := cfg.Providers["main"]
+	if got, err := p.ResolveReasoningRetention("default-m"); err != nil || got != provider.ReasoningRetentionIntraTurnOnly {
+		t.Fatalf("default-m retention = (%q, %v), want intra-turn-only", got, err)
+	}
+	if got, err := p.ResolveReasoningRetention("fast-m"); err != nil || got != provider.ReasoningRetentionDiscarded {
+		t.Fatalf("fast-m retention = (%q, %v), want discarded", got, err)
+	}
+	if got, err := p.ResolveReasoningRetention("deep-m"); err != nil || got != provider.ReasoningRetentionFullHistory {
+		t.Fatalf("deep-m retention = (%q, %v), want full-history", got, err)
+	}
+
+	// UpsertProviderBytes editing unrelated fields preserves reasoning_retention & model_options.
+	updated, err := UpsertProviderBytes(validYAML, "main", provider.ProviderConfig{
+		Name:    "Main Renamed",
+		Type:    "openai",
+		BaseURL: "http://localhost:9090/v1",
+		Model:   "default-m",
+	})
+	if err != nil {
+		t.Fatalf("UpsertProviderBytes: %v", err)
+	}
+	reparsed, err := ParseBytes(updated)
+	if err != nil {
+		t.Fatalf("ParseBytes after upsert: %v", err)
+	}
+	rp := reparsed.Providers["main"]
+	if rp.ReasoningRetention != "intra-turn-only" || rp.ModelOptions["fast-m"].ReasoningRetention != "discarded" {
+		t.Fatalf("UpsertProviderBytes lost reasoning retention settings: %+v", rp)
+	}
+
+	// Invalid provider-level retention fails LoadBytes and ParseBytes.
+	badProviderYAML := []byte(`default_provider: main
+providers:
+  main:
+    type: openai
+    reasoning_retention: bogus
+`)
+	if _, err := LoadBytes(badProviderYAML); err == nil {
+		t.Fatal("expected LoadBytes error for invalid provider reasoning_retention")
+	}
+	if _, err := ParseBytes(badProviderYAML); err == nil {
+		t.Fatal("expected ParseBytes error for invalid provider reasoning_retention")
+	}
+
+	// Invalid model-level retention fails LoadBytes and ParseBytes.
+	badModelYAML := []byte(`default_provider: main
+providers:
+  main:
+    type: openai
+    model_options:
+      m1:
+        reasoning_retention: invalid-mode
+`)
+	if _, err := LoadBytes(badModelYAML); err == nil {
+		t.Fatal("expected LoadBytes error for invalid model_options reasoning_retention")
+	}
+	if _, err := ParseBytes(badModelYAML); err == nil {
+		t.Fatal("expected ParseBytes error for invalid model_options reasoning_retention")
+	}
+}

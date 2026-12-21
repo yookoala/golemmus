@@ -8,9 +8,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/executor/podman"
+	"github.com/yookoala/golemmus/pkg/session"
 )
 
 var ErrSubagentsRunning = errors.New("cannot switch executor while subagents are running")
@@ -164,7 +164,7 @@ func (a *Agent) SwitchExecutor(next executor.Executor) error {
 	state := a.ActiveExecutorState()
 	changed := previous.ID != state.ID || previous.Kind != state.Kind || previous.WorkDir != state.WorkDir || previous.MountsJSON != state.MountsJSON
 	if changed {
-		a.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, executorSwitchNotice(state)))
+		a.sess.Append(session.TextMessage(session.RoleSystem, executorSwitchNotice(state)))
 		a.events.EmitStandalone(&Event{
 			Kind:          EventKindExecutorState,
 			ExecutorState: &state,

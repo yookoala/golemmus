@@ -10,16 +10,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
 
 func makeValidArchiveTestSession(t *testing.T, id, dir, prompt string, withCheckpoints bool) db.ConversationSession {
 	t.Helper()
-	history, err := EncodeHistory([]llms.MessageContent{
-		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: prompt}}},
-		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.TextContent{Text: "reply to " + prompt}}},
+	history, err := EncodeHistory([]Message{
+		{Role: RoleUser, Parts: []Part{TextPart{Text: prompt}}},
+		{Role: RoleAssistant, Parts: []Part{TextPart{Text: "reply to " + prompt}}},
 	}, 0)
 	if err != nil {
 		t.Fatalf("encode history: %v", err)
@@ -231,8 +230,8 @@ func TestWriteArchiveLeasedWarningAndInterruptedNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal transcript: %v", err)
 	}
-	history, err := EncodeHistory([]llms.MessageContent{
-		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "mid-turn prompt"}}},
+	history, err := EncodeHistory([]Message{
+		{Role: RoleUser, Parts: []Part{TextPart{Text: "mid-turn prompt"}}},
 	}, 0)
 	if err != nil {
 		t.Fatalf("encode history: %v", err)

@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -353,14 +352,20 @@ func TestBranchOutLLMCallRejectsProse(t *testing.T) {
 func TestBranchOutRequestTailIsCapped(t *testing.T) {
 	rt := NewRuntime(agent.NewAgent())
 	rt.Agent.InitializeHistory()
-	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "session system prompt"),
+	messages := []session.Message{
+		session.TextMessage(session.RoleSystem, "session system prompt"),
 	}
 	for i := 0; i < branchOutHistoryTail+10; i++ {
 		if i%2 == 0 {
-			messages = append(messages, llms.TextParts(llms.ChatMessageTypeHuman, "human turn"))
+			messages = append(messages, session.TextMessage(session.RoleUser, "human turn"))
 		} else {
-			messages = append(messages, llms.TextParts(llms.ChatMessageTypeAI, "ai turn"))
+			messages = append(messages, session.Message{
+				Role: session.RoleAssistant,
+				Parts: []session.Part{
+					session.ReasoningPart{Text: "private branchout reasoning", Provider: "p", Model: "m"},
+					session.TextPart{Text: "ai turn"},
+				},
+			})
 		}
 	}
 	encoded, err := session.EncodeHistory(messages, len(messages)-2)
@@ -376,8 +381,13 @@ func TestBranchOutRequestTailIsCapped(t *testing.T) {
 		t.Fatalf("history tail = %d, want %d", len(request.History), branchOutHistoryTail)
 	}
 	for i, msg := range request.History {
-		if msg.Role == llms.ChatMessageTypeSystem {
+		if msg.Role == session.RoleSystem {
 			t.Fatalf("request.History[%d] unexpectedly has system role", i)
+		}
+		for _, part := range msg.Parts {
+			if _, ok := part.(session.ReasoningPart); ok {
+				t.Fatalf("request.History[%d] unexpectedly retained reasoning part", i)
+			}
 		}
 	}
 
@@ -436,11 +446,11 @@ func TestBranchOutStaleCheckDiscardsOutcome(t *testing.T) {
 // appendTestHistory installs a system+prompt+answer history into the agent
 // (through the exported RestoreHistory surface, the same route a cold attach
 // takes) and returns the messages.
-func appendTestHistory(a *agent.Agent, prompt, answer string) ([]llms.MessageContent, error) {
-	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "test system prompt"),
-		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
-		llms.TextParts(llms.ChatMessageTypeAI, answer),
+func appendTestHistory(a *agent.Agent, prompt, answer string) ([]session.Message, error) {
+	messages := []session.Message{
+		session.TextMessage(session.RoleSystem, "test system prompt"),
+		session.TextMessage(session.RoleUser, prompt),
+		session.TextMessage(session.RoleAssistant, answer),
 	}
 	encoded, err := session.EncodeHistory(messages, 1)
 	if err != nil {

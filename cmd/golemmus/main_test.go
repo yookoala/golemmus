@@ -27,7 +27,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
@@ -1858,8 +1857,8 @@ func TestResumeOverSocketPicksNewestAvailable(t *testing.T) {
 
 func seedResumeRow(t *testing.T, database *db.DB, directory, text string) db.ConversationSession {
 	t.Helper()
-	history, err := session.EncodeHistory([]llms.MessageContent{
-		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: text}}},
+	history, err := session.EncodeHistory([]session.Message{
+		session.TextMessage(session.RoleUser, text),
 	}, 0)
 	if err != nil {
 		t.Fatalf("encode seed history: %v", err)

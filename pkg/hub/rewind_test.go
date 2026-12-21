@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/transcript"
@@ -195,7 +194,7 @@ func TestHubRewindAndFastForwardAcrossCompactionAndResume(t *testing.T) {
 	if len(msgs) != 1 {
 		t.Fatalf("rewound history len = %d, want 1 system message", len(msgs))
 	}
-	sysText, ok := msgs[0].Parts[0].(llms.TextContent)
+	sysText, ok := msgs[0].Parts[0].(session.TextPart)
 	if !ok || !strings.Contains(sysText.Text, "updated live sys") {
 		t.Fatalf("messages[0] = %#v, want updated live sys", msgs[0])
 	}

@@ -3,8 +3,6 @@ package session
 import (
 	"encoding/json"
 	"fmt"
-
-	"github.com/tmc/langchaingo/llms"
 )
 
 const HistorySnapshotVersion = 1
@@ -22,22 +20,27 @@ type HistorySnapshot struct {
 }
 
 type historySnapshotMessage struct {
-	Role  llms.ChatMessageType  `json:"role"`
+	Role  Role                  `json:"role"`
 	Parts []historySnapshotPart `json:"parts"`
 }
 
 type historySnapshotPart struct {
-	Type       string `json:"type"`
-	Text       string `json:"text,omitempty"`
-	ID         string `json:"id,omitempty"`
-	ToolType   string `json:"tool_type,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Arguments  string `json:"arguments,omitempty"`
-	ToolCallID string `json:"tool_call_id,omitempty"`
-	Content    string `json:"content,omitempty"`
+	Type             string `json:"type"`
+	Text             string `json:"text,omitempty"`
+	Signature        string `json:"signature,omitempty"`
+	Redacted         bool   `json:"redacted,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	ID               string `json:"id,omitempty"`
+	ToolType         string `json:"tool_type,omitempty"`
+	Name             string `json:"name,omitempty"`
+	Arguments        string `json:"arguments,omitempty"`
+	ThoughtSignature string `json:"thought_signature,omitempty"`
+	ToolCallID       string `json:"tool_call_id,omitempty"`
+	Content          string `json:"content,omitempty"`
 }
 
-func EncodeHistory(messages []llms.MessageContent, lastUserIndex int) ([]byte, error) {
+func EncodeHistory(messages []Message, lastUserIndex int) ([]byte, error) {
 	snapshot := HistorySnapshot{Version: HistorySnapshotVersion, LastUserIndex: lastUserIndex, Messages: make([]historySnapshotMessage, len(messages))}
 	for messageIndex, message := range messages {
 		if !validHistoryRole(message.Role) {
@@ -46,14 +49,30 @@ func EncodeHistory(messages []llms.MessageContent, lastUserIndex int) ([]byte, e
 		encoded := historySnapshotMessage{Role: message.Role, Parts: make([]historySnapshotPart, len(message.Parts))}
 		for partIndex, part := range message.Parts {
 			switch value := part.(type) {
-			case llms.TextContent:
+			case TextPart:
 				encoded.Parts[partIndex] = historySnapshotPart{Type: "text", Text: value.Text}
-			case llms.ToolCall:
-				if value.FunctionCall == nil || value.ID == "" || value.Type == "" || value.FunctionCall.Name == "" {
+			case ReasoningPart:
+				encoded.Parts[partIndex] = historySnapshotPart{
+					Type:      "reasoning",
+					Text:      value.Text,
+					Signature: value.Signature,
+					Redacted:  value.Redacted,
+					Provider:  value.Provider,
+					Model:     value.Model,
+				}
+			case ToolCallPart:
+				if value.ID == "" || value.Type == "" || value.Name == "" {
 					return nil, fmt.Errorf("message %d part %d has invalid tool call", messageIndex, partIndex)
 				}
-				encoded.Parts[partIndex] = historySnapshotPart{Type: "tool_call", ID: value.ID, ToolType: value.Type, Name: value.FunctionCall.Name, Arguments: value.FunctionCall.Arguments}
-			case llms.ToolCallResponse:
+				encoded.Parts[partIndex] = historySnapshotPart{
+					Type:             "tool_call",
+					ID:               value.ID,
+					ToolType:         value.Type,
+					Name:             value.Name,
+					Arguments:        value.Arguments,
+					ThoughtSignature: value.ThoughtSignature,
+				}
+			case ToolResultPart:
 				if value.ToolCallID == "" || value.Name == "" {
 					return nil, fmt.Errorf("message %d part %d has invalid tool result", messageIndex, partIndex)
 				}
@@ -70,7 +89,7 @@ func EncodeHistory(messages []llms.MessageContent, lastUserIndex int) ([]byte, e
 	return json.Marshal(snapshot)
 }
 
-func DecodeHistory(data []byte) ([]llms.MessageContent, int, error) {
+func DecodeHistory(data []byte) ([]Message, int, error) {
 	var snapshot HistorySnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		return nil, 0, fmt.Errorf("decode history snapshot: %w", err)
@@ -78,17 +97,35 @@ func DecodeHistory(data []byte) ([]llms.MessageContent, int, error) {
 	if err := snapshot.Validate(); err != nil {
 		return nil, 0, err
 	}
-	messages := make([]llms.MessageContent, len(snapshot.Messages))
+	messages := make([]Message, len(snapshot.Messages))
 	for messageIndex, message := range snapshot.Messages {
-		decoded := llms.MessageContent{Role: message.Role, Parts: make([]llms.ContentPart, len(message.Parts))}
+		decoded := Message{Role: message.Role, Parts: make([]Part, len(message.Parts))}
 		for partIndex, part := range message.Parts {
 			switch part.Type {
 			case "text":
-				decoded.Parts[partIndex] = llms.TextContent{Text: part.Text}
+				decoded.Parts[partIndex] = TextPart{Text: part.Text}
+			case "reasoning":
+				decoded.Parts[partIndex] = ReasoningPart{
+					Text:      part.Text,
+					Signature: part.Signature,
+					Redacted:  part.Redacted,
+					Provider:  part.Provider,
+					Model:     part.Model,
+				}
 			case "tool_call":
-				decoded.Parts[partIndex] = llms.ToolCall{ID: part.ID, Type: part.ToolType, FunctionCall: &llms.FunctionCall{Name: part.Name, Arguments: part.Arguments}}
+				decoded.Parts[partIndex] = ToolCallPart{
+					ID:               part.ID,
+					Type:             part.ToolType,
+					Name:             part.Name,
+					Arguments:        part.Arguments,
+					ThoughtSignature: part.ThoughtSignature,
+				}
 			case "tool_result":
-				decoded.Parts[partIndex] = llms.ToolCallResponse{ToolCallID: part.ToolCallID, Name: part.Name, Content: part.Content}
+				decoded.Parts[partIndex] = ToolResultPart{
+					ToolCallID: part.ToolCallID,
+					Name:       part.Name,
+					Content:    part.Content,
+				}
 			}
 		}
 		messages[messageIndex] = decoded
@@ -116,7 +153,7 @@ func (s HistorySnapshot) Validate() error {
 			}
 		}
 	}
-	if s.LastUserIndex >= 0 && s.Messages[s.LastUserIndex].Role != llms.ChatMessageTypeHuman {
+	if s.LastUserIndex >= 0 && s.Messages[s.LastUserIndex].Role != RoleUser {
 		return fmt.Errorf("last user index %d does not reference a human message", s.LastUserIndex)
 	}
 	return nil
@@ -124,7 +161,7 @@ func (s HistorySnapshot) Validate() error {
 
 func (p historySnapshotPart) validate() error {
 	switch p.Type {
-	case "text":
+	case "text", "reasoning":
 		return nil
 	case "tool_call":
 		if p.ID == "" || p.ToolType == "" || p.Name == "" {
@@ -140,9 +177,9 @@ func (p historySnapshotPart) validate() error {
 	return nil
 }
 
-func validHistoryRole(role llms.ChatMessageType) bool {
+func validHistoryRole(role Role) bool {
 	switch role {
-	case llms.ChatMessageTypeSystem, llms.ChatMessageTypeHuman, llms.ChatMessageTypeAI, llms.ChatMessageTypeTool:
+	case RoleSystem, RoleUser, RoleAssistant, RoleTool:
 		return true
 	default:
 		return false

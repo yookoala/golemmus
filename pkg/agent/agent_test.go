@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -88,17 +87,17 @@ func TestAgentTermination(t *testing.T) {
 	}
 
 	// Testing simple string to show it passed compilation and works
-	if !strings.Contains(lastMsg.Parts[0].(llms.TextContent).Text, "dummy") {
+	if !strings.Contains(lastMsg.Parts[0].(session.TextPart).Text, "dummy") {
 		// Just a dummy check, since network request fails
 	}
 }
 
 func TestHistorySnapshotRoundTripAndRunPreservesRestore(t *testing.T) {
-	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "question"),
-		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{llms.ToolCall{ID: "call-1", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{"query":"x"}`}}}},
-		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "call-1", Name: "lookup", Content: "result"}}},
+	messages := []session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "question"),
+		{Role: session.RoleAssistant, Parts: []session.Part{session.ToolCallPart{ID: "call-1", Type: "function", Name: "lookup", Arguments: `{"query":"x"}`}}},
+		{Role: session.RoleTool, Parts: []session.Part{session.ToolResultPart{ToolCallID: "call-1", Name: "lookup", Content: "result"}}},
 	}
 	encoded, err := session.EncodeHistory(messages, 1)
 	if err != nil {
@@ -114,7 +113,7 @@ func TestHistorySnapshotRoundTripAndRunPreservesRestore(t *testing.T) {
 	for {
 		history, historyErr := a.GetHistory()
 		if historyErr == nil && len(history) == len(messages) {
-			if history[1].Parts[0].(llms.TextContent).Text != "question" || history[2].Parts[0].(llms.ToolCall).ID != "call-1" {
+			if history[1].Parts[0].(session.TextPart).Text != "question" || history[2].Parts[0].(session.ToolCallPart).ID != "call-1" {
 				t.Fatalf("restored history changed: %#v", history)
 			}
 			break
@@ -140,7 +139,7 @@ func TestHistoryMutationSnapshotsAreIndependent(t *testing.T) {
 	client.InitializeHistory()
 	defer client.SubscribeHistory(func(mutation session.HistoryMutation) { mutation.Data[0] = '!' })()
 	client.appendUserPrompt("question")
-	client.appendHistory(llms.TextParts(llms.ChatMessageTypeAI, "partial answer"))
+	client.appendHistory(session.TextMessage(session.RoleAssistant, "partial answer"))
 	if len(mutations) != 3 {
 		t.Fatalf("mutation count = %d, want 3", len(mutations))
 	}
@@ -182,11 +181,11 @@ func TestHistoryMutationSnapshotsIncludeToolUpdates(t *testing.T) {
 	var mutations []session.HistoryMutation
 	defer client.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
 	client.appendUserPrompt("use a tool")
-	client.appendHistory(llms.MessageContent{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
-		llms.ToolCall{ID: "call", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{}`}},
+	client.appendHistory(session.Message{Role: session.RoleAssistant, Parts: []session.Part{
+		session.ToolCallPart{ID: "call", Type: "function", Name: "lookup", Arguments: `{}`},
 	}})
-	client.appendHistory(llms.MessageContent{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
-		llms.ToolCallResponse{ToolCallID: "call", Name: "lookup", Content: "tool result"},
+	client.appendHistory(session.Message{Role: session.RoleTool, Parts: []session.Part{
+		session.ToolResultPart{ToolCallID: "call", Name: "lookup", Content: "tool result"},
 	}})
 	if len(mutations) != 4 {
 		t.Fatalf("mutation count = %d, want 4", len(mutations))
@@ -198,25 +197,25 @@ func TestHistoryMutationSnapshotsIncludeToolUpdates(t *testing.T) {
 		}
 	}
 	messages, _, _ := session.DecodeHistory(mutations[2].Data)
-	if messages[2].Parts[0].(llms.ToolCall).FunctionCall.Name != "lookup" {
+	if messages[2].Parts[0].(session.ToolCallPart).Name != "lookup" {
 		t.Fatal("tool call was not published")
 	}
 	messages, _, _ = session.DecodeHistory(mutations[3].Data)
-	if messages[3].Parts[0].(llms.ToolCallResponse).Content != "tool result" {
+	if messages[3].Parts[0].(session.ToolResultPart).Content != "tool result" {
 		t.Fatal("tool result was not published")
 	}
 }
 
 func TestFreshPromptClosesInterruptedToolResults(t *testing.T) {
-	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "saved prompt"),
-		{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{
-			llms.ToolCall{ID: "done", Type: "function", FunctionCall: &llms.FunctionCall{Name: "lookup", Arguments: `{}`}},
-			llms.ToolCall{ID: "first", Type: "function", FunctionCall: &llms.FunctionCall{Name: "read", Arguments: `{}`}},
-			llms.ToolCall{ID: "second", Type: "function", FunctionCall: &llms.FunctionCall{Name: "write", Arguments: `{}`}},
+	messages := []session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "saved prompt"),
+		{Role: session.RoleAssistant, Parts: []session.Part{
+			session.ToolCallPart{ID: "done", Type: "function", Name: "lookup", Arguments: `{}`},
+			session.ToolCallPart{ID: "first", Type: "function", Name: "read", Arguments: `{}`},
+			session.ToolCallPart{ID: "second", Type: "function", Name: "write", Arguments: `{}`},
 		}},
-		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "done", Name: "lookup", Content: "completed result"}}},
+		{Role: session.RoleTool, Parts: []session.Part{session.ToolResultPart{ToolCallID: "done", Name: "lookup", Content: "completed result"}}},
 	}
 	data, err := session.EncodeHistory(messages, 1)
 	if err != nil {
@@ -234,12 +233,12 @@ func TestFreshPromptClosesInterruptedToolResults(t *testing.T) {
 		t.Fatalf("fresh prompt did not close missing results: %+v, %v", current, err)
 	}
 	for index, id := range []string{"first", "second"} {
-		result := current[len(messages)+index].Parts[0].(llms.ToolCallResponse)
+		result := current[len(messages)+index].Parts[0].(session.ToolResultPart)
 		if result.ToolCallID != id || !strings.Contains(result.Content, "interrupted") || !strings.Contains(result.Content, "not restarted") {
 			t.Fatalf("missing result was not marked interrupted: %+v", result)
 		}
 	}
-	if current[3].Parts[0].(llms.ToolCallResponse).Content != "completed result" || string(mutations[0].Data) != string(data) {
+	if current[3].Parts[0].(session.ToolResultPart).Content != "completed result" || string(mutations[0].Data) != string(data) {
 		t.Fatal("restore or fresh prompt changed completed history")
 	}
 	client.appendUserPrompt("next prompt")

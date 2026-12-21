@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -106,16 +106,16 @@ func TestSwitchExecutorBeforePromptUpdatesSystemPromptAndAppendsSwitchNotice(t *
 	if len(messages) != 2 {
 		t.Fatalf("pre-prompt switch message count = %d, want 2 (system prompt + switch notice)", len(messages))
 	}
-	text := messages[0].Parts[0].(llms.TextContent).Text
+	text := messages[0].Parts[0].(session.TextPart).Text
 	for _, want := range []string{"<remote_executor>", "build host (Linux amd64", remote.identity.WorkDir, "golemmus_models, golemmus_agents, golemmus_agents_md, list_skills, and skill"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("composed prompt does not contain %q", want)
 		}
 	}
-	if messages[1].Role != llms.ChatMessageTypeSystem {
+	if messages[1].Role != session.RoleSystem {
 		t.Fatalf("messages[1].Role = %q, want system", messages[1].Role)
 	}
-	switchNotice := messages[1].Parts[0].(llms.TextContent).Text
+	switchNotice := messages[1].Parts[0].(session.TextPart).Text
 	if !strings.Contains(switchNotice, "Execution environment switched to build host") {
 		t.Fatalf("pre-prompt switch notice = %q", switchNotice)
 	}
@@ -147,7 +147,7 @@ initialEventsDrained:
 	if len(messages) != 3 {
 		t.Fatalf("message count after mid-conversation switch = %d, want 3", len(messages))
 	}
-	notice := messages[2].Parts[0].(llms.TextContent).Text
+	notice := messages[2].Parts[0].(session.TextPart).Text
 	if !strings.Contains(notice, "Execution environment switched to build host (Linux amd64, working directory: "+remote.identity.WorkDir+")") {
 		t.Fatalf("switch notice = %q", notice)
 	}
@@ -169,7 +169,7 @@ initialEventsDrained:
 		t.Fatal("switching local did not restore local tool and prompt state")
 	}
 	messages = a.sess.Messages()
-	if len(messages) != 4 || !strings.Contains(messages[3].Parts[0].(llms.TextContent).Text, "switched to local (working directory:") {
+	if len(messages) != 4 || !strings.Contains(messages[3].Parts[0].(session.TextPart).Text, "switched to local (working directory:") {
 		t.Fatalf("local switch notice/history = %#v", messages)
 	}
 }
@@ -365,7 +365,7 @@ func TestSwitchLightSandboxExecutorSystemPromptCloseAndExitTeardown(t *testing.T
 	}
 
 	messages := a.sess.Messages()
-	lastMsg := messages[len(messages)-1].Parts[0].(llms.TextContent).Text
+	lastMsg := messages[len(messages)-1].Parts[0].(session.TextPart).Text
 	for _, want := range []string{"Go Beta", "/etc/containers/Containerfile.dev", workDirB, roCfgPath + " (ro)"} {
 		if !strings.Contains(lastMsg, want) {
 			t.Errorf("history switch notice missing %q: %q", want, lastMsg)
@@ -559,13 +559,13 @@ func TestTurnRunnerFlushesSandboxRestartNoticeAfterAllToolCallResponses(t *testi
 	// Also verify a.sess.Messages() matches [System, Human, AI, Tool(1), Tool(2), System(restart), AI(final)].
 	sessMsgs := a.sess.Messages()
 	if len(sessMsgs) != 7 ||
-		sessMsgs[0].Role != llms.ChatMessageTypeSystem ||
-		sessMsgs[1].Role != llms.ChatMessageTypeHuman ||
-		sessMsgs[2].Role != llms.ChatMessageTypeAI ||
-		sessMsgs[3].Role != llms.ChatMessageTypeTool ||
-		sessMsgs[4].Role != llms.ChatMessageTypeTool ||
-		sessMsgs[5].Role != llms.ChatMessageTypeSystem ||
-		sessMsgs[6].Role != llms.ChatMessageTypeAI {
+		sessMsgs[0].Role != session.RoleSystem ||
+		sessMsgs[1].Role != session.RoleUser ||
+		sessMsgs[2].Role != session.RoleAssistant ||
+		sessMsgs[3].Role != session.RoleTool ||
+		sessMsgs[4].Role != session.RoleTool ||
+		sessMsgs[5].Role != session.RoleSystem ||
+		sessMsgs[6].Role != session.RoleAssistant {
 		t.Fatalf("unexpected session message sequence: %+v", sessMsgs)
 	}
 }

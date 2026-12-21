@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -150,7 +149,7 @@ func TestAgentsCommandSwitchesProfilePromptAndSecurity(t *testing.T) {
 		t.Fatalf("agent switch event = %+v", commandEvent.Command)
 	}
 	messages := a.sess.Messages()
-	if !strings.HasPrefix(messages[0].Parts[0].(llms.TextContent).Text, "Plan safely.") {
+	if !strings.HasPrefix(messages[0].Parts[0].(session.TextPart).Text, "Plan safely.") {
 		t.Fatalf("system prompt = %#v", messages[0].Parts)
 	}
 	security := a.spec.SecurityContext()
@@ -164,7 +163,7 @@ func TestAgentsCommandSwitchesProfilePromptAndSecurity(t *testing.T) {
 	_ = receiveEvent(t, events, func(event *Event) bool {
 		return event.Kind == EventKindCommand && event.Command != nil && event.Command.RequestID == "switch-default"
 	})
-	if a.spec.SecurityContext() != nil || a.spec.AgentState().Name != "default" || !strings.HasPrefix(a.sess.Messages()[0].Parts[0].(llms.TextContent).Text, "You are a helpful assistant.") {
+	if a.spec.SecurityContext() != nil || a.spec.AgentState().Name != "default" || !strings.HasPrefix(a.sess.Messages()[0].Parts[0].(session.TextPart).Text, "You are a helpful assistant.") {
 		t.Fatalf("default agent did not restore built-in profile")
 	}
 }
@@ -836,11 +835,11 @@ func (compactor *gatedCompactor) Compact(context.Context, session.CompactionInpu
 func TestCompactCommandCancellationReleasesOperation(t *testing.T) {
 	compactor := &blockingCompactor{started: make(chan struct{})}
 	a := newCommandTestAgent(WithConversationCompactor(compactor))
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "older prompt"),
+		session.TextMessage(session.RoleAssistant, "older answer"),
+		session.TextMessage(session.RoleUser, "latest prompt"),
 	}, 3)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()
@@ -877,11 +876,11 @@ func TestModelSwitchWaitsUntilCompactionCompletes(t *testing.T) {
 	}
 	defer releaseCompaction()
 	a := newCommandTestAgent(WithConversationCompactor(compactor))
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "older prompt"),
+		session.TextMessage(session.RoleAssistant, "older answer"),
+		session.TextMessage(session.RoleUser, "latest prompt"),
 	}, 3)
 	events, unsubscribe := a.Subscribe()
 	defer unsubscribe()

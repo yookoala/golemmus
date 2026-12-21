@@ -3,8 +3,6 @@ package session
 import (
 	"log/slog"
 	"testing"
-
-	"github.com/tmc/langchaingo/llms"
 )
 
 func TestSetSystemPromptUpdatesHistoryAndNotifiesSubscribers(t *testing.T) {
@@ -20,7 +18,7 @@ func TestSetSystemPromptUpdatesHistoryAndNotifiesSubscribers(t *testing.T) {
 	if gotVersion != version+1 {
 		t.Fatalf("history version = %d, want %d", gotVersion, version+1)
 	}
-	if messages[0].Role != llms.ChatMessageTypeSystem || messages[0].Parts[0].(llms.TextContent).Text != "new prompt" {
+	if messages[0].Role != RoleSystem || messages[0].Parts[0].(TextPart).Text != "new prompt" {
 		t.Fatalf("system message = %#v", messages[0])
 	}
 	if len(messages) != 2 || len(mutations) != 2 || mutations[1].Version != gotVersion {
@@ -32,7 +30,7 @@ func TestSetSystemPromptInitializesEmptyHistory(t *testing.T) {
 	s := NewSession(slog.Default(), "")
 	s.SetSystemPrompt("initial prompt")
 	messages := s.Messages()
-	if len(messages) != 1 || messages[0].Role != llms.ChatMessageTypeSystem || messages[0].Parts[0].(llms.TextContent).Text != "initial prompt" {
+	if len(messages) != 1 || messages[0].Role != RoleSystem || messages[0].Parts[0].(TextPart).Text != "initial prompt" {
 		t.Fatalf("messages = %#v", messages)
 	}
 }

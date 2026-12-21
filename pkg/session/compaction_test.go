@@ -1,18 +1,14 @@
 package session
 
-import (
-	"testing"
-
-	"github.com/tmc/langchaingo/llms"
-)
+import "testing"
 
 func TestSegmentAndAssembleConversationPreservesLatestPrompt(t *testing.T) {
-	originalSystem := llms.TextParts(llms.ChatMessageTypeSystem, "original system")
-	firstPrompt := llms.TextParts(llms.ChatMessageTypeHuman, "first request")
-	assistant := llms.TextParts(llms.ChatMessageTypeAI, "earlier work")
-	lastPrompt := llms.MessageContent{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: "  exact\nrequest  "}}}
-	recovery := llms.TextParts(llms.ChatMessageTypeHuman, "internal correction; not the user prompt")
-	messages := []llms.MessageContent{originalSystem, firstPrompt, assistant, lastPrompt, recovery}
+	originalSystem := TextMessage(RoleSystem, "original system")
+	firstPrompt := TextMessage(RoleUser, "first request")
+	assistant := TextMessage(RoleAssistant, "earlier work")
+	lastPrompt := Message{Role: RoleUser, Parts: []Part{TextPart{Text: "  exact\nrequest  "}}}
+	recovery := TextMessage(RoleUser, "internal correction; not the user prompt")
+	messages := []Message{originalSystem, firstPrompt, assistant, lastPrompt, recovery}
 
 	system, input, err := SegmentConversation(messages, 3)
 	if err != nil {
@@ -29,32 +25,32 @@ func TestSegmentAndAssembleConversationPreservesLatestPrompt(t *testing.T) {
 	if promptIndex != 2 || len(got) != 4 {
 		t.Fatalf("compacted history length/index = %d/%d", len(got), promptIndex)
 	}
-	if got[0].Parts[0].(llms.TextContent).Text != "original system" || got[1].Role != llms.ChatMessageTypeSystem || got[1].Parts[0].(llms.TextContent).Text != "prior summary" {
+	if got[0].Parts[0].(TextPart).Text != "original system" || got[1].Role != RoleSystem || got[1].Parts[0].(TextPart).Text != "prior summary" {
 		t.Fatalf("system messages changed: %+v", got[:2])
 	}
-	if got[2].Role != lastPrompt.Role || got[2].Parts[0].(llms.TextContent).Text != "  exact\nrequest  " {
+	if got[2].Role != lastPrompt.Role || got[2].Parts[0].(TextPart).Text != "  exact\nrequest  " {
 		t.Fatalf("latest prompt changed: %+v", got[2])
 	}
-	if got[3].Role != llms.ChatMessageTypeAI || got[3].Parts[0].(llms.TextContent).Text != "work summary" {
+	if got[3].Role != RoleAssistant || got[3].Parts[0].(TextPart).Text != "work summary" {
 		t.Fatalf("post-prompt summary role/content = %+v", got[3])
 	}
 }
 
 func TestCompactionClonesNestedMessageData(t *testing.T) {
-	call := llms.ToolCall{ID: "call", FunctionCall: &llms.FunctionCall{Name: "read_file", Arguments: "{}"}}
-	messages := []llms.MessageContent{{Role: llms.ChatMessageTypeAI, Parts: []llms.ContentPart{call}}}
+	call := ToolCallPart{ID: "call", Type: "function", Name: "read_file", Arguments: "{}"}
+	messages := []Message{{Role: RoleAssistant, Parts: []Part{call}}}
 	cloned := CloneMessages(messages)
-	clonedCall := cloned[0].Parts[0].(llms.ToolCall)
-	clonedCall.FunctionCall.Name = "changed"
+	clonedCall := cloned[0].Parts[0].(ToolCallPart)
+	clonedCall.Name = "changed"
 	cloned[0].Parts[0] = clonedCall
-	if messages[0].Parts[0].(llms.ToolCall).FunctionCall.Name != "read_file" {
+	if messages[0].Parts[0].(ToolCallPart).Name != "read_file" {
 		t.Fatal("cloned input shares nested tool-call state")
 	}
 }
 
 func TestAssembleCompactedHistoryAllowsEmptySegments(t *testing.T) {
-	system := llms.TextParts(llms.ChatMessageTypeSystem, "system")
-	prompt := llms.TextParts(llms.ChatMessageTypeHuman, "last prompt")
+	system := TextMessage(RoleSystem, "system")
+	prompt := TextMessage(RoleUser, "last prompt")
 	history, index, err := AssembleCompactedHistory(system, CompactionInput{LastUser: prompt}, CompactionResult{})
 	if err != nil {
 		t.Fatal(err)
@@ -66,10 +62,10 @@ func TestAssembleCompactedHistoryAllowsEmptySegments(t *testing.T) {
 
 func TestAssembleCompactedHistoryRejectsMissingSummary(t *testing.T) {
 	_, _, err := AssembleCompactedHistory(
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		TextMessage(RoleSystem, "system"),
 		CompactionInput{
-			BeforeLastUser: []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "earlier")},
-			LastUser:       llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
+			BeforeLastUser: []Message{TextMessage(RoleAssistant, "earlier")},
+			LastUser:       TextMessage(RoleUser, "prompt"),
 		},
 		CompactionResult{},
 	)
@@ -80,10 +76,10 @@ func TestAssembleCompactedHistoryRejectsMissingSummary(t *testing.T) {
 
 func TestAssembleCompactedHistoryRejectsWhitespaceSummary(t *testing.T) {
 	_, _, err := AssembleCompactedHistory(
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
+		TextMessage(RoleSystem, "system"),
 		CompactionInput{
-			AfterLastUser: []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "work")},
-			LastUser:      llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
+			AfterLastUser: []Message{TextMessage(RoleAssistant, "work")},
+			LastUser:      TextMessage(RoleUser, "prompt"),
 		},
 		CompactionResult{PostPromptWork: " \n\t "},
 	)

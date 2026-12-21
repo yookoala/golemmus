@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
 
@@ -683,10 +683,10 @@ func (m *SubagentManager) terminateRecord(record *subagentRecord, outcome TurnOu
 	record.manager.complete(record, outcome)
 }
 
-func formatRecentSubagentMessages(messages []llms.MessageContent, limit int) []string {
-	filtered := make([]llms.MessageContent, 0, len(messages))
+func formatRecentSubagentMessages(messages []session.Message, limit int) []string {
+	filtered := make([]session.Message, 0, len(messages))
 	for _, message := range messages {
-		if message.Role != llms.ChatMessageTypeSystem {
+		if message.Role != session.RoleSystem {
 			filtered = append(filtered, message)
 		}
 	}
@@ -704,15 +704,15 @@ func formatRecentSubagentMessages(messages []llms.MessageContent, limit int) []s
 		parts := make([]string, 0, len(message.Parts))
 		for _, part := range message.Parts {
 			switch value := part.(type) {
-			case llms.TextContent:
+			case session.TextPart:
 				if value.Text != "" {
 					parts = append(parts, value.Text)
 				}
-			case llms.ToolCall:
-				if value.FunctionCall != nil {
-					parts = append(parts, fmt.Sprintf("[tool call: %s(%s)]", value.FunctionCall.Name, value.FunctionCall.Arguments))
+			case session.ToolCallPart:
+				if value.Name != "" {
+					parts = append(parts, fmt.Sprintf("[tool call: %s(%s)]", value.Name, value.Arguments))
 				}
-			case llms.ToolCallResponse:
+			case session.ToolResultPart:
 				parts = append(parts, fmt.Sprintf("[tool result: %s]", value.Content))
 			}
 		}

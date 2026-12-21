@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/projector"
@@ -589,7 +589,7 @@ func promptOfAgent(t *testing.T, a *agent.Agent) string {
 	if len(history[0].Parts) == 0 {
 		t.Fatalf("agent system message has no content part")
 	}
-	text, ok := history[0].Parts[0].(llms.TextContent)
+	text, ok := history[0].Parts[0].(session.TextPart)
 	if !ok {
 		t.Fatalf("agent system message is not text content: %#v", history[0].Parts[0])
 	}

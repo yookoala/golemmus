@@ -9,11 +9,19 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	sasha "github.com/sashabaranov/go-openai"
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 )
+
+// ChatModel is a Golemmus-native chat generation interface that accepts
+// provider-agnostic session.Message values (including ReasoningPart).
+type ChatModel interface {
+	GenerateChat(ctx context.Context, messages []session.Message, options ...llms.CallOption) (*llms.ContentResponse, error)
+}
 
 // CustomOpenAILLM implements llms.Model using sashabaranov/go-openai
 //
@@ -205,20 +213,97 @@ func (w *CustomOpenAILLM) Call(ctx context.Context, prompt string, options ...ll
 	return llms.GenerateFromSinglePrompt(ctx, w, prompt, options...)
 }
 
-// convertRole converts llms.ChatMessageType to sasha.ChatMessageRole.
-func convertRole(role llms.ChatMessageType) string {
+// convertSessionRole converts session.Role to sasha.ChatMessageRole.
+func convertSessionRole(role session.Role) string {
 	switch role {
-	case llms.ChatMessageTypeSystem:
+	case session.RoleSystem:
 		return sasha.ChatMessageRoleSystem
-	case llms.ChatMessageTypeAI:
+	case session.RoleAssistant:
 		return sasha.ChatMessageRoleAssistant
-	case llms.ChatMessageTypeHuman:
+	case session.RoleUser:
 		return sasha.ChatMessageRoleUser
-	case llms.ChatMessageTypeTool:
+	case session.RoleTool:
 		return sasha.ChatMessageRoleTool
 	default:
 		return sasha.ChatMessageRoleUser
 	}
+}
+
+// FromLLMSMessages converts langchaingo llms.MessageContent messages into
+// Golemmus-owned session.Message values.
+func FromLLMSMessages(messages []llms.MessageContent) []session.Message {
+	if messages == nil {
+		return nil
+	}
+	out := make([]session.Message, len(messages))
+	for i, m := range messages {
+		converted := session.Message{
+			Role:  session.Role(m.Role),
+			Parts: make([]session.Part, 0, len(m.Parts)),
+		}
+		for _, p := range m.Parts {
+			switch part := p.(type) {
+			case llms.TextContent:
+				converted.Parts = append(converted.Parts, session.TextPart{Text: part.Text})
+			case llms.ToolCall:
+				tc := session.ToolCallPart{ID: part.ID, Type: part.Type}
+				if part.FunctionCall != nil {
+					tc.Name = part.FunctionCall.Name
+					tc.Arguments = part.FunctionCall.Arguments
+				}
+				converted.Parts = append(converted.Parts, tc)
+			case llms.ToolCallResponse:
+				converted.Parts = append(converted.Parts, session.ToolResultPart{
+					ToolCallID: part.ToolCallID,
+					Name:       part.Name,
+					Content:    part.Content,
+				})
+			}
+		}
+		out[i] = converted
+	}
+	return out
+}
+
+// ToLLMSMessages converts Golemmus-owned session.Message values into
+// langchaingo llms.MessageContent values (omitting ReasoningPart).
+func ToLLMSMessages(messages []session.Message) []llms.MessageContent {
+	if messages == nil {
+		return nil
+	}
+	out := make([]llms.MessageContent, 0, len(messages))
+	for _, m := range messages {
+		converted := llms.MessageContent{
+			Role:  llms.ChatMessageType(m.Role),
+			Parts: make([]llms.ContentPart, 0, len(m.Parts)),
+		}
+		for _, p := range m.Parts {
+			switch part := p.(type) {
+			case session.TextPart:
+				converted.Parts = append(converted.Parts, llms.TextContent{Text: part.Text})
+			case session.ToolCallPart:
+				converted.Parts = append(converted.Parts, llms.ToolCall{
+					ID:   part.ID,
+					Type: part.Type,
+					FunctionCall: &llms.FunctionCall{
+						Name:      part.Name,
+						Arguments: part.Arguments,
+					},
+				})
+			case session.ToolResultPart:
+				converted.Parts = append(converted.Parts, llms.ToolCallResponse{
+					ToolCallID: part.ToolCallID,
+					Name:       part.Name,
+					Content:    part.Content,
+				})
+			}
+		}
+		if len(m.Parts) > 0 && len(converted.Parts) == 0 {
+			continue
+		}
+		out = append(out, converted)
+	}
+	return out
 }
 
 // contextKeyType used to identify the type of content being used in this subpackage
@@ -254,6 +339,12 @@ const (
 
 // GenerateContent implements the llms.Model interface. It generates a response based on the provided messages and options.
 func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.MessageContent, options ...llms.CallOption) (*llms.ContentResponse, error) {
+	return w.GenerateChat(ctx, FromLLMSMessages(messages), options...)
+}
+
+// GenerateChat implements ChatModel using Golemmus-owned session.Message values,
+// preserving ReasoningPart text on outgoing assistant messages via reasoning_content.
+func (w *CustomOpenAILLM) GenerateChat(ctx context.Context, messages []session.Message, options ...llms.CallOption) (*llms.ContentResponse, error) {
 	opts := &llms.CallOptions{}
 	for _, opt := range options {
 		opt(opts)
@@ -271,26 +362,34 @@ func (w *CustomOpenAILLM) GenerateContent(ctx context.Context, messages []llms.M
 	// Convert messages
 	for _, m := range messages {
 		sm := sasha.ChatCompletionMessage{
-			Role: convertRole(m.Role),
+			Role: convertSessionRole(m.Role),
 		}
+		var reasoningParts []string
 		for _, p := range m.Parts {
 			switch part := p.(type) {
-			case llms.TextContent:
+			case session.TextPart:
 				sm.Content += part.Text
-			case llms.ToolCall:
+			case session.ReasoningPart:
+				if part.Text != "" {
+					reasoningParts = append(reasoningParts, part.Text)
+				}
+			case session.ToolCallPart:
 				sm.ToolCalls = append(sm.ToolCalls, sasha.ToolCall{
 					ID:   part.ID,
 					Type: sasha.ToolType(part.Type),
 					Function: sasha.FunctionCall{
-						Name:      part.FunctionCall.Name,
-						Arguments: part.FunctionCall.Arguments,
+						Name:      part.Name,
+						Arguments: part.Arguments,
 					},
 				})
-			case llms.ToolCallResponse:
+			case session.ToolResultPart:
 				sm.ToolCallID = part.ToolCallID
 				sm.Name = part.Name
 				sm.Content += part.Content
 			}
+		}
+		if len(reasoningParts) > 0 {
+			sm.ReasoningContent = strings.Join(reasoningParts, "\n")
 		}
 		req.Messages = append(req.Messages, sm)
 	}

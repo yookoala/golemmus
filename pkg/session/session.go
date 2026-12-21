@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-
-	"github.com/tmc/langchaingo/llms"
 )
 
 // Session owns the in-memory conversation history of an agent: the message
@@ -24,7 +22,7 @@ type Session struct {
 	logger *slog.Logger
 
 	historyMu             sync.RWMutex
-	messages              []llms.MessageContent
+	messages              []Message
 	lastUserIndex         int
 	historyVersion        uint64
 	historySubscribers    map[uint64]func(HistoryMutation)
@@ -65,8 +63,8 @@ func (s *Session) Initialize(systemPrompt string) {
 		s.historyMu.Unlock()
 		return
 	}
-	s.messages = []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, systemPrompt),
+	s.messages = []Message{
+		TextMessage(RoleSystem, systemPrompt),
 	}
 	s.lastUserIndex = -1
 	s.historyVersion++
@@ -78,14 +76,14 @@ func (s *Session) Initialize(systemPrompt string) {
 // SetSystemPrompt updates the conversation's system prompt and publishes the change.
 func (s *Session) SetSystemPrompt(prompt string) {
 	s.historyMu.Lock()
-	system := llms.TextParts(llms.ChatMessageTypeSystem, prompt)
+	system := TextMessage(RoleSystem, prompt)
 	switch {
 	case len(s.messages) == 0:
-		s.messages = []llms.MessageContent{system}
-	case s.messages[0].Role == llms.ChatMessageTypeSystem:
+		s.messages = []Message{system}
+	case s.messages[0].Role == RoleSystem:
 		s.messages[0] = system
 	default:
-		s.messages = append([]llms.MessageContent{system}, s.messages...)
+		s.messages = append([]Message{system}, s.messages...)
 		if s.lastUserIndex >= 0 {
 			s.lastUserIndex++
 		}
@@ -98,7 +96,7 @@ func (s *Session) SetSystemPrompt(prompt string) {
 
 // Messages returns a cloned snapshot of the conversation, or nil when history
 // has not been initialized.
-func (s *Session) Messages() []llms.MessageContent {
+func (s *Session) Messages() []Message {
 	s.historyMu.RLock()
 	defer s.historyMu.RUnlock()
 	if s.messages == nil {
@@ -116,14 +114,14 @@ func (s *Session) HasUserTurns() bool {
 
 // Snapshot returns cloned copies of the messages together with the last user
 // index and the history version, for optimistic-concurrency checks.
-func (s *Session) Snapshot() ([]llms.MessageContent, int, uint64) {
+func (s *Session) Snapshot() ([]Message, int, uint64) {
 	s.historyMu.RLock()
 	defer s.historyMu.RUnlock()
 	return CloneMessages(s.messages), s.lastUserIndex, s.historyVersion
 }
 
 // Append adds a message to the conversation.
-func (s *Session) Append(message llms.MessageContent) {
+func (s *Session) Append(message Message) {
 	s.historyMu.Lock()
 	s.messages = append(s.messages, message)
 	s.historyVersion++
@@ -137,7 +135,7 @@ func (s *Session) Append(message llms.MessageContent) {
 func (s *Session) AppendUserPrompt(content string) {
 	s.historyMu.Lock()
 	s.appendInterruptedToolResultsLocked()
-	s.messages = append(s.messages, llms.TextParts(llms.ChatMessageTypeHuman, content))
+	s.messages = append(s.messages, TextMessage(RoleUser, content))
 	s.lastUserIndex = len(s.messages) - 1
 	s.historyVersion++
 	publish := s.historyPublicationLocked()
@@ -146,23 +144,23 @@ func (s *Session) AppendUserPrompt(content string) {
 }
 
 // Peek returns the last generated message, or an error if there's no history.
-func (s *Session) Peek() (llms.MessageContent, error) {
+func (s *Session) Peek() (Message, error) {
 	s.historyMu.RLock()
 	defer s.historyMu.RUnlock()
 	if len(s.messages) == 0 {
-		return llms.MessageContent{}, fmt.Errorf("no messages to peek")
+		return Message{}, fmt.Errorf("no messages to peek")
 	}
-	return CloneMessages(s.messages[len(s.messages)-1:])[0], nil
+	return CloneMessage(s.messages[len(s.messages)-1]), nil
 }
 
 // Pop removes and returns the last generated message. Error if no history.
-func (s *Session) Pop() (llms.MessageContent, error) {
+func (s *Session) Pop() (Message, error) {
 	s.historyMu.Lock()
 	if len(s.messages) == 0 {
 		s.historyMu.Unlock()
-		return llms.MessageContent{}, fmt.Errorf("no messages to pop")
+		return Message{}, fmt.Errorf("no messages to pop")
 	}
-	lastItem := CloneMessages(s.messages[len(s.messages)-1:])[0]
+	lastItem := CloneMessage(s.messages[len(s.messages)-1])
 	s.messages = s.messages[:len(s.messages)-1]
 	if s.lastUserIndex >= len(s.messages) {
 		s.lastUserIndex = -1
@@ -192,7 +190,7 @@ func (s *Session) Restore(data []byte) error {
 
 // InstallRestored atomically installs already-decoded messages as the
 // conversation and publishes the mutation to subscribers.
-func (s *Session) InstallRestored(messages []llms.MessageContent, lastUserIndex int) {
+func (s *Session) InstallRestored(messages []Message, lastUserIndex int) {
 	s.historyMu.Lock()
 	s.messages = messages
 	s.lastUserIndex = lastUserIndex
@@ -282,17 +280,17 @@ func (s *Session) historyPublicationLocked() func() {
 }
 
 func (s *Session) appendInterruptedToolResultsLocked() {
-	pending := make(map[string]llms.ToolCall)
+	pending := make(map[string]ToolCallPart)
 	var order []string
 	for _, message := range s.messages {
 		for _, part := range message.Parts {
 			switch value := part.(type) {
-			case llms.ToolCall:
-				if value.FunctionCall != nil {
+			case ToolCallPart:
+				if value.Name != "" {
 					pending[value.ID] = value
 					order = append(order, value.ID)
 				}
-			case llms.ToolCallResponse:
+			case ToolResultPart:
 				delete(pending, value.ToolCallID)
 			}
 		}
@@ -303,8 +301,8 @@ func (s *Session) appendInterruptedToolResultsLocked() {
 	content, _ := json.Marshal(map[string]string{"error": "Tool execution was interrupted; the saved call was not restarted."})
 	for _, id := range order {
 		if call, exists := pending[id]; exists {
-			s.messages = append(s.messages, llms.MessageContent{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{
-				llms.ToolCallResponse{ToolCallID: id, Name: call.FunctionCall.Name, Content: string(content)},
+			s.messages = append(s.messages, Message{Role: RoleTool, Parts: []Part{
+				ToolResultPart{ToolCallID: id, Name: call.Name, Content: string(content)},
 			}})
 			delete(pending, id)
 		}

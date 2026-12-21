@@ -171,7 +171,7 @@ func TestOptionsFromConfig(t *testing.T) {
 	monitor := testTurnMonitor{}
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	compactor := testConversationCompactor{}
-	estimator := func([]llms.MessageContent, []llms.Tool) int { return 7 }
+	estimator := func([]session.Message, []llms.Tool) int { return 7 }
 	configOptions := OptionsFromConfig(AgentConfig{
 		Context:               context.Background(),
 		ActorType:             ActorTypeAgent,

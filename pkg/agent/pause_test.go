@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -185,16 +186,16 @@ func waitForTurnEndEvent(t *testing.T, events <-chan *Event) *Event {
 	}
 }
 
-func assertHistoryToolCallInvariant(t *testing.T, history []llms.MessageContent) {
+func assertHistoryToolCallInvariant(t *testing.T, history []session.Message) {
 	t.Helper()
 	for i := 0; i < len(history); i++ {
 		msg := history[i]
-		if msg.Role != llms.ChatMessageTypeAI {
+		if msg.Role != session.RoleAssistant {
 			continue
 		}
 		expectedIDs := make(map[string]bool)
 		for _, part := range msg.Parts {
-			if tc, ok := part.(llms.ToolCall); ok {
+			if tc, ok := part.(session.ToolCallPart); ok {
 				expectedIDs[tc.ID] = true
 			}
 		}
@@ -207,11 +208,11 @@ func assertHistoryToolCallInvariant(t *testing.T, history []llms.MessageContent)
 		seen := make(map[string]bool)
 		for j := 1; j <= len(expectedIDs); j++ {
 			respMsg := history[i+j]
-			if respMsg.Role != llms.ChatMessageTypeTool {
+			if respMsg.Role != session.RoleTool {
 				t.Fatalf("history[%d] role = %v, want tool response for assistant tool_calls at %d", i+j, respMsg.Role, i)
 			}
 			for _, part := range respMsg.Parts {
-				if tr, ok := part.(llms.ToolCallResponse); ok {
+				if tr, ok := part.(session.ToolResultPart); ok {
 					seen[tr.ToolCallID] = true
 				}
 			}
@@ -354,12 +355,12 @@ func TestCancelWhilePausedAtCP2PreservesHistoryInvariant(t *testing.T) {
 	// Verify the assistant text content was preserved without unexecuted tool_calls.
 	foundText := false
 	for _, msg := range hist {
-		if msg.Role == llms.ChatMessageTypeAI {
+		if msg.Role == session.RoleAssistant {
 			for _, p := range msg.Parts {
-				if tc, ok := p.(llms.TextContent); ok && strings.Contains(tc.Text, "partial explanation") {
+				if tc, ok := p.(session.TextPart); ok && strings.Contains(tc.Text, "partial explanation") {
 					foundText = true
 				}
-				if _, ok := p.(llms.ToolCall); ok {
+				if _, ok := p.(session.ToolCallPart); ok {
 					t.Fatalf("found dangling ToolCall in history after cancel at CP2: %+v", msg)
 				}
 			}

@@ -57,12 +57,12 @@ func runCompactionAndCollectEvents(t *testing.T, a *Agent) []*Event {
 func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	compactor := &fixedConversationCompactor{result: session.CompactionResult{PriorContext: "prior summary", PostPromptWork: "work summary"}}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "original system and skills"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "older answer"),
-		{Role: llms.ChatMessageTypeHuman, Parts: []llms.ContentPart{llms.TextContent{Text: " latest prompt \n"}}},
-		llms.TextParts(llms.ChatMessageTypeAI, "latest response"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "original system and skills"),
+		session.TextMessage(session.RoleUser, "older prompt"),
+		session.TextMessage(session.RoleAssistant, "older answer"),
+		{Role: session.RoleUser, Parts: []session.Part{session.TextPart{Text: " latest prompt \n"}}},
+		session.TextMessage(session.RoleAssistant, "latest response"),
 	}, 3)
 	var mutations []session.HistoryMutation
 	defer a.SubscribeHistory(func(mutation session.HistoryMutation) { mutations = append(mutations, mutation) })()
@@ -74,7 +74,7 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(history) != 4 || history[0].Parts[0].(llms.TextContent).Text != "original system and skills" || history[1].Role != llms.ChatMessageTypeSystem || history[2].Parts[0].(llms.TextContent).Text != " latest prompt \n" || history[3].Role != llms.ChatMessageTypeAI {
+	if len(history) != 4 || history[0].Parts[0].(session.TextPart).Text != "original system and skills" || history[1].Role != session.RoleSystem || history[2].Parts[0].(session.TextPart).Text != " latest prompt \n" || history[3].Role != session.RoleAssistant {
 		t.Fatalf("compacted history did not preserve the four-part contract: %+v", history)
 	}
 	if len(compactor.input.BeforeLastUser) != 2 || len(compactor.input.AfterLastUser) != 1 {
@@ -89,11 +89,11 @@ func TestAgentCompactionReplacesHistoryAndPreservesLatestPrompt(t *testing.T) {
 func TestAgentCompactionFailurePreservesHistory(t *testing.T) {
 	compactor := &fixedConversationCompactor{err: errors.New("compaction provider failed")}
 	a := NewAgent(WithConversationCompactor(compactor))
-	a.sess.InstallRestored([]llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeSystem, "system"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "older prompt"),
-		llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
-		llms.TextParts(llms.ChatMessageTypeAI, "work"),
+	a.sess.InstallRestored([]session.Message{
+		session.TextMessage(session.RoleSystem, "system"),
+		session.TextMessage(session.RoleUser, "older prompt"),
+		session.TextMessage(session.RoleUser, "latest prompt"),
+		session.TextMessage(session.RoleAssistant, "work"),
 	}, 2)
 	before, _ := a.GetHistory()
 	events := runCompactionAndCollectEvents(t, a)
@@ -105,7 +105,7 @@ func TestAgentCompactionFailurePreservesHistory(t *testing.T) {
 		t.Fatalf("failed compaction changed history length from %d to %d", len(before), len(after))
 	}
 	for i := range before {
-		if before[i].Role != after[i].Role || before[i].Parts[0].(llms.TextContent).Text != after[i].Parts[0].(llms.TextContent).Text {
+		if before[i].Role != after[i].Role || before[i].Parts[0].(session.TextPart).Text != after[i].Parts[0].(session.TextPart).Text {
 			t.Fatalf("failed compaction changed message %d", i)
 		}
 	}
@@ -134,9 +134,25 @@ func TestLLMCompactorSeparatesPriorAndPostPromptCalls(t *testing.T) {
 	generator := &recordingCompactionGenerator{results: []string{"prior", "recent"}}
 	compactor := llmConversationCompactor{generator: generator}
 	input := session.CompactionInput{
-		BeforeLastUser: []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "earlier only")},
-		LastUser:       llms.TextParts(llms.ChatMessageTypeHuman, "latest prompt"),
-		AfterLastUser:  []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "recent only")},
+		BeforeLastUser: []session.Message{
+			{
+				Role: session.RoleAssistant,
+				Parts: []session.Part{
+					session.ReasoningPart{Text: "secret prior reasoning", Provider: "p", Model: "m"},
+					session.TextPart{Text: "earlier only"},
+				},
+			},
+		},
+		LastUser: session.TextMessage(session.RoleUser, "latest prompt"),
+		AfterLastUser: []session.Message{
+			{
+				Role: session.RoleAssistant,
+				Parts: []session.Part{
+					session.ReasoningPart{Text: "secret recent reasoning", Provider: "p", Model: "m"},
+					session.TextPart{Text: "recent only"},
+				},
+			},
+		},
 	}
 	result, err := compactor.Compact(context.Background(), input)
 	if err != nil {
@@ -151,8 +167,14 @@ func TestLLMCompactorSeparatesPriorAndPostPromptCalls(t *testing.T) {
 	if !strings.Contains(generator.sources[0], "earlier only") || strings.Contains(generator.sources[0], "latest prompt") || strings.Contains(generator.sources[0], "recent only") {
 		t.Fatalf("prior call received an out-of-segment message: %s", generator.sources[0])
 	}
+	if strings.Contains(generator.sources[0], "secret prior reasoning") {
+		t.Fatalf("prior compaction prompt leaked reasoning: %s", generator.sources[0])
+	}
 	if !strings.Contains(generator.sources[1], "latest prompt") || !strings.Contains(generator.sources[1], "recent only") || strings.Contains(generator.sources[1], "earlier only") {
 		t.Fatalf("post-prompt call received an out-of-segment message: %s", generator.sources[1])
+	}
+	if strings.Contains(generator.sources[1], "secret recent reasoning") {
+		t.Fatalf("post-prompt compaction prompt leaked reasoning: %s", generator.sources[1])
 	}
 }
 
@@ -160,9 +182,9 @@ func TestLLMCompactorLeavesPriorSummaryOutWhenPostPromptCallFails(t *testing.T) 
 	generator := &recordingCompactionGenerator{results: []string{"prior"}, err: errors.New("second call failed"), errorAt: 2}
 	compactor := llmConversationCompactor{generator: generator}
 	_, err := compactor.Compact(context.Background(), session.CompactionInput{
-		BeforeLastUser: []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "earlier")},
-		LastUser:       llms.TextParts(llms.ChatMessageTypeHuman, "prompt"),
-		AfterLastUser:  []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeAI, "work")},
+		BeforeLastUser: []session.Message{session.TextMessage(session.RoleAssistant, "earlier")},
+		LastUser:       session.TextMessage(session.RoleUser, "prompt"),
+		AfterLastUser:  []session.Message{session.TextMessage(session.RoleAssistant, "work")},
 	})
 	if err == nil || len(generator.sources) != 2 {
 		t.Fatalf("expected both calls and an error, got calls=%d err=%v", len(generator.sources), err)
@@ -170,9 +192,9 @@ func TestLLMCompactorLeavesPriorSummaryOutWhenPostPromptCallFails(t *testing.T) 
 }
 
 func TestEstimateTokensCountsUTF8MessagePartsAndTools(t *testing.T) {
-	messages := []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeHuman, "abc"),
-		{Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: "id", Name: "tool", Content: "世界"}}},
+	messages := []session.Message{
+		session.TextMessage(session.RoleUser, "abc"),
+		{Role: session.RoleTool, Parts: []session.Part{session.ToolResultPart{ToolCallID: "id", Name: "tool", Content: "世界"}}},
 	}
 	tools := []llms.Tool{{Type: "function", Function: &llms.FunctionDefinition{Name: "test"}}}
 	encodedTools, err := json.Marshal(tools)
@@ -188,14 +210,14 @@ func TestEstimateTokensCountsUTF8MessagePartsAndTools(t *testing.T) {
 func TestHasCompactableWorkOnlyForUnsummarizedSegmentsOrToolWork(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		history []llms.MessageContent
+		history []session.Message
 		last    int
 		want    bool
 	}{
-		{"prior history", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "old"), llms.TextParts(llms.ChatMessageTypeAI, "answer"), llms.TextParts(llms.ChatMessageTypeHuman, "latest")}, 3, true},
-		{"already summarized", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeSystem, "summary"), llms.TextParts(llms.ChatMessageTypeHuman, "latest"), llms.TextParts(llms.ChatMessageTypeAI, "note")}, 2, false},
-		{"recent tool work", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system"), llms.TextParts(llms.ChatMessageTypeHuman, "latest"), {Role: llms.ChatMessageTypeTool, Parts: []llms.ContentPart{llms.ToolCallResponse{Content: "result"}}}}, 1, true},
-		{"invalid anchor", []llms.MessageContent{llms.TextParts(llms.ChatMessageTypeSystem, "system")}, 1, false},
+		{"prior history", []session.Message{session.TextMessage(session.RoleSystem, "system"), session.TextMessage(session.RoleUser, "old"), session.TextMessage(session.RoleAssistant, "answer"), session.TextMessage(session.RoleUser, "latest")}, 3, true},
+		{"already summarized", []session.Message{session.TextMessage(session.RoleSystem, "system"), session.TextMessage(session.RoleSystem, "summary"), session.TextMessage(session.RoleUser, "latest"), session.TextMessage(session.RoleAssistant, "note")}, 2, false},
+		{"recent tool work", []session.Message{session.TextMessage(session.RoleSystem, "system"), session.TextMessage(session.RoleUser, "latest"), {Role: session.RoleTool, Parts: []session.Part{session.ToolResultPart{Content: "result"}}}}, 1, true},
+		{"invalid anchor", []session.Message{session.TextMessage(session.RoleSystem, "system")}, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := hasCompactableWork(tc.history, tc.last); got != tc.want {

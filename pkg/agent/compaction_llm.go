@@ -26,12 +26,12 @@ type openAICompactionGenerator struct {
 }
 
 type priorContextSource struct {
-	Messages []llms.MessageContent `json:"messages"`
+	Messages []session.Message `json:"messages"`
 }
 
 type postPromptSource struct {
-	LastUser llms.MessageContent   `json:"last_user_prompt_read_only"`
-	Messages []llms.MessageContent `json:"messages_after_prompt"`
+	LastUser session.Message   `json:"last_user_prompt_read_only"`
+	Messages []session.Message `json:"messages_after_prompt"`
 }
 
 func newLLMConversationCompactor(config provider.ProviderConfig, model string) session.ConversationCompactor {
@@ -61,7 +61,7 @@ func (c *llmConversationCompactor) Compact(ctx context.Context, input session.Co
 		if input.Progress != nil {
 			input.Progress(session.CompactionStagePriorContext)
 		}
-		source, err := json.Marshal(priorContextSource{Messages: input.BeforeLastUser})
+		source, err := json.Marshal(priorContextSource{Messages: session.StripReasoning(input.BeforeLastUser)})
 		if err != nil {
 			return session.CompactionResult{}, fmt.Errorf("encode prior conversation for compaction: %w", err)
 		}
@@ -77,7 +77,7 @@ func (c *llmConversationCompactor) Compact(ctx context.Context, input session.Co
 		if input.Progress != nil {
 			input.Progress(session.CompactionStageRecentWork)
 		}
-		source, err := json.Marshal(postPromptSource{LastUser: input.LastUser, Messages: input.AfterLastUser})
+		source, err := json.Marshal(postPromptSource{LastUser: input.LastUser, Messages: session.StripReasoning(input.AfterLastUser)})
 		if err != nil {
 			return session.CompactionResult{}, fmt.Errorf("encode recent work for compaction: %w", err)
 		}

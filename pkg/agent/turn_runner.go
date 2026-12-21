@@ -27,7 +27,7 @@ type turnRunner struct {
 	pause              *pauseController
 	monitor            TurnMonitor
 	compactor          session.ConversationCompactor
-	tokenEstimator     func([]llms.MessageContent, []llms.Tool) int
+	tokenEstimator     func([]session.Message, []llms.Tool) int
 	maxToolGenerations int
 	stallPolicies      map[StallClass]StallPolicy
 
@@ -73,7 +73,7 @@ func (r *turnRunner) SetCompactor(compactor session.ConversationCompactor) { r.c
 
 func (r *turnRunner) SetTools(tools *tool.Registry) { r.tools = tools }
 
-func (r *turnRunner) SetTokenEstimator(estimator func([]llms.MessageContent, []llms.Tool) int) {
+func (r *turnRunner) SetTokenEstimator(estimator func([]session.Message, []llms.Tool) int) {
 	r.tokenEstimator = estimator
 }
 
@@ -107,7 +107,7 @@ func (r *turnRunner) EnqueueSystemNotice(notice string) {
 	r.noticesMu.Lock()
 	if !r.inToolBatch && r.gate != nil && !r.gate.IsBusy() && len(r.sess.Messages()) > 0 {
 		r.noticesMu.Unlock()
-		r.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, notice))
+		r.sess.Append(session.TextMessage(session.RoleSystem, notice))
 		return
 	}
 	r.pendingSystemNotices = append(r.pendingSystemNotices, notice)
@@ -128,7 +128,7 @@ func (r *turnRunner) finishToolBatchAndFlush() {
 	r.pendingSystemNotices = nil
 	r.noticesMu.Unlock()
 	for _, notice := range notices {
-		r.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, notice))
+		r.sess.Append(session.TextMessage(session.RoleSystem, notice))
 	}
 }
 
@@ -142,7 +142,7 @@ func (r *turnRunner) flushPendingSystemNotices() {
 	r.pendingSystemNotices = nil
 	r.noticesMu.Unlock()
 	for _, notice := range notices {
-		r.sess.Append(llms.TextParts(llms.ChatMessageTypeSystem, notice))
+		r.sess.Append(session.TextMessage(session.RoleSystem, notice))
 	}
 }
 
@@ -220,7 +220,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		r.events.SetContext(turnID, "")
 		history, lastUserIndex, version := r.sess.Snapshot()
 		toolsForContext := r.tools.InfoForContext(ctx)
-		if triggerTokens > 0 && version != lastCompactedVersion && hasCompactableWork(history, lastUserIndex) && r.tokenEstimator(history, toolsForContext) >= triggerTokens {
+		policyProviderKey, policyModelID, policyRetention := r.modelRegistry.ActiveReasoningRetention()
+		effectiveForCompaction := session.PrepareMessagesForModel(history, lastUserIndex, policyRetention, policyProviderKey, policyModelID)
+		if triggerTokens > 0 && version != lastCompactedVersion && hasCompactableWork(history, lastUserIndex) && r.tokenEstimator(effectiveForCompaction, toolsForContext) >= triggerTokens {
 			r.setPauseActivity("compacting context")
 			err := r.runCompaction(ctx, false)
 			r.setPauseActivity("")
@@ -240,18 +242,21 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		generationID := uuid.NewString()
 		r.events.SetContext(turnID, generationID)
 		r.events.Emit(&Event{Type: EventTypeOperation, GenerationState: GenerationStateStarted})
-		providerCfg, activeModel, unlockRoute := r.modelRegistry.SnapshotActiveRoute()
+		activeProviderKey, providerCfg, activeModel := r.modelRegistry.ActiveRouteIdentity()
 
 		if providerCfg == nil {
 			logger.Error("Active provider is not configured")
-			unlockRoute()
 			finishRequest()
 			r.events.Emit(&Event{Type: EventTypeText, Content: "[Error: active provider is not configured]", Phase: TurnPhaseFailed, GenerationState: GenerationStateFailed, End: true})
 			return failedTurn("active provider is not configured", "generation_failed", TurnPhaseFailed)
 		}
 
 		providerConfig := *providerCfg
-		unlockRoute()
+		activeRetention, retentionErr := providerConfig.ResolveReasoningRetention(activeModel)
+		if retentionErr != nil {
+			logger.Warn("Invalid reasoning retention policy; defaulting to full-history", "provider", activeProviderKey, "model", activeModel, "error", retentionErr)
+			activeRetention = provider.ReasoningRetentionFullHistory
+		}
 		r.setPauseActivity("resolving route")
 		providerType, _ := provider.Index.Get(providerConfig.Type)
 		apiKey, baseURL, headers, resolveErr := provider.ResolveInferenceRoute(providerType, &providerConfig)
@@ -280,9 +285,10 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			})
 		}()
 
-		history, _, _ = r.sess.Snapshot()
+		history, lastUserIndex, _ = r.sess.Snapshot()
+		outgoingHistory := session.PrepareMessagesForModel(history, lastUserIndex, activeRetention, activeProviderKey, activeModel)
 		toolsInfo := r.tools.InfoForContext(ctx)
-		contextTokens := r.tokenEstimator(history, toolsInfo)
+		contextTokens := r.tokenEstimator(outgoingHistory, toolsInfo)
 		roundToolResults := pendingToolResults
 		reqProgressCtx := provider.WithRequestProgress(ctx, func(stage provider.RequestStage, contentBytes int64) {
 			activity.touch()
@@ -343,7 +349,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			close(streamWatchDone)
 		}
 
-		completion, err := llm.GenerateContent(genCtx, history,
+		completion, err := llm.GenerateChat(genCtx, outgoingHistory,
 			llms.WithTools(toolsInfo),
 			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
 				text := string(chunk)
@@ -399,7 +405,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				detail = "context canceled"
 				if fullResponse != "" {
 					fullResponse += r.sess.UnfinishedToken()
-					r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, fullResponse))
+					r.sess.Append(session.TextMessage(session.RoleAssistant, fullResponse))
 				}
 			}
 			generationState := GenerationStateFailed
@@ -446,7 +452,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				return failedTurn(detail+"; correction limit reached", "generation_failed", TurnPhaseFailed)
 			}
 			r.events.Emit(&Event{Type: EventTypeError, Content: fmt.Sprintf("[%s; requesting correction %d/2]", detail, recoveryAttempts), Detail: detail, GenerationState: GenerationStateFailed})
-			r.sess.Append(llms.TextParts(llms.ChatMessageTypeHuman, "Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
+			r.sess.Append(session.TextMessage(session.RoleUser, "Your previous response could not be used: "+err.Error()+". Return a complete structured tool call using the supplied tools, with a function name and JSON object arguments. Do not output arguments alone as text. No tools from that response were executed."))
 			finishRequest()
 			continue
 		}
@@ -472,7 +478,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			// tool calls while paused or if canceled while paused.
 			if err := r.waitIfPaused(reqCtx); err != nil {
 				if choice.Content != "" {
-					r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, choice.Content))
+					r.sess.Append(session.TextMessage(session.RoleAssistant, choice.Content))
 				}
 				finishRequest()
 				r.events.Emit(&Event{Type: EventTypeText, Content: "[Turn canceled]", Phase: TurnPhaseCanceled, Detail: "context canceled", End: true})
@@ -480,12 +486,27 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			}
 			r.beginToolBatch()
 		}
-		assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
+		assistant := session.Message{Role: session.RoleAssistant}
+		if choice.ReasoningContent != "" && activeRetention != provider.ReasoningRetentionDiscarded {
+			assistant.Parts = append(assistant.Parts, session.ReasoningPart{
+				Text:     choice.ReasoningContent,
+				Provider: activeProviderKey,
+				Model:    activeModel,
+			})
+		}
 		if choice.Content != "" {
-			assistant.Parts = append(assistant.Parts, llms.TextContent{Text: choice.Content})
+			assistant.Parts = append(assistant.Parts, session.TextPart{Text: choice.Content})
 		}
 		for _, call := range choice.ToolCalls {
-			assistant.Parts = append(assistant.Parts, call)
+			tc := session.ToolCallPart{
+				ID:   call.ID,
+				Type: call.Type,
+			}
+			if call.FunctionCall != nil {
+				tc.Name = call.FunctionCall.Name
+				tc.Arguments = call.FunctionCall.Arguments
+			}
+			assistant.Parts = append(assistant.Parts, tc)
 		}
 		if len(assistant.Parts) > 0 {
 			r.sess.Append(assistant)
@@ -569,9 +590,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 					allBackgroundedCalls = false
 				}
 			}
-			r.sess.Append(llms.MessageContent{
-				Role:  llms.ChatMessageTypeTool,
-				Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
+			r.sess.Append(session.Message{
+				Role:  session.RoleTool,
+				Parts: []session.Part{session.ToolResultPart{ToolCallID: call.ID, Name: toolName, Content: toolResult}},
 			})
 		}
 		r.setPauseActivity("")
@@ -602,7 +623,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			case backgroundedBash > 0 && backgroundedSubagents == 0:
 				waitNotice = "[Background bash command running; waiting for completion notification.]"
 			}
-			r.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, waitNotice))
+			r.sess.Append(session.TextMessage(session.RoleAssistant, waitNotice))
 			r.events.Emit(&Event{Type: EventTypeOperation, Phase: TurnPhaseCompleted, End: true})
 			return outcome
 		}
@@ -703,7 +724,7 @@ func (r *turnRunner) runCompaction(ctx context.Context, endTurn bool) error {
 	// decided before any compactor is selected. Session.Compact re-snapshots
 	// the history and guards its rewrite with its own version check.
 	history, lastUserIndex, _ := r.sess.Snapshot()
-	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != llms.ChatMessageTypeHuman {
+	if lastUserIndex <= 0 || lastUserIndex >= len(history) || history[lastUserIndex].Role != session.RoleUser {
 		r.emitCompactionEnd(TurnPhaseCompacted, "[Nothing to compact]", "no tracked user prompt", endTurn)
 		return nil
 	}

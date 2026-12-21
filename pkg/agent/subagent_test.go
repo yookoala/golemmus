@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
@@ -429,7 +430,7 @@ func runSubagentModeTest(t *testing.T, background, detach bool) {
 			t.Fatalf("parent performed extra generation before child completion: %d", parentGenerations.Load())
 		}
 		lastMsg, err := root.Peek()
-		if err != nil || lastMsg.Role != llms.ChatMessageTypeAI {
+		if err != nil || lastMsg.Role != session.RoleAssistant {
 			t.Fatalf("expected parent history to end on synthetic AI message after hard yield, got %+v (err=%v)", lastMsg, err)
 		}
 	} else {
@@ -621,8 +622,8 @@ func TestSubagentInspectionAndTerminationToolsAreRegistered(t *testing.T) {
 func TestInspectSubagentReportsLiveConversationThinkingAndLastTokenTime(t *testing.T) {
 	parent := NewAgent()
 	child := NewAgent(WithActorType(ActorTypeSubAgent))
-	child.sess.Append(llms.TextParts(llms.ChatMessageTypeHuman, "latest request"))
-	child.sess.Append(llms.TextParts(llms.ChatMessageTypeAI, "partial answer"))
+	child.sess.Append(session.TextMessage(session.RoleUser, "latest request"))
+	child.sess.Append(session.TextMessage(session.RoleAssistant, "partial answer"))
 	record := &subagentRecord{
 		id: "inspect-child", name: "worker", model: ModelState{ProviderKey: "test", ModelID: "small"},
 		status: SubagentStatusRunning, agent: child, manager: parent.subagents, lastActivityAt: time.Now().Add(-time.Minute),

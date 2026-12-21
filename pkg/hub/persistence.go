@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/agent"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
@@ -632,7 +631,7 @@ func sessionHasPrompt(historyData, transcriptData []byte) bool {
 				return true
 			}
 			for _, msg := range msgs {
-				if msg.Role == llms.ChatMessageTypeHuman {
+				if msg.Role == session.RoleUser {
 					return true
 				}
 			}

@@ -331,7 +331,7 @@ type AgentConfig struct {
 	SubagentWatchdogOptions *SubagentWatchdogOptions
 	TurnMonitor             TurnMonitor
 	EventPublisher          EventPublisher
-	TokenEstimator          func([]llms.MessageContent, []llms.Tool) int
+	TokenEstimator          func([]session.Message, []llms.Tool) int
 }
 
 // SubagentWatchdogOptions controls subagent nesting and inactivity handling.
@@ -554,7 +554,7 @@ func WithConversationCompactor(compactor session.ConversationCompactor) AgentOpt
 	})
 }
 
-func WithTokenEstimator(estimator func([]llms.MessageContent, []llms.Tool) int) AgentOption {
+func WithTokenEstimator(estimator func([]session.Message, []llms.Tool) int) AgentOption {
 	return newAgentOption("set custom token estimator", func(a *Agent) error {
 		if estimator == nil {
 			return fmt.Errorf("token estimator cannot be nil")
