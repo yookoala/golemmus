@@ -396,6 +396,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionsDirectories(request)
 	case wire.MethodHubDirs:
 		result, response.Error = h.handleHubDirs(request)
+	case wire.MethodHubRecentDirs:
+		result, response.Error = h.handleHubRecentDirs(request)
+	case wire.MethodHubMkdir:
+		result, response.Error = h.handleHubMkdir(request)
 	case wire.MethodSessionsCreate:
 		result, response.Error = h.handleSessionsCreate(c, request)
 	case wire.MethodSessionsAttach:

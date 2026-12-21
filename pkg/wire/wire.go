@@ -85,6 +85,8 @@ const (
 	MethodQueueSetPaused          = "queue_set_paused"
 	MethodQueueSend               = "queue_send"
 	MethodHubDirs                 = "hub_dirs"
+	MethodHubRecentDirs           = "hub_recent_dirs"
+	MethodHubMkdir                = "hub_mkdir"
 )
 
 // Notification method names (hub → client, no request id).
@@ -508,6 +510,34 @@ type HubDirsResult struct {
 	Parent  string        `json:"parent,omitempty"`
 	Home    string        `json:"home,omitempty"`
 	Entries []HubDirEntry `json:"entries"`
+}
+
+// HubRecentDir describes a working directory suggested from existing/previous
+// hub sessions.
+type HubRecentDir struct {
+	Path         string    `json:"path"`
+	SessionCount int       `json:"session_count"`
+	ActiveCount  int       `json:"active_count,omitempty"`
+	RunningCount int       `json:"running_count,omitempty"`
+	LastUsedAt   time.Time `json:"last_used_at"`
+	LatestTitle  string    `json:"latest_title,omitempty"`
+}
+
+// HubRecentDirsResult is returned by hub_recent_dirs.
+type HubRecentDirsResult struct {
+	Home        string         `json:"home,omitempty"`
+	Directories []HubRecentDir `json:"directories"`
+}
+
+// HubMkdirParams asks the hub to create a single child directory inside Parent.
+type HubMkdirParams struct {
+	Parent string `json:"parent,omitempty"`
+	Name   string `json:"name"`
+}
+
+// HubMkdirResult returns the canonical path of the newly created directory.
+type HubMkdirResult struct {
+	Path string `json:"path"`
 }
 
 // SessionsListParams scopes sessions_list: a Directory limits the listing to
