@@ -26,6 +26,7 @@ type scriptedExecutorHub struct {
 	fake       *fakeHub
 	client     *RemoteAgentClient
 	mu         sync.Mutex
+	allowLocal bool
 	calls      []string
 	profiles   []wire.ExecutorProfileInfo
 	hints      []wire.ExecutorHostHint
@@ -39,11 +40,12 @@ func newScriptedExecutorHub(t *testing.T) *scriptedExecutorHub {
 	t.Helper()
 	fake, client := newFakeHub(t)
 	h := &scriptedExecutorHub{
-		t:        t,
-		fake:     fake,
-		client:   client,
-		children: map[string][]string{"~/": {"~/workspace"}},
-		known:    map[string]bool{"~/": true, "~/workspace": true},
+		t:          t,
+		fake:       fake,
+		client:     client,
+		allowLocal: true,
+		children:   map[string][]string{"~/": {"~/workspace"}},
+		known:      map[string]bool{"~/": true, "~/workspace": true},
 	}
 	done := make(chan struct{})
 	t.Cleanup(func() {
@@ -97,8 +99,9 @@ func (h *scriptedExecutorHub) respond(request wire.Request) {
 	case wire.MethodExecutorsList:
 		h.mu.Lock()
 		result = wire.ExecutorsListResult{
-			Profiles: append([]wire.ExecutorProfileInfo(nil), h.profiles...),
-			Hints:    append([]wire.ExecutorHostHint(nil), h.hints...),
+			AllowLocal: h.allowLocal,
+			Profiles:   append([]wire.ExecutorProfileInfo(nil), h.profiles...),
+			Hints:      append([]wire.ExecutorHostHint(nil), h.hints...),
 		}
 		h.mu.Unlock()
 	case wire.MethodExecutorsHints:
@@ -583,6 +586,28 @@ func TestLightSandboxWizardAndStatusFlowOverHubClient(t *testing.T) {
 	}
 	if !sawReady || !sawSwitchWithRO {
 		t.Fatalf("missing expected transcript notices: sawReady=%v sawSwitchWithRO=%v items=%+v", sawReady, sawSwitchWithRO, snap.Items)
+	}
+}
+
+func TestOpenExecutorsPopupRespectsAllowLocal(t *testing.T) {
+	hub := newScriptedExecutorHub(t)
+	hub.mu.Lock()
+	hub.allowLocal = false
+	hub.mu.Unlock()
+
+	model := NewBasicStateModel("")
+	model.Agent = hub.client
+	model, _ = model.openExecutorsPopup()
+	if !model.ExecutorsPopupVisible {
+		t.Fatal("expected ExecutorsPopupVisible=true")
+	}
+	if model.ExecutorsPopup.AllowLocal {
+		t.Fatal("expected ExecutorsPopup.AllowLocal=false")
+	}
+	for _, opt := range model.ExecutorsPopup.Options() {
+		if opt.IsLocal || opt.ID == "local" {
+			t.Fatalf("unexpected local option when hub allow_local=false: %+v", opt)
+		}
 	}
 }
 

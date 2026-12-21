@@ -84,19 +84,24 @@ export function ExecutorsModal({
               <div>
                 <h4 class="section-subtitle">Connected Executors</h4>
                 <div class="parity-list">
-                  <div class="parity-row">
-                    <div class="parity-row-top">
-                      <strong>Local Hub Host</strong>
-                      <button
-                        type="button"
-                        class="btn-ghost btn-xs"
-                        disabled={!isController || busy}
-                        onClick={() => void handleSwitch("local")}
-                      >
-                        Use Local
-                      </button>
+                  {data?.allow_local && (
+                    <div class="parity-row">
+                      <div class="parity-row-top">
+                        <strong>Local Hub Host</strong>
+                        <button
+                          type="button"
+                          class="btn-ghost btn-xs"
+                          disabled={!isController || busy}
+                          onClick={() => void handleSwitch("local")}
+                        >
+                          Use Local
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
+                  {!data?.allow_local && executors.length === 0 && (
+                    <div class="muted">No remote executors connected.</div>
+                  )}
                   {executors.map((ex) => (
                     <div key={ex.id} class="parity-row">
                       <div class="parity-row-top">

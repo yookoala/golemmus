@@ -82,6 +82,7 @@ const (
 )
 
 type ExecutorsPopupModel struct {
+	AllowLocal           bool
 	Profiles             []db.RemoteExecutorProfile
 	LightSandboxProfiles []db.LightSandboxProfile
 	SSHHosts             []ssh.HostEntry
@@ -139,6 +140,7 @@ type ExecutorsPopupModel struct {
 
 func NewExecutorsPopupModel(profiles []db.RemoteExecutorProfile, activeID string, sshHosts []ssh.HostEntry) ExecutorsPopupModel {
 	model := ExecutorsPopupModel{
+		AllowLocal:        true,
 		Profiles:          append([]db.RemoteExecutorProfile(nil), profiles...),
 		SSHHosts:          append([]ssh.HostEntry(nil), sshHosts...),
 		ActiveID:          activeID,
@@ -182,7 +184,10 @@ func newExecutorsInput(placeholder string, focused bool) textinput.Model {
 }
 
 func (m ExecutorsPopupModel) Options() []ExecutorOptionItem {
-	options := []ExecutorOptionItem{{ID: "local", Label: "local", Description: "Run tools on this machine", IsLocal: true, Selected: m.ActiveID == "local"}}
+	var options []ExecutorOptionItem
+	if m.AllowLocal {
+		options = append(options, ExecutorOptionItem{ID: "local", Label: "local", Description: "Run tools on this machine", IsLocal: true, Selected: m.ActiveID == "local"})
+	}
 	for _, sp := range m.LightSandboxProfiles {
 		options = append(options, ExecutorOptionItem{
 			ID:             sp.ID,
@@ -200,6 +205,20 @@ func (m ExecutorsPopupModel) Options() []ExecutorOptionItem {
 		ExecutorOptionItem{ID: "setup", Label: "+ Setup remote executor", IsSetupAction: true},
 	)
 	return options
+}
+
+// SetAllowLocal controls whether the local hub host executor option is shown.
+func (m *ExecutorsPopupModel) SetAllowLocal(allow bool) {
+	m.AllowLocal = allow
+	options := m.Options()
+	m.selected = 0
+	for i, option := range options {
+		if option.ID == m.ActiveID {
+			m.selected = i
+			break
+		}
+	}
+	m.keepSelectionVisible()
 }
 
 // SetProfiles replaces the saved profile history while preserving a valid selection.

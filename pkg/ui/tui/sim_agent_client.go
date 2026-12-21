@@ -778,6 +778,7 @@ func (c *SimAgentClient) ExecutorsList() (wire.ExecutorsListResult, error) {
 		sessSandbox = &cp
 	}
 	return wire.ExecutorsListResult{
+		AllowLocal:      true,
 		Profiles:        append([]wire.ExecutorProfileInfo(nil), c.simProfiles...),
 		SandboxProfiles: append([]wire.SandboxProfileInfo(nil), c.simSandboxProfiles...),
 		SessionSandbox:  sessSandbox,

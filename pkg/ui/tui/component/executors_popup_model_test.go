@@ -41,6 +41,27 @@ func TestExecutorsPopupSelectModeListsLocalHistoryAndSetup(t *testing.T) {
 	}
 }
 
+func TestExecutorsPopupHidesLocalWhenDisallowed(t *testing.T) {
+	model := NewExecutorsPopupModel(nil, "default-devcontainer", nil)
+	model.SetAllowLocal(false)
+	model.SetSandboxProfiles([]db.LightSandboxProfile{
+		{ID: "default-devcontainer", Name: "Default Devcontainer", SourceType: db.SandboxSourceImage, ImageRef: "ghcr.io/golemmus/devcontainer:latest"},
+	}, "")
+
+	for _, opt := range model.Options() {
+		if opt.IsLocal || opt.ID == "local" {
+			t.Fatalf("unexpected local option when AllowLocal=false: %+v", opt)
+		}
+	}
+	view := strings.Join(strings.Fields(model.View()), " ")
+	if strings.Contains(view, "Run tools on this machine") {
+		t.Fatalf("expected local option hidden from view, got: %q", view)
+	}
+	if !strings.Contains(view, "Default Devcontainer") {
+		t.Fatalf("expected built-in default sandbox profile in view, got: %q", view)
+	}
+}
+
 func TestExecutorsPopupSelectionScrollsThroughLongHistory(t *testing.T) {
 	profiles := make([]db.RemoteExecutorProfile, 8)
 	for i := range profiles {

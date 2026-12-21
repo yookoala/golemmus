@@ -231,6 +231,37 @@ describe("Phase 4 Parity Modals & Viewer Role Gating", () => {
     );
     expect(switchBtn?.disabled).toBe(true);
     expect(startBtn?.disabled).toBe(true);
+    // allow_local defaults to false/omitted -> Local Hub Host row is hidden
+    expect(root.textContent).not.toContain("Local Hub Host");
+  });
+
+  it("ExecutorsModal shows Local Hub Host only when allow_local is true", () => {
+    const root = document.createElement("div");
+    render(
+      <ExecutorsModal
+        data={{
+          allow_local: true,
+          executors: [],
+          profiles: [],
+          sandbox_profiles: [{ id: "default-devcontainer", name: "Default Devcontainer", label: "Default Devcontainer", source_type: "image" }],
+        }}
+        loading={false}
+        isController={true}
+        defaultWorkDir="/work"
+        onRefresh={() => {}}
+        onSwitchExecutor={async () => {}}
+        onStartSandbox={async () => {}}
+        onCancelSandbox={async () => {}}
+        onClose={() => {}}
+      />,
+      root
+    );
+    expect(root.textContent).toContain("Local Hub Host");
+    const useLocalBtn = Array.from(root.querySelectorAll("button")).find(
+      (b) => b.textContent === "Use Local"
+    );
+    expect(useLocalBtn).toBeTruthy();
+    expect(useLocalBtn?.disabled).toBe(false);
   });
 
   it("SessionIOModal triggers sessions_export for active session", () => {

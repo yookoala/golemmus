@@ -113,6 +113,7 @@ func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 		m.effectiveExecutorID(),
 		executorHostHintsFromDTO(list.Hints),
 	)
+	m.ExecutorsPopup.SetAllowLocal(list.AllowLocal)
 	m.ExecutorsPopup.SetSandboxProfiles(sandboxProfilesFromDTO(list.SandboxProfiles), "")
 	m.sessionSandbox = list.SessionSandbox
 	m.ExecutorsPopupVisible = true

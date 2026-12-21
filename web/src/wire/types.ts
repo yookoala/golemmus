@@ -505,6 +505,7 @@ export interface SandboxSessionStateInfo {
 }
 
 export interface ExecutorsListResult {
+  allow_local?: boolean;
   executors: ExecutorSummary[];
   profiles: ExecutorProfileInfo[];
   sandbox_profiles?: SandboxProfileInfo[];
