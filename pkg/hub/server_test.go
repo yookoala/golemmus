@@ -406,3 +406,37 @@ func TestDaemonExitWhenIdle(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveDefaultLocalExecutor(t *testing.T) {
+	t.Run("defaults_to_false", func(t *testing.T) {
+		t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", "")
+		if resolveDefaultLocalExecutor(DaemonOptions{}) {
+			t.Fatal("resolveDefaultLocalExecutor(DaemonOptions{}) = true, want false")
+		}
+	})
+
+	t.Run("true_when_option_set", func(t *testing.T) {
+		t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", "")
+		if !resolveDefaultLocalExecutor(DaemonOptions{DefaultLocalExecutor: true}) {
+			t.Fatal("resolveDefaultLocalExecutor(DefaultLocalExecutor: true) = false, want true")
+		}
+	})
+
+	for _, val := range []string{"1", "true", "TRUE", "yes", "on", " 1 "} {
+		t.Run("true_when_env_"+val, func(t *testing.T) {
+			t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", val)
+			if !resolveDefaultLocalExecutor(DaemonOptions{}) {
+				t.Fatalf("resolveDefaultLocalExecutor with env=%q = false, want true", val)
+			}
+		})
+	}
+
+	for _, val := range []string{"0", "false", "no", "off", "random"} {
+		t.Run("false_when_env_"+val, func(t *testing.T) {
+			t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", val)
+			if resolveDefaultLocalExecutor(DaemonOptions{}) {
+				t.Fatalf("resolveDefaultLocalExecutor with env=%q = true, want false", val)
+			}
+		})
+	}
+}

@@ -1492,6 +1492,7 @@ func buildGolemmusBinary(t *testing.T) string {
 
 func writeTestHubConfig(t *testing.T, home, providerURL, hubToken string) {
 	t.Helper()
+	t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", "1")
 	configDir := filepath.Join(home, ".config", "golemmus")
 	if err := os.MkdirAll(configDir, 0755); err != nil {
 		t.Fatalf("config dir: %v", err)
@@ -2200,10 +2201,11 @@ func TestSharedHubClientCloseKeepsDaemonAlive(t *testing.T) {
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- hub.ServeDaemon(ctx, hub.DaemonOptions{
-			SocketPath:  socketPath,
-			Token:       "shared-close-token",
-			WorkDir:     directory,
-			IdleTimeout: 0,
+			SocketPath:           socketPath,
+			Token:                "shared-close-token",
+			WorkDir:              directory,
+			IdleTimeout:          0,
+			DefaultLocalExecutor: true,
 		})
 	}()
 

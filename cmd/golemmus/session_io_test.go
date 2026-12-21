@@ -212,6 +212,7 @@ func TestCLISessionExportImportOfflineAndFlags(t *testing.T) {
 func TestCLISessionExportImportHubAndPrivateHub(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", "1")
 	hubBin := buildHubBinary(t)
 	useHubBinary(t, hubBin)
 

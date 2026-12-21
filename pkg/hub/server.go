@@ -391,7 +391,11 @@ type DaemonOptions struct {
 	// executors (nil: the real ssh command runner). Smoke tests inject a
 	// fake runner so the executor flow needs no sshd.
 	ExecutorRunner ssh.Runner
-	Logger         *slog.Logger
+	// DefaultLocalExecutor skips the default Light Sandbox executor and starts
+	// new sessions on the local executor instead. Production default is false;
+	// can also be enabled via GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR=1/true.
+	DefaultLocalExecutor bool
+	Logger               *slog.Logger
 	// OnServe, when non-nil, runs concurrently alongside ServeListener once
 	// the daemon is ready (used by `golemmus-hub serve` to run the HTTP/WS
 	// server on the same Daemon). If either side exits, the other is cancelled.
@@ -467,13 +471,14 @@ func ServeDaemon(ctx context.Context, opts DaemonOptions) error {
 	}
 
 	sup := newSupervisor(supervisorConfig{
-		Context:        ctx,
-		AppConfig:      cfg,
-		DB:             database,
-		Logger:         logger,
-		WorkDir:        workDir,
-		DetachGrace:    opts.DetachGrace,
-		ExecutorRunner: opts.ExecutorRunner,
+		Context:              ctx,
+		AppConfig:            cfg,
+		DB:                   database,
+		Logger:               logger,
+		WorkDir:              workDir,
+		DetachGrace:          opts.DetachGrace,
+		ExecutorRunner:       opts.ExecutorRunner,
+		DefaultLocalExecutor: resolveDefaultLocalExecutor(opts),
 	})
 	h, err := sup.newHub()
 	if err != nil {
@@ -565,4 +570,17 @@ func transportLabel(opts DaemonOptions, ln net.Listener) string {
 		return opts.SocketPath
 	}
 	return DefaultSocketPath()
+}
+
+func resolveDefaultLocalExecutor(opts DaemonOptions) bool {
+	return opts.DefaultLocalExecutor || envTruthy("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR")
+}
+
+func envTruthy(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }

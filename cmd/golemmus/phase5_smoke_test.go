@@ -310,13 +310,14 @@ func startPhase5Daemon(t *testing.T, socketPath, workDir string, runner *phase5F
 	stopped := make(chan struct{})
 	go func() {
 		serveErr := hub.ServeDaemon(ctx, hub.DaemonOptions{
-			SocketPath:     socketPath,
-			Token:          phase5SmokeToken,
-			WorkDir:        workDir,
-			IdleTimeout:    0,
-			DetachGrace:    2 * time.Second,
-			ExecutorRunner: runner,
-			Logger:         slog.New(slog.NewTextHandler(logFile, nil)),
+			SocketPath:           socketPath,
+			Token:                phase5SmokeToken,
+			WorkDir:              workDir,
+			IdleTimeout:          0,
+			DetachGrace:          2 * time.Second,
+			ExecutorRunner:       runner,
+			DefaultLocalExecutor: true,
+			Logger:               slog.New(slog.NewTextHandler(logFile, nil)),
 		})
 		if serveErr != nil && !errors.Is(serveErr, context.Canceled) {
 			t.Errorf("phase 5 hub daemon serve error: %v", serveErr)

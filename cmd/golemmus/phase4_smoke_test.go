@@ -64,6 +64,7 @@ func slowMockStreamServer(t *testing.T, reply string, delay time.Duration) *http
 // dial-and-auth handshake.
 func startSmokeDaemon(t *testing.T, hubBinary, workDir string) *hubTransport {
 	t.Helper()
+	t.Setenv("GOLEMMUS_HUB_DEFAULT_LOCAL_EXECUTOR", "1")
 	socketPath := filepath.Join(t.TempDir(), "phase4-hub.sock")
 	logPath := filepath.Join(t.TempDir(), "phase4-hub.log")
 	logFile, err := os.Create(logPath)
