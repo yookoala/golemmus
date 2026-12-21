@@ -3464,18 +3464,19 @@ func TestActiveStatusBarUsesStatusPulseBarAndRightAlignedClock(t *testing.T) {
 // a closed foreign-directory row attachable through the restore handshake,
 // with a baseline window and one older transcript page behind it.
 type browserFlowTestClient struct {
-	attachCalls  []string
-	createCalls  []string
-	createErr    error
-	tailCalls    []string
-	watchedFor   string
-	commits      []string
-	detachCalls  []string
-	deleteCalls  []string
-	deleteErr    error
-	deletedIDs   map[string]bool
-	viewRoleSeen bool
-	sessionDir   string
+	attachCalls        []string
+	attachActiveTurnID string
+	createCalls        []string
+	createErr          error
+	tailCalls          []string
+	watchedFor         string
+	commits            []string
+	detachCalls        []string
+	deleteCalls        []string
+	deleteErr          error
+	deletedIDs         map[string]bool
+	viewRoleSeen       bool
+	sessionDir         string
 }
 
 func (c *browserFlowTestClient) Send(*agent.Request) error { return nil }
@@ -3575,6 +3576,7 @@ func (c *browserFlowTestClient) AttachSession(sessionID string) (wire.SessionsAt
 	return wire.SessionsAttachResult{
 		SessionID: sessionID, Role: "controller", AttachSeq: 9,
 		AttachID: "flow-attach", Session: &summary,
+		ActiveTurnID: c.attachActiveTurnID,
 	}, nil
 }
 
@@ -4015,7 +4017,9 @@ func TestSessionBrowserCreateAndSwitchWhileReceiving(t *testing.T) {
 		t.Fatalf("hasRunningSession() = true after background session went idle: RunningSessions=%+v", m.RunningSessions)
 	}
 
-	// 2. Attach to another session while receiving, including joining a "running" row.
+	// 2. Attach to another session while receiving, including joining a "running" row
+	// with a live active LLM turn.
+	client.attachActiveTurnID = "turn-live-running"
 	m.Receiving = true
 	m.SessionID = "new-session"
 	runningTarget := component.SessionBrowserRow{
@@ -4030,11 +4034,153 @@ func TestSessionBrowserCreateAndSwitchWhileReceiving(t *testing.T) {
 		t.Fatal("attachBrowserRow while receiving returned nil cmd")
 	}
 	m, _ = runBrowserModelCmd(t, m, cmd)
-	if !m.Receiving || m.SessionState != wire.SessionStateRunning {
-		t.Fatalf("attaching to running row gave Receiving=%v SessionState=%q, want true / %q", m.Receiving, m.SessionState, wire.SessionStateRunning)
+	if !m.Receiving || m.ActiveTurnID != "turn-live-running" || m.SessionState != wire.SessionStateRunning {
+		t.Fatalf("attaching to running row gave Receiving=%v ActiveTurnID=%q SessionState=%q, want true / %q / %q",
+			m.Receiving, m.ActiveTurnID, m.SessionState, "turn-live-running", wire.SessionStateRunning)
 	}
 	if !m.RunningSessions["new-session"] {
 		t.Fatalf("RunningSessions = %+v, want detached 'new-session' tracked", m.RunningSessions)
+	}
+}
+
+func TestApplyAttachedSessionSandboxInitDoesNotStickWaitingForModel(t *testing.T) {
+	m := NewBasicStateModel("")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	// Reproduce exact bug: session reports public state "running" solely because
+	// default Light Sandbox startup is in flight (SandboxInitiating=true, ActiveTurnID="").
+	_, err := m.applyAttachedSession(
+		wire.SessionsAttachResult{
+			SessionID:         "sess-sandbox",
+			Role:              "controller",
+			AttachSeq:         2,
+			ActiveTurnID:      "",
+			SandboxInitiating: true,
+			SandboxInitID:     "init-1",
+		},
+		wire.Window{},
+		false,
+		component.SessionBrowserRow{
+			ID:    "sess-sandbox",
+			State: wire.SessionStateRunning,
+			Live:  true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("applyAttachedSession: %v", err)
+	}
+	if m.Receiving {
+		t.Fatal("expected Receiving == false when ActiveTurnID is empty even if SessionState == running")
+	}
+	if !m.GlobalState.isSandboxInitiating() {
+		t.Fatal("expected isSandboxInitiating() == true from attach snapshot")
+	}
+	if m.SessionState != wire.SessionStateRunning {
+		t.Fatalf("SessionState = %q, want %q", m.SessionState, wire.SessionStateRunning)
+	}
+	if m.StatusText != "Starting sandbox" {
+		t.Fatalf("StatusText = %q, want %q", m.StatusText, "Starting sandbox")
+	}
+
+	// Sandbox finishes starting and session_state transitions to "attached".
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind: agent.EventKindSandboxStatus,
+			SandboxStatus: &agent.SandboxStatusEvent{
+				ID:    "init-1",
+				Label: "Default Devcontainer (Light Sandbox)",
+				State: agent.SandboxStateSucceeded,
+				Text:  "Sandbox ready",
+			},
+		},
+	})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(hubSessionStateMsg{
+		SessionID: "sess-sandbox",
+		State:     wire.SessionStateAttached,
+	})
+	m = updated.(BasicStateModel)
+
+	if m.GlobalState.isSandboxInitiating() {
+		t.Fatal("expected isSandboxInitiating() == false after SandboxStateSucceeded")
+	}
+	if m.Receiving {
+		t.Fatal("expected Receiving == false after SandboxStateSucceeded (must not stick on Waiting for model)")
+	}
+	if m.SessionState != wire.SessionStateAttached {
+		t.Fatalf("SessionState = %q, want %q", m.SessionState, wire.SessionStateAttached)
+	}
+	if m.StatusText != "Ready" {
+		t.Fatalf("StatusText = %q, want %q", m.StatusText, "Ready")
+	}
+}
+
+func TestApplyAttachedSessionWithActiveTurnSetsReceiving(t *testing.T) {
+	m := NewBasicStateModel("")
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	_, err := m.applyAttachedSession(
+		wire.SessionsAttachResult{
+			SessionID:    "sess-live-turn",
+			Role:         "controller",
+			AttachSeq:    5,
+			ActiveTurnID: "turn-live-42",
+		},
+		wire.Window{},
+		false,
+		component.SessionBrowserRow{
+			ID:    "sess-live-turn",
+			State: wire.SessionStateRunning,
+			Live:  true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("applyAttachedSession: %v", err)
+	}
+	if !m.Receiving || m.ActiveTurnID != "turn-live-42" {
+		t.Fatalf("Receiving=%v ActiveTurnID=%q, want true / %q", m.Receiving, m.ActiveTurnID, "turn-live-42")
+	}
+	if m.StatusText != "Waiting for model" {
+		t.Fatalf("StatusText = %q, want %q", m.StatusText, "Waiting for model")
+	}
+
+	// Terminal TurnEnd clears Receiving and transitions status to Ready.
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:   agent.EventKindTurn,
+			TurnID: "turn-live-42",
+			End:    true,
+			Phase:  agent.TurnPhaseCompleted,
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.Receiving || m.ActiveTurnID != "" {
+		t.Fatalf("after TurnEnd: Receiving=%v ActiveTurnID=%q, want false / empty", m.Receiving, m.ActiveTurnID)
+	}
+	if m.StatusText != "Ready" {
+		t.Fatalf("StatusText = %q, want %q", m.StatusText, "Ready")
+	}
+}
+
+func TestHubSessionStateTransitionClearsOrphanReceiving(t *testing.T) {
+	m := NewBasicStateModel("")
+	m.SessionID = "sess-orphan"
+	m.SessionState = wire.SessionStateRunning
+	m.Receiving = true
+	m.ActiveTurnID = ""
+
+	updated, _ := m.Update(hubSessionStateMsg{
+		SessionID: "sess-orphan",
+		State:     wire.SessionStateAttached,
+	})
+	m = updated.(BasicStateModel)
+	if m.Receiving {
+		t.Fatal("expected hubSessionStateMsg(attached) to clear orphan Receiving when ActiveTurnID is empty")
+	}
+	if m.SessionState != wire.SessionStateAttached {
+		t.Fatalf("SessionState = %q, want %q", m.SessionState, wire.SessionStateAttached)
 	}
 }
 

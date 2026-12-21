@@ -196,14 +196,20 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		if state.SessionID != "" {
 			g.setRunningSession(state.SessionID, state.State == wire.SessionStateRunning)
 		}
+		isCurrent := false
 		if state.Role != "" {
 			g.SessionRole = state.Role
 			if state.SessionID != "" {
 				g.SessionID = state.SessionID
 			}
 			g.SessionState = state.State
+			isCurrent = true
 		} else if state.SessionID == "" || g.currentSessionID() == "" || state.SessionID == g.currentSessionID() {
 			g.SessionState = state.State
+			isCurrent = true
+		}
+		if isCurrent && state.State != "" && state.State != wire.SessionStateRunning && g.Receiving && g.ActiveTurnID == "" {
+			g.Receiving = false
 		}
 	case hubQueueUpdateMsg:
 		// The hub broadcasts the full ordered queue plus the pause flag on

@@ -426,7 +426,13 @@ func (m *BasicStateModel) applyAttachedSession(
 	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())
 	m.OutputBox.SetSubagentInfos(nil)
 	var postCmds []tea.Cmd
-	isRunning := fallbackRow.State == wire.SessionStateRunning
+	runtime := m.ensureRuntime()
+	runtime.sandboxInitiating = attach.SandboxInitiating
+	runtime.sandboxInitID = attach.SandboxInitID
+	m.ActiveTurnID = attach.ActiveTurnID
+	m.Receiving = attach.ActiveTurnID != ""
+
+	isRunning := attach.ActiveTurnID != "" || attach.SandboxInitiating || fallbackRow.State == wire.SessionStateRunning
 	if !isRunning && attach.SessionID != "" {
 		if stateProvider, ok := m.Agent.(interface {
 			SessionState(sessionID string) (wire.SessionStateParams, bool)
@@ -438,7 +444,10 @@ func (m *BasicStateModel) applyAttachedSession(
 	}
 	if isRunning {
 		m.SessionState = wire.SessionStateRunning
-		m.Receiving = true
+	} else {
+		m.SessionState = wire.SessionStateAttached
+	}
+	if m.Receiving || m.isSandboxInitiating() {
 		m.LastActivity = time.Now()
 		if spinCmd := m.ensureSpinnerTick(); spinCmd != nil {
 			postCmds = append(postCmds, spinCmd)
@@ -446,8 +455,6 @@ func (m *BasicStateModel) applyAttachedSession(
 		if actCmd := m.ensureActivityTick(); actCmd != nil {
 			postCmds = append(postCmds, actCmd)
 		}
-	} else {
-		m.SessionState = wire.SessionStateAttached
 	}
 	m.tailPaging = &tailPagingState{
 		sessionID: attach.SessionID,
