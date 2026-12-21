@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -23,6 +24,11 @@ type dirBrowserFlowTestClient struct {
 	hubDirsCalls    []wire.HubDirsParams
 	hubDirsByPath   map[string]wire.HubDirsResult
 	hubDirsErrs     map[string]error
+	hubRecentCalls  int
+	hubRecentResult wire.HubRecentDirsResult
+	hubRecentErr    error
+	hubMkdirCalls   []wire.HubMkdirParams
+	hubMkdirFunc    func(params wire.HubMkdirParams) (wire.HubMkdirResult, error)
 	createCalls     []string
 	createResult    func(dir string) (wire.SessionsAttachResult, error)
 	watchCalls      []wire.SessionsAttachResult
@@ -81,6 +87,22 @@ func (c *dirBrowserFlowTestClient) HubDirs(params wire.HubDirsParams) (wire.HubD
 		return res, nil
 	}
 	return wire.HubDirsResult{}, errors.New("no such directory: " + params.Path)
+}
+
+func (c *dirBrowserFlowTestClient) HubRecentDirs() (wire.HubRecentDirsResult, error) {
+	c.hubRecentCalls++
+	if c.hubRecentErr != nil {
+		return wire.HubRecentDirsResult{}, c.hubRecentErr
+	}
+	return c.hubRecentResult, nil
+}
+
+func (c *dirBrowserFlowTestClient) HubMkdir(params wire.HubMkdirParams) (wire.HubMkdirResult, error) {
+	c.hubMkdirCalls = append(c.hubMkdirCalls, params)
+	if c.hubMkdirFunc != nil {
+		return c.hubMkdirFunc(params)
+	}
+	return wire.HubMkdirResult{Path: filepath.Join(params.Parent, params.Name)}, nil
 }
 
 func (c *dirBrowserFlowTestClient) CreateSession(directory string) (wire.SessionsAttachResult, error) {
@@ -231,7 +253,9 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 		t.Fatalf("View() missing required Esc notice:\n%s", ansi.Strip(m.View()))
 	}
 
-	// Navigate to project/ (row 0 = Use current, row 1 = .., row 2 = project/) and descend.
+	// Navigate to project/ (row 0 = Use current, row 1 = + New directory, row 2 = .., row 3 = project/) and descend.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = updated.(BasicStateModel)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	m = updated.(BasicStateModel)
 	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
@@ -424,8 +448,10 @@ func TestChdirCommandSwitchNoOpEscAndBackgroundRunning(t *testing.T) {
 	if !m.DirBrowserVisible || m.DirBrowser.Required || m.Focus != FocusDirBrowser {
 		t.Fatalf("after /chdir: visible=%v required=%v focus=%v", m.DirBrowserVisible, m.DirBrowser.Required, m.Focus)
 	}
-	updated, _ = m.Update(openCmd())
-	m = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(openCmd) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
 
 	// Esc closes when directory is already set.
 	updated, closeCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -442,8 +468,10 @@ func TestChdirCommandSwitchNoOpEscAndBackgroundRunning(t *testing.T) {
 	// Selecting the current directory is a clean no-op with "Already in <dir>" notice.
 	updated, openCmd = m.Update(component.InputSubmitMsg{Value: "/chdir"})
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(openCmd())
-	m = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(openCmd) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
 	updated, selectCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(BasicStateModel)
 	updated, _ = m.Update(selectCmd())
@@ -507,8 +535,10 @@ func TestChdirWithPathArgumentValidAndInvalid(t *testing.T) {
 	if !m.DirBrowserVisible || m.Focus != FocusDirBrowser {
 		t.Fatalf("invalid /chdir must open DirBrowser: visible=%v focus=%v", m.DirBrowserVisible, m.Focus)
 	}
-	updated, _ = m.Update(fallbackLoadCmd())
-	m = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(fallbackLoadCmd) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
 	if !strings.Contains(m.DirBrowser.Warning, "/no/such/path") || !strings.Contains(m.DirBrowser.Warning, "no such file or directory") {
 		t.Fatalf("DirBrowser.Warning = %q, want invalid path error preserved after fallback load", m.DirBrowser.Warning)
 	}
@@ -637,8 +667,10 @@ func TestChdirInSimulationModeWorksEndToEnd(t *testing.T) {
 		t.Fatalf("sim /chdir state: visible=%v required=%v focus=%v", m.DirBrowserVisible, m.DirBrowser.Required, m.Focus)
 	}
 	if openCmd != nil {
-		updated, _ = m.Update(openCmd())
-		m = updated.(BasicStateModel)
+		for _, msg := range collectBatchMsgs(openCmd) {
+			updated, _ = m.Update(msg)
+			m = updated.(BasicStateModel)
+		}
 	}
 	updated, closeCmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = updated.(BasicStateModel)
@@ -719,9 +751,273 @@ func TestChdirRelativePathResolvesAgainstSessionDirectory(t *testing.T) {
 	m = updated.(BasicStateModel)
 	updated, fallbackCmd := m.Update(badCmd())
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(fallbackCmd())
-	m = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(fallbackCmd) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
 	if !m.DirBrowserVisible || !strings.Contains(m.DirBrowser.Warning, "chdir missing:") {
 		t.Fatalf("invalid relative /chdir warning = %q (visible=%v), want 'chdir missing:'", m.DirBrowser.Warning, m.DirBrowserVisible)
+	}
+}
+
+func TestDirBrowserStartupLandsOnRecentAndStartsFreshSession(t *testing.T) {
+	now := time.Now()
+	client := newDirBrowserFlowTestClient()
+	client.hubRecentResult = wire.HubRecentDirsResult{
+		Home: "/home/alice",
+		Directories: []wire.HubRecentDir{
+			{
+				Path:         "/home/alice/alpha",
+				SessionCount: 2,
+				ActiveCount:  1,
+				RunningCount: 1,
+				LastUsedAt:   now.Add(-3 * time.Minute),
+				LatestTitle:  "Running task",
+			},
+			{
+				Path:         "/home/alice/beta",
+				SessionCount: 1,
+				LastUsedAt:   now.Add(-1 * time.Hour),
+				LatestTitle:  "Old task",
+			},
+		},
+	}
+	client.hubDirsByPath[""] = wire.HubDirsResult{
+		Path:   "/home/alice",
+		Parent: "/home",
+		Home:   "/home/alice",
+		Entries: []wire.HubDirEntry{
+			{Name: "alpha", Path: "/home/alice/alpha"},
+		},
+	}
+
+	m, err := newHubBasicStateModel("", client, nil)
+	if err != nil {
+		t.Fatalf("newHubBasicStateModel: %v", err)
+	}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	for _, msg := range collectBatchMsgs(m.Init()) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
+	if m.DirBrowser.Tab != component.DirBrowserTabRecent {
+		t.Fatalf("expected startup to land on Recent tab, got %v", m.DirBrowser.Tab)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Working Directory  [Recent]  Browse") || !strings.Contains(view, "~/alpha") {
+		t.Fatalf("Recent startup view missing expected content:\n%s", view)
+	}
+
+	// Enter on suggested directory starts a FRESH session (CreateSession, not resume).
+	updated, selectCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	updated, switchCmd := m.Update(selectCmd())
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(switchCmd())
+	m = updated.(BasicStateModel)
+
+	if len(client.createCalls) != 1 || client.createCalls[0] != "/home/alice/alpha" {
+		t.Fatalf("CreateSession calls = %v, want [/home/alice/alpha]", client.createCalls)
+	}
+	if len(client.newestCalls) != 0 {
+		t.Fatalf("expected fresh session without resume lookup, got newestCalls=%v", client.newestCalls)
+	}
+	if m.DirBrowserVisible || m.SessionDirectory != "/home/alice/alpha" {
+		t.Fatalf("after recent select: visible=%v dir=%q", m.DirBrowserVisible, m.SessionDirectory)
+	}
+}
+
+func TestDirBrowserRecentToBrowseSwitchAndMkdirEndToEnd(t *testing.T) {
+	now := time.Now()
+	client := newDirBrowserFlowTestClient()
+	client.hubRecentResult = wire.HubRecentDirsResult{
+		Home: "/home/alice",
+		Directories: []wire.HubRecentDir{
+			{Path: "/home/alice/existing", SessionCount: 1, LastUsedAt: now.Add(-10 * time.Minute)},
+		},
+	}
+	client.hubDirsByPath[""] = wire.HubDirsResult{
+		Path:   "/home/alice",
+		Parent: "/home",
+		Home:   "/home/alice",
+		Entries: []wire.HubDirEntry{
+			{Name: "existing", Path: "/home/alice/existing"},
+		},
+	}
+	client.hubDirsByPath["/home/alice/brand-new"] = wire.HubDirsResult{
+		Path:   "/home/alice/brand-new",
+		Parent: "/home/alice",
+		Home:   "/home/alice",
+	}
+	failOnce := true
+	client.hubMkdirFunc = func(params wire.HubMkdirParams) (wire.HubMkdirResult, error) {
+		if failOnce {
+			failOnce = false
+			return wire.HubMkdirResult{}, errors.New("already exists")
+		}
+		return wire.HubMkdirResult{Path: filepath.Join(params.Parent, params.Name)}, nil
+	}
+
+	m, err := newHubBasicStateModel("", client, nil)
+	if err != nil {
+		t.Fatalf("newHubBasicStateModel: %v", err)
+	}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(m.Init()) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
+	if m.DirBrowser.Tab != component.DirBrowserTabRecent {
+		t.Fatalf("expected Recent tab initially, got %v", m.DirBrowser.Tab)
+	}
+
+	// Tab switches to Browse.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(BasicStateModel)
+	if m.DirBrowser.Tab != component.DirBrowserTabBrowse {
+		t.Fatalf("Tab did not switch to Browse, got %v", m.DirBrowser.Tab)
+	}
+
+	// Ctrl+N enters inline mkdir mode.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = updated.(BasicStateModel)
+	if !m.DirBrowser.CreatingDir {
+		t.Fatal("Ctrl+N did not open inline mkdir mode")
+	}
+
+	// Server error keeps creation mode open with warning.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("existing")})
+	m = updated.(BasicStateModel)
+	updated, mkdirCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	updated, rpcCmd := m.Update(mkdirCmd())
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(rpcCmd())
+	m = updated.(BasicStateModel)
+	if !m.DirBrowser.CreatingDir || !strings.Contains(m.DirBrowser.Warning, "already exists") {
+		t.Fatalf("expected mkdir error to keep CreatingDir open with warning: creating=%v warn=%q", m.DirBrowser.CreatingDir, m.DirBrowser.Warning)
+	}
+
+	// Esc exits creation mode without closing required browser or showing Required warning.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(BasicStateModel)
+	if m.DirBrowser.CreatingDir || !m.DirBrowserVisible || m.DirBrowser.Warning != "" {
+		t.Fatalf("Esc in CreatingDir: creating=%v visible=%v warn=%q", m.DirBrowser.CreatingDir, m.DirBrowserVisible, m.DirBrowser.Warning)
+	}
+
+	// Re-enter via Ctrl+N, create "brand-new" -> navigates into /home/alice/brand-new -> Enter starts session there!
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("brand-new")})
+	m = updated.(BasicStateModel)
+	updated, mkdirCmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	updated, rpcCmd = m.Update(mkdirCmd())
+	m = updated.(BasicStateModel)
+	updated, loadCmd := m.Update(rpcCmd())
+	m = updated.(BasicStateModel)
+	updated, fetchCmd := m.Update(loadCmd())
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(fetchCmd())
+	m = updated.(BasicStateModel)
+
+	if m.DirBrowser.CreatingDir || m.DirBrowser.Path != "/home/alice/brand-new" || m.DirBrowser.Selected != 0 {
+		t.Fatalf("after mkdir success: creating=%v path=%q selected=%d", m.DirBrowser.CreatingDir, m.DirBrowser.Path, m.DirBrowser.Selected)
+	}
+
+	// Press Enter on "✓ Use this directory" to start session in the new directory.
+	updated, selectCmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(BasicStateModel)
+	updated, switchCmd := m.Update(selectCmd())
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(switchCmd())
+	m = updated.(BasicStateModel)
+
+	if m.DirBrowserVisible || m.SessionDirectory != "/home/alice/brand-new" {
+		t.Fatalf("after select new dir: visible=%v dir=%q", m.DirBrowserVisible, m.SessionDirectory)
+	}
+}
+
+func TestDirBrowserChdirShowsRecentWithCurrentMarkerAndForceQuitWorksInAllModes(t *testing.T) {
+	ResetForceQuit()
+	now := time.Now()
+	client := newDirBrowserFlowTestClient()
+	client.sessionID = "sess-a"
+	client.sessionDir = "/work/a"
+	client.hubRecentResult = wire.HubRecentDirsResult{
+		Home: "/home/alice",
+		Directories: []wire.HubRecentDir{
+			{Path: "/work/a", SessionCount: 2, ActiveCount: 1, LastUsedAt: now.Add(-1 * time.Minute)},
+			{Path: "/work/b", SessionCount: 1, LastUsedAt: now.Add(-5 * time.Minute)},
+		},
+	}
+	client.hubDirsByPath["/work/a"] = wire.HubDirsResult{Path: "/work/a", Parent: "/work", Home: "/home/alice"}
+
+	m, err := newHubBasicStateModel("", client, nil)
+	if err != nil {
+		t.Fatalf("newHubBasicStateModel: %v", err)
+	}
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+
+	updated, openCmd := m.Update(component.InputSubmitMsg{Value: "/chdir"})
+	m = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(openCmd) {
+		updated, _ = m.Update(msg)
+		m = updated.(BasicStateModel)
+	}
+	if m.DirBrowser.Tab != component.DirBrowserTabRecent {
+		t.Fatalf("/chdir with recent dirs should open on Recent tab, got %v", m.DirBrowser.Tab)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "/work/a (current)") {
+		t.Fatalf("/chdir Recent view missing (current) marker:\n%s", ansi.Strip(m.View()))
+	}
+
+	// Ctrl+C in Recent tab opens Force-Quit prompt; 'n' dismisses it.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if !m.ForceQuitPromptVisible {
+		t.Fatal("Ctrl+C in Recent tab must open Force-Quit prompt")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	m = updated.(BasicStateModel)
+
+	// Switch to Browse -> Ctrl+N (CreatingDir) -> Ctrl+C opens Force-Quit prompt.
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlN})
+	m = updated.(BasicStateModel)
+	if !m.DirBrowser.CreatingDir {
+		t.Fatal("expected CreatingDir == true")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = updated.(BasicStateModel)
+	if !m.ForceQuitPromptVisible {
+		t.Fatal("Ctrl+C in CreatingDir mode must open Force-Quit prompt")
+	}
+}
+
+func TestAggregateRecentDirsFromSessionRowsFallback(t *testing.T) {
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	res := aggregateRecentDirsFromSessionRows([]component.SessionBrowserRow{
+		{ID: "1", Directory: "/work/idle-old", Title: "Old", State: wire.SessionStateIdle, UpdatedAt: now.Add(-2 * time.Hour)},
+		{ID: "2", Directory: "/work/idle-new", Preview: "New preview", State: wire.SessionStateIdle, UpdatedAt: now.Add(-10 * time.Minute)},
+		{ID: "3", Directory: "/work/running", Title: "Busy", State: wire.SessionStateRunning, Live: true, UpdatedAt: now.Add(-3 * time.Hour)},
+		{ID: "4", Directory: "/work/idle-old", Title: "Old 2", State: wire.SessionStateIdle, UpdatedAt: now.Add(-1 * time.Hour)},
+	})
+	if len(res.Directories) != 3 {
+		t.Fatalf("got %d dirs, want 3: %+v", len(res.Directories), res.Directories)
+	}
+	if res.Directories[0].Path != "/work/running" || res.Directories[0].RunningCount != 1 || res.Directories[0].ActiveCount != 1 {
+		t.Fatalf("dir[0] = %+v, want /work/running", res.Directories[0])
+	}
+	if res.Directories[1].Path != "/work/idle-new" || res.Directories[1].LatestTitle != "New preview" {
+		t.Fatalf("dir[1] = %+v, want /work/idle-new", res.Directories[1])
+	}
+	if res.Directories[2].Path != "/work/idle-old" || res.Directories[2].SessionCount != 2 || res.Directories[2].LatestTitle != "Old 2" {
+		t.Fatalf("dir[2] = %+v, want /work/idle-old count=2 title='Old 2'", res.Directories[2])
 	}
 }

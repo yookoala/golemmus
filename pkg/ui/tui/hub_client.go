@@ -25,6 +25,8 @@ type HubClient interface {
 	SessionsList(directory string) ([]component.SessionBrowserRow, error)
 	SessionsDirectories() ([]string, error)
 	HubDirs(params wire.HubDirsParams) (wire.HubDirsResult, error)
+	HubRecentDirs() (wire.HubRecentDirsResult, error)
+	HubMkdir(params wire.HubMkdirParams) (wire.HubMkdirResult, error)
 
 	// Executor RPCs
 	ExecutorsList() (wire.ExecutorsListResult, error)

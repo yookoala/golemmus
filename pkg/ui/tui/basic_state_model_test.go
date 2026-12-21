@@ -3516,6 +3516,14 @@ func (c *browserFlowTestClient) HubDirs(params wire.HubDirsParams) (wire.HubDirs
 	}, nil
 }
 
+func (c *browserFlowTestClient) HubRecentDirs() (wire.HubRecentDirsResult, error) {
+	return wire.HubRecentDirsResult{Home: "/work"}, nil
+}
+
+func (c *browserFlowTestClient) HubMkdir(params wire.HubMkdirParams) (wire.HubMkdirResult, error) {
+	return wire.HubMkdirResult{Path: filepath.Join(params.Parent, params.Name)}, nil
+}
+
 func browserFlowRow(id, directory, title, state string, live bool) component.SessionBrowserRow {
 	return component.SessionBrowserRow{
 		ID: id, Directory: directory, Title: title, Preview: "preview " + title,

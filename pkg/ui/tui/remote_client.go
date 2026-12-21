@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -770,6 +772,93 @@ func (c *RemoteAgentClient) HubDirs(params wire.HubDirsParams) (wire.HubDirsResu
 		return wire.HubDirsResult{}, err
 	}
 	return result, nil
+}
+
+// HubRecentDirs returns working directory suggestions aggregated from hub
+// sessions. If connected to an older hub that does not implement
+// hub_recent_dirs, it falls back to aggregating SessionsList("") client-side.
+func (c *RemoteAgentClient) HubRecentDirs() (wire.HubRecentDirsResult, error) {
+	var result wire.HubRecentDirsResult
+	err := c.call(wire.MethodHubRecentDirs, struct{}{}, &result)
+	if err == nil {
+		return result, nil
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "unknown method") {
+		return wire.HubRecentDirsResult{}, err
+	}
+	rows, listErr := c.SessionsList("")
+	if listErr != nil {
+		return wire.HubRecentDirsResult{}, err
+	}
+	return aggregateRecentDirsFromSessionRows(rows), nil
+}
+
+// HubMkdir creates a single child directory inside params.Parent on the hub host.
+func (c *RemoteAgentClient) HubMkdir(params wire.HubMkdirParams) (wire.HubMkdirResult, error) {
+	var result wire.HubMkdirResult
+	if err := c.call(wire.MethodHubMkdir, params, &result); err != nil {
+		return wire.HubMkdirResult{}, err
+	}
+	return result, nil
+}
+
+func aggregateRecentDirsFromSessionRows(rows []component.SessionBrowserRow) wire.HubRecentDirsResult {
+	byDir := make(map[string]*wire.HubRecentDir)
+	for _, row := range rows {
+		dir := strings.TrimSpace(row.Directory)
+		if dir == "" {
+			continue
+		}
+		title := strings.TrimSpace(row.Title)
+		if title == "" {
+			title = strings.TrimSpace(row.Preview)
+		}
+		entry, ok := byDir[dir]
+		if !ok {
+			entry = &wire.HubRecentDir{
+				Path:        dir,
+				LastUsedAt:  row.UpdatedAt,
+				LatestTitle: title,
+			}
+			byDir[dir] = entry
+		} else if row.UpdatedAt.After(entry.LastUsedAt) {
+			entry.LastUsedAt = row.UpdatedAt
+			if title != "" {
+				entry.LatestTitle = title
+			}
+		} else if entry.LatestTitle == "" && title != "" {
+			entry.LatestTitle = title
+		}
+		entry.SessionCount++
+		switch row.State {
+		case wire.SessionStateRunning:
+			entry.RunningCount++
+			entry.ActiveCount++
+		case wire.SessionStateAttached:
+			entry.ActiveCount++
+		}
+	}
+	dirs := make([]wire.HubRecentDir, 0, len(byDir))
+	for _, entry := range byDir {
+		dirs = append(dirs, *entry)
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		iRunning := dirs[i].RunningCount > 0
+		jRunning := dirs[j].RunningCount > 0
+		if iRunning != jRunning {
+			return iRunning
+		}
+		iActive := dirs[i].ActiveCount > 0
+		jActive := dirs[j].ActiveCount > 0
+		if iActive != jActive {
+			return iActive
+		}
+		if !dirs[i].LastUsedAt.Equal(dirs[j].LastUsedAt) {
+			return dirs[i].LastUsedAt.After(dirs[j].LastUsedAt)
+		}
+		return dirs[i].Path < dirs[j].Path
+	})
+	return wire.HubRecentDirsResult{Directories: dirs}
 }
 
 // BackgroundSubagents detaches hub-side foreground subagents.

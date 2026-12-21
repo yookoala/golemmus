@@ -652,12 +652,13 @@ func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataC
 			m.pendingDirInitialMessage = initialMessage
 			m.InitialMessage = ""
 			m.DirBrowser = component.NewDirBrowserModel("", true)
+			m.DirBrowser.CurrentDirectory = strings.TrimSpace(m.SessionDirectory)
 			m.DirBrowserVisible = true
 			m.Focus = FocusDirBrowser
 			m.InputBox.Blur()
 			m.DirBrowser.Request++
 			req := m.DirBrowser.Request
-			m.pendingInitCmds = append(m.pendingInitCmds, fetchHubDirsCmd(hub, req, "", false))
+			m.pendingInitCmds = append(m.pendingInitCmds, fetchHubRecentDirsCmd(hub, req), fetchHubDirsCmd(hub, req, "", false))
 		}
 	}
 	m.setInitialSessionTitle(m.SessionTitle)
@@ -1037,6 +1038,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleDirBrowserLoad(msg)
 	case component.DirBrowserLoadedMsg:
 		return m.handleDirBrowserLoaded(msg)
+	case component.DirBrowserRecentLoadedMsg:
+		return m.handleDirBrowserRecentLoaded(msg)
+	case component.DirBrowserMkdirMsg:
+		return m.handleDirBrowserMkdir(msg)
+	case component.DirBrowserMkdirResultMsg:
+		return m.handleDirBrowserMkdirResult(msg)
 	case component.DirBrowserSelectMsg:
 		return m.selectDirBrowserDirectory(msg.Directory)
 	case component.DirBrowserCloseMsg:
@@ -1351,6 +1358,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			m.DirBrowser, cmd = m.DirBrowser.Update(msg)
+			m.resize(m.ViewWidth, m.ViewHeight)
 			return m, cmd
 		}
 		if msg.String() == "ctrl+b" && m.Receiving {
@@ -2180,10 +2188,7 @@ func (m BasicStateModel) inlineDirBrowserHeight(viewHeight int) int {
 	if maxH <= 0 {
 		return 0
 	}
-	rowCount := len(m.DirBrowser.Entries) + 1
-	if m.DirBrowser.Parent != "" {
-		rowCount++
-	}
+	rowCount := m.DirBrowser.VisibleRowCount()
 	desired := max(4, rowCount+2)
 	return min(desired, maxH)
 }

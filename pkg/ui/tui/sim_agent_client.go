@@ -540,6 +540,77 @@ func (c *SimAgentClient) HubDirs(params wire.HubDirsParams) (wire.HubDirsResult,
 	return listLocalDirsForSim(params)
 }
 
+func (c *SimAgentClient) HubRecentDirs() (wire.HubRecentDirsResult, error) {
+	return wire.HubRecentDirsResult{
+		Home:        simLocalHome(),
+		Directories: []wire.HubRecentDir{},
+	}, nil
+}
+
+func (c *SimAgentClient) HubMkdir(params wire.HubMkdirParams) (wire.HubMkdirResult, error) {
+	return createLocalDirForSim(params)
+}
+
+func simLocalHome() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		if cwd, cwdErr := os.Getwd(); cwdErr == nil && cwd != "" {
+			home = cwd
+		} else {
+			home = string(os.PathSeparator)
+		}
+	}
+	if canonicalHome, evalErr := filepath.EvalSymlinks(home); evalErr == nil && canonicalHome != "" {
+		home = canonicalHome
+	}
+	return home
+}
+
+func createLocalDirForSim(params wire.HubMkdirParams) (wire.HubMkdirResult, error) {
+	home := simLocalHome()
+	targetParent := strings.TrimSpace(params.Parent)
+	switch {
+	case targetParent == "" || targetParent == "~":
+		targetParent = home
+	case strings.HasPrefix(targetParent, "~/"):
+		targetParent = filepath.Join(home, targetParent[2:])
+	}
+	absParent, err := filepath.Abs(targetParent)
+	if err != nil {
+		return wire.HubMkdirResult{}, err
+	}
+	resolvedParent := filepath.Clean(absParent)
+	if evalPath, evalErr := filepath.EvalSymlinks(resolvedParent); evalErr == nil && evalPath != "" {
+		resolvedParent = evalPath
+	}
+	info, err := os.Stat(resolvedParent)
+	if err != nil {
+		return wire.HubMkdirResult{}, err
+	}
+	if !info.IsDir() {
+		return wire.HubMkdirResult{}, fmt.Errorf("%q is not a directory", resolvedParent)
+	}
+	name := strings.TrimSpace(params.Name)
+	if name == "" {
+		return wire.HubMkdirResult{}, errors.New("directory name cannot be empty")
+	}
+	if name == "." || name == ".." {
+		return wire.HubMkdirResult{}, fmt.Errorf("invalid directory name %q", name)
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') {
+		return wire.HubMkdirResult{}, fmt.Errorf("directory name %q must be a single folder name", name)
+	}
+	target := filepath.Join(resolvedParent, name)
+	if err := os.Mkdir(target, 0o755); err != nil {
+		return wire.HubMkdirResult{}, fmt.Errorf("create directory %q: %w", name, err)
+	}
+	created := filepath.Clean(target)
+	if evalPath, evalErr := filepath.EvalSymlinks(created); evalErr == nil && evalPath != "" {
+		created = evalPath
+	}
+	return wire.HubMkdirResult{Path: created}, nil
+}
+
 func listLocalDirsForSim(params wire.HubDirsParams) (wire.HubDirsResult, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {

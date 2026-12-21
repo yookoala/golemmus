@@ -60,6 +60,53 @@ func fetchHubDirsCmd(client HubClient, request uint64, path string, showHidden b
 	}
 }
 
+func fetchHubRecentDirsCmd(client HubClient, request uint64) tea.Cmd {
+	return func() tea.Msg {
+		res, err := client.HubRecentDirs()
+		if err != nil {
+			return component.DirBrowserRecentLoadedMsg{
+				Request: request,
+				Err:     err,
+			}
+		}
+		entries := make([]component.DirBrowserRecentEntry, 0, len(res.Directories))
+		for _, dir := range res.Directories {
+			entries = append(entries, component.DirBrowserRecentEntry{
+				Path:         dir.Path,
+				SessionCount: dir.SessionCount,
+				ActiveCount:  dir.ActiveCount,
+				RunningCount: dir.RunningCount,
+				LastUsedAt:   dir.LastUsedAt,
+				LatestTitle:  dir.LatestTitle,
+			})
+		}
+		return component.DirBrowserRecentLoadedMsg{
+			Request: request,
+			Home:    res.Home,
+			Entries: entries,
+		}
+	}
+}
+
+func hubMkdirCmd(client HubClient, request uint64, parent, name string) tea.Cmd {
+	return func() tea.Msg {
+		res, err := client.HubMkdir(wire.HubMkdirParams{
+			Parent: parent,
+			Name:   name,
+		})
+		if err != nil {
+			return component.DirBrowserMkdirResultMsg{
+				Request: request,
+				Err:     err,
+			}
+		}
+		return component.DirBrowserMkdirResultMsg{
+			Request: request,
+			Path:    res.Path,
+		}
+	}
+}
+
 // openDirBrowser opens the inline Directory Browser below InputBox.
 func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errNotice string) (BasicStateModel, tea.Cmd) {
 	m.ModelSelectorVisible = false
@@ -77,6 +124,7 @@ func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errN
 		return *m, exitAltCmd
 	}
 	m.DirBrowser = component.NewDirBrowserModel(initialPath, required)
+	m.DirBrowser.CurrentDirectory = strings.TrimSpace(m.SessionDirectory)
 	m.pendingDirWarning = strings.TrimSpace(errNotice)
 	if m.pendingDirWarning != "" {
 		m.DirBrowser.Warning = m.pendingDirWarning
@@ -86,11 +134,13 @@ func (m *BasicStateModel) openDirBrowser(initialPath string, required bool, errN
 	m.InputBox.Blur()
 	m.resize(m.ViewWidth, m.ViewHeight)
 	m.DirBrowser.Request++
-	fetchCmd := fetchHubDirsCmd(client, m.DirBrowser.Request, initialPath, m.DirBrowser.ShowHidden)
+	req := m.DirBrowser.Request
+	fetchDirsCmd := fetchHubDirsCmd(client, req, initialPath, m.DirBrowser.ShowHidden)
+	fetchRecentCmd := fetchHubRecentDirsCmd(client, req)
 	if exitAltCmd != nil {
-		return *m, tea.Batch(exitAltCmd, fetchCmd)
+		return *m, tea.Batch(exitAltCmd, fetchRecentCmd, fetchDirsCmd)
 	}
-	return *m, fetchCmd
+	return *m, tea.Batch(fetchRecentCmd, fetchDirsCmd)
 }
 
 // closeDirBrowser dismisses the inline Directory Browser unless no working
@@ -198,6 +248,40 @@ func (m *BasicStateModel) handleDirBrowserLoaded(msg component.DirBrowserLoadedM
 	}
 	m.resize(m.ViewWidth, m.ViewHeight)
 	return *m, nil
+}
+
+func (m *BasicStateModel) handleDirBrowserRecentLoaded(msg component.DirBrowserRecentLoadedMsg) (BasicStateModel, tea.Cmd) {
+	if !m.DirBrowserVisible {
+		return *m, nil
+	}
+	m.DirBrowser, _ = m.DirBrowser.Update(msg)
+	m.resize(m.ViewWidth, m.ViewHeight)
+	return *m, nil
+}
+
+func (m *BasicStateModel) handleDirBrowserMkdir(msg component.DirBrowserMkdirMsg) (BasicStateModel, tea.Cmd) {
+	if !m.DirBrowserVisible {
+		return *m, nil
+	}
+	client, ok := m.hubClient()
+	if !ok {
+		m.DirBrowser, _ = m.DirBrowser.Update(component.DirBrowserMkdirResultMsg{
+			Request: msg.Request,
+			Err:     errors.New("directory creation requires a hub connection"),
+		})
+		return *m, nil
+	}
+	return *m, hubMkdirCmd(client, msg.Request, msg.Parent, msg.Name)
+}
+
+func (m *BasicStateModel) handleDirBrowserMkdirResult(msg component.DirBrowserMkdirResultMsg) (BasicStateModel, tea.Cmd) {
+	if !m.DirBrowserVisible {
+		return *m, nil
+	}
+	var cmd tea.Cmd
+	m.DirBrowser, cmd = m.DirBrowser.Update(msg)
+	m.resize(m.ViewWidth, m.ViewHeight)
+	return *m, cmd
 }
 
 // selectDirBrowserDirectory switches the TUI to a hub session in directory.
