@@ -142,8 +142,8 @@ func (ExecRunner) LocalCrossBuild(ctx context.Context, goOS, goArch, version, so
 	}
 	defer os.Remove(path)
 	args := []string{"build", "-o", path, "./cmd/golemmus-executor"}
-	if version != "" {
-		args = []string{"build", "-ldflags", "-X main.commitHash=" + version, "-o", path, "./cmd/golemmus-executor"}
+	if ldflags := ExecutorVersionLdflags(version); ldflags != "" {
+		args = []string{"build", "-ldflags", ldflags, "-o", path, "./cmd/golemmus-executor"}
 	}
 	command := exec.CommandContext(ctx, "go", args...)
 	command.Dir = sourceDir
@@ -388,10 +388,37 @@ func goVersionCompatible(output string) bool {
 	return true
 }
 
+// ExecutorVersionLdflags builds the Go -ldflags argument for embedding version
+// metadata into golemmus-executor. Each -X argument is single-quoted so values
+// containing spaces (such as "<tag> (<commit>)") are parsed cleanly by go tool link.
+func ExecutorVersionLdflags(version string) string {
+	trimmed := strings.TrimSpace(version)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(trimmed, ")") {
+		if idx := strings.LastIndex(trimmed, " ("); idx > 0 {
+			tag := strings.TrimSpace(trimmed[:idx])
+			commit := strings.TrimSpace(trimmed[idx+2 : len(trimmed)-1])
+			if tag != "" && commit != "" {
+				return fmt.Sprintf("-X 'main.versionTag=%s' -X 'main.commitHash=%s'", sanitizeLdflagValue(tag), sanitizeLdflagValue(commit))
+			}
+		}
+	}
+	return fmt.Sprintf("-X 'main.commitHash=%s'", sanitizeLdflagValue(trimmed))
+}
+
+func sanitizeLdflagValue(value string) string {
+	return strings.ReplaceAll(value, "'", "")
+}
+
 func remoteSourceBuildCommand(version string) string {
 	ldflags := ""
-	if version != "" {
-		ldflags = " -ldflags=" + shellDoubleQuote("-X main.commitHash="+version)
+	if raw := ExecutorVersionLdflags(version); raw != "" {
+		// Convert single-quoted -X values to double-quoted ones so the outer
+		// sh -c '...' wrapper stays free of nested single quotes.
+		remoteFlags := strings.ReplaceAll(strings.ReplaceAll(raw, `"`, ""), "'", `"`)
+		ldflags = " -ldflags=" + shellDoubleQuote(remoteFlags)
 	}
 	script := `set -eu; export PATH="$PATH:/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin"; mkdir -p "$HOME/.local/share/golemmus/bin"; build_dir="$(mktemp -d "$HOME/.local/share/golemmus/build.XXXXXX")"; trap "rm -rf \"\$build_dir\"" EXIT; tar -xzf - -C "$build_dir"; cd "$build_dir"; CGO_ENABLED=0 go build` + ldflags + ` -o "$HOME/.local/share/golemmus/bin/golemmus-executor" ./cmd/golemmus-executor; chmod 0755 "$HOME/.local/share/golemmus/bin/golemmus-executor"`
 	return posixShellCommand(script)

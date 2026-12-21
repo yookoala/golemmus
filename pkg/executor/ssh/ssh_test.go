@@ -9,7 +9,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -450,6 +452,96 @@ func TestStartSSHStreamRejectsCanceledContext(t *testing.T) {
 			_ = stream.Close()
 		}
 		t.Fatalf("StartSSHStream with canceled context = %v, %v; want context.Canceled", stream, err)
+	}
+}
+
+func TestExecutorVersionLdflags(t *testing.T) {
+	tests := []struct {
+		name    string
+		version string
+		want    string
+	}{
+		{name: "empty", version: "", want: ""},
+		{name: "whitespace only", version: "   \t\n ", want: ""},
+		{name: "single token", version: "v1.2.3", want: "-X 'main.commitHash=v1.2.3'"},
+		{name: "tag and commit", version: "v0.1.0+ (fd125f0)", want: "-X 'main.versionTag=v0.1.0+' -X 'main.commitHash=fd125f0'"},
+		{name: "arbitrary spaces", version: "custom build 42", want: "-X 'main.commitHash=custom build 42'"},
+		{name: "embedded single quotes stripped", version: "v0.1.0' (fd125'f0)", want: "-X 'main.versionTag=v0.1.0' -X 'main.commitHash=fd125f0'"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExecutorVersionLdflags(tc.version); got != tc.want {
+				t.Errorf("ExecutorVersionLdflags(%q) = %q, want %q", tc.version, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoteSourceBuildCommandQuoting(t *testing.T) {
+	cmd := remoteSourceBuildCommand("v0.1.0+ (fd125f0)")
+	if !strings.HasPrefix(cmd, "sh -c '") {
+		t.Fatalf("command = %q, want sh -c wrapper", cmd)
+	}
+	if strings.Contains(cmd, "'\"'\"'") {
+		t.Fatalf("command contains nested single quotes: %q", cmd)
+	}
+	wantFlag := `-ldflags="-X \"main.versionTag=v0.1.0+\" -X \"main.commitHash=fd125f0\""`
+	if !strings.Contains(cmd, wantFlag) {
+		t.Fatalf("command = %q, want substring %q", cmd, wantFlag)
+	}
+
+	spaceCmd := remoteSourceBuildCommand("custom build 42")
+	if strings.Contains(spaceCmd, "'\"'\"'") {
+		t.Fatalf("space command contains nested single quotes: %q", spaceCmd)
+	}
+	wantSpaceFlag := `-ldflags="-X \"main.commitHash=custom build 42\""`
+	if !strings.Contains(spaceCmd, wantSpaceFlag) {
+		t.Fatalf("space command = %q, want substring %q", spaceCmd, wantSpaceFlag)
+	}
+
+	emptyCmd := remoteSourceBuildCommand("")
+	if strings.Contains(emptyCmd, "-ldflags") {
+		t.Fatalf("empty version command should omit -ldflags: %q", emptyCmd)
+	}
+}
+
+func TestLocalCrossBuildWithSpaceVersion(t *testing.T) {
+	runner := ExecRunner{}
+	sourceDir := runner.FindLocalSourceDir()
+	if sourceDir == "" {
+		t.Fatal("FindLocalSourceDir() returned empty string")
+	}
+
+	cases := []struct {
+		version string
+		exact   bool
+	}{
+		{version: "v0.1.0+ (fd125f0)", exact: true},
+		{version: "custom build 42", exact: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.version, func(t *testing.T) {
+			binary, err := runner.LocalCrossBuild(context.Background(), runtime.GOOS, runtime.GOARCH, tc.version, sourceDir)
+			if err != nil {
+				t.Fatalf("LocalCrossBuild(%q) failed: %v", tc.version, err)
+			}
+			binPath := filepath.Join(t.TempDir(), "golemmus-executor")
+			if err := os.WriteFile(binPath, binary, 0o755); err != nil {
+				t.Fatalf("write built executor binary: %v", err)
+			}
+			out, err := exec.Command(binPath, "version").CombinedOutput()
+			if err != nil {
+				t.Fatalf("run built executor version: %v (%s)", err, strings.TrimSpace(string(out)))
+			}
+			got := strings.TrimSpace(string(out))
+			if tc.exact {
+				if got != tc.version {
+					t.Fatalf("built executor version = %q, want %q", got, tc.version)
+				}
+			} else if !strings.Contains(got, tc.version) {
+				t.Fatalf("built executor version = %q, want it to contain %q", got, tc.version)
+			}
+		})
 	}
 }
 

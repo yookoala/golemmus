@@ -428,8 +428,8 @@ func EnsureHostExecutorBinary(ctx context.Context, goArch, expectedVersion strin
 	defer os.Remove(tmpPath)
 
 	buildArgs := []string{"build", "-o", tmpPath, "./cmd/golemmus-executor"}
-	if strings.TrimSpace(expectedVersion) != "" {
-		buildArgs = []string{"build", "-ldflags", "-X main.commitHash=" + expectedVersion, "-o", tmpPath, "./cmd/golemmus-executor"}
+	if ldflags := ssh.ExecutorVersionLdflags(expectedVersion); ldflags != "" {
+		buildArgs = []string{"build", "-ldflags", ldflags, "-o", tmpPath, "./cmd/golemmus-executor"}
 	}
 	cmd := exec.CommandContext(ctx, "go", buildArgs...)
 	cmd.Dir = sourceDir
