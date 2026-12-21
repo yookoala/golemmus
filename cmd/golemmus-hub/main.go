@@ -25,6 +25,7 @@ var (
 )
 
 func main() {
+	hub.SetBuildVersion(currentVersion())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := newRootCommand().ExecuteContext(ctx); err != nil {
@@ -72,6 +73,7 @@ func newRootCommand() *cobra.Command {
 	command.AddCommand(newServeCommand())
 	command.AddCommand(newVersionCommand())
 	command.AddCommand(newBridgeCommand())
+	command.AddCommand(newShutdownCommand())
 	command.AddCommand(newCheckConfigCommand())
 	command.AddCommand(newTestProviderCommand())
 	return command
