@@ -606,7 +606,7 @@ func TestDirectoryBoundRuntimeConstruction(t *testing.T) {
 	dirA := testSessionDirectory(t)
 	dirB := testSessionDirectory(t)
 
-	skillDir := filepath.Join(dirB, "skills", "bravo-skill")
+	skillDir := filepath.Join(dirB, ".golemmus", "skills", "bravo-skill")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatalf("mkdir skill dir: %v", err)
 	}
@@ -1283,5 +1283,63 @@ func TestSupervisorKeepsConfigDefaultWhenNoModelHistoryExists(t *testing.T) {
 	gotState := runtime.Agent.ActiveModelState()
 	if gotState.ProviderKey != "default" || gotState.ModelID != "default-model" {
 		t.Fatalf("active model state = %+v, want default/default-model", gotState)
+	}
+}
+
+func TestSupervisorDiscoverSkillsPrecedence(t *testing.T) {
+	home := t.TempDir()
+	workDir := t.TempDir()
+	t.Setenv("HOME", home)
+
+	writeSkill := func(root, name, desc string) {
+		t.Helper()
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		body := "---\nname: " + name + "\ndescription: " + desc + "\n---\nBody\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(body), 0o644); err != nil {
+			t.Fatalf("write skill: %v", err)
+		}
+	}
+
+	// Legacy <workDir>/skills should NOT be discovered.
+	writeSkill(filepath.Join(workDir, "skills"), "legacy-skill", "should be ignored")
+
+	writeSkill(filepath.Join(home, ".agents", "skills"), "s-global-agents", "global agents")
+	writeSkill(filepath.Join(home, ".claude", "skills"), "s-global-claude", "global claude")
+	writeSkill(filepath.Join(home, ".config", "golemmus", "skills"), "s-global-config", "global config")
+	writeSkill(filepath.Join(workDir, ".agents", "skills"), "s-proj-agents", "proj agents")
+	writeSkill(filepath.Join(workDir, ".claude", "skills"), "s-proj-claude", "proj claude")
+	writeSkill(filepath.Join(workDir, ".golemmus", "skills"), "s-proj-golemmus", "proj golemmus")
+
+	// Override check across global and project-local roots.
+	writeSkill(filepath.Join(home, ".config", "golemmus", "skills"), "override-me", "from config")
+	writeSkill(filepath.Join(workDir, ".agents", "skills"), "override-me", "from proj agents")
+	writeSkill(filepath.Join(workDir, ".claude", "skills"), "override-me", "from proj claude")
+	writeSkill(filepath.Join(workDir, ".golemmus", "skills"), "override-me", "from proj golemmus")
+
+	sup := newSupervisor(supervisorConfig{WorkDir: workDir})
+	skills, err := sup.discoverSkills(workDir)
+	if err != nil {
+		t.Fatalf("discoverSkills: %v", err)
+	}
+	if _, ok := skills["legacy-skill"]; ok {
+		t.Fatal("legacy <workDir>/skills was discovered, want it ignored")
+	}
+	for _, name := range []string{
+		"s-global-agents",
+		"s-global-claude",
+		"s-global-config",
+		"s-proj-agents",
+		"s-proj-claude",
+		"s-proj-golemmus",
+	} {
+		if _, ok := skills[name]; !ok {
+			t.Errorf("expected skill %q to be discovered", name)
+		}
+	}
+	if got := skills["override-me"].Description; got != "from proj golemmus" {
+		t.Errorf("override-me description = %q, want %q", got, "from proj golemmus")
 	}
 }

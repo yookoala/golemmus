@@ -38,12 +38,59 @@ func (s SkillInfos) String() string {
 	return buf.String()
 }
 
+// SkillDirsForWorkdir returns the ordered skill discovery directories for a
+// working directory in ascending precedence order (later entries override
+// earlier ones):
+//  1. $HOME/.agents/skills
+//  2. $HOME/.claude/skills
+//  3. $HOME/.config/golemmus/skills
+//  4. <workDir>/.agents/skills
+//  5. <workDir>/.claude/skills
+//  6. <workDir>/.golemmus/skills
+//
+// Global roots are skipped if the user's home directory cannot be resolved.
+// Duplicate cleaned paths (for example when workDir == $HOME) are deduplicated
+// while preserving the higher-precedence (later) occurrence.
+func SkillDirsForWorkdir(workDir string) []string {
+	var raw []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		raw = append(raw,
+			filepath.Join(home, ".agents", "skills"),
+			filepath.Join(home, ".claude", "skills"),
+			filepath.Join(home, ".config", "golemmus", "skills"),
+		)
+	}
+	if workDir != "" {
+		raw = append(raw,
+			filepath.Join(workDir, ".agents", "skills"),
+			filepath.Join(workDir, ".claude", "skills"),
+			filepath.Join(workDir, ".golemmus", "skills"),
+		)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+
+	cleaned := make([]string, len(raw))
+	lastIdx := make(map[string]int, len(raw))
+	for i, dir := range raw {
+		c := filepath.Clean(dir)
+		cleaned[i] = c
+		lastIdx[c] = i
+	}
+
+	dirs := make([]string, 0, len(lastIdx))
+	for i, c := range cleaned {
+		if lastIdx[c] == i {
+			dirs = append(dirs, c)
+		}
+	}
+	return dirs
+}
+
 // DefaultSkillDirs returns the default directories searched for skills.
 func DefaultSkillDirs() []string {
-	return []string{
-		os.ExpandEnv("$HOME/.config/golemmus/skills"),
-		"skills",
-	}
+	return SkillDirsForWorkdir(".")
 }
 
 // DiscoverSkills searches the given directories for SKILL.md files.

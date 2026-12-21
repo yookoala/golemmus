@@ -532,18 +532,11 @@ func (s *supervisor) agentProfile(directory, name string) (*agent.AgentProfile, 
 	return nil, fmt.Errorf("agent profile %q not found", name)
 }
 
-// discoverSkills lists the skill roots for one session directory: the hub-wide
-// absolute roots plus that directory's own skills dir. A session's own skills
-// are directory-scoped by construction, and candidate paths are existence-
-// filtered first so a session without a skills dir is not a listing failure.
+// discoverSkills lists the skill roots for one session directory: the global
+// roots plus that directory's project-local skill directories. Candidate paths
+// are existence-filtered first so missing skill roots are not a listing failure.
 func (s *supervisor) discoverSkills(directory string) (tool.SkillInfos, error) {
-	candidates := []string{
-		os.ExpandEnv("$HOME/.agents/skills"),
-		os.ExpandEnv("$HOME/.config/golemmus/skills"),
-	}
-	if directory != "" {
-		candidates = append(candidates, filepath.Join(directory, "skills"))
-	}
+	candidates := tool.SkillDirsForWorkdir(directory)
 	existing := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
