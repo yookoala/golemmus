@@ -401,7 +401,7 @@ func EnsureHostExecutorBinary(ctx context.Context, goArch, expectedVersion strin
 
 	sourceDir := ssh.NewExecRunner().FindLocalSourceDir()
 	if sourceDir == "" {
-		return "", errors.New("cannot locate local golemmus source directory to build golemmus-executor")
+		return "", fmt.Errorf("no matching static golemmus-executor binary found (expected %q for linux/%s) and no local golemmus source directory is available; run 'golemmus hub update <target>' from your client or install a matching static golemmus-executor binary alongside golemmus-hub", expectedVersion, goArch)
 	}
 	if onLine != nil {
 		onLine("Building static golemmus-executor binary...")

@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -68,9 +69,28 @@ func (e *executorEntry) summary() wire.ExecutorSummary {
 	}
 }
 
-// hubExecutorBuildVersion is the version stamp EnsureRemoteExecutor matches
-// against an installed remote executor, mirroring the TUI-side stamp.
+var (
+	buildVersionMu       sync.RWMutex
+	buildVersionOverride string
+)
+
+// SetBuildVersion records the version string stamped into golemmus-hub at
+// build time so hubExecutorBuildVersion matches `golemmus-executor version`.
+func SetBuildVersion(v string) {
+	buildVersionMu.Lock()
+	buildVersionOverride = strings.TrimSpace(v)
+	buildVersionMu.Unlock()
+}
+
+// hubExecutorBuildVersion is the version stamp EnsureRemoteExecutor and
+// EnsureHostExecutorBinary match against an installed executor binary.
 func hubExecutorBuildVersion() string {
+	buildVersionMu.RLock()
+	override := buildVersionOverride
+	buildVersionMu.RUnlock()
+	if override != "" {
+		return override
+	}
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		return info.Main.Version
 	}
