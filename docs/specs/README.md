@@ -15,6 +15,7 @@ incomplete pairs fail so nothing is silently skipped.
 | `QueueStateMachine.tla` | Instruction queue state machine (states, transitions, scheduler rules) | `docs/decisions/012-queue-state-machine.md`, `docs/plans/2026-12-16.001-queue-design-and-plan.md` (in the parent repository) |
 | `TurnRunner.tla` | `turnRunner` loop, opportunistic session pause (`active` -> `pausing` -> `paused`) with Checkpoints CP1/CP2/CP3, subagent subtree pause, hub `turnHook`, and sleep-safe DB lease renewal | `docs/plans/2026-12-17.001-opportunistic-session-pause-and-tla-spec-plan.md` (in the parent repository) |
 | `SessionAttachLifecycle.tla` | Hub session attach lifecycle, atomic journal attach snapshot, event replay, and TUI `Receiving` / `sandboxInitiating` convergence | `docs/plans/2026-12-22.001-fix-attach-receiving-stuck-and-tla-spec-plan.md` (in the parent repository) |
+| `TUIHubDispatch.tla` | TUI–Hub prioritized wire framing, non-blocking FIFO notification bridge (`teaMsgDispatcher`), async `tea.Cmd` RPC dispatch, and AB-BA deadlock freedom | `docs/plans/2026-12-22.009-fix-tui-hub-dispatch-deadlock-and-tla-spec-plan.md` (in the parent repository) |
 
 ## `TurnRunner.tla` <-> Go Correspondence
 
@@ -39,6 +40,18 @@ incomplete pairs fail so nothing is silently skipped.
 | `ClientSubscribeGapReconcile`, `JournalWindow`, `OldestBufferedSeq`, `HasEvictionGap` | `pkg/hub/hub.go` (`handleSubscribe`), `pkg/ui/tui/session_browser_flow.go` (`watchSessionCmd`, `handleWatchSessionResult`), `pkg/ui/tui/session_update.go` (`InitCommands` initial subscribe gap) |
 | `ClientReceiveSessionState`, `clientPublicState` | `pkg/hub/supervisor.go` (`notifyRuntimeState`), `pkg/ui/tui/session_update.go` (`GlobalState.Update` `hubSessionStateMsg` with `ActiveTurnID == ""` guard) |
 | `NoPhantomWaitingForModel`, `ReceivingHasLiveOrPendingEnd`, `SandboxInitConverges` | `pkg/ui/tui/basic_state_model.go` (`updateTurnStatus`), `pkg/ui/tui/session_browser_flow.go` (`applyAttachedSession`) |
+
+## `TUIHubDispatch.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `hubRespQ`, `hubNotifQ`, `ServeWriterResp`, `ServeWriterNotif` | `pkg/hub/connection.go` (`conn.serveWriter`, `respQueue`, `queue`) |
+| `HubHandleSessionsCreate` | `pkg/hub/hub.go` (`Hub.handleSessionsCreate`) |
+| `wireFrames`, `ReadWireFrame`, `readerState`, `rpcInFlight`, `rpcRespReady` | `pkg/ui/tui/remote_client.go` (`RemoteAgentClient.readFrames`, `dispatchNotification`, `Commands`) |
+| `notifBridgeQ`, `DispatcherDeliver`, `DispatcherDropOnClose` | `pkg/ui/tui/hub_dispatch.go` (`teaMsgDispatcher`, `Enqueue`, `run`, `Close`), `pkg/ui/tui/basic_state_model.go` (`RunWithHub`) |
+| `StartDirSwitch`, `CompleteDirSwitch`, `dirSwitchDone` | `pkg/ui/tui/dir_browser_flow.go` (`selectDirBrowserDirectory`, `completeDirBrowserSwitch`), `pkg/ui/tui/basic_state_model.go` (`syncAgentCommandsCmd`, `agentCommandsLoadedMsg`) |
+| `TriggerCtrlB`, `FinishAsyncRPC` | `pkg/ui/tui/basic_state_model.go` (`BasicStateModel.Update` async `Ctrl+B` `BackgroundSubagents`/`BackgroundBash` and `agentCommandsLoadedMsg`) |
+| `NoEventLoopBlockedOnRPC`, `NoReaderBlockedOnUI`, `NotifFIFOOrder` | `pkg/ui/tui/hub_dispatch_test.go`, `pkg/ui/tui/basic_state_model.go`, `pkg/ui/tui/dir_browser_flow.go` |
 
 ## Running TLC locally
 
