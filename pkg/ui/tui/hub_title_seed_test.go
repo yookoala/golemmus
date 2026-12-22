@@ -114,7 +114,17 @@ func TestViewerAttachSeedsSubagentTabs(t *testing.T) {
 	if attachCmd == nil {
 		t.Fatal("the browser attach emitted no command")
 	}
-	applied, followUp := model.Update(attachCmd())
+	var attachResultMsg tea.Msg
+	for _, msg := range collectBatchMsgs(attachCmd) {
+		if _, ok := msg.(sessionBrowserAttachResultMsg); ok {
+			attachResultMsg = msg
+			break
+		}
+	}
+	if attachResultMsg == nil {
+		t.Fatal("the browser attach batch did not emit sessionBrowserAttachResultMsg")
+	}
+	applied, followUp := model.Update(attachResultMsg)
 	model, isModel := applied.(BasicStateModel)
 	if !isModel {
 		t.Fatalf("the attach result produced %T, want BasicStateModel", applied)

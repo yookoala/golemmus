@@ -131,6 +131,98 @@ type tailPagingState struct {
 	hasMore   bool
 }
 
+// formatLoadingDirectory formats a workspace directory for the session switch
+// loading screen, adding the remote host prefix when connected to an SSH hub.
+func formatLoadingDirectory(dir string) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ""
+	}
+	return formatWelcomeDirectory(trimmed, HubRemoteHost())
+}
+
+func loadingRowTitle(row component.SessionBrowserRow) string {
+	if title := strings.TrimSpace(row.Title); title != "" {
+		return title
+	}
+	if preview := strings.TrimSpace(row.Preview); preview != "" {
+		return preview
+	}
+	return strings.TrimSpace(row.ID)
+}
+
+// beginSessionLoading clears the main buffer immediately and displays the
+// centered session loading widget while the hub attach/create/resume RPC runs.
+func (m *BasicStateModel) beginSessionLoading(spec component.SessionLoadingSpec) tea.Cmd {
+	m.sessionLoadingSeq++
+	seq := m.sessionLoadingSeq
+	m.SessionLoadingVisible = true
+	m.SessionLoading = component.NewSessionLoadingModel(spec, m.ViewWidth, m.ViewHeight)
+
+	m.ModelSelectorVisible = false
+	m.Selection = nil
+	m.SettingsPaletteVisible = false
+	m.SessionBrowserVisible = false
+	m.DirBrowserVisible = false
+	m.BackgroundDrawerOpen = false
+	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
+	m.ShortcutHelpVisible = false
+	m.ExecutorsPopupVisible = false
+	m.RewindPickerVisible = false
+	m.QueueOverlayVisible = false
+	m.InputBox.Blur()
+	exitAltCmd := m.exitAltScreenOverlayCmd()
+
+	m.FlushedBlockKeys = nil
+	m.HasFlushedBlock = false
+	m.LastFlushedBlockExpanded = false
+	m.WelcomeBannerPrinted = false
+	m.PendingMainBufferClear = false
+
+	cmds := make([]tea.Cmd, 0, 3)
+	if exitAltCmd != nil {
+		cmds = append(cmds, exitAltCmd)
+	}
+	cmds = append(cmds, mainBufferClear(), sessionLoadingTickCmd(seq))
+	return tea.Batch(cmds...)
+}
+
+// endSessionLoading hides the loading screen and invalidates any in-flight
+// animation tick.
+func (m *BasicStateModel) endSessionLoading() {
+	m.SessionLoadingVisible = false
+	m.sessionLoadingSeq++
+}
+
+// openWorkspaceSessionPicker opens the inline SessionBrowser preloaded with
+// running/unread sessions for directory (Step 2 after directory selection).
+func (m *BasicStateModel) openWorkspaceSessionPicker(directory string, rows []component.SessionBrowserRow, required bool, backToDir bool) (BasicStateModel, tea.Cmd) {
+	m.ModelSelectorVisible = false
+	m.Selection = nil
+	m.SettingsPaletteVisible = false
+	m.BackgroundDrawerOpen = false
+	m.ContextPanelVisible = false
+	m.InspectPanelVisible = false
+	m.ShortcutHelpVisible = false
+	m.DirBrowserVisible = false
+	listing := component.SessionBrowserClient(noHubListing{})
+	if client, ok := m.hubClient(); ok {
+		listing = browserListing{client: client, currentDirectory: directory}
+	}
+	m.SessionBrowser = component.NewWorkspaceSessionPickerModel(listing, directory, rows, required, backToDir)
+	m.SessionBrowserVisible = true
+	m.sessionBrowserBackToDir = backToDir
+	m.Focus = FocusSessionBrowser
+	m.InputBox.Blur()
+	m.resize(m.ViewWidth, m.ViewHeight)
+	var cmd tea.Cmd
+	if m.SessionBrowser.HasRunningRow() {
+		cmd = m.ensureBrowserSpinnerTick()
+	}
+	return *m, cmd
+}
+
 // openSessionBrowser opens the session browser inline below InputBox.
 func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	m.ModelSelectorVisible = false
@@ -152,15 +244,31 @@ func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	}
 	m.SessionBrowser = component.NewSessionBrowserModel(listing, current)
 	m.SessionBrowserVisible = true
+	m.sessionBrowserBackToDir = false
 	m.Focus = FocusSessionBrowser
 	m.InputBox.Blur()
 	m.resize(m.ViewWidth, m.ViewHeight)
 	return *m, m.SessionBrowser.Init()
 }
 
-// closeSessionBrowser dismisses the inline session browser.
+// closeSessionBrowser dismisses the inline session browser, or navigates back
+// to DirBrowser / displays a required hint when no session is attached yet.
 func (m *BasicStateModel) closeSessionBrowser() (BasicStateModel, tea.Cmd) {
+	if m.SessionBrowser.Required && m.currentSessionID() == "" {
+		if m.sessionBrowserBackToDir {
+			dir := m.SessionBrowser.CurrentDirectory
+			m.SessionBrowserVisible = false
+			m.sessionBrowserBackToDir = false
+			return m.openDirBrowser(dir, true, "")
+		}
+		m.SessionBrowserVisible = true
+		m.Focus = FocusSessionBrowser
+		m.SessionBrowser.Status = "select a session or press n for a new session (Ctrl+C to quit)"
+		m.resize(m.ViewWidth, m.ViewHeight)
+		return *m, nil
+	}
 	m.SessionBrowserVisible = false
+	m.sessionBrowserBackToDir = false
 	m.Focus = FocusInputBox
 	m.resize(m.ViewWidth, m.ViewHeight)
 	return *m, m.InputBox.Focus()
@@ -221,10 +329,20 @@ func (m *BasicStateModel) attachBrowserRow(row component.SessionBrowserRow, view
 			m.setRunningSession(prevID, true)
 		}
 	}
-	m.SessionBrowserVisible = false
-	m.Focus = FocusInputBox
-	m.resize(m.ViewWidth, m.ViewHeight)
-	return *m, func() tea.Msg { return runHubAttach(client, row, viewer) }
+	action := "Connecting to session"
+	if viewer {
+		action = "Joining session (viewer)"
+	}
+	loadCmd := m.beginSessionLoading(component.SessionLoadingSpec{
+		Action:       action,
+		SessionTitle: loadingRowTitle(row),
+		SessionID:    row.ID,
+		Directory:    formatLoadingDirectory(row.Directory),
+		State:        row.State,
+		Unread:       row.Unread,
+		Subtitle:     "Fetching transcript from hub…",
+	})
+	return *m, tea.Batch(loadCmd, func() tea.Msg { return runHubAttach(client, row, viewer) })
 }
 
 // AttachedSession carries the full result of attaching to a hub session
@@ -366,10 +484,12 @@ func (m *BasicStateModel) createBrowserSession(directory string) (BasicStateMode
 			m.setRunningSession(prevID, true)
 		}
 	}
-	m.SessionBrowserVisible = false
-	m.Focus = FocusInputBox
-	m.resize(m.ViewWidth, m.ViewHeight)
-	return *m, func() tea.Msg { return runHubCreate(client, directory) }
+	loadCmd := m.beginSessionLoading(component.SessionLoadingSpec{
+		Action:    "Opening new session",
+		Directory: formatLoadingDirectory(directory),
+		Subtitle:  "Creating session on hub…",
+	})
+	return *m, tea.Batch(loadCmd, func() tea.Msg { return runHubCreate(client, directory) })
 }
 
 // runHubCreate performs the RPC sequence of one create: sessions_create.
@@ -398,11 +518,21 @@ func runHubCreate(client HubClient, directory string) sessionBrowserCreateResult
 // the title is cleared before the shared attach completion runs.
 func (m *BasicStateModel) completeBrowserCreate(msg sessionBrowserCreateResultMsg) (BasicStateModel, tea.Cmd) {
 	if msg.Err != nil {
+		m.endSessionLoading()
 		m.SessionBrowserVisible = true
 		m.Focus = FocusSessionBrowser
 		m.SessionBrowser.Status = fmt.Sprintf("create failed: %v", msg.Err)
 		m.resize(m.ViewWidth, m.ViewHeight)
-		return *m, nil
+		restoreCmd := mainBufferClear()
+		if m.currentSessionID() != "" {
+			restoreCmd = m.rewriteMainBufferCmd()
+		}
+		if m.SessionBrowser.HasRunningRow() {
+			if spinCmd := m.ensureBrowserSpinnerTick(); spinCmd != nil {
+				return *m, tea.Batch(restoreCmd, spinCmd)
+			}
+		}
+		return *m, restoreCmd
 	}
 	m.SessionTitle = ""
 	attachMsg := sessionBrowserAttachResultMsg{
@@ -546,6 +676,7 @@ func (m *BasicStateModel) applyAttachedSession(
 // offer up.
 func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMsg) (BasicStateModel, tea.Cmd) {
 	if msg.Err != nil {
+		m.endSessionLoading()
 		m.SessionBrowserVisible = true
 		m.Focus = FocusSessionBrowser
 		if msg.ErrIsBusy {
@@ -554,20 +685,48 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 			m.SessionBrowser.Status = fmt.Sprintf("attach failed: %v", msg.Err)
 		}
 		m.resize(m.ViewWidth, m.ViewHeight)
-		return *m, nil
+		restoreCmd := mainBufferClear()
+		if m.currentSessionID() != "" {
+			restoreCmd = m.rewriteMainBufferCmd()
+		}
+		if m.SessionBrowser.HasRunningRow() {
+			if spinCmd := m.ensureBrowserSpinnerTick(); spinCmd != nil {
+				return *m, tea.Batch(restoreCmd, spinCmd)
+			}
+		}
+		return *m, restoreCmd
 	}
 	postCmds, err := m.applyAttachedSession(msg.Attach, msg.Window, msg.HasMore, msg.Row)
 	if err != nil {
+		m.endSessionLoading()
 		m.SessionError = "Conversation session switch failed"
-		return *m, nil
+		restoreCmd := mainBufferClear()
+		if m.currentSessionID() != "" {
+			restoreCmd = m.rewriteMainBufferCmd()
+		}
+		return *m, restoreCmd
 	}
+	m.endSessionLoading()
+	m.SessionBrowser.Required = false
+	m.sessionBrowserBackToDir = false
 	m.resize(m.ViewWidth, m.ViewHeight)
 	// The browser stole key routing and blurred the prompt bar; a completed
 	// attach must hand both back or typed turns land nowhere.
 	m.Focus = FocusInputBox
 	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus()}, postCmds...)
+	if !m.CommandsLoaded {
+		m.CommandsLoaded = true
+		if syncCmd := m.syncAgentCommandsCmd(); syncCmd != nil {
+			cmds = append(cmds, syncCmd)
+		}
+	}
 	if watchCmd := m.watchSessionCmd(msg.Attach); watchCmd != nil {
 		cmds = append(cmds, watchCmd)
+	}
+	if held := m.pendingDirInitialMessage; strings.TrimSpace(held) != "" {
+		m.pendingDirInitialMessage = ""
+		m.InitialMessage = held
+		cmds = append(cmds, func() tea.Msg { return initialPromptMsg{content: held} })
 	}
 	return *m, tea.Batch(cmds...)
 }

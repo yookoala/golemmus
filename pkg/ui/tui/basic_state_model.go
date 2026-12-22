@@ -40,6 +40,7 @@ type BasicStateModel struct {
 	ExecutorsPopup            component.ExecutorsPopupModel
 	SessionBrowser            component.SessionBrowserModel
 	DirBrowser                component.DirBrowserModel
+	SessionLoading            component.SessionLoadingModel
 	RewindPicker              component.RewindPickerModel
 	QueueOverlay              component.QueueOverlayModel
 	QueueOverlayVisible       bool
@@ -61,6 +62,9 @@ type BasicStateModel struct {
 	SettingsPaletteVisible    bool
 	ExecutorsPopupVisible     bool
 	SessionBrowserVisible     bool
+	sessionBrowserBackToDir   bool
+	SessionLoadingVisible     bool
+	sessionLoadingSeq         uint64
 	DirBrowserVisible         bool
 	dirBrowserSwitchInFlight  bool
 	pendingDirResume          bool
@@ -88,6 +92,17 @@ type BasicStateModel struct {
 const stopConfirmationWindow = 2 * time.Second
 const quitConfirmWindow = 2 * time.Second
 const quitConfirmRunningWindow = 5 * time.Second
+const sessionLoadingTickInterval = 80 * time.Millisecond
+
+type sessionLoadingTickMsg struct {
+	seq uint64
+}
+
+func sessionLoadingTickCmd(seq uint64) tea.Cmd {
+	return tea.Tick(sessionLoadingTickInterval, func(time.Time) tea.Msg {
+		return sessionLoadingTickMsg{seq: seq}
+	})
+}
 const tuiSettingsCommand = agent.CommandName("settings")
 const tuiExecutorsCommand = agent.CommandName("executors")
 const tuiSessionsCommand = agent.CommandName("sessions")
@@ -686,7 +701,30 @@ func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataC
 			m.pendingInitCmds = cmds
 		}
 	}
-	if strings.TrimSpace(m.SessionDirectory) == "" {
+	hasPendingPick := false
+	if picker, ok := client.(interface {
+		PendingSessionPick() (string, []component.SessionBrowserRow, bool)
+	}); ok {
+		if pickDir, pickRows, ok := picker.PendingSessionPick(); ok && len(pickRows) > 0 {
+			hasPendingPick = true
+			if hub, isHub := m.hubClient(); isHub {
+				m.pendingDirInitialMessage = initialMessage
+				m.InitialMessage = ""
+				listing := browserListing{client: hub, currentDirectory: pickDir}
+				m.SessionBrowser = component.NewWorkspaceSessionPickerModel(listing, pickDir, pickRows, true, false)
+				m.SessionBrowserVisible = true
+				m.sessionBrowserBackToDir = false
+				m.Focus = FocusSessionBrowser
+				m.InputBox.Blur()
+				if m.SessionBrowser.HasRunningRow() {
+					if spinCmd := m.ensureBrowserSpinnerTick(); spinCmd != nil {
+						m.pendingInitCmds = append(m.pendingInitCmds, spinCmd)
+					}
+				}
+			}
+		}
+	}
+	if !hasPendingPick && strings.TrimSpace(m.SessionDirectory) == "" {
 		if hub, ok := m.hubClient(); ok {
 			m.pendingDirInitialMessage = initialMessage
 			m.InitialMessage = ""
@@ -815,11 +853,21 @@ func closeFinalSessionModel(final tea.Model, fallback *GlobalState) {
 	}
 }
 
+func (m BasicStateModel) awaitingInitialSession() bool {
+	if m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "" {
+		return true
+	}
+	if m.SessionBrowserVisible && m.SessionBrowser.Required && m.currentSessionID() == "" {
+		return true
+	}
+	return false
+}
+
 func (m BasicStateModel) Init() tea.Cmd {
 	cmds := []tea.Cmd{m.InputBox.Init()}
 	cmds = append(cmds, m.GlobalState.InitCommands()...)
 	cmds = append(cmds, m.pendingInitCmds...)
-	if !(m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "") {
+	if !m.awaitingInitialSession() {
 		if cmd := m.refreshQueue(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -829,7 +877,7 @@ func (m BasicStateModel) Init() tea.Cmd {
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var initCommandsCmd tea.Cmd
-	if !m.CommandsLoaded && !(m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "") {
+	if !m.CommandsLoaded && !m.awaitingInitialSession() && !m.SessionLoadingVisible {
 		m.CommandsLoaded = true
 		initCommandsCmd = m.syncAgentCommandsCmd()
 	}
@@ -1171,6 +1219,14 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.selectDirBrowserDirectory(msg.Directory)
 	case component.DirBrowserCloseMsg:
 		return m.closeDirBrowser()
+	case sessionLoadingTickMsg:
+		if !m.SessionLoadingVisible || msg.seq != m.sessionLoadingSeq {
+			return m, nil
+		}
+		m.SessionLoading.Advance()
+		return m, sessionLoadingTickCmd(m.sessionLoadingSeq)
+	case dirSessionsCheckResultMsg:
+		return m.handleDirSessionsCheckResult(msg)
 	case dirBrowserSwitchResultMsg:
 		return m.completeDirBrowserSwitch(msg)
 	case dirChdirDirectResultMsg:
@@ -1479,6 +1535,9 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+c" || msg.String() == "ctrl+d" {
 			return m.handleQuitShortcut(msg.String())
+		}
+		if m.SessionLoadingVisible {
+			return m, nil
 		}
 		if m.ShortcutHelpVisible {
 			var cmd tea.Cmd
@@ -2129,7 +2188,7 @@ func (m BasicStateModel) quitBlockerReason() string {
 		return "Cancellation is still waiting on the hub"
 	case m.GlobalState.isSandboxInitiating():
 		return "Sandbox is still starting"
-	case m.SessionBrowserVisible || m.RewindPickerVisible || m.DirBrowserVisible:
+	case m.SessionLoadingVisible || m.SessionBrowserVisible || m.RewindPickerVisible || m.DirBrowserVisible:
 		return "Waiting for hub response"
 	case m.SessionError != "":
 		return "Hub connection dropped or unresponsive"
@@ -2140,7 +2199,7 @@ func (m BasicStateModel) quitBlockerReason() string {
 
 func (m BasicStateModel) hasAnyOverlayOpen() bool {
 	return m.ModelSelectorVisible || m.SettingsPaletteVisible ||
-		m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.DirBrowserVisible ||
+		m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.SessionLoadingVisible || m.DirBrowserVisible ||
 		m.RewindPickerVisible || m.BackgroundDrawerOpen || m.ContextPanelVisible ||
 		m.InspectPanelVisible || m.QueueOverlayVisible || m.ShortcutHelpVisible
 }
@@ -2464,6 +2523,9 @@ func (m *BasicStateModel) resize(width, height int) {
 	}
 	if m.RewindPickerVisible {
 		m.RewindPicker.SetSize(width, height)
+	}
+	if m.SessionLoadingVisible {
+		m.SessionLoading.SetSize(width, height)
 	}
 }
 
@@ -2811,6 +2873,16 @@ func (m BasicStateModel) View() string {
 
 	width := m.GlobalState.ViewWidth
 	height := m.GlobalState.ViewHeight
+
+	if m.SessionLoadingVisible {
+		if m.ForceQuitPromptVisible {
+			loading := m.SessionLoading
+			loading.SetSize(width, max(1, height-1))
+			body := truncateLayoutWidth(loading.View(), width)
+			return attachBottomPromptBar(body, renderForceQuitPromptBar(m.ForceQuitPromptReason, m.ForceQuitSelectedYes, width), width, height)
+		}
+		return truncateLayoutWidth(m.SessionLoading.View(), width)
+	}
 
 	// Heavy full-screen flows run in the alternate screen buffer and render
 	// directly across the full viewport without overlaying the inline view.

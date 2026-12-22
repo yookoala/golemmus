@@ -600,3 +600,99 @@ func TestSessionBrowserTruncationAndRightAlignedTimestamp(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterRunningOrUnreadSessionsOrdering(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	rows := []SessionBrowserRow{
+		{ID: "idle-read", State: "idle", Unread: false, UpdatedAt: now},
+		{ID: "unread-old", State: "idle", Unread: true, UpdatedAt: now.Add(-2 * time.Hour)},
+		{ID: "attached-read", State: "attached", Live: true, Unread: false, UpdatedAt: now.Add(-1 * time.Minute)},
+		{ID: "running-old", State: "running", Live: true, UpdatedAt: now.Add(-30 * time.Minute)},
+		{ID: "unread-new", State: "idle", Unread: true, UpdatedAt: now.Add(-10 * time.Minute)},
+		{ID: "running-new", State: "running", Live: true, UpdatedAt: now.Add(-5 * time.Minute)},
+		{ID: "attached-unread", State: "attached", Live: true, Unread: true, UpdatedAt: now.Add(-1 * time.Hour)},
+	}
+
+	if !HasRunningOrUnreadSessions(rows) {
+		t.Fatal("HasRunningOrUnreadSessions() = false, want true")
+	}
+	if HasRunningOrUnreadSessions([]SessionBrowserRow{rows[0], rows[2]}) {
+		t.Fatal("HasRunningOrUnreadSessions() = true for read idle/attached rows, want false")
+	}
+
+	got := FilterRunningOrUnreadSessions(rows)
+	wantIDs := []string{"running-new", "running-old", "unread-new", "attached-unread", "unread-old"}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("FilterRunningOrUnreadSessions returned %d rows (%+v), want %d", len(got), got, len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if got[i].ID != want {
+			t.Fatalf("filtered[%d].ID = %q, want %q (all=%+v)", i, got[i].ID, want, got)
+		}
+	}
+}
+
+func TestNewWorkspaceSessionPickerModel(t *testing.T) {
+	dir := "/srv/app"
+	rows := []SessionBrowserRow{
+		{ID: "s-run", Directory: dir, Title: "Active build", State: "running", Live: true},
+		{ID: "s-unread", Directory: dir, Title: "Finished deploy", State: "idle", Unread: true},
+	}
+	client := &browserTestClient{
+		rows: map[string][]SessionBrowserRow{
+			SessionBrowserScopeAll: append(append([]SessionBrowserRow(nil), rows...), SessionBrowserRow{ID: "s-other", Directory: "/srv/other", Title: "Other", State: "idle"}),
+		},
+		directories: []string{dir, "/srv/other"},
+	}
+
+	// 1. Back-to-dir mode (Step 2 after DirBrowser).
+	m := NewWorkspaceSessionPickerModel(client, dir, rows, true, true)
+	if m.Loading || m.Selected != 1 || len(m.Rows) != 2 || !m.Required || !m.BackToDir {
+		t.Fatalf("unexpected picker init state: loading=%v selected=%d rows=%d required=%v backToDir=%v",
+			m.Loading, m.Selected, len(m.Rows), m.Required, m.BackToDir)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "Active / Unread Sessions — /srv/app") {
+		t.Fatalf("missing workspace picker header:\n%s", view)
+	}
+	if !strings.Contains(view, "+ New session") || !strings.Contains(view, "Active build") || !strings.Contains(view, "Finished deploy") {
+		t.Fatalf("missing picker rows:\n%s", view)
+	}
+	if !strings.Contains(view, "esc back") {
+		t.Fatalf("expected 'esc back' footer hint when BackToDir=true:\n%s", view)
+	}
+
+	// Pressing Enter attaches the selected running row (index 1).
+	_, cmd := sendBrowserKey(t, m, "enter")
+	attachMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserAttachMsg)
+	if !ok || attachMsg.Row.ID != "s-run" {
+		t.Fatalf("Enter on picker emitted %#v, want attach s-run", attachMsg)
+	}
+
+	// Pressing 'n' creates a new session in /srv/app.
+	_, cmd = sendBrowserKey(t, m, "n")
+	createMsg, ok := runBrowserCmd(t, cmd).(SessionBrowserCreateMsg)
+	if !ok || createMsg.Directory != dir {
+		t.Fatalf("'n' on picker emitted %#v, want create in %q", createMsg, dir)
+	}
+
+	// Pressing Tab clears TitleOverride and cycles to all directories.
+	m, cmd = sendBrowserKey(t, m, "tab")
+	if m.TitleOverride != "" || m.ScopeDirectory() != SessionBrowserScopeAll {
+		t.Fatalf("Tab did not switch scope / clear TitleOverride: title=%q scope=%q", m.TitleOverride, m.ScopeDirectory())
+	}
+	m, _ = m.Update(runBrowserCmd(t, cmd))
+	if !strings.Contains(ansi.Strip(m.View()), "Sessions — all directories") {
+		t.Fatalf("expected normal scope header after Tab:\n%s", ansi.Strip(m.View()))
+	}
+
+	// 2. Required without BackToDir (--dir startup mode).
+	mReq := NewWorkspaceSessionPickerModel(client, dir, rows, true, false)
+	reqView := ansi.Strip(mReq.View())
+	if strings.Contains(reqView, "esc close") || strings.Contains(reqView, "esc back") {
+		t.Fatalf("required startup picker should not advertise esc close/back:\n%s", reqView)
+	}
+	if !strings.Contains(reqView, "ctrl+c quit") {
+		t.Fatalf("required startup picker should show ctrl+c quit hint:\n%s", reqView)
+	}
+}

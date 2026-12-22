@@ -2,6 +2,7 @@ package component
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -116,7 +117,85 @@ type SessionBrowserModel struct {
 	Width         int
 	Height        int
 	Now           func() time.Time
-	spinner       spinner.Model
+	// TitleOverride, when non-empty, replaces the default "Sessions — <scope>"
+	// header (used by the Step 2 workspace session picker).
+	TitleOverride string
+	// Required indicates that no session is attached yet; Esc still emits
+	// SessionBrowserCloseMsg so the owner decides whether to navigate back to
+	// DirBrowser or keep the picker open with a required hint.
+	Required bool
+	// BackToDir indicates that Esc navigates back to the Directory Browser.
+	BackToDir bool
+	spinner   spinner.Model
+}
+
+// FilterRunningOrUnreadSessions returns rows that are currently running
+// (State == "running") or marked unread (Unread == true), ordered with running
+// rows first, then unread rows, preserving newest-first UpdatedAt order within
+// each group.
+func FilterRunningOrUnreadSessions(rows []SessionBrowserRow) []SessionBrowserRow {
+	var filtered []SessionBrowserRow
+	for _, row := range rows {
+		if row.State == "running" || row.Unread {
+			filtered = append(filtered, row)
+		}
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		iRunning := filtered[i].State == "running"
+		jRunning := filtered[j].State == "running"
+		if iRunning != jRunning {
+			return iRunning
+		}
+		if !filtered[i].UpdatedAt.Equal(filtered[j].UpdatedAt) {
+			return filtered[i].UpdatedAt.After(filtered[j].UpdatedAt)
+		}
+		return false
+	})
+	return filtered
+}
+
+// HasRunningOrUnreadSessions reports whether rows contains at least one
+// running or unread session.
+func HasRunningOrUnreadSessions(rows []SessionBrowserRow) bool {
+	for _, row := range rows {
+		if row.State == "running" || row.Unread {
+			return true
+		}
+	}
+	return false
+}
+
+// NewWorkspaceSessionPickerModel builds a preloaded inline session picker for
+// Step 2 (after directory selection or `--dir` startup), listing the already-
+// fetched running/unread sessions alongside the pinned "+ New session [n]"
+// strip without requiring a second sessions_list round-trip.
+func NewWorkspaceSessionPickerModel(client SessionBrowserClient, directory string, rows []SessionBrowserRow, required bool, backToDir bool) SessionBrowserModel {
+	scopes := []string{SessionBrowserScopeCurrent, SessionBrowserScopeAll}
+	title := "Active / Unread Sessions"
+	if directory != "" {
+		scopes = []string{directory, SessionBrowserScopeAll}
+		title = fmt.Sprintf("Active / Unread Sessions — %s", directory)
+	}
+	copied := append([]SessionBrowserRow(nil), rows...)
+	selected := 1
+	if len(copied) == 0 {
+		selected = 0
+	}
+	return SessionBrowserModel{
+		Client:           client,
+		CurrentDirectory: directory,
+		Scopes:           scopes,
+		Scope:            0,
+		Rows:             copied,
+		Selected:         selected,
+		Loading:          false,
+		Width:            68,
+		Height:           10,
+		TitleOverride:    title,
+		Required:         required,
+		BackToDir:        backToDir,
+		spinner:          spinner.New(spinner.WithSpinner(ClockwiseDot)),
+	}
 }
 
 // NewSessionBrowserModel builds the browser for one client-attached directory.
@@ -345,6 +424,7 @@ func (m SessionBrowserModel) Update(msg tea.Msg) (SessionBrowserModel, tea.Cmd) 
 			if msg.String() == "shift+tab" {
 				delta = -1
 			}
+			m.TitleOverride = ""
 			m.cycleScope(delta)
 			m.Status = ""
 			m.Loading = true
@@ -486,6 +566,9 @@ func (m SessionBrowserModel) View() string {
 	lines := make([]string, 0, visible+3)
 	if showHeader {
 		header := fmt.Sprintf("Sessions — %s", m.ScopeLabel())
+		if m.TitleOverride != "" {
+			header = m.TitleOverride
+		}
 		if m.Loading {
 			header += "  (loading…)"
 		}
@@ -504,9 +587,18 @@ func (m SessionBrowserModel) View() string {
 		lines = append(lines, browserStyledRow("no sessions", width, browserRowStyle(false)))
 	}
 	if showFooter {
-		footer := "n new · enter attach · v view · d delete · tab scope · esc close"
+		enterHint := "enter attach"
 		if m.createSelected() {
-			footer = "n new · enter create · v view · d delete · tab scope · esc close"
+			enterHint = "enter create"
+		}
+		var footer string
+		switch {
+		case m.BackToDir:
+			footer = fmt.Sprintf("n new · %s · v view · d delete · tab scope · esc back", enterHint)
+		case m.Required:
+			footer = fmt.Sprintf("n new · %s · v view · tab scope · ctrl+c quit", enterHint)
+		default:
+			footer = fmt.Sprintf("n new · %s · v view · d delete · tab scope · esc close", enterHint)
 		}
 		if m.Status != "" {
 			footer = m.Status

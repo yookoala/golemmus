@@ -23,6 +23,16 @@ type dirBrowserSwitchResultMsg struct {
 	Err       error
 }
 
+// dirSessionsCheckResultMsg delivers the async sessions_list check for a
+// directory selected in the Directory Browser or `/chdir <path>` so the TUI
+// can present the Step 2 workspace session picker when running/unread sessions
+// exist.
+type dirSessionsCheckResultMsg struct {
+	Directory string
+	Rows      []component.SessionBrowserRow
+	Err       error
+}
+
 // dirChdirDirectResultMsg delivers the hub_dirs validation result for `/chdir <path>`.
 type dirChdirDirectResultMsg struct {
 	RequestedPath string
@@ -316,15 +326,64 @@ func (m *BasicStateModel) selectDirBrowserDirectory(directory string) (BasicStat
 		}
 	}
 	tryResume := m.pendingDirResume && strings.TrimSpace(m.SessionDirectory) == "" && m.currentSessionID() == ""
+	if tryResume {
+		return m.startDirSessionSwitch(selectedDir, true)
+	}
 	m.dirBrowserSwitchInFlight = true
 	if m.DirBrowserVisible {
 		m.DirBrowser.Warning = ""
-		m.DirBrowser.Status = "Opening session in " + selectedDir + "…"
+		m.DirBrowser.Status = "Checking sessions in " + selectedDir + "…"
 		m.resize(m.ViewWidth, m.ViewHeight)
 	}
 	return *m, func() tea.Msg {
-		return runHubDirSwitch(client, selectedDir, tryResume)
+		rows, err := client.SessionsList(selectedDir)
+		return dirSessionsCheckResultMsg{
+			Directory: selectedDir,
+			Rows:      rows,
+			Err:       err,
+		}
 	}
+}
+
+func (m *BasicStateModel) handleDirSessionsCheckResult(msg dirSessionsCheckResultMsg) (BasicStateModel, tea.Cmd) {
+	m.dirBrowserSwitchInFlight = false
+	if msg.Err == nil {
+		if filtered := component.FilterRunningOrUnreadSessions(msg.Rows); len(filtered) > 0 {
+			required := m.currentSessionID() == ""
+			backToDir := m.DirBrowserVisible && required
+			m.DirBrowserVisible = false
+			m.DirBrowser.Status = ""
+			return m.openWorkspaceSessionPicker(msg.Directory, filtered, required, backToDir)
+		}
+	}
+	return m.startDirSessionSwitch(msg.Directory, false)
+}
+
+func (m *BasicStateModel) startDirSessionSwitch(directory string, tryResume bool) (BasicStateModel, tea.Cmd) {
+	client, ok := m.hubClient()
+	if !ok {
+		if m.DirBrowserVisible {
+			m.DirBrowser.Warning = "session create needs a hub connection"
+		} else {
+			m.OutputBox.AppendError(errors.New("session create needs a hub connection"))
+		}
+		return *m, nil
+	}
+	m.dirBrowserSwitchInFlight = true
+	action := "Opening new session"
+	subtitle := "Creating session on hub…"
+	if tryResume {
+		action = "Resuming session"
+		subtitle = "Restoring latest session from hub…"
+	}
+	loadCmd := m.beginSessionLoading(component.SessionLoadingSpec{
+		Action:    action,
+		Directory: formatLoadingDirectory(directory),
+		Subtitle:  subtitle,
+	})
+	return *m, tea.Batch(loadCmd, func() tea.Msg {
+		return runHubDirSwitch(client, directory, tryResume)
+	})
 }
 
 func runHubDirSwitch(client HubClient, directory string, tryResume bool) dirBrowserSwitchResultMsg {
@@ -366,16 +425,15 @@ func runHubDirSwitch(client HubClient, directory string, tryResume bool) dirBrow
 func (m *BasicStateModel) completeDirBrowserSwitch(msg dirBrowserSwitchResultMsg) (BasicStateModel, tea.Cmd) {
 	m.dirBrowserSwitchInFlight = false
 	if msg.Err != nil {
+		m.endSessionLoading()
 		errText := fmt.Sprintf("open session failed: %v", msg.Err)
-		if !m.DirBrowserVisible {
-			fallback := strings.TrimSpace(m.SessionDirectory)
-			return m.openDirBrowser(fallback, fallback == "", errText)
+		restoreCmd := mainBufferClear()
+		if m.currentSessionID() != "" {
+			restoreCmd = m.rewriteMainBufferCmd()
 		}
-		m.DirBrowser.Status = ""
-		m.DirBrowser.Warning = errText
-		m.Focus = FocusDirBrowser
-		m.resize(m.ViewWidth, m.ViewHeight)
-		return *m, nil
+		fallback := strings.TrimSpace(m.SessionDirectory)
+		updated, openCmd := m.openDirBrowser(fallback, fallback == "", errText)
+		return updated, tea.Batch(restoreCmd, openCmd)
 	}
 	m.pendingDirResume = false
 	m.pendingDirWarning = ""
@@ -389,13 +447,16 @@ func (m *BasicStateModel) completeDirBrowserSwitch(msg dirBrowserSwitchResultMsg
 		component.SessionBrowserRow{ID: msg.Attach.SessionID, Directory: msg.Directory},
 	)
 	if err != nil {
-		m.DirBrowserVisible = true
-		m.Focus = FocusDirBrowser
-		m.DirBrowser.Status = ""
-		m.DirBrowser.Warning = fmt.Sprintf("open session failed: %v", err)
-		m.resize(m.ViewWidth, m.ViewHeight)
-		return *m, nil
+		m.endSessionLoading()
+		restoreCmd := mainBufferClear()
+		if m.currentSessionID() != "" {
+			restoreCmd = m.rewriteMainBufferCmd()
+		}
+		fallback := strings.TrimSpace(m.SessionDirectory)
+		updated, openCmd := m.openDirBrowser(fallback, fallback == "", fmt.Sprintf("open session failed: %v", err))
+		return updated, tea.Batch(restoreCmd, openCmd)
 	}
+	m.endSessionLoading()
 	m.DirBrowserVisible = false
 	m.DirBrowser.Required = false
 	m.DirBrowser.Status = ""

@@ -267,15 +267,26 @@ func TestHubDirSwitchNoDeadlockWithPrioritizedNotifications(t *testing.T) {
 		}()
 	}
 
-	// Start directory switch -> spawns async sessions_create RPC.
+	// Start directory switch -> checks sessions_list first, then spawns async sessions_create RPC.
 	model, switchCmd := model.selectDirBrowserDirectory("/work/project")
 	runCmd(switchCmd)
+
+	listReq := fake.awaitRequest(t)
+	if listReq.Method != wire.MethodSessionsList {
+		t.Fatalf("first request = %q, want %q", listReq.Method, wire.MethodSessionsList)
+	}
+	fake.respond(wire.Response{ID: listReq.ID, Result: mustJSON(t, []wire.SessionRuntimeInfo{})})
+	// Deliver dirSessionsCheckResultMsg to model.Update so it launches sessions_create.
+	checkMsg := <-eventLoopCh
+	updatedAfterCheck, nextCmd := model.Update(checkMsg)
+	model = updatedAfterCheck.(BasicStateModel)
+	runCmd(nextCmd)
 
 	// Hub receives sessions_create and writes the response immediately followed
 	// by session_state and queue_update notifications (matching conn.serveWriter).
 	createReq := fake.awaitRequest(t)
 	if createReq.Method != wire.MethodSessionsCreate {
-		t.Fatalf("first request = %q, want %q", createReq.Method, wire.MethodSessionsCreate)
+		t.Fatalf("second request = %q, want %q", createReq.Method, wire.MethodSessionsCreate)
 	}
 	attachResult := wire.SessionsAttachResult{
 		SessionID: "sess-deadlock-repro",

@@ -150,6 +150,37 @@ func (c *dirBrowserFlowTestClient) CommitHubRestore(attachID string) (wire.Prepa
 	return c.browserFlowTestClient.CommitHubRestore(attachID)
 }
 
+// completeDirSwitchCmd runs the async directory switch command chain
+// (dirSessionsCheckResultMsg -> optional Loading batch -> dirBrowserSwitchResultMsg)
+// and returns the updated model plus the final post-switch command.
+func completeDirSwitchCmd(t *testing.T, m BasicStateModel, cmd tea.Cmd) (BasicStateModel, tea.Cmd) {
+	t.Helper()
+	var lastPostCmd tea.Cmd
+	pending := []tea.Cmd{cmd}
+	for len(pending) > 0 {
+		next := pending[0]
+		pending = pending[1:]
+		if next == nil {
+			continue
+		}
+		for _, msg := range collectBatchMsgs(next) {
+			switch msg.(type) {
+			case dirSessionsCheckResultMsg:
+				updated, follow := m.Update(msg)
+				m = updated.(BasicStateModel)
+				if follow != nil {
+					pending = append(pending, follow)
+				}
+			case dirBrowserSwitchResultMsg:
+				updated, follow := m.Update(msg)
+				m = updated.(BasicStateModel)
+				lastPostCmd = follow
+			}
+		}
+	}
+	return m, lastPostCmd
+}
+
 func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *testing.T) {
 	origHost := HubRemoteHost()
 	SetHubRemoteHost("devbox")
@@ -281,8 +312,8 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 	if switchCmd == nil {
 		t.Fatal("DirBrowserSelectMsg did not emit switch command")
 	}
-	updated, postCmd := m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	var postCmd tea.Cmd
+	m, postCmd = completeDirSwitchCmd(t, m, switchCmd)
 
 	if m.DirBrowserVisible || m.Focus != FocusInputBox {
 		t.Fatalf("after select: visible=%v focus=%v", m.DirBrowserVisible, m.Focus)
@@ -378,8 +409,8 @@ func TestDirBrowserAutoOpenWithPendingResumeAndFallback(t *testing.T) {
 	}
 	updated, switchCmd := m.Update(component.DirBrowserSelectMsg{Directory: "/home/alice/app"})
 	m = updated.(BasicStateModel)
-	updated, postCmd := m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	var postCmd tea.Cmd
+	m, postCmd = completeDirSwitchCmd(t, m, switchCmd)
 
 	if len(client.createCalls) != 0 {
 		t.Fatalf("expected resume without CreateSession, got createCalls=%v", client.createCalls)
@@ -407,8 +438,7 @@ func TestDirBrowserAutoOpenWithPendingResumeAndFallback(t *testing.T) {
 	}
 	updated, switchCmd = m2.Update(component.DirBrowserSelectMsg{Directory: "/home/alice/empty"})
 	m2 = updated.(BasicStateModel)
-	updated, _ = m2.Update(switchCmd())
-	m2 = updated.(BasicStateModel)
+	m2, _ = completeDirSwitchCmd(t, m2, switchCmd)
 
 	if len(client2.newestCalls) != 1 || client2.newestCalls[0] != "/home/alice/empty" {
 		t.Fatalf("expected NewestAvailableSession lookup first, got %v", client2.newestCalls)
@@ -509,8 +539,7 @@ func TestChdirCommandSwitchNoOpEscAndBackgroundRunning(t *testing.T) {
 	m.Receiving = true
 	updated, switchCmd := m.Update(component.DirBrowserSelectMsg{Directory: "/work/b"})
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	m, _ = completeDirSwitchCmd(t, m, switchCmd)
 	if m.SessionDirectory != "/work/b" || m.SessionID != "sess-work-b" {
 		t.Fatalf("after switch to /work/b: dir=%q id=%q", m.SessionDirectory, m.SessionID)
 	}
@@ -539,8 +568,7 @@ func TestChdirWithPathArgumentValidAndInvalid(t *testing.T) {
 	m = updated.(BasicStateModel)
 	updated, switchCmd := m.Update(directCmd())
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	m, _ = completeDirSwitchCmd(t, m, switchCmd)
 	if m.SessionDirectory != "/home/alice/b" || m.DirBrowserVisible {
 		t.Fatalf("direct /chdir ~/b failed: dir=%q visible=%v", m.SessionDirectory, m.DirBrowserVisible)
 	}
@@ -575,8 +603,7 @@ func TestDirBrowserCreateSessionErrorKeepsBrowserOpenAndPreservesInitialMessage(
 	}
 	updated, switchCmd := m.Update(component.DirBrowserSelectMsg{Directory: "/root/secret"})
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	m, _ = completeDirSwitchCmd(t, m, switchCmd)
 
 	if !m.DirBrowserVisible || m.Focus != FocusDirBrowser {
 		t.Fatalf("CreateSession error must keep DirBrowser open: visible=%v focus=%v", m.DirBrowserVisible, m.Focus)
@@ -710,8 +737,7 @@ func TestChdirInSimulationModeWorksEndToEnd(t *testing.T) {
 	if switchCmd == nil {
 		t.Fatal("sim /chdir <path> did not return switch command")
 	}
-	updated, _ = m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	m, _ = completeDirSwitchCmd(t, m, switchCmd)
 	if m.DirBrowserVisible || m.Focus != FocusInputBox {
 		t.Fatalf("sim /chdir <path> left browser open: visible=%v focus=%v warn=%q", m.DirBrowserVisible, m.Focus, m.DirBrowser.Warning)
 	}
@@ -754,8 +780,7 @@ func TestChdirRelativePathResolvesAgainstSessionDirectory(t *testing.T) {
 		m = updated.(BasicStateModel)
 		updated, switchCmd := m.Update(directCmd())
 		m = updated.(BasicStateModel)
-		updated, _ = m.Update(switchCmd())
-		m = updated.(BasicStateModel)
+		m, _ = completeDirSwitchCmd(t, m, switchCmd)
 		if len(client.hubDirsCalls) != before+1 || client.hubDirsCalls[before].Path != tc.wantQuery {
 			t.Fatalf("%q queried HubDirs path = %+v, want %q", tc.input, client.hubDirsCalls[before:], tc.wantQuery)
 		}
@@ -834,8 +859,7 @@ func TestDirBrowserStartupLandsOnRecentAndStartsFreshSession(t *testing.T) {
 	m = updated.(BasicStateModel)
 	updated, switchCmd := m.Update(selectCmd())
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	m, _ = completeDirSwitchCmd(t, m, switchCmd)
 
 	if len(client.createCalls) != 1 || client.createCalls[0] != "/home/alice/alpha" {
 		t.Fatalf("CreateSession calls = %v, want [/home/alice/alpha]", client.createCalls)
@@ -952,8 +976,7 @@ func TestDirBrowserRecentToBrowseSwitchAndMkdirEndToEnd(t *testing.T) {
 	m = updated.(BasicStateModel)
 	updated, switchCmd := m.Update(selectCmd())
 	m = updated.(BasicStateModel)
-	updated, _ = m.Update(switchCmd())
-	m = updated.(BasicStateModel)
+	m, _ = completeDirSwitchCmd(t, m, switchCmd)
 
 	if m.DirBrowserVisible || m.SessionDirectory != "/home/alice/brand-new" {
 		t.Fatalf("after select new dir: visible=%v dir=%q", m.DirBrowserVisible, m.SessionDirectory)

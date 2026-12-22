@@ -19,7 +19,7 @@ var (
 )
 
 func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
-	if m.InAltScreenOverlay || !m.Initialized || m.ViewWidth <= 0 || m.Conversation == nil || m.Conversation.Transcript == nil {
+	if m.InAltScreenOverlay || m.SessionLoadingVisible || !m.Initialized || m.ViewWidth <= 0 || m.Conversation == nil || m.Conversation.Transcript == nil {
 		return nil
 	}
 	if m.PendingMainBufferClear {
@@ -27,7 +27,7 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 	}
 	var cmds []tea.Cmd
 	if !m.WelcomeBannerPrinted {
-		if m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "" {
+		if m.awaitingInitialSession() {
 			return nil
 		}
 		m.WelcomeBannerPrinted = true

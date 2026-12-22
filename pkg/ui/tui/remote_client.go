@@ -114,9 +114,13 @@ type RemoteAgentClient struct {
 	queueHandler       func(wire.QueueUpdateParams)
 	queueNoticeHandler func(wire.QueueNoticeParams)
 	queuePromptHandler func(wire.QueuePromptParams)
-	initialAttachMu    sync.Mutex
-	initialAttach      *AttachedSession
-	pendingResume      atomic.Bool
+	initialAttachMu        sync.Mutex
+	initialAttach          *AttachedSession
+	pendingResume          atomic.Bool
+	pendingSessionPickMu   sync.Mutex
+	pendingSessionPickDir  string
+	pendingSessionPickRows []component.SessionBrowserRow
+	hasPendingSessionPick  bool
 	// attachParams carries the TUI-side agent configuration (the hub-path
 	// --system-prompt/--agent flags) forwarded with every sessions_attach;
 	// the hub applies it only when it constructs the session's runtime.
@@ -1697,6 +1701,28 @@ func (c *RemoteAgentClient) SetPendingResume(resume bool) {
 // selects a working directory in the inline Directory Browser.
 func (c *RemoteAgentClient) PendingResume() bool {
 	return c.pendingResume.Load()
+}
+
+// SetPendingSessionPick stores running/unread sessions found for directory at
+// CLI startup (`--dir` / `ssh://host/path` / `--hub`) so the TUI presents the
+// Step 2 workspace session picker instead of creating a new session eagerly.
+func (c *RemoteAgentClient) SetPendingSessionPick(directory string, rows []component.SessionBrowserRow) {
+	c.pendingSessionPickMu.Lock()
+	c.pendingSessionPickDir = directory
+	c.pendingSessionPickRows = append([]component.SessionBrowserRow(nil), rows...)
+	c.hasPendingSessionPick = true
+	c.pendingSessionPickMu.Unlock()
+}
+
+// PendingSessionPick reports the pre-fetched running/unread sessions queued at
+// startup for the Step 2 workspace session picker, if any.
+func (c *RemoteAgentClient) PendingSessionPick() (string, []component.SessionBrowserRow, bool) {
+	c.pendingSessionPickMu.Lock()
+	defer c.pendingSessionPickMu.Unlock()
+	if !c.hasPendingSessionPick {
+		return "", nil, false
+	}
+	return c.pendingSessionPickDir, append([]component.SessionBrowserRow(nil), c.pendingSessionPickRows...), true
 }
 
 // TranscriptTail fetches one page of the hub conversation transcript. limit
