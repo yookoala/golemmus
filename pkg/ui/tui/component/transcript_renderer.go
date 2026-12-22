@@ -316,7 +316,7 @@ func isTranscriptItemFinalizedForMainBuffer(item transcript.Item, bashStates map
 				return true
 			}
 		}
-		if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
+		if item.Tool != nil && isSubagentSpawnTool(item.Tool.Name) {
 			if _, info := resolveSpawnSubagentInfo(item, subagentInfos); info != nil && info.Background {
 				return true
 			}
@@ -734,7 +734,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 			key.inlineBashKey = inlineBashCacheFragment(bashState, liveBash, opts.canTerminateBash)
 		}
 		var subagentInfo *SubagentWidgetInfo
-		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && item.Tool.Name == "spawn_subagent" {
+		if item.Kind == transcript.KindToolInvocation && item.Tool != nil && isSubagentSpawnTool(item.Tool.Name) {
 			if sid, info := resolveSpawnSubagentInfo(item, opts.subagentInfos); sid != "" {
 				key.subagentInfoKey = sid + "|" + subagentInfoCacheFragment(info)
 				if info != nil {
@@ -849,7 +849,7 @@ func renderTranscriptWithOptions(snapshot transcript.Snapshot, width int, captur
 							itemActionBars = append(itemActionBars, *bar)
 						}
 						isExpanded = true
-					} else if item.Tool != nil && item.Tool.Name == "spawn_subagent" {
+					} else if item.Tool != nil && isSubagentSpawnTool(item.Tool.Name) {
 						var bar *actionBarSpec
 						lines, itemHits, subfieldSpans, bar = renderExpandedSpawnSubagentLines(item, runner, opts.pauseState, opts.subagentInfos, expandedItems, wrapWidth)
 						if bar != nil {
@@ -1970,7 +1970,7 @@ func renderTranscriptItemWithContext(item transcript.Item, expanded, collapsed b
 		if item.Tool.Name == "bash" {
 			return renderCompactBashItem(item, runner, bashStatus, sessionPause, frozen), true
 		}
-		if item.Tool.Name == "spawn_subagent" {
+		if isSubagentSpawnTool(item.Tool.Name) {
 			summary := renderCompactSpawnSubagentItem(item, runner, subagentInfo, sessionPause, frozen)
 			if expanded {
 				lines := []string{summary, "Arguments:", safeTranscriptText(item.Tool.Arguments)}
@@ -2126,7 +2126,7 @@ func renderCompactBashItem(item transcript.Item, runner string, bashStatus *Bash
 func renderCompactSpawnSubagentItem(item transcript.Item, runner string, info *SubagentWidgetInfo, sessionPause agent.PauseState, frozen bool) string {
 	intent := safeTranscriptText(item.Tool.Intent)
 	if strings.TrimSpace(intent) == "" {
-		intent = "Use tool spawn_subagent"
+		intent = "Use tool subagent_spawn"
 	}
 	if info != nil {
 		switch info.Status {

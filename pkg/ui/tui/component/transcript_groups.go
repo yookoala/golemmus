@@ -387,7 +387,7 @@ func toolGroupCacheKey(group toolGroupBlock, width int, expanded bool, expandedI
 					b.WriteString("|bg")
 				}
 			}
-			if childExpanded && item.Tool.Name == "spawn_subagent" {
+			if childExpanded && isSubagentSpawnTool(item.Tool.Name) {
 				if sid := parseSpawnSubagentID(item); sid != "" && opts.subagentInfos != nil {
 					if info, ok := opts.subagentInfos[sid]; ok {
 						b.WriteByte('|')
@@ -410,7 +410,7 @@ func toolGroupCacheKey(group toolGroupBlock, width int, expanded bool, expandedI
 				b.WriteByte('|')
 				b.WriteString(inlineBashCacheFragment(st, live, opts.canTerminateBash))
 			}
-			if childExpanded && item.Tool.Name == "spawn_subagent" {
+			if childExpanded && isSubagentSpawnTool(item.Tool.Name) {
 				if sid, info := resolveSpawnSubagentInfo(item, opts.subagentInfos); sid != "" {
 					b.WriteByte('|')
 					b.WriteString(sid)
@@ -493,7 +493,7 @@ func renderToolGroupCached(group toolGroupBlock, width int, expandedItems map[st
 					st = opts.inlineBash[childID]
 				}
 				childLines, childHits, childBar = renderInlineBashLines(child, runner, bashStatus, opts.pauseState, live, opts.canTerminateBash, st, childWrapWidth)
-			} else if child.Tool != nil && child.Tool.Name == "spawn_subagent" {
+			} else if child.Tool != nil && isSubagentSpawnTool(child.Tool.Name) {
 				childLines, childHits, childSubfields, childBar = renderExpandedSpawnSubagentLines(child, runner, opts.pauseState, opts.subagentInfos, expandedItems, childWrapWidth)
 			} else {
 				childLines = renderExpandedToolLines(child, runner, childWrapWidth)

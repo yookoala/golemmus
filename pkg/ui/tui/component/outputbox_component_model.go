@@ -186,7 +186,7 @@ func FindSpawnSubagentItemIDInTranscript(t *transcript.Transcript, subagentID st
 		return ""
 	}
 	for _, item := range t.Snapshot().Items {
-		if item.Kind != transcript.KindToolInvocation || item.Tool == nil || item.Tool.Name != "spawn_subagent" {
+		if item.Kind != transcript.KindToolInvocation || item.Tool == nil || !isSubagentSpawnTool(item.Tool.Name) {
 			continue
 		}
 		if parseSpawnSubagentID(item) == subagentID {

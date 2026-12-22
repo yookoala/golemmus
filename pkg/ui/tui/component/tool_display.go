@@ -13,6 +13,14 @@ import (
 
 const maxReadDisplayLines = 120
 
+func isSubagentSpawnTool(name string) bool {
+	return name == "subagent_spawn" || name == "spawn_subagent"
+}
+
+func isSubagentSendTool(name string) bool {
+	return name == "subagent_send"
+}
+
 // toolDisplayCacheFingerprint returns a lightweight string fingerprint of a
 // ToolDisplay so transcript render caches invalidate when Display arrives or changes.
 func toolDisplayCacheFingerprint(d *transcript.ToolDisplay) string {
@@ -171,13 +179,15 @@ func renderRichToolSummary(item transcript.Item, runner string) (string, bool) {
 		body = summarizeGlobSearchTool(item)
 	case "git":
 		body = summarizeGitTool(item)
-	case "inspect_bash":
+	case "bash_inspect", "inspect_bash":
 		body = summarizeInspectBashTool(item)
-	case "terminate_bash":
+	case "bash_terminate", "terminate_bash":
 		body = summarizeTerminateBashTool(item)
-	case "inspect_subagent":
+	case "subagent_send":
+		body = summarizeSendSubagentTool(item)
+	case "subagent_inspect", "inspect_subagent":
 		body = summarizeInspectSubagentTool(item)
-	case "terminate_subagent":
+	case "subagent_terminate", "terminate_subagent":
 		body = summarizeTerminateSubagentTool(item)
 	case "list_skills":
 		body = summarizeListSkillsTool(item)
@@ -448,13 +458,15 @@ func renderExpandedToolLines(item transcript.Item, runner string, wrapWidth int)
 		body = renderExpandedGlobSearch(item, wrapWidth)
 	case "git":
 		body = renderExpandedGit(item, wrapWidth)
-	case "inspect_bash":
+	case "bash_inspect", "inspect_bash":
 		body = renderExpandedInspectBash(item, wrapWidth)
-	case "terminate_bash":
+	case "bash_terminate", "terminate_bash":
 		body = renderExpandedTerminateBash(item, wrapWidth)
-	case "inspect_subagent":
+	case "subagent_send":
+		body = renderExpandedSendSubagent(item, wrapWidth)
+	case "subagent_inspect", "inspect_subagent":
 		body = renderExpandedInspectSubagent(item, wrapWidth)
-	case "terminate_subagent":
+	case "subagent_terminate", "terminate_subagent":
 		body = renderExpandedTerminateSubagent(item, wrapWidth)
 	case "list_skills":
 		body = renderExpandedListSkills(item, wrapWidth)

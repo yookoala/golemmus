@@ -487,7 +487,7 @@ func styleGitLogLine(line string, width int, ascii bool) string {
 	return trunc
 }
 
-// --- 5. inspect_bash & 6. terminate_bash ---
+// --- 5. bash_inspect (legacy: inspect_bash) & 6. bash_terminate (legacy: terminate_bash) ---
 
 type inspectBashPayload struct {
 	JobID       string `json:"job_id"`
@@ -608,7 +608,110 @@ func renderExpandedTerminateBash(item transcript.Item, wrapWidth int) []string {
 	return out
 }
 
-// --- 7. inspect_subagent & 8. terminate_subagent ---
+// --- 7. subagent_inspect (legacy: inspect_subagent), 8. subagent_terminate (legacy: terminate_subagent) & subagent_send ---
+
+func summarizeSendSubagentTool(item transcript.Item) string {
+	args := parseToolArgsMap(item.Tool.Arguments)
+	id := toolArgString(args, "subagent_id")
+	desc := strings.Join(strings.Fields(safeTranscriptText(toolArgString(args, "description"))), " ")
+	var res struct {
+		SubagentID string `json:"subagent_id"`
+		Status     string `json:"status"`
+		Background bool   `json:"background"`
+	}
+	hasRes := json.Unmarshal([]byte(strings.TrimSpace(item.Tool.Result)), &res) == nil && (res.SubagentID != "" || res.Status != "")
+	if id == "" && hasRes {
+		id = res.SubagentID
+	}
+	base := "Send to subagent"
+	if id != "" {
+		base = fmt.Sprintf("Send to subagent %s", safeTranscriptText(id))
+	}
+	if desc != "" {
+		base += ": " + desc
+	}
+	if hasRes && (res.Background || res.Status == "sent") {
+		base += " (background)"
+	}
+	return base
+}
+
+func renderExpandedSendSubagent(item transcript.Item, wrapWidth int) []string {
+	ascii := lipgloss.ColorProfile() == termenv.Ascii
+	args := parseToolArgsMap(item.Tool.Arguments)
+	id := toolArgString(args, "subagent_id")
+	prompt := toolArgString(args, "prompt")
+	bgArg, _ := args["background"].(bool)
+
+	var res struct {
+		SubagentID string `json:"subagent_id"`
+		Status     string `json:"status"`
+		Output     string `json:"output"`
+		Message    string `json:"message"`
+		Error      string `json:"error"`
+		Background bool   `json:"background"`
+	}
+	hasRes := json.Unmarshal([]byte(strings.TrimSpace(item.Tool.Result)), &res) == nil && (res.SubagentID != "" || res.Status != "" || res.Output != "" || res.Message != "" || res.Error != "")
+	if id == "" && hasRes {
+		id = res.SubagentID
+	}
+
+	var metaParts []string
+	if id != "" {
+		metaParts = append(metaParts, "Subagent: "+safeTranscriptText(id))
+	}
+	if hasRes && res.Status != "" {
+		metaParts = append(metaParts, "Status: "+safeTranscriptText(res.Status))
+	}
+	if bgArg || (hasRes && res.Background) {
+		metaParts = append(metaParts, "Mode: background")
+	}
+
+	var out []string
+	if len(metaParts) > 0 {
+		out = append(out, renderMutedDiffLine(strings.Join(metaParts, "  ·  "), wrapWidth, ascii))
+	}
+	if strings.TrimSpace(prompt) != "" {
+		out = append(out, renderMutedDiffLine("Prompt:", wrapWidth, ascii))
+		promptLines := splitDiffLines(strings.ReplaceAll(strings.TrimSpace(prompt), "\r\n", "\n"))
+		limit := min(len(promptLines), 6)
+		for i := 0; i < limit; i++ {
+			out = append(out, truncateSingleLine("  "+sanitizeCodeLine(promptLines[i]), wrapWidth))
+		}
+		if len(promptLines) > limit {
+			ellipsis := "…"
+			if ascii {
+				ellipsis = "..."
+			}
+			out = append(out, renderMutedDiffLine(fmt.Sprintf("  %s (%d more lines)", ellipsis, len(promptLines)-limit), wrapWidth, ascii))
+		}
+	}
+	if hasRes {
+		body := res.Output
+		if body == "" {
+			body = res.Message
+		}
+		if body == "" {
+			body = res.Error
+		}
+		if strings.TrimSpace(body) != "" {
+			out = append(out, renderMutedDiffLine("Result:", wrapWidth, ascii))
+			resultLines := splitDiffLines(strings.ReplaceAll(strings.TrimSpace(body), "\r\n", "\n"))
+			limit := min(len(resultLines), maxOutputDisplayLines)
+			for i := 0; i < limit; i++ {
+				out = append(out, truncateSingleLine("  "+sanitizeCodeLine(resultLines[i]), wrapWidth))
+			}
+			if len(resultLines) > limit {
+				ellipsis := "…"
+				if ascii {
+					ellipsis = "..."
+				}
+				out = append(out, renderMutedDiffLine(fmt.Sprintf("  %s (truncated, %d more lines)", ellipsis, len(resultLines)-limit), wrapWidth, ascii))
+			}
+		}
+	}
+	return out
+}
 
 type inspectSubagentPayload struct {
 	SubagentID     string   `json:"subagent_id"`
