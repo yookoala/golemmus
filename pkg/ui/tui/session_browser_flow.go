@@ -168,6 +168,7 @@ func (m *BasicStateModel) beginSessionLoading(spec component.SessionLoadingSpec)
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
 	m.ShortcutHelpVisible = false
+	m.RenamePromptVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
 	m.QueueOverlayVisible = false
@@ -205,6 +206,7 @@ func (m *BasicStateModel) openWorkspaceSessionPicker(directory string, rows []co
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
 	m.ShortcutHelpVisible = false
+	m.RenamePromptVisible = false
 	m.DirBrowserVisible = false
 	listing := component.SessionBrowserClient(noHubListing{})
 	if client, ok := m.hubClient(); ok {
@@ -232,6 +234,7 @@ func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
 	m.ShortcutHelpVisible = false
+	m.RenamePromptVisible = false
 	m.DirBrowserVisible = false
 	listing := component.SessionBrowserClient(noHubListing{})
 	current := m.SessionDirectory
@@ -568,6 +571,7 @@ func (m *BasicStateModel) applyAttachedSession(
 	m.QueueItems = nil
 	m.QueuePaused = true
 	m.QueueOverlayVisible = false
+	m.RenamePromptVisible = false
 	m.Conversation = conversation
 	m.Subagents = nil
 	m.ActiveTabID = ""

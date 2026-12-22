@@ -17,6 +17,7 @@ func (m *BasicStateModel) openShortcutHelp() (BasicStateModel, tea.Cmd) {
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
 	m.QueueOverlayVisible = false
+	m.RenamePromptVisible = false
 	m.ShortcutHelp = component.NewShortcutHelpModel(m.EnterKeyMode)
 	m.ShortcutHelpVisible = true
 	m.Focus = FocusShortcutHelp

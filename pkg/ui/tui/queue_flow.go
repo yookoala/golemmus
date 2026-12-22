@@ -256,6 +256,7 @@ func (m *BasicStateModel) openQueueOverlay() (BasicStateModel, tea.Cmd) {
 	m.InspectPanelVisible = false
 	m.SessionBrowserVisible = false
 	m.DirBrowserVisible = false
+	m.RenamePromptVisible = false
 	m.QueueOverlay = component.NewQueueOverlayModel()
 	m.QueueOverlay.SetItems(m.GlobalState.QueueItems, m.GlobalState.QueuePaused)
 	m.QueueOverlay.SetSize(m.ViewWidth, m.ViewHeight)

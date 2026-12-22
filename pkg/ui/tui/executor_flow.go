@@ -80,6 +80,7 @@ func (m *BasicStateModel) openExecutorsPopup() (BasicStateModel, tea.Cmd) {
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
 	m.DirBrowserVisible = false
+	m.RenamePromptVisible = false
 	if m.GlobalState.isSandboxInitiating() {
 		m.ensureConversation()
 		m.Conversation.AppendError(errors.New("cannot switch executor while a sandbox is starting"))

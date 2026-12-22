@@ -90,6 +90,7 @@ func (m *BasicStateModel) showInspectPanel(panel component.InspectPanelModel) (B
 	m.RewindPickerVisible = false
 	m.QueueOverlayVisible = false
 	m.ShortcutHelpVisible = false
+	m.RenamePromptVisible = false
 	m.InspectPanel = panel
 	m.InspectPanelVisible = true
 	m.Focus = FocusInspectPanel

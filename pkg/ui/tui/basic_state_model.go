@@ -47,6 +47,7 @@ type BasicStateModel struct {
 	ContextPanel              component.ContextPanelCompModel
 	InspectPanel              component.InspectPanelModel
 	ShortcutHelp              component.ShortcutHelpModel
+	RenamePrompt              component.RenamePromptModel
 	StatusText                string
 	APIStatusText             string
 	statusActive              bool
@@ -74,6 +75,7 @@ type BasicStateModel struct {
 	ContextPanelVisible       bool
 	InspectPanelVisible       bool
 	ShortcutHelpVisible       bool
+	RenamePromptVisible       bool
 	executorFlow              *executorFlowState
 	sessionSandbox            *wire.SandboxSessionStateInfo
 	CommandsLoaded            bool
@@ -151,6 +153,7 @@ const (
 	FocusInspectPanel
 	FocusQueueOverlay
 	FocusShortcutHelp
+	FocusRenamePrompt
 )
 
 type contextUsageClient interface {
@@ -472,6 +475,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
 	m.ShortcutHelpVisible = false
+	m.RenamePromptVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
 	m.QueueOverlayVisible = false
@@ -524,6 +528,7 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
 	m.ShortcutHelpVisible = false
+	m.RenamePromptVisible = false
 	m.SettingsPaletteVisible = true
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
@@ -1027,6 +1032,9 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resetPromptHistoryNavigation()
 			m.resize(m.ViewWidth, m.ViewHeight)
 			m.restoreCtrlPPaletteDraft(false)
+			if newTitle == "" {
+				return m.openRenamePrompt()
+			}
 			return m.renameCurrentSession(newTitle)
 		}
 		if trimmed == "/"+string(tuiPauseCommand) {
@@ -1531,6 +1539,7 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.DirBrowserVisible = false
 		m.InspectPanelVisible = false
 		m.ShortcutHelpVisible = false
+		m.RenamePromptVisible = false
 		m.BackgroundDrawerOpen = false
 		m.ContextPanel = component.NewContextPanelModel(msg.usage)
 		m.ContextPanel.SpeedStats = m.effectiveContextSpeedStats(msg.speedStats)
@@ -1563,6 +1572,12 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.showInspectPanel(component.NewToolsPanelModel(msg.snapshot))
 	case component.InspectPanelCloseMsg:
 		return m.closeInspectPanel()
+	case component.RenamePromptCancelMsg:
+		return m.closeRenamePrompt()
+	case component.RenamePromptSubmitMsg:
+		updated, focusCmd := m.closeRenamePrompt()
+		renamed, renameCmd := updated.renameCurrentSession(msg.Title)
+		return renamed, tea.Batch(focusCmd, renameCmd)
 	case tea.KeyMsg:
 		if handled, cmd := m.GlobalState.handleForceQuitPromptKey(msg); handled {
 			return m, cmd
@@ -1579,6 +1594,12 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.ShortcutHelpVisible {
 			var cmd tea.Cmd
 			m.ShortcutHelp, cmd = m.ShortcutHelp.Update(msg)
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, cmd
+		}
+		if m.RenamePromptVisible {
+			var cmd tea.Cmd
+			m.RenamePrompt, cmd = m.RenamePrompt.Update(msg)
 			m.resize(m.ViewWidth, m.ViewHeight)
 			return m, cmd
 		}
@@ -1803,6 +1824,11 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	if m.Focus == FocusRenamePrompt && m.RenamePromptVisible {
+		var cmd tea.Cmd
+		m.RenamePrompt, cmd = m.RenamePrompt.Update(msg)
+		return m, cmd
+	}
 	if m.Focus == FocusInputBox {
 		if keyMsg, ok := msg.(tea.KeyMsg); ok && key.Matches(keyMsg, m.InputBox.TextArea.KeyMap.InsertNewline) && m.ViewWidth > 0 && m.ViewHeight > 0 {
 			chromeHeight := m.activeStatusBarHeight() + m.footerBarHeight() + m.backgroundBarHeight()
@@ -2238,7 +2264,8 @@ func (m BasicStateModel) hasAnyOverlayOpen() bool {
 	return m.ModelSelectorVisible || m.SettingsPaletteVisible ||
 		m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.SessionLoadingVisible || m.DirBrowserVisible ||
 		m.RewindPickerVisible || m.BackgroundDrawerOpen || m.ContextPanelVisible ||
-		m.InspectPanelVisible || m.QueueOverlayVisible || m.ShortcutHelpVisible
+		m.InspectPanelVisible || m.QueueOverlayVisible || m.ShortcutHelpVisible ||
+		m.RenamePromptVisible
 }
 
 func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd) {
@@ -2246,6 +2273,10 @@ func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd
 		if m.ShortcutHelpVisible {
 			m.clearQuitConfirm()
 			return m.closeShortcutHelp()
+		}
+		if m.RenamePromptVisible {
+			m.clearQuitConfirm()
+			return m.closeRenamePrompt()
 		}
 		if m.Focus == FocusInputBox && !m.hasAnyOverlayOpen() && m.InputBox.Value() != "" {
 			m.clearQuitConfirm()
@@ -2514,11 +2545,12 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.ContextPanel.SetSize(max(1, width), max(1, maxPickerH))
 	m.InspectPanel.SetSize(max(1, width), max(1, maxPickerH))
 	m.ShortcutHelp.SetSize(max(1, width), max(1, maxPickerH))
+	m.RenamePrompt.SetSize(max(1, width), max(1, maxPickerH))
 
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height) + m.inlineInspectPanelHeight(height) + m.inlineShortcutHelpHeight(height)
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height) + m.inlineInspectPanelHeight(height) + m.inlineShortcutHelpHeight(height) + m.inlineRenamePromptHeight(height)
 	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
@@ -2956,7 +2988,8 @@ func (m BasicStateModel) View() string {
 	contextPanelHeight := m.inlineContextPanelHeight(height)
 	inspectPanelHeight := m.inlineInspectPanelHeight(height)
 	shortcutHelpHeight := m.inlineShortcutHelpHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight-inspectPanelHeight-shortcutHelpHeight)
+	renamePromptHeight := m.inlineRenamePromptHeight(height)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight-inspectPanelHeight-shortcutHelpHeight-renamePromptHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -3000,6 +3033,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.ShortcutHelpVisible && shortcutHelpHeight > 0 {
 		parts = append(parts, m.ShortcutHelp.View())
+	}
+	if m.RenamePromptVisible && renamePromptHeight > 0 {
+		parts = append(parts, m.RenamePrompt.View())
 	}
 	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
 		parts = append(parts, m.backgroundDrawerView(width))
