@@ -244,13 +244,21 @@ func driveExecutorFlow(t *testing.T, m BasicStateModel, msg tea.Msg) (BasicState
 	m = updated.(BasicStateModel)
 	snapshots = append(snapshots, executorFlowSnapshot(m))
 	for cmd != nil {
-		result := cmd()
-		if !isExecutorFlowMessage(result) {
-			break
+		msgs := collectBatchMsgs(cmd)
+		cmd = nil
+		for _, result := range msgs {
+			if _, isCmds := result.(agentCommandsLoadedMsg); isCmds {
+				updated, _ = m.Update(result)
+				m = updated.(BasicStateModel)
+				continue
+			}
+			if !isExecutorFlowMessage(result) {
+				continue
+			}
+			updated, cmd = m.Update(result)
+			m = updated.(BasicStateModel)
+			snapshots = append(snapshots, executorFlowSnapshot(m))
 		}
-		updated, cmd = m.Update(result)
-		m = updated.(BasicStateModel)
-		snapshots = append(snapshots, executorFlowSnapshot(m))
 	}
 	return m, compactExecutorSnapshots(snapshots)
 }
@@ -429,8 +437,8 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 	// palette sync) — one ExecutorsList per open (consuming list.Hints with no
 	// redundant ExecutorsHints RPC), no local connector, no local database.
 	want := []string{
-		wire.MethodCommandsList,
 		wire.MethodExecutorsList,
+		wire.MethodCommandsList,
 		wire.MethodExecutorsDirs,
 		wire.MethodExecutorsCreate,
 		wire.MethodExecutorSwitch,

@@ -110,10 +110,20 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 		t.Fatalf("retired Ctrl+O should keep focus in FocusInputBox, got %v", model.Focus)
 	}
 
-	// Ctrl+B while receiving falls back to BackgroundBash().
+	// Ctrl+B while receiving falls back to BackgroundBash() asynchronously for hub clients.
 	model.Receiving = true
-	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	updated, bgCmd := model.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
 	model = updated.(BasicStateModel)
+	if client.backgroundBashCalled {
+		t.Fatal("expected Ctrl+B on hub client to dispatch BackgroundBash() asynchronously, not synchronously in Update")
+	}
+	if bgCmd == nil {
+		t.Fatal("expected Ctrl+B while receiving on hub client to return an async tea.Cmd")
+	}
+	for _, msg := range collectBatchMsgs(bgCmd) {
+		updated, _ = model.Update(msg)
+		model = updated.(BasicStateModel)
+	}
 	if !client.backgroundBashCalled {
 		t.Fatal("expected Ctrl+B while receiving to invoke BackgroundBash()")
 	}

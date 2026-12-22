@@ -82,6 +82,7 @@ type BasicStateModel struct {
 	quitConfirmUntil          time.Time
 	nowFunc                   func() time.Time
 	modelInspectSeq           uint64
+	commandsLoadSeq           uint64
 	pendingInitCmds           []tea.Cmd
 }
 
@@ -99,6 +100,16 @@ const tuiUnpauseCommand = agent.CommandName("unpause")
 type hubPauseResultMsg struct {
 	status agent.PauseStatus
 	err    error
+}
+
+type agentCommandsLoadedMsg struct {
+	sessionID string
+	seq       uint64
+	commands  []agent.CommandInfo
+}
+
+type hubBackgroundOpResultMsg struct {
+	handled bool
 }
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
 const tuiRenameCommand = agent.CommandName("rename")
@@ -713,53 +724,55 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 		return err
 	}
 	p := tea.NewProgram(m)
+	dispatcher := newTeaMsgDispatcher(p.Send)
+	defer dispatcher.Close()
 	if statusSetter, ok := client.(interface {
 		SetSessionStatusHandler(func(wire.SessionStatus))
 	}); ok {
 		statusSetter.SetSessionStatusHandler(func(status wire.SessionStatus) {
-			p.Send(hubSessionStatusMsg(status))
+			dispatcher.Enqueue(hubSessionStatusMsg(status))
 		})
 	}
 	if stateSetter, ok := client.(interface {
 		SetSessionStateHandler(func(wire.SessionStateParams))
 	}); ok {
 		stateSetter.SetSessionStateHandler(func(state wire.SessionStateParams) {
-			p.Send(hubSessionStateMsg(state))
+			dispatcher.Enqueue(hubSessionStateMsg(state))
 		})
 	}
 	if resetSetter, ok := client.(interface {
 		SetTranscriptResetHandler(func(wire.TranscriptResetParams))
 	}); ok {
 		resetSetter.SetTranscriptResetHandler(func(reset wire.TranscriptResetParams) {
-			p.Send(hubTranscriptResetMsg(reset))
+			dispatcher.Enqueue(hubTranscriptResetMsg(reset))
 		})
 	}
 	if queueSetter, ok := client.(interface {
 		SetQueueUpdateHandler(func(wire.QueueUpdateParams))
 	}); ok {
 		queueSetter.SetQueueUpdateHandler(func(update wire.QueueUpdateParams) {
-			p.Send(hubQueueUpdateMsg{update: update})
+			dispatcher.Enqueue(hubQueueUpdateMsg{update: update})
 		})
 	}
 	if queueNoticeSetter, ok := client.(interface {
 		SetQueueNoticeHandler(func(wire.QueueNoticeParams))
 	}); ok {
 		queueNoticeSetter.SetQueueNoticeHandler(func(notice wire.QueueNoticeParams) {
-			p.Send(hubQueueNoticeMsg(notice))
+			dispatcher.Enqueue(hubQueueNoticeMsg(notice))
 		})
 	}
 	if queuePromptSetter, ok := client.(interface {
 		SetQueuePromptHandler(func(wire.QueuePromptParams))
 	}); ok {
 		queuePromptSetter.SetQueuePromptHandler(func(prompt wire.QueuePromptParams) {
-			p.Send(hubQueuePromptMsg(prompt))
+			dispatcher.Enqueue(hubQueuePromptMsg(prompt))
 		})
 	}
 	if gapSetter, ok := client.(interface {
 		SetSubscribeGapHandler(func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult))
 	}); ok {
 		gapSetter.SetSubscribeGapHandler(func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult) {
-			p.Send(hubWatchSessionResultMsg{
+			dispatcher.Enqueue(hubWatchSessionResultMsg{
 				SessionID: sessionID,
 				FromSeq:   fromSeq,
 				Result:    result,
@@ -800,10 +813,22 @@ func (m BasicStateModel) Init() tea.Cmd {
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var initCommandsCmd tea.Cmd
 	if !m.CommandsLoaded && !(m.DirBrowserVisible && m.DirBrowser.Required && strings.TrimSpace(m.SessionDirectory) == "") {
 		m.CommandsLoaded = true
-		m.syncAgentCommands()
+		initCommandsCmd = m.syncAgentCommandsCmd()
 	}
+	updated, cmd := m.update(msg)
+	if initCommandsCmd != nil {
+		if cmd == nil {
+			return updated, initCommandsCmd
+		}
+		return updated, tea.Batch(initCommandsCmd, cmd)
+	}
+	return updated, cmd
+}
+
+func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if submit, ok := msg.(component.InputSubmitMsg); ok &&
 		strings.TrimSpace(submit.Value) == "/"+string(tuiContextCommand) {
 		m.InputBox.SetValue("")
@@ -942,6 +967,25 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	switch msg := msg.(type) {
+	case agentCommandsLoadedMsg:
+		if msg.seq != m.commandsLoadSeq {
+			return m, nil
+		}
+		if msg.sessionID != "" && msg.sessionID != m.currentSessionID() {
+			return m, nil
+		}
+		m.applyAgentCommands(msg.commands)
+		return m, nil
+	case hubBackgroundOpResultMsg:
+		if !msg.handled && m.CycleTab(-1) {
+			if m.ActiveSubagentTab() != nil {
+				m.OutputBox.ResetCapture()
+				m.OutputBox.FocusedRow = -1
+				return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), tea.Batch(enterFocusModeCmd(m.MouseMode), m.loadSubagentTranscriptCmd(m.ActiveTabID))
+			}
+			m.activateCurrentTab()
+		}
+		return m, nil
 	case hubPauseResultMsg:
 		if msg.err != nil {
 			m.OutputBox.AppendError(msg.err)
@@ -1465,6 +1509,22 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if msg.String() == "ctrl+b" && m.Receiving {
+			if _, isHub := m.hubClient(); isHub {
+				agentClient := m.Agent
+				return m, func() tea.Msg {
+					if bg, ok := agentClient.(interface{ BackgroundSubagents() bool }); ok {
+						if bg.BackgroundSubagents() {
+							return hubBackgroundOpResultMsg{handled: true}
+						}
+					}
+					if bgBash, ok := agentClient.(interface{ BackgroundBash() bool }); ok {
+						if bgBash.BackgroundBash() {
+							return hubBackgroundOpResultMsg{handled: true}
+						}
+					}
+					return hubBackgroundOpResultMsg{handled: false}
+				}
+			}
 			if bg, ok := m.Agent.(interface{ BackgroundSubagents() bool }); ok {
 				if bg.BackgroundSubagents() {
 					return m, nil
@@ -2391,11 +2451,9 @@ func (m *BasicStateModel) resize(width, height int) {
 	}
 }
 
-func (m *BasicStateModel) syncAgentCommands() {
-	commands := []agent.CommandInfo{}
-	if lister, ok := m.Agent.(interface{ Commands() []agent.CommandInfo }); ok {
-		commands = append(commands, lister.Commands()...)
-	}
+func (m *BasicStateModel) applyAgentCommands(agentCommands []agent.CommandInfo) {
+	commands := make([]agent.CommandInfo, 0, len(agentCommands)+15)
+	commands = append(commands, agentCommands...)
 	commands = append(commands,
 		agent.CommandInfo{Name: tuiSessionsCommand, Description: "List, resume, view, or delete conversation sessions"},
 		agent.CommandInfo{Name: tuiSettingsCommand, Description: "Open the settings popup"},
@@ -2414,6 +2472,36 @@ func (m *BasicStateModel) syncAgentCommands() {
 		agent.CommandInfo{Name: tuiQueueUnpauseCommand, Description: "Resume instruction auto-advance"},
 	)
 	m.InputBox.SetCommands(commands)
+}
+
+func (m *BasicStateModel) syncAgentCommandsCmd() tea.Cmd {
+	lister, hasLister := m.Agent.(interface{ Commands() []agent.CommandInfo })
+	if _, isHub := m.hubClient(); isHub {
+		m.applyAgentCommands(nil)
+		if !hasLister || lister == nil {
+			return nil
+		}
+		m.commandsLoadSeq++
+		seq := m.commandsLoadSeq
+		sessionID := m.currentSessionID()
+		return func() tea.Msg {
+			return agentCommandsLoadedMsg{
+				sessionID: sessionID,
+				seq:       seq,
+				commands:  lister.Commands(),
+			}
+		}
+	}
+	var agentCommands []agent.CommandInfo
+	if hasLister && lister != nil {
+		agentCommands = lister.Commands()
+	}
+	m.applyAgentCommands(agentCommands)
+	return nil
+}
+
+func (m *BasicStateModel) syncAgentCommands() {
+	_ = m.syncAgentCommandsCmd()
 }
 
 func (m *BasicStateModel) requestSessionPause(pause bool) (BasicStateModel, tea.Cmd) {

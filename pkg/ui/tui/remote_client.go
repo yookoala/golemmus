@@ -584,7 +584,7 @@ func (c *RemoteAgentClient) Unpause() (agent.PauseStatus, error) {
 // Commands lists the hub agent's slash commands for the input palette.
 func (c *RemoteAgentClient) Commands() []agent.CommandInfo {
 	var commands []agent.CommandInfo
-	if err := c.call(wire.MethodCommandsList, struct{}{}, &commands); err != nil {
+	if err := c.callWithTimeout(wire.MethodCommandsList, struct{}{}, &commands, controlRPCTimeout); err != nil {
 		return nil
 	}
 	return commands

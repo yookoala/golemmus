@@ -402,9 +402,12 @@ func (m *BasicStateModel) completeDirBrowserSwitch(msg dirBrowserSwitchResultMsg
 	m.DirBrowser.Warning = ""
 	m.Focus = FocusInputBox
 	m.CommandsLoaded = true
-	m.syncAgentCommands()
+	syncCommandsCmd := m.syncAgentCommandsCmd()
 	m.resize(m.ViewWidth, m.ViewHeight)
 	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd(), m.InputBox.Focus()}, postCmds...)
+	if syncCommandsCmd != nil {
+		cmds = append(cmds, syncCommandsCmd)
+	}
 	if watchCmd := m.watchSessionCmd(msg.Attach); watchCmd != nil {
 		cmds = append(cmds, watchCmd)
 	}

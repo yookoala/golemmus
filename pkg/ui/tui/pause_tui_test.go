@@ -93,9 +93,10 @@ func TestBasicStateModelPauseSlashCommandsAndStatusRendering(t *testing.T) {
 		t.Fatal("expected async cmd for /pause")
 	}
 	model := updated.(BasicStateModel)
-	msg := cmd()
-	updated, _ = model.Update(msg)
-	model = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(cmd) {
+		updated, _ = model.Update(msg)
+		model = updated.(BasicStateModel)
+	}
 	if model.PauseState != agent.PauseStatePaused {
 		t.Fatalf("PauseState = %q, want paused", model.PauseState)
 	}

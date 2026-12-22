@@ -296,16 +296,22 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 	if len(client.watchCalls) != 0 {
 		t.Fatalf("WatchSession called before post-attach cmd ran: %d", len(client.watchCalls))
 	}
-	if client.commandsCalls == 0 {
-		t.Fatal("expected agent commands to sync after session creation")
+	if client.commandsCalls != 0 {
+		t.Fatalf("commands_list must run asynchronously via tea.Cmd, not synchronously in Update: calls=%d", client.commandsCalls)
 	}
 	if len(printed) == 0 || !strings.Contains(ansi.Strip(strings.Join(printed, "\n")), "devbox:/home/alice/project") {
 		t.Fatalf("welcome banner did not print remote host + selected dir: %v", printed)
 	}
 
-	// Held InitialMessage and deferred WatchSession must now be dispatched!
+	// Held InitialMessage, async commands_list, and deferred WatchSession must now be dispatched!
 	var dispatchedInitial bool
+	var loadedAgentCommands bool
 	for _, msg := range collectBatchMsgs(postCmd) {
+		if cmdMsg, ok := msg.(agentCommandsLoadedMsg); ok {
+			loadedAgentCommands = true
+			updated, _ = m.Update(cmdMsg)
+			m = updated.(BasicStateModel)
+		}
 		if initMsg, ok := msg.(initialPromptMsg); ok {
 			dispatchedInitial = true
 			if initMsg.content != "hello remote" {
@@ -318,6 +324,9 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 				m = updated.(BasicStateModel)
 			}
 		}
+	}
+	if !loadedAgentCommands || client.commandsCalls == 0 {
+		t.Fatalf("expected agent commands to sync asynchronously after session creation: loaded=%v calls=%d", loadedAgentCommands, client.commandsCalls)
 	}
 	if len(client.watchCalls) != 1 {
 		t.Fatalf("WatchSession calls after post-attach cmd = %d, want 1", len(client.watchCalls))

@@ -1390,8 +1390,10 @@ func TestBasicStateModelExecutorSwitchDetachesAndReattachesIdleSubagentTabs(t *t
 	model.ExecutorsPopupVisible = true
 	updated, switchCmd := model.Update(component.ExecutorsPopupSelectLocalMsg{})
 	model = updated.(BasicStateModel)
-	updated, _ = model.Update(switchCmd())
-	model = updated.(BasicStateModel)
+	for _, msg := range collectBatchMsgs(switchCmd) {
+		updated, _ = model.Update(msg)
+		model = updated.(BasicStateModel)
+	}
 	if model.ExecutorID != "local" || model.ActiveTabID != "" || len(model.VisibleSubagents()) != 0 || model.SubagentSummary() != "-" {
 		t.Fatalf("subagent tab remained visible after switching away: executor=%q active=%q visible=%d summary=%q", model.ExecutorID, model.ActiveTabID, len(model.VisibleSubagents()), model.SubagentSummary())
 	}
