@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -217,6 +218,11 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			return failedTurn("context canceled", "canceled", TurnPhaseCanceled)
 		}
 		ctx := tool.WithSecurityContext(reqCtx, r.spec.SecurityContext())
+		if localExec, ok := unwrapExecutor(r.spec.ActiveExecutor()).(*executor.LocalExecutor); ok {
+			if env := localExec.Env(); len(env) > 0 {
+				ctx = tool.WithEnv(ctx, env)
+			}
+		}
 		r.events.SetContext(turnID, "")
 		history, lastUserIndex, version := r.sess.Snapshot()
 		toolsForContext := r.tools.InfoForContext(ctx)

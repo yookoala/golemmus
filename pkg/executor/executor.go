@@ -106,21 +106,48 @@ type Executor interface {
 type LocalExecutor struct {
 	identity   Identity
 	workDir    string
+	env        map[string]string
 	bashRunner *LocalBashRunner
 }
 
+func cloneEnvMap(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	cloned := make(map[string]string, len(env))
+	for k, v := range env {
+		cloned[k] = v
+	}
+	return cloned
+}
+
 func NewLocalExecutor(workDir string) *LocalExecutor {
+	return NewLocalExecutorWithEnv(workDir, nil)
+}
+
+func NewLocalExecutorWithEnv(workDir string, env map[string]string) *LocalExecutor {
 	if workDir == "" {
 		workDir, _ = os.Getwd()
 	}
 	if absolute, err := filepath.Abs(workDir); err == nil {
 		workDir = absolute
 	}
+	clonedEnv := cloneEnvMap(env)
 	return &LocalExecutor{
 		identity:   Identity{ID: "local", Label: "local", Kind: KindLocal, WorkDir: workDir},
 		workDir:    workDir,
-		bashRunner: NewLocalBashRunner(workDir),
+		env:        clonedEnv,
+		bashRunner: NewLocalBashRunnerWithEnv(workDir, clonedEnv),
 	}
+}
+
+// Env returns a defensive copy of the default environment overrides configured
+// for this local executor.
+func (e *LocalExecutor) Env() map[string]string {
+	if e == nil {
+		return nil
+	}
+	return cloneEnvMap(e.env)
 }
 
 func (e *LocalExecutor) Identity() Identity { return e.identity }
@@ -148,6 +175,9 @@ func (e *LocalExecutor) ExecuteTool(ctx context.Context, req ToolRequest) (ToolR
 		workDir = e.workDir
 	}
 	toolCtx := tool.WithWorkDir(ctx, workDir)
+	if len(e.env) > 0 {
+		toolCtx = tool.WithEnv(toolCtx, e.env)
+	}
 	if security != nil {
 		for current := security; current != nil; current = current.Parent {
 			current.WorkDir = workDir
@@ -180,7 +210,7 @@ func (e *LocalExecutor) Close() error {
 
 func (e *LocalExecutor) StartBash(ctx context.Context, req BashStartRequest) (string, error) {
 	if e.bashRunner == nil {
-		e.bashRunner = NewLocalBashRunner(e.workDir)
+		e.bashRunner = NewLocalBashRunnerWithEnv(e.workDir, e.env)
 	}
 	return e.bashRunner.StartBash(ctx, req)
 }

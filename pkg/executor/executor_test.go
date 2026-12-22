@@ -431,3 +431,33 @@ func mustJSON(t *testing.T, v any) string {
 	}
 	return string(b)
 }
+
+func TestLocalExecutorWithEnvInjectsAndOverridesWithoutMutatingProcessEnv(t *testing.T) {
+	t.Setenv("GOLEMMUS_LOCAL_EXEC_OVERRIDE", "host-val")
+	const injectedKey = "GOLEMMUS_LOCAL_EXEC_INJECTED"
+	_ = os.Unsetenv(injectedKey)
+
+	dir := t.TempDir()
+	local := executor.NewLocalExecutorWithEnv(dir, map[string]string{
+		"GOLEMMUS_LOCAL_EXEC_OVERRIDE": "local-override",
+		injectedKey:                    "local-injected",
+	})
+	defer local.Close()
+
+	res, err := local.ExecuteTool(context.Background(), executor.ToolRequest{
+		ToolName: "bash",
+		Input:    `{"command":"printf '%s|%s' \"$GOLEMMUS_LOCAL_EXEC_OVERRIDE\" \"$GOLEMMUS_LOCAL_EXEC_INJECTED\""}`,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteTool(bash) error = %v", err)
+	}
+	if res.Status != "success" || res.Stdout != "local-override|local-injected" {
+		t.Fatalf("ExecuteTool(bash) = %#v, want stdout local-override|local-injected", res)
+	}
+	if got := os.Getenv("GOLEMMUS_LOCAL_EXEC_OVERRIDE"); got != "host-val" {
+		t.Fatalf("os.Getenv(GOLEMMUS_LOCAL_EXEC_OVERRIDE) = %q, want host-val", got)
+	}
+	if _, exists := os.LookupEnv(injectedKey); exists {
+		t.Fatalf("os.LookupEnv(%s) unexpectedly became set", injectedKey)
+	}
+}

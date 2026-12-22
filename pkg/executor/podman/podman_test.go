@@ -806,3 +806,118 @@ func TestStartBackgroundSingleFlightWaitAndContextCancel(t *testing.T) {
 		t.Fatalf("expected exactly 1 container started via single-flight, got %d", len(runner.runSpecs))
 	}
 }
+
+func TestBuildRunArgsEnvFileAndNeverRawEnvFlag(t *testing.T) {
+	spec := podman.ContainerRunSpec{
+		Name:            "golemmus-sandbox-env",
+		Image:           "ghcr.io/org/go-dev:latest",
+		ExecutorBinPath: "/bin/golemmus-executor",
+		WorkDir:         "/work/proj",
+		Env:             map[string]string{"SECRET_TOKEN": "super-secret-value"},
+		EnvFile:         "/tmp/golemmus-sandbox-env-123.env",
+	}
+
+	args := podman.BuildRunArgs(spec)
+	envFileIdx := -1
+	entrypointIdx := -1
+	for i, arg := range args {
+		if arg == "-e" || arg == "--env" || strings.Contains(arg, "super-secret-value") {
+			t.Fatalf("BuildRunArgs must never emit raw -e/--env or secret values on argv, got %q in %#v", arg, args)
+		}
+		if arg == "--env-file" {
+			envFileIdx = i
+		}
+		if arg == "--entrypoint" {
+			entrypointIdx = i
+		}
+	}
+	if envFileIdx < 0 || envFileIdx+1 >= len(args) || args[envFileIdx+1] != spec.EnvFile {
+		t.Fatalf("BuildRunArgs missing --env-file %q in %#v", spec.EnvFile, args)
+	}
+	if entrypointIdx < 0 || envFileIdx >= entrypointIdx {
+		t.Fatalf("expected --env-file (idx %d) before --entrypoint (idx %d) in %#v", envFileIdx, entrypointIdx, args)
+	}
+}
+
+func TestWriteTempEnvFilePermissionsSortedContentAndValidation(t *testing.T) {
+	path, err := podman.WriteTempEnvFile(map[string]string{
+		"Z_KEY": "last=with=equals",
+		"A_KEY": "first",
+		"M_KEY": "",
+	})
+	if err != nil {
+		t.Fatalf("WriteTempEnvFile: %v", err)
+	}
+	defer os.Remove(path)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q): %v", path, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("temp env file perm = %04o, want 0600", perm)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", path, err)
+	}
+	want := "A_KEY=first\nM_KEY=\nZ_KEY=last=with=equals\n"
+	if string(data) != want {
+		t.Fatalf("temp env file content =\n%q\nwant:\n%q", string(data), want)
+	}
+
+	for _, bad := range []map[string]string{
+		{"": "val"},
+		{"BAD=KEY": "val"},
+		{"BAD\nKEY": "val"},
+		{"BAD\rKEY": "val"},
+		{"BAD\x00KEY": "val"},
+		{"OK": "v1\nv2"},
+		{"OK": "v1\rv2"},
+		{"OK": "v1\x00v2"},
+	} {
+		if p, err := podman.WriteTempEnvFile(bad); err == nil {
+			_ = os.Remove(p)
+			t.Fatalf("WriteTempEnvFile(%v) = nil, want error", bad)
+		}
+	}
+}
+
+func TestLightSandboxExecutorForwardsEnvIntoContainerRunSpec(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakePodmanRunner(t)
+	sb, err := podman.NewLightSandboxExecutor(podman.Config{
+		Profile: db.LightSandboxProfile{
+			ID:         "prof-env",
+			Name:       "Env Sandbox",
+			SourceType: db.SandboxSourceImage,
+			ImageRef:   "ghcr.io/org/go-dev:latest",
+		},
+		LocalSessionKey: "sess-env",
+		WorkDir:         workDir,
+		Env: map[string]string{
+			"TERM":       "xterm-256color",
+			"CARGO_HOME": "/tmp/cargo",
+		},
+		Runner: runner,
+	})
+	if err != nil {
+		t.Fatalf("NewLightSandboxExecutor: %v", err)
+	}
+	defer sb.Close()
+
+	if _, err := sb.StartInitial(context.Background(), nil); err != nil {
+		t.Fatalf("StartInitial: %v", err)
+	}
+	if len(runner.runSpecs) != 1 {
+		t.Fatalf("runSpecs count = %d, want 1", len(runner.runSpecs))
+	}
+	gotEnv := runner.runSpecs[0].Env
+	wantEnv := map[string]string{
+		"TERM":       "xterm-256color",
+		"CARGO_HOME": "/tmp/cargo",
+	}
+	if !reflect.DeepEqual(gotEnv, wantEnv) {
+		t.Fatalf("ContainerRunSpec.Env = %#v, want %#v", gotEnv, wantEnv)
+	}
+}

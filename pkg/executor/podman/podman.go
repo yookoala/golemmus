@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -35,6 +36,8 @@ type ContainerRunSpec struct {
 	WorkDir         string
 	Mounts          []executor.MountSpec
 	FuseAvailable   bool
+	Env             map[string]string
+	EnvFile         string
 }
 
 // BuildRunArgs builds the exact `podman run` CLI arguments for a Light Sandbox
@@ -70,6 +73,9 @@ func BuildRunArgs(spec ContainerRunSpec) []string {
 	}
 	if spec.WorkDir != "" {
 		args = append(args, "-w", spec.WorkDir)
+	}
+	if spec.EnvFile != "" {
+		args = append(args, "--env-file", spec.EnvFile)
 	}
 	args = append(args,
 		"--entrypoint", ContainerExecutorBinPath,
@@ -167,9 +173,66 @@ func (ExecRunner) BuildContainerfile(ctx context.Context, containerfilePath, ima
 	return runStreamingPodman(ctx, []string{"build", "-f", containerfilePath, "-t", imageTag, contextDir}, onLine, "podman build")
 }
 
+// WriteTempEnvFile validates env and writes sorted KEY=VALUE lines to a
+// 0600 temporary file suitable for `podman run --env-file`. The caller is
+// responsible for removing the returned file path.
+func WriteTempEnvFile(env map[string]string) (string, error) {
+	keys := make([]string, 0, len(env))
+	for k, v := range env {
+		if k == "" {
+			return "", errors.New("environment variable key must not be empty")
+		}
+		if strings.ContainsAny(k, "=\n\r\x00") {
+			return "", fmt.Errorf("invalid environment variable key %q: must not contain '=', newline, carriage return, or NUL", k)
+		}
+		if strings.ContainsAny(v, "\n\r\x00") {
+			return "", fmt.Errorf("invalid environment variable value for %q: must not contain newline, carriage return, or NUL", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	tmp, err := os.CreateTemp("", "golemmus-sandbox-env-*.env")
+	if err != nil {
+		return "", fmt.Errorf("create temp env file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func(err error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return cleanup(fmt.Errorf("chmod temp env file: %w", err))
+	}
+	var buf strings.Builder
+	for _, k := range keys {
+		buf.WriteString(k)
+		buf.WriteByte('=')
+		buf.WriteString(env[k])
+		buf.WriteByte('\n')
+	}
+	if _, err := tmp.WriteString(buf.String()); err != nil {
+		return cleanup(fmt.Errorf("write temp env file: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("close temp env file: %w", err)
+	}
+	return tmpPath, nil
+}
+
 func (ExecRunner) RunContainer(ctx context.Context, spec ContainerRunSpec, onLine func(string)) (string, error) {
 	if spec.SessionKey != "" {
 		_ = exec.CommandContext(ctx, "podman", "rm", "-f", "--filter", "label=golemmus.session="+spec.SessionKey).Run()
+	}
+	if len(spec.Env) > 0 && spec.EnvFile == "" {
+		envFile, err := WriteTempEnvFile(spec.Env)
+		if err != nil {
+			return "", fmt.Errorf("prepare sandbox env file: %w", err)
+		}
+		defer os.Remove(envFile)
+		spec.EnvFile = envFile
 	}
 	cmd := exec.CommandContext(ctx, "podman", BuildRunArgs(spec)...)
 	var stdout bytes.Buffer

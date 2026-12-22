@@ -43,6 +43,20 @@ func (s *supervisor) defaultLightSandboxImage() string {
 	return config.DefaultLightSandboxImage
 }
 
+func (s *supervisor) localExecutorEnv() map[string]string {
+	if s != nil && s.cfg.AppConfig != nil {
+		return s.cfg.AppConfig.ExecutorEnv(executor.KindLocal)
+	}
+	return nil
+}
+
+func (s *supervisor) lightSandboxEnv() map[string]string {
+	if s != nil && s.cfg.AppConfig != nil {
+		return s.cfg.AppConfig.ExecutorEnv(executor.KindLightSandbox)
+	}
+	return nil
+}
+
 func (s *supervisor) defaultLightSandboxProfile() db.LightSandboxProfile {
 	return db.LightSandboxProfile{
 		ID:         DefaultLightSandboxProfileID,
@@ -92,6 +106,7 @@ func (rt *Runtime) bindAndStartDefaultLightSandbox(workDir string) {
 		Profile:         profile,
 		LocalSessionKey: sessionKey,
 		WorkDir:         workDir,
+		Env:             rt.hub.sup.lightSandboxEnv(),
 		ExpectedVersion: hubExecutorBuildVersion(),
 		Runner:          rt.hub.sup.podmanRunner(),
 		Hooks:           hooks,
@@ -417,6 +432,7 @@ func (h *Hub) handleSandboxStart(c *conn, request wire.Request) (any, string) {
 		LocalSessionKey: sessionKey,
 		WorkDir:         workDir,
 		Mounts:          mountSpecs,
+		Env:             h.sup.lightSandboxEnv(),
 		ExpectedVersion: hubExecutorBuildVersion(),
 		Runner:          h.sup.podmanRunner(),
 		Hooks:           hooks,
@@ -603,8 +619,10 @@ func (rt *Runtime) restoreLightSandboxExecutor(sessionID, fallbackDir string) {
 					}
 				}
 				var runner podman.Runner
+				var sandboxEnv map[string]string
 				if rt.hub != nil && rt.hub.sup != nil {
 					runner = rt.hub.sup.podmanRunner()
+					sandboxEnv = rt.hub.sup.lightSandboxEnv()
 				}
 				hooks := rt.Agent.SandboxRestartHooks("sandbox-restart-"+profile.ID, profile.Label())
 				if lazyExec, err := podman.NewLightSandboxExecutor(podman.Config{
@@ -612,6 +630,7 @@ func (rt *Runtime) restoreLightSandboxExecutor(sessionID, fallbackDir string) {
 					LocalSessionKey: sessionID,
 					WorkDir:         workDir,
 					Mounts:          sandboxMountsToSpecs(mounts),
+					Env:             sandboxEnv,
 					ExpectedVersion: hubExecutorBuildVersion(),
 					Runner:          runner,
 					Hooks:           hooks,
@@ -634,7 +653,11 @@ func (rt *Runtime) restoreLightSandboxExecutor(sessionID, fallbackDir string) {
 	active := rt.Agent.ActiveExecutorState()
 	alreadyLocal := active.ID == "local" && (active.Kind == "" || active.Kind == executor.KindLocal) && !active.IsRemote
 	if !alreadyLocal {
-		_ = rt.Agent.RestoreExecutor(executor.NewLocalExecutor(fallbackDir))
+		var localEnv map[string]string
+		if rt.hub != nil && rt.hub.sup != nil {
+			localEnv = rt.hub.sup.localExecutorEnv()
+		}
+		_ = rt.Agent.RestoreExecutor(executor.NewLocalExecutorWithEnv(fallbackDir, localEnv))
 		rt.Agent.EmitExecutorState()
 	}
 }

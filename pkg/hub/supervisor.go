@@ -492,7 +492,7 @@ func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agen
 	}
 	options := agent.OptionsFromConfig(cfg)
 	if directory != "" {
-		options = append(options, agent.WithExecutor(executor.NewLocalExecutor(directory)))
+		options = append(options, agent.WithExecutor(executor.NewLocalExecutorWithEnv(directory, s.localExecutorEnv())))
 	}
 	a := agent.NewAgent(options...)
 	a.RestoreLastModel()

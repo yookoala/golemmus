@@ -63,11 +63,26 @@ func normalizeExecutorKind(identity executor.Identity) string {
 	return executor.KindLocal
 }
 
+func (a *Agent) localExecutorEnv() map[string]string {
+	if a == nil || a.modelRegistry == nil {
+		return nil
+	}
+	appCfg := a.modelRegistry.AppConfig()
+	if appCfg == nil {
+		return nil
+	}
+	return appCfg.ExecutorEnv(executor.KindLocal)
+}
+
+func (a *Agent) newLocalExecutor() *executor.LocalExecutor {
+	return executor.NewLocalExecutorWithEnv(a.spec.LocalWorkDir(), a.localExecutorEnv())
+}
+
 // ActiveExecutorState returns the active executor's public identity.
 func (a *Agent) ActiveExecutorState() ExecutorState {
 	active := a.spec.ActiveExecutor()
 	if active == nil {
-		active = executor.NewLocalExecutor(a.spec.LocalWorkDir())
+		active = a.newLocalExecutor()
 	}
 	identity := active.Identity()
 	if identity.ID == "" {
@@ -100,7 +115,7 @@ func (a *Agent) ActiveExecutor() executor.Executor {
 	if active := a.spec.ActiveExecutor(); active != nil {
 		return active
 	}
-	return executor.NewLocalExecutor(a.spec.LocalWorkDir())
+	return a.newLocalExecutor()
 }
 
 // LocalSessionKey returns the persistent local session key when available, or
@@ -115,7 +130,7 @@ func (a *Agent) HasActiveSubagents() bool {
 
 func (a *Agent) prepareExecutor(next executor.Executor) (executor.Executor, executor.Identity, error) {
 	if next == nil {
-		next = executor.NewLocalExecutor(a.spec.LocalWorkDir())
+		next = a.newLocalExecutor()
 	}
 	identity := next.Identity()
 	if identity.ID == "" {

@@ -270,10 +270,12 @@ func (m *BashJobManager) resolveRunner() (executor.BashRunner, tool.ToolExecutor
 	defer m.mu.Unlock()
 	if m.localFallback == nil {
 		workDir := ""
+		var localEnv map[string]string
 		if m.agent != nil {
 			workDir = m.agent.spec.WorkDir()
+			localEnv = m.agent.localExecutorEnv()
 		}
-		m.localFallback = executor.NewLocalBashRunner(workDir)
+		m.localFallback = executor.NewLocalBashRunnerWithEnv(workDir, localEnv)
 	}
 	return m.localFallback, nil
 }

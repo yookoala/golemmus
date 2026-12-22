@@ -183,6 +183,7 @@ func (j *localBashJob) snapshotLocked(fromSeq int64) BashJobSnapshot {
 // LocalBashRunner runs streaming and background bash jobs in the local OS process environment.
 type LocalBashRunner struct {
 	defaultWorkDir string
+	env            map[string]string
 	maxBufferBytes int
 	mu             sync.RWMutex
 	jobs           map[string]*localBashJob
@@ -191,6 +192,12 @@ type LocalBashRunner struct {
 
 // NewLocalBashRunner creates a LocalBashRunner rooted at defaultWorkDir.
 func NewLocalBashRunner(defaultWorkDir string) *LocalBashRunner {
+	return NewLocalBashRunnerWithEnv(defaultWorkDir, nil)
+}
+
+// NewLocalBashRunnerWithEnv creates a LocalBashRunner rooted at defaultWorkDir
+// with extra environment variables merged into spawned bash subprocesses.
+func NewLocalBashRunnerWithEnv(defaultWorkDir string, env map[string]string) *LocalBashRunner {
 	if defaultWorkDir == "" {
 		defaultWorkDir, _ = os.Getwd()
 	}
@@ -199,6 +206,7 @@ func NewLocalBashRunner(defaultWorkDir string) *LocalBashRunner {
 	}
 	return &LocalBashRunner{
 		defaultWorkDir: defaultWorkDir,
+		env:            cloneEnvMap(env),
 		maxBufferBytes: defaultMaxBashBufferBytes,
 		jobs:           make(map[string]*localBashJob),
 	}
@@ -246,6 +254,9 @@ func (r *LocalBashRunner) StartBash(ctx context.Context, req BashStartRequest) (
 
 	cmd := exec.Command("bash", "-c", req.Command)
 	cmd.Dir = workDir
+	if len(r.env) > 0 {
+		cmd.Env = tool.MergeEnv(os.Environ(), r.env)
+	}
 	setBashProcessGroup(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()

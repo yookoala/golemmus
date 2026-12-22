@@ -34,6 +34,7 @@ type Config struct {
 	LocalSessionKey string
 	WorkDir         string
 	Mounts          []executor.MountSpec
+	Env             map[string]string
 	ExpectedVersion string
 	Runner          Runner
 	Hooks           RestartHooks
@@ -63,6 +64,7 @@ type LightSandboxExecutor struct {
 	localSessionKey   string
 	workDir           string
 	mounts            []executor.MountSpec
+	env               map[string]string
 	expectedVersion   string
 	runner            Runner
 
@@ -163,6 +165,7 @@ func NewLightSandboxExecutor(cfg Config) (*LightSandboxExecutor, error) {
 		localSessionKey:   sessionKey,
 		workDir:           workDir,
 		mounts:            mounts,
+		env:               cloneEnvMap(cfg.Env),
 		expectedVersion:   cfg.ExpectedVersion,
 		runner:            runner,
 		hooks:             cfg.Hooks,
@@ -636,6 +639,7 @@ func (e *LightSandboxExecutor) buildAndStartContainer(ctx context.Context, onPro
 		WorkDir:         e.workDir,
 		Mounts:          append([]executor.MountSpec(nil), e.mounts...),
 		FuseAvailable:   fuseErr == nil,
+		Env:             cloneEnvMap(e.env),
 	}
 
 	emitProgress("Starting Podman sandbox container...")
@@ -831,4 +835,15 @@ func randomSecret() (string, error) {
 		return "", fmt.Errorf("generate sandbox session secret: %w", err)
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func cloneEnvMap(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	cloned := make(map[string]string, len(env))
+	for k, v := range env {
+		cloned[k] = v
+	}
+	return cloned
 }

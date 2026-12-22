@@ -490,6 +490,15 @@ func WithAppConfig(appConfig *config.Config) AgentOption {
 	}
 	return newAgentOption(description, func(a *Agent) error {
 		a.modelRegistry.ConfigureApp(appConfig)
+		if appConfig != nil {
+			if active := a.spec.ActiveExecutor(); active != nil {
+				if localExec, ok := unwrapExecutor(active).(*executor.LocalExecutor); ok && len(localExec.Env()) == 0 {
+					if env := appConfig.ExecutorEnv(executor.KindLocal); len(env) > 0 {
+						a.spec.setExecutor(executor.NewLocalExecutorWithEnv(a.spec.LocalWorkDir(), env))
+					}
+				}
+			}
+		}
 		return nil
 	})
 }

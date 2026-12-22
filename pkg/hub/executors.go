@@ -663,7 +663,7 @@ func (h *Hub) handleExecutorSwitch(c *conn, request wire.Request) (any, string) 
 		// Local fallback rebuilds a local executor bound to the runtime's
 		// directory (the plan's semantics); pkg/agent's SwitchExecutor then
 		// reports the agent's local work dir in the state DTO.
-		next = executor.NewLocalExecutor(runtime.Directory)
+		next = executor.NewLocalExecutorWithEnv(runtime.Directory, h.sup.localExecutorEnv())
 	} else {
 		entry := h.sup.executorEntryFor(params.ExecutorID)
 		if entry == nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -259,5 +260,54 @@ func TestRemoteExecutor_BashRunnerOverDaemon(t *testing.T) {
 	}
 	if termSnap.State != BashJobStateTerminated {
 		t.Fatalf("remote terminated state = %q, want terminated", termSnap.State)
+	}
+}
+
+func TestLocalBashRunnerWithEnvInjectsAndOverridesWithoutMutatingProcessEnv(t *testing.T) {
+	t.Setenv("GOLEMMUS_RUNNER_ENV_OVERRIDE", "host-runner-val")
+	const injectedKey = "GOLEMMUS_RUNNER_ENV_INJECTED"
+	_ = os.Unsetenv(injectedKey)
+
+	runner := NewLocalBashRunnerWithEnv(t.TempDir(), map[string]string{
+		"GOLEMMUS_RUNNER_ENV_OVERRIDE": "runner-override",
+		injectedKey:                    "runner-injected",
+	})
+	defer runner.Close()
+
+	jobID, err := runner.StartBash(context.Background(), BashStartRequest{
+		Command: `printf '%s|%s' "$GOLEMMUS_RUNNER_ENV_OVERRIDE" "$GOLEMMUS_RUNNER_ENV_INJECTED"`,
+	})
+	if err != nil {
+		t.Fatalf("StartBash error = %v", err)
+	}
+	var out string
+	var seq int64
+	var snap BashJobSnapshot
+	for {
+		snap, err = runner.ReadBash(context.Background(), jobID, seq, 500*time.Millisecond)
+		if err != nil {
+			t.Fatalf("ReadBash error = %v", err)
+		}
+		for _, c := range snap.Chunks {
+			if c.Stream == BashStreamStdout {
+				out += c.Data
+			}
+		}
+		seq = snap.NextSeq
+		if snap.State.IsTerminal() {
+			break
+		}
+	}
+	if snap.State != BashJobStateSucceeded {
+		t.Fatalf("state = %q, want succeeded", snap.State)
+	}
+	if out != "runner-override|runner-injected" {
+		t.Fatalf("stdout = %q, want runner-override|runner-injected", out)
+	}
+	if got := os.Getenv("GOLEMMUS_RUNNER_ENV_OVERRIDE"); got != "host-runner-val" {
+		t.Fatalf("os.Getenv(GOLEMMUS_RUNNER_ENV_OVERRIDE) = %q, want host-runner-val", got)
+	}
+	if _, exists := os.LookupEnv(injectedKey); exists {
+		t.Fatalf("os.LookupEnv(%s) unexpectedly became set", injectedKey)
 	}
 }

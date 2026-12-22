@@ -715,3 +715,65 @@ func TestAttachWhileSandboxStartingReportsNoActiveTurn(t *testing.T) {
 		t.Fatalf("sessions_view after turn end: ActiveTurnID = %q, want empty", viewAfterTurn.ActiveTurnID)
 	}
 }
+
+func TestHubLightSandboxReceivesMergedGlobalAndSandboxEnv(t *testing.T) {
+	workDir := t.TempDir()
+	runner := newFakeHubPodmanRunner()
+
+	server := streamingMockServer(t, "ok")
+	defer server.Close()
+	database := openTestDatabase(t)
+
+	cfg := supervisorConfigFor(server.URL, database, workDir)
+	cfg.DefaultLocalExecutor = false
+	cfg.PodmanRunner = runner
+	cfg.AppConfig.Hub.Executor.Global.Env = map[string]string{
+		"TERM":    "xterm-256color",
+		"GOPROXY": "https://proxy.golang.org,direct",
+		"SHARED":  "from-global",
+	}
+	cfg.AppConfig.Hub.Executor.Local.Env = map[string]string{
+		"LOCAL_ONLY": "should-not-leak",
+		"SHARED":     "from-local",
+	}
+	cfg.AppConfig.Hub.Executor.LightSandbox.Env = map[string]string{
+		"SHARED":     "from-sandbox",
+		"CARGO_HOME": "/tmp/cargo",
+	}
+
+	h, err := newSupervisedHub(cfg)
+	if err != nil {
+		t.Fatalf("newSupervisedHub: %v", err)
+	}
+	defer h.Close()
+
+	c := dialRawHub(t, h)
+	sess := decodeAttachResult(t, mustRPC(t, c, "sess-create", wire.MethodSessionsCreate, wire.SessionsCreateParams{Directory: workDir}))
+	mustRPC(t, c, "sub", wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: sess.AttachSeq})
+
+	// Wait for the default sandbox container to be launched.
+	deadline := time.Now().Add(3 * time.Second)
+	var specs []podman.ContainerRunSpec
+	for time.Now().Before(deadline) {
+		runner.mu.Lock()
+		specs = append([]podman.ContainerRunSpec(nil), runner.runSpecs...)
+		runner.mu.Unlock()
+		if len(specs) > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(specs) == 0 {
+		t.Fatal("timed out waiting for default light sandbox RunContainer")
+	}
+	gotEnv := specs[0].Env
+	if gotEnv["TERM"] != "xterm-256color" ||
+		gotEnv["GOPROXY"] != "https://proxy.golang.org,direct" ||
+		gotEnv["SHARED"] != "from-sandbox" ||
+		gotEnv["CARGO_HOME"] != "/tmp/cargo" {
+		t.Fatalf("ContainerRunSpec.Env = %#v, want merged _global + light_sandbox env", gotEnv)
+	}
+	if _, leaked := gotEnv["LOCAL_ONLY"]; leaked {
+		t.Fatalf("ContainerRunSpec.Env leaked local-only var: %#v", gotEnv)
+	}
+}
