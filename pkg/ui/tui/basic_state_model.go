@@ -787,6 +787,13 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			})
 		})
 	}
+	if reconnectSetter, ok := client.(interface {
+		SetReconnectHandler(func(HubReconnectEvent))
+	}); ok {
+		reconnectSetter.SetReconnectHandler(func(ev HubReconnectEvent) {
+			dispatcher.Enqueue(hubReconnectMsg(ev))
+		})
+	}
 	var finalModel tea.Model
 	defer func() { closeFinalSessionModel(finalModel, &m.GlobalState) }()
 	finalModel, err = p.Run()
@@ -1144,6 +1151,10 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.completeBrowserAttach(msg)
 	case hubWatchSessionResultMsg:
 		return m.handleWatchSessionResult(msg)
+	case hubReconnectMsg:
+		return m.handleHubReconnect(HubReconnectEvent(msg))
+	case hubReattachResultMsg:
+		return m.handleHubReattachResult(msg)
 	case sessionBrowserDeleteResultMsg:
 		return m.completeBrowserDelete(msg)
 	case component.DirBrowserLoadMsg:

@@ -53,6 +53,25 @@ func (noHubListing) SessionsDirectories() ([]string, error) { return nil, nil }
 // model (the client's notification handler sends it, like hubSessionStatusMsg).
 type hubSessionStateMsg wire.SessionStateParams
 
+// hubReconnectMsg delivers a RemoteAgentClient transport reconnect lifecycle
+// transition into BasicStateModel.Update via teaMsgDispatcher.
+type hubReconnectMsg HubReconnectEvent
+
+// hubReattachResultMsg delivers the outcome of automatic post-reconnect
+// session re-attachment (sessions_attach / sessions_takeover / sessions_view).
+type hubReattachResultMsg struct {
+	SessionID string
+	Attached  AttachedSession
+	TookOver  bool
+	Err       error
+}
+
+// hubTakeoverClient is the optional HubClient capability for claiming control
+// of a session that is currently held by another (e.g. zombie SSH) connection.
+type hubTakeoverClient interface {
+	TakeoverSession(sessionID string) (wire.SessionsAttachResult, error)
+}
+
 // hubWatchSessionResultMsg delivers the outcome of the post-attach
 // events_subscribe RPC (WatchSession, initial Subscribe gap, or event_gap
 // resubscribe) so errors are surfaced and journal ring-buffer eviction gaps
@@ -234,6 +253,26 @@ func AttachHubSession(client HubClient, sessionID string, viewer bool) (Attached
 	if err != nil {
 		return AttachedSession{}, err
 	}
+	return completeHubAttachWindow(client, sessionID, attach)
+}
+
+// TakeoverHubSession claims controller role on a session via sessions_takeover
+// (demoting any existing controller connection, such as a zombie SSH session)
+// and completes the restore or transcript-tail handshake identically to
+// AttachHubSession.
+func TakeoverHubSession(client HubClient, sessionID string) (AttachedSession, error) {
+	takeoverClient, ok := client.(hubTakeoverClient)
+	if !ok {
+		return AttachedSession{}, errors.New("hub client does not support session takeover")
+	}
+	attach, err := takeoverClient.TakeoverSession(sessionID)
+	if err != nil {
+		return AttachedSession{}, err
+	}
+	return completeHubAttachWindow(client, sessionID, attach)
+}
+
+func completeHubAttachWindow(client HubClient, sessionID string, attach wire.SessionsAttachResult) (AttachedSession, error) {
 	if attach.SessionID == "" {
 		attach.SessionID = sessionID
 	}
@@ -593,6 +632,122 @@ func (m *BasicStateModel) handleWatchSessionResult(msg hubWatchSessionResultMsg)
 		}
 	}
 	return *m, nil
+}
+
+// handleHubReconnect responds to transport reconnect lifecycle events emitted
+// by RemoteAgentClient.
+func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateModel, tea.Cmd) {
+	switch ev.State {
+	case HubConnReconnecting:
+		attempt := ev.Attempt
+		if attempt < 1 {
+			attempt = 1
+		}
+		m.HubReconnecting = true
+		m.HubReconnectAttempt = attempt
+		m.Receiving = false
+		m.CancelRequested = false
+		m.SessionError = fmt.Sprintf("Reconnecting to remote hub (attempt %d)… — sessions remain running on the hub", attempt)
+		m.updateTurnStatus(time.Now())
+		return *m, nil
+	case HubConnReconnected:
+		client, ok := m.hubClient()
+		if sessionID := m.currentSessionID(); sessionID != "" && ok {
+			m.SessionError = "Reconnected — restoring session state…"
+			m.updateTurnStatus(time.Now())
+			wasViewer := m.SessionRole == "viewer"
+			return *m, m.reattachAfterReconnectCmd(client, sessionID, wasViewer)
+		}
+		m.HubReconnecting = false
+		m.HubReconnectAttempt = 0
+		m.SessionError = ""
+		m.StatusText = "Reconnected to remote hub"
+		if m.DirBrowserVisible && ok {
+			m.DirBrowser.Request++
+			req := m.DirBrowser.Request
+			return *m, tea.Batch(
+				fetchHubRecentDirsCmd(client, req),
+				fetchHubDirsCmd(client, req, m.DirBrowser.Path, m.DirBrowser.ShowHidden),
+			)
+		}
+		m.updateTurnStatus(time.Now())
+		return *m, nil
+	case HubConnDisconnected:
+		m.HubReconnecting = false
+		m.HubReconnectAttempt = 0
+		m.Receiving = false
+		m.CancelRequested = false
+		m.SessionError = "Connection to remote hub dropped — sessions remain running on the hub"
+		m.updateTurnStatus(time.Now())
+		return *m, nil
+	default:
+		return *m, nil
+	}
+}
+
+func (m *BasicStateModel) reattachAfterReconnectCmd(client HubClient, sessionID string, wasViewer bool) tea.Cmd {
+	return func() tea.Msg {
+		if wasViewer {
+			attached, err := AttachHubSession(client, sessionID, true)
+			return hubReattachResultMsg{
+				SessionID: sessionID,
+				Attached:  attached,
+				Err:       err,
+			}
+		}
+		attached, err := AttachHubSession(client, sessionID, false)
+		if err != nil && strings.Contains(err.Error(), "session_busy") {
+			tookAttached, takeErr := TakeoverHubSession(client, sessionID)
+			if takeErr == nil {
+				return hubReattachResultMsg{
+					SessionID: sessionID,
+					Attached:  tookAttached,
+					TookOver:  true,
+				}
+			}
+			err = takeErr
+		}
+		return hubReattachResultMsg{
+			SessionID: sessionID,
+			Attached:  attached,
+			Err:       err,
+		}
+	}
+}
+
+func (m *BasicStateModel) handleHubReattachResult(msg hubReattachResultMsg) (BasicStateModel, tea.Cmd) {
+	m.HubReconnecting = false
+	m.HubReconnectAttempt = 0
+	if msg.Err != nil {
+		m.SessionError = fmt.Sprintf("Reconnected to hub, but session re-attach failed: %v (use /sessions to attach)", msg.Err)
+		m.updateTurnStatus(time.Now())
+		return *m, nil
+	}
+	postCmds, err := m.applyAttachedSession(
+		msg.Attached.Attach,
+		msg.Attached.Window,
+		msg.Attached.HasMore,
+		component.SessionBrowserRow{
+			ID:        msg.SessionID,
+			Directory: m.SessionDirectory,
+		},
+	)
+	if err != nil {
+		m.SessionError = fmt.Sprintf("Reconnected to hub, but session re-attach failed: %v (use /sessions to attach)", err)
+		m.updateTurnStatus(time.Now())
+		return *m, nil
+	}
+	m.SessionError = ""
+	m.StatusText = "Reconnected to remote hub"
+	m.resize(m.ViewWidth, m.ViewHeight)
+	cmds := append([]tea.Cmd{m.rewriteMainBufferCmd()}, postCmds...)
+	if watchCmd := m.watchSessionCmd(msg.Attached.Attach); watchCmd != nil {
+		cmds = append(cmds, watchCmd)
+	}
+	if syncCmd := m.syncAgentCommandsCmd(); syncCmd != nil {
+		cmds = append(cmds, syncCmd)
+	}
+	return *m, tea.Batch(cmds...)
 }
 
 // bashJobsSeedMsg carries one hub bash_jobs_state response back to the model.

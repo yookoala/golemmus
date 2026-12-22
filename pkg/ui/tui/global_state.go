@@ -70,6 +70,12 @@ type GlobalState struct {
 	// --hub daemon (which is never shut down when the client exits).
 	HubExternal bool
 
+	// HubReconnecting and HubReconnectAttempt track automatic remote-hub
+	// reconnect progress so views show non-destructive status while preserving
+	// the active session identity and InputBox draft.
+	HubReconnecting     bool
+	HubReconnectAttempt int
+
 	// SaveHubMode persists hub.mode changes toggled in /settings.
 	SaveHubMode func(mode string) error
 

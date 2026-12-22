@@ -20,21 +20,80 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
+// ErrHubDisconnected is returned for RPCs interrupted by a hub transport drop
+// while the client is reconnecting.
+var ErrHubDisconnected = errors.New("hub disconnected")
+
+// HubDialer establishes a fresh hub stream connection for automatic reconnect.
+type HubDialer func(ctx context.Context) (io.ReadWriteCloser, error)
+
+// HubConnState represents the transport connection lifecycle of a reconnectable
+// RemoteAgentClient.
+type HubConnState string
+
+const (
+	HubConnConnected    HubConnState = "connected"
+	HubConnReconnecting HubConnState = "reconnecting"
+	HubConnReconnected  HubConnState = "reconnected"
+	HubConnDisconnected HubConnState = "disconnected"
+)
+
+// HubReconnectEvent describes one transport reconnect transition emitted to the
+// TUI via SetReconnectHandler.
+type HubReconnectEvent struct {
+	State       HubConnState
+	Attempt     int
+	NextRetryIn time.Duration
+	Err         error
+}
+
+const (
+	defaultHubHeartbeatInterval       = 5 * time.Second
+	defaultHubHeartbeatIdleThreshold  = 10 * time.Second
+	defaultHubDialAttemptTimeout      = 20 * time.Second
+	defaultHubReconnectInitialBackoff = 1 * time.Second
+	defaultHubReconnectMaxBackoff     = 15 * time.Second
+)
+
 // RemoteAgentClient is the TUI-side hub client: it multiplexes hub RPC over
 // one stream connection in the executor remote style (pending-ID response
 // demultiplexing) and additionally dispatches hub event notifications to
 // Subscribe channels, so the existing agent event pipeline consumes hub
 // events unchanged.
 type RemoteAgentClient struct {
-	conn            io.ReadWriteCloser
+	connMu           sync.Mutex
+	conn             io.ReadWriteCloser
+	connGen          uint64
+	dialer           HubDialer
+	authToken        string
+	reconnecting     bool
+	heartbeatStarted bool
+
 	writeMu         sync.Mutex
 	pendingMu       sync.Mutex
 	pending         map[string]pendingCall
+	transportDown   bool
+	handshakeGen    uint64
 	nextID          atomic.Uint64
 	closed          chan struct{}
 	closeOnce       sync.Once
 	closingByClient atomic.Bool
 	terminal        error
+	clientCtx       context.Context
+	clientCancel    context.CancelFunc
+
+	lastInboundAt      atomic.Int64
+	nudgeReconnect     chan struct{}
+	reconnectHandlerMu sync.Mutex
+	reconnectHandler   func(HubReconnectEvent)
+
+	heartbeatInterval       time.Duration
+	heartbeatIdleThreshold  time.Duration
+	heartbeatPingTimeout    time.Duration
+	dialAttemptTimeout      time.Duration
+	reconnectInitialBackoff time.Duration
+	reconnectMaxBackoff     time.Duration
+	nowFunc                 func() time.Time
 
 	eventMu              sync.Mutex
 	eventSubs            map[chan *agent.Event]struct{}
@@ -93,14 +152,87 @@ const remoteGapRetryBudget = 1
 // NewRemoteAgentClient starts reading hub frames from conn; the client owns
 // the connection and closes pending calls when the stream ends.
 func NewRemoteAgentClient(conn io.ReadWriteCloser) *RemoteAgentClient {
+	ctx, cancel := context.WithCancel(context.Background())
 	client := &RemoteAgentClient{
-		conn:      conn,
-		pending:   make(map[string]pendingCall),
-		closed:    make(chan struct{}),
-		eventSubs: make(map[chan *agent.Event]struct{}),
+		conn:                    conn,
+		connGen:                 1,
+		pending:                 make(map[string]pendingCall),
+		closed:                  make(chan struct{}),
+		clientCtx:               ctx,
+		clientCancel:            cancel,
+		nudgeReconnect:          make(chan struct{}, 1),
+		eventSubs:               make(map[chan *agent.Event]struct{}),
+		heartbeatInterval:       defaultHubHeartbeatInterval,
+		heartbeatIdleThreshold:  defaultHubHeartbeatIdleThreshold,
+		heartbeatPingTimeout:    controlRPCTimeout,
+		dialAttemptTimeout:      defaultHubDialAttemptTimeout,
+		reconnectInitialBackoff: defaultHubReconnectInitialBackoff,
+		reconnectMaxBackoff:     defaultHubReconnectMaxBackoff,
+		nowFunc:                 time.Now,
 	}
-	go client.readFrames()
+	client.lastInboundAt.Store(client.now().UnixNano())
+	go client.readFrames(1, conn)
 	return client
+}
+
+func (c *RemoteAgentClient) now() time.Time {
+	if c.nowFunc != nil {
+		return c.nowFunc()
+	}
+	return time.Now()
+}
+
+// SetDialer configures a reconnect dialer for automatic transport recovery and
+// starts the client-side heartbeat & sleep-jump watchdog.
+func (c *RemoteAgentClient) SetDialer(dialer HubDialer) {
+	c.connMu.Lock()
+	c.dialer = dialer
+	startHeartbeat := dialer != nil && !c.heartbeatStarted && c.clientCtx.Err() == nil && !c.closingByClient.Load()
+	if startHeartbeat {
+		c.heartbeatStarted = true
+	}
+	c.connMu.Unlock()
+	if startHeartbeat {
+		go c.heartbeatLoop()
+	}
+}
+
+// SetAuthToken configures the hub auth token re-sent automatically after each
+// reconnect before emitting HubConnReconnected.
+func (c *RemoteAgentClient) SetAuthToken(token string) {
+	c.connMu.Lock()
+	c.authToken = token
+	c.connMu.Unlock()
+}
+
+// SetReconnectHandler registers the callback notified on transport reconnect
+// lifecycle transitions (reconnecting, reconnected, disconnected).
+func (c *RemoteAgentClient) SetReconnectHandler(handler func(HubReconnectEvent)) {
+	c.reconnectHandlerMu.Lock()
+	c.reconnectHandler = handler
+	c.reconnectHandlerMu.Unlock()
+}
+
+func (c *RemoteAgentClient) emitReconnectEvent(ev HubReconnectEvent) {
+	c.reconnectHandlerMu.Lock()
+	handler := c.reconnectHandler
+	c.reconnectHandlerMu.Unlock()
+	if handler != nil {
+		handler(ev)
+	}
+}
+
+// TriggerReconnect nudges an active reconnect backoff wait to retry immediately.
+func (c *RemoteAgentClient) TriggerReconnect() {
+	select {
+	case c.nudgeReconnect <- struct{}{}:
+	default:
+	}
+}
+
+// PingWithTimeout health-checks the hub connection with a bounded RPC timeout.
+func (c *RemoteAgentClient) PingWithTimeout(timeout time.Duration) error {
+	return c.callWithTimeout(wire.MethodPing, nil, nil, timeout)
 }
 
 // SetSubscribeGapHandler registers the callback invoked when a background
@@ -167,11 +299,12 @@ func (c *RemoteAgentClient) Call(method string, params any, result any) error {
 	return c.call(method, params, result)
 }
 
-func (c *RemoteAgentClient) readFrames() {
-	reader := bufio.NewReader(c.conn)
+func (c *RemoteAgentClient) readFrames(gen uint64, conn io.ReadWriteCloser) {
+	reader := bufio.NewReader(conn)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
+			c.lastInboundAt.Store(c.now().UnixNano())
 			var frame struct {
 				ID     string          `json:"id"`
 				Method string          `json:"method"`
@@ -180,7 +313,7 @@ func (c *RemoteAgentClient) readFrames() {
 				Error  string          `json:"error"`
 			}
 			if decodeErr := json.Unmarshal(line, &frame); decodeErr != nil {
-				c.terminate(fmt.Errorf("decode hub frame: %w", decodeErr))
+				c.handleTransportDrop(gen, fmt.Errorf("decode hub frame: %w", decodeErr))
 				return
 			}
 			if frame.Method != "" {
@@ -203,9 +336,9 @@ func (c *RemoteAgentClient) readFrames() {
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				c.terminate(io.EOF)
+				c.handleTransportDrop(gen, io.EOF)
 			} else {
-				c.terminate(err)
+				c.handleTransportDrop(gen, err)
 			}
 			return
 		}
@@ -357,7 +490,7 @@ func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
 	if c.gapRetries >= remoteGapRetryBudget {
 		c.gapMu.Unlock()
 		c.terminate(fmt.Errorf("hub dropped event frames from sequence %d: event_gap retry budget exhausted", gap.FromSeq))
-		_ = c.conn.Close()
+		_ = c.closeActiveConn()
 		return
 	}
 	c.gapRetries++
@@ -368,7 +501,7 @@ func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
 		var result wire.EventsSubscribeResult
 		if err := c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: fromSeq}, &result); err != nil {
 			c.terminate(fmt.Errorf("hub event resubscribe after event_gap failed: %w", err))
-			_ = c.conn.Close()
+			_ = c.closeActiveConn()
 			return
 		}
 		if result.OldestSeq > fromSeq {
@@ -382,11 +515,272 @@ func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
 	}()
 }
 
+func (c *RemoteAgentClient) closeActiveConn() error {
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	return conn.Close()
+}
+
+func (c *RemoteAgentClient) failPendingOnDrop() {
+	c.pendingMu.Lock()
+	c.transportDown = true
+	c.handshakeGen = 0
+	for id, entry := range c.pending {
+		delete(c.pending, id)
+		entry.waiter <- remoteOutcome{err: ErrHubDisconnected}
+	}
+	c.pendingMu.Unlock()
+}
+
+func (c *RemoteAgentClient) handleTransportDrop(gen uint64, err error) {
+	c.connMu.Lock()
+	if c.closingByClient.Load() {
+		c.connMu.Unlock()
+		c.terminate(err)
+		return
+	}
+	if gen != c.connGen {
+		c.connMu.Unlock()
+		return
+	}
+	dialer := c.dialer
+	if dialer == nil {
+		c.connMu.Unlock()
+		c.terminate(err)
+		return
+	}
+	deadConn := c.conn
+	alreadyReconnecting := c.reconnecting
+	c.reconnecting = true
+	c.connMu.Unlock()
+
+	c.failPendingOnDrop()
+	if deadConn != nil {
+		_ = deadConn.Close()
+	}
+	if !alreadyReconnecting {
+		go c.reconnectLoop(err)
+	}
+}
+
+func (c *RemoteAgentClient) reconnectLoop(initialErr error) {
+	c.connMu.Lock()
+	backoff := c.reconnectInitialBackoff
+	maxBackoff := c.reconnectMaxBackoff
+	attemptTimeout := c.dialAttemptTimeout
+	pingTimeout := c.heartbeatPingTimeout
+	c.connMu.Unlock()
+
+	if backoff <= 0 {
+		backoff = defaultHubReconnectInitialBackoff
+	}
+	if maxBackoff <= 0 {
+		maxBackoff = defaultHubReconnectMaxBackoff
+	}
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultHubDialAttemptTimeout
+	}
+	if pingTimeout <= 0 {
+		pingTimeout = controlRPCTimeout
+	}
+
+	lastErr := initialErr
+	for attempt := 1; ; attempt++ {
+		if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+			return
+		}
+
+		c.emitReconnectEvent(HubReconnectEvent{
+			State:       HubConnReconnecting,
+			Attempt:     attempt,
+			NextRetryIn: 0,
+			Err:         lastErr,
+		})
+
+		c.connMu.Lock()
+		dialer := c.dialer
+		authToken := c.authToken
+		c.connMu.Unlock()
+		if dialer == nil {
+			c.terminate(lastErr)
+			return
+		}
+
+		attemptCtx, attemptCancel := context.WithTimeout(c.clientCtx, attemptTimeout)
+		newConn, dialErr := dialer(attemptCtx)
+		attemptCancel()
+
+		if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+			if newConn != nil {
+				_ = newConn.Close()
+			}
+			return
+		}
+
+		if dialErr == nil && newConn != nil {
+			c.connMu.Lock()
+			if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+				c.connMu.Unlock()
+				_ = newConn.Close()
+				return
+			}
+			c.connGen++
+			newGen := c.connGen
+			c.conn = newConn
+			c.pendingMu.Lock()
+			c.transportDown = true
+			c.handshakeGen = newGen
+			c.pendingMu.Unlock()
+			c.connMu.Unlock()
+
+			c.gapMu.Lock()
+			c.gapRetries = 0
+			c.gapMu.Unlock()
+
+			go c.readFrames(newGen, newConn)
+
+			var verifyErr error
+			if authToken != "" {
+				verifyErr = c.callInternal(wire.MethodAuth, wire.AuthParams{Token: authToken}, nil, pingTimeout, nil, newGen)
+			}
+			if verifyErr == nil {
+				verifyErr = c.callInternal(wire.MethodPing, nil, nil, pingTimeout, nil, newGen)
+			}
+
+			if verifyErr == nil {
+				var ready bool
+				c.connMu.Lock()
+				c.pendingMu.Lock()
+				if c.clientCtx.Err() == nil && !c.closingByClient.Load() && c.connGen == newGen && c.handshakeGen == newGen {
+					c.transportDown = false
+					c.handshakeGen = 0
+					c.reconnecting = false
+					ready = true
+				}
+				c.pendingMu.Unlock()
+				c.connMu.Unlock()
+
+				if ready {
+					c.lastInboundAt.Store(c.now().UnixNano())
+					c.emitReconnectEvent(HubReconnectEvent{
+						State:   HubConnReconnected,
+						Attempt: attempt,
+					})
+					return
+				}
+				if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+					_ = newConn.Close()
+					return
+				}
+				dialErr = ErrHubDisconnected
+			} else {
+				dialErr = verifyErr
+				_ = newConn.Close()
+				c.failPendingOnDrop()
+			}
+		}
+
+		if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+			return
+		}
+
+		lastErr = dialErr
+		waitDur := backoff
+		c.emitReconnectEvent(HubReconnectEvent{
+			State:       HubConnReconnecting,
+			Attempt:     attempt,
+			NextRetryIn: waitDur,
+			Err:         lastErr,
+		})
+
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-c.clientCtx.Done():
+			timer.Stop()
+			return
+		case <-c.nudgeReconnect:
+			timer.Stop()
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func (c *RemoteAgentClient) heartbeatLoop() {
+	c.connMu.Lock()
+	interval := c.heartbeatInterval
+	idleThreshold := c.heartbeatIdleThreshold
+	pingTimeout := c.heartbeatPingTimeout
+	c.connMu.Unlock()
+
+	if interval <= 0 {
+		interval = defaultHubHeartbeatInterval
+	}
+	if idleThreshold <= 0 {
+		idleThreshold = defaultHubHeartbeatIdleThreshold
+	}
+	if pingTimeout <= 0 {
+		pingTimeout = controlRPCTimeout
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	lastTick := c.now()
+	for {
+		select {
+		case <-c.clientCtx.Done():
+			return
+		case <-ticker.C:
+			now := c.now()
+			// Strip monotonic clock reading via Round(0) so wall-clock jumps
+			// across OS suspend/sleep are detected accurately.
+			wallElapsed := now.Round(0).Sub(lastTick.Round(0))
+			lastTick = now
+
+			c.connMu.Lock()
+			reconnecting := c.reconnecting
+			gen := c.connGen
+			conn := c.conn
+			c.connMu.Unlock()
+			if reconnecting || conn == nil {
+				continue
+			}
+
+			sleepJump := wallElapsed > 2*interval
+			lastIn := time.Unix(0, c.lastInboundAt.Load())
+			idle := now.Round(0).Sub(lastIn.Round(0)) >= idleThreshold
+			if !sleepJump && !idle {
+				continue
+			}
+
+			if err := c.PingWithTimeout(pingTimeout); err != nil {
+				c.connMu.Lock()
+				stillSame := c.connGen == gen && c.conn == conn && !c.reconnecting
+				c.connMu.Unlock()
+				if stillSame && !c.closingByClient.Load() {
+					_ = conn.Close()
+					c.handleTransportDrop(gen, err)
+				}
+			}
+		}
+	}
+}
+
 func (c *RemoteAgentClient) terminate(err error) {
 	c.closeOnce.Do(func() {
 		if err == nil {
 			err = io.ErrClosedPipe
 		}
+		c.clientCancel()
 		c.pendingMu.Lock()
 		c.terminal = err
 		close(c.closed)
@@ -410,7 +804,8 @@ func (c *RemoteAgentClient) terminate(err error) {
 // subscriptions when the stream closes.
 func (c *RemoteAgentClient) Close() error {
 	c.closingByClient.Store(true)
-	err := c.conn.Close()
+	c.clientCancel()
+	err := c.closeActiveConn()
 	c.terminate(io.ErrClosedPipe)
 	return err
 }
@@ -435,6 +830,10 @@ func (c *RemoteAgentClient) callWithTimeout(method string, params any, result an
 }
 
 func (c *RemoteAgentClient) callWithHook(method string, params any, result any, timeout time.Duration, onResponse func(wire.Response)) error {
+	return c.callInternal(method, params, result, timeout, onResponse, 0)
+}
+
+func (c *RemoteAgentClient) callInternal(method string, params any, result any, timeout time.Duration, onResponse func(wire.Response), handshakeGen uint64) error {
 	encodedParams, err := json.Marshal(params)
 	if err != nil {
 		return fmt.Errorf("encode %s params: %w", method, err)
@@ -445,27 +844,57 @@ func (c *RemoteAgentClient) callWithHook(method string, params any, result any, 
 		return fmt.Errorf("encode %s request: %w", method, err)
 	}
 	waiter := make(chan remoteOutcome, 1)
+	c.connMu.Lock()
 	c.pendingMu.Lock()
 	select {
 	case <-c.closed:
 		err := c.terminal
 		c.pendingMu.Unlock()
+		c.connMu.Unlock()
 		if err == nil {
 			err = io.ErrClosedPipe
 		}
 		return err
 	default:
 	}
+	if handshakeGen == 0 {
+		if c.transportDown || c.reconnecting {
+			c.pendingMu.Unlock()
+			c.connMu.Unlock()
+			return ErrHubDisconnected
+		}
+	} else {
+		if c.handshakeGen != handshakeGen || c.connGen != handshakeGen {
+			c.pendingMu.Unlock()
+			c.connMu.Unlock()
+			return ErrHubDisconnected
+		}
+	}
+	expectedGen := c.connGen
 	c.pending[id] = pendingCall{waiter: waiter, onResponse: onResponse}
 	c.pendingMu.Unlock()
+	c.connMu.Unlock()
+
 	c.writeMu.Lock()
-	_, writeErr := c.conn.Write(append(encoded, '\n'))
+	c.connMu.Lock()
+	conn := c.conn
+	gen := c.connGen
+	reconnecting := c.reconnecting
+	c.connMu.Unlock()
+	if conn == nil || gen != expectedGen || (handshakeGen == 0 && reconnecting) {
+		c.writeMu.Unlock()
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		return ErrHubDisconnected
+	}
+	_, writeErr := conn.Write(append(encoded, '\n'))
 	c.writeMu.Unlock()
 	if writeErr != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
-		c.terminate(writeErr)
+		c.handleTransportDrop(gen, writeErr)
 		return writeErr
 	}
 	var outcome remoteOutcome
@@ -757,6 +1186,29 @@ func (c *RemoteAgentClient) CreateSession(directory string) (wire.SessionsAttach
 func (c *RemoteAgentClient) AttachSession(sessionID string) (wire.SessionsAttachResult, error) {
 	var result wire.SessionsAttachResult
 	if err := c.call(wire.MethodSessionsAttach, wire.SessionsAttachParams{
+		SessionID:    sessionID,
+		AttachParams: c.attachParams,
+	}, &result); err != nil {
+		return wire.SessionsAttachResult{}, err
+	}
+	if result.SessionID != "" {
+		c.setSessionID(result.SessionID)
+	} else if sessionID != "" {
+		c.setSessionID(sessionID)
+	}
+	if result.Session != nil && result.Session.Directory != "" {
+		c.setSessionDirectory(result.Session.Directory)
+	}
+	return result, nil
+}
+
+// TakeoverSession claims the controller role on one conversation session,
+// cleanly demoting any existing controller connection (such as a zombie SSH
+// connection after laptop sleep/network change) without interrupting an
+// in-flight turn. The stored AttachParams travel with the call.
+func (c *RemoteAgentClient) TakeoverSession(sessionID string) (wire.SessionsAttachResult, error) {
+	var result wire.SessionsAttachResult
+	if err := c.call(wire.MethodSessionsTakeover, wire.SessionsTakeoverParams{
 		SessionID:    sessionID,
 		AttachParams: c.attachParams,
 	}, &result); err != nil {
