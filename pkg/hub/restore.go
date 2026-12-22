@@ -195,6 +195,7 @@ func (rt *Runtime) installRestore(handoff *session.SessionRestoreHandoff) error 
 	rt.subagentProjectors = nil
 	rt.subagentProjectorOrder = nil
 	rt.projMu.Unlock()
+	rt.resetSpeedStats()
 	if adopted != nil {
 		adopted.Observe()
 	}

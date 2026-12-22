@@ -144,6 +144,13 @@ type Runtime struct {
 	// ready/paused lines, branch-out failure notices) invoked alongside the
 	// transcript append. Tests use it to observe notices without a projector.
 	noticeSink func(text string)
+
+	// rateMu guards hub-owned token speed tracking (speed_stats.go) so all
+	// throughput calculations use strictly the hub's clock.
+	rateMu        sync.Mutex
+	mainRate      agent.TokenRateTracker
+	subagentRates map[string]*agent.TokenRateTracker
+	subagentBg    map[string]bool
 }
 
 // NewRuntime builds the hub-owned runtime around an agent.
@@ -714,7 +721,8 @@ func (h *Hub) handleContextUsage(c *conn, request wire.Request) (any, string) {
 		return wire.ContextUsageResult{Usage: agent.ContextUsageSnapshot{Estimated: true}}, ""
 	}
 	return wire.ContextUsageResult{
-		Usage: runtime.Agent.ContextUsage(context.Background()),
+		Usage:      runtime.Agent.ContextUsage(context.Background()),
+		SpeedStats: runtime.speedStatsPtr(),
 	}, ""
 }
 
@@ -843,6 +851,7 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 		ActiveTurnID:      activeTurnID,
 		SandboxInitiating: sandboxInitiating,
 		SandboxInitID:     sandboxInitID,
+		SpeedStats:        runtime.speedStatsPtr(),
 	}, ""
 }
 
@@ -898,6 +907,7 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 			ActiveTurnID:      activeTurnID,
 			SandboxInitiating: sandboxInitiating,
 			SandboxInitID:     sandboxInitID,
+			SpeedStats:        runtime.speedStatsPtr(),
 		}, ""
 	}
 
@@ -951,6 +961,7 @@ func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string
 			ActiveTurnID:      activeTurnID,
 			SandboxInitiating: sandboxInitiating,
 			SandboxInitID:     sandboxInitID,
+			SpeedStats:        runtime.speedStatsPtr(),
 		}, ""
 	}
 	return h.prepareColdAttach(c, runtime, params.SessionID, "sessions_takeover")
@@ -1044,6 +1055,7 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 		ActiveTurnID:      activeTurnID,
 		SandboxInitiating: sandboxInitiating,
 		SandboxInitID:     sandboxInitID,
+		SpeedStats:        runtime.speedStatsPtr(),
 	}, ""
 }
 
@@ -1159,7 +1171,11 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 		if event.Kind == agent.EventKindSubagent && event.Subagent != nil && shouldPersistSubagentEvent(event.Subagent) {
 			rt.persistSubagent(event.Subagent.SubagentID, event.Subagent)
 		}
-		rt.Journal.append(wire.EventFrameOf(event))
+		frame := wire.EventFrameOf(event)
+		if stats := rt.recordSpeedStats(event); stats != nil {
+			frame.SpeedStats = stats
+		}
+		rt.Journal.append(frame)
 		if event.Kind == agent.EventKindTurn && event.SubagentID == "" {
 			// Feed the turn-end hook AFTER projecting and journaling the
 			// terminal frame so notices and auto-advanced prompts land strictly

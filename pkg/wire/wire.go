@@ -158,6 +158,7 @@ type EventFrame struct {
 	Subagent        *agent.SubagentEvent      `json:"subagent,omitempty"`
 	Bash            *agent.BashEvent          `json:"bash,omitempty"`
 	PauseStatus     *agent.PauseStatus        `json:"pause_status,omitempty"`
+	SpeedStats      *agent.SpeedStats         `json:"speed_stats,omitempty"`
 	Content         string                    `json:"content,omitempty"`
 	Type            agent.EventType           `json:"type"`
 	End             bool                      `json:"end"`
@@ -269,6 +270,9 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		ps := event.PauseStatus.Clone()
 		frame.PauseStatus = &ps
 	}
+	if event.SpeedStats != nil {
+		frame.SpeedStats = event.SpeedStats.Clone()
+	}
 	return frame
 }
 
@@ -291,6 +295,7 @@ func EventOf(frame EventFrame) *agent.Event {
 		Subagent:        frame.Subagent,
 		Bash:            frame.Bash,
 		PauseStatus:     frame.PauseStatus,
+		SpeedStats:      frame.SpeedStats.Clone(),
 		Content:         frame.Content,
 		Type:            frame.Type,
 		End:             frame.End,
@@ -620,9 +625,10 @@ type SessionsAttachResult struct {
 	TotalItems        int             `json:"total_items,omitempty"`
 	PauseState        string          `json:"pause_state,omitempty"`
 	PauseBlockers     []string        `json:"pause_blockers,omitempty"`
-	ActiveTurnID      string          `json:"active_turn_id,omitempty"`
-	SandboxInitiating bool            `json:"sandbox_initiating,omitempty"`
-	SandboxInitID     string          `json:"sandbox_init_id,omitempty"`
+	ActiveTurnID      string            `json:"active_turn_id,omitempty"`
+	SandboxInitiating bool              `json:"sandbox_initiating,omitempty"`
+	SandboxInitID     string            `json:"sandbox_init_id,omitempty"`
+	SpeedStats        *agent.SpeedStats `json:"speed_stats,omitempty"`
 }
 
 // SessionStateParams is the payload of the session_state notification the hub
@@ -1092,7 +1098,8 @@ type ContextUsageParams struct {
 
 // ContextUsageResult carries the estimated context window usage snapshot.
 type ContextUsageResult struct {
-	Usage agent.ContextUsageSnapshot `json:"usage"`
+	Usage      agent.ContextUsageSnapshot `json:"usage"`
+	SpeedStats *agent.SpeedStats          `json:"speed_stats,omitempty"`
 }
 
 // ModelInfoParams requests metadata for a specific provider/model pair.

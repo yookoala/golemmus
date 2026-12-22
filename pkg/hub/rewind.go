@@ -228,6 +228,7 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	runtime.turnMu.Lock()
 	runtime.activeTurnID = ""
 	runtime.turnMu.Unlock()
+	runtime.resetSpeedStats()
 	if runtime.Journal != nil {
 		runtime.Journal.clearActiveTurn()
 	}

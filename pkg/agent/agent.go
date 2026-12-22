@@ -206,6 +206,7 @@ type Event struct {
 	Subagent        *SubagentEvent
 	Bash            *BashEvent
 	PauseStatus     *PauseStatus
+	SpeedStats      *SpeedStats `json:"speed_stats,omitempty"`
 
 	Content    string
 	Type       EventType
