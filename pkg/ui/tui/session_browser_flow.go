@@ -120,6 +120,7 @@ func (m *BasicStateModel) openSessionBrowser() (BasicStateModel, tea.Cmd) {
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
+	m.ShortcutHelpVisible = false
 	m.DirBrowserVisible = false
 	listing := component.SessionBrowserClient(noHubListing{})
 	current := m.SessionDirectory
@@ -425,7 +426,16 @@ func (m *BasicStateModel) applyAttachedSession(
 	} else if fallbackRow.Directory != "" {
 		m.SessionDirectory = fallbackRow.Directory
 	}
+	prevSessionID := m.currentSessionID()
+	if prevSessionID != "" && prevSessionID != attach.SessionID {
+		m.saveCurrentSessionDraft()
+	}
 	m.SessionID = attach.SessionID
+	if attach.SessionID != "" && attach.SessionID != prevSessionID {
+		if prevSessionID != "" || (m.InitialMessage == "" && m.PromptDraft == "") {
+			m.restoreSessionDraft(attach.SessionID)
+		}
+	}
 	m.SessionRole = attach.Role
 	m.PauseState = agent.PauseState(attach.PauseState)
 	m.PauseBlockers = append([]string(nil), attach.PauseBlockers...)

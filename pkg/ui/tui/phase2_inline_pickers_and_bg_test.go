@@ -48,7 +48,7 @@ func TestInlinePickersRenderInlineAndRespectHeightCap(t *testing.T) {
 		t.Fatalf("SettingsPalette.Height = %d > cap %d", m.SettingsPalette.Height, maxCap)
 	}
 	settingsView := ansi.Strip(m.View())
-	if !strings.Contains(settingsView, "Enter Key Mode") || !strings.Contains(settingsView, "Ctrl+F Focus") {
+	if !strings.Contains(settingsView, "Enter Key Mode") || !strings.Contains(settingsView, "? help") {
 		t.Fatalf("inline SettingsPalette view missing expected chrome:\n%s", settingsView)
 	}
 	if lines := len(strings.Split(settingsView, "\n")); lines > m.ViewHeight {
@@ -72,7 +72,7 @@ func TestInlinePickersRenderInlineAndRespectHeightCap(t *testing.T) {
 		t.Fatalf("ModelSelector.Height = %d > cap %d", m.ModelSelector.Height, maxCap)
 	}
 	selectorView := ansi.Strip(m.View())
-	if !strings.Contains(selectorView, "Select model") || !strings.Contains(selectorView, "Ctrl+F Focus") {
+	if !strings.Contains(selectorView, "Select model") || !strings.Contains(selectorView, "? help") {
 		t.Fatalf("inline ModelSelector view missing expected chrome:\n%s", selectorView)
 	}
 	if lines := len(strings.Split(selectorView, "\n")); lines > m.ViewHeight {
@@ -93,7 +93,7 @@ func TestInlinePickersRenderInlineAndRespectHeightCap(t *testing.T) {
 		t.Fatalf("backgroundBarHeight() = %d > cap %d", m.backgroundBarHeight(), maxCap)
 	}
 	drawerView := ansi.Strip(m.View())
-	if !strings.Contains(drawerView, "Subagents (1)") || !strings.Contains(drawerView, "Ctrl+F Focus") {
+	if !strings.Contains(drawerView, "Subagents (1)") || !strings.Contains(drawerView, "? help") {
 		t.Fatalf("inline BackgroundDrawer view missing expected chrome:\n%s", drawerView)
 	}
 	if lines := len(strings.Split(drawerView, "\n")); lines > m.ViewHeight {
@@ -418,7 +418,7 @@ func TestCommandUIsRenderBelowInputBoxAndAboveFooter(t *testing.T) {
 		plain := ansi.Strip(view)
 		inputIdx := strings.Index(plain, inputNeedle)
 		pickerIdx := strings.Index(plain, pickerNeedle)
-		footerIdx := strings.Index(plain, "Ctrl+F Focus")
+		footerIdx := strings.Index(plain, "? help")
 		if inputIdx < 0 || pickerIdx < 0 || footerIdx < 0 {
 			t.Fatalf("%s missing expected sections (input=%d picker=%d footer=%d):\n%s", label, inputIdx, pickerIdx, footerIdx, plain)
 		}

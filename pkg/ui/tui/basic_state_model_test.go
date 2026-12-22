@@ -908,9 +908,14 @@ func TestBasicStateUsesFullWidthWithCompactFooterAndStatusChrome(t *testing.T) {
 			}
 			if size.width >= 100 {
 				footer := ansi.Strip(model.footerBarView(size.width))
-				for _, want := range []string{"gpt-5 (openai)", "local", "Ready", "Ctrl+F Focus", "Ctrl+A Bg"} {
+				for _, want := range []string{"gpt-5 (openai)", "local", "Ready", "? help"} {
 					if !strings.Contains(footer, want) {
 						t.Fatalf("footer bar missing %q: %q", want, footer)
+					}
+				}
+				for _, unwanted := range []string{"Ctrl+F Focus", "Ctrl+A Bg"} {
+					if strings.Contains(footer, unwanted) {
+						t.Fatalf("footer bar should not contain noisy hint %q: %q", unwanted, footer)
 					}
 				}
 			}
@@ -1983,7 +1988,7 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	if instance1.InputBox.Value() != "" {
 		t.Fatalf("settings selection should preserve the initially empty draft, got %q", instance1.InputBox.Value())
 	}
-	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "Ctrl+F Focus") {
+	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "? help") {
 		t.Fatalf("settings overlay did not preserve the underlying compact footer view: %q", view)
 	}
 
@@ -4762,8 +4767,11 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 	m = updated.(BasicStateModel)
 
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "bg: 1 subagent, 1 bash") || !strings.Contains(view, "Ctrl+A Bg") {
+	if !strings.Contains(view, "bg: 1 subagent, 1 bash") || !strings.Contains(view, "? help") {
 		t.Fatalf("expected compact footer background summary in view:\n%s", view)
+	}
+	if strings.Contains(view, "Ctrl+A Bg") || strings.Contains(view, "Ctrl+F Focus") {
+		t.Fatalf("footer should not contain removed shortcut hints:\n%s", view)
 	}
 	if strings.Contains(view, "2 subagents") || strings.Contains(view, "[#1 researcher") {
 		t.Fatalf("status line should show only running counts and no top tab bar:\n%s", view)

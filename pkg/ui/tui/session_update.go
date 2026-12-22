@@ -774,6 +774,9 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	g.LatestToken = ""
 	if clearPromptDraft {
 		g.PromptDraft = ""
+		g.PromptCursorLine = 0
+		g.PromptCursorCol = 0
+		g.clearSessionDraft(g.currentSessionID())
 	}
 	command := sendAgentRequest(g.Agent, &agent.Request{Content: parsed.Text, TurnID: turnID})
 	if data := g.dataClient(); data != nil {

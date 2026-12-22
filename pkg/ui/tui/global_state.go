@@ -80,7 +80,15 @@ type GlobalState struct {
 	ModelID string
 
 	// PromptDraft is the unsent text to restore when rebuilding the prompt view.
-	PromptDraft string
+	PromptDraft      string
+	PromptCursorLine int
+	PromptCursorCol  int
+
+	// SessionDrafts holds in-memory unsent drafts keyed by SessionID, backed
+	// optionally by DraftStore for persistence across TUI restarts.
+	SessionDrafts map[string]SessionDraft
+	DraftStore    DraftStore
+	draftsLoaded  bool
 
 	// SessionError describes the latest session-level failure shown by views.
 	SessionError string

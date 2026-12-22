@@ -45,6 +45,7 @@ type BasicStateModel struct {
 	QueueOverlayVisible       bool
 	ContextPanel              component.ContextPanelCompModel
 	InspectPanel              component.InspectPanelModel
+	ShortcutHelp              component.ShortcutHelpModel
 	StatusText                string
 	APIStatusText             string
 	statusActive              bool
@@ -68,6 +69,7 @@ type BasicStateModel struct {
 	RewindPickerVisible       bool
 	ContextPanelVisible       bool
 	InspectPanelVisible       bool
+	ShortcutHelpVisible       bool
 	executorFlow              *executorFlowState
 	sessionSandbox            *wire.SandboxSessionStateInfo
 	CommandsLoaded            bool
@@ -122,6 +124,7 @@ const (
 	FocusContextPanel
 	FocusInspectPanel
 	FocusQueueOverlay
+	FocusShortcutHelp
 )
 
 type contextUsageClient interface {
@@ -273,6 +276,7 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		ExecutorLabel:    "local",
 		Conversation:     conversation,
 		PromptDraft:      initMsg,
+		DraftStore:       configuredDefaultDraftStore(),
 		EnterKeyMode:     configuredDefaultEnterKeyMode(),
 		TokenPeekVisible: true,
 		QueuePaused:      true,
@@ -321,6 +325,9 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		model.EnterKeyMode = configuredDefaultEnterKeyMode()
 	}
 	model.InputBox.SetEnterKeyMode(model.EnterKeyMode)
+	if global.PromptDraft != "" {
+		model.InputBox.SetCursorPos(global.PromptCursorLine, global.PromptCursorCol)
+	}
 	model.OutputBox.SetReasoningCollapsed(model.ReasoningCollapsed)
 	model.bindActiveConversation(true)
 	model.Focus = FocusInputBox
@@ -346,6 +353,7 @@ func (m *BasicStateModel) SetInput(text string) {
 	m.resetPromptHistoryNavigation()
 	m.InputBox.SetValue(text)
 	m.PromptDraft = text
+	m.saveCurrentSessionDraft()
 	m.resize(m.ViewWidth, m.ViewHeight)
 }
 
@@ -411,6 +419,7 @@ func (m *BasicStateModel) openModelSelector(selection *agent.SelectionRequest) t
 	m.DirBrowserVisible = false
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
+	m.ShortcutHelpVisible = false
 	m.ExecutorsPopupVisible = false
 	m.RewindPickerVisible = false
 	m.QueueOverlayVisible = false
@@ -462,6 +471,7 @@ func (m *BasicStateModel) openSettingsPalette() (BasicStateModel, tea.Cmd) {
 	m.BackgroundDrawerOpen = false
 	m.ContextPanelVisible = false
 	m.InspectPanelVisible = false
+	m.ShortcutHelpVisible = false
 	m.SettingsPaletteVisible = true
 	m.Focus = FocusSettingsPalette
 	m.InputBox.Blur()
@@ -612,6 +622,9 @@ func RunWithConversation(initialMessage, initialTitle string, agentClient AgentC
 		m.SessionID = idProvider.SessionID()
 	}
 	m.InitialMessage = initialMessage
+	if m.InitialMessage == "" && m.PromptDraft == "" && m.SessionID != "" {
+		m.restoreSessionDraft(m.SessionID)
+	}
 	return runBasicStateModel(m)
 }
 
@@ -670,6 +683,9 @@ func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataC
 	}
 	m.setInitialSessionTitle(m.SessionTitle)
 	m.OutputBox.Title = m.SessionTitle
+	if m.InitialMessage == "" && m.PromptDraft == "" && m.SessionID != "" {
+		m.restoreSessionDraft(m.SessionID)
+	}
 	return m, nil
 }
 
@@ -938,6 +954,10 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.updateTurnStatus(m.now())
 		return m, m.ensureSpinnerTick()
+	case externalEditorResultMsg:
+		return m.handleExternalEditorResult(msg)
+	case component.ShortcutHelpCloseMsg:
+		return m.closeShortcutHelp()
 	case quitConfirmExpiredMsg:
 		if !m.quitConfirmActive(m.now()) {
 			m.clearQuitConfirm()
@@ -1166,8 +1186,12 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	previousVisibleSubagentCount := len(m.VisibleSubagents())
 	previousBgBarHeight := m.backgroundBarHeight()
 	previousGlobalState := m.GlobalState
+	previousSessionID := m.SessionID
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.syncSessionTitle()
+	if previousSessionID == "" && m.SessionID != "" && m.InputBox.Value() == "" && m.InitialMessage == "" {
+		m.restoreSessionDraft(m.SessionID)
+	}
 	if sessionUpdate.Handled {
 		statusTime := time.Now()
 		subagentTabsChanged := len(m.Subagents) != previousSubagentCount || len(m.VisibleSubagents()) != previousVisibleSubagentCount
@@ -1198,6 +1222,11 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.ClearPromptDraft {
 			m.InputBox.SetValue("")
+			m.InputBox.ResetUndoHistory()
+			m.PromptDraft = ""
+			m.PromptCursorLine = 0
+			m.PromptCursorCol = 0
+			m.clearSessionDraft(m.currentSessionID())
 			m.resize(m.ViewWidth, m.ViewHeight)
 		}
 		m.restoreCtrlPPaletteDraft(false)
@@ -1345,6 +1374,7 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.SessionBrowserVisible = false
 		m.DirBrowserVisible = false
 		m.InspectPanelVisible = false
+		m.ShortcutHelpVisible = false
 		m.BackgroundDrawerOpen = false
 		m.ContextPanel = component.NewContextPanelModel(msg.usage)
 		m.ContextPanel.SpeedStats = m.RateTracker.Summary()
@@ -1386,6 +1416,18 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+c" || msg.String() == "ctrl+d" {
 			return m.handleQuitShortcut(msg.String())
+		}
+		if m.ShortcutHelpVisible {
+			var cmd tea.Cmd
+			m.ShortcutHelp, cmd = m.ShortcutHelp.Update(msg)
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, cmd
+		}
+		if msg.String() == "?" && m.Focus == FocusInputBox && m.InputBox.Value() == "" && !m.hasAnyOverlayOpen() {
+			return m.openShortcutHelp()
+		}
+		if msg.String() == "ctrl+o" && m.Focus == FocusInputBox && !m.hasAnyOverlayOpen() {
+			return m.openExternalEditor()
 		}
 		if msg.String() == "ctrl+g" {
 			if m.SessionBrowserVisible {
@@ -1518,6 +1560,8 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.String() == "ctrl+f" {
 			m.restoreCtrlPPaletteDraft(true)
+			m.PromptDraft = m.InputBox.Value()
+			m.PromptCursorLine, m.PromptCursorCol = m.InputBox.CursorPos()
 			return NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox), enterFocusModeCmd(m.MouseMode)
 		}
 		if msg.String() == "esc" && m.GlobalState.isSandboxInitiating() {
@@ -1594,12 +1638,17 @@ func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		previousValue := m.InputBox.Value()
+		previousLine, previousCol := m.InputBox.CursorPos()
 		previousPaletteCount := m.InputBox.PaletteMatchCount()
 		var cmd tea.Cmd
 		m.InputBox, cmd = m.InputBox.Update(msg)
 		m.PromptDraft = m.InputBox.Value()
+		curLine, curCol := m.InputBox.CursorPos()
 		if m.PromptDraft != previousValue || m.InputBox.PaletteMatchCount() != previousPaletteCount {
 			m.resize(m.ViewWidth, m.ViewHeight)
+		}
+		if m.PromptDraft != previousValue || curLine != previousLine || curCol != previousCol {
+			m.saveCurrentSessionDraft()
 		}
 		m.restoreCtrlPPaletteDraft(false)
 		return m, cmd
@@ -2013,8 +2062,30 @@ func (m BasicStateModel) quitBlockerReason() string {
 	}
 }
 
+func (m BasicStateModel) hasAnyOverlayOpen() bool {
+	return m.ModelSelectorVisible || m.SettingsPaletteVisible ||
+		m.ExecutorsPopupVisible || m.SessionBrowserVisible || m.DirBrowserVisible ||
+		m.RewindPickerVisible || m.BackgroundDrawerOpen || m.ContextPanelVisible ||
+		m.InspectPanelVisible || m.QueueOverlayVisible || m.ShortcutHelpVisible
+}
+
 func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd) {
 	if shortcut == "ctrl+c" {
+		if m.ShortcutHelpVisible {
+			m.clearQuitConfirm()
+			return m.closeShortcutHelp()
+		}
+		if m.Focus == FocusInputBox && !m.hasAnyOverlayOpen() && m.InputBox.Value() != "" {
+			m.clearQuitConfirm()
+			m.resetPromptHistoryNavigation()
+			m.paletteSaveActive = false
+			m.paletteSavedDraft = ""
+			m.InputBox.ClearWithUndo()
+			m.PromptDraft = ""
+			m.saveCurrentSessionDraft()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			return m, nil
+		}
 		if m.Receiving && !m.CancelRequested &&
 			!m.SessionBrowserVisible && !m.RewindPickerVisible && !m.DirBrowserVisible &&
 			!m.GlobalState.isSandboxInitiating() && m.SessionError == "" {
@@ -2030,21 +2101,6 @@ func (m BasicStateModel) handleQuitShortcut(shortcut string) (tea.Model, tea.Cmd
 		return m, nil
 	}
 	if shortcut == "ctrl+c" {
-		if m.Focus == FocusInputBox &&
-			!m.ModelSelectorVisible && !m.SettingsPaletteVisible &&
-			!m.ExecutorsPopupVisible && !m.SessionBrowserVisible && !m.DirBrowserVisible &&
-			!m.RewindPickerVisible && !m.BackgroundDrawerOpen && !m.ContextPanelVisible &&
-			!m.InspectPanelVisible &&
-			m.InputBox.Value() != "" {
-			m.clearQuitConfirm()
-			m.resetPromptHistoryNavigation()
-			m.paletteSaveActive = false
-			m.paletteSavedDraft = ""
-			m.InputBox.SetValue("")
-			m.PromptDraft = ""
-			m.resize(m.ViewWidth, m.ViewHeight)
-			return m, nil
-		}
 		now := m.now()
 		if m.quitConfirmActive(now) && m.quitConfirmShortcut == "Ctrl+C" {
 			m.clearQuitConfirm()
@@ -2127,6 +2183,7 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 		}
 		m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
 		m.PromptDraft = m.InputBox.Value()
+		m.saveCurrentSessionDraft()
 		m.resize(m.ViewWidth, m.ViewHeight)
 		return
 	}
@@ -2137,6 +2194,7 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 	if m.PromptHistoryIndex == 0 {
 		m.InputBox.SetValue(m.PromptHistoryDraft)
 		m.PromptDraft = m.InputBox.Value()
+		m.saveCurrentSessionDraft()
 		m.resize(m.ViewWidth, m.ViewHeight)
 		m.resetPromptHistoryNavigation()
 		return
@@ -2144,6 +2202,7 @@ func (m *BasicStateModel) navigatePromptHistory(direction string) {
 	m.PromptHistoryIndex--
 	m.InputBox.SetValue(m.PromptHistory[m.PromptHistoryIndex].Content)
 	m.PromptDraft = m.InputBox.Value()
+	m.saveCurrentSessionDraft()
 	m.resize(m.ViewWidth, m.ViewHeight)
 }
 
@@ -2282,11 +2341,12 @@ func (m *BasicStateModel) resize(width, height int) {
 	m.SettingsPalette.Height = min(len(m.SettingsPalette.Items)+2, max(1, maxPickerH))
 	m.ContextPanel.SetSize(max(1, width), max(1, maxPickerH))
 	m.InspectPanel.SetSize(max(1, width), max(1, maxPickerH))
+	m.ShortcutHelp.SetSize(max(1, width), max(1, maxPickerH))
 
 	statusHeight := m.activeStatusBarHeight()
 	footerHeight := m.footerBarHeight()
 	bgBarHeight := m.backgroundBarHeight()
-	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height) + m.inlineInspectPanelHeight(height)
+	inlinePickerHeight := m.inlineModelSelectorHeight(height) + m.inlineSettingsPaletteHeight(height) + m.inlineSessionBrowserHeight(height) + m.inlineDirBrowserHeight(height) + m.inlineContextPanelHeight(height) + m.inlineInspectPanelHeight(height) + m.inlineShortcutHelpHeight(height)
 	chromeHeight := statusHeight + footerHeight + bgBarHeight + inlinePickerHeight
 	available := max(1, height-chromeHeight)
 
@@ -2552,7 +2612,7 @@ func (m BasicStateModel) footerBarView(width int) string {
 	if bgSummary := m.footerBackgroundSummary(); bgSummary != "" {
 		parts = append(parts, bgSummary)
 	}
-	parts = append(parts, "Ctrl+F Focus", "Ctrl+A Bg")
+	parts = append(parts, "? help")
 
 	line := flattenSingleLine(strings.Join(parts, " · "))
 	innerWidth := max(1, width-footerBarStyle.GetHorizontalFrameSize())
@@ -2651,7 +2711,8 @@ func (m BasicStateModel) View() string {
 	dirBrowserHeight := m.inlineDirBrowserHeight(height)
 	contextPanelHeight := m.inlineContextPanelHeight(height)
 	inspectPanelHeight := m.inlineInspectPanelHeight(height)
-	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight-inspectPanelHeight)
+	shortcutHelpHeight := m.inlineShortcutHelpHeight(height)
+	maxActiveHeight := max(0, height-m.InputBox.Height-statusHeight-footerHeight-bgBarHeight-queueStripHeight-modelSelectorHeight-settingsHeight-sessionBrowserHeight-dirBrowserHeight-contextPanelHeight-inspectPanelHeight-shortcutHelpHeight)
 
 	parts := make([]string, 0, 8)
 	if maxActiveHeight > 0 {
@@ -2692,6 +2753,9 @@ func (m BasicStateModel) View() string {
 	}
 	if m.InspectPanelVisible && inspectPanelHeight > 0 {
 		parts = append(parts, m.InspectPanel.View())
+	}
+	if m.ShortcutHelpVisible && shortcutHelpHeight > 0 {
+		parts = append(parts, m.ShortcutHelp.View())
 	}
 	if m.BackgroundDrawerOpen && bgBarHeight > 0 {
 		parts = append(parts, m.backgroundDrawerView(width))

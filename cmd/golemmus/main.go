@@ -459,6 +459,7 @@ func newTUICommand() *cobra.Command {
 			return nil
 		},
 		Run: func(cmd *cobra.Command, args []string) {
+			tui.SetDefaultDraftStore(tui.NewFileDraftStore(tui.DefaultDraftStorePath()))
 			runTUICommandWithContext(cmd.Context(), prompt, systemPrompt, false, 0, 0, 0, 0, func(message string, client tui.AgentClient, databases ...*db.DB) error {
 				data := make([]tui.DataClient, 0, len(databases))
 				for _, database := range databases {
