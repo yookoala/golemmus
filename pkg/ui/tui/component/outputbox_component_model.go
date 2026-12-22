@@ -134,6 +134,35 @@ func (m *OutputBoxCompModel) AdvanceToolSpinner() {
 	}
 }
 
+// AdvanceToolSpinnerTickOnly advances the tool spinner frame when an active
+// spinner is present without re-rendering the transcript viewport. Used by
+// BasicStateModel so OutputBox.SpinnerView() stays animated in activeTailView()
+// without refreshing the hidden OutputBox viewport.
+func (m *OutputBoxCompModel) AdvanceToolSpinnerTickOnly() {
+	if m.hasActiveSpinner() {
+		m.toolSpinner, _ = m.toolSpinner.Update(m.toolSpinner.Tick())
+	}
+}
+
+// SyncMetadataNoRefresh updates pause, bash, subagent, and ephemeral live
+// status fields in one call without triggering refreshTranscript. Callers
+// that need an immediate viewport re-render should call Refresh() once after.
+func (m *OutputBoxCompModel) SyncMetadataNoRefresh(
+	pauseState agent.PauseState,
+	bashStates map[string]BashWidgetStatus,
+	bashLiveData map[string]BashModalData,
+	canTerminateBash bool,
+	subagentInfos map[string]SubagentWidgetInfo,
+	liveStatus string,
+) {
+	m.PauseState = pauseState
+	m.BashStates = bashStates
+	m.BashLiveData = bashLiveData
+	m.CanTerminateBash = canTerminateBash
+	m.SubagentInfos = subagentInfos
+	m.LiveStatus = liveStatus
+}
+
 // SetBashStates updates the live bash status map (keyed by CallID) used to render
 // compact bash tool widgets with running/terminal indicators.
 func (m *OutputBoxCompModel) SetBashStates(states map[string]BashWidgetStatus) {

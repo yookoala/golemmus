@@ -172,6 +172,18 @@ func New() *Transcript {
 	}
 }
 
+// ItemCount returns the number of items in the transcript without allocating
+// or cloning a Snapshot.
+func (t *Transcript) ItemCount() int {
+	if t == nil {
+		return 0
+	}
+	t.stateMu.Lock()
+	n := len(t.items)
+	t.stateMu.Unlock()
+	return n
+}
+
 func (t *Transcript) Subscribe(listener func(Snapshot)) func() {
 	t.subscribersMu.Lock()
 	if t.subscribers == nil {

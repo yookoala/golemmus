@@ -90,6 +90,7 @@ type BasicStateModel struct {
 	commandsLoadSeq           uint64
 	pendingInitCmds           []tea.Cmd
 	mainBufferTailCache       *component.TranscriptRenderCache
+	outputBoxDirty            bool
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -1340,6 +1341,18 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	previousBgBarHeight := m.backgroundBarHeight()
 	previousGlobalState := m.GlobalState
 	previousSessionID := m.SessionID
+	var traceUpdateStart time.Time
+	traceBatch := 0
+	if streamTraceEnabled() {
+		switch evMsg := msg.(type) {
+		case agentEventMsg:
+			traceUpdateStart = time.Now()
+			traceBatch = 1
+		case agentEventBatchMsg:
+			traceUpdateStart = time.Now()
+			traceBatch = len(evMsg.batch)
+		}
+	}
 	sessionUpdate := (&m.GlobalState).Update(msg)
 	m.syncSessionTitle()
 	if previousSessionID == "" && m.SessionID != "" && m.InputBox.Value() == "" && m.InitialMessage == "" {
@@ -1365,7 +1378,7 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if sessionUpdate.RefreshConversation || subagentTabsChanged {
-			m.bindActiveConversation(true)
+			m.bindActiveConversation(false)
 		}
 		if subagentTabsChanged || m.backgroundBarHeight() != previousBgBarHeight {
 			m.resize(m.ViewWidth, m.ViewHeight)
@@ -1399,7 +1412,7 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if sessionUpdate.SpinnerTick {
 			m.advanceStatusSpinner()
-			m.OutputBox.AdvanceToolSpinner()
+			m.OutputBox.AdvanceToolSpinnerTickOnly()
 		}
 		if _, isSpin := msg.(spinnerTickMsg); isSpin && m.SessionBrowserVisible && m.SessionBrowser.HasRunningRow() {
 			m.SessionBrowser.AdvanceSpinner()
@@ -1424,8 +1437,15 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setTokenPeek(sessionUpdate.TokenPeek)
 		}
 		if sessionUpdate.BashUpdated != "" {
-			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
-			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
+			m.OutputBox.SyncMetadataNoRefresh(
+				m.PauseState,
+				m.bashWidgetStatuses(),
+				m.bashLiveDataMap(m.canTerminateBash()),
+				m.canTerminateBash(),
+				m.subagentWidgetInfos(),
+				m.OutputBox.LiveStatus,
+			)
+			m.outputBoxDirty = true
 		}
 		if sessionUpdate.Selection != nil {
 			if exitAltCmd := m.openModelSelector(sessionUpdate.Selection); exitAltCmd != nil {
@@ -1454,7 +1474,16 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.syncViewedTab(statusTime)
-		if sessionUpdate.RefreshConversation || sessionUpdate.WindowSize {
+		if sessionUpdate.RefreshConversation || subagentTabsChanged {
+			if sessionUpdate.PureStreamDelta && !subagentTabsChanged {
+				m.outputBoxDirty = true
+			} else {
+				m.OutputBox.Refresh()
+				m.outputBoxDirty = false
+			}
+		}
+		if (sessionUpdate.RefreshConversation || sessionUpdate.WindowSize) &&
+			!(sessionUpdate.PureStreamDelta && !sessionUpdate.WindowSize && m.WelcomeBannerPrinted && !m.PendingMainBufferClear) {
 			if flushCmd := m.flushFinalizedScrollbackCmd(); flushCmd != nil {
 				if sessionUpdate.Command == nil {
 					sessionUpdate.Command = flushCmd
@@ -1462,6 +1491,9 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					sessionUpdate.Command = tea.Batch(sessionUpdate.Command, flushCmd)
 				}
 			}
+		}
+		if traceBatch > 0 {
+			streamTraceUpdate(traceBatch, sessionUpdate.PureStreamDelta, sessionUpdate.RefreshConversation, time.Since(traceUpdateStart))
 		}
 		return m, sessionUpdate.Command
 	}
@@ -1779,6 +1811,10 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.Focus == FocusInputBox && (msg.Type == tea.KeyPgUp || msg.Type == tea.KeyPgDown) {
+			if m.outputBoxDirty {
+				m.OutputBox.Refresh()
+				m.outputBoxDirty = false
+			}
 			var cmd tea.Cmd
 			m.OutputBox, cmd = m.OutputBox.Update(msg)
 			return m, cmd
@@ -1898,17 +1934,21 @@ func (m *BasicStateModel) updateTurnStatus(now time.Time) {
 	if state.ModelID == "" {
 		state.ModelID = "-"
 	}
-	m.OutputBox.SetPauseState(state.PauseState)
-	m.OutputBox.SetBashStates(m.bashWidgetStatuses())
-	m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
-	m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
 	if state.PauseState == agent.PauseStatePaused {
 		m.freezeTokenRates(now)
 	}
 	m.setTokenPeek(state.LatestToken)
 	m.statusActive = state.Receiving || m.GlobalState.isSandboxInitiating() || m.stopConfirmationActive(now) ||
 		state.PauseState == agent.PauseStatePausing || state.PauseState == agent.PauseStatePaused
-	m.OutputBox.SetLiveStatus(outputLiveStatus(state, now))
+	m.OutputBox.SyncMetadataNoRefresh(
+		state.PauseState,
+		m.bashWidgetStatuses(),
+		m.bashLiveDataMap(m.canTerminateBash()),
+		m.canTerminateBash(),
+		m.subagentWidgetInfos(),
+		outputLiveStatus(state, now),
+	)
+	m.outputBoxDirty = true
 	defer func() {
 		if prevActive != m.statusActive && m.ViewWidth > 0 && m.ViewHeight > 0 {
 			m.resize(m.ViewWidth, m.ViewHeight)
@@ -2932,7 +2972,17 @@ var (
 				Foreground(lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#64748B"})
 )
 
-func (m BasicStateModel) View() string {
+func (m BasicStateModel) View() (out string) {
+	if streamTraceEnabled() && m.Receiving {
+		start := time.Now()
+		defer func() {
+			lines := 0
+			if out != "" {
+				lines = strings.Count(out, "\n") + 1
+			}
+			streamTraceView(time.Since(start), lines)
+		}()
+	}
 	if !m.Initialized {
 		return "Starting..."
 	}

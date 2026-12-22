@@ -382,6 +382,9 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 			c.lastSeq.Store(frame.Seq)
 		}
 		event := wire.EventOf(frame)
+		if streamTraceEnabled() {
+			streamTraceRecv(frame.Seq, string(event.Phase), event.Type.String(), len(event.Content))
+		}
 		c.eventMu.Lock()
 		for subscriber := range c.eventSubs {
 			select {

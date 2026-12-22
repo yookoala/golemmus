@@ -51,6 +51,7 @@ type SessionUpdate struct {
 	Handled             bool
 	Command             tea.Cmd
 	RefreshConversation bool
+	PureStreamDelta     bool
 	ActivityTick        bool
 	SpinnerTick         bool
 	WindowSize          bool
@@ -412,7 +413,14 @@ func batchNonNilCmds(cmds ...tea.Cmd) tea.Cmd {
 }
 
 func mergeSessionUpdate(dst *SessionUpdate, src SessionUpdate, cmds *[]tea.Cmd) {
-	dst.RefreshConversation = dst.RefreshConversation || src.RefreshConversation
+	if src.RefreshConversation {
+		if !dst.RefreshConversation {
+			dst.PureStreamDelta = src.PureStreamDelta
+		} else {
+			dst.PureStreamDelta = dst.PureStreamDelta && src.PureStreamDelta
+		}
+		dst.RefreshConversation = true
+	}
 	dst.ClearPromptDraft = dst.ClearPromptDraft || src.ClearPromptDraft
 	dst.TUISettingsChanged = dst.TUISettingsChanged || src.TUISettingsChanged
 	if src.TokenPeek != "" {
@@ -753,6 +761,13 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 			g.clearSessionErrorIfRecoverable()
 		}
 	}
+	isPureContentDelta := !ev.End &&
+		ev.ToolCall == nil &&
+		(ev.Phase == agent.TurnPhaseStreamingText || ev.Phase == agent.TurnPhaseStreamingReasoning)
+	prevItemCount := 0
+	if isPureContentDelta && g.Conversation != nil && g.Conversation.Transcript != nil {
+		prevItemCount = g.Conversation.Transcript.ItemCount()
+	}
 	appendErr := g.Conversation.AppendEvent(ev)
 	if appendErr != nil {
 		g.Conversation.AppendErrorForTurn(ev.TurnID, appendErr)
@@ -768,6 +783,10 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 		!ev.End
 	if appendErr != nil || !isPureToolCallDelta {
 		effect.RefreshConversation = true
+		if appendErr == nil && isPureContentDelta && g.Conversation != nil && g.Conversation.Transcript != nil &&
+			g.Conversation.Transcript.ItemCount() == prevItemCount {
+			effect.PureStreamDelta = true
+		}
 	}
 	if ev.End && activeEvent && !g.Receiving {
 		g.appendSubmission(&effect, g.submitPendingInitialMessage())

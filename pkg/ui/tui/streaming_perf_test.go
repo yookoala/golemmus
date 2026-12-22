@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
 )
 
@@ -396,5 +398,355 @@ func TestPureStreamingToolCallDeltaSkipsRefreshConversation(t *testing.T) {
 	})
 	if !toolStartEff.RefreshConversation {
 		t.Fatal("structured ToolCall event must set RefreshConversation=true")
+	}
+}
+
+func TestPureStreamDeltaSkipsOutputBoxRefreshAndScrollbackFlush(t *testing.T) {
+	var printed []string
+	origPrintln := mainBufferPrintln
+	mainBufferPrintln = func(args ...any) tea.Cmd {
+		printed = append(printed, fmt.Sprint(args...))
+		return nil
+	}
+	t.Cleanup(func() { mainBufferPrintln = origPrintln })
+
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+	if !m.WelcomeBannerPrinted {
+		t.Fatal("expected WelcomeBannerPrinted=true after initial WindowSizeMsg")
+	}
+	printed = nil
+
+	// 1st reasoning token creates a new item -> PureStreamDelta=false -> refreshes OutputBox.
+	m.Receiving = true
+	m.ActiveTurnID = "turn-1"
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			Type:         agent.EventTypeReasoning,
+			Phase:        agent.TurnPhaseStreamingReasoning,
+			Content:      "step one ",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.outputBoxDirty {
+		t.Fatal("1st reasoning token creates a new item and must refresh OutputBox (outputBoxDirty=false)")
+	}
+	if !strings.Contains(ansi.Strip(m.OutputBox.Content), "Thinking") {
+		t.Fatalf("OutputBox.Content after 1st reasoning token missing Thinking widget: %q", ansi.Strip(m.OutputBox.Content))
+	}
+
+	// 2nd reasoning token appends to the open reasoning item -> PureStreamDelta=true -> skips OutputBox.Refresh and scrollback flush.
+	prevContent := m.OutputBox.Content
+	printed = nil
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			Type:         agent.EventTypeReasoning,
+			Phase:        agent.TurnPhaseStreamingReasoning,
+			Content:      "step two",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if !m.outputBoxDirty {
+		t.Fatal("2nd reasoning token (pure delta) must skip OutputBox.Refresh and set outputBoxDirty=true")
+	}
+	if m.OutputBox.Content != prevContent {
+		t.Fatal("2nd reasoning token must not re-render OutputBox.Content")
+	}
+	if len(printed) != 0 {
+		t.Fatalf("2nd reasoning token must not flush scrollback, got %d prints", len(printed))
+	}
+
+	// Transition from reasoning -> assistant text (1st text token creates a new item):
+	// PureStreamDelta=false -> refreshes OutputBox immediately.
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			Type:         agent.EventTypeText,
+			Phase:        agent.TurnPhaseStreamingText,
+			Content:      "Answer: ",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.outputBoxDirty {
+		t.Fatal("reasoning->text transition (1st text token) must refresh OutputBox")
+	}
+	if !strings.Contains(ansi.Strip(m.OutputBox.Content), "Answer:") {
+		t.Fatalf("OutputBox.Content after 1st text token missing 'Answer:': %q", ansi.Strip(m.OutputBox.Content))
+	}
+
+	// 2nd+ assistant text tokens in a pure-delta batch must skip OutputBox.Refresh and scrollback flush.
+	prevContent = m.OutputBox.Content
+	printed = nil
+	updated, _ = m.Update(agentEventBatchMsg{
+		batch: []*agent.Event{
+			{Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "hello "},
+			{Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "world"},
+		},
+	})
+	m = updated.(BasicStateModel)
+	if !m.outputBoxDirty {
+		t.Fatal("pure-delta batch must skip OutputBox.Refresh and set outputBoxDirty=true")
+	}
+	if m.OutputBox.Content != prevContent {
+		t.Fatal("pure-delta batch must not re-render OutputBox.Content")
+	}
+	if len(printed) != 0 {
+		t.Fatalf("pure-delta batch must not flush scrollback, got %d prints", len(printed))
+	}
+
+	// Mixed batch (pure delta + End=true) must have PureStreamDelta=false, refresh OutputBox, and flush.
+	updated, _ = m.Update(agentEventBatchMsg{
+		batch: []*agent.Event{
+			{Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1", Type: agent.EventTypeText, Phase: agent.TurnPhaseStreamingText, Content: "!"},
+			{Kind: agent.EventKindTurn, TurnID: "turn-1", GenerationID: "gen-1", Phase: agent.TurnPhaseCompleted, End: true},
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.outputBoxDirty {
+		t.Fatal("mixed batch with End=true must refresh OutputBox (outputBoxDirty=false)")
+	}
+	if !strings.Contains(ansi.Strip(m.OutputBox.Content), "Answer: hello world!") {
+		t.Fatalf("OutputBox.Content after End=true missing full text: %q", ansi.Strip(m.OutputBox.Content))
+	}
+	if len(printed) == 0 {
+		t.Fatal("mixed batch with End=true must flush completed blocks to scrollback")
+	}
+
+	// Turn 2: completed tool call followed by 1st text token must flush the completed tool block immediately.
+	printed = nil
+	m.Receiving = true
+	m.ActiveTurnID = "turn-2"
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-2",
+			GenerationID: "gen-2",
+			Type:         agent.EventTypeToolCallRequest,
+			Phase:        agent.TurnPhaseExecutingTool,
+			ToolCall: &agent.ToolCallEvent{
+				CallID:    "call-1",
+				Name:      "read_file",
+				Arguments: `{"path":"main.go"}`,
+				State:     agent.ToolCallStateStarted,
+			},
+		},
+	})
+	m = updated.(BasicStateModel)
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-2",
+			GenerationID: "gen-2",
+			Type:         agent.EventTypeToolCallResponse,
+			Phase:        agent.TurnPhaseWaitingForModel,
+			ToolCall: &agent.ToolCallEvent{
+				CallID: "call-1",
+				Name:   "read_file",
+				Result: "ok",
+				State:  agent.ToolCallStateSucceeded,
+			},
+		},
+	})
+	m = updated.(BasicStateModel)
+	// Trailing completed tool stays in active tail while receiving until next block opens;
+	// 1st assistant text token opens a new block -> PureStreamDelta=false -> flushes tool block immediately!
+	printed = nil
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-2",
+			GenerationID: "gen-3",
+			Type:         agent.EventTypeText,
+			Phase:        agent.TurnPhaseStreamingText,
+			Content:      "Done.",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if m.outputBoxDirty {
+		t.Fatal("1st text token after completed tool must refresh OutputBox")
+	}
+	if len(printed) == 0 {
+		t.Fatal("1st text token after completed tool must immediately flush the completed tool block to scrollback")
+	}
+}
+
+func TestUpdateTurnStatusAndSpinnerTickDoNotRefreshOutputBox(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+	m.Receiving = true
+	m.statusActive = true
+	m.ActiveTurnID = "turn-1"
+	m.TurnPhase = agent.TurnPhaseStreamingToolCall
+	m.TurnDetail = "write_file"
+	m.ToolCallBytes = 1024
+
+	// Plant a sentinel in OutputBox.Content to detect any unwanted refreshTranscript call.
+	m.OutputBox.Content = "SENTINEL_NO_REFRESH"
+	m.outputBoxDirty = false
+
+	m.updateTurnStatus(time.Now())
+	if !strings.Contains(m.OutputBox.LiveStatus, "Preparing write_file") {
+		t.Fatalf("expected OutputBox.LiveStatus updated, got %q", m.OutputBox.LiveStatus)
+	}
+	if !m.outputBoxDirty {
+		t.Fatal("expected outputBoxDirty=true after updateTurnStatus")
+	}
+	if m.OutputBox.Content != "SENTINEL_NO_REFRESH" {
+		t.Fatalf("updateTurnStatus must not call refreshTranscript, got Content=%q", m.OutputBox.Content)
+	}
+
+	// spinnerTickMsg must advance the spinner without refreshing OutputBox.Content.
+	beforeSpinner := m.OutputBox.SpinnerView()
+	updated, _ = m.Update(spinnerTickMsg(time.Now()))
+	m = updated.(BasicStateModel)
+	if m.OutputBox.Content != "SENTINEL_NO_REFRESH" {
+		t.Fatalf("spinnerTickMsg must not call refreshTranscript, got Content=%q", m.OutputBox.Content)
+	}
+	if m.OutputBox.SpinnerView() == beforeSpinner {
+		t.Fatalf("expected spinnerTickMsg to advance OutputBox.SpinnerView() from %q", beforeSpinner)
+	}
+}
+
+func TestDirtyOutputBoxRefreshesOnFocusModeAndPgUp(t *testing.T) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = updated.(BasicStateModel)
+	m.Receiving = true
+	m.ActiveTurnID = "turn-1"
+
+	// 1st token opens item (refreshes OutputBox).
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			Type:         agent.EventTypeText,
+			Phase:        agent.TurnPhaseStreamingText,
+			Content:      "First ",
+		},
+	})
+	m = updated.(BasicStateModel)
+
+	// 2nd token is a pure delta -> OutputBox is now dirty and stale.
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "turn-1",
+			GenerationID: "gen-1",
+			Type:         agent.EventTypeText,
+			Phase:        agent.TurnPhaseStreamingText,
+			Content:      "SECOND_TOKEN",
+		},
+	})
+	m = updated.(BasicStateModel)
+	if !m.outputBoxDirty {
+		t.Fatal("expected outputBoxDirty=true after pure delta")
+	}
+	if strings.Contains(ansi.Strip(m.OutputBox.Content), "SECOND_TOKEN") {
+		t.Fatal("expected OutputBox.Content to remain stale before Focus Mode or PgUp")
+	}
+
+	// Path A: Focus Mode (NewFullScreenOutputStateModel) must see fresh content.
+	fs := NewFullScreenOutputStateModel(m.GlobalState, m.OutputBox)
+	if !strings.Contains(ansi.Strip(fs.OutputBox.Content), "SECOND_TOKEN") {
+		t.Fatalf("Focus Mode must refresh dirty OutputBox, got %q", ansi.Strip(fs.OutputBox.Content))
+	}
+
+	// Path B: PgUp in BasicStateModel must refresh dirty OutputBox and clear outputBoxDirty.
+	m.Focus = FocusInputBox
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	m = updated.(BasicStateModel)
+	if m.outputBoxDirty {
+		t.Fatal("PgUp must clear outputBoxDirty after refreshing OutputBox")
+	}
+	if !strings.Contains(ansi.Strip(m.OutputBox.Content), "SECOND_TOKEN") {
+		t.Fatalf("PgUp must refresh dirty OutputBox, got %q", ansi.Strip(m.OutputBox.Content))
+	}
+}
+
+func BenchmarkBasicStateModelStreamingDelta(b *testing.B) {
+	m := NewBasicStateModel()
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = updated.(BasicStateModel)
+
+	// Seed 50 historical turns (user + reasoning + assistant text) and flush them
+	// so FlushedBlockKeys mirrors a long live conversation.
+	for i := 1; i <= 50; i++ {
+		turnID := fmt.Sprintf("hist-turn-%d", i)
+		genID := fmt.Sprintf("hist-gen-%d", i)
+		_ = m.Conversation.AppendUserMessageForTurn(
+			fmt.Sprintf("user-%d", i),
+			turnID,
+			fmt.Sprintf("Historical question %d about the architecture and streaming pipeline.", i),
+			"claude-sonnet",
+			"anthropic",
+		)
+		_ = m.Conversation.AppendEvent(&agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       turnID,
+			GenerationID: genID,
+			Type:         agent.EventTypeReasoning,
+			Phase:        agent.TurnPhaseStreamingReasoning,
+			Content:      fmt.Sprintf("Thinking through historical question %d in detail.", i),
+		})
+		_ = m.Conversation.AppendEvent(&agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       turnID,
+			GenerationID: genID,
+			Type:         agent.EventTypeText,
+			Phase:        agent.TurnPhaseStreamingText,
+			Content:      fmt.Sprintf("Historical answer %d with a couple of sentences and `inline code`.", i),
+		})
+		_ = m.Conversation.AppendEvent(&agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       turnID,
+			GenerationID: genID,
+			Phase:        agent.TurnPhaseCompleted,
+			End:          true,
+		})
+	}
+	m.WelcomeBannerPrinted = true
+	_ = m.flushFinalizedScrollbackCmd()
+
+	// Open turn 51 with a streaming assistant text item.
+	m.Receiving = true
+	m.ActiveTurnID = "live-turn-51"
+	updated, _ = m.Update(agentEventMsg{
+		event: &agent.Event{
+			Kind:         agent.EventKindTurn,
+			TurnID:       "live-turn-51",
+			GenerationID: "live-gen-51",
+			Type:         agent.EventTypeText,
+			Phase:        agent.TurnPhaseStreamingText,
+			Content:      "Starting live streaming response: ",
+		},
+	})
+	m = updated.(BasicStateModel)
+
+	deltaEv := &agent.Event{
+		Kind:         agent.EventKindTurn,
+		TurnID:       "live-turn-51",
+		GenerationID: "live-gen-51",
+		Type:         agent.EventTypeText,
+		Phase:        agent.TurnPhaseStreamingText,
+		Content:      "token ",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		updated, _ = m.Update(agentEventMsg{event: deltaEv})
+		m = updated.(BasicStateModel)
+		_ = m.View()
 	}
 }

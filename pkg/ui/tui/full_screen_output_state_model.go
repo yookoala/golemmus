@@ -47,10 +47,14 @@ type rewindPreviewState struct {
 func NewFullScreenOutputStateModel(global GlobalState, output component.OutputBoxCompModel) FullScreenOutputStateModel {
 	output.Focused = true
 	output.ShowFocusIndicator = true
-	output.SetPauseState(global.PauseState)
-	output.SetBashStates(global.bashWidgetStatuses())
-	output.SetBashLiveData(global.bashLiveDataMap(global.canTerminateBash()), global.canTerminateBash())
-	output.SetSubagentInfos(global.subagentWidgetInfos())
+	output.SyncMetadataNoRefresh(
+		global.PauseState,
+		global.bashWidgetStatuses(),
+		global.bashLiveDataMap(global.canTerminateBash()),
+		global.canTerminateBash(),
+		global.subagentWidgetInfos(),
+		output.LiveStatus,
+	)
 	if conversation := global.ActiveConversation(); conversation != nil {
 		output.Conversation = conversation
 		output.Transcript = conversation.Transcript
@@ -321,16 +325,30 @@ func (m FullScreenOutputStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if previousToken != "" && m.LatestToken == "" {
 			m.peekActive = false
 		}
-		m.OutputBox.SetPauseState(m.PauseState)
 		if sessionUpdate.RefreshConversation && m.rewindPreview == nil {
-			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
-			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
-			m.OutputBox.SetSubagentInfos(m.subagentWidgetInfos())
+			m.OutputBox.SyncMetadataNoRefresh(
+				m.PauseState,
+				m.bashWidgetStatuses(),
+				m.bashLiveDataMap(m.canTerminateBash()),
+				m.canTerminateBash(),
+				m.subagentWidgetInfos(),
+				outputLiveStatus(m.GlobalState.viewedState(), statusTime),
+			)
 			m.bindActiveConversation()
 			m.syncTableModalLive()
-		} else if sessionUpdate.BashUpdated != "" && m.rewindPreview == nil {
-			m.OutputBox.SetBashStates(m.bashWidgetStatuses())
-			m.OutputBox.SetBashLiveData(m.bashLiveDataMap(m.canTerminateBash()), m.canTerminateBash())
+		} else {
+			m.OutputBox.SetPauseState(m.PauseState)
+			if sessionUpdate.BashUpdated != "" && m.rewindPreview == nil {
+				m.OutputBox.SyncMetadataNoRefresh(
+					m.PauseState,
+					m.bashWidgetStatuses(),
+					m.bashLiveDataMap(m.canTerminateBash()),
+					m.canTerminateBash(),
+					m.OutputBox.SubagentInfos,
+					m.OutputBox.LiveStatus,
+				)
+				m.OutputBox.Refresh()
+			}
 		}
 		if sessionUpdate.WindowSize {
 			windowSize := msg.(tea.WindowSizeMsg)
