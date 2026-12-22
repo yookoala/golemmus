@@ -10,6 +10,7 @@ import (
 	"net/http/httptrace"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	sasha "github.com/sashabaranov/go-openai"
@@ -424,7 +425,27 @@ func (w *CustomOpenAILLM) GenerateChat(ctx context.Context, messages []session.M
 		if err != nil {
 			return nil, err
 		}
-		defer stream.Close()
+		var closeOnce sync.Once
+		closeStream := func() {
+			closeOnce.Do(func() {
+				_ = stream.Close()
+			})
+		}
+		watchStop := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-ctx.Done():
+				closeStream()
+			case <-watchStop:
+			}
+		}()
+		defer func() {
+			close(watchStop)
+			<-watchDone
+			closeStream()
+		}()
 
 		var textResponse string
 		toolCalls := make(map[int]*sasha.ToolCall)
@@ -432,7 +453,13 @@ func (w *CustomOpenAILLM) GenerateChat(ctx context.Context, messages []session.M
 		var reasoningResponse string
 
 		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			resp, err := stream.Recv()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			if errors.Is(err, io.EOF) {
 				break
 			}

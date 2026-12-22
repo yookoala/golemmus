@@ -3,12 +3,15 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -279,5 +282,107 @@ func TestProviderConfigResolveReasoningRetention(t *testing.T) {
 	}
 	if err := cfg.ValidateReasoningRetention(); err == nil {
 		t.Fatal("expected ValidateReasoningRetention error for invalid model option")
+	}
+}
+
+func TestGenerateChatStreamCancelUnblocksBlockedRecv(t *testing.T) {
+	serverCanceled := make(chan struct{})
+	serverRelease := make(chan struct{})
+	defer close(serverRelease)
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+		if flusher, ok := writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-request.Context().Done():
+			close(serverCanceled)
+		case <-serverRelease:
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gotFirstChunk := make(chan struct{}, 1)
+	var cancelAt atomic.Int64
+	go func() {
+		<-gotFirstChunk
+		// Give GenerateChat time to re-enter stream.Recv() and block on the network.
+		time.Sleep(20 * time.Millisecond)
+		cancelAt.Store(time.Now().UnixNano())
+		cancel()
+	}()
+
+	var chunks []string
+	_, err := NewCustomOpenAILLM("dummy", server.URL, "test").GenerateChat(ctx, []session.Message{
+		session.TextMessage(session.RoleUser, "hello"),
+	}, llms.WithStreamingFunc(func(_ context.Context, chunk []byte) error {
+		chunks = append(chunks, string(chunk))
+		select {
+		case gotFirstChunk <- struct{}{}:
+		default:
+		}
+		return nil
+	}))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("GenerateChat err = %v, want context.Canceled", err)
+	}
+	elapsed := time.Since(time.Unix(0, cancelAt.Load()))
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("GenerateChat took %s after cancel, want < 500ms", elapsed)
+	}
+	if len(chunks) != 1 || chunks[0] != "first" {
+		t.Fatalf("chunks = %q, want [\"first\"]", chunks)
+	}
+	select {
+	case <-serverCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("server request context was not canceled promptly after client cancel")
+	}
+}
+
+func TestGenerateChatStreamCancelDropsBufferedSSEChunks(t *testing.T) {
+	var burst strings.Builder
+	for i := 0; i < 64; i++ {
+		fmt.Fprintf(&burst, "data: {\"choices\":[{\"delta\":{\"content\":\"chunk-%d\"}}]}\n\n", i)
+	}
+	burst.WriteString("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+	burst.WriteString("data: [DONE]\n\n")
+	payload := burst.String()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(writer, payload)
+		if flusher, ok := writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls int
+	var received []string
+	_, err := NewCustomOpenAILLM("dummy", server.URL, "test").GenerateChat(ctx, []session.Message{
+		session.TextMessage(session.RoleUser, "hello"),
+	}, llms.WithStreamingFunc(func(_ context.Context, chunk []byte) error {
+		calls++
+		received = append(received, string(chunk))
+		if calls == 1 {
+			cancel()
+		}
+		// Return nil so GenerateChat's own ctx.Err() checks must stop buffered emission.
+		return nil
+	}))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("GenerateChat err = %v, want context.Canceled", err)
+	}
+	if calls != 1 {
+		t.Fatalf("StreamingFunc calls = %d (received=%q), want 1 (zero buffered chunks emitted after cancel)", calls, received)
 	}
 }

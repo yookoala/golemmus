@@ -352,6 +352,9 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		completion, err := llm.GenerateChat(genCtx, outgoingHistory,
 			llms.WithTools(toolsInfo),
 			llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				text := string(chunk)
 				contentType, _ := ctx.Value(provider.StreamContextKey).(provider.StreamContentType)
 				if contentType == provider.StreamContentTypeText {
