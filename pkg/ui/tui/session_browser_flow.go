@@ -391,6 +391,7 @@ func (m *BasicStateModel) applyAttachedSession(
 	}
 	m.resetBackgroundNotices()
 	m.RateTracker.Reset()
+	m.HubSpeedStats = attach.SpeedStats.Clone()
 	m.TurnState = TurnState{}
 	m.LatestToken = ""
 	m.StopConfirmationUntil = time.Time{}

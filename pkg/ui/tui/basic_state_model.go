@@ -80,7 +80,6 @@ type BasicStateModel struct {
 	paletteSaveActive         bool
 	quitConfirmShortcut       string
 	quitConfirmUntil          time.Time
-	nowFunc                   func() time.Time
 	modelInspectSeq           uint64
 	commandsLoadSeq           uint64
 	pendingInitCmds           []tea.Cmd
@@ -143,8 +142,9 @@ type contextUsageClient interface {
 }
 
 type contextUsageLoadedMsg struct {
-	usage agent.ContextUsageSnapshot
-	err   error
+	usage      agent.ContextUsageSnapshot
+	speedStats *agent.SpeedStats
+	err        error
 }
 
 type modelInfoClient interface {
@@ -502,6 +502,14 @@ func (m *BasicStateModel) closeContextPanel() (BasicStateModel, tea.Cmd) {
 }
 
 func (m *BasicStateModel) openContextPanel() (BasicStateModel, tea.Cmd) {
+	if client, ok := m.Agent.(interface {
+		ContextUsageResult(context.Context) (wire.ContextUsageResult, error)
+	}); ok {
+		return *m, func() tea.Msg {
+			res, err := client.ContextUsageResult(context.Background())
+			return contextUsageLoadedMsg{usage: res.Usage, speedStats: res.SpeedStats, err: err}
+		}
+	}
 	if client, ok := m.Agent.(contextUsageClient); ok {
 		return *m, func() tea.Msg {
 			usage, err := client.ContextUsage(context.Background())
@@ -1421,7 +1429,7 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ShortcutHelpVisible = false
 		m.BackgroundDrawerOpen = false
 		m.ContextPanel = component.NewContextPanelModel(msg.usage)
-		m.ContextPanel.SpeedStats = m.RateTracker.Summary()
+		m.ContextPanel.SpeedStats = m.effectiveContextSpeedStats(msg.speedStats)
 		m.ContextPanel.CanCompact = !m.Receiving && m.SessionRole != "viewer"
 		m.ContextPanelVisible = true
 		m.Focus = FocusContextPanel
@@ -2070,10 +2078,7 @@ func (m BasicStateModel) stopConfirmationActive(now time.Time) bool {
 }
 
 func (m BasicStateModel) now() time.Time {
-	if m.nowFunc != nil {
-		return m.nowFunc()
-	}
-	return time.Now()
+	return m.GlobalState.now()
 }
 
 // queueStatusText is the "queue: N" / "queue: N (paused)" summary the
@@ -2586,6 +2591,39 @@ func flattenSingleLine(value string) string {
 	return strings.TrimSpace(replacer.Replace(value))
 }
 
+func (m BasicStateModel) effectiveLiveTPS() (float64, bool) {
+	if !m.Receiving || m.viewedGlobalState().PauseState == agent.PauseStatePaused {
+		return 0, false
+	}
+	if m.HubSpeedStats != nil {
+		if m.HubSpeedStats.LiveTPS > 0 {
+			return m.HubSpeedStats.LiveTPS, true
+		}
+		return 0, false
+	}
+	return m.RateTracker.LiveTPS(m.now())
+}
+
+func (m BasicStateModel) effectiveAvgTPS() (float64, bool) {
+	if m.HubSpeedStats != nil {
+		if m.HubSpeedStats.AvgTPS > 0 {
+			return m.HubSpeedStats.AvgTPS, true
+		}
+		return 0, false
+	}
+	return m.RateTracker.AvgTPS()
+}
+
+func (m BasicStateModel) effectiveContextSpeedStats(fromRPC *agent.SpeedStats) component.ContextSpeedStats {
+	if fromRPC != nil {
+		return contextSpeedStatsFromAgent(*fromRPC)
+	}
+	if m.HubSpeedStats != nil {
+		return contextSpeedStatsFromAgent(*m.HubSpeedStats)
+	}
+	return m.RateTracker.Summary()
+}
+
 func (m BasicStateModel) activeStatusBarView(width int) string {
 	if width <= 0 || !m.statusActive {
 		return ""
@@ -2602,10 +2640,8 @@ func (m BasicStateModel) activeStatusBarView(width int) string {
 	} else {
 		parts = append(parts, activeStatusTextStyle.Render(status))
 	}
-	if pauseState != agent.PauseStatePaused {
-		if liveTPS, ok := m.RateTracker.LiveTPS(m.now()); ok {
-			parts = append(parts, activeStatusRateStyle.Render(fmt.Sprintf("%.1f tok/s", liveTPS)))
-		}
+	if liveTPS, ok := m.effectiveLiveTPS(); ok {
+		parts = append(parts, activeStatusRateStyle.Render(fmt.Sprintf("%.1f tok/s", liveTPS)))
 	}
 	if peek := flattenSingleLine(m.peekToken); m.TokenPeekVisible && peek != "" {
 		peekStyle := lipgloss.NewStyle().
@@ -2676,7 +2712,7 @@ func (m BasicStateModel) footerBarView(width int) string {
 		executor = "local"
 	}
 	parts := []string{modelPart, executor}
-	if avgTPS, ok := m.RateTracker.AvgTPS(); ok {
+	if avgTPS, ok := m.effectiveAvgTPS(); ok {
 		if width < 80 {
 			parts = append(parts, fmt.Sprintf("%.1f t/s", avgTPS))
 		} else {

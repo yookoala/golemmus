@@ -577,6 +577,7 @@ func TestFullScreenOutputStateModelSyncsProviderLiveStatus(t *testing.T) {
 		ViewWidth:    80,
 		ViewHeight:   20,
 		Conversation: component.NewConversationModel(),
+		nowFunc:      func() time.Time { return time.Date(2026, 12, 5, 10, 30, 15, 0, time.Local) },
 		TurnState: TurnState{
 			Receiving:    true,
 			ActiveTurnID: "turn-1",

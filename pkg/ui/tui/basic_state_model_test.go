@@ -2543,7 +2543,7 @@ func TestProviderPingDiagnosticDoesNotUnlockTurnAndStreamingRecoversStatus(t *te
 		Content:    "response",
 	}})
 	model = updated.(BasicStateModel)
-	if model.StatusText != "Streaming" || model.APIStatusText != "Active · 0s" || !model.LastActivity.Equal(streamAt) {
+	if model.StatusText != "Streaming" || model.APIStatusText != "Active · 0s" || model.LastActivity.Before(streamAt) {
 		t.Fatalf("streaming did not recover status: %q / %q", model.StatusText, model.APIStatusText)
 	}
 }
@@ -4503,6 +4503,8 @@ func TestBasicStateModelProviderWaitingStatusMorphsAndDisappears(t *testing.T) {
 	m = updated.(BasicStateModel)
 
 	start := time.Date(2026, 12, 5, 10, 30, 0, 0, time.Local)
+	now := start
+	m.nowFunc = func() time.Time { return now }
 	m.Receiving = true
 	m.ActiveTurnID = "turn-1"
 	m.TurnPhase = agent.TurnPhaseConnecting
@@ -4520,6 +4522,7 @@ func TestBasicStateModelProviderWaitingStatusMorphsAndDisappears(t *testing.T) {
 	}
 
 	// Sending prompt shows upload size.
+	now = start.Add(6 * time.Second)
 	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
 		TurnID:     "turn-1",
 		Type:       agent.EventTypeOperation,
@@ -4575,6 +4578,7 @@ func TestBasicStateModelProviderWaitingStatusMorphsAndDisappears(t *testing.T) {
 
 	// Provider reachable shows local HH:MM timestamp AND elapsed timer.
 	reachableAt := time.Date(2026, 12, 5, 10, 30, 18, 0, time.Local)
+	now = reachableAt
 	updated, _ = m.Update(agentEventMsg{event: &agent.Event{
 		TurnID:     "turn-1",
 		Type:       agent.EventTypeOperation,

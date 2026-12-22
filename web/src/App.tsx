@@ -62,6 +62,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const activeSessionRef = useRef<string | null>(null);
   const streamStartRef = useRef<number | null>(null);
   const streamCharsRef = useRef<number>(0);
+  const hubSpeedStatsActiveRef = useRef<boolean>(false);
 
   const [pairing] = useState(() => extractAndScrubPairingFragment());
   const [targetUrl] = useState<string>(() => defaultWebSocketURL());
@@ -134,6 +135,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   useEffect(() => {
     if (!isRunning) {
       streamStartRef.current = null;
+      hubSpeedStatsActiveRef.current = false;
+      setTokensPerSec(0);
       return;
     }
     if (streamStartRef.current === null) {
@@ -144,7 +147,9 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       if (streamStartRef.current !== null) {
         const secs = Math.max(0.1, (Date.now() - streamStartRef.current) / 1000);
         setElapsedSec(secs);
-        setTokensPerSec(streamCharsRef.current / 4 / secs);
+        if (!hubSpeedStatsActiveRef.current) {
+          setTokensPerSec(streamCharsRef.current / 4 / secs);
+        }
       }
     }, 250);
     return () => clearInterval(timer);
@@ -191,6 +196,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       setPauseBlockers(res.pause_blockers ?? []);
       setIsRunning(false);
       setPhase("");
+      hubSpeedStatsActiveRef.current = res.speed_stats !== undefined;
+      setTokensPerSec(res.speed_stats?.live_tps ?? 0);
       setStatusBanner(null);
       setQueueItems([]);
       setQueuePaused(true);
@@ -276,13 +283,23 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             setModelsOpen(true);
             return;
           }
+          if (!ev.subagent_id && ev.kind === "pause" && ev.speed_stats !== undefined) {
+            hubSpeedStatsActiveRef.current = true;
+            setTokensPerSec(ev.speed_stats.live_tps ?? 0);
+          }
           if (!ev.subagent_id && ev.kind === "turn") {
             if (ev.end) {
               setIsRunning(false);
               setPhase("");
+              hubSpeedStatsActiveRef.current = false;
+              setTokensPerSec(0);
             } else {
               setIsRunning(true);
               if (ev.phase) setPhase(ev.phase);
+              if (ev.speed_stats !== undefined) {
+                hubSpeedStatsActiveRef.current = true;
+                setTokensPerSec(ev.speed_stats.live_tps ?? 0);
+              }
               if (ev.content) {
                 streamCharsRef.current += ev.content.length;
               }

@@ -351,6 +351,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			if msg.event.SubagentID == "" {
 				g.PauseState = msg.event.PauseStatus.State
 				g.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
+				if msg.event.SpeedStats != nil {
+					g.HubSpeedStats = msg.event.SpeedStats.Clone()
+				}
 				if g.PauseState == agent.PauseStatePaused {
 					g.freezeTokenRates(eventTime)
 				}
@@ -358,8 +361,14 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
 				tab.PauseState = msg.event.PauseStatus.State
 				tab.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
+				if msg.event.SpeedStats != nil {
+					tab.HubSpeedStats = msg.event.SpeedStats.Clone()
+				}
 				if tab.PauseState == agent.PauseStatePaused {
 					tab.RateTracker.FinishGeneration(eventTime)
+					if tab.HubSpeedStats != nil {
+						tab.HubSpeedStats.LiveTPS = 0
+					}
 				}
 				effect.RefreshConversation = true
 			}
@@ -402,7 +411,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 				tab.ModelID = subagent.ModelID
 				tab.Status = subagent.Status
 				tab.Background = subagent.Background
-				if !prevBackground && tab.Background && strings.HasPrefix(g.RateTracker.activeGenID, "sub:"+tab.ID+":") {
+				if !prevBackground && tab.Background && strings.HasPrefix(g.RateTracker.ActiveGenID(), "sub:"+tab.ID+":") {
 					g.RateTracker.FinishGeneration(msg.event.OccurredAt)
 				}
 				if subagent.Setup != nil {
@@ -465,16 +474,35 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 					g.RateTracker.FinishGeneration(eventTime)
 				}
 			}
-			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
-				tab.LastActivity = msg.event.OccurredAt
+			if msg.event.SpeedStats != nil {
+				tab.HubSpeedStats = msg.event.SpeedStats.Clone()
+				if isFgPrimary {
+					if g.HubSpeedStats == nil {
+						g.HubSpeedStats = msg.event.SpeedStats.Clone()
+					} else {
+						g.HubSpeedStats.LiveTPS = msg.event.SpeedStats.LiveTPS
+						if g.HubSpeedStats.AvgTPS == 0 {
+							g.HubSpeedStats.LastTPS = msg.event.SpeedStats.LastTPS
+							g.HubSpeedStats.AvgTPS = msg.event.SpeedStats.AvgTPS
+							g.HubSpeedStats.Generations = msg.event.SpeedStats.Generations
+							g.HubSpeedStats.StreamingSeconds = msg.event.SpeedStats.StreamingSeconds
+						}
+					}
+				}
+			} else if msg.event.End {
+				if tab.HubSpeedStats != nil {
+					tab.HubSpeedStats.LiveTPS = 0
+				}
+				if isFgPrimary && g.HubSpeedStats != nil {
+					g.HubSpeedStats.LiveTPS = 0
+				}
+			}
+			if msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
+				tab.LastActivity = g.now()
 			}
 			switch msg.event.Phase {
 			case agent.TurnPhaseProviderReachable:
-				if !msg.event.OccurredAt.IsZero() {
-					tab.ProviderReachableAt = msg.event.OccurredAt
-				} else {
-					tab.ProviderReachableAt = time.Now()
-				}
+				tab.ProviderReachableAt = g.now()
 			case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
 			default:
 				tab.ProviderReachableAt = time.Time{}
@@ -609,16 +637,17 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			} else if isTokenRateFinishEvent(msg.event) {
 				g.RateTracker.FinishGeneration(eventTime)
 			}
-			if !msg.event.OccurredAt.IsZero() && msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
-				g.LastActivity = msg.event.OccurredAt
+			if msg.event.SpeedStats != nil {
+				g.HubSpeedStats = msg.event.SpeedStats.Clone()
+			} else if msg.event.End && g.HubSpeedStats != nil {
+				g.HubSpeedStats.LiveTPS = 0
+			}
+			if msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
+				g.LastActivity = g.now()
 			}
 			switch msg.event.Phase {
 			case agent.TurnPhaseProviderReachable:
-				if !msg.event.OccurredAt.IsZero() {
-					g.ProviderReachableAt = msg.event.OccurredAt
-				} else {
-					g.ProviderReachableAt = time.Now()
-				}
+				g.ProviderReachableAt = g.now()
 			case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
 			default:
 				g.ProviderReachableAt = time.Time{}

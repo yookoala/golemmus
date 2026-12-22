@@ -677,11 +677,19 @@ func (c *RemoteAgentClient) RewindExecute(targetID, mode string) (wire.RewindExe
 }
 
 func (c *RemoteAgentClient) ContextUsage(_ context.Context) (agent.ContextUsageSnapshot, error) {
-	var result wire.ContextUsageResult
-	if err := c.call(wire.MethodContextUsage, wire.ContextUsageParams{}, &result); err != nil {
+	result, err := c.ContextUsageResult(context.Background())
+	if err != nil {
 		return agent.ContextUsageSnapshot{}, err
 	}
 	return result.Usage, nil
+}
+
+func (c *RemoteAgentClient) ContextUsageResult(_ context.Context) (wire.ContextUsageResult, error) {
+	var result wire.ContextUsageResult
+	if err := c.call(wire.MethodContextUsage, wire.ContextUsageParams{}, &result); err != nil {
+		return wire.ContextUsageResult{}, err
+	}
+	return result, nil
 }
 
 func (c *RemoteAgentClient) ModelInfo(_ context.Context, providerKey, modelID string) (agent.ModelDetails, error) {

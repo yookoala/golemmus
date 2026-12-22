@@ -127,6 +127,10 @@ type GlobalState struct {
 
 	// RateTracker tracks active streaming token generation speed (tok/s) for the conversation.
 	RateTracker TokenRateTracker
+	// HubSpeedStats holds the latest hub-computed token speed stats when connected to a hub.
+	HubSpeedStats *agent.SpeedStats
+	// nowFunc overrides time.Now() for deterministic local-clock testing.
+	nowFunc func() time.Time
 
 	// Queue state is the authoritative view of the session's instruction queue
 	// (decision 012), refreshed by every hub queue_update notification. The
@@ -448,10 +452,19 @@ type SubagentTabState struct {
 	Dismissed        bool
 	TranscriptLoaded bool
 	Error            string
-	LatestToken  string
-	RateTracker  TokenRateTracker
-	Conversation *component.ConversationModel
+	LatestToken   string
+	RateTracker   TokenRateTracker
+	HubSpeedStats *agent.SpeedStats
+	Conversation  *component.ConversationModel
 	TurnState
+}
+
+// now returns the local machine's current time (or nowFunc in tests).
+func (g *GlobalState) now() time.Time {
+	if g != nil && g.nowFunc != nil {
+		return g.nowFunc()
+	}
+	return time.Now()
 }
 
 // freezeTokenRates closes any active streaming rate windows on the primary
@@ -465,9 +478,15 @@ func (g *GlobalState) freezeTokenRates(at time.Time) {
 		at = time.Now()
 	}
 	g.RateTracker.FinishGeneration(at)
+	if g.HubSpeedStats != nil {
+		g.HubSpeedStats.LiveTPS = 0
+	}
 	for _, tab := range g.Subagents {
 		if tab != nil {
 			tab.RateTracker.FinishGeneration(at)
+			if tab.HubSpeedStats != nil {
+				tab.HubSpeedStats.LiveTPS = 0
+			}
 		}
 	}
 }

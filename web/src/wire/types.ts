@@ -155,6 +155,14 @@ export interface PauseStatus {
   blockers?: string[];
 }
 
+export interface SpeedStats {
+  live_tps?: number;
+  last_tps?: number;
+  avg_tps?: number;
+  generations?: number;
+  streaming_seconds?: number;
+}
+
 export interface SessionsAttachResult {
   session_id: string;
   role: SessionRole;
@@ -166,6 +174,7 @@ export interface SessionsAttachResult {
   total_items?: number;
   pause_state?: PauseState;
   pause_blockers?: string[];
+  speed_stats?: SpeedStats;
 }
 
 export interface TranscriptTailParams {
@@ -314,6 +323,7 @@ export interface EventFrame {
   agent_state?: AgentState;
   subagent_id?: string;
   parent_actor_id?: string;
+  speed_stats?: SpeedStats;
   content?: string;
   type: EventTypeValue;
   end: boolean;
@@ -370,6 +380,7 @@ export interface ContextUsageSnapshot {
 
 export interface ContextUsageResult {
   usage: ContextUsageSnapshot;
+  speed_stats?: SpeedStats;
 }
 
 export interface ModelDetails {

@@ -166,3 +166,123 @@ func TestTokenRateForegroundVsBackgroundSubagentAndUI(t *testing.T) {
 		t.Fatal("RateTracker was not reset after rewind")
 	}
 }
+
+func TestHubSpeedStatsClockSkewRegressionAndAttachPreservation(t *testing.T) {
+	model := NewBasicStateModel()
+	model.ProviderName = "openai"
+	model.ModelID = "gpt-5"
+	model.ExecutorLabel = "remote"
+	model.Receiving = true
+	model.statusActive = true
+	model.StatusText = "Streaming"
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 110, Height: 24})
+	model = updated.(BasicStateModel)
+
+	// Simulate a remote hub whose wall clock is 30s BEHIND the local machine.
+	// Local RateTracker would inflate elapsed by ~30s and drag LiveTPS down to ~1 tok/s,
+	// and using remote OccurredAt for LastActivity would report "Active · 30s".
+	remoteNow := time.Now().Add(-30 * time.Second)
+
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind:         agent.EventKindTurn,
+		TurnID:       "turn-remote",
+		GenerationID: "gen-remote",
+		Phase:        agent.TurnPhaseStreamingText,
+		Content:      strings.Repeat("a", 60),
+		OccurredAt:   remoteNow,
+		SpeedStats:   &agent.SpeedStats{}, // warming up on hub
+	}})
+	model = updated.(BasicStateModel)
+
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind:         agent.EventKindTurn,
+		TurnID:       "turn-remote",
+		GenerationID: "gen-remote",
+		Phase:        agent.TurnPhaseStreamingText,
+		Content:      strings.Repeat("b", 60),
+		OccurredAt:   remoteNow.Add(1 * time.Second),
+		SpeedStats: &agent.SpeedStats{
+			LiveTPS:          30.0,
+			AvgTPS:           30.0,
+			Generations:      1,
+			StreamingSeconds: 1.0,
+		},
+	}})
+	model = updated.(BasicStateModel)
+	model.statusActive = true
+
+	// 1. Active status bar must render hub's accurate 30.0 tok/s (not clock-skewed local rate).
+	statusBar := ansi.Strip(model.activeStatusBarView(110))
+	if !strings.Contains(statusBar, "30.0 tok/s") {
+		t.Fatalf("activeStatusBarView did not use hub LiveTPS under 30s clock skew: %q", statusBar)
+	}
+
+	// 2. Footer bar must render hub's accurate 30.0 tok/s avg.
+	footer := ansi.Strip(model.footerBarView(110))
+	if !strings.Contains(footer, "30.0 tok/s avg") {
+		t.Fatalf("footerBarView did not use hub AvgTPS under 30s clock skew: %q", footer)
+	}
+
+	// 3. LastActivity must use local receipt time, not 30s-skewed remote OccurredAt.
+	elapsed := time.Since(model.LastActivity)
+	if elapsed < 0 || elapsed > 5*time.Second {
+		t.Fatalf("LastActivity was skewed by remote clock: elapsed=%v (LastActivity=%v)", elapsed, model.LastActivity)
+	}
+
+	// 4. Pausing hides LiveTPS while preserving AvgTPS.
+	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
+		Kind:        agent.EventKindPause,
+		PauseStatus: &agent.PauseStatus{State: agent.PauseStatePaused},
+		OccurredAt:  remoteNow.Add(2 * time.Second),
+		SpeedStats: &agent.SpeedStats{
+			LiveTPS:          0,
+			LastTPS:          30.0,
+			AvgTPS:           30.0,
+			Generations:      1,
+			StreamingSeconds: 1.0,
+		},
+	}})
+	model = updated.(BasicStateModel)
+	pausedBar := ansi.Strip(model.activeStatusBarView(110))
+	if strings.Contains(pausedBar, "tok/s") {
+		t.Fatalf("paused status bar should not show LiveTPS: %q", pausedBar)
+	}
+
+	// 5. Re-attaching a session via applyAttachedSession preserves hub speed stats.
+	_, err := model.applyAttachedSession(wire.SessionsAttachResult{
+		SessionID: "sess-reattach",
+		Role:      "controller",
+		SpeedStats: &agent.SpeedStats{
+			LastTPS:          42.0,
+			AvgTPS:           38.5,
+			Generations:      4,
+			StreamingSeconds: 12.5,
+		},
+	}, wire.Window{}, false, component.SessionBrowserRow{ID: "sess-reattach"})
+	if err != nil {
+		t.Fatalf("applyAttachedSession: %v", err)
+	}
+	reattachFooter := ansi.Strip(model.footerBarView(110))
+	if !strings.Contains(reattachFooter, "38.5 tok/s avg") {
+		t.Fatalf("re-attached footer did not preserve hub AvgTPS: %q", reattachFooter)
+	}
+	// Context panel also receives preserved hub stats.
+	updated, _ = model.Update(contextUsageLoadedMsg{
+		usage: agent.ContextUsageSnapshot{Estimated: true, TotalTokens: 1000},
+	})
+	model = updated.(BasicStateModel)
+	if math.Abs(model.ContextPanel.SpeedStats.AvgTPS-38.5) > 0.01 ||
+		math.Abs(model.ContextPanel.SpeedStats.LastTPS-42.0) > 0.01 ||
+		model.ContextPanel.SpeedStats.Generations != 4 ||
+		math.Abs(model.ContextPanel.SpeedStats.StreamingSeconds-12.5) > 0.01 {
+		t.Fatalf("ContextPanel.SpeedStats = %+v, want preserved hub stats", model.ContextPanel.SpeedStats)
+	}
+
+	// Rewind clears HubSpeedStats.
+	model, _ = model.handleRewindExecuted(rewindExecutedMsg{
+		result: wire.RewindExecuteResult{IsHead: true},
+	})
+	if model.HubSpeedStats != nil {
+		t.Fatalf("expected HubSpeedStats=nil after rewind, got %+v", model.HubSpeedStats)
+	}
+}

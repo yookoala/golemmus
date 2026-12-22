@@ -331,4 +331,95 @@ describe("Core UI Components", () => {
     expect(root.querySelector(".app-shell")).not.toBeNull();
     expect(root.querySelector(".connect-shell")).toBeNull();
   });
+
+  it("App renders hub-provided speed_stats.live_tps and clears on turn end", async () => {
+    const root = document.createElement("div");
+    let frameHandler: ((frame: string) => void) | null = null;
+
+    const fakeTransport: WireTransport = {
+      send(raw: string) {
+        const req = JSON.parse(raw) as { id: string; method: string };
+        queueMicrotask(() => {
+          if (req.method === "auth") {
+            frameHandler?.(JSON.stringify({ id: req.id, result: { ok: true, protocol_version: 1 } }));
+          } else if (req.method === "sessions_list" || req.method === "sessions_directories") {
+            frameHandler?.(JSON.stringify({ id: req.id, result: [] }));
+          }
+        });
+      },
+      onFrame(h) {
+        frameHandler = h;
+      },
+      onClose() {},
+      close() {},
+    };
+
+    render(<App connectTransport={() => Promise.resolve(fakeTransport)} />, root);
+    const input = root.querySelector("#hub-token-input") as HTMLInputElement;
+    input.value = "valid-secret-token";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const form = root.querySelector("form") as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Emit a streaming turn event with hub-computed speed_stats.live_tps.
+    frameHandler?.(
+      JSON.stringify({
+        method: "event",
+        params: {
+          seq: 1,
+          kind: "turn",
+          actor_id: "00000000-0000-0000-0000-000000000001",
+          actor_type: 2,
+          turn_id: "t1",
+          generation_id: "g1",
+          phase: "streaming_text",
+          content: "hello",
+          type: 1,
+          end: false,
+          occurred_at: new Date(Date.now() - 30000).toISOString(),
+          speed_stats: {
+            live_tps: 34.7,
+            avg_tps: 32.1,
+            generations: 1,
+            streaming_seconds: 1.5,
+          },
+        },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(root.textContent).toContain("34.7 tok/s");
+
+    // Emit turn end event -> live tok/s disappears.
+    frameHandler?.(
+      JSON.stringify({
+        method: "event",
+        params: {
+          seq: 2,
+          kind: "turn",
+          actor_id: "00000000-0000-0000-0000-000000000001",
+          actor_type: 2,
+          turn_id: "t1",
+          generation_id: "g1",
+          phase: "completed",
+          type: 1,
+          end: true,
+          occurred_at: new Date().toISOString(),
+          speed_stats: {
+            live_tps: 0,
+            last_tps: 34.7,
+            avg_tps: 32.1,
+            generations: 1,
+            streaming_seconds: 1.5,
+          },
+        },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(root.textContent).not.toContain("34.7 tok/s");
+  });
 });
