@@ -844,3 +844,150 @@ providers:
 		t.Fatal("expected ParseBytes error for invalid model_options reasoning_retention")
 	}
 }
+
+func TestConfigHubExecutorEnvPrecedenceExpansionAndValidation(t *testing.T) {
+	// Empty/nil defaults
+	var zero Config
+	if got := zero.ExecutorEnv("local"); got != nil {
+		t.Fatalf("zero.ExecutorEnv(local) = %v, want nil", got)
+	}
+	if got := zero.ExecutorEnv("light_sandbox"); got != nil {
+		t.Fatalf("zero.ExecutorEnv(light_sandbox) = %v, want nil", got)
+	}
+
+	// _global only
+	globalOnlyYAML := []byte(`
+providers: {}
+hub:
+  executor:
+    _global:
+      env:
+        TERM: xterm-256color
+        GOPROXY: https://proxy.golang.org,direct
+`)
+	cfg, err := LoadBytes(globalOnlyYAML)
+	if err != nil {
+		t.Fatalf("LoadBytes global only: %v", err)
+	}
+	for _, kind := range []string{"local", "light_sandbox"} {
+		got := cfg.ExecutorEnv(kind)
+		if len(got) != 2 || got["TERM"] != "xterm-256color" || got["GOPROXY"] != "https://proxy.golang.org,direct" {
+			t.Fatalf("ExecutorEnv(%q) = %v, want _global entries", kind, got)
+		}
+		// Mutating returned map must not affect config state.
+		got["TERM"] = "mutated"
+		if again := cfg.ExecutorEnv(kind); again["TERM"] != "xterm-256color" {
+			t.Fatalf("ExecutorEnv(%q) did not clone map: got %q", kind, again["TERM"])
+		}
+	}
+
+	// _global + local + light_sandbox overrides + ${VAR} expansion
+	t.Setenv("TEST_GOLEMMUS_PROXY_TOKEN", "expanded-secret-token")
+	mergedYAML := []byte(`
+providers: {}
+hub:
+  executor:
+    _global:
+      env:
+        COMMON: from-global
+        OVERRIDE_LOCAL: from-global
+        OVERRIDE_SANDBOX: from-global
+        EXPANDED: "${TEST_GOLEMMUS_PROXY_TOKEN}"
+    local:
+      env:
+        OVERRIDE_LOCAL: from-local
+        LOCAL_ONLY: "1"
+    light_sandbox:
+      env:
+        OVERRIDE_SANDBOX: from-sandbox
+        SANDBOX_ONLY: "2"
+`)
+	cfg, err = LoadBytes(mergedYAML)
+	if err != nil {
+		t.Fatalf("LoadBytes merged: %v", err)
+	}
+	localEnv := cfg.ExecutorEnv("local")
+	if localEnv["COMMON"] != "from-global" ||
+		localEnv["OVERRIDE_LOCAL"] != "from-local" ||
+		localEnv["OVERRIDE_SANDBOX"] != "from-global" ||
+		localEnv["EXPANDED"] != "expanded-secret-token" ||
+		localEnv["LOCAL_ONLY"] != "1" {
+		t.Fatalf("local ExecutorEnv mismatch: %v", localEnv)
+	}
+	if _, exists := localEnv["SANDBOX_ONLY"]; exists {
+		t.Fatalf("local ExecutorEnv unexpectedly contained SANDBOX_ONLY: %v", localEnv)
+	}
+
+	sandboxEnv := cfg.ExecutorEnv("light_sandbox")
+	if sandboxEnv["COMMON"] != "from-global" ||
+		sandboxEnv["OVERRIDE_LOCAL"] != "from-global" ||
+		sandboxEnv["OVERRIDE_SANDBOX"] != "from-sandbox" ||
+		sandboxEnv["EXPANDED"] != "expanded-secret-token" ||
+		sandboxEnv["SANDBOX_ONLY"] != "2" {
+		t.Fatalf("light_sandbox ExecutorEnv mismatch: %v", sandboxEnv)
+	}
+	if _, exists := sandboxEnv["LOCAL_ONLY"]; exists {
+		t.Fatalf("light_sandbox ExecutorEnv unexpectedly contained LOCAL_ONLY: %v", sandboxEnv)
+	}
+
+	// Invalid key/value rejection in ValidateExecutorEnv, LoadBytes, and ParseBytes
+	invalidCases := []struct {
+		name string
+		env  map[string]string
+		yaml string
+	}{
+		{
+			name: "empty key",
+			env:  map[string]string{"": "val"},
+			yaml: "providers: {}\nhub:\n  executor:\n    _global:\n      env:\n        \"\": val\n",
+		},
+		{
+			name: "key contains equals",
+			env:  map[string]string{"BAD=KEY": "val"},
+			yaml: "providers: {}\nhub:\n  executor:\n    local:\n      env:\n        \"BAD=KEY\": val\n",
+		},
+		{
+			name: "key contains newline",
+			env:  map[string]string{"BAD\nKEY": "val"},
+			yaml: "providers: {}\nhub:\n  executor:\n    light_sandbox:\n      env:\n        \"BAD\\nKEY\": val\n",
+		},
+		{
+			name: "key contains carriage return",
+			env:  map[string]string{"BAD\rKEY": "val"},
+			yaml: "providers: {}\nhub:\n  executor:\n    _global:\n      env:\n        \"BAD\\rKEY\": val\n",
+		},
+		{
+			name: "key contains nul",
+			env:  map[string]string{"BAD\x00KEY": "val"},
+			yaml: "providers: {}\nhub:\n  executor:\n    local:\n      env:\n        \"BAD\\0KEY\": val\n",
+		},
+		{
+			name: "value contains newline",
+			env:  map[string]string{"OK": "line1\nline2"},
+			yaml: "providers: {}\nhub:\n  executor:\n    light_sandbox:\n      env:\n        OK: \"line1\\nline2\"\n",
+		},
+		{
+			name: "value contains carriage return",
+			env:  map[string]string{"OK": "line1\rline2"},
+			yaml: "providers: {}\nhub:\n  executor:\n    _global:\n      env:\n        OK: \"line1\\rline2\"\n",
+		},
+		{
+			name: "value contains nul",
+			env:  map[string]string{"OK": "a\x00b"},
+			yaml: "providers: {}\nhub:\n  executor:\n    local:\n      env:\n        OK: \"a\\0b\"\n",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateExecutorEnv(tc.env); err == nil {
+				t.Fatalf("ValidateExecutorEnv(%v) = nil, want error", tc.env)
+			}
+			if _, err := LoadBytes([]byte(tc.yaml)); err == nil {
+				t.Fatalf("LoadBytes accepted invalid env %s", tc.name)
+			}
+			if _, err := ParseBytes([]byte(tc.yaml)); err == nil {
+				t.Fatalf("ParseBytes accepted invalid env %s", tc.name)
+			}
+		})
+	}
+}

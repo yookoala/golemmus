@@ -48,6 +48,9 @@ func ParseBytes(data []byte) (*Config, error) {
 			return nil, fmt.Errorf("hub.remotes: %w", err)
 		}
 	}
+	if err := cfg.validateExecutorEnv(); err != nil {
+		return nil, err
+	}
 	for key, providerConfig := range cfg.Providers {
 		if err := providerConfig.ValidateReasoningRetention(); err != nil {
 			return nil, fmt.Errorf("providers.%s: %w", key, err)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -101,6 +102,9 @@ func (t *BashCmd) Use(ctx context.Context, input string) (any, error) {
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 	cmd.Dir = effectiveWorkDir(ctx)
+	if extra := EnvFrom(ctx); len(extra) > 0 {
+		cmd.Env = MergeEnv(os.Environ(), extra)
+	}
 	configureBashProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

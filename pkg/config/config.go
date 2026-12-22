@@ -75,13 +75,24 @@ type HubWebRTCConfig struct {
 	ICEServers []ICEServerConfig `yaml:"ice_servers,omitempty"`
 }
 
+type HubGlobalExecutorConfig struct {
+	Env map[string]string `yaml:"env,omitempty"`
+}
+
+type HubLocalExecutorConfig struct {
+	Env map[string]string `yaml:"env,omitempty"`
+}
+
 type HubLightSandboxConfig struct {
-	DefaultImage string `yaml:"default_image,omitempty"`
+	DefaultImage string            `yaml:"default_image,omitempty"`
+	Env          map[string]string `yaml:"env,omitempty"`
 }
 
 type HubExecutorConfig struct {
-	AllowLocal   bool                  `yaml:"allow_local,omitempty"`
-	LightSandbox HubLightSandboxConfig `yaml:"light_sandbox,omitempty"`
+	AllowLocal   bool                    `yaml:"allow_local,omitempty"`
+	Global       HubGlobalExecutorConfig `yaml:"_global,omitempty"`
+	Local        HubLocalExecutorConfig  `yaml:"local,omitempty"`
+	LightSandbox HubLightSandboxConfig   `yaml:"light_sandbox,omitempty"`
 }
 
 type HubConfig struct {
@@ -102,6 +113,62 @@ func (cfg Config) DefaultLightSandboxImage() string {
 		return img
 	}
 	return DefaultLightSandboxImage
+}
+
+// ValidateExecutorEnv validates environment variable key/value pairs configured
+// under hub.executor.*.env so they cannot corrupt --env-file formatting or OS
+// execve environment blocks.
+func ValidateExecutorEnv(env map[string]string) error {
+	for k, v := range env {
+		if k == "" {
+			return fmt.Errorf("environment variable key must not be empty")
+		}
+		if strings.ContainsAny(k, "=\n\r\x00") {
+			return fmt.Errorf("invalid environment variable key %q: must not contain '=', newline, carriage return, or NUL", k)
+		}
+		if strings.ContainsAny(v, "\n\r\x00") {
+			return fmt.Errorf("invalid environment variable value for %q: must not contain newline, carriage return, or NUL", k)
+		}
+	}
+	return nil
+}
+
+func (cfg Config) validateExecutorEnv() error {
+	if err := ValidateExecutorEnv(cfg.Hub.Executor.Global.Env); err != nil {
+		return fmt.Errorf("hub.executor._global.env: %w", err)
+	}
+	if err := ValidateExecutorEnv(cfg.Hub.Executor.Local.Env); err != nil {
+		return fmt.Errorf("hub.executor.local.env: %w", err)
+	}
+	if err := ValidateExecutorEnv(cfg.Hub.Executor.LightSandbox.Env); err != nil {
+		return fmt.Errorf("hub.executor.light_sandbox.env: %w", err)
+	}
+	return nil
+}
+
+// ExecutorEnv returns the merged default environment variables for an executor
+// kind ("local" or "light_sandbox"), overlaying kind-specific entries on top of
+// hub.executor._global.env. Returns nil if no entries apply.
+func (cfg Config) ExecutorEnv(kind string) map[string]string {
+	var specific map[string]string
+	switch kind {
+	case "local":
+		specific = cfg.Hub.Executor.Local.Env
+	case "light_sandbox":
+		specific = cfg.Hub.Executor.LightSandbox.Env
+	}
+	total := len(cfg.Hub.Executor.Global.Env) + len(specific)
+	if total == 0 {
+		return nil
+	}
+	merged := make(map[string]string, total)
+	for k, v := range cfg.Hub.Executor.Global.Env {
+		merged[k] = v
+	}
+	for k, v := range specific {
+		merged[k] = v
+	}
+	return merged
 }
 
 func (cfg Config) HubMode() (string, error) {
@@ -543,6 +610,9 @@ func LoadBytes(data []byte) (*Config, error) {
 		if err := ValidateRemotePresetName(name); err != nil {
 			return nil, fmt.Errorf("hub.remotes: %w", err)
 		}
+	}
+	if err := cfg.validateExecutorEnv(); err != nil {
+		return nil, err
 	}
 
 	// Post-process to set default names from map keys and validate provider options
