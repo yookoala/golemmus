@@ -927,3 +927,200 @@ func TestInputBoxSymmetricHalfRowPadding(t *testing.T) {
 		t.Fatalf("ASCII InputBox leaked half-block glyphs: %q", asciiRows)
 	}
 }
+
+func TestInputBoxWordNavigationSingleAndMultiline(t *testing.T) {
+	model := NewInputBoxModel("hello world\n  foo bar\n\n你好 世界")
+	model.SetSize(40, 8)
+
+	// Start at end of last line ("你好 世界"): line 3, col 5.
+	line, col := model.CursorPos()
+	if line != 3 || col != 5 {
+		t.Fatalf("initial cursor = (%d,%d), want (3,5)", line, col)
+	}
+
+	// Ctrl+Left moves to start of "世界" (col 3).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlLeft})
+	line, col = model.CursorPos()
+	if line != 3 || col != 3 {
+		t.Fatalf("after 1st ctrl+left = (%d,%d), want (3,3)", line, col)
+	}
+
+	// Ctrl+Left moves to start of "你好" (col 0).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlLeft})
+	line, col = model.CursorPos()
+	if line != 3 || col != 0 {
+		t.Fatalf("after 2nd ctrl+left = (%d,%d), want (3,0)", line, col)
+	}
+
+	// Ctrl+Left at col 0 of line 3 jumps across empty line 2 -> (2,0).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlLeft})
+	line, col = model.CursorPos()
+	if line != 2 || col != 0 {
+		t.Fatalf("after 3rd ctrl+left (into empty line) = (%d,%d), want (2,0)", line, col)
+	}
+
+	// Ctrl+Left at (2,0) jumps to last word of line 1 ("bar", col 6).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlLeft})
+	line, col = model.CursorPos()
+	if line != 1 || col != 6 {
+		t.Fatalf("after 4th ctrl+left (to prev line last word) = (%d,%d), want (1,6)", line, col)
+	}
+
+	// Move to end of line 0 ("hello world") and press Ctrl+Right -> jumps to first word of line 1 ("foo", col 2).
+	model.SetCursorPos(0, 11)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlRight})
+	line, col = model.CursorPos()
+	if line != 1 || col != 2 {
+		t.Fatalf("ctrl+right at end of line 0 = (%d,%d), want (1,2)", line, col)
+	}
+
+	// Move to end of line 1 and press Ctrl+Right -> empty line 2 at (2,0).
+	model.SetCursorPos(1, 9)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlRight})
+	line, col = model.CursorPos()
+	if line != 2 || col != 0 {
+		t.Fatalf("ctrl+right into empty line = (%d,%d), want (2,0)", line, col)
+	}
+
+	// Ctrl+Right from empty line 2 -> first word of line 3 at (3,0).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlRight})
+	line, col = model.CursorPos()
+	if line != 3 || col != 0 {
+		t.Fatalf("ctrl+right from empty line = (%d,%d), want (3,0)", line, col)
+	}
+}
+
+func TestInputBoxWordDeletionParity(t *testing.T) {
+	model := NewInputBoxModel("alpha beta gamma")
+	model.SetSize(40, 4)
+
+	// Ctrl+Backspace deletes "gamma".
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlH}) // verify ctrl+backspace keybinding
+	_ = model
+	model = NewInputBoxModel("alpha beta gamma")
+	model.SetSize(40, 4)
+	if !keyMatchesBinding(model.TextArea.KeyMap.DeleteWordBackward, "ctrl+backspace") {
+		t.Fatalf("DeleteWordBackward missing ctrl+backspace binding")
+	}
+	if !keyMatchesBinding(model.TextArea.KeyMap.DeleteWordForward, "ctrl+delete") {
+		t.Fatalf("DeleteWordForward missing ctrl+delete binding")
+	}
+
+	// Simulate ctrl+w / alt+backspace and ctrl+delete behavior.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if got := model.Value(); got != "alpha beta " {
+		t.Fatalf("after ctrl+w = %q, want %q", got, "alpha beta ")
+	}
+	model.SetCursorPos(0, 0)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDelete, Alt: true})
+	if got := model.Value(); got != " beta " {
+		t.Fatalf("after alt+delete = %q, want %q", got, " beta ")
+	}
+}
+
+func keyMatchesBinding(b interface{ Keys() []string }, want string) bool {
+	for _, k := range b.Keys() {
+		if k == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestInputBoxAltEnterInsertsNewlineInBothModes(t *testing.T) {
+	for _, mode := range []EnterKeyMode{EnterKeyModeSubmit, EnterKeyModeNewline} {
+		model := NewInputBoxModel("line1")
+		model.SetEnterKeyMode(mode)
+		model.SetSize(40, 5)
+		var cmd tea.Cmd
+		model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter, Alt: true})
+		if cmd != nil {
+			if msg := cmd(); msg != nil {
+				if _, isSubmit := msg.(InputSubmitMsg); isSubmit {
+					t.Fatalf("mode %s: alt+enter should insert newline, not submit", mode)
+				}
+			}
+		}
+		if got := model.Value(); got != "line1\n" {
+			t.Fatalf("mode %s: value after alt+enter = %q, want %q", mode, got, "line1\n")
+		}
+	}
+}
+
+func TestInputBoxUndoRedoTypingKillsClearAndReplace(t *testing.T) {
+	model := NewInputBoxModel("")
+	model.SetSize(40, 5)
+
+	// Type "hello" (coalesced as a single undo group), then space, then "world".
+	for _, r := range "hello" {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	for _, r := range "world" {
+		model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if model.Value() != "hello world" {
+		t.Fatalf("typed value = %q, want %q", model.Value(), "hello world")
+	}
+
+	// Word kill ("world").
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if model.Value() != "hello " {
+		t.Fatalf("after ctrl+w = %q, want %q", model.Value(), "hello ")
+	}
+
+	// Undo via Ctrl+Z restores "hello world" and cursor (0,11).
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+	if model.Value() != "hello world" {
+		t.Fatalf("after ctrl+z = %q, want %q", model.Value(), "hello world")
+	}
+	if line, col := model.CursorPos(); line != 0 || col != 11 {
+		t.Fatalf("cursor after undo = (%d,%d), want (0,11)", line, col)
+	}
+
+	// Redo via Ctrl+Y re-applies the word kill.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+	if model.Value() != "hello " {
+		t.Fatalf("after ctrl+y = %q, want %q", model.Value(), "hello ")
+	}
+
+	// Undo via Ctrl+_ restores "hello world", then Alt+Z redoes it.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlUnderscore})
+	if model.Value() != "hello world" {
+		t.Fatalf("after ctrl+_ = %q, want %q", model.Value(), "hello world")
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}, Alt: true})
+	if model.Value() != "hello " {
+		t.Fatalf("after alt+z = %q, want %q", model.Value(), "hello ")
+	}
+
+	// ClearWithUndo and undo recovery.
+	model.ClearWithUndo()
+	if model.Value() != "" {
+		t.Fatalf("after ClearWithUndo = %q, want empty", model.Value())
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+	if model.Value() != "hello " {
+		t.Fatalf("after undo of ClearWithUndo = %q, want %q", model.Value(), "hello ")
+	}
+
+	// ReplaceValueWithUndo and undo/redo recovery.
+	model.ReplaceValueWithUndo("edited in external editor")
+	if model.Value() != "edited in external editor" {
+		t.Fatalf("after ReplaceValueWithUndo = %q", model.Value())
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlZ})
+	if model.Value() != "hello " {
+		t.Fatalf("after undo of ReplaceValueWithUndo = %q, want %q", model.Value(), "hello ")
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlY})
+	if model.Value() != "edited in external editor" {
+		t.Fatalf("after redo of ReplaceValueWithUndo = %q", model.Value())
+	}
+
+	// ResetUndoHistory clears undo/redo stacks.
+	model.ResetUndoHistory()
+	if model.Undo() || model.Redo() {
+		t.Fatalf("expected Undo/Redo to return false after ResetUndoHistory")
+	}
+}

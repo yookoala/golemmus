@@ -38,6 +38,18 @@ type InputBoxCompModel struct {
 	paletteIndex       int
 	paletteDismissedAt string
 	paletteRows        int
+
+	undoStack       []inputSnapshot
+	redoStack       []inputSnapshot
+	lastEditWasChar bool
+}
+
+const maxUndoStackSize = 100
+
+type inputSnapshot struct {
+	text       string
+	cursorLine int
+	cursorCol  int
 }
 
 const (
@@ -60,6 +72,10 @@ func NewInputBoxModel(initialText ...string) InputBoxCompModel {
 	textArea.Prompt = ""
 	textArea.ShowLineNumbers = false
 	textArea.KeyMap.LinePrevious = key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "previous line"))
+	textArea.KeyMap.WordForward = key.NewBinding(key.WithKeys("alt+right", "alt+f", "ctrl+right"), key.WithHelp("alt+right", "word forward"))
+	textArea.KeyMap.WordBackward = key.NewBinding(key.WithKeys("alt+left", "alt+b", "ctrl+left"), key.WithHelp("alt+left", "word backward"))
+	textArea.KeyMap.DeleteWordBackward = key.NewBinding(key.WithKeys("alt+backspace", "ctrl+w", "ctrl+backspace"), key.WithHelp("alt+backspace", "delete word backward"))
+	textArea.KeyMap.DeleteWordForward = key.NewBinding(key.WithKeys("alt+delete", "alt+d", "ctrl+delete"), key.WithHelp("alt+delete", "delete word forward"))
 	textArea.Focus()
 
 	if len(initialText) > 0 && initialText[0] != "" {
@@ -78,6 +94,15 @@ func (m InputBoxCompModel) Init() tea.Cmd {
 
 func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 	if keyMsg, ok := msg.(tea.KeyMsg); ok {
+		switch keyMsg.String() {
+		case "ctrl+z", "ctrl+_":
+			m.Undo()
+			return m, nil
+		case "ctrl+y", "alt+z":
+			m.Redo()
+			return m, nil
+		}
+
 		matches := m.paletteMatches()
 		if m.paletteOpen() {
 			switch keyMsg.String() {
@@ -100,6 +125,41 @@ func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 		} else if shouldSubmit(keyMsg, m.EnterKeyMode) {
 			return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
 		}
+
+		if key.Matches(keyMsg, m.TextArea.KeyMap.WordBackward) {
+			if m.handleMultilineWordBackward() {
+				m.lastEditWasChar = false
+				return m, nil
+			}
+		}
+		if key.Matches(keyMsg, m.TextArea.KeyMap.WordForward) {
+			if m.handleMultilineWordForward() {
+				m.lastEditWasChar = false
+				return m, nil
+			}
+		}
+
+		before := m.snapshot()
+		singleChar := isSingleCharInsert(keyMsg)
+		var cmd tea.Cmd
+		m.TextArea, cmd = m.TextArea.Update(msg)
+		if m.Value() != before.text {
+			if singleChar {
+				if !m.lastEditWasChar {
+					m.pushUndo(before)
+				}
+				m.lastEditWasChar = true
+			} else {
+				m.pushUndo(before)
+				m.lastEditWasChar = false
+			}
+		} else {
+			m.lastEditWasChar = false
+		}
+		if m.paletteDismissedAt != m.Value() {
+			m.paletteDismissedAt = ""
+		}
+		return m, cmd
 	}
 
 	var cmd tea.Cmd
@@ -108,6 +168,58 @@ func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 		m.paletteDismissedAt = ""
 	}
 	return m, cmd
+}
+
+func isSingleCharInsert(keyMsg tea.KeyMsg) bool {
+	return keyMsg.Type == tea.KeyRunes && !keyMsg.Alt && !keyMsg.Paste && len(keyMsg.Runes) == 1 && !unicode.IsSpace(keyMsg.Runes[0])
+}
+
+func (m *InputBoxCompModel) handleMultilineWordBackward() bool {
+	line, col := m.CursorPos()
+	if col != 0 || line <= 0 {
+		return false
+	}
+	lines := strings.Split(m.Value(), "\n")
+	if line-1 >= len(lines) {
+		return false
+	}
+	prevRunes := []rune(lines[line-1])
+	idx := len(prevRunes) - 1
+	for idx >= 0 && unicode.IsSpace(prevRunes[idx]) {
+		idx--
+	}
+	for idx >= 0 && !unicode.IsSpace(prevRunes[idx]) {
+		idx--
+	}
+	targetCol := idx + 1
+	if targetCol < 0 {
+		targetCol = 0
+	}
+	m.SetCursorPos(line-1, targetCol)
+	return true
+}
+
+func (m *InputBoxCompModel) handleMultilineWordForward() bool {
+	line, col := m.CursorPos()
+	lines := strings.Split(m.Value(), "\n")
+	if line < 0 || line >= len(lines)-1 {
+		return false
+	}
+	curRunes := []rune(lines[line])
+	if col < len(curRunes) {
+		return false
+	}
+	nextRunes := []rune(lines[line+1])
+	idx := 0
+	for idx < len(nextRunes) && unicode.IsSpace(nextRunes[idx]) {
+		idx++
+	}
+	targetCol := 0
+	if idx < len(nextRunes) {
+		targetCol = idx
+	}
+	m.SetCursorPos(line+1, targetCol)
+	return true
 }
 
 func shouldSubmit(keyMsg tea.KeyMsg, mode EnterKeyMode) bool {
@@ -120,15 +232,149 @@ func shouldSubmit(keyMsg tea.KeyMsg, mode EnterKeyMode) bool {
 func (m *InputBoxCompModel) SetEnterKeyMode(mode EnterKeyMode) {
 	m.EnterKeyMode = mode
 	if mode == EnterKeyModeNewline {
-		m.TextArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("enter", "shift+enter", "ctrl+j"))
+		m.TextArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("enter", "shift+enter", "ctrl+j", "alt+enter"))
 		return
 	}
-	m.TextArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j"))
+	m.TextArea.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "ctrl+j", "alt+enter"))
 }
 
 func (m *InputBoxCompModel) SetValue(text string) {
 	m.TextArea.SetValue(text)
 	m.TextArea.CursorEnd()
+}
+
+// CursorPos returns the current logical (line, col) cursor coordinates in runes.
+func (m InputBoxCompModel) CursorPos() (line, col int) {
+	line = m.TextArea.Line()
+	lineInfo := m.TextArea.LineInfo()
+	col = lineInfo.StartColumn + lineInfo.ColumnOffset
+	return line, col
+}
+
+// SetCursorPos moves the cursor to the clamped logical (line, col) coordinates.
+func (m *InputBoxCompModel) SetCursorPos(line, col int) {
+	lines := strings.Split(m.TextArea.Value(), "\n")
+	if len(lines) == 0 {
+		m.TextArea.SetCursor(0)
+		return
+	}
+	if line < 0 {
+		line = 0
+	}
+	if line >= len(lines) {
+		line = len(lines) - 1
+	}
+	maxCol := len([]rune(lines[line]))
+	if col < 0 {
+		col = 0
+	}
+	if col > maxCol {
+		col = maxCol
+	}
+	guardLimit := len(lines)*4 + 16
+	for guard := 0; m.TextArea.Line() > line && guard < guardLimit; guard++ {
+		m.TextArea.CursorStart()
+		m.TextArea.CursorUp()
+	}
+	for guard := 0; m.TextArea.Line() < line && guard < guardLimit; guard++ {
+		m.TextArea.CursorEnd()
+		m.TextArea.CursorDown()
+	}
+	m.TextArea.SetCursor(col)
+}
+
+func (m InputBoxCompModel) snapshot() inputSnapshot {
+	line, col := m.CursorPos()
+	return inputSnapshot{
+		text:       m.Value(),
+		cursorLine: line,
+		cursorCol:  col,
+	}
+}
+
+func (m *InputBoxCompModel) pushUndo(snap inputSnapshot) {
+	if n := len(m.undoStack); n > 0 && m.undoStack[n-1] == snap {
+		m.redoStack = nil
+		return
+	}
+	m.undoStack = append(m.undoStack, snap)
+	if len(m.undoStack) > maxUndoStackSize {
+		m.undoStack = m.undoStack[len(m.undoStack)-maxUndoStackSize:]
+	}
+	m.redoStack = nil
+}
+
+// PushUndoSnapshot records the current input text and cursor onto the undo stack.
+func (m *InputBoxCompModel) PushUndoSnapshot() {
+	m.pushUndo(m.snapshot())
+	m.lastEditWasChar = false
+}
+
+// ClearWithUndo clears the input box while recording the previous state so Undo recovers it.
+func (m *InputBoxCompModel) ClearWithUndo() {
+	if m.Value() == "" {
+		return
+	}
+	m.PushUndoSnapshot()
+	m.TextArea.SetValue("")
+	m.TextArea.SetCursor(0)
+	m.paletteDismissedAt = ""
+}
+
+// ReplaceValueWithUndo replaces the input box contents while recording the previous state for Undo.
+func (m *InputBoxCompModel) ReplaceValueWithUndo(text string) {
+	if m.Value() == text {
+		return
+	}
+	m.PushUndoSnapshot()
+	m.TextArea.SetValue(text)
+	m.TextArea.CursorEnd()
+	m.paletteDismissedAt = ""
+}
+
+// Undo restores the previous input snapshot and cursor position.
+func (m *InputBoxCompModel) Undo() bool {
+	if len(m.undoStack) == 0 {
+		return false
+	}
+	cur := m.snapshot()
+	m.redoStack = append(m.redoStack, cur)
+	if len(m.redoStack) > maxUndoStackSize {
+		m.redoStack = m.redoStack[len(m.redoStack)-maxUndoStackSize:]
+	}
+	prev := m.undoStack[len(m.undoStack)-1]
+	m.undoStack = m.undoStack[:len(m.undoStack)-1]
+	m.TextArea.SetValue(prev.text)
+	m.SetCursorPos(prev.cursorLine, prev.cursorCol)
+	m.lastEditWasChar = false
+	m.paletteDismissedAt = ""
+	return true
+}
+
+// Redo re-applies the most recently undone input snapshot and cursor position.
+func (m *InputBoxCompModel) Redo() bool {
+	if len(m.redoStack) == 0 {
+		return false
+	}
+	cur := m.snapshot()
+	m.undoStack = append(m.undoStack, cur)
+	if len(m.undoStack) > maxUndoStackSize {
+		m.undoStack = m.undoStack[len(m.undoStack)-maxUndoStackSize:]
+	}
+	next := m.redoStack[len(m.redoStack)-1]
+	m.redoStack = m.redoStack[:len(m.redoStack)-1]
+	m.TextArea.SetValue(next.text)
+	m.SetCursorPos(next.cursorLine, next.cursorCol)
+	m.lastEditWasChar = false
+	m.paletteDismissedAt = ""
+	return true
+}
+
+// ResetUndoHistory clears both undo and redo stacks (e.g. when switching sessions).
+func (m *InputBoxCompModel) ResetUndoHistory() {
+	m.undoStack = nil
+	m.redoStack = nil
+	m.lastEditWasChar = false
 }
 
 // ResetPaletteDismiss clears the esc-dismissal pin so the palette reopens on the current draft.
