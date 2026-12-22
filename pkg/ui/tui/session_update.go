@@ -327,350 +327,59 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 	case agentEventMsg:
 		effect.Handled = true
 		if msg.err != nil {
-			failedTurnID := g.ActiveTurnID
-			g.Receiving = false
-			g.ActiveTurnID = ""
-			g.CancelRequested = false
-			g.TurnPhase = agent.TurnPhaseFailed
-			g.SessionError = "Agent event channel failed"
-			g.ensureConversation()
-			g.Conversation.AppendErrorForTurn(failedTurnID, msg.err)
-			effect.RefreshConversation = true
-			g.appendSubmission(&effect, g.submitPendingInitialMessage())
-			return effect
+			errEffect := g.handleAgentStreamError(msg.err)
+			errEffect.Handled = true
+			return errEffect
 		}
-		if msg.event == nil {
-			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
+		evEffect, needActivityTick, needSpinnerTick := g.handleAgentEvent(msg.event)
+		effect = evEffect
+		effect.Handled = true
+		var cmds []tea.Cmd
+		if effect.Command != nil {
+			cmds = append(cmds, effect.Command)
 		}
-		if msg.event.Kind == agent.EventKindPause && msg.event.PauseStatus != nil {
-			eventTime := msg.event.OccurredAt
-			if eventTime.IsZero() {
-				eventTime = time.Now()
-			}
-			if msg.event.SubagentID == "" {
-				g.PauseState = msg.event.PauseStatus.State
-				g.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
-				if msg.event.SpeedStats != nil {
-					g.HubSpeedStats = msg.event.SpeedStats.Clone()
-				}
-				if g.PauseState == agent.PauseStatePaused {
-					g.freezeTokenRates(eventTime)
-				}
-			} else {
-				tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
-				tab.PauseState = msg.event.PauseStatus.State
-				tab.PauseBlockers = append([]string(nil), msg.event.PauseStatus.Blockers...)
-				if msg.event.SpeedStats != nil {
-					tab.HubSpeedStats = msg.event.SpeedStats.Clone()
-				}
-				if tab.PauseState == agent.PauseStatePaused {
-					tab.RateTracker.FinishGeneration(eventTime)
-					if tab.HubSpeedStats != nil {
-						tab.HubSpeedStats.LiveTPS = 0
-					}
-				}
-				effect.RefreshConversation = true
-			}
-			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureSpinnerTick())
-			return effect
+		if waitCmd := g.waitForNextEvent(msg.events); waitCmd != nil {
+			cmds = append(cmds, waitCmd)
 		}
-		if msg.event.Kind == agent.EventKindBash && msg.event.Bash != nil && msg.event.SubagentID == "" {
-			var prevState string
-			var prevBackground bool
-			if existing := g.BashJobs[msg.event.Bash.JobID]; existing != nil {
-				prevState = existing.State
-				prevBackground = existing.Background
-			}
-			g.applyBashEvent(msg.event.Bash)
-			g.ensureConversation()
-			_ = g.Conversation.AppendEvent(msg.event)
-			if job := g.BashJobs[msg.event.Bash.JobID]; job != nil && (job.Background || prevBackground) && prevState == "running" && job.State != "" && job.State != "running" {
-				g.emitBackgroundBashCompletionNotice(job)
-			}
-			effect.BashUpdated = msg.event.Bash.JobID
-			effect.RefreshConversation = true
-			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindSubagent && msg.event.Subagent != nil {
-			if subagent := msg.event.Subagent; subagent.SubagentID != "" {
-				tab, _ := g.ensureSubagentTab(subagent.SubagentID)
-				prevStatus := tab.Status
-				prevBackground := tab.Background
-				tab.ParentID = subagent.ParentID
-				tab.ExecutorID = subagent.ExecutorID
-				if tab.ExecutorID == "" {
-					tab.ExecutorID = g.effectiveExecutorID()
-				}
-				tab.Name = subagent.Name
-				if tab.Name == "" {
-					tab.Name = "subagent"
-				}
-				tab.ProviderName = subagent.ProviderName
-				tab.ModelID = subagent.ModelID
-				tab.Status = subagent.Status
-				tab.Background = subagent.Background
-				if !prevBackground && tab.Background && strings.HasPrefix(g.RateTracker.ActiveGenID(), "sub:"+tab.ID+":") {
-					g.RateTracker.FinishGeneration(msg.event.OccurredAt)
-				}
-				if subagent.Setup != nil {
-					setupCopy := *subagent.Setup
-					if setupCopy.SessionID == "" {
-						setupCopy.SessionID = subagent.SubagentID
-					}
-					tab.Setup = &setupCopy
-					if tab.Conversation != nil {
-						tab.Conversation.EnsureSubagentSetup(&setupCopy)
-					}
-					effect.RefreshConversation = true
-				}
-				tab.Receiving = subagent.Status == agent.SubagentStatusRunning || subagent.Status == agent.SubagentStatusWaitingForSubagent
-				switch subagent.Status {
-				case agent.SubagentStatusWaitingForSubagent:
-					tab.TurnPhase = agent.TurnPhaseWaitingForSubagent
-				case agent.SubagentStatusSucceeded:
-					tab.TurnPhase = agent.TurnPhaseCompleted
-				case agent.SubagentStatusCanceled:
-					tab.TurnPhase = agent.TurnPhaseCanceled
-				case agent.SubagentStatusFailed:
-					tab.TurnPhase = agent.TurnPhaseFailed
-				}
-				if subagent.Result != nil && subagent.Result.Error != "" {
-					tab.Error = subagent.Result.Error
-				}
-				if (tab.Background || prevBackground) && isSubagentActive(prevStatus) && isSubagentFinished(tab.Status) {
-					if g.emitBackgroundSubagentCompletionNotice(tab) {
-						effect.RefreshConversation = true
-					}
-				} else if prevStatus != tab.Status {
-					effect.RefreshConversation = true
-				}
-			}
-			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
-			return effect
-		}
-		if msg.event.SubagentID != "" {
-			tab, _ := g.ensureSubagentTab(msg.event.SubagentID)
-			if tab.ParentID == "" && msg.event.ParentActorID != uuid.Nil {
-				tab.ParentID = msg.event.ParentActorID.String()
-			}
-			applyTurnPhaseProgress(&tab.TurnState, msg.event)
-			streamingToken := (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != ""
-			eventTime := msg.event.OccurredAt
-			if eventTime.IsZero() {
-				eventTime = time.Now()
-			}
-			isFgPrimary := g.isForegroundDescendantOf(tab, "")
-			if streamingToken {
-				tab.LatestToken = msg.event.Content
-				tab.RateTracker.RecordChunk(msg.event.GenerationID, msg.event.Content, eventTime)
-				if isFgPrimary {
-					g.RateTracker.RecordChunk("sub:"+tab.ID+":"+msg.event.GenerationID, msg.event.Content, eventTime)
-				}
-			} else if isTokenRateFinishEvent(msg.event) {
-				tab.RateTracker.FinishGeneration(eventTime)
-				if isFgPrimary {
-					g.RateTracker.FinishGeneration(eventTime)
-				}
-			}
-			if msg.event.SpeedStats != nil {
-				tab.HubSpeedStats = msg.event.SpeedStats.Clone()
-				if isFgPrimary {
-					if g.HubSpeedStats == nil {
-						g.HubSpeedStats = msg.event.SpeedStats.Clone()
-					} else {
-						g.HubSpeedStats.LiveTPS = msg.event.SpeedStats.LiveTPS
-						if g.HubSpeedStats.AvgTPS == 0 {
-							g.HubSpeedStats.LastTPS = msg.event.SpeedStats.LastTPS
-							g.HubSpeedStats.AvgTPS = msg.event.SpeedStats.AvgTPS
-							g.HubSpeedStats.Generations = msg.event.SpeedStats.Generations
-							g.HubSpeedStats.StreamingSeconds = msg.event.SpeedStats.StreamingSeconds
-						}
-					}
-				}
-			} else if msg.event.End {
-				if tab.HubSpeedStats != nil {
-					tab.HubSpeedStats.LiveTPS = 0
-				}
-				if isFgPrimary && g.HubSpeedStats != nil {
-					g.HubSpeedStats.LiveTPS = 0
-				}
-			}
-			if msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
-				tab.LastActivity = g.now()
-			}
-			switch msg.event.Phase {
-			case agent.TurnPhaseProviderReachable:
-				tab.ProviderReachableAt = g.now()
-			case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
-			default:
-				tab.ProviderReachableAt = time.Time{}
-			}
-			switch msg.event.Phase {
-			case agent.TurnPhaseCompleted, agent.TurnPhaseFailed, agent.TurnPhaseCanceled:
-				tab.Receiving = false
-				tab.ProviderReachableAt = time.Time{}
-				tab.ToolCallBytes = 0
-			default:
-				tab.Receiving = true
-			}
-			if err := tab.Conversation.AppendEvent(msg.event); err != nil {
-				tab.Conversation.AppendErrorForTurn(msg.event.TurnID, err)
-			}
-			if g.ActiveTabID == tab.ID {
-				effect.RefreshConversation = true
-				if streamingToken {
-					effect.TokenPeek = msg.event.Content
-				}
-			} else if streamingToken && g.isForegroundDescendantOf(tab, g.ActiveTabID) {
-				effect.TokenPeek = msg.event.Content
-				if g.ActiveTabID == "" {
-					g.LatestToken = msg.event.Content
-				} else if activeTab := g.findSubagentTab(g.ActiveTabID); activeTab != nil {
-					activeTab.LatestToken = msg.event.Content
-				}
-			}
-			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
-			return effect
-		}
-		if msg.event.SubagentID == "" && (msg.event.Kind == "" || msg.event.Kind == agent.EventKindTurn) {
-			if msg.event.Seq > 0 {
-				runtime := g.ensureRuntime()
-				if msg.event.Seq > runtime.lastTurnEventSeq {
-					runtime.lastTurnEventSeq = msg.event.Seq
-				}
-			}
-			if !msg.event.End && !g.Receiving {
-				g.Receiving = true
-				g.ActiveTurnID = msg.event.TurnID
-				g.CancelRequested = false
+		if needActivityTick {
+			if tickCmd := g.ensureActivityTick(); tickCmd != nil {
+				cmds = append(cmds, tickCmd)
 			}
 		}
-		if msg.event.Kind == agent.EventKindCommand {
-			g.handleCommandEvent(msg.event.Command)
-			effect.RefreshConversation = true
-			effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindSelection && msg.event.Selection != nil {
-			selection := *msg.event.Selection
-			if selection.Name == agent.CommandModel {
-				// The selection popup is the outcome of /models; the pending
-				// fetch line closes without a result.
-				g.closeModelFetchNotice()
-			}
-			effect.Selection = &selection
-			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindModelState && msg.event.ModelState != nil {
-			g.ProviderName = msg.event.ModelState.ProviderName
-			g.ModelID = msg.event.ModelState.ModelID
-			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindAgentState && msg.event.AgentState != nil {
-			g.AgentName = msg.event.AgentState.Name
-			g.AgentDescription = msg.event.AgentState.Description
-			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindSandboxStatus && msg.event.SandboxStatus != nil {
-			g.ensureConversation()
-			if err := g.Conversation.AppendEvent(msg.event); err != nil {
-				g.Conversation.AppendError(err)
-			}
-			runtime := g.ensureRuntime()
-			if msg.event.Seq > runtime.lastSandboxEventSeq {
-				runtime.lastSandboxEventSeq = msg.event.Seq
-			}
-			if msg.event.SandboxStatus.State == agent.SandboxStateRunning {
-				runtime.sandboxInitiating = true
-				runtime.sandboxInitID = msg.event.SandboxStatus.ID
-			} else if runtime.sandboxInitID == "" || runtime.sandboxInitID == msg.event.SandboxStatus.ID {
-				runtime.sandboxInitiating = false
-				runtime.sandboxInitID = ""
-			}
-			effect.RefreshConversation = true
-			if msg.event.SandboxStatus.State == agent.SandboxStateRunning {
-				effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
-			} else {
-				effect.Command = g.waitForNextEvent(msg.events)
-			}
-			return effect
-		}
-		if msg.event.Kind == agent.EventKindExecutorState && msg.event.ExecutorState != nil {
-			g.ExecutorID = msg.event.ExecutorState.ID
-			g.ExecutorLabel = msg.event.ExecutorState.Label
-			g.normalizeExecutorState()
-			if msg.event.Content != "" {
-				g.ensureConversation()
-				if err := g.Conversation.AppendEvent(msg.event); err != nil {
-					g.Conversation.AppendError(err)
-				}
-				effect.RefreshConversation = true
-			}
-			if g.ActiveTabID != "" && g.ActiveSubagentTab() == nil {
-				g.ActiveTabID = ""
-				effect.RefreshConversation = true
-			}
-			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
-		}
-		if msg.event.Kind != "" && msg.event.Kind != agent.EventKindTurn {
-			effect.Command = g.waitForNextEvent(msg.events)
-			return effect
-		}
-		g.ensureConversation()
-		activeEvent := g.ActiveTurnID == "" || msg.event.TurnID == "" || msg.event.TurnID == g.ActiveTurnID
-		if activeEvent {
-			applyTurnPhaseProgress(&g.TurnState, msg.event)
-			eventTime := msg.event.OccurredAt
-			if eventTime.IsZero() {
-				eventTime = time.Now()
-			}
-			if (msg.event.Phase == agent.TurnPhaseStreamingText || msg.event.Phase == agent.TurnPhaseStreamingReasoning || msg.event.Phase == agent.TurnPhaseStreamingToolCall) && msg.event.Content != "" {
-				g.LatestToken = msg.event.Content
-				effect.TokenPeek = msg.event.Content
-				g.RateTracker.RecordChunk(msg.event.GenerationID, msg.event.Content, eventTime)
-			} else if isTokenRateFinishEvent(msg.event) {
-				g.RateTracker.FinishGeneration(eventTime)
-			}
-			if msg.event.SpeedStats != nil {
-				g.HubSpeedStats = msg.event.SpeedStats.Clone()
-			} else if msg.event.End && g.HubSpeedStats != nil {
-				g.HubSpeedStats.LiveTPS = 0
-			}
-			if msg.event.Phase != agent.TurnPhaseNoRecentActivity && msg.event.Phase != agent.TurnPhaseCheckingProvider && msg.event.Phase != agent.TurnPhaseProviderReachable && msg.event.Phase != agent.TurnPhaseProviderUnavailable {
-				g.LastActivity = g.now()
-			}
-			switch msg.event.Phase {
-			case agent.TurnPhaseProviderReachable:
-				g.ProviderReachableAt = g.now()
-			case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
-			default:
-				g.ProviderReachableAt = time.Time{}
-			}
-			if msg.event.End {
-				g.Receiving = false
-				g.CancelRequested = false
-				g.ProviderReachableAt = time.Time{}
-				g.ToolCallBytes = 0
-				g.clearSessionErrorIfRecoverable()
+		if needSpinnerTick {
+			if spinCmd := g.ensureSpinnerTick(); spinCmd != nil {
+				cmds = append(cmds, spinCmd)
 			}
 		}
-		if err := g.Conversation.AppendEvent(msg.event); err != nil {
-			g.Conversation.AppendErrorForTurn(msg.event.TurnID, err)
+		effect.Command = batchNonNilCmds(cmds...)
+	case agentEventBatchMsg:
+		effect.Handled = true
+		var cmds []tea.Cmd
+		needActivityTick := false
+		needSpinnerTick := false
+		for _, ev := range msg.batch {
+			evEffect, actTick, spinTick := g.handleAgentEvent(ev)
+			mergeSessionUpdate(&effect, evEffect, &cmds)
+			needActivityTick = needActivityTick || actTick
+			needSpinnerTick = needSpinnerTick || spinTick
 		}
-		if msg.event.End && g.ActiveTurnID != "" && (g.ActiveTurnID == msg.event.TurnID || msg.event.TurnID == "") {
-			g.ActiveTurnID = ""
+		if msg.closed {
+			errEffect := g.handleAgentStreamError(errors.New("agent event stream closed"))
+			mergeSessionUpdate(&effect, errEffect, &cmds)
+		} else if waitCmd := g.waitForNextEvent(msg.events); waitCmd != nil {
+			cmds = append(cmds, waitCmd)
 		}
-		effect.RefreshConversation = true
-		effect.Command = tea.Batch(g.waitForNextEvent(msg.events), g.ensureActivityTick())
-		if msg.event.End && activeEvent && !g.Receiving {
-			g.appendSubmission(&effect, g.submitPendingInitialMessage())
+		if needActivityTick {
+			if tickCmd := g.ensureActivityTick(); tickCmd != nil {
+				cmds = append(cmds, tickCmd)
+			}
 		}
+		if needSpinnerTick {
+			if spinCmd := g.ensureSpinnerTick(); spinCmd != nil {
+				cmds = append(cmds, spinCmd)
+			}
+		}
+		effect.Command = batchNonNilCmds(cmds...)
 	case tea.KeyMsg:
 		if msg.Type == tea.KeyCtrlE {
 			g.MouseMode = !g.MouseMode
@@ -683,6 +392,387 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		}
 	}
 	return effect
+}
+
+func batchNonNilCmds(cmds ...tea.Cmd) tea.Cmd {
+	var nonNil []tea.Cmd
+	for _, cmd := range cmds {
+		if cmd != nil {
+			nonNil = append(nonNil, cmd)
+		}
+	}
+	switch len(nonNil) {
+	case 0:
+		return nil
+	case 1:
+		return nonNil[0]
+	default:
+		return tea.Batch(nonNil...)
+	}
+}
+
+func mergeSessionUpdate(dst *SessionUpdate, src SessionUpdate, cmds *[]tea.Cmd) {
+	dst.RefreshConversation = dst.RefreshConversation || src.RefreshConversation
+	dst.ClearPromptDraft = dst.ClearPromptDraft || src.ClearPromptDraft
+	dst.TUISettingsChanged = dst.TUISettingsChanged || src.TUISettingsChanged
+	if src.TokenPeek != "" {
+		dst.TokenPeek = src.TokenPeek
+	}
+	if src.BashUpdated != "" {
+		dst.BashUpdated = src.BashUpdated
+	}
+	if src.Selection != nil {
+		dst.Selection = src.Selection
+	}
+	if src.Command != nil {
+		*cmds = append(*cmds, src.Command)
+	}
+}
+
+func (g *GlobalState) handleAgentStreamError(err error) SessionUpdate {
+	var effect SessionUpdate
+	failedTurnID := g.ActiveTurnID
+	g.Receiving = false
+	g.ActiveTurnID = ""
+	g.CancelRequested = false
+	g.TurnPhase = agent.TurnPhaseFailed
+	g.SessionError = "Agent event channel failed"
+	g.ensureConversation()
+	g.Conversation.AppendErrorForTurn(failedTurnID, err)
+	effect.RefreshConversation = true
+	g.appendSubmission(&effect, g.submitPendingInitialMessage())
+	return effect
+}
+
+// handleAgentEvent applies a single agent.Event to GlobalState without
+// scheduling waitForNextEvent or tick commands; the caller schedules those
+// once per single event or per coalesced agentEventBatchMsg.
+func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, needActivityTick bool, needSpinnerTick bool) {
+	if ev == nil {
+		return effect, false, false
+	}
+	if ev.Kind == agent.EventKindPause && ev.PauseStatus != nil {
+		eventTime := ev.OccurredAt
+		if eventTime.IsZero() {
+			eventTime = time.Now()
+		}
+		if ev.SubagentID == "" {
+			g.PauseState = ev.PauseStatus.State
+			g.PauseBlockers = append([]string(nil), ev.PauseStatus.Blockers...)
+			if ev.SpeedStats != nil {
+				g.HubSpeedStats = ev.SpeedStats.Clone()
+			}
+			if g.PauseState == agent.PauseStatePaused {
+				g.freezeTokenRates(eventTime)
+			}
+		} else {
+			tab, _ := g.ensureSubagentTab(ev.SubagentID)
+			tab.PauseState = ev.PauseStatus.State
+			tab.PauseBlockers = append([]string(nil), ev.PauseStatus.Blockers...)
+			if ev.SpeedStats != nil {
+				tab.HubSpeedStats = ev.SpeedStats.Clone()
+			}
+			if tab.PauseState == agent.PauseStatePaused {
+				tab.RateTracker.FinishGeneration(eventTime)
+				if tab.HubSpeedStats != nil {
+					tab.HubSpeedStats.LiveTPS = 0
+				}
+			}
+			effect.RefreshConversation = true
+		}
+		return effect, false, true
+	}
+	if ev.Kind == agent.EventKindBash && ev.Bash != nil && ev.SubagentID == "" {
+		var prevState string
+		var prevBackground bool
+		if existing := g.BashJobs[ev.Bash.JobID]; existing != nil {
+			prevState = existing.State
+			prevBackground = existing.Background
+		}
+		g.applyBashEvent(ev.Bash)
+		g.ensureConversation()
+		_ = g.Conversation.AppendEvent(ev)
+		if job := g.BashJobs[ev.Bash.JobID]; job != nil && (job.Background || prevBackground) && prevState == "running" && job.State != "" && job.State != "running" {
+			g.emitBackgroundBashCompletionNotice(job)
+		}
+		effect.BashUpdated = ev.Bash.JobID
+		effect.RefreshConversation = true
+		return effect, true, false
+	}
+	if ev.Kind == agent.EventKindSubagent && ev.Subagent != nil {
+		if subagent := ev.Subagent; subagent.SubagentID != "" {
+			tab, _ := g.ensureSubagentTab(subagent.SubagentID)
+			prevStatus := tab.Status
+			prevBackground := tab.Background
+			tab.ParentID = subagent.ParentID
+			tab.ExecutorID = subagent.ExecutorID
+			if tab.ExecutorID == "" {
+				tab.ExecutorID = g.effectiveExecutorID()
+			}
+			tab.Name = subagent.Name
+			if tab.Name == "" {
+				tab.Name = "subagent"
+			}
+			tab.ProviderName = subagent.ProviderName
+			tab.ModelID = subagent.ModelID
+			tab.Status = subagent.Status
+			tab.Background = subagent.Background
+			if !prevBackground && tab.Background && strings.HasPrefix(g.RateTracker.ActiveGenID(), "sub:"+tab.ID+":") {
+				g.RateTracker.FinishGeneration(ev.OccurredAt)
+			}
+			if subagent.Setup != nil {
+				setupCopy := *subagent.Setup
+				if setupCopy.SessionID == "" {
+					setupCopy.SessionID = subagent.SubagentID
+				}
+				tab.Setup = &setupCopy
+				if tab.Conversation != nil {
+					tab.Conversation.EnsureSubagentSetup(&setupCopy)
+				}
+				effect.RefreshConversation = true
+			}
+			tab.Receiving = subagent.Status == agent.SubagentStatusRunning || subagent.Status == agent.SubagentStatusWaitingForSubagent
+			switch subagent.Status {
+			case agent.SubagentStatusWaitingForSubagent:
+				tab.TurnPhase = agent.TurnPhaseWaitingForSubagent
+			case agent.SubagentStatusSucceeded:
+				tab.TurnPhase = agent.TurnPhaseCompleted
+			case agent.SubagentStatusCanceled:
+				tab.TurnPhase = agent.TurnPhaseCanceled
+			case agent.SubagentStatusFailed:
+				tab.TurnPhase = agent.TurnPhaseFailed
+			}
+			if subagent.Result != nil && subagent.Result.Error != "" {
+				tab.Error = subagent.Result.Error
+			}
+			if (tab.Background || prevBackground) && isSubagentActive(prevStatus) && isSubagentFinished(tab.Status) {
+				if g.emitBackgroundSubagentCompletionNotice(tab) {
+					effect.RefreshConversation = true
+				}
+			} else if prevStatus != tab.Status {
+				effect.RefreshConversation = true
+			}
+		}
+		return effect, true, false
+	}
+	if ev.SubagentID != "" {
+		tab, _ := g.ensureSubagentTab(ev.SubagentID)
+		if tab.ParentID == "" && ev.ParentActorID != uuid.Nil {
+			tab.ParentID = ev.ParentActorID.String()
+		}
+		applyTurnPhaseProgress(&tab.TurnState, ev)
+		streamingToken := (ev.Phase == agent.TurnPhaseStreamingText || ev.Phase == agent.TurnPhaseStreamingReasoning || ev.Phase == agent.TurnPhaseStreamingToolCall) && ev.Content != ""
+		eventTime := ev.OccurredAt
+		if eventTime.IsZero() {
+			eventTime = time.Now()
+		}
+		isFgPrimary := g.isForegroundDescendantOf(tab, "")
+		if streamingToken {
+			tab.LatestToken = ev.Content
+			tab.RateTracker.RecordChunk(ev.GenerationID, ev.Content, eventTime)
+			if isFgPrimary {
+				g.RateTracker.RecordChunk("sub:"+tab.ID+":"+ev.GenerationID, ev.Content, eventTime)
+			}
+		} else if isTokenRateFinishEvent(ev) {
+			tab.RateTracker.FinishGeneration(eventTime)
+			if isFgPrimary {
+				g.RateTracker.FinishGeneration(eventTime)
+			}
+		}
+		if ev.SpeedStats != nil {
+			tab.HubSpeedStats = ev.SpeedStats.Clone()
+			if isFgPrimary {
+				if g.HubSpeedStats == nil {
+					g.HubSpeedStats = ev.SpeedStats.Clone()
+				} else {
+					g.HubSpeedStats.LiveTPS = ev.SpeedStats.LiveTPS
+					if g.HubSpeedStats.AvgTPS == 0 {
+						g.HubSpeedStats.LastTPS = ev.SpeedStats.LastTPS
+						g.HubSpeedStats.AvgTPS = ev.SpeedStats.AvgTPS
+						g.HubSpeedStats.Generations = ev.SpeedStats.Generations
+						g.HubSpeedStats.StreamingSeconds = ev.SpeedStats.StreamingSeconds
+					}
+				}
+			}
+		} else if ev.End {
+			if tab.HubSpeedStats != nil {
+				tab.HubSpeedStats.LiveTPS = 0
+			}
+			if isFgPrimary && g.HubSpeedStats != nil {
+				g.HubSpeedStats.LiveTPS = 0
+			}
+		}
+		if ev.Phase != agent.TurnPhaseNoRecentActivity && ev.Phase != agent.TurnPhaseCheckingProvider && ev.Phase != agent.TurnPhaseProviderReachable && ev.Phase != agent.TurnPhaseProviderUnavailable {
+			tab.LastActivity = g.now()
+		}
+		switch ev.Phase {
+		case agent.TurnPhaseProviderReachable:
+			tab.ProviderReachableAt = g.now()
+		case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
+		default:
+			tab.ProviderReachableAt = time.Time{}
+		}
+		switch ev.Phase {
+		case agent.TurnPhaseCompleted, agent.TurnPhaseFailed, agent.TurnPhaseCanceled:
+			tab.Receiving = false
+			tab.ProviderReachableAt = time.Time{}
+			tab.ToolCallBytes = 0
+		default:
+			tab.Receiving = true
+		}
+		if err := tab.Conversation.AppendEvent(ev); err != nil {
+			tab.Conversation.AppendErrorForTurn(ev.TurnID, err)
+		}
+		if g.ActiveTabID == tab.ID {
+			effect.RefreshConversation = true
+			if streamingToken {
+				effect.TokenPeek = ev.Content
+			}
+		} else if streamingToken && g.isForegroundDescendantOf(tab, g.ActiveTabID) {
+			effect.TokenPeek = ev.Content
+			if g.ActiveTabID == "" {
+				g.LatestToken = ev.Content
+			} else if activeTab := g.findSubagentTab(g.ActiveTabID); activeTab != nil {
+				activeTab.LatestToken = ev.Content
+			}
+		}
+		return effect, true, false
+	}
+	if ev.SubagentID == "" && (ev.Kind == "" || ev.Kind == agent.EventKindTurn) {
+		if ev.Seq > 0 {
+			runtime := g.ensureRuntime()
+			if ev.Seq > runtime.lastTurnEventSeq {
+				runtime.lastTurnEventSeq = ev.Seq
+			}
+		}
+		if !ev.End && !g.Receiving {
+			g.Receiving = true
+			g.ActiveTurnID = ev.TurnID
+			g.CancelRequested = false
+		}
+	}
+	if ev.Kind == agent.EventKindCommand {
+		g.handleCommandEvent(ev.Command)
+		effect.RefreshConversation = true
+		return effect, true, false
+	}
+	if ev.Kind == agent.EventKindSelection && ev.Selection != nil {
+		selection := *ev.Selection
+		if selection.Name == agent.CommandModel {
+			// The selection popup is the outcome of /models; the pending
+			// fetch line closes without a result.
+			g.closeModelFetchNotice()
+		}
+		effect.Selection = &selection
+		return effect, false, false
+	}
+	if ev.Kind == agent.EventKindModelState && ev.ModelState != nil {
+		g.ProviderName = ev.ModelState.ProviderName
+		g.ModelID = ev.ModelState.ModelID
+		return effect, false, false
+	}
+	if ev.Kind == agent.EventKindAgentState && ev.AgentState != nil {
+		g.AgentName = ev.AgentState.Name
+		g.AgentDescription = ev.AgentState.Description
+		return effect, false, false
+	}
+	if ev.Kind == agent.EventKindSandboxStatus && ev.SandboxStatus != nil {
+		g.ensureConversation()
+		if err := g.Conversation.AppendEvent(ev); err != nil {
+			g.Conversation.AppendError(err)
+		}
+		runtime := g.ensureRuntime()
+		if ev.Seq > runtime.lastSandboxEventSeq {
+			runtime.lastSandboxEventSeq = ev.Seq
+		}
+		if ev.SandboxStatus.State == agent.SandboxStateRunning {
+			runtime.sandboxInitiating = true
+			runtime.sandboxInitID = ev.SandboxStatus.ID
+		} else if runtime.sandboxInitID == "" || runtime.sandboxInitID == ev.SandboxStatus.ID {
+			runtime.sandboxInitiating = false
+			runtime.sandboxInitID = ""
+		}
+		effect.RefreshConversation = true
+		return effect, ev.SandboxStatus.State == agent.SandboxStateRunning, false
+	}
+	if ev.Kind == agent.EventKindExecutorState && ev.ExecutorState != nil {
+		g.ExecutorID = ev.ExecutorState.ID
+		g.ExecutorLabel = ev.ExecutorState.Label
+		g.normalizeExecutorState()
+		if ev.Content != "" {
+			g.ensureConversation()
+			if err := g.Conversation.AppendEvent(ev); err != nil {
+				g.Conversation.AppendError(err)
+			}
+			effect.RefreshConversation = true
+		}
+		if g.ActiveTabID != "" && g.ActiveSubagentTab() == nil {
+			g.ActiveTabID = ""
+			effect.RefreshConversation = true
+		}
+		return effect, false, false
+	}
+	if ev.Kind != "" && ev.Kind != agent.EventKindTurn {
+		return effect, false, false
+	}
+	g.ensureConversation()
+	activeEvent := g.ActiveTurnID == "" || ev.TurnID == "" || ev.TurnID == g.ActiveTurnID
+	if activeEvent {
+		applyTurnPhaseProgress(&g.TurnState, ev)
+		eventTime := ev.OccurredAt
+		if eventTime.IsZero() {
+			eventTime = time.Now()
+		}
+		if (ev.Phase == agent.TurnPhaseStreamingText || ev.Phase == agent.TurnPhaseStreamingReasoning || ev.Phase == agent.TurnPhaseStreamingToolCall) && ev.Content != "" {
+			g.LatestToken = ev.Content
+			effect.TokenPeek = ev.Content
+			g.RateTracker.RecordChunk(ev.GenerationID, ev.Content, eventTime)
+		} else if isTokenRateFinishEvent(ev) {
+			g.RateTracker.FinishGeneration(eventTime)
+		}
+		if ev.SpeedStats != nil {
+			g.HubSpeedStats = ev.SpeedStats.Clone()
+		} else if ev.End && g.HubSpeedStats != nil {
+			g.HubSpeedStats.LiveTPS = 0
+		}
+		if ev.Phase != agent.TurnPhaseNoRecentActivity && ev.Phase != agent.TurnPhaseCheckingProvider && ev.Phase != agent.TurnPhaseProviderReachable && ev.Phase != agent.TurnPhaseProviderUnavailable {
+			g.LastActivity = g.now()
+		}
+		switch ev.Phase {
+		case agent.TurnPhaseProviderReachable:
+			g.ProviderReachableAt = g.now()
+		case agent.TurnPhaseNoRecentActivity, agent.TurnPhaseCheckingProvider, agent.TurnPhaseProviderUnavailable:
+		default:
+			g.ProviderReachableAt = time.Time{}
+		}
+		if ev.End {
+			g.Receiving = false
+			g.CancelRequested = false
+			g.ProviderReachableAt = time.Time{}
+			g.ToolCallBytes = 0
+			g.clearSessionErrorIfRecoverable()
+		}
+	}
+	appendErr := g.Conversation.AppendEvent(ev)
+	if appendErr != nil {
+		g.Conversation.AppendErrorForTurn(ev.TurnID, appendErr)
+	}
+	if ev.End && g.ActiveTurnID != "" && (g.ActiveTurnID == ev.TurnID || ev.TurnID == "") {
+		g.ActiveTurnID = ""
+	}
+	// Pure tool-call argument byte deltas only update ToolCallBytes / LatestToken /
+	// SpeedStats; they do not modify the transcript, so skip RefreshConversation.
+	isPureToolCallDelta := ev.Phase == agent.TurnPhaseStreamingToolCall &&
+		ev.Type == agent.EventTypeToolCallRequest &&
+		ev.ToolCall == nil &&
+		!ev.End
+	if appendErr != nil || !isPureToolCallDelta {
+		effect.RefreshConversation = true
+	}
+	if ev.End && activeEvent && !g.Receiving {
+		g.appendSubmission(&effect, g.submitPendingInitialMessage())
+	}
+	return effect, true, false
 }
 
 func (g *GlobalState) requestCancellation() tea.Cmd {

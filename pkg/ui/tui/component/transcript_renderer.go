@@ -68,6 +68,16 @@ type transcriptRenderCache struct {
 	groups map[string]transcriptGroupRenderCacheEntry
 }
 
+// TranscriptRenderCache is an opaque render cache that callers (such as
+// BasicStateModel's active-tail renderer) can persist across frames so
+// unchanged transcript items and tool groups skip Markdown/ANSI re-rendering.
+type TranscriptRenderCache = transcriptRenderCache
+
+// NewTranscriptRenderCache allocates an empty persistent TranscriptRenderCache.
+func NewTranscriptRenderCache() *TranscriptRenderCache {
+	return &TranscriptRenderCache{}
+}
+
 type transcriptGroupRenderCacheEntry struct {
 	key           string
 	lines         []string
@@ -327,6 +337,199 @@ func isTranscriptItemFinalizedForMainBuffer(item transcript.Item, bashStates map
 	}
 }
 
+// FlushFinalizedMainBufferBlocks renders only the newly finalized prefix blocks
+// in snapshot that are not yet present in alreadyFlushed. Blocks whose key is
+// already in alreadyFlushed are skipped without rendering, while a finished
+// turn's "turn-end:<tid>" timestamp row is still emitted once when the turn
+// reaches terminal state even if its last content block was already flushed.
+func FlushFinalizedMainBufferBlocks(
+	snapshot transcript.Snapshot,
+	width int,
+	receiving bool,
+	reasoningCollapsed bool,
+	bashStates map[string]BashWidgetStatus,
+	subagentInfos map[string]SubagentWidgetInfo,
+	alreadyFlushed map[string]bool,
+	now time.Time,
+) []FrozenScrollbackBlock {
+	if width <= 0 || len(snapshot.Items) == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	blocks := groupTranscriptItems(snapshot.Items)
+	finalizedCount := countFinalizedMainBufferBlocks(blocks, receiving, bashStates, subagentInfos)
+	if finalizedCount == 0 {
+		return nil
+	}
+
+	var collapsedMap map[string]bool
+	ensureCollapsedMap := func() map[string]bool {
+		if !reasoningCollapsed || collapsedMap != nil {
+			return collapsedMap
+		}
+		collapsedMap = make(map[string]bool)
+		for _, item := range snapshot.Items {
+			if item.Kind == transcript.KindReasoning {
+				collapsedMap[string(item.ID)] = true
+			}
+		}
+		return collapsedMap
+	}
+
+	turnByID := make(map[transcript.TurnID]transcript.Turn, len(snapshot.Turns))
+	for _, turn := range snapshot.Turns {
+		turnByID[turn.ID] = turn
+	}
+	lastVisibleBlockForTurn := make(map[transcript.TurnID]int, len(snapshot.Turns))
+	for i, block := range blocks {
+		if !isTranscriptBlockVisible(block) {
+			continue
+		}
+		if tid := blockTurnID(block); tid != "" {
+			lastVisibleBlockForTurn[tid] = i
+		}
+	}
+
+	// Render each newly finalized block independently in frozen mode (wrap-safe,
+	// ◌ for started-not-ended background widgets). Already-flushed blocks skip
+	// rendering completely.
+	finalized := make([]FrozenScrollbackBlock, 0, finalizedCount)
+	for i := 0; i < finalizedCount; i++ {
+		block := blocks[i]
+		var blockKey string
+		if block.Group != nil {
+			blockKey = block.Group.ID
+		} else if block.Item != nil {
+			blockKey = string(block.Item.ID)
+		}
+		wasFlushed := blockKey != "" && alreadyFlushed[blockKey]
+		emitted := wasFlushed
+		if !wasFlushed {
+			if block.Group != nil {
+				groupSnap := subsetSnapshotForItems(snapshot, block.Group.Items)
+				rendered, err := renderTranscriptWithOptions(groupSnap, width, "", nil, ensureCollapsedMap(), nil, transcriptRenderOptions{
+					groupTools:    true,
+					bashStates:    bashStates,
+					subagentInfos: subagentInfos,
+					now:           now,
+					frozen:        true,
+				})
+				if err == nil && strings.TrimSpace(ansi.Strip(rendered.Content)) != "" {
+					trimmed := strings.TrimPrefix(rendered.Content, "\n")
+					finalized = append(finalized, FrozenScrollbackBlock{
+						Key:      block.Group.ID,
+						Content:  trimmed,
+						Expanded: strings.Contains(trimmed, "\n") || toolGroupIsExpandedWithBash(*block.Group, nil, bashStates),
+					})
+					emitted = true
+				}
+			} else if block.Item != nil {
+				itemSnap := subsetSnapshotForItems(snapshot, []transcript.Item{*block.Item})
+				rendered, err := renderTranscriptWithOptions(itemSnap, width, "", nil, ensureCollapsedMap(), nil, transcriptRenderOptions{
+					groupTools:    false,
+					bashStates:    bashStates,
+					subagentInfos: subagentInfos,
+					now:           now,
+					frozen:        true,
+				})
+				if err == nil && strings.TrimSpace(ansi.Strip(rendered.Content)) != "" {
+					trimmed := strings.TrimPrefix(rendered.Content, "\n")
+					finalized = append(finalized, FrozenScrollbackBlock{
+						Key:      string(block.Item.ID),
+						Content:  trimmed,
+						Expanded: isFinalizedItemExpanded(*block.Item, trimmed, reasoningCollapsed),
+					})
+					emitted = true
+				}
+			}
+		}
+		if emitted {
+			if tid := blockTurnID(block); tid != "" {
+				turnEndKey := "turn-end:" + string(tid)
+				if !alreadyFlushed[turnEndKey] {
+					if lastIdx, ok := lastVisibleBlockForTurn[tid]; ok && i == lastIdx {
+						if turn, ok := turnByID[tid]; ok && isTerminalTurnState(turn.State) && turn.FinishedAt != nil {
+							finalized = append(finalized, FrozenScrollbackBlock{
+								Key:      turnEndKey,
+								Content:  renderTurnEndTimestampRow(*turn.FinishedAt, width, now),
+								Expanded: false,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+	return finalized
+}
+
+// RenderActiveMainBufferTail renders only the live, unfinalized suffix
+// (blocks[finalizedCount:]) of snapshot for BasicStateModel's height-capped
+// View(). Already-finalized historical blocks are never iterated or rendered.
+// When cache is non-nil, unchanged items within the active tail reuse cached
+// renders.
+func RenderActiveMainBufferTail(
+	snapshot transcript.Snapshot,
+	width int,
+	receiving bool,
+	reasoningCollapsed bool,
+	bashStates map[string]BashWidgetStatus,
+	subagentInfos map[string]SubagentWidgetInfo,
+	runner string,
+	now time.Time,
+	cache *TranscriptRenderCache,
+) string {
+	if width <= 0 || len(snapshot.Items) == 0 {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	blocks := groupTranscriptItems(snapshot.Items)
+	finalizedCount := countFinalizedMainBufferBlocks(blocks, receiving, bashStates, subagentInfos)
+	if finalizedCount >= len(blocks) {
+		return ""
+	}
+	var tailItems []transcript.Item
+	for i := finalizedCount; i < len(blocks); i++ {
+		if blocks[i].Group != nil {
+			tailItems = append(tailItems, blocks[i].Group.Items...)
+		} else if blocks[i].Item != nil {
+			tailItems = append(tailItems, *blocks[i].Item)
+		}
+	}
+	if len(tailItems) == 0 {
+		return ""
+	}
+	var collapsedMap map[string]bool
+	if reasoningCollapsed {
+		for _, item := range tailItems {
+			if item.Kind == transcript.KindReasoning {
+				if collapsedMap == nil {
+					collapsedMap = make(map[string]bool)
+				}
+				collapsedMap[string(item.ID)] = true
+			}
+		}
+	}
+	tailSnap := subsetSnapshotForItems(snapshot, tailItems)
+	rendered, err := renderTranscriptWithOptions(tailSnap, width, "", nil, collapsedMap, cache, transcriptRenderOptions{
+		runner:               runner,
+		showStreamingSpinner: true,
+		groupTools:           true,
+		bashStates:           bashStates,
+		subagentInfos:        subagentInfos,
+		now:                  now,
+		frozen:               false,
+	})
+	if err != nil {
+		return ""
+	}
+	return rendered.Content
+}
+
 // PartitionTranscriptForMainBuffer splits snapshot into:
 //   - finalized: immutable prefix blocks ready to flush once via tea.Println
 //   - activeTail: rendered live suffix (streaming items, running foreground
@@ -347,119 +550,27 @@ func PartitionTranscriptForMainBuffer(
 	if now.IsZero() {
 		now = time.Now()
 	}
-	blocks := groupTranscriptItems(snapshot.Items)
-	finalizedCount := countFinalizedMainBufferBlocks(blocks, receiving, bashStates, subagentInfos)
-
-	var collapsedMap map[string]bool
-	if reasoningCollapsed {
-		collapsedMap = make(map[string]bool)
-		for _, item := range snapshot.Items {
-			if item.Kind == transcript.KindReasoning {
-				collapsedMap[string(item.ID)] = true
-			}
-		}
-	}
-
-	turnByID := make(map[transcript.TurnID]transcript.Turn, len(snapshot.Turns))
-	for _, turn := range snapshot.Turns {
-		turnByID[turn.ID] = turn
-	}
-	lastVisibleBlockForTurn := make(map[transcript.TurnID]int, len(snapshot.Turns))
-	for i, block := range blocks {
-		if !isTranscriptBlockVisible(block) {
-			continue
-		}
-		if tid := blockTurnID(block); tid != "" {
-			lastVisibleBlockForTurn[tid] = i
-		}
-	}
-
-	// Render each finalized block independently in frozen mode (wrap-safe, ◌ for
-	// started-not-ended background widgets). User prompts render identically to
-	// Focus Mode, including their full-width grey surfaces.
-	finalized = make([]FrozenScrollbackBlock, 0, finalizedCount)
-	for i := 0; i < finalizedCount; i++ {
-		block := blocks[i]
-		emitted := false
-		if block.Group != nil {
-			groupSnap := subsetSnapshotForItems(snapshot, block.Group.Items)
-			rendered, err := renderTranscriptWithOptions(groupSnap, width, "", nil, collapsedMap, nil, transcriptRenderOptions{
-				groupTools:    true,
-				bashStates:    bashStates,
-				subagentInfos: subagentInfos,
-				now:           now,
-				frozen:        true,
-			})
-			if err == nil && strings.TrimSpace(ansi.Strip(rendered.Content)) != "" {
-				trimmed := strings.TrimPrefix(rendered.Content, "\n")
-				finalized = append(finalized, FrozenScrollbackBlock{
-					Key:      block.Group.ID,
-					Content:  trimmed,
-					Expanded: strings.Contains(trimmed, "\n") || toolGroupIsExpandedWithBash(*block.Group, nil, bashStates),
-				})
-				emitted = true
-			}
-		} else if block.Item != nil {
-			itemSnap := subsetSnapshotForItems(snapshot, []transcript.Item{*block.Item})
-			rendered, err := renderTranscriptWithOptions(itemSnap, width, "", nil, collapsedMap, nil, transcriptRenderOptions{
-				groupTools:    false,
-				bashStates:    bashStates,
-				subagentInfos: subagentInfos,
-				now:           now,
-				frozen:        true,
-			})
-			if err == nil && strings.TrimSpace(ansi.Strip(rendered.Content)) != "" {
-				trimmed := strings.TrimPrefix(rendered.Content, "\n")
-				finalized = append(finalized, FrozenScrollbackBlock{
-					Key:      string(block.Item.ID),
-					Content:  trimmed,
-					Expanded: isFinalizedItemExpanded(*block.Item, trimmed, reasoningCollapsed),
-				})
-				emitted = true
-			}
-		}
-		if emitted {
-			if tid := blockTurnID(block); tid != "" {
-				if lastIdx, ok := lastVisibleBlockForTurn[tid]; ok && i == lastIdx {
-					if turn, ok := turnByID[tid]; ok && isTerminalTurnState(turn.State) && turn.FinishedAt != nil {
-						finalized = append(finalized, FrozenScrollbackBlock{
-							Key:      "turn-end:" + string(tid),
-							Content:  renderTurnEndTimestampRow(*turn.FinishedAt, width, now),
-							Expanded: false,
-						})
-					}
-				}
-			}
-		}
-	}
-
-	// Render the active tail (if any) in live mode (animated spinner, etc.).
-	if finalizedCount < len(blocks) {
-		var tailItems []transcript.Item
-		for i := finalizedCount; i < len(blocks); i++ {
-			if blocks[i].Group != nil {
-				tailItems = append(tailItems, blocks[i].Group.Items...)
-			} else if blocks[i].Item != nil {
-				tailItems = append(tailItems, *blocks[i].Item)
-			}
-		}
-		if len(tailItems) > 0 {
-			tailSnap := subsetSnapshotForItems(snapshot, tailItems)
-			rendered, err := renderTranscriptWithOptions(tailSnap, width, "", nil, collapsedMap, nil, transcriptRenderOptions{
-				runner:               runner,
-				showStreamingSpinner: true,
-				groupTools:           true,
-				bashStates:           bashStates,
-				subagentInfos:        subagentInfos,
-				now:                  now,
-				frozen:               false,
-			})
-			if err == nil {
-				activeTail = rendered.Content
-			}
-		}
-	}
-
+	finalized = FlushFinalizedMainBufferBlocks(
+		snapshot,
+		width,
+		receiving,
+		reasoningCollapsed,
+		bashStates,
+		subagentInfos,
+		nil,
+		now,
+	)
+	activeTail = RenderActiveMainBufferTail(
+		snapshot,
+		width,
+		receiving,
+		reasoningCollapsed,
+		bashStates,
+		subagentInfos,
+		runner,
+		now,
+		nil,
+	)
 	return finalized, activeTail
 }
 

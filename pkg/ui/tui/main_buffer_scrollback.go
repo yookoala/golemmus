@@ -34,14 +34,14 @@ func (m *BasicStateModel) flushFinalizedScrollbackCmd() tea.Cmd {
 		cmds = append(cmds, mainBufferPrintln(renderWelcomeBanner(AppVersion(), m.welcomeDirectory(), m.ViewWidth)))
 	}
 	width := max(1, m.ViewWidth-2)
-	finalized, _ := component.PartitionTranscriptForMainBuffer(
+	finalized := component.FlushFinalizedMainBufferBlocks(
 		m.Conversation.Transcript.Snapshot(),
 		width,
 		m.Receiving,
 		m.ReasoningCollapsed,
 		m.bashWidgetStatuses(),
 		m.subagentWidgetInfos(),
-		m.OutputBox.SpinnerView(),
+		m.FlushedBlockKeys,
 		time.Now(),
 	)
 	if len(finalized) > 0 {
@@ -97,7 +97,7 @@ func (m BasicStateModel) activeTailView(width, maxHeight int) string {
 	snap := m.Conversation.Transcript.Snapshot()
 	bashStates := m.bashWidgetStatuses()
 	subagentInfos := m.subagentWidgetInfos()
-	_, activeTail := component.PartitionTranscriptForMainBuffer(
+	activeTail := component.RenderActiveMainBufferTail(
 		snap,
 		max(1, width-2),
 		m.Receiving,
@@ -106,6 +106,7 @@ func (m BasicStateModel) activeTailView(width, maxHeight int) string {
 		subagentInfos,
 		m.OutputBox.SpinnerView(),
 		time.Now(),
+		m.mainBufferTailCache,
 	)
 	activeTail = strings.TrimPrefix(activeTail, "\n")
 	activeTail = strings.TrimRight(activeTail, "\n")

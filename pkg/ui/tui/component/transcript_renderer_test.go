@@ -2971,3 +2971,107 @@ func TestOptionALine0HandlesAndFocusTint(t *testing.T) {
 		t.Fatalf("ASCII fallback leaked Unicode rail glyphs or tint: %q", asciiFocused.Content)
 	}
 }
+
+func TestFlushFinalizedMainBufferBlocksSkipsFlushedAndEmitsTurnEnd(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	finishedAt := now.Add(-5 * time.Second)
+	const width = 80
+
+	snap := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns: []transcript.Turn{
+			{ID: "turn-1", State: transcript.StateRunning},
+		},
+		Generations: []transcript.Generation{
+			{ID: "gen-1", TurnID: "turn-1", State: transcript.StateSucceeded},
+		},
+		Items: []transcript.Item{
+			{ID: "u-1", TurnID: "turn-1", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "Hello"},
+			{ID: "r-1", TurnID: "turn-1", GenerationID: "gen-1", Kind: transcript.KindReasoning, State: transcript.StateSucceeded, Text: "Thinking..."},
+			{ID: "a-1", TurnID: "turn-1", GenerationID: "gen-1", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "Answer body"},
+		},
+	}
+
+	alreadyFlushed := make(map[string]bool)
+	first := FlushFinalizedMainBufferBlocks(snap, width, true, false, nil, nil, alreadyFlushed, now)
+	if len(first) != 3 {
+		t.Fatalf("first flush returned %d blocks, want 3: %+v", len(first), first)
+	}
+	for _, b := range first {
+		if b.Key == "turn-end:turn-1" {
+			t.Fatal("running turn must not emit turn-end block")
+		}
+		alreadyFlushed[b.Key] = true
+	}
+
+	// Second call with identical snapshot must return zero blocks.
+	second := FlushFinalizedMainBufferBlocks(snap, width, true, false, nil, nil, alreadyFlushed, now)
+	if len(second) != 0 {
+		t.Fatalf("second flush returned %d blocks, want 0: %+v", len(second), second)
+	}
+
+	// Turn reaches terminal state after its content blocks were already flushed:
+	// must emit ONLY "turn-end:turn-1".
+	snap.Turns[0].State = transcript.StateSucceeded
+	snap.Turns[0].FinishedAt = &finishedAt
+	third := FlushFinalizedMainBufferBlocks(snap, width, false, false, nil, nil, alreadyFlushed, now)
+	if len(third) != 1 || third[0].Key != "turn-end:turn-1" {
+		t.Fatalf("third flush after turn completion = %+v, want single turn-end:turn-1 block", third)
+	}
+	alreadyFlushed[third[0].Key] = true
+
+	// Fourth call after recording turn-end key must return zero blocks.
+	fourth := FlushFinalizedMainBufferBlocks(snap, width, false, false, nil, nil, alreadyFlushed, now)
+	if len(fourth) != 0 {
+		t.Fatalf("fourth flush returned %d blocks, want 0: %+v", len(fourth), fourth)
+	}
+}
+
+func TestRenderActiveMainBufferTailMatchesPartitionAndUsesCache(t *testing.T) {
+	setTranscriptTestColorProfile(t, termenv.TrueColor)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	finishedAt := now.Add(-1 * time.Minute)
+	const width = 80
+
+	snap := transcript.Snapshot{
+		Version: transcript.SnapshotVersion,
+		Turns: []transcript.Turn{
+			{ID: "turn-1", State: transcript.StateSucceeded, FinishedAt: &finishedAt},
+			{ID: "turn-2", State: transcript.StateRunning},
+		},
+		Generations: []transcript.Generation{
+			{ID: "gen-1", TurnID: "turn-1", State: transcript.StateSucceeded},
+			{ID: "gen-2", TurnID: "turn-2", State: transcript.StateRunning},
+		},
+		Items: []transcript.Item{
+			{ID: "u-1", TurnID: "turn-1", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "Historical prompt"},
+			{ID: "a-1", TurnID: "turn-1", GenerationID: "gen-1", Kind: transcript.KindAssistantText, State: transcript.StateSucceeded, Text: "Historical answer"},
+			{ID: "u-2", TurnID: "turn-2", Kind: transcript.KindUserMessage, State: transcript.StateSucceeded, Text: "Current prompt"},
+			{ID: "a-2", TurnID: "turn-2", GenerationID: "gen-2", Kind: transcript.KindAssistantText, State: transcript.StateStreaming, Text: "Streaming token..."},
+		},
+	}
+
+	_, wantTail := PartitionTranscriptForMainBuffer(snap, width, true, false, nil, nil, "*", now)
+	cache := NewTranscriptRenderCache()
+	gotTail := RenderActiveMainBufferTail(snap, width, true, false, nil, nil, "*", now, cache)
+	if gotTail != wantTail {
+		t.Fatalf("RenderActiveMainBufferTail mismatch:\ngot:\n%q\nwant:\n%q", gotTail, wantTail)
+	}
+
+	// Verify cache populated ONLY active-tail items, never finalized history.
+	if _, ok := cache.items["a-2"]; !ok {
+		t.Fatalf("expected active-tail item a-2 in render cache, got keys: %v", cache.items)
+	}
+	for _, histID := range []transcript.ItemID{"u-1", "a-1", "u-2"} {
+		if _, ok := cache.items[histID]; ok {
+			t.Fatalf("finalized historical item %q must not be rendered or cached by RenderActiveMainBufferTail", histID)
+		}
+	}
+
+	// Second call hits cache and produces identical output.
+	gotTail2 := RenderActiveMainBufferTail(snap, width, true, false, nil, nil, "*", now, cache)
+	if gotTail2 != wantTail {
+		t.Fatalf("cached RenderActiveMainBufferTail mismatch:\ngot:\n%q\nwant:\n%q", gotTail2, wantTail)
+	}
+}

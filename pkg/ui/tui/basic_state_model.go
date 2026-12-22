@@ -87,6 +87,7 @@ type BasicStateModel struct {
 	modelInspectSeq           uint64
 	commandsLoadSeq           uint64
 	pendingInitCmds           []tea.Cmd
+	mainBufferTailCache       *component.TranscriptRenderCache
 }
 
 const stopConfirmationWindow = 2 * time.Second
@@ -227,10 +228,33 @@ type initialPromptMsg struct {
 	content string
 }
 
+const maxAgentEventBatchSize = 64
+
 type agentEventMsg struct {
 	event  *agent.Event
 	events <-chan *agent.Event
 	err    error
+}
+
+type agentEventBatchMsg struct {
+	batch  []*agent.Event
+	events <-chan *agent.Event
+	closed bool
+}
+
+func isCoalescableStreamDelta(ev *agent.Event) bool {
+	if ev == nil {
+		return false
+	}
+	if ev.Kind != "" && ev.Kind != agent.EventKindTurn {
+		return false
+	}
+	if ev.End || ev.ToolCall != nil {
+		return false
+	}
+	return ev.Phase == agent.TurnPhaseStreamingText ||
+		ev.Phase == agent.TurnPhaseStreamingReasoning ||
+		ev.Phase == agent.TurnPhaseStreamingToolCall
 }
 
 type agentSendResultMsg struct {
@@ -320,10 +344,11 @@ func newBasicStateModelWithConversation(data DataClient, conversation *component
 		OutputBox:          outputBox,
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, "local", nil),
-		StatusText:         "Ready",
-		APIStatusText:      "-",
-		statusSpinner:      newStatusSpinner(),
-		PromptHistoryIndex: -1,
+		StatusText:          "Ready",
+		APIStatusText:       "-",
+		statusSpinner:       newStatusSpinner(),
+		PromptHistoryIndex:  -1,
+		mainBufferTailCache: component.NewTranscriptRenderCache(),
 	}
 	model.syncPromptIdentity()
 	return model
@@ -341,10 +366,11 @@ func NewBasicStateModelFromGlobalState(global GlobalState) BasicStateModel {
 		OutputBox:          component.NewOutputBoxModelWithConversation(global.Conversation),
 		SettingsPalette:    component.NewSettingsPaletteModel(nil),
 		ExecutorsPopup:     component.NewExecutorsPopupModel(nil, global.ExecutorID, nil),
-		StatusText:         "Ready",
-		APIStatusText:      "-",
-		statusSpinner:      newStatusSpinner(),
-		PromptHistoryIndex: -1,
+		StatusText:          "Ready",
+		APIStatusText:       "-",
+		statusSpinner:       newStatusSpinner(),
+		PromptHistoryIndex:  -1,
+		mainBufferTailCache: component.NewTranscriptRenderCache(),
 	}
 	model.syncPromptIdentity()
 	if model.EnterKeyMode == "" {
@@ -1402,6 +1428,17 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case agentEventMsg:
 			if msg.err != nil || (msg.event != nil && msg.event.End) {
 				m.StopConfirmationUntil = time.Time{}
+			}
+		case agentEventBatchMsg:
+			if msg.closed {
+				m.StopConfirmationUntil = time.Time{}
+			} else {
+				for _, ev := range msg.batch {
+					if ev != nil && ev.End {
+						m.StopConfirmationUntil = time.Time{}
+						break
+					}
+				}
 			}
 		case agentSendResultMsg:
 			if msg.err != nil {
@@ -2996,11 +3033,36 @@ func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {
 		return nil
 	}
 	return func() tea.Msg {
-		event, ok := <-events
+		first, ok := <-events
 		if !ok {
 			return agentEventMsg{events: events, err: errors.New("agent event stream closed")}
 		}
-		return agentEventMsg{event: event, events: events}
+		if !isCoalescableStreamDelta(first) {
+			return agentEventMsg{event: first, events: events}
+		}
+		batch := make([]*agent.Event, 1, 8)
+		batch[0] = first
+		closed := false
+		for len(batch) < maxAgentEventBatchSize {
+			select {
+			case next, ok := <-events:
+				if !ok {
+					closed = true
+					goto done
+				}
+				batch = append(batch, next)
+				if !isCoalescableStreamDelta(next) {
+					goto done
+				}
+			default:
+				goto done
+			}
+		}
+	done:
+		if len(batch) == 1 && !closed {
+			return agentEventMsg{event: first, events: events}
+		}
+		return agentEventBatchMsg{batch: batch, events: events, closed: closed}
 	}
 }
 
