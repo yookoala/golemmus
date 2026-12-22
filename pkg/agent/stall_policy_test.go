@@ -112,7 +112,7 @@ func TestDefaultSubagentWatchdogDoesNotKillQuietToolOrSlowPrefill(t *testing.T) 
 			doneWatch := make(chan struct{})
 			go func() {
 				defer close(doneWatch)
-				parent.subagents.watchSubagent(rec)
+				parent.subagents.watchSubagent(rec, rec.done)
 			}()
 			time.Sleep(80 * time.Millisecond)
 			parent.subagents.mu.RLock()

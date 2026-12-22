@@ -14,11 +14,13 @@ func registerBashTools(registry *tool.Registry, manager *BashJobManager) {
 	if registry == nil || manager == nil {
 		return
 	}
-	registry.Register(
-		&managedBashTool{base: tool.NewBashCmd(), manager: manager},
-		&inspectBashTool{manager: manager},
-		&terminateBashTool{manager: manager},
-	)
+	registry.Register(&managedBashTool{base: tool.NewBashCmd(), manager: manager})
+	if _, exists := registry.Get("bash_inspect"); !exists {
+		registry.Register(&inspectBashTool{manager: manager})
+	}
+	if _, exists := registry.Get("bash_terminate"); !exists {
+		registry.Register(&terminateBashTool{manager: manager})
+	}
 }
 
 type managedBashTool struct {
@@ -67,7 +69,7 @@ func (t *inspectBashTool) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "inspect_bash",
+			Name:        "bash_inspect",
 			Description: "Inspect the status and output of a running or completed background bash job.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -109,7 +111,7 @@ func (t *inspectBashTool) Use(_ context.Context, input string) (any, error) {
 		TailLines int    `json:"tail_lines"`
 	}
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
-		return "", tool.ErrorResponse{Message: fmt.Sprintf("decode inspect_bash arguments: %v", err)}
+		return "", tool.ErrorResponse{Message: fmt.Sprintf("decode bash_inspect arguments: %v", err)}
 	}
 	jobID := strings.TrimSpace(params.JobID)
 	if jobID == "" {
@@ -155,7 +157,7 @@ func (t *terminateBashTool) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "terminate_bash",
+			Name:        "bash_terminate",
 			Description: "Terminate a running background bash job.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -191,7 +193,7 @@ func (t *terminateBashTool) Use(ctx context.Context, input string) (any, error) 
 		Reason string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
-		return "", tool.ErrorResponse{Message: fmt.Sprintf("decode terminate_bash arguments: %v", err)}
+		return "", tool.ErrorResponse{Message: fmt.Sprintf("decode bash_terminate arguments: %v", err)}
 	}
 	jobID := strings.TrimSpace(params.JobID)
 	if jobID == "" {

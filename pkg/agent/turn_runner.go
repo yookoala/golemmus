@@ -570,11 +570,11 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 				allBackgroundedCalls = false
 			} else {
 				switch toolName {
-				case "spawn_subagent":
+				case "subagent_spawn", "subagent_send":
 					var response struct {
 						Status string `json:"status"`
 					}
-					if json.Unmarshal([]byte(toolResult), &response) == nil && response.Status == "spawned" {
+					if json.Unmarshal([]byte(toolResult), &response) == nil && (response.Status == "spawned" || response.Status == "sent") {
 						backgroundedSubagents++
 					} else {
 						allBackgroundedCalls = false
@@ -690,7 +690,7 @@ func isContextWindowDepletion(message string) bool {
 func repeatedToolCallSignature(calls []llms.ToolCall, consecutive map[string]int) string {
 	current := make(map[string]bool)
 	for _, call := range calls {
-		if call.FunctionCall == nil || call.FunctionCall.Name == "inspect_subagent" {
+		if call.FunctionCall == nil || call.FunctionCall.Name == "subagent_inspect" || call.FunctionCall.Name == "bash_inspect" {
 			continue
 		}
 		arguments := call.FunctionCall.Arguments

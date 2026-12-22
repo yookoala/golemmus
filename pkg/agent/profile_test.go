@@ -23,7 +23,7 @@ func TestParseAgentProfile(t *testing.T) {
 }
 
 func TestParseAgentProfileAllowsSubagentActions(t *testing.T) {
-	for _, action := range []string{"subagent", "spawn_subagent", "inspect_subagent", "terminate_subagent"} {
+	for _, action := range []string{"subagent", "subagent_spawn", "subagent_send", "subagent_inspect", "subagent_terminate", "bash_inspect", "bash_terminate"} {
 		t.Run(action, func(t *testing.T) {
 			content := []byte("---\npermissions:\n  - action: " + action + "\n    resource: '*'\n    effect: allow\n---\n")
 			profile, err := ParseAgentProfile("subagents.md", content)

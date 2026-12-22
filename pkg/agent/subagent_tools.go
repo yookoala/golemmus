@@ -17,7 +17,7 @@ func (spawnSubagentTool) Info() llms.Tool {
 	return llms.Tool{
 		Type: "function",
 		Function: &llms.FunctionDefinition{
-			Name:        "spawn_subagent",
+			Name:        "subagent_spawn",
 			Description: "Starts a subagent. By default, wait for the final result; set background=true to return immediately and receive a notification on completion.",
 			Parameters: map[string]any{
 				"type": "object",
@@ -78,12 +78,63 @@ func summarizeSubagentDescription(raw string) string {
 func (t *spawnSubagentTool) Use(ctx context.Context, input string) (any, error) {
 	var params SpawnSubagentParams
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
-		return nil, fmt.Errorf("decode spawn_subagent arguments: %w", err)
+		return nil, fmt.Errorf("decode subagent_spawn arguments: %w", err)
 	}
 	if t == nil || t.manager == nil {
 		return nil, fmt.Errorf("subagent manager is not configured")
 	}
 	return t.manager.Spawn(ctx, params)
+}
+
+type sendSubagentTool struct {
+	manager *SubagentManager
+}
+
+func (sendSubagentTool) Info() llms.Tool {
+	return llms.Tool{
+		Type: "function",
+		Function: &llms.FunctionDefinition{
+			Name:        "subagent_send",
+			Description: "Send a follow-up prompt to an existing idle subagent, continuing its conversation history. By default waits for the final result; set background=true to return immediately and receive a notification on completion.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"subagent_id": map[string]any{"type": "string", "description": "The ID of the existing subagent to continue"},
+					"prompt":      map[string]any{"type": "string", "description": "Follow-up instructions for the subagent"},
+					"description": map[string]any{"type": "string", "description": "Short 3-8 word summary of the follow-up task for display"},
+					"background":  map[string]any{"type": "boolean", "description": "Run in background and return immediately (default false waits for completion)"},
+				},
+				"required": []string{"subagent_id", "prompt"},
+			},
+		},
+	}
+}
+
+func (sendSubagentTool) Describe(_ context.Context, input string) string {
+	var params SendSubagentParams
+	if json.Unmarshal([]byte(input), &params) != nil || strings.TrimSpace(params.SubagentID) == "" || strings.TrimSpace(params.Prompt) == "" {
+		return "Send follow-up to a subagent without valid arguments"
+	}
+	prefix := fmt.Sprintf("Send follow-up to subagent %s", strings.TrimSpace(params.SubagentID))
+	if params.Background {
+		prefix = fmt.Sprintf("Send background follow-up to subagent %s", strings.TrimSpace(params.SubagentID))
+	}
+	summary := summarizeSubagentDescription(params.Description)
+	if summary == "" {
+		return prefix
+	}
+	return fmt.Sprintf("%s: %s", prefix, summary)
+}
+
+func (t *sendSubagentTool) Use(ctx context.Context, input string) (any, error) {
+	var params SendSubagentParams
+	if err := json.Unmarshal([]byte(input), &params); err != nil {
+		return nil, fmt.Errorf("decode subagent_send arguments: %w", err)
+	}
+	if t == nil || t.manager == nil {
+		return nil, fmt.Errorf("subagent manager is not configured")
+	}
+	return t.manager.Send(ctx, params)
 }
 
 type inspectSubagentTool struct {
@@ -92,7 +143,7 @@ type inspectSubagentTool struct {
 
 func (inspectSubagentTool) Info() llms.Tool {
 	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{
-		Name: "inspect_subagent", Description: "Inspect the live status, activity, and recent conversation of a subagent.",
+		Name: "subagent_inspect", Description: "Inspect the live status, activity, and recent conversation of a subagent.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -120,7 +171,7 @@ func (t *inspectSubagentTool) Use(_ context.Context, input string) (any, error) 
 		RecentTurns int    `json:"recent_turns"`
 	}
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
-		return nil, fmt.Errorf("decode inspect_subagent arguments: %w", err)
+		return nil, fmt.Errorf("decode subagent_inspect arguments: %w", err)
 	}
 	if strings.TrimSpace(params.SubagentID) == "" {
 		return nil, fmt.Errorf("subagent_id is required")
@@ -137,7 +188,7 @@ type terminateSubagentTool struct {
 
 func (terminateSubagentTool) Info() llms.Tool {
 	return llms.Tool{Type: "function", Function: &llms.FunctionDefinition{
-		Name: "terminate_subagent", Description: "Cancel a subagent and all of its active descendants.",
+		Name: "subagent_terminate", Description: "Cancel a subagent and all of its active descendants.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -165,7 +216,7 @@ func (t *terminateSubagentTool) Use(_ context.Context, input string) (any, error
 		Reason     string `json:"reason"`
 	}
 	if err := json.Unmarshal([]byte(input), &params); err != nil {
-		return nil, fmt.Errorf("decode terminate_subagent arguments: %w", err)
+		return nil, fmt.Errorf("decode subagent_terminate arguments: %w", err)
 	}
 	if strings.TrimSpace(params.SubagentID) == "" {
 		return nil, fmt.Errorf("subagent_id is required")

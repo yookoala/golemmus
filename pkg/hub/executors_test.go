@@ -307,7 +307,7 @@ func TestExecutorSwitchBindsRuntimeAndRejectsSubagents(t *testing.T) {
 		case latestUser == "spawn a background subagent":
 			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
 				writeExecutorCompletion(writer, map[string]any{
-					"tool_calls": []any{executorTestCall("spawn-el", "spawn_subagent", `{"prompt":"SLOW_CHILD","background":true}`)},
+					"tool_calls": []any{executorTestCall("spawn-el", "subagent_spawn", `{"prompt":"SLOW_CHILD","background":true}`)},
 				}, "tool_calls")
 				return
 			}

@@ -122,6 +122,23 @@ type SpawnSubagentResponse struct {
 	Background bool   `json:"background,omitempty"`
 }
 
+// SendSubagentParams configures a follow-up prompt sent to an existing idle subagent.
+type SendSubagentParams struct {
+	SubagentID  string `json:"subagent_id"`
+	Prompt      string `json:"prompt"`
+	Description string `json:"description,omitempty"`
+	Background  bool   `json:"background,omitempty"`
+}
+
+// SendSubagentResponse confirms that a follow-up prompt was sent to a subagent
+// in background mode.
+type SendSubagentResponse struct {
+	SubagentID string `json:"subagent_id"`
+	Status     string `json:"status"`
+	Message    string `json:"message"`
+	Background bool   `json:"background,omitempty"`
+}
+
 type subagentRecord struct {
 	id           string
 	executorID   string
@@ -135,6 +152,7 @@ type subagentRecord struct {
 	done         chan struct{}
 	backgrounded chan struct{}
 	background   bool // protected by SubagentManager.mu
+	terminated   bool // protected by SubagentManager.mu
 	manager      *SubagentManager
 
 	spawnedAt time.Time
@@ -455,15 +473,17 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		ExecutorID:         parentExecState.ID,
 	}
 
+	turnDone := make(chan struct{})
+	var turnBG chan struct{}
+	if !params.Background {
+		turnBG = make(chan struct{})
+	}
 	record := &subagentRecord{
 		id: id, name: name, model: state, setup: setup, status: SubagentStatusRunning,
 		executorID: parentExecState.ID,
-		agent:      child, cancel: cancel, done: make(chan struct{}),
-		backgrounded: make(chan struct{}), background: params.Background,
+		agent:      child, cancel: cancel, done: turnDone,
+		backgrounded: turnBG, background: params.Background,
 		manager: m, spawnedAt: time.Now(), lastActivityAt: time.Now(),
-	}
-	if params.Background {
-		close(record.backgrounded)
 	}
 	child.subagentRecord = record
 	forwarder.record = record
@@ -480,10 +500,9 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 	m.emitWithSetup(record, SubagentStatusRunning, nil, true)
 
 	go child.Run()
-	go m.watchSubagent(record)
+	go m.watchSubagent(record, turnDone)
 	if err := child.Send(&Request{Kind: RequestKindUser, Content: params.Prompt}); err != nil {
-		child.Terminate()
-		_ = child.Exit()
+		m.terminateRecord(record, failedTurn(err.Error(), "generation_failed", TurnPhaseFailed))
 		return SpawnSubagentResponse{}, fmt.Errorf("start subagent: %w", err)
 	}
 	if params.Background {
@@ -494,15 +513,13 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 		defer leaveWait()
 	}
 	select {
-	case <-record.done:
+	case <-turnDone:
 		m.mu.RLock()
 		background := record.background
 		result := record.result
 		m.mu.RUnlock()
 		if err := ctx.Err(); err != nil {
-			cancel()
-			child.Terminate()
-			_ = child.Exit()
+			m.terminateRecord(record, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
 			return nil, err
 		}
 		if background {
@@ -512,12 +529,10 @@ func (m *SubagentManager) Spawn(ctx context.Context, params SpawnSubagentParams)
 			return nil, fmt.Errorf("subagent %s completed without a result", id)
 		}
 		return result, nil
-	case <-record.backgrounded:
+	case <-turnBG:
 		return spawnedSubagentResponse(id), nil
 	case <-ctx.Done():
-		cancel()
-		child.Terminate()
-		_ = child.Exit()
+		m.terminateRecord(record, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
 		return nil, ctx.Err()
 	}
 }
@@ -526,6 +541,121 @@ func spawnedSubagentResponse(id string) SpawnSubagentResponse {
 	return SpawnSubagentResponse{
 		SubagentID: id, Status: "spawned", Background: true,
 		Message: "Subagent spawned in background; you will be notified automatically when it completes.",
+	}
+}
+
+func sentSubagentResponse(id string) SendSubagentResponse {
+	return SendSubagentResponse{
+		SubagentID: id, Status: "sent", Background: true,
+		Message: "Follow-up sent to subagent in background; you will be notified automatically when it completes.",
+	}
+}
+
+// Send delivers a follow-up prompt to an existing idle subagent, preserving its
+// full conversation history. Foreground calls wait for and return the final
+// result; background calls return immediately and notify the parent on
+// completion.
+func (m *SubagentManager) Send(ctx context.Context, params SendSubagentParams) (any, error) {
+	if m == nil || m.parent == nil {
+		return SendSubagentResponse{}, fmt.Errorf("subagent manager is not configured")
+	}
+	subagentID := strings.TrimSpace(params.SubagentID)
+	if subagentID == "" {
+		return SendSubagentResponse{}, fmt.Errorf("subagent_id is required")
+	}
+	if strings.TrimSpace(params.Prompt) == "" {
+		return SendSubagentResponse{}, fmt.Errorf("subagent prompt is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SendSubagentResponse{}, fmt.Errorf("send to subagent: %w", err)
+	}
+	record := m.findSubagent(subagentID)
+	if record == nil {
+		return SendSubagentResponse{}, fmt.Errorf("subagent %q not found", subagentID)
+	}
+	currentExecID := m.rootExecutorID()
+	if record.executorID != "" && currentExecID != "" && record.executorID != currentExecID {
+		return SendSubagentResponse{}, fmt.Errorf("subagent %q is detached (bound to executor %q, active executor is %q)", subagentID, record.executorID, currentExecID)
+	}
+
+	owner := record.manager
+	if owner == nil {
+		owner = m
+	}
+	owner.mu.Lock()
+	if record.terminated || record.status == SubagentStatusCanceled {
+		owner.mu.Unlock()
+		return SendSubagentResponse{}, fmt.Errorf("subagent %q was terminated and cannot be continued", subagentID)
+	}
+	if record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent {
+		owner.mu.Unlock()
+		return SendSubagentResponse{}, fmt.Errorf("subagent %q is currently running; wait for completion or terminate it first", subagentID)
+	}
+	if owner.parent == nil || owner.parent.gate.IsShuttingDown() || record.agent == nil || record.agent.gate.IsShuttingDown() {
+		owner.mu.Unlock()
+		return SendSubagentResponse{}, fmt.Errorf("subagent %q is no longer available", subagentID)
+	}
+	if err := ctx.Err(); err != nil {
+		owner.mu.Unlock()
+		return SendSubagentResponse{}, fmt.Errorf("send to subagent: %w", err)
+	}
+
+	turnDone := make(chan struct{})
+	var turnBG chan struct{}
+	if !params.Background {
+		turnBG = make(chan struct{})
+	}
+	record.status = SubagentStatusRunning
+	record.result = nil
+	record.background = params.Background
+	record.done = turnDone
+	record.backgrounded = turnBG
+	record.activityMu.Lock()
+	record.lastActivityAt = time.Now()
+	record.healthWarnings = removeWarning(record.healthWarnings, "no_recent_activity")
+	record.warningSent = false
+	record.activityMu.Unlock()
+	owner.notifyChangedLocked()
+	owner.mu.Unlock()
+
+	owner.emit(record, SubagentStatusRunning, nil)
+	go owner.watchSubagent(record, turnDone)
+	if err := record.agent.Send(&Request{Kind: RequestKindUser, Content: params.Prompt}); err != nil {
+		owner.complete(record, failedTurn(err.Error(), "generation_failed", TurnPhaseFailed))
+		return SendSubagentResponse{}, fmt.Errorf("send to subagent %q: %w", subagentID, err)
+	}
+	if params.Background {
+		return sentSubagentResponse(record.id), nil
+	}
+	if scope := tool.PauseScopeFrom(ctx); scope != nil {
+		leaveWait := scope.EnterWait()
+		defer leaveWait()
+	}
+	select {
+	case <-turnDone:
+		owner.mu.RLock()
+		background := record.background
+		result := record.result
+		owner.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			owner.terminateRecord(record, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
+			return nil, err
+		}
+		if background {
+			return sentSubagentResponse(record.id), nil
+		}
+		if result == nil {
+			return nil, fmt.Errorf("subagent %s completed without a result", record.id)
+		}
+		return result, nil
+	case <-turnBG:
+		return sentSubagentResponse(record.id), nil
+	case <-ctx.Done():
+		owner.terminateRecord(record, failedTurn("context canceled", "canceled", TurnPhaseCanceled))
+		return nil, ctx.Err()
 	}
 }
 
@@ -661,11 +791,20 @@ func (m *SubagentManager) terminateRecord(record *subagentRecord, outcome TurnOu
 	if record == nil {
 		return
 	}
+	owner := record.manager
+	if owner == nil {
+		owner = m
+	}
+	if owner != nil {
+		owner.mu.Lock()
+		record.terminated = true
+		owner.mu.Unlock()
+	}
 	if record.agent != nil && record.agent.subagents != nil {
 		record.agent.subagents.mu.RLock()
 		children := make([]*subagentRecord, 0, len(record.agent.subagents.records))
 		for _, child := range record.agent.subagents.records {
-			if child.status == SubagentStatusRunning || child.status == SubagentStatusWaitingForSubagent {
+			if !child.terminated {
 				children = append(children, child)
 			}
 		}
@@ -679,8 +818,11 @@ func (m *SubagentManager) terminateRecord(record *subagentRecord, outcome TurnOu
 	}
 	if record.agent != nil {
 		record.agent.Terminate()
+		_ = record.agent.Exit()
 	}
-	record.manager.complete(record, outcome)
+	if owner != nil {
+		owner.complete(record, outcome)
+	}
 }
 
 func formatRecentSubagentMessages(messages []session.Message, limit int) []string {
@@ -834,7 +976,7 @@ func (m *SubagentManager) stallPolicyFor(phase TurnPhase) StallPolicy {
 	return stallPolicyFor(policies, ClassifyTurnPhase(phase))
 }
 
-func (m *SubagentManager) watchSubagent(record *subagentRecord) {
+func (m *SubagentManager) watchSubagent(record *subagentRecord, turnDone <-chan struct{}) {
 	if m == nil || record == nil || (m.watchdog.StallWarningAfter <= 0 && m.watchdog.StallTerminateAfter <= 0) {
 		return
 	}
@@ -863,7 +1005,7 @@ func (m *SubagentManager) watchSubagent(record *subagentRecord) {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-record.done:
+		case <-turnDone:
 			return
 		case <-ticker.C:
 		}
@@ -978,8 +1120,8 @@ func (m *SubagentManager) HasActiveSubagents() bool {
 }
 
 // Background detaches a single active foreground subagent (owned by this
-// manager or any nested manager) so its waiting spawn_subagent call returns
-// immediately while the child continues running in the background.
+// manager or any nested manager) so its waiting subagent_spawn or subagent_send
+// call returns immediately while the child continues running in the background.
 func (m *SubagentManager) Background(subagentID string) bool {
 	if m == nil || strings.TrimSpace(subagentID) == "" {
 		return false
@@ -999,23 +1141,26 @@ func (m *SubagentManager) Background(subagentID string) bool {
 	}
 	record.background = true
 	status := record.status
-	if record.backgrounded != nil {
-		close(record.backgrounded)
-	}
+	bg := record.backgrounded
+	record.backgrounded = nil
 	owner.notifyChangedLocked()
 	owner.mu.Unlock()
+	if bg != nil {
+		close(bg)
+	}
 	owner.emit(record, status, nil)
 	return true
 }
 
 // BackgroundActive detaches every active foreground child, including active
-// descendants, so their waiting spawn_subagent calls can return immediately.
+// descendants, so their waiting subagent_spawn or subagent_send calls can return immediately.
 func (m *SubagentManager) BackgroundActive() bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	children := make([]*Agent, 0, len(m.records))
+	var toClose []chan struct{}
 	backgrounded := false
 	for _, record := range m.records {
 		if record.status != SubagentStatusRunning && record.status != SubagentStatusWaitingForSubagent {
@@ -1025,7 +1170,8 @@ func (m *SubagentManager) BackgroundActive() bool {
 			record.background = true
 			backgrounded = true
 			if record.backgrounded != nil {
-				close(record.backgrounded)
+				toClose = append(toClose, record.backgrounded)
+				record.backgrounded = nil
 			}
 		}
 		if record.agent != nil {
@@ -1033,6 +1179,9 @@ func (m *SubagentManager) BackgroundActive() bool {
 		}
 	}
 	m.mu.Unlock()
+	for _, bg := range toClose {
+		close(bg)
+	}
 
 	for _, child := range children {
 		if child.subagents != nil && child.subagents.BackgroundActive() {
@@ -1068,15 +1217,20 @@ func (m *SubagentManager) TerminateAll() {
 	m.cancelEpoch++
 	children := make([]*subagentRecord, 0, len(m.records))
 	for _, record := range m.records {
-		if record.status == SubagentStatusRunning || record.status == SubagentStatusWaitingForSubagent {
+		if !record.terminated {
+			record.terminated = true
 			children = append(children, record)
 		}
 	}
 	m.mu.Unlock()
 	for _, record := range children {
-		record.cancel()
-		record.agent.Terminate()
-		_ = record.agent.Exit()
+		if record.cancel != nil {
+			record.cancel()
+		}
+		if record.agent != nil {
+			record.agent.Terminate()
+			_ = record.agent.Exit()
+		}
 	}
 }
 
@@ -1112,12 +1266,20 @@ func (m *SubagentManager) complete(record *subagentRecord, outcome TurnOutcome) 
 	}
 	m.mu.Lock()
 	if record.status == SubagentStatusSucceeded || record.status == SubagentStatusFailed || record.status == SubagentStatusCanceled {
+		done := record.done
+		record.done = nil
 		m.mu.Unlock()
+		if done != nil {
+			close(done)
+		}
 		return
 	}
 	record.status = status
 	record.result = result
 	background := record.background
+	done := record.done
+	record.done = nil
+	record.backgrounded = nil
 	m.notifyChangedLocked()
 	m.mu.Unlock()
 	m.emit(record, status, result)
@@ -1127,8 +1289,8 @@ func (m *SubagentManager) complete(record *subagentRecord, outcome TurnOutcome) 
 		notice := fmt.Sprintf("[Subagent %s completed (%s)]\nResult (JSON):\n%s", record.id, status, content)
 		_ = m.parent.Send(&Request{Kind: RequestKindSubagentEvent, Content: notice})
 	}
-	if record.done != nil {
-		close(record.done)
+	if done != nil {
+		close(done)
 	}
 }
 
@@ -1182,7 +1344,7 @@ func cloneSubagentTools(parent *tool.Registry) *tool.Registry {
 	tools := make([]tool.Tool, 0)
 	for _, registered := range parent.Tools() {
 		switch registered.(type) {
-		case *spawnSubagentTool, *inspectSubagentTool, *terminateSubagentTool,
+		case *spawnSubagentTool, *sendSubagentTool, *inspectSubagentTool, *terminateSubagentTool,
 			*golemmusModelsTool, *golemmusAgentsTool, *golemmusAgentsMDTool:
 			continue
 		}
@@ -1197,13 +1359,16 @@ func registerSubagentTool(registry *tool.Registry, manager *SubagentManager) {
 	if registry == nil {
 		return
 	}
-	if _, exists := registry.Get("spawn_subagent"); !exists {
+	if _, exists := registry.Get("subagent_spawn"); !exists {
 		registry.Register(&spawnSubagentTool{manager: manager})
 	}
-	if _, exists := registry.Get("inspect_subagent"); !exists {
+	if _, exists := registry.Get("subagent_send"); !exists {
+		registry.Register(&sendSubagentTool{manager: manager})
+	}
+	if _, exists := registry.Get("subagent_inspect"); !exists {
 		registry.Register(&inspectSubagentTool{manager: manager})
 	}
-	if _, exists := registry.Get("terminate_subagent"); !exists {
+	if _, exists := registry.Get("subagent_terminate"); !exists {
 		registry.Register(&terminateSubagentTool{manager: manager})
 	}
 }

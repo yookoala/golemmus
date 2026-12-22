@@ -84,9 +84,9 @@ func TestTurnRunnerExtractsOnlyFinalOutputAndDetectsInfiniteLoopAndContextDeplet
 		}
 	})
 
-	t.Run("inspect_subagent repeats are exempt", func(t *testing.T) {
+	t.Run("subagent_inspect repeats are exempt", func(t *testing.T) {
 		var requests atomic.Int32
-		stub := outcomeTestTool{name: "inspect_subagent"}
+		stub := outcomeTestTool{name: "subagent_inspect"}
 		outcome, _, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, _ *http.Request) {
 			if requests.Add(1) <= 3 {
 				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(fmt.Sprintf("call-%d", requests.Load()), stub.name, `{"subagent_id":"child"}`)}}, "tool_calls")
@@ -95,7 +95,22 @@ func TestTurnRunnerExtractsOnlyFinalOutputAndDetectsInfiniteLoopAndContextDeplet
 			writeTestCompletion(writer, map[string]any{"content": "inspected"}, "stop")
 		}, stub, 0, nil)
 		if outcome.Status != "success" || outcome.FinalOutput != "inspected" || requests.Load() != 4 {
-			t.Fatalf("outcome = %+v, requests = %d; inspect_subagent repeats should be allowed", outcome, requests.Load())
+			t.Fatalf("outcome = %+v, requests = %d; subagent_inspect repeats should be allowed", outcome, requests.Load())
+		}
+	})
+
+	t.Run("bash_inspect repeats are exempt", func(t *testing.T) {
+		var requests atomic.Int32
+		stub := outcomeTestTool{name: "bash_inspect"}
+		outcome, _, _ := runTurnWithOutcomeTest(t, func(writer http.ResponseWriter, _ *http.Request) {
+			if requests.Add(1) <= 3 {
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall(fmt.Sprintf("call-%d", requests.Load()), stub.name, `{"job_id":"job-1"}`)}}, "tool_calls")
+				return
+			}
+			writeTestCompletion(writer, map[string]any{"content": "inspected bash"}, "stop")
+		}, stub, 0, nil)
+		if outcome.Status != "success" || outcome.FinalOutput != "inspected bash" || requests.Load() != 4 {
+			t.Fatalf("outcome = %+v, requests = %d; bash_inspect repeats should be allowed", outcome, requests.Load())
 		}
 	})
 

@@ -437,7 +437,7 @@ func TestPausePropagatesRecursivelyToActiveSubagent(t *testing.T) {
 		switch n {
 		case 1:
 			// Parent spawns a background subagent.
-			writeSSEToolCall(w, flusher, "", "call-spawn-1", "spawn_subagent", `{"prompt":"child task","background":true}`)
+			writeSSEToolCall(w, flusher, "", "call-spawn-1", "subagent_spawn", `{"prompt":"child task","background":true}`)
 		case 2:
 			// Child starts streaming a tool call.
 			close(childStreamStarted)
@@ -507,7 +507,7 @@ func TestPauseWithForegroundSubagentSettlesToPausedAndResumes(t *testing.T) {
 		switch n {
 		case 1:
 			// Parent spawns a FOREGROUND subagent.
-			writeSSEToolCall(w, flusher, "", "call-fg-spawn-1", "spawn_subagent", `{"prompt":"fg child task","background":false}`)
+			writeSSEToolCall(w, flusher, "", "call-fg-spawn-1", "subagent_spawn", `{"prompt":"fg child task","background":false}`)
 		case 2:
 			// Foreground child starts streaming a tool call.
 			close(childStreamStarted)
@@ -626,7 +626,7 @@ func TestSubagentWatchdogDoesNotFalseTriggerAfterPauseSleep(t *testing.T) {
 		n := reqCount.Add(1)
 		switch n {
 		case 1:
-			writeSSEToolCall(w, flusher, "", "call-wd-spawn", "spawn_subagent", `{"prompt":"sleepy child","background":true}`)
+			writeSSEToolCall(w, flusher, "", "call-wd-spawn", "subagent_spawn", `{"prompt":"sleepy child","background":true}`)
 		case 2:
 			close(childStreamStarted)
 			select {
@@ -798,10 +798,10 @@ func TestPauseWithDepth2NestedForegroundSubagentsSettlesAndResumes(t *testing.T)
 		switch reqCount.Add(1) {
 		case 1:
 			// Root spawns depth-1 foreground subagent.
-			writeSSEToolCall(w, flusher, "", "call-d1-spawn", "spawn_subagent", `{"prompt":"depth-1 task","background":false}`)
+			writeSSEToolCall(w, flusher, "", "call-d1-spawn", "subagent_spawn", `{"prompt":"depth-1 task","background":false}`)
 		case 2:
 			// Depth-1 spawns depth-2 foreground subagent.
-			writeSSEToolCall(w, flusher, "", "call-d2-spawn", "spawn_subagent", `{"prompt":"depth-2 task","background":false}`)
+			writeSSEToolCall(w, flusher, "", "call-d2-spawn", "subagent_spawn", `{"prompt":"depth-2 task","background":false}`)
 		case 3:
 			// Depth-2 starts streaming a tool call.
 			close(depth2StreamStarted)
@@ -872,7 +872,7 @@ func TestBackgroundSubagentEnterWaitDoesNotMarkStreamingRootPaused(t *testing.T)
 		switch reqCount.Add(1) {
 		case 1:
 			// Root spawns a background subagent.
-			writeSSEToolCall(w, flusher, "", "call-bg-spawn", "spawn_subagent", `{"prompt":"bg task","background":true}`)
+			writeSSEToolCall(w, flusher, "", "call-bg-spawn", "subagent_spawn", `{"prompt":"bg task","background":true}`)
 		case 2:
 			// Background child calls pause-aware tool that calls EnterWait() and pauses.
 			writeSSEToolCall(w, flusher, "", "call-bg-tool", "bg_wait_tool", `{}`)
@@ -964,9 +964,9 @@ func TestPausedChildSubagentDrainsBufferedWakeupOnRootUnpause(t *testing.T) {
 		flusher := w.(http.Flusher)
 		switch reqCount.Add(1) {
 		case 1:
-			writeSSEToolCall(w, flusher, "", "call-child-spawn", "spawn_subagent", `{"prompt":"child","background":true}`)
+			writeSSEToolCall(w, flusher, "", "call-child-spawn", "subagent_spawn", `{"prompt":"child","background":true}`)
 		case 2:
-			writeSSEToolCall(w, flusher, "", "call-grandchild-spawn", "spawn_subagent", `{"prompt":"grandchild","background":true}`)
+			writeSSEToolCall(w, flusher, "", "call-grandchild-spawn", "subagent_spawn", `{"prompt":"grandchild","background":true}`)
 		case 3:
 			// Grandchild runs and finishes quickly after we signal.
 			<-childWaiting

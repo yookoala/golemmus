@@ -152,13 +152,28 @@ func TestSubagentActionGroupMatchesSubagentTools(t *testing.T) {
 			{Action: "subagent", Resource: "*", Effect: tool.EffectAllow},
 		},
 	})
-	for _, name := range []string{"spawn_subagent", "inspect_subagent", "terminate_subagent"} {
+	for _, name := range []string{"subagent_spawn", "subagent_send", "subagent_inspect", "subagent_terminate"} {
 		if !tool.CanUseTool(ctx, name) {
 			t.Errorf("CanUseTool(%q) = false; want subagent action group allow", name)
 		}
 	}
 	if tool.CanUseTool(ctx, "bash") {
 		t.Fatal("subagent action group allowed an unrelated tool")
+	}
+
+	shellCtx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		Rules: []tool.PermissionRule{
+			{Action: "*", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "shell", Resource: "*", Effect: tool.EffectAllow},
+		},
+	})
+	for _, name := range []string{"bash", "bash_inspect", "bash_terminate"} {
+		if !tool.CanUseTool(shellCtx, name) {
+			t.Errorf("CanUseTool(%q) = false; want shell action group allow", name)
+		}
+	}
+	if tool.CanUseTool(shellCtx, "subagent_spawn") {
+		t.Fatal("shell action group allowed an unrelated tool")
 	}
 }
 

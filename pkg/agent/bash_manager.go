@@ -358,7 +358,7 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 	meta := toolOutcomeMetaFrom(ctx)
 	if background {
 		meta.setBash(job.id, string(executor.BashJobStateRunning), nil, nil)
-		msg := fmt.Sprintf("Started background bash command %s; you will be notified automatically when it completes. Use inspect_bash to check output or terminate_bash to stop it.", job.id)
+		msg := fmt.Sprintf("Started background bash command %s; you will be notified automatically when it completes. Use bash_inspect to check output or bash_terminate to stop it.", job.id)
 		return bashBackgroundResponse{
 			Status:     "success",
 			JobID:      job.id,
@@ -434,7 +434,7 @@ func (m *BashJobManager) Start(ctx context.Context, callID, command, description
 				JobID:      job.id,
 				State:      state,
 				Background: true,
-				Message:    fmt.Sprintf("Bash command %s moved to background; you will be notified automatically when it completes. Use inspect_bash to check output or terminate_bash to stop it.", job.id),
+				Message:    fmt.Sprintf("Bash command %s moved to background; you will be notified automatically when it completes. Use bash_inspect to check output or bash_terminate to stop it.", job.id),
 			}, nil
 
 		case <-ctx.Done():

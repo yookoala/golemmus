@@ -40,7 +40,7 @@ func TestSubagentInspectLiveChildTranscript(t *testing.T) {
 		switch {
 		case latestUser == "probe spawn":
 			writeExecutorCompletion(writer, map[string]any{
-				"tool_calls": []any{executorTestCall("probe-spawn", "spawn_subagent", `{"prompt":"PROBE_CHILD","background":true}`)},
+				"tool_calls": []any{executorTestCall("probe-spawn", "subagent_spawn", `{"prompt":"PROBE_CHILD","background":true}`)},
 			}, "tool_calls")
 		case latestUser == "PROBE_CHILD":
 			writer.Header().Set("Content-Type", "text/event-stream")

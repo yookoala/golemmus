@@ -75,10 +75,10 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 		switch {
 		case latestUser == "Spawn two independent tasks":
 			if parentGenerations.Add(1) == 1 {
-				inheritCall := testCall("spawn-inherit", "spawn_subagent", `{"prompt":"INHERIT_TASK","background":true}`)
+				inheritCall := testCall("spawn-inherit", "subagent_spawn", `{"prompt":"INHERIT_TASK","background":true}`)
 				inheritCall["index"] = 1
 				writeTestCompletion(writer, map[string]any{"tool_calls": []any{
-					testCall("spawn-profile", "spawn_subagent", `{"prompt":"PROFILE_TASK","agent":"worker","system_prompt":"Custom child instructions","model":"test/alternate","permissions":[{"action":"bash","resource":"*","effect":"allow"}],"background":true}`),
+					testCall("spawn-profile", "subagent_spawn", `{"prompt":"PROFILE_TASK","agent":"worker","system_prompt":"Custom child instructions","model":"test/alternate","permissions":[{"action":"bash","resource":"*","effect":"allow"}],"background":true}`),
 					inheritCall,
 				}}, "tool_calls")
 				return
@@ -163,7 +163,7 @@ func TestSpawnSubagentAsyncInheritanceProfileAndCompletionNotification(t *testin
 		select {
 		case event := <-events:
 			recordLifecycle(event)
-			if event != nil && event.ToolCall != nil && event.ToolCall.Name == "spawn_subagent" && event.ToolCall.State == ToolCallStateSucceeded {
+			if event != nil && event.ToolCall != nil && event.ToolCall.Name == "subagent_spawn" && event.ToolCall.State == ToolCallStateSucceeded {
 				var response map[string]any
 				if err := json.Unmarshal([]byte(event.ToolCall.Result), &response); err != nil {
 					t.Fatalf("spawn_subagent response %q is invalid JSON: %v", event.ToolCall.Result, err)
@@ -366,12 +366,12 @@ func runSubagentModeTest(t *testing.T, background, detach bool) {
 		switch {
 		case latestUser == "start child":
 			parentGenerations.Add(1)
-			if !hasToolResponse(payload.Messages, "spawn_subagent") {
+			if !hasToolResponse(payload.Messages, "subagent_spawn") {
 				args := `{"prompt":"child task"}`
 				if background {
 					args = `{"prompt":"child task","background":true}`
 				}
-				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("spawn", "spawn_subagent", args)}}, "tool_calls")
+				writeTestCompletion(writer, map[string]any{"tool_calls": []any{testCall("spawn", "subagent_spawn", args)}}, "tool_calls")
 				return
 			}
 			writeTestCompletion(writer, map[string]any{"content": "parent consumed child result"}, "stop")
@@ -436,7 +436,7 @@ func runSubagentModeTest(t *testing.T, background, detach bool) {
 	} else {
 		select {
 		case event := <-events:
-			if event != nil && event.ToolCall != nil && event.ToolCall.Name == "spawn_subagent" && event.ToolCall.State == ToolCallStateSucceeded {
+			if event != nil && event.ToolCall != nil && event.ToolCall.Name == "subagent_spawn" && event.ToolCall.State == ToolCallStateSucceeded {
 				t.Fatalf("foreground spawn returned before child completion: %s", event.ToolCall.Result)
 			}
 		case <-time.After(100 * time.Millisecond):
@@ -462,7 +462,7 @@ func runSubagentModeTest(t *testing.T, background, detach bool) {
 		for !gotResult {
 			select {
 			case event := <-events:
-				if event == nil || event.ToolCall == nil || event.ToolCall.Name != "spawn_subagent" || event.ToolCall.State != ToolCallStateSucceeded {
+				if event == nil || event.ToolCall == nil || event.ToolCall.Name != "subagent_spawn" || event.ToolCall.State != ToolCallStateSucceeded {
 					continue
 				}
 				var result SubagentResult
@@ -608,7 +608,7 @@ func TestSpawnSubagentToolSchemaAndDescribe(t *testing.T) {
 
 func TestSubagentInspectionAndTerminationToolsAreRegistered(t *testing.T) {
 	agent := NewAgent()
-	for _, name := range []string{"spawn_subagent", "inspect_subagent", "terminate_subagent"} {
+	for _, name := range []string{"subagent_spawn", "subagent_send", "subagent_inspect", "subagent_terminate"} {
 		if _, ok := agent.tools.Get(name); !ok {
 			t.Errorf("subagent tool %q is not registered", name)
 		}
@@ -735,9 +735,9 @@ func TestNestedSubagentAntiStallBubblesChildActivityAndAutoTerminatesStalledGran
 					return
 				}
 			}
-			if !hasToolResponse(payload.Messages, "spawn_subagent") {
+			if !hasToolResponse(payload.Messages, "subagent_spawn") {
 				writeTestCompletion(writer, map[string]any{"tool_calls": []any{
-					testCall("spawn-grandchild", "spawn_subagent", `{"prompt":"grandchild task","background":true}`),
+					testCall("spawn-grandchild", "subagent_spawn", `{"prompt":"grandchild task","background":true}`),
 				}}, "tool_calls")
 				return
 			}
@@ -1085,5 +1085,441 @@ func TestSubagentInheritsLightSandboxExecutorAndMountedAllowedPaths(t *testing.T
 	}
 	if sandbox.closedCount != 0 {
 		t.Fatalf("subagent completion/cleanup unexpectedly closed parent sandbox executor (closedCount=%d)", sandbox.closedCount)
+	}
+}
+
+func newTestParentForSubagentSend(t *testing.T, handler http.HandlerFunc) (*Agent, func()) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	appCfg := &config.Config{
+		DefaultProvider: "test",
+		Providers: map[string]provider.ProviderConfig{
+			"test": {
+				Name:    "Test",
+				BaseURL: server.URL,
+				APIKey:  "test-key",
+				Model:   "small",
+				Models:  []string{"small"},
+			},
+		},
+	}
+	parent := NewAgent(
+		WithContext(context.Background()),
+		WithAppConfig(appCfg),
+	)
+	go parent.Run()
+	cleanup := func() {
+		_ = parent.Exit()
+		server.Close()
+	}
+	return parent, cleanup
+}
+
+func TestSubagentSendForegroundContinuesWithPreservedHistory(t *testing.T) {
+	var mu sync.Mutex
+	var requests []subagentTestChatRequest
+	parent, cleanup := newTestParentForSubagentSend(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload subagentTestChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, payload)
+		mu.Unlock()
+		latestUser := ""
+		for _, m := range payload.Messages {
+			if m.Role == "user" {
+				latestUser = m.Content
+			}
+		}
+		switch latestUser {
+		case "TURN_1_PROMPT":
+			writeTestCompletion(w, map[string]any{"content": "TURN_1_ANSWER"}, "stop")
+		case "TURN_2_PROMPT":
+			writeTestCompletion(w, map[string]any{"content": "TURN_2_ANSWER"}, "stop")
+		default:
+			writeTestCompletion(w, map[string]any{"content": "UNEXPECTED: " + latestUser}, "stop")
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rawFirst, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{
+		Prompt:     "TURN_1_PROMPT",
+		Background: false,
+	})
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	firstRes, ok := rawFirst.(*SubagentResult)
+	if !ok || firstRes.Status != "success" || firstRes.Output != "TURN_1_ANSWER" {
+		t.Fatalf("first result = %#v, want TURN_1_ANSWER success", rawFirst)
+	}
+	if parent.subagents.HasActiveSubagents() {
+		t.Fatal("HasActiveSubagents() = true while subagent is idle between turns")
+	}
+
+	rawSecond, err := parent.subagents.Send(ctx, SendSubagentParams{
+		SubagentID: firstRes.SubagentID,
+		Prompt:     "TURN_2_PROMPT",
+		Background: false,
+	})
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	secondRes, ok := rawSecond.(*SubagentResult)
+	if !ok || secondRes.Status != "success" || secondRes.Output != "TURN_2_ANSWER" {
+		t.Fatalf("second result = %#v, want TURN_2_ANSWER success", rawSecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 2 {
+		t.Fatalf("LLM requests = %d, want 2", len(requests))
+	}
+	var rolesAndContent []string
+	for _, m := range requests[1].Messages {
+		if m.Role == "system" {
+			continue
+		}
+		rolesAndContent = append(rolesAndContent, m.Role+":"+m.Content)
+	}
+	want := []string{"user:TURN_1_PROMPT", "assistant:TURN_1_ANSWER", "user:TURN_2_PROMPT"}
+	if strings.Join(rolesAndContent, "|") != strings.Join(want, "|") {
+		t.Fatalf("second turn history = %v, want %v", rolesAndContent, want)
+	}
+}
+
+func TestSubagentSendBackgroundNotifiesParentOnCompletion(t *testing.T) {
+	releaseTurn2 := make(chan struct{})
+	turn2Started := make(chan struct{}, 1)
+	wakeupReceived := make(chan string, 1)
+
+	parent, cleanup := newTestParentForSubagentSend(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload subagentTestChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latestUser := ""
+		for _, m := range payload.Messages {
+			if m.Role == "user" {
+				latestUser = m.Content
+			}
+		}
+		switch {
+		case latestUser == "BG_TURN_1":
+			writeTestCompletion(w, map[string]any{"content": "BG_ANS_1"}, "stop")
+		case latestUser == "BG_TURN_2":
+			select {
+			case turn2Started <- struct{}{}:
+			default:
+			}
+			<-releaseTurn2
+			writeTestCompletion(w, map[string]any{"content": "BG_ANS_2"}, "stop")
+		case strings.Contains(latestUser, "completed (succeeded)") && strings.Contains(latestUser, "BG_ANS_2"):
+			select {
+			case wakeupReceived <- latestUser:
+			default:
+			}
+			writeTestCompletion(w, map[string]any{"content": "Parent acknowledged follow-up"}, "stop")
+		default:
+			writeTestCompletion(w, map[string]any{"content": "ok"}, "stop")
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rawFirst, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "BG_TURN_1", Background: false})
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	subID := rawFirst.(*SubagentResult).SubagentID
+
+	rawSend, err := parent.subagents.Send(ctx, SendSubagentParams{
+		SubagentID: subID,
+		Prompt:     "BG_TURN_2",
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("Send(background=true) error = %v", err)
+	}
+	sendResp, ok := rawSend.(SendSubagentResponse)
+	if !ok || sendResp.Status != "sent" || !sendResp.Background || sendResp.SubagentID != subID {
+		t.Fatalf("Send(background=true) = %#v, want sent/background response", rawSend)
+	}
+
+	select {
+	case <-turn2Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background follow-up turn to start")
+	}
+	close(releaseTurn2)
+
+	select {
+	case msg := <-wakeupReceived:
+		if !strings.Contains(msg, subID) || !strings.Contains(msg, "BG_ANS_2") {
+			t.Fatalf("unexpected wakeup message: %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for parent completion notification after background subagent_send")
+	}
+}
+
+func TestSubagentSendContinuesFailedSubagent(t *testing.T) {
+	var attempts atomic.Int32
+	parent, cleanup := newTestParentForSubagentSend(t, func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, "temporary upstream failure", http.StatusInternalServerError)
+			return
+		}
+		writeTestCompletion(w, map[string]any{"content": "RECOVERED_ANSWER"}, "stop")
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rawFirst, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "FAIL_FIRST", Background: false})
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	firstRes := rawFirst.(*SubagentResult)
+	if firstRes.Status != "failure" {
+		t.Fatalf("first status = %q, want failure", firstRes.Status)
+	}
+
+	rawSecond, err := parent.subagents.Send(ctx, SendSubagentParams{
+		SubagentID: firstRes.SubagentID,
+		Prompt:     "TRY_AGAIN",
+		Background: false,
+	})
+	if err != nil {
+		t.Fatalf("Send() on failed subagent error = %v", err)
+	}
+	secondRes := rawSecond.(*SubagentResult)
+	if secondRes.Status != "success" || secondRes.Output != "RECOVERED_ANSWER" {
+		t.Fatalf("second result = %#v, want RECOVERED_ANSWER success", secondRes)
+	}
+}
+
+func TestSubagentSendValidationAndLifecycleErrors(t *testing.T) {
+	releaseRunning := make(chan struct{})
+	runningStarted := make(chan struct{}, 1)
+	parent, cleanup := newTestParentForSubagentSend(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload subagentTestChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		latestUser := ""
+		for _, m := range payload.Messages {
+			if m.Role == "user" {
+				latestUser = m.Content
+			}
+		}
+		if latestUser == "BLOCK_RUNNING" {
+			select {
+			case runningStarted <- struct{}{}:
+			default:
+			}
+			<-releaseRunning
+		}
+		writeTestCompletion(w, map[string]any{"content": "done"}, "stop")
+	})
+	defer func() {
+		select {
+		case <-releaseRunning:
+		default:
+			close(releaseRunning)
+		}
+		cleanup()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Unknown subagent ID.
+	if _, err := parent.subagents.Send(ctx, SendSubagentParams{SubagentID: "missing-id", Prompt: "hello"}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("Send(unknown) err = %v, want not found", err)
+	}
+
+	// 2. Currently running subagent.
+	rawBG, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "BLOCK_RUNNING", Background: true})
+	if err != nil {
+		t.Fatalf("Spawn(background) error = %v", err)
+	}
+	runningID := rawBG.(SpawnSubagentResponse).SubagentID
+	<-runningStarted
+	if _, err := parent.subagents.Send(ctx, SendSubagentParams{SubagentID: runningID, Prompt: "interrupt"}); err == nil || !strings.Contains(err.Error(), "currently running") {
+		t.Fatalf("Send(running) err = %v, want currently running error", err)
+	}
+
+	// 3. Terminated (canceled) subagent.
+	if _, err := parent.subagents.Terminate(runningID, "done testing"); err != nil {
+		t.Fatalf("Terminate() error = %v", err)
+	}
+	if _, err := parent.subagents.Send(ctx, SendSubagentParams{SubagentID: runningID, Prompt: "revive"}); err == nil || !strings.Contains(err.Error(), "terminated") {
+		t.Fatalf("Send(terminated) err = %v, want terminated error", err)
+	}
+
+	// 4. Executor mismatch.
+	rawIdle, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "QUICK_IDLE", Background: false})
+	if err != nil {
+		t.Fatalf("Spawn(idle) error = %v", err)
+	}
+	idleID := rawIdle.(*SubagentResult).SubagentID
+	rec := parent.subagents.findSubagent(idleID)
+	rec.executorID = "other-executor"
+	if _, err := parent.subagents.Send(ctx, SendSubagentParams{SubagentID: idleID, Prompt: "hello"}); err == nil || !strings.Contains(err.Error(), "detached") {
+		t.Fatalf("Send(executor mismatch) err = %v, want detached error", err)
+	}
+	rec.executorID = parent.ActiveExecutorState().ID
+
+	// 5. Terminate an already idle subagent: returns result and prevents further Send.
+	termRes, err := parent.subagents.Terminate(idleID, "cleanup idle")
+	if err != nil {
+		t.Fatalf("Terminate(idle) error = %v", err)
+	}
+	if termRes.SubagentID != idleID {
+		t.Fatalf("Terminate(idle) result = %+v", termRes)
+	}
+	if _, err := parent.subagents.Send(ctx, SendSubagentParams{SubagentID: idleID, Prompt: "after idle terminate"}); err == nil || !strings.Contains(err.Error(), "terminated") {
+		t.Fatalf("Send(after idle terminate) err = %v, want terminated error", err)
+	}
+}
+
+func TestSubagentSendForegroundCanBeBackgroundedMidTurn(t *testing.T) {
+	turn2Started := make(chan struct{}, 1)
+	releaseTurn2 := make(chan struct{})
+	parentNotified := make(chan struct{}, 1)
+
+	parent, cleanup := newTestParentForSubagentSend(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload subagentTestChatRequest
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		latestUser := ""
+		for _, m := range payload.Messages {
+			if m.Role == "user" {
+				latestUser = m.Content
+			}
+		}
+		switch {
+		case latestUser == "DETACH_TURN_1":
+			writeTestCompletion(w, map[string]any{"content": "DETACH_ANS_1"}, "stop")
+		case latestUser == "DETACH_TURN_2":
+			select {
+			case turn2Started <- struct{}{}:
+			default:
+			}
+			<-releaseTurn2
+			writeTestCompletion(w, map[string]any{"content": "DETACH_ANS_2"}, "stop")
+		case strings.Contains(latestUser, "DETACH_ANS_2"):
+			select {
+			case parentNotified <- struct{}{}:
+			default:
+			}
+			writeTestCompletion(w, map[string]any{"content": "ack"}, "stop")
+		default:
+			writeTestCompletion(w, map[string]any{"content": "ok"}, "stop")
+		}
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rawFirst, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "DETACH_TURN_1", Background: false})
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	subID := rawFirst.(*SubagentResult).SubagentID
+
+	type sendOutcome struct {
+		res any
+		err error
+	}
+	doneCh := make(chan sendOutcome, 1)
+	go func() {
+		res, err := parent.subagents.Send(ctx, SendSubagentParams{
+			SubagentID: subID,
+			Prompt:     "DETACH_TURN_2",
+			Background: false,
+		})
+		doneCh <- sendOutcome{res: res, err: err}
+	}()
+
+	select {
+	case <-turn2Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for DETACH_TURN_2 to start")
+	}
+
+	if !parent.BackgroundSubagent(subID) {
+		t.Fatal("BackgroundSubagent() = false, want true")
+	}
+
+	select {
+	case out := <-doneCh:
+		if out.err != nil {
+			t.Fatalf("Send() returned error after backgrounding: %v", out.err)
+		}
+		resp, ok := out.res.(SendSubagentResponse)
+		if !ok || resp.Status != "sent" || !resp.Background {
+			t.Fatalf("Send() after backgrounding = %#v, want sent/background", out.res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("foreground Send() did not return after BackgroundSubagent()")
+	}
+
+	close(releaseTurn2)
+	select {
+	case <-parentNotified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent was not notified when backgrounded subagent_send completed")
+	}
+}
+
+func TestSubagentTerminateAllReapsIdleSubagents(t *testing.T) {
+	parent, cleanup := newTestParentForSubagentSend(t, func(w http.ResponseWriter, r *http.Request) {
+		writeTestCompletion(w, map[string]any{"content": "IDLE_DONE"}, "stop")
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rawFirst, err := parent.subagents.Spawn(ctx, SpawnSubagentParams{Prompt: "GO_IDLE", Background: false})
+	if err != nil {
+		t.Fatalf("Spawn() error = %v", err)
+	}
+	subID := rawFirst.(*SubagentResult).SubagentID
+	rec := parent.subagents.findSubagent(subID)
+	if rec == nil || rec.agent == nil {
+		t.Fatal("expected subagent record")
+	}
+
+	parent.subagents.TerminateAll()
+
+	select {
+	case <-rec.agent.gate.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle subagent gate.Done() was not closed by TerminateAll()")
+	}
+
+	parent.subagents.mu.RLock()
+	status := rec.status
+	result := rec.result
+	terminated := rec.terminated
+	parent.subagents.mu.RUnlock()
+	if !terminated {
+		t.Fatal("record.terminated = false after TerminateAll()")
+	}
+	if status != SubagentStatusSucceeded || result == nil || result.Output != "IDLE_DONE" {
+		t.Fatalf("TerminateAll() clobbered completed idle result: status=%q result=%+v", status, result)
+	}
+	if _, err := parent.subagents.Send(ctx, SendSubagentParams{SubagentID: subID, Prompt: "too late"}); err == nil {
+		t.Fatal("Send() succeeded after TerminateAll(), want error")
 	}
 }

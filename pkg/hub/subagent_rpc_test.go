@@ -65,7 +65,7 @@ func TestSubagentSnapshotForViewerSeed(t *testing.T) {
 		case latestUser == "seed a background subagent":
 			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
 				writeExecutorCompletion(writer, map[string]any{
-					"tool_calls": []any{executorTestCall("seed-spawn", "spawn_subagent", `{"prompt":"SEED_CHILD","background":true}`)},
+					"tool_calls": []any{executorTestCall("seed-spawn", "subagent_spawn", `{"prompt":"SEED_CHILD","background":true}`)},
 				}, "tool_calls")
 				return
 			}
@@ -293,7 +293,7 @@ func TestHubTargetedSubagentControlRPCs(t *testing.T) {
 		case latestUser == "spawn foreground child":
 			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
 				writeExecutorCompletion(writer, map[string]any{
-					"tool_calls": []any{executorTestCall("fg-spawn", "spawn_subagent", `{"prompt":"FG_CHILD_TASK","description":"fg task","background":false}`)},
+					"tool_calls": []any{executorTestCall("fg-spawn", "subagent_spawn", `{"prompt":"FG_CHILD_TASK","description":"fg task","background":false}`)},
 				}, "tool_calls")
 				return
 			}
@@ -395,7 +395,7 @@ func TestHubSubagentPersistenceAndReloadAfterRestart(t *testing.T) {
 		case latestUser == "spawn persisted child":
 			if _, seen := parentSpawns.LoadOrStore("spawn", true); !seen {
 				writeExecutorCompletion(writer, map[string]any{
-					"tool_calls": []any{executorTestCall("persist-spawn", "spawn_subagent", `{"prompt":"PERSIST_CHILD_TASK","description":"persist task","background":false}`)},
+					"tool_calls": []any{executorTestCall("persist-spawn", "subagent_spawn", `{"prompt":"PERSIST_CHILD_TASK","description":"persist task","background":false}`)},
 				}, "tool_calls")
 				return
 			}

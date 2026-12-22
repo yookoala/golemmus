@@ -98,15 +98,15 @@ func TestBashManager_ForegroundBackgroundDetachInspectTerminate(t *testing.T) {
 		t.Fatalf("expected RequestKindBashEvent wake-up for background job %s", bgResp.JobID)
 	}
 
-	// 3. inspect_bash tool (mixed, stdout, stderr).
-	inspectOut, err := a.tools.UseWithDiagnostics(ctx, "inspect_bash", `{"job_id":"`+bgResp.JobID+`","stream":"stdout"}`)
+	// 3. bash_inspect tool (mixed, stdout, stderr).
+	inspectOut, err := a.tools.UseWithDiagnostics(ctx, "bash_inspect", `{"job_id":"`+bgResp.JobID+`","stream":"stdout"}`)
 	if err != nil {
 		t.Fatalf("inspect_bash stdout failed: %v", err)
 	}
 	if !strings.Contains(inspectOut, "bg-out") || strings.Contains(inspectOut, "bg-err") {
 		t.Fatalf("inspect_bash stdout unexpected: %s", inspectOut)
 	}
-	inspectErr, err := a.tools.UseWithDiagnostics(ctx, "inspect_bash", `{"job_id":"`+bgResp.JobID+`","stream":"stderr"}`)
+	inspectErr, err := a.tools.UseWithDiagnostics(ctx, "bash_inspect", `{"job_id":"`+bgResp.JobID+`","stream":"stderr"}`)
 	if err != nil {
 		t.Fatalf("inspect_bash stderr failed: %v", err)
 	}
@@ -154,8 +154,8 @@ func TestBashManager_ForegroundBackgroundDetachInspectTerminate(t *testing.T) {
 		t.Fatal("timed out waiting for foreground bash to detach")
 	}
 
-	// Now terminate the detached background job via terminate_bash tool.
-	termOut, err := a.tools.UseWithDiagnostics(ctx, "terminate_bash", `{"job_id":"`+detachJobID+`","reason":"test cleanup"}`)
+	// Now terminate the detached background job via bash_terminate tool.
+	termOut, err := a.tools.UseWithDiagnostics(ctx, "bash_terminate", `{"job_id":"`+detachJobID+`","reason":"test cleanup"}`)
 	if err != nil {
 		t.Fatalf("terminate_bash failed: %v", err)
 	}
@@ -441,7 +441,7 @@ func TestBashLifecycle_MixedBackgroundAndForegroundBatches(t *testing.T) {
 			writeTestCompletion(writer, map[string]any{"content": "mixed continued"}, "stop")
 		case "run bg bash and bg subagent":
 			if bgBothCalls.Add(1) == 1 {
-				subCall := testCall("both-sub", "spawn_subagent", `{"prompt":"QUICK_CHILD","background":true}`)
+				subCall := testCall("both-sub", "subagent_spawn", `{"prompt":"QUICK_CHILD","background":true}`)
 				subCall["index"] = 1
 				writeTestCompletion(writer, map[string]any{
 					"tool_calls": []any{

@@ -125,7 +125,7 @@ func newPhase5MockServer(t *testing.T) *phase5MockServer {
 			writeSmokeCompletion(writer, map[string]any{
 				"tool_calls": []any{map[string]any{
 					"index": 0, "id": "p5-spawn", "type": "function",
-					"function": map[string]any{"name": "spawn_subagent", "arguments": `{"prompt":"P5 SMOKE CHILD","background":true}`},
+					"function": map[string]any{"name": "subagent_spawn", "arguments": `{"prompt":"P5 SMOKE CHILD","background":true}`},
 				}},
 			}, "tool_calls")
 		case streaming:

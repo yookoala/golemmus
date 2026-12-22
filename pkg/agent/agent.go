@@ -645,9 +645,16 @@ func (a *Agent) runSubagent() {
 	if a.subagentRecord != nil && a.subagentRecord.cancel != nil {
 		defer a.subagentRecord.cancel()
 	}
+	var ctxDone <-chan struct{}
+	if ctx := a.spec.Context(); ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	for {
 		select {
 		case <-a.gate.Done():
+			a.completeCanceledSubagent()
+			return
+		case <-ctxDone:
 			a.completeCanceledSubagent()
 			return
 		case request := <-a.chRequests:
@@ -672,7 +679,6 @@ func (a *Agent) runSubagent() {
 			if a.subagentParent != nil {
 				a.subagentParent.complete(a.subagentRecord, outcome)
 			}
-			return
 		}
 	}
 }
@@ -894,7 +900,7 @@ func (a *Agent) Terminate() {
 }
 
 // BackgroundSubagents detaches active foreground child agents so their
-// spawn_subagent tool calls can return without waiting for completion.
+// subagent_spawn or subagent_send tool calls can return without waiting for completion.
 func (a *Agent) BackgroundSubagents() bool {
 	if a == nil || a.subagents == nil {
 		return false
@@ -911,7 +917,7 @@ func (a *Agent) TerminateSubagent(subagentID, reason string) (SubagentResult, er
 }
 
 // BackgroundSubagent detaches a specific active foreground subagent so its
-// waiting spawn_subagent tool call returns immediately while it keeps running.
+// waiting subagent_spawn or subagent_send tool call returns immediately while it keeps running.
 func (a *Agent) BackgroundSubagent(subagentID string) bool {
 	if a == nil || a.subagents == nil {
 		return false
