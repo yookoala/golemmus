@@ -16,6 +16,7 @@ incomplete pairs fail so nothing is silently skipped.
 | `TurnRunner.tla` | `turnRunner` loop, opportunistic session pause (`active` -> `pausing` -> `paused`) with Checkpoints CP1/CP2/CP3, subagent subtree pause, hub `turnHook`, and sleep-safe DB lease renewal | `docs/plans/2026-12-17.001-opportunistic-session-pause-and-tla-spec-plan.md` (in the parent repository) |
 | `SessionAttachLifecycle.tla` | Hub session attach lifecycle, atomic journal attach snapshot, event replay, and TUI `Receiving` / `sandboxInitiating` convergence | `docs/plans/2026-12-22.001-fix-attach-receiving-stuck-and-tla-spec-plan.md` (in the parent repository) |
 | `TUIHubDispatch.tla` | TUI–Hub prioritized wire framing, non-blocking FIFO notification bridge (`teaMsgDispatcher`), async `tea.Cmd` RPC dispatch, and AB-BA deadlock freedom | `docs/plans/2026-12-22.009-fix-tui-hub-dispatch-deadlock-and-tla-spec-plan.md` (in the parent repository) |
+| `TUIMainBufferStream.tla` | Single-reader coalescing event consumer (`waitForAgentEventStream` + `agentEventBatchMsg`) and incremental main-buffer scrollback flushing & alt-screen rewrite | `docs/plans/2026-12-23.001-tui-streaming-performance-plan.md` (in the parent repository) |
 
 ## `TurnRunner.tla` <-> Go Correspondence
 
@@ -52,6 +53,16 @@ incomplete pairs fail so nothing is silently skipped.
 | `StartDirSwitch`, `CompleteDirSwitch`, `dirSwitchDone` | `pkg/ui/tui/dir_browser_flow.go` (`selectDirBrowserDirectory`, `completeDirBrowserSwitch`), `pkg/ui/tui/basic_state_model.go` (`syncAgentCommandsCmd`, `agentCommandsLoadedMsg`) |
 | `TriggerCtrlB`, `FinishAsyncRPC` | `pkg/ui/tui/basic_state_model.go` (`BasicStateModel.Update` async `Ctrl+B` `BackgroundSubagents`/`BackgroundBash` and `agentCommandsLoadedMsg`) |
 | `NoEventLoopBlockedOnRPC`, `NoReaderBlockedOnUI`, `NotifFIFOOrder` | `pkg/ui/tui/hub_dispatch_test.go`, `pkg/ui/tui/basic_state_model.go`, `pkg/ui/tui/dir_browser_flow.go` |
+
+## `TUIMainBufferStream.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `evChan`, `ReaderTakeBatch`, `MaxBatch`, `pendingBatch`, `pendingBatchClosed` | `pkg/ui/tui/basic_state_model.go` (`waitForAgentEventStream`, `isCoalescableStreamDelta`, `maxAgentEventBatchSize`, `agentEventBatchMsg`) |
+| `UpdateApplyBatch`, `readerCount`, `appliedEvents` | `pkg/ui/tui/session_update.go` (`GlobalState.Update`, `handleAgentEvent`, `waitForNextEvent`) |
+| `FlushScrollback`, `ReadyToFlush`, `flushedKeys`, `printedScrollback` | `pkg/ui/tui/main_buffer_scrollback.go` (`flushFinalizedScrollbackCmd`), `pkg/ui/tui/component/transcript_renderer.go` (`FlushFinalizedMainBufferBlocks`) |
+| `EnterAltScreen`, `ExitAltScreen`, `RequestRewrite`, `ExecutePendingClear`, `inAltScreen`, `pendingClear` | `pkg/ui/tui/main_buffer_scrollback.go` (`rewriteMainBufferCmd`, `flushFinalizedScrollbackCmd`), `pkg/ui/tui/full_screen_output_state_model.go` (`exitFocusModeToBasic`) |
+| `SingleReaderInvariant`, `FIFOOrderInvariant`, `NoDuplicateScrollbackBlock`, `ScrollbackOnlyFinalizedAndOrdered`, `NoFlushWhileInAltScreen`, `EventuallyFlushed` | `pkg/ui/tui/streaming_perf_test.go`, `pkg/ui/tui/component/transcript_renderer_test.go` |
 
 ## Running TLC locally
 
