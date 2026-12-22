@@ -716,7 +716,16 @@ func runTUICommandWithContext(ctx context.Context, firstMessage, systemPrompt st
 				fmt.Fprintln(os.Stderr, "No resumable conversation session found; starting fresh.")
 			}
 		}
-		if !resumed {
+		pendingPick := false
+		if !resumed && !resume && (sshTarget != nil || tuiDir != "" || tuiHubAddress != "") {
+			if rows, listErr := transport.client.SessionsList(directory); listErr == nil {
+				if active := component.FilterRunningOrUnreadSessions(rows); len(active) > 0 {
+					transport.client.SetPendingSessionPick(directory, active)
+					pendingPick = true
+				}
+			}
+		}
+		if !resumed && !pendingPick {
 			if err := createSessionOverHub(transport.client, directory); err != nil {
 				l.Error("Hub session creation failed", "error", err)
 				fmt.Fprintf(os.Stderr, "Error creating hub session: %v\n", err)

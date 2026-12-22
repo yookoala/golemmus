@@ -399,6 +399,117 @@ done
 			t.Fatalf("remote with path: dir=%q id=%q, want /srv/app / sess-remote-1", gotDir, gotID)
 		}
 	})
+
+	t.Run("remote_with_dir_defers_create_when_running_or_unread_sessions_exist", func(t *testing.T) {
+		scriptWithActive := `
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"ping"'*)
+      printf '{"id":"%s","result":{"status":"pong","protocol_version":1}}\n' "$id"
+      ;;
+    *'"method":"sessions_list"'*)
+      printf '{"id":"%s","result":[{"id":"sess-idle","directory":"/srv/app","title":"Old","state":"idle","live":false,"unread":false},{"id":"sess-unread","directory":"/srv/app","title":"Unread work","state":"idle","live":false,"unread":true},{"id":"sess-run","directory":"/srv/app","title":"Running job","state":"running","live":true,"unread":false}]}\n' "$id"
+      ;;
+    *'"method":"sessions_create"'*)
+      printf '{"id":"%s","error":"sessions_create must not be called when active sessions exist"}\n' "$id"
+      ;;
+    *)
+      printf '{"id":"%s","error":"unexpected method"}\n' "$id"
+      ;;
+  esac
+done
+`
+		sshCommandFactory = func(args []string) *exec.Cmd {
+			return exec.Command("sh", "-c", scriptWithActive)
+		}
+		tuiHubAddress = "ssh://devbox/srv/app"
+		tuiDir = ""
+		tuiHubMode = ""
+
+		var launched bool
+		var gotDir, gotID, pickDir string
+		var pickRows []string
+		var hasPick bool
+		runHubTUI = func(_ string, client tui.AgentClient, _ ...tui.DataClient) error {
+			launched = true
+			rc := client.(*tui.RemoteAgentClient)
+			gotDir = rc.SessionDirectory()
+			gotID = rc.SessionID()
+			d, r, ok := rc.PendingSessionPick()
+			pickDir, hasPick = d, ok
+			for _, row := range r {
+				pickRows = append(pickRows, row.ID)
+			}
+			return nil
+		}
+
+		runTUICommandWithContext(context.Background(), "hello", "", false, 0, 0, 0, 0, nil, false, "", "", "", "")
+		if !launched {
+			t.Fatal("expected runHubTUI to be called")
+		}
+		if gotDir != "" || gotID != "" {
+			t.Fatalf("expected no eager session creation when running/unread sessions exist: dir=%q id=%q", gotDir, gotID)
+		}
+		if !hasPick || pickDir != "/srv/app" {
+			t.Fatalf("PendingSessionPick = (%q, %v), want (/srv/app, true)", pickDir, hasPick)
+		}
+		if strings.Join(pickRows, ",") != "sess-run,sess-unread" {
+			t.Fatalf("PendingSessionPick rows = %v, want [sess-run sess-unread]", pickRows)
+		}
+	})
+
+	t.Run("remote_with_dir_creates_session_when_only_idle_sessions_exist", func(t *testing.T) {
+		scriptOnlyIdle := `
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"ping"'*)
+      printf '{"id":"%s","result":{"status":"pong","protocol_version":1}}\n' "$id"
+      ;;
+    *'"method":"sessions_list"'*)
+      printf '{"id":"%s","result":[{"id":"sess-idle","directory":"/srv/app","title":"Old","state":"idle","live":false,"unread":false}]}\n' "$id"
+      ;;
+    *'"method":"sessions_create"'*)
+      dir=$(printf '%s' "$line" | sed -n 's/.*"directory":"\([^"]*\)".*/\1/p')
+      printf '{"id":"%s","result":{"session_id":"sess-new-1","role":"controller","session":{"id":"sess-new-1","directory":"%s"}}}\n' "$id" "$dir"
+      ;;
+    *)
+      printf '{"id":"%s","error":"unexpected method"}\n' "$id"
+      ;;
+  esac
+done
+`
+		sshCommandFactory = func(args []string) *exec.Cmd {
+			return exec.Command("sh", "-c", scriptOnlyIdle)
+		}
+		tuiHubAddress = "ssh://devbox/srv/app"
+		tuiDir = ""
+		tuiHubMode = ""
+
+		var launched bool
+		var gotDir, gotID string
+		var hasPick bool
+		runHubTUI = func(_ string, client tui.AgentClient, _ ...tui.DataClient) error {
+			launched = true
+			rc := client.(*tui.RemoteAgentClient)
+			gotDir = rc.SessionDirectory()
+			gotID = rc.SessionID()
+			_, _, hasPick = rc.PendingSessionPick()
+			return nil
+		}
+
+		runTUICommandWithContext(context.Background(), "", "", false, 0, 0, 0, 0, nil, false, "", "", "", "")
+		if !launched {
+			t.Fatal("expected runHubTUI to be called")
+		}
+		if hasPick {
+			t.Fatal("expected PendingSessionPick == false when only idle read sessions exist")
+		}
+		if gotDir != "/srv/app" || gotID != "sess-new-1" {
+			t.Fatalf("expected eager session create: dir=%q id=%q", gotDir, gotID)
+		}
+	})
 }
 
 func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
