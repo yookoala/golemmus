@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -159,6 +160,15 @@ func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory
 	if err != nil {
 		return nil, fmt.Errorf("connect hub at %s: %w", address, err)
 	}
+	client.SetAuthToken(token)
+	client.SetDialer(func(dialCtx context.Context) (io.ReadWriteCloser, error) {
+		network := "unix"
+		if strings.Contains(address, ":") && !strings.Contains(address, "/") {
+			network = "tcp"
+		}
+		var d net.Dialer
+		return d.DialContext(dialCtx, network, address)
+	})
 	transport := &hubTransport{
 		client:   client,
 		address:  address,

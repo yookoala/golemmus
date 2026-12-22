@@ -152,7 +152,7 @@ func TestBuildSSHBridgeArgs(t *testing.T) {
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"-T",
-		"-o ServerAliveInterval=15",
+		"-o ServerAliveInterval=5",
 		"-o ServerAliveCountMax=3",
 		"-o ExitOnForwardFailure=yes",
 		"-l alice",
@@ -166,6 +166,83 @@ func TestBuildSSHBridgeArgs(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("SSH args missing %q: %v", want, args)
 		}
+	}
+}
+
+func TestBuildSSHReconnectBridgeArgs(t *testing.T) {
+	args := buildSSHReconnectBridgeArgs(sshHubTarget{
+		Host:    "devbox",
+		User:    "alice",
+		Port:    2222,
+		KeyFile: "/home/alice/.ssh/id_ed25519",
+		Dir:     "~/app",
+	})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"-T",
+		"-o BatchMode=yes",
+		"-o ConnectTimeout=10",
+		"-o ServerAliveInterval=5",
+		"-o ServerAliveCountMax=3",
+		"-o ExitOnForwardFailure=yes",
+		"-l alice",
+		"-p 2222",
+		"-i /home/alice/.ssh/id_ed25519",
+		"-- devbox",
+		"XDG_USER_BIN",
+		"golemmus-hub",
+		"bridge",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("SSH reconnect args missing %q: %v", want, args)
+		}
+	}
+}
+
+func TestDialSSHHubConnAndReconnectClose(t *testing.T) {
+	origFactory := sshCommandFactory
+	t.Cleanup(func() { sshCommandFactory = origFactory })
+
+	var capturedArgs [][]string
+	sshCommandFactory = func(args []string) *exec.Cmd {
+		capturedArgs = append(capturedArgs, append([]string(nil), args...))
+		// Fake bridge: emit stderr (must stay quiet on reconnect), answer ping,
+		// and stay alive until stdin closes.
+		script := `echo "ssh reconnect notice" >&2; while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); printf '{"id":"%s","result":{"status":"pong"}}\n' "$id"; done`
+		return exec.Command("sh", "-c", script)
+	}
+
+	transport, err := connectSSHHubTransport(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), sshHubTarget{
+		Host: "devbox",
+		Dir:  "~/Workspace/app",
+	})
+	if err != nil {
+		t.Fatalf("connectSSHHubTransport: %v", err)
+	}
+	if len(capturedArgs) != 1 {
+		t.Fatalf("expected 1 initial ssh invocation, got %d", len(capturedArgs))
+	}
+
+	// Verify dialSSHHubConn uses reconnect args (BatchMode=yes, ConnectTimeout=10)
+	// and closes cleanly.
+	conn, err := dialSSHHubConn(context.Background(), slog.New(slog.NewTextHandler(io.Discard, nil)), sshHubTarget{
+		Host: "devbox",
+	})
+	if err != nil {
+		t.Fatalf("dialSSHHubConn: %v", err)
+	}
+	if len(capturedArgs) != 2 {
+		t.Fatalf("expected 2 ssh invocations, got %d", len(capturedArgs))
+	}
+	reconnectJoined := strings.Join(capturedArgs[1], " ")
+	if !strings.Contains(reconnectJoined, "-o BatchMode=yes") || !strings.Contains(reconnectJoined, "-o ConnectTimeout=10") {
+		t.Fatalf("reconnect dialer missing BatchMode/ConnectTimeout: %v", capturedArgs[1])
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("dialSSHHubConn Close(): %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("transport.Close(): %v", err)
 	}
 }
 

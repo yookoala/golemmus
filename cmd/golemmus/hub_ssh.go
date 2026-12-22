@@ -163,7 +163,32 @@ func resolveHubTarget(rawHub, flagDir string, cfg *config.Config) (sshTarget *ss
 func buildSSHBridgeArgs(target sshHubTarget) []string {
 	args := []string{
 		"-T",
-		"-o", "ServerAliveInterval=15",
+		"-o", "ServerAliveInterval=5",
+		"-o", "ServerAliveCountMax=3",
+		"-o", "ExitOnForwardFailure=yes",
+	}
+	if target.User != "" {
+		args = append(args, "-l", target.User)
+	}
+	if target.Port > 0 {
+		args = append(args, "-p", strconv.Itoa(target.Port))
+	}
+	if target.KeyFile != "" {
+		args = append(args, "-i", target.KeyFile)
+	}
+	args = append(args, "--", target.Host, sshBridgeRemoteCmd)
+	return args
+}
+
+// buildSSHReconnectBridgeArgs constructs non-interactive SSH bridge arguments
+// for background auto-reconnect so reconnect attempts never block on password
+// or host-key prompts or write to raw-mode os.Stderr.
+func buildSSHReconnectBridgeArgs(target sshHubTarget) []string {
+	args := []string{
+		"-T",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "ServerAliveInterval=5",
 		"-o", "ServerAliveCountMax=3",
 		"-o", "ExitOnForwardFailure=yes",
 	}
@@ -265,6 +290,60 @@ var sshCommandFactory = func(args []string) *exec.Cmd {
 	return exec.Command("ssh", args...)
 }
 
+// dialSSHHubConn spawns a non-interactive SSH bridge child with quiet logger
+// stderr capture (never writing to interactive os.Stderr) and returns a
+// stdioConn whose Close() cleanly reaps/kills the child SSH process.
+func dialSSHHubConn(ctx context.Context, l *slog.Logger, target sshHubTarget) (io.ReadWriteCloser, error) {
+	if err := validateSSHHubTarget(target); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	args := buildSSHReconnectBridgeArgs(target)
+	cmd := sshCommandFactory(args)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("ssh hub stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("ssh hub stdout pipe: %w", err)
+	}
+	stderrWriter := newSwitchableStderrWriter(nil, l)
+	stderrWriter.SetQuiet()
+	cmd.Stderr = stderrWriter
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, fmt.Errorf("start ssh to %s: %w", target.Host, err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	return &stdioConn{
+		stdin:  stdin,
+		stdout: stdout,
+		onClose: func() error {
+			select {
+			case <-waitDone:
+				return nil
+			case <-time.After(sshCloseWait):
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				<-waitDone
+				return nil
+			}
+		},
+	}, nil
+}
+
 func connectSSHHubTransport(ctx context.Context, l *slog.Logger, target sshHubTarget) (*hubTransport, error) {
 	if err := validateSSHHubTarget(target); err != nil {
 		return nil, err
@@ -333,14 +412,15 @@ func connectSSHHubTransport(ctx context.Context, l *slog.Logger, target sshHubTa
 	}
 
 	stderrWriter.SetQuiet()
+	client.SetDialer(func(dialCtx context.Context) (io.ReadWriteCloser, error) {
+		return dialSSHHubConn(dialCtx, l, target)
+	})
 	l.Debug("connected to remote SSH hub", "host", target.Host, "dir", target.Dir)
 	return &hubTransport{
 		client:   client,
 		address:  "ssh://" + target.Host,
 		mode:     config.HubModeSemiPersistent,
 		external: true,
-		child:    cmd,
-		waitDone: waitDone,
 	}, nil
 }
 
