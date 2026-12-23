@@ -2,6 +2,8 @@ package db
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/glebarez/sqlite"
@@ -42,13 +44,41 @@ type UsageCount struct {
 	Count    int
 }
 
+// sqliteDSN attaches per-connection SQLite PRAGMAs via DSN query parameters so
+// every connection opened by the database/sql pool inherits synchronous=NORMAL
+// and busy_timeout=5000.
+func sqliteDSN(dbPath string) string {
+	const pragmas = "_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+	if dbPath == ":memory:" {
+		return "file::memory:?" + pragmas
+	}
+	if strings.HasPrefix(dbPath, "file:") {
+		if strings.Contains(dbPath, "?") {
+			return dbPath + "&" + pragmas
+		}
+		return dbPath + "?" + pragmas
+	}
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: pragmas,
+	}
+	return u.String()
+}
+
 // InitDB initializes a GORM sqlite database backing onto the provided local path
 func InitDB(dbPath string) (*DB, error) {
-	database, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+	database, err := gorm.Open(sqlite.Open(sqliteDSN(dbPath)), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database at %s: %w", dbPath, err)
+	}
+
+	if dbPath != ":memory:" {
+		if err := database.Exec("PRAGMA journal_mode = WAL").Error; err != nil {
+			return nil, fmt.Errorf("failed to enable sqlite WAL mode: %w", err)
+		}
 	}
 
 	// Migrate the schema

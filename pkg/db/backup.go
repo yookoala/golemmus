@@ -106,8 +106,14 @@ func pruneBackups(directory string, keep int) error {
 		return nil
 	}
 	for _, name := range backups[keep:] {
-		if err := os.Remove(filepath.Join(directory, name)); err != nil {
+		full := filepath.Join(directory, name)
+		if err := os.Remove(full); err != nil {
 			return fmt.Errorf("remove expired backup %s: %w", name, err)
+		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			if err := os.Remove(full + suffix); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove expired backup sidecar %s%s: %w", name, suffix, err)
+			}
 		}
 	}
 	return nil

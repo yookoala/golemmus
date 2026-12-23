@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,7 +14,61 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
+
+func TestInitDBConfiguresWALAndPerConnectionPragmas(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir with spaces")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	database, err := InitDB(filepath.Join(dir, "golemmus.db"))
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	sqlDB, err := database.DB.DB()
+	if err != nil {
+		t.Fatalf("get sql.DB: %v", err)
+	}
+	defer sqlDB.Close()
+
+	// Open two distinct pooled connections simultaneously to verify per-connection
+	// PRAGMAs apply to every connection in the pool, not just the first.
+	conn1, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("open conn1: %v", err)
+	}
+	defer conn1.Close()
+	conn2, err := sqlDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("open conn2: %v", err)
+	}
+	defer conn2.Close()
+
+	for i, conn := range []*sql.Conn{conn1, conn2} {
+		var journalMode string
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA journal_mode").Scan(&journalMode); err != nil {
+			t.Fatalf("conn%d journal_mode: %v", i+1, err)
+		}
+		if journalMode != "wal" {
+			t.Fatalf("conn%d journal_mode = %q, want wal", i+1, journalMode)
+		}
+		var syncMode int
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA synchronous").Scan(&syncMode); err != nil {
+			t.Fatalf("conn%d synchronous: %v", i+1, err)
+		}
+		if syncMode != 1 { // NORMAL = 1
+			t.Fatalf("conn%d synchronous = %d, want 1 (NORMAL)", i+1, syncMode)
+		}
+		var busyTimeout int
+		if err := conn.QueryRowContext(context.Background(), "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+			t.Fatalf("conn%d busy_timeout: %v", i+1, err)
+		}
+		if busyTimeout != 5000 {
+			t.Fatalf("conn%d busy_timeout = %d, want 5000", i+1, busyTimeout)
+		}
+	}
+}
 
 func TestPromptHistoryRoundTripAndOrdering(t *testing.T) {
 	database, err := InitDB(filepath.Join(t.TempDir(), "golemmus.db"))
@@ -114,18 +169,15 @@ func TestBackupRoundTripsDatabaseAndPrunesOlderSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open backup: %v", err)
 	}
-	defer func() {
-		sqlDB, sqlErr := restored.DB.DB()
-		if sqlErr == nil {
-			_ = sqlDB.Close()
-		}
-	}()
 	prompts, err := restored.ListPrompts()
 	if err != nil {
 		t.Fatalf("list restored prompts: %v", err)
 	}
 	if len(prompts) != 1 || prompts[0].Content != "backup me" {
 		t.Fatalf("restored prompts = %#v, want backup prompt", prompts)
+	}
+	if sqlDB, sqlErr := restored.DB.DB(); sqlErr == nil {
+		_ = sqlDB.Close()
 	}
 
 	for range 2 {
@@ -556,7 +608,22 @@ func TestConversationSessionWriteRetriesCommitContention(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "golemmus.db")
 			writer := openSessionTestDB(t, path)
-			reader := openSessionTestDB(t, path)
+			// Commit-time contention against a competing reader only occurs in
+			// rollback journal mode (WAL allows concurrent readers during COMMIT).
+			if err := writer.Exec("PRAGMA journal_mode = DELETE").Error; err != nil {
+				t.Fatalf("set rollback journal mode: %v", err)
+			}
+			readerGorm, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+			if err != nil {
+				t.Fatalf("open reader database: %v", err)
+			}
+			readerSQL, err := readerGorm.DB()
+			if err != nil {
+				t.Fatalf("get reader SQL database: %v", err)
+			}
+			readerSQL.SetMaxOpenConns(1)
+			t.Cleanup(func() { _ = readerSQL.Close() })
+			reader := &DB{DB: readerGorm}
 			from := t.TempDir()
 			to := t.TempDir()
 			session, err := writer.CreateConversationSession(from, SessionSnapshot{History: []byte("history"), Transcript: []byte("transcript"), Preview: "preview"})
