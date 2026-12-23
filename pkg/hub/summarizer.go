@@ -52,7 +52,7 @@ func (s *coordinator) titleRoute() (*provider.ProviderConfig, string, bool) {
 // neither the autosave path nor the lease waits on a model. A failed or timed
 // attempt leaves the row title exactly as it was.
 func (s *coordinator) maybeSummarizeTitleLocked(snapshot transcript.Snapshot) {
-	if s.titleRequested || s.closed || s.paused {
+	if s.titleRequested || s.closed || s.closing || s.paused {
 		return
 	}
 	if s.projector.runtime != nil && s.projector.runtime.IsPausedOrPausing() {

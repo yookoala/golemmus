@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,8 +19,14 @@ import (
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
-// sessionLeaseTTL is the hub-side conversation lease window.
-const sessionLeaseTTL = 30 * time.Second
+const (
+	// sessionLeaseTTL is the hub-side conversation lease window.
+	sessionLeaseTTL = 30 * time.Second
+
+	// defaultTranscriptAutosaveInterval coalesces rapid streaming transcript
+	// updates into a single background SQLite write.
+	defaultTranscriptAutosaveInterval = 1500 * time.Millisecond
+)
 
 // coordinator is the hub-side persistence owner: it owns the conversation
 // session row, its lease, and autosave fan-in from agent history mutations
@@ -35,6 +42,7 @@ type coordinator struct {
 	projector        projectorRef
 	timeline         *session.Timeline
 	lostLease        bool
+	closing          bool
 	closed           bool
 	paused           bool
 	observing        bool
@@ -47,6 +55,27 @@ type coordinator struct {
 	cancelHistory    func()
 	cancelTranscript func()
 	onStatus         func(wire.SessionStatus)
+
+	// Async debounced transcript persistence.
+	transcriptAutosaveInterval time.Duration
+	transcriptDirty            atomic.Bool
+	transcriptDirtyCh          chan struct{}
+	transcriptFlushNowCh       chan struct{}
+	flusherStopCh              chan struct{}
+	flusherDoneCh              chan struct{}
+	// transcriptRefreshMu serializes refreshTranscriptSnapshotIfDirty and
+	// flushTranscriptIfDirty so concurrent Save()/receiveHistory()/flusher calls
+	// cannot overwrite newer snapshots with older ones or return before an
+	// in-flight flush installs its snapshot.
+	// Lock ordering: transcriptRefreshMu -> rt.projMu -> s.mu.
+	transcriptRefreshMu sync.Mutex
+
+	// Cached encoding versions to avoid redundant JSON marshaling of
+	// unchanged rewind checkpoints and queue state on every save.
+	checkpointsVersion uint64
+	checkpointsCached  bool
+	queueVersion       uint64
+	queueCached        bool
 
 	// Hub-side title generation (summarizer.go): defaultRoute/defaultModel are
 	// the daemon configuration's fallback route, fixed when the coordinator is
@@ -67,14 +96,12 @@ type projectorRef struct {
 	runtime *Runtime
 }
 
-// SubscribeTranscript registers the autosave listener while holding projMu:
-// the initial snapshot delivery inside Subscribe must be atomic against
-// recorder mutations, otherwise a snapshot read races with transcript writes
-// (and can panic mid-map-iteration when events are still streaming).
-func (r projectorRef) SubscribeTranscript(listener func(transcript.Snapshot)) func() {
+// SubscribeTranscriptNotify registers a zero-clone change notification
+// listener on the runtime's canonical transcript while holding projMu.
+func (r projectorRef) SubscribeTranscriptNotify(listener func()) func() {
 	r.runtime.projMu.Lock()
 	defer r.runtime.projMu.Unlock()
-	return r.runtime.Projector.Transcript().Subscribe(listener)
+	return r.runtime.Projector.Transcript().SubscribeNotify(listener)
 }
 
 func (r projectorRef) Snapshot() transcript.Snapshot {
@@ -88,7 +115,10 @@ func newCoordinator(database *db.DB, conversation db.ConversationSession, leaseT
 		database: database, directory: conversation.Directory, sessionID: conversation.ID, leaseToken: leaseToken,
 		agent: rt.Agent, projector: projectorRef{runtime: rt}, timeline: timeline, onStatus: onStatus,
 		defaultRoute: rt.titleRoute, defaultModel: rt.titleModel, titleTimeout: rt.titleSummarizeTimeout,
-		snapshot: db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Checkpoints: append([]byte(nil), conversation.Checkpoints...), Queue: append([]byte(nil), conversation.Queue...), Preview: conversation.Preview, Title: conversation.Title},
+		transcriptAutosaveInterval: defaultTranscriptAutosaveInterval,
+		transcriptDirtyCh:          make(chan struct{}, 1),
+		transcriptFlushNowCh:       make(chan struct{}, 1),
+		snapshot:                   db.SessionSnapshot{History: append([]byte(nil), conversation.History...), Transcript: append([]byte(nil), conversation.Transcript...), Checkpoints: append([]byte(nil), conversation.Checkpoints...), Queue: append([]byte(nil), conversation.Queue...), Preview: conversation.Preview, Title: conversation.Title},
 	}
 }
 
@@ -198,12 +228,13 @@ func (rt *Runtime) SessionID() string {
 	return rt.syntheticID
 }
 
-// Observe subscribes to agent history mutations and transcript snapshots.
+// Observe subscribes to agent history mutations and transcript change
+// notifications, starting the debounced background transcript flusher.
 func (s *coordinator) Observe() {
 	snapshot := s.projector.Snapshot()
 	data, err := json.Marshal(snapshot)
 	s.mu.Lock()
-	if s.closed || s.paused || s.observing {
+	if s.closed || s.closing || s.paused || s.observing {
 		s.mu.Unlock()
 		return
 	}
@@ -214,14 +245,21 @@ func (s *coordinator) Observe() {
 	}
 	s.snapshot.Transcript, s.snapshot.Preview = data, sessionPreview(snapshot)
 	s.observing = true
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	s.flusherStopCh = stopCh
+	s.flusherDoneCh = doneCh
 	s.mu.Unlock()
+
+	go s.transcriptFlushLoop(stopCh, doneCh)
+
 	var cancelHistory func()
 	if s.agent != nil {
 		cancelHistory = s.agent.SubscribeHistory(s.receiveHistory)
 	}
-	cancelTranscript := s.projector.SubscribeTranscript(s.receiveTranscript)
+	cancelTranscript := s.projector.SubscribeTranscriptNotify(s.markTranscriptDirty)
 	s.mu.Lock()
-	if s.closed || s.paused {
+	if s.closed || s.closing || s.paused {
 		s.mu.Unlock()
 		if cancelHistory != nil {
 			cancelHistory()
@@ -231,9 +269,137 @@ func (s *coordinator) Observe() {
 	}
 	s.cancelHistory, s.cancelTranscript = cancelHistory, cancelTranscript
 	s.mu.Unlock()
+	// Mark dirty in case a mutation occurred between the initial Snapshot()
+	// above and SubscribeTranscriptNotify().
+	s.markTranscriptDirty()
+}
+
+// markTranscriptDirty is invoked synchronously from Transcript.publishMutation
+// on the streaming hot path. It acquires no mutexes, allocates nothing, and
+// performs no I/O.
+func (s *coordinator) markTranscriptDirty() {
+	s.transcriptDirty.Store(true)
+	select {
+	case s.transcriptDirtyCh <- struct{}{}:
+	default:
+	}
+}
+
+// RequestFlush asks the background autosave goroutine to flush any dirty
+// transcript snapshot immediately without waiting for the debounce timer.
+// Non-blocking.
+func (s *coordinator) RequestFlush() {
+	if s == nil {
+		return
+	}
+	select {
+	case s.transcriptFlushNowCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *coordinator) transcriptFlushLoop(stopCh, doneCh chan struct{}) {
+	defer close(doneCh)
+	interval := s.transcriptAutosaveInterval
+	if interval <= 0 {
+		interval = defaultTranscriptAutosaveInterval
+	}
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-s.transcriptDirtyCh:
+			if timer == nil {
+				timer = time.NewTimer(interval)
+				timerC = timer.C
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			s.flushTranscriptIfDirty()
+		case <-s.transcriptFlushNowCh:
+			stopTimer()
+			s.flushTranscriptIfDirty()
+		}
+	}
+}
+
+// refreshTranscriptSnapshotIfDirty captures and marshals the latest projector
+// snapshot when the transcript has been marked dirty, then installs it under
+// s.mu. Serialized by transcriptRefreshMu so concurrent Save(), receiveHistory(),
+// and background flushes cannot overwrite newer snapshots with older ones or
+// return before an in-flight flush installs its snapshot.
+//
+// Lock ordering: transcriptRefreshMu -> rt.projMu -> s.mu. MUST be called
+// without holding s.mu or rt.projMu.
+func (s *coordinator) refreshTranscriptSnapshotIfDirty() bool {
+	s.transcriptRefreshMu.Lock()
+	defer s.transcriptRefreshMu.Unlock()
+	if !s.transcriptDirty.Swap(false) {
+		return false
+	}
+	snapshot := s.projector.Snapshot()
+	data, err := json.Marshal(snapshot)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.paused {
+		return false
+	}
+	if err != nil {
+		s.recordSaveErrorLocked(err)
+		return false
+	}
+	s.snapshot.Transcript, s.snapshot.Preview = data, sessionPreview(snapshot)
+	s.maybeSummarizeTitleLocked(snapshot)
+	return true
+}
+
+func (s *coordinator) flushTranscriptIfDirty() {
+	s.transcriptRefreshMu.Lock()
+	defer s.transcriptRefreshMu.Unlock()
+	if !s.transcriptDirty.Swap(false) {
+		return
+	}
+	snapshot := s.projector.Snapshot()
+	data, err := json.Marshal(snapshot)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		// Restore dirty so Close()'s final refresh is guaranteed to capture
+		// and persist this update after joining the flusher goroutine.
+		s.transcriptDirty.Store(true)
+		return
+	}
+	if s.closed || s.paused {
+		return
+	}
+	if err != nil {
+		s.recordSaveErrorLocked(err)
+		return
+	}
+	s.snapshot.Transcript, s.snapshot.Preview = data, sessionPreview(snapshot)
+	_ = s.saveLocked()
+	s.maybeSummarizeTitleLocked(snapshot)
 }
 
 func (s *coordinator) receiveHistory(mutation session.HistoryMutation) {
+	s.refreshTranscriptSnapshotIfDirty()
 	s.mu.Lock()
 	if s.closed || s.paused || (s.historyObserved && mutation.Version <= s.historyVersion) {
 		s.mu.Unlock()
@@ -259,22 +425,6 @@ func (s *coordinator) receiveHistory(mutation session.HistoryMutation) {
 		defer s.persistWG.Done()
 		rt.persistAllSubagentsForSession(sessionID)
 	}
-}
-
-func (s *coordinator) receiveTranscript(snapshot transcript.Snapshot) {
-	data, err := json.Marshal(snapshot)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.paused {
-		return
-	}
-	if err != nil {
-		s.recordSaveErrorLocked(err)
-		return
-	}
-	s.snapshot.Transcript, s.snapshot.Preview = data, sessionPreview(snapshot)
-	_ = s.saveLocked()
-	s.maybeSummarizeTitleLocked(snapshot)
 }
 
 func (s *coordinator) SetTitle(title string) {
@@ -312,6 +462,7 @@ func (s *coordinator) Save() error {
 	if s == nil {
 		return nil
 	}
+	s.refreshTranscriptSnapshotIfDirty()
 	s.mu.Lock()
 	err := s.saveLocked()
 	sessionID := s.sessionID
@@ -340,13 +491,23 @@ func (s *coordinator) saveLocked() error {
 		return s.historyErr
 	}
 	if s.timeline != nil {
-		if encoded, err := s.timeline.EncodePersisted(); err == nil {
-			s.snapshot.Checkpoints = encoded
+		ver := s.timeline.Version()
+		if !s.checkpointsCached || ver != s.checkpointsVersion || len(s.snapshot.Checkpoints) == 0 {
+			if encoded, err := s.timeline.EncodePersisted(); err == nil {
+				s.snapshot.Checkpoints = encoded
+				s.checkpointsVersion = ver
+				s.checkpointsCached = true
+			}
 		}
 	}
 	if s.projector.runtime != nil && s.projector.runtime.Queue != nil {
-		if encoded, err := s.projector.runtime.Queue.EncodeQueueState(); err == nil {
-			s.snapshot.Queue = encoded
+		ver := s.projector.runtime.Queue.Version()
+		if !s.queueCached || ver != s.queueVersion || len(s.snapshot.Queue) == 0 {
+			if encoded, err := s.projector.runtime.Queue.EncodeQueueState(); err == nil {
+				s.snapshot.Queue = encoded
+				s.queueVersion = ver
+				s.queueCached = true
+			}
 		}
 	}
 	err := s.database.SaveConversationSession(s.sessionID, s.leaseToken, s.snapshot)
@@ -368,7 +529,7 @@ func (s *coordinator) RebindTranscript() {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.paused || !s.observing {
+	if s.closed || s.closing || s.paused || !s.observing {
 		s.mu.Unlock()
 		return
 	}
@@ -378,15 +539,17 @@ func (s *coordinator) RebindTranscript() {
 	if oldCancel != nil {
 		oldCancel()
 	}
-	newCancel := s.projector.SubscribeTranscript(s.receiveTranscript)
+	newCancel := s.projector.SubscribeTranscriptNotify(s.markTranscriptDirty)
 	s.mu.Lock()
-	if s.closed || s.paused {
+	if s.closed || s.closing || s.paused {
 		s.mu.Unlock()
 		newCancel()
 		return
 	}
 	s.cancelTranscript = newCancel
 	s.mu.Unlock()
+	s.markTranscriptDirty()
+	s.RequestFlush()
 }
 
 func (s *coordinator) recordSaveErrorLocked(err error) {
@@ -459,16 +622,40 @@ func (s *coordinator) Heartbeat() error {
 	return err
 }
 
-// Close performs the final save, unsubscribes, and releases the lease.
+// Close stops the background flusher, unsubscribes, performs the final save,
+// and releases the lease.
 func (s *coordinator) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || s.closing {
 		s.mu.Unlock()
 		return nil
 	}
+	s.closing = true
+	cancelHistory, cancelTranscript := s.cancelHistory, s.cancelTranscript
+	s.cancelHistory, s.cancelTranscript = nil, nil
+	stopCh, doneCh := s.flusherStopCh, s.flusherDoneCh
+	s.flusherStopCh, s.flusherDoneCh = nil, nil
+	s.mu.Unlock()
+
+	if cancelHistory != nil {
+		cancelHistory()
+	}
+	if cancelTranscript != nil {
+		cancelTranscript()
+	}
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+
+	s.refreshTranscriptSnapshotIfDirty()
+
+	s.mu.Lock()
 	hasLiveQueue := queueDataHasLiveItems(s.snapshot.Queue)
 	if !hasLiveQueue && s.projector.runtime != nil && s.projector.runtime.Queue != nil {
 		hasLiveQueue = s.projector.runtime.Queue.HasLiveItems()
@@ -480,15 +667,8 @@ func (s *coordinator) Close() error {
 	}
 	s.closed = true
 	lostLease := s.lostLease
-	cancelHistory, cancelTranscript := s.cancelHistory, s.cancelTranscript
-	s.cancelHistory, s.cancelTranscript = nil, nil
 	s.mu.Unlock()
-	if cancelHistory != nil {
-		cancelHistory()
-	}
-	if cancelTranscript != nil {
-		cancelTranscript()
-	}
+
 	s.persistWG.Wait()
 	if !empty && !lostLease && s.projector.runtime != nil && s.sessionID != "" {
 		s.projector.runtime.persistAllSubagentsForSession(s.sessionID)

@@ -1181,6 +1181,14 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			// terminal frame so notices and auto-advanced prompts land strictly
 			// after the completed turn in both projector and live streams.
 			rt.onTurnEvent(event)
+			if event.End {
+				rt.coordinatorMu.Lock()
+				coord := rt.coordinator
+				rt.coordinatorMu.Unlock()
+				if coord != nil {
+					coord.RequestFlush()
+				}
+			}
 		}
 		if reconcile && rt.hub != nil && rt.hub.sup != nil {
 			rt.hub.sup.reconcileRuntime(rt)

@@ -160,6 +160,7 @@ type Transcript struct {
 	itemIndex      map[ItemID]int
 	subscribersMu  sync.Mutex
 	subscribers    map[uint64]func(Snapshot)
+	notifySubs     map[uint64]func()
 	nextSubscriber uint64
 }
 
@@ -169,6 +170,7 @@ func New() *Transcript {
 		generations: make(map[GenerationID]Generation),
 		itemIndex:   make(map[ItemID]int),
 		subscribers: make(map[uint64]func(Snapshot)),
+		notifySubs:  make(map[uint64]func()),
 	}
 }
 
@@ -204,19 +206,64 @@ func (t *Transcript) Subscribe(listener func(Snapshot)) func() {
 	}
 }
 
+// SubscribeNotify registers a zero-clone change notification listener invoked
+// after every mutation without building or cloning a Snapshot. Unlike
+// Subscribe, listener is not called synchronously upon registration.
+func (t *Transcript) SubscribeNotify(listener func()) func() {
+	if listener == nil {
+		return func() {}
+	}
+	t.subscribersMu.Lock()
+	if t.notifySubs == nil {
+		t.notifySubs = make(map[uint64]func())
+	}
+	t.nextSubscriber++
+	id := t.nextSubscriber
+	t.notifySubs[id] = listener
+	t.subscribersMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.subscribersMu.Lock()
+			delete(t.notifySubs, id)
+			t.subscribersMu.Unlock()
+		})
+	}
+}
+
 // publishMutation fans the current record out to the listeners registered at
 // publish time. Both locks are released before any listener runs, so a
 // listener may read the transcript without deadlocking. The snapshot is built
 // only when there is someone to receive it: a hub recorder with no attached
-// listeners must stay cheap enough to drain the agent bus buffer (128 events)
-// under load, or the bus drops it.
+// snapshot listeners must stay cheap enough to drain the agent bus buffer (128
+// events) under load, or the bus drops it.
 func (t *Transcript) publishMutation() {
+	var notifyStack [4]func()
+	var notifyListeners []func()
+	var listeners []func(Snapshot)
+
 	t.subscribersMu.Lock()
-	listeners := make([]func(Snapshot), 0, len(t.subscribers))
-	for _, listener := range t.subscribers {
-		listeners = append(listeners, listener)
+	if n := len(t.notifySubs); n > 0 {
+		if n <= len(notifyStack) {
+			notifyListeners = notifyStack[:0]
+		} else {
+			notifyListeners = make([]func(), 0, n)
+		}
+		for _, listener := range t.notifySubs {
+			notifyListeners = append(notifyListeners, listener)
+		}
+	}
+	if len(t.subscribers) > 0 {
+		listeners = make([]func(Snapshot), 0, len(t.subscribers))
+		for _, listener := range t.subscribers {
+			listeners = append(listeners, listener)
+		}
 	}
 	t.subscribersMu.Unlock()
+
+	for _, listener := range notifyListeners {
+		listener()
+	}
 	if len(listeners) == 0 {
 		return
 	}

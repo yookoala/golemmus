@@ -6,6 +6,7 @@ import (
 	"net"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
 	"github.com/yookoala/golemmus/pkg/wire"
+	"gorm.io/gorm"
 )
 
 func openTestDatabase(t *testing.T) *db.DB {
@@ -101,9 +103,21 @@ func TestHubPersistenceReproducesLegacySnapshot(t *testing.T) {
 		if err != nil {
 			return false
 		}
-		return strings.Contains(string(row.Transcript), "persist this") &&
-			strings.Contains(string(row.Transcript), "persisted answer") &&
-			strings.Contains(string(row.History), "persist this")
+		if !strings.Contains(string(row.Transcript), "persist this") ||
+			!strings.Contains(string(row.Transcript), "persisted answer") ||
+			!strings.Contains(string(row.History), "persist this") {
+			return false
+		}
+		var snap transcript.Snapshot
+		if err := json.Unmarshal(row.Transcript, &snap); err != nil {
+			return false
+		}
+		for _, turn := range snap.Turns {
+			if turn.ID == "turn-persist" && turn.State == transcript.StateSucceeded {
+				return true
+			}
+		}
+		return false
 	})
 	if row.Preview != "persist this" {
 		t.Fatalf("preview = %q, want the first user message", row.Preview)
@@ -565,5 +579,257 @@ func TestHubLeaseSurvivesSimulatedSleepSameToken(t *testing.T) {
 	}
 	if err := coord.Save(); err != nil {
 		t.Fatalf("save-before-heartbeat after simulated sleep failed: %v", err)
+	}
+}
+
+// TestHubRecorderStreamingDoesNotBlockOnSQLitePerToken verifies that streaming
+// 500 rapid reasoning tokens through rt.record() with an active coordinator
+// does not execute synchronous per-token SQLite writes, while still persisting
+// the complete 500-token transcript promptly on turn end / Close.
+func TestHubRecorderStreamingDoesNotBlockOnSQLitePerToken(t *testing.T) {
+	server := streamingMockServer(t, "unused")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	var sqliteUpdates atomic.Int64
+	if err := database.Callback().Update().After("gorm:update").Register("test:count_session_updates", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "conversation_sessions" {
+			sqliteUpdates.Add(1)
+		}
+	}); err != nil {
+		t.Fatalf("register update counter: %v", err)
+	}
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	a.InitializeHistory()
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = runtime.close()
+		if exitErr := a.Exit(); exitErr != nil {
+			t.Errorf("agent exit: %v", exitErr)
+		}
+	})
+
+	summary, err := runtime.ensureCoordinator()
+	if err != nil {
+		t.Fatalf("ensureCoordinator: %v", err)
+	}
+	sessionID := summary.ID
+
+	const tokenCount = 500
+	const turnID = "turn-stream-500"
+	const tokenChunk = "ab "
+
+	runtime.projMu.Lock()
+	if err := runtime.Projector.AppendUserMessageForTurn("user:stream-500", turnID, "think hard", "", ""); err != nil {
+		runtime.projMu.Unlock()
+		t.Fatalf("append user message: %v", err)
+	}
+	runtime.projMu.Unlock()
+
+	events := make(chan *agent.Event, tokenCount+1)
+	for i := 0; i < tokenCount; i++ {
+		events <- &agent.Event{
+			Seq:          uint64(i + 1),
+			Kind:         agent.EventKindTurn,
+			TurnID:       turnID,
+			GenerationID: "gen-stream-500",
+			Type:         agent.EventTypeReasoning,
+			Phase:        agent.TurnPhaseStreamingReasoning,
+			Content:      tokenChunk,
+		}
+	}
+	events <- &agent.Event{
+		Seq:          tokenCount + 1,
+		Kind:         agent.EventKindTurn,
+		TurnID:       turnID,
+		GenerationID: "gen-stream-500",
+		Phase:        agent.TurnPhaseCompleted,
+		End:          true,
+	}
+	close(events)
+
+	updatesBefore := sqliteUpdates.Load()
+	start := time.Now()
+	runtime.record(events)
+	recordElapsed := time.Since(start)
+
+	if gotSeq := runtime.Journal.lastSeq(); gotSeq < tokenCount+1 {
+		t.Fatalf("journal lastSeq = %d, want >= %d", gotSeq, tokenCount+1)
+	}
+	updatesDuringRecord := sqliteUpdates.Load() - updatesBefore
+	if updatesDuringRecord >= 50 {
+		t.Fatalf("SQLite updates during 500-token stream = %d, want debounced (< 50)", updatesDuringRecord)
+	}
+	if recordElapsed > 5*time.Second {
+		t.Fatalf("rt.record took %v for 500 streaming tokens; expected non-blocking hot path", recordElapsed)
+	}
+
+	expectedReasoning := strings.Repeat(tokenChunk, tokenCount)
+	waitFor(t, "turn-end flush of 500-token reasoning transcript", func() bool {
+		row, err := database.GetConversationSession(sessionID, directory)
+		if err != nil {
+			return false
+		}
+		var snap transcript.Snapshot
+		if err := json.Unmarshal(row.Transcript, &snap); err != nil {
+			return false
+		}
+		for _, item := range snap.Items {
+			if item.Kind == transcript.KindReasoning && item.Text == expectedReasoning {
+				return true
+			}
+		}
+		return false
+	})
+
+	if closeErr := runtime.close(); closeErr != nil {
+		t.Fatalf("runtime close: %v", closeErr)
+	}
+	row, err := database.GetConversationSession(sessionID, directory)
+	if err != nil {
+		t.Fatalf("read row after close: %v", err)
+	}
+	var finalSnap transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &finalSnap); err != nil {
+		t.Fatalf("unmarshal final transcript: %v", err)
+	}
+	if err := finalSnap.Validate(); err != nil {
+		t.Fatalf("final transcript invalid: %v", err)
+	}
+	found := false
+	for _, item := range finalSnap.Items {
+		if item.Kind == transcript.KindReasoning && item.Text == expectedReasoning {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("persisted row after close missing full 500-token reasoning text")
+	}
+}
+
+// TestHubCoordinatorConcurrentSaveAndCloseWithInFlightFlush exercises concurrent
+// debounced flushes, explicit Save() calls, and Close() against active
+// transcript mutations to verify that:
+// 1. An older background flush can never overwrite a newer Save() snapshot.
+// 2. Save() never returns before the latest dirty transcript is persisted.
+// 3. Close() racing with an in-flight flush never loses the final tokens.
+func TestHubCoordinatorConcurrentSaveAndCloseWithInFlightFlush(t *testing.T) {
+	server := streamingMockServer(t, "unused")
+	defer server.Close()
+	database := openTestDatabase(t)
+	directory := testSessionDirectory(t)
+
+	a := agent.NewAgent(agent.WithAppConfig(mockAgentConfig(server.URL)))
+	a.InitializeHistory()
+	go a.Run()
+	runtime, err := NewRuntimeWithPersistence(a, database, directory)
+	if err != nil {
+		t.Fatalf("runtime: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = runtime.close()
+		if exitErr := a.Exit(); exitErr != nil {
+			t.Errorf("agent exit: %v", exitErr)
+		}
+	})
+
+	summary, err := runtime.ensureCoordinator()
+	if err != nil {
+		t.Fatalf("ensureCoordinator: %v", err)
+	}
+	sessionID := summary.ID
+
+	runtime.coordinatorMu.Lock()
+	coord := runtime.coordinator
+	runtime.coordinatorMu.Unlock()
+	if coord == nil {
+		t.Fatal("expected coordinator")
+	}
+
+	const turnID = "turn-race-flush"
+	runtime.projMu.Lock()
+	if err := runtime.Projector.AppendUserMessageForTurn("user:race", turnID, "race prompt", "", ""); err != nil {
+		runtime.projMu.Unlock()
+		t.Fatalf("append user message: %v", err)
+	}
+	runtime.projMu.Unlock()
+
+	// Drive rapid mutations while firing concurrent RequestFlush() and Save() calls.
+	const rounds = 60
+	var expected strings.Builder
+	for i := 0; i < rounds; i++ {
+		chunk := "tok-"
+		expected.WriteString(chunk)
+		runtime.projMu.Lock()
+		if err := runtime.Projector.Apply(&agent.Event{
+			Seq:          uint64(i + 1),
+			Kind:         agent.EventKindTurn,
+			TurnID:       turnID,
+			GenerationID: "gen-race",
+			Type:         agent.EventTypeReasoning,
+			Phase:        agent.TurnPhaseStreamingReasoning,
+			Content:      chunk,
+		}); err != nil {
+			runtime.projMu.Unlock()
+			t.Fatalf("apply token %d: %v", i, err)
+		}
+		runtime.projMu.Unlock()
+
+		// Trigger background flush concurrently with explicit Save().
+		coord.RequestFlush()
+		if i%10 == 0 {
+			if err := coord.Save(); err != nil {
+				t.Fatalf("concurrent Save at round %d: %v", i, err)
+			}
+		}
+	}
+
+	// Append a final marker token and immediately race RequestFlush() + Close().
+	const finalMarker = "FINAL-MARKER"
+	expected.WriteString(finalMarker)
+	runtime.projMu.Lock()
+	if err := runtime.Projector.Apply(&agent.Event{
+		Seq:          rounds + 1,
+		Kind:         agent.EventKindTurn,
+		TurnID:       turnID,
+		GenerationID: "gen-race",
+		Type:         agent.EventTypeReasoning,
+		Phase:        agent.TurnPhaseStreamingReasoning,
+		Content:      finalMarker,
+	}); err != nil {
+		runtime.projMu.Unlock()
+		t.Fatalf("apply final marker: %v", err)
+	}
+	runtime.projMu.Unlock()
+
+	coord.RequestFlush()
+	if err := runtime.close(); err != nil {
+		t.Fatalf("runtime close: %v", err)
+	}
+
+	row, err := database.GetConversationSession(sessionID, directory)
+	if err != nil {
+		t.Fatalf("read row after close: %v", err)
+	}
+	var snap transcript.Snapshot
+	if err := json.Unmarshal(row.Transcript, &snap); err != nil {
+		t.Fatalf("unmarshal transcript: %v", err)
+	}
+	found := false
+	for _, item := range snap.Items {
+		if item.Kind == transcript.KindReasoning && item.Text == expected.String() {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("final persisted transcript missing expected reasoning text (len=%d); items=%+v", expected.Len(), snap.Items)
 	}
 }

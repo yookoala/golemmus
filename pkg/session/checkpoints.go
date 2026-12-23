@@ -37,12 +37,23 @@ type Timeline struct {
 	entries        []TimelineEntry
 	position       int
 	nextSeq        int
+	version        uint64
 	headHistory    []byte
 	headTranscript []byte
 }
 
 func NewTimeline() *Timeline {
 	return &Timeline{}
+}
+
+// Version returns a monotonic counter incremented on every timeline mutation.
+func (t *Timeline) Version() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.version
 }
 
 func (t *Timeline) RecordPrompt(turnID, prompt string, history, transcript []byte) string {
@@ -64,6 +75,7 @@ func (t *Timeline) RecordPrompt(turnID, prompt string, history, transcript []byt
 		Transcript: cloneBytes(transcript),
 	})
 	t.position = len(t.entries)
+	t.version++
 	return id
 }
 
@@ -82,6 +94,7 @@ func (t *Timeline) RecordCompaction() string {
 		Kind: CheckpointKindCompaction,
 	})
 	t.position = len(t.entries)
+	t.version++
 	return id
 }
 
@@ -131,6 +144,7 @@ func (t *Timeline) RewindTo(id string, headHistory, headTranscript []byte) (Time
 		t.headTranscript = cloneBytes(headTranscript)
 	}
 	t.position = idx
+	t.version++
 	target := t.entries[idx]
 	target.History = cloneBytes(target.History)
 	target.Transcript = cloneBytes(target.Transcript)
@@ -148,6 +162,7 @@ func (t *Timeline) FastForwardTo(id string) ([]byte, []byte, string, bool, error
 		t.position = len(t.entries)
 		t.headHistory = nil
 		t.headTranscript = nil
+		t.version++
 		return h, tr, "", true, nil
 	}
 	idx := t.indexOfLocked(id)
@@ -155,6 +170,7 @@ func (t *Timeline) FastForwardTo(id string) ([]byte, []byte, string, bool, error
 		return nil, nil, "", false, fmt.Errorf("fast-forward target %q is not a later prompt", id)
 	}
 	t.position = idx
+	t.version++
 	target := t.entries[idx]
 	return cloneBytes(target.History), cloneBytes(target.Transcript), target.Prompt, false, nil
 }

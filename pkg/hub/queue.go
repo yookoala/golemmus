@@ -37,6 +37,7 @@ type Queue struct {
 	items    []QueueItem
 	paused   bool
 	nextID   int
+	version  uint64
 	notifier func(wire.QueueUpdateResult)
 
 	// lastUpdate caches the most recent notification payload so RPC handlers
@@ -49,6 +50,16 @@ type Queue struct {
 // paused so a hub restart never silently unpauses a queue.
 func NewQueue() *Queue {
 	return &Queue{paused: true}
+}
+
+// Version returns a monotonic counter incremented on every queue mutation.
+func (q *Queue) Version() uint64 {
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.version
 }
 
 // QueueItem is one queued instruction with its lifecycle state.
@@ -123,6 +134,7 @@ func (q *Queue) Add(text string) (string, error) {
 	}
 	q.nextID++
 	q.items = append(q.items, item)
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -151,6 +163,7 @@ func (q *Queue) Edit(id, text string) error {
 	}
 	item.Text = text
 	item.UpdatedAt = time.Now()
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -173,6 +186,7 @@ func (q *Queue) Remove(id string) error {
 	item.State = wire.ItemStateDiscarded
 	item.DoingSince = time.Time{}
 	item.UpdatedAt = time.Now()
+	q.version++
 	// Discarding a doing item leaves no doing item: intentional per the TLA
 	// spec (doingItem stays stale; the next hook boundary repairs it).
 	result := q.snapshotLocked()
@@ -215,6 +229,7 @@ func (q *Queue) Reorder(id string, to int) error {
 		}
 	}
 	q.items = moved
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -229,6 +244,7 @@ func (q *Queue) SetPaused(paused bool) bool {
 	q.mu.Lock()
 	wasPaused := q.paused
 	q.paused = paused
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -261,6 +277,7 @@ func (q *Queue) MarkSending(id string, messageID, turnID string) (QueueItem, err
 	// TLA ActionSend resets the counter on any send; only auto-advance
 	// bumps it (via MarkSendingAuto). Manual sends restart the budget.
 	q.items[idx].AutoCount = 0
+	q.version++
 	claimed := q.items[idx]
 	result := q.snapshotLocked()
 	q.lastUpdate = result
@@ -295,6 +312,7 @@ func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
 			item.State = wire.ItemStatePendingUser
 			item.DoingSince = time.Time{}
 			item.UpdatedAt = time.Now()
+			q.version++
 			result := q.snapshotLocked()
 			q.lastUpdate = result
 			q.mu.Unlock()
@@ -305,6 +323,7 @@ func (q *Queue) MarkSendingAuto(messageID, turnID string) (QueueItem, error) {
 		// in-flight attempt is counted (attempt 1 sets AutoCount to 1).
 		q.claimLocked(i, messageID, turnID)
 		q.items[i].AutoCount++
+		q.version++
 		claimed := q.items[i]
 		result := q.snapshotLocked()
 		q.lastUpdate = result
@@ -365,6 +384,7 @@ func (q *Queue) MarkPendingUser(id string) error {
 	item.State = wire.ItemStatePendingUser
 	item.DoingSince = time.Time{}
 	item.UpdatedAt = time.Now()
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -389,6 +409,7 @@ func (q *Queue) MarkDone(id string) error {
 	item.State = wire.ItemStateDone
 	item.DoingSince = time.Time{}
 	item.UpdatedAt = time.Now()
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -424,6 +445,7 @@ func (q *Queue) demoteDoingToTodo(messageID string, resetAutoCount bool) bool {
 		return false
 	}
 	q.demoteLocked(idx, resetAutoCount)
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -457,6 +479,7 @@ func (q *Queue) demoteDoingItem(id string, resetAutoCount bool) bool {
 		return false
 	}
 	q.demoteLocked(idx, resetAutoCount)
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -495,6 +518,7 @@ func (q *Queue) ResetPendingUserOnReply(messageID, turnID string) (QueueItem, bo
 			continue
 		}
 		q.claimLocked(i, messageID, turnID)
+		q.version++
 		flipped := q.items[i]
 		result := q.snapshotLocked()
 		q.lastUpdate = result
@@ -550,6 +574,9 @@ func (q *Queue) RewindUndoTurns(rewoundTurnIDs []string) bool {
 			item.UpdatedAt = now
 			changed = true
 		}
+	}
+	if changed {
+		q.version++
 	}
 	result := q.snapshotLocked()
 	q.lastUpdate = result
@@ -666,6 +693,7 @@ func (q *Queue) ParkTodo(id string) error {
 	item.State = wire.ItemStatePendingUser
 	item.DoingSince = time.Time{}
 	item.UpdatedAt = time.Now()
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()
@@ -717,6 +745,7 @@ func (q *Queue) RestoreFrom(other *Queue) wire.QueueUpdateResult {
 	q.items = items
 	q.paused = paused
 	q.nextID = nextID
+	q.version++
 	result := q.snapshotLocked()
 	q.lastUpdate = result
 	q.mu.Unlock()

@@ -143,15 +143,21 @@ func TestSupervisorExplicitSessionLifecycle(t *testing.T) {
 		t.Fatalf("runtime projector = %#v, want the turn's user and assistant items", snapshot.Items)
 	}
 
-	// Persistence: the row existed from birth and carries the same transcript.
-	row, err := database.GetConversationSession(sessionID, "")
-	if err != nil {
-		t.Fatalf("read hub row: %v", err)
-	}
+	// Persistence: the row existed from birth and carries the same transcript
+	// once the turn-end flush completes.
 	var rowSnapshot transcript.Snapshot
-	if err := json.Unmarshal(row.Transcript, &rowSnapshot); err != nil {
-		t.Fatalf("decode hub row transcript: %v", err)
-	}
+	waitFor(t, "hub row transcript to match projector snapshot", func() bool {
+		row, err := database.GetConversationSession(sessionID, "")
+		if err != nil {
+			return false
+		}
+		var decoded transcript.Snapshot
+		if err := json.Unmarshal(row.Transcript, &decoded); err != nil {
+			return false
+		}
+		rowSnapshot = decoded
+		return jsonEqual(decoded, snapshot)
+	})
 	if !jsonEqual(rowSnapshot, snapshot) {
 		t.Fatalf("hub row transcript does not match the projector snapshot:\nrow:  %#v\nproj: %#v", rowSnapshot.Items, snapshot.Items)
 	}

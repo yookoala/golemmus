@@ -858,3 +858,56 @@ func TestTranscriptTurnFinishedAtStampedAndDeepCopied(t *testing.T) {
 		t.Fatalf("Restore did not deep-copy Turn.FinishedAt: got %v, want %v", restoredSnap.Turns[0].FinishedAt, origFinished)
 	}
 }
+
+func TestTranscriptSubscribeNotifyFiresWithoutSnapshotCloning(t *testing.T) {
+	model := New()
+	var count atomic.Int64
+	cancel := model.SubscribeNotify(func() {
+		count.Add(1)
+	})
+	if count.Load() != 0 {
+		t.Fatalf("SubscribeNotify should not fire on registration, got %d", count.Load())
+	}
+	if err := model.AddUserMessage("u1", "turn-1", "hello", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// AddUserMessage publishes startTurn and appendItem separately.
+	if got := count.Load(); got != 2 {
+		t.Fatalf("notify count after AddUserMessage = %d, want 2", got)
+	}
+	if err := model.StartGeneration("turn-1", "gen-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := model.StartTextRun("text-1", "turn-1", "gen-1", KindReasoning); err != nil {
+		t.Fatal(err)
+	}
+	beforeAppend := count.Load()
+	for i := 0; i < 100; i++ {
+		if err := model.AppendText("text-1", "tok"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := count.Load() - beforeAppend; got != 100 {
+		t.Fatalf("notify count for 100 AppendText calls = %d, want 100", got)
+	}
+
+	// Verify publishMutation performs zero allocations when only SubscribeNotify
+	// listeners are registered (proving snapshotLocked/cloneSnapshot are skipped).
+	allocs := testing.AllocsPerRun(50, func() {
+		model.publishMutation()
+	})
+	if allocs != 0 {
+		t.Fatalf("publishMutation with only notify listener allocated %.1f times, want 0", allocs)
+	}
+
+	cancel()
+	// Canceling twice must be idempotent.
+	cancel()
+	afterCancel := count.Load()
+	if err := model.AppendText("text-1", "after-cancel"); err != nil {
+		t.Fatal(err)
+	}
+	if count.Load() != afterCancel {
+		t.Fatalf("canceled notify listener still fired: got %d, want %d", count.Load(), afterCancel)
+	}
+}
