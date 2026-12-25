@@ -516,12 +516,14 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 	origRunner := newHubRemoteRunner
 	origHubBin := hubBinaryPath
 	origExecBin := executorBinaryPath
+	origClientBin := clientBinaryPath
 	origSrcDir := hubLocalSourceDir
 	origTag, origCommit := versionTag, commitHash
 	t.Cleanup(func() {
 		newHubRemoteRunner = origRunner
 		hubBinaryPath = origHubBin
 		executorBinaryPath = origExecBin
+		clientBinaryPath = origClientBin
 		hubLocalSourceDir = origSrcDir
 		versionTag, commitHash = origTag, origCommit
 	})
@@ -530,14 +532,19 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 	binDir := t.TempDir()
 	localHub := filepath.Join(binDir, "golemmus-hub")
 	localExec := filepath.Join(binDir, "golemmus-executor")
+	localClient := filepath.Join(binDir, "golemmus")
 	if err := os.WriteFile(localHub, []byte("HUB"), 0755); err != nil {
 		t.Fatalf("write hub: %v", err)
 	}
 	if err := os.WriteFile(localExec, []byte("STATIC-EXEC"), 0755); err != nil {
 		t.Fatalf("write exec: %v", err)
 	}
+	if err := os.WriteFile(localClient, []byte("CLIENT"), 0755); err != nil {
+		t.Fatalf("write client: %v", err)
+	}
 	hubBinaryPath = func() (string, error) { return localHub, nil }
 	executorBinaryPath = func() (string, error) { return localExec, nil }
+	clientBinaryPath = func() (string, error) { return localClient, nil }
 	hubLocalSourceDir = func() string { return "" }
 
 	probeOutdated := strings.Join([]string{
@@ -550,6 +557,9 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 		"EXEC_EXISTS=0",
 		"EXEC_VER=",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=0",
+		"CLIENT_VER=",
 	}, "\n")
 	probeMissingHub := strings.Join([]string{
 		"OS=" + runtime.GOOS,
@@ -559,6 +569,8 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 		"BIN_EXISTS=0",
 		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 		"EXEC_EXISTS=0",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=0",
 	}, "\n")
 	probeCurrent := strings.Join([]string{
 		"OS=" + runtime.GOOS,
@@ -570,6 +582,9 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 		"EXEC_EXISTS=1",
 		"EXEC_VER=v0.12.5 (abc1234)",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=1",
+		"CLIENT_VER=v0.12.5 (abc1234)",
 	}, "\n")
 
 	target := sshHubTarget{PresetName: "devbox", Host: "devbox.internal"}
@@ -662,6 +677,10 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 		"EXEC_EXISTS=1",
 		"EXEC_VER=v0.12.5 (abc1234)",
 		"EXEC_SHA256=" + strings.Repeat("2", 64),
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=1",
+		"CLIENT_VER=v0.12.5 (abc1234)",
+		"CLIENT_SHA256=" + strings.Repeat("3", 64),
 	}, "\n")
 	runner = &fakeHubCmdSSHRunner{probeBefore: probeSHAMismatch}
 	newHubRemoteRunner = func() remote.SSHRunner { return runner }
@@ -688,6 +707,9 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 		"EXEC_EXISTS=1",
 		"EXEC_VER=v0.12.5 (abc1234)",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=1",
+		"CLIENT_VER=v0.12.5 (abc1234)",
 	}, "\n")
 	runner = &fakeHubCmdSSHRunner{probeBefore: probeCrossOS}
 	newHubRemoteRunner = func() remote.SSHRunner { return runner }

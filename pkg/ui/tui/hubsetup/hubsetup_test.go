@@ -92,6 +92,10 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 	if err := os.WriteFile(localExec, []byte("FAKE-STATIC-EXEC"), 0755); err != nil {
 		t.Fatalf("write fake executor binary: %v", err)
 	}
+	localClient := filepath.Join(dir, "golemmus")
+	if err := os.WriteFile(localClient, []byte("FAKE-CLIENT"), 0755); err != nil {
+		t.Fatalf("write fake client binary: %v", err)
+	}
 
 	runner := &fakeWizardRunner{
 		probeBefore: strings.Join([]string{
@@ -102,6 +106,8 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 			"BIN_EXISTS=0",
 			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 			"EXEC_EXISTS=0",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=0",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -115,6 +121,9 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 			"EXEC_EXISTS=1",
 			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -127,6 +136,7 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		LocalConfigPath:   localCfgPath,
 		LocalHubPath:      localBin,
 		LocalExecutorPath: localExec,
+		LocalClientPath:   localClient,
 		LocalVersion:      "v0.12.5",
 		LocalCommit:       "abc1234",
 		InitialHost:       "alice@devbox:2222",
@@ -137,6 +147,9 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		CrossCompileExecutorFn: func(_ context.Context, _, _, outPath string) error {
 			return os.WriteFile(outPath, []byte("CROSS-EXEC"), 0755)
 		},
+		CrossCompileClientFn: func(_ context.Context, _, _, outPath string) error {
+			return os.WriteFile(outPath, []byte("CROSS-CLIENT"), 0755)
+		},
 	})
 
 	// Step 1 -> Enter triggers ProbeRemote.
@@ -145,11 +158,11 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 		t.Fatalf("step = %v, want stepProbing", m.Step())
 	}
 	m, _ = runCmd(m, cmd)
-	if m.Step() != stepBinaryReview || m.compatStatus != remote.CompatMissing || m.execCompatStatus != remote.CompatMissing {
-		t.Fatalf("after probe: step=%v compat=%v execCompat=%v", m.Step(), m.compatStatus, m.execCompatStatus)
+	if m.Step() != stepBinaryReview || m.compatStatus != remote.CompatMissing || m.execCompatStatus != remote.CompatMissing || m.clientCompatStatus != remote.CompatMissing {
+		t.Fatalf("after probe: step=%v compat=%v execCompat=%v clientCompat=%v", m.Step(), m.compatStatus, m.execCompatStatus, m.clientCompatStatus)
 	}
-	if !strings.Contains(m.View(), "Hub:") || !strings.Contains(m.View(), "Executor:") {
-		t.Fatalf("binary review should show both Hub and Executor status:\n%s", m.View())
+	if !strings.Contains(m.View(), "Client:") || !strings.Contains(m.View(), "Hub:") || !strings.Contains(m.View(), "Executor:") {
+		t.Fatalf("binary review should show Client, Hub, and Executor status:\n%s", m.View())
 	}
 
 	// Step 2 -> Enter installs binaries + idle daemon shutdown and lands on stepConfigMissing.
@@ -252,6 +265,9 @@ func TestHubSetupLocalCopyIsOptionalAndSkipWorks(t *testing.T) {
 			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 			"EXEC_EXISTS=1",
 			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -306,6 +322,9 @@ func TestHubSetupExistingConfigKeepAndVerify(t *testing.T) {
 			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 			"EXEC_EXISTS=1",
 			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=1",
 		}, "\n"),
@@ -366,6 +385,9 @@ hub:
 			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 			"EXEC_EXISTS=1",
 			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=1",
 		}, "\n"),
@@ -528,7 +550,7 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 	if runtime.GOOS == "darwin" {
 		otherOS = "linux"
 	}
-	hubCompiles, execCompiles := 0, 0
+	hubCompiles, execCompiles, clientCompiles := 0, 0, 0
 	runner := &fakeWizardRunner{
 		probeBefore: strings.Join([]string{
 			"OS=" + otherOS,
@@ -542,6 +564,10 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 			"EXEC_EXISTS=1",
 			"EXEC_VER=v0.12.5 (abc1234)",
 			"EXEC_SHA256=" + strings.Repeat("b", 64),
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
+			"CLIENT_SHA256=" + strings.Repeat("c", 64),
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -555,6 +581,9 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
 			"EXEC_EXISTS=1",
 			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
 			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
 			"CFG_EXISTS=0",
 		}, "\n"),
@@ -576,6 +605,10 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 			execCompiles++
 			return os.WriteFile(outPath, []byte("CROSS-EXEC"), 0o755)
 		},
+		CrossCompileClientFn: func(_ context.Context, _, _, outPath string) error {
+			clientCompiles++
+			return os.WriteFile(outPath, []byte("CROSS-CLIENT"), 0o755)
+		},
 	})
 	defer m.Close()
 
@@ -584,8 +617,8 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 	if m.Step() != stepBinaryReview {
 		t.Fatalf("step = %v, want stepBinaryReview", m.Step())
 	}
-	if m.compatStatus != remote.CompatOutdated || m.execCompatStatus != remote.CompatOutdated {
-		t.Fatalf("expected SHA-256 mismatch to mark both outdated, got hub=%v exec=%v", m.compatStatus, m.execCompatStatus)
+	if m.compatStatus != remote.CompatOutdated || m.execCompatStatus != remote.CompatOutdated || m.clientCompatStatus != remote.CompatOutdated {
+		t.Fatalf("expected SHA-256 mismatch to mark all outdated, got hub=%v exec=%v client=%v", m.compatStatus, m.execCompatStatus, m.clientCompatStatus)
 	}
 	if !strings.Contains(m.View(), "checksum differs") {
 		t.Fatalf("expected checksum mismatch in binary review view:\n%s", m.View())
@@ -597,8 +630,8 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 	if m.Step() != stepConfigMissing {
 		t.Fatalf("step after install = %v (err=%q), want stepConfigMissing", m.Step(), m.errMsg)
 	}
-	if hubCompiles != 1 || execCompiles != 1 {
-		t.Fatalf("expected zero double-compile, got hub=%d exec=%d", hubCompiles, execCompiles)
+	if hubCompiles != 1 || execCompiles != 1 || clientCompiles != 1 {
+		t.Fatalf("expected zero double-compile, got hub=%d exec=%d client=%d", hubCompiles, execCompiles, clientCompiles)
 	}
 
 	// 2. Cross-OS without local source or custom hooks displays SHA256Notice on stepBinaryReview.

@@ -45,8 +45,10 @@ type ConfigCheckReport struct {
 type InstallOptions struct {
 	LocalHubPath           string
 	LocalExecutorPath      string
+	LocalClientPath        string
 	PreparedHubPath        string
 	PreparedExecutorPath   string
+	PreparedClientPath     string
 	LocalSourceDir         string
 	LocalVersion           string
 	LocalCommit            string
@@ -54,6 +56,7 @@ type InstallOptions struct {
 	LocalGOARCH            string
 	CrossCompileFn         func(ctx context.Context, goos, goarch, outPath string) error
 	CrossCompileExecutorFn func(ctx context.Context, goos, goarch, outPath string) error
+	CrossCompileClientFn   func(ctx context.Context, goos, goarch, outPath string) error
 	Progress               func(stage string)
 }
 
@@ -65,6 +68,8 @@ type PreparedBinaries struct {
 	HubSHA256      string
 	ExecutorPath   string
 	ExecutorSHA256 string
+	ClientPath     string
+	ClientSHA256   string
 	SHA256Notice   string
 	tempFiles      []string
 }
@@ -129,12 +134,21 @@ func PrepareRemoteCheck(ctx context.Context, probe *RemoteProbe, opts InstallOpt
 				}
 			}
 		}
+		if opts.LocalClientPath != "" {
+			if info, err := os.Stat(opts.LocalClientPath); err == nil && !info.IsDir() {
+				if sum, err := FileSHA256(opts.LocalClientPath); err == nil {
+					prepared.ClientPath = opts.LocalClientPath
+					prepared.ClientSHA256 = sum
+				}
+			}
+		}
 		return prepared, nil
 	}
 
 	canCrossHub := probe.OS != "" && probe.GoArch != "" && (opts.CrossCompileFn != nil || opts.LocalSourceDir != "")
 	canCrossExec := probe.OS != "" && probe.GoArch != "" && (opts.CrossCompileExecutorFn != nil || opts.LocalSourceDir != "")
-	if !canCrossHub && !canCrossExec {
+	canCrossClient := probe.OS != "" && probe.GoArch != "" && (opts.CrossCompileClientFn != nil || opts.LocalSourceDir != "")
+	if !canCrossHub && !canCrossExec && !canCrossClient {
 		platform := strings.Trim(probe.OS+"/"+probe.GoArch, "/")
 		if platform == "" {
 			platform = "unknown"
@@ -199,6 +213,22 @@ func PrepareRemoteCheck(ctx context.Context, probe *RemoteProbe, opts InstallOpt
 		}
 	}
 
+	if canCrossClient {
+		p, sum, err := buildAndHash("golemmus", "./cmd/golemmus", opts.CrossCompileClientFn)
+		if err != nil {
+			if probe.GoVersion == "" {
+				_ = prepared.Close()
+				return nil, err
+			}
+			if prepared.SHA256Notice == "" {
+				prepared.SHA256Notice = fmt.Sprintf("cross-compile for %s/%s failed (%v): verified by version/commit only", probe.OS, probe.GoArch, err)
+			}
+		} else {
+			prepared.ClientPath = p
+			prepared.ClientSHA256 = sum
+		}
+	}
+
 	return prepared, nil
 }
 
@@ -252,9 +282,9 @@ func InstallOrUpdateHubBinary(ctx context.Context, runner SSHRunner, target Targ
 	return ProbeRemote(ctx, runner, target)
 }
 
-// InstallOrUpdateRemoteBinaries installs or updates both golemmus-hub and a
-// static golemmus-executor into probe.BinDir, then re-probes the remote host
-// to verify both installed versions.
+// InstallOrUpdateRemoteBinaries installs or updates golemmus-hub, a static
+// golemmus-executor, and the golemmus client binary into probe.BinDir, then
+// re-probes the remote host to verify all installed versions.
 func InstallOrUpdateRemoteBinaries(ctx context.Context, runner SSHRunner, target Target, probe *RemoteProbe, opts InstallOptions) (*RemoteProbe, error) {
 	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-hub", "./cmd/golemmus-hub", opts.PreparedHubPath, opts.LocalHubPath, opts.CrossCompileFn, false); err != nil {
 		return nil, err
@@ -262,7 +292,10 @@ func InstallOrUpdateRemoteBinaries(ctx context.Context, runner SSHRunner, target
 	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus-executor", "./cmd/golemmus-executor", opts.PreparedExecutorPath, opts.LocalExecutorPath, opts.CrossCompileExecutorFn, true); err != nil {
 		return nil, err
 	}
-	opts.emit("Verifying installed golemmus-hub and golemmus-executor...")
+	if err := installOneRemoteBinary(ctx, runner, target, probe, opts, "golemmus", "./cmd/golemmus", opts.PreparedClientPath, opts.LocalClientPath, opts.CrossCompileClientFn, false); err != nil {
+		return nil, err
+	}
+	opts.emit("Verifying installed golemmus, golemmus-hub, and golemmus-executor...")
 	return ProbeRemote(ctx, runner, target)
 }
 

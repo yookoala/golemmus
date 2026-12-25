@@ -30,6 +30,7 @@ type Options struct {
 	LocalConfigPath        string
 	LocalHubPath           string
 	LocalExecutorPath      string
+	LocalClientPath        string
 	LocalSourceDir         string
 	LocalVersion           string
 	LocalCommit            string
@@ -39,6 +40,7 @@ type Options struct {
 	InitialPresetName      string
 	CrossCompileFn         func(ctx context.Context, goos, goarch, outPath string) error
 	CrossCompileExecutorFn func(ctx context.Context, goos, goarch, outPath string) error
+	CrossCompileClientFn   func(ctx context.Context, goos, goarch, outPath string) error
 }
 
 type step int
@@ -135,8 +137,10 @@ type Model struct {
 	prepared         *remote.PreparedBinaries
 	compatStatus     remote.CompatStatus
 	compatReason     string
-	execCompatStatus remote.CompatStatus
-	execCompatReason string
+	execCompatStatus   remote.CompatStatus
+	execCompatReason   string
+	clientCompatStatus remote.CompatStatus
+	clientCompatReason string
 	shutdownWarning  string
 
 	// Step 3: Remote Config & Provider
@@ -298,13 +302,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.probe = msg.probe
 		m.prepared = msg.prepared
-		var hubSHA, execSHA string
+		var hubSHA, execSHA, clientSHA string
 		if m.prepared != nil {
 			hubSHA = m.prepared.HubSHA256
 			execSHA = m.prepared.ExecutorSHA256
+			clientSHA = m.prepared.ClientSHA256
 		}
 		m.compatStatus, m.compatReason = remote.CheckCompatibilityWithSHA256(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit, hubSHA)
 		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibilityWithSHA256(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit), execSHA)
+		m.clientCompatStatus, m.clientCompatReason = remote.CheckClientCompatibilityWithSHA256(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit), clientSHA)
 		m.errMsg = ""
 		m.step = stepBinaryReview
 		return m, nil
@@ -315,15 +321,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.probe = msg.probe
-		var hubSHA, execSHA string
+		var hubSHA, execSHA, clientSHA string
 		if m.prepared != nil {
 			hubSHA = m.prepared.HubSHA256
 			execSHA = m.prepared.ExecutorSHA256
+			clientSHA = m.prepared.ClientSHA256
 			_ = m.prepared.Close()
 			m.prepared = nil
 		}
 		m.compatStatus, m.compatReason = remote.CheckCompatibilityWithSHA256(msg.probe, m.opts.LocalVersion, m.opts.LocalCommit, hubSHA)
 		m.execCompatStatus, m.execCompatReason = remote.CheckExecutorCompatibilityWithSHA256(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit), execSHA)
+		m.clientCompatStatus, m.clientCompatReason = remote.CheckClientCompatibilityWithSHA256(msg.probe, formatLocalVersion(m.opts.LocalVersion, m.opts.LocalCommit), clientSHA)
 		m.shutdownWarning = msg.shutdownWarning
 		m.errMsg = ""
 		return m.enterConfigStep()
@@ -525,7 +533,9 @@ func (m *Model) syncTargetFocus() {
 }
 
 func (m Model) binariesUpToDate() bool {
-	return m.compatStatus == remote.CompatUpToDate && m.execCompatStatus == remote.CompatUpToDate
+	return m.compatStatus == remote.CompatUpToDate &&
+		m.execCompatStatus == remote.CompatUpToDate &&
+		m.clientCompatStatus == remote.CompatUpToDate
 }
 
 func formatLocalVersion(ver, commit string) string {
@@ -554,7 +564,7 @@ func (m Model) handleBinaryReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.enterConfigStep()
 		}
 		m.step = stepInstalling
-		m.statusMsg = "Installing/updating golemmus-hub and golemmus-executor..."
+		m.statusMsg = "Installing/updating golemmus, golemmus-hub, and golemmus-executor..."
 		m.errMsg = ""
 		return m, m.runInstallCmd()
 	case "s":
@@ -781,11 +791,13 @@ func (m Model) runProbeCmd() tea.Cmd {
 	installOpts := remote.InstallOptions{
 		LocalHubPath:           m.opts.LocalHubPath,
 		LocalExecutorPath:      m.opts.LocalExecutorPath,
+		LocalClientPath:        m.opts.LocalClientPath,
 		LocalSourceDir:         m.opts.LocalSourceDir,
 		LocalVersion:           m.opts.LocalVersion,
 		LocalCommit:            m.opts.LocalCommit,
 		CrossCompileFn:         m.opts.CrossCompileFn,
 		CrossCompileExecutorFn: m.opts.CrossCompileExecutorFn,
+		CrossCompileClientFn:   m.opts.CrossCompileClientFn,
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -808,21 +820,25 @@ func (m Model) runInstallCmd() tea.Cmd {
 	runner := m.opts.Runner
 	target := m.target
 	probe := m.probe
-	var prepHub, prepExec string
+	var prepHub, prepExec, prepClient string
 	if m.prepared != nil {
 		prepHub = m.prepared.HubPath
 		prepExec = m.prepared.ExecutorPath
+		prepClient = m.prepared.ClientPath
 	}
 	opts := remote.InstallOptions{
 		LocalHubPath:           m.opts.LocalHubPath,
 		LocalExecutorPath:      m.opts.LocalExecutorPath,
+		LocalClientPath:        m.opts.LocalClientPath,
 		PreparedHubPath:        prepHub,
 		PreparedExecutorPath:   prepExec,
+		PreparedClientPath:     prepClient,
 		LocalSourceDir:         m.opts.LocalSourceDir,
 		LocalVersion:           m.opts.LocalVersion,
 		LocalCommit:            m.opts.LocalCommit,
 		CrossCompileFn:         m.opts.CrossCompileFn,
 		CrossCompileExecutorFn: m.opts.CrossCompileExecutorFn,
+		CrossCompileClientFn:   m.opts.CrossCompileClientFn,
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -967,6 +983,7 @@ func (m Model) View() string {
 		if m.probe != nil {
 			b.WriteString(fmt.Sprintf("Host:         %s (%s/%s)\n", m.target.Host, m.probe.OS, m.probe.GoArch))
 			b.WriteString(fmt.Sprintf("Install Dir:  %s\n", m.probe.BinDir))
+			b.WriteString(fmt.Sprintf("Client:       %s — %s\n", m.clientCompatStatus, m.clientCompatReason))
 			b.WriteString(fmt.Sprintf("Hub:          %s — %s\n", m.compatStatus, m.compatReason))
 			b.WriteString(fmt.Sprintf("Executor:     %s — %s\n", m.execCompatStatus, m.execCompatReason))
 			if m.prepared != nil && m.prepared.SHA256Notice != "" {
@@ -977,7 +994,7 @@ func (m Model) View() string {
 		if m.binariesUpToDate() {
 			b.WriteString(okStyle.Render("Enter continue to config check"))
 		} else {
-			b.WriteString(mutedStyle.Render("Enter install/update golemmus-hub & golemmus-executor · Esc back"))
+			b.WriteString(mutedStyle.Render("Enter install/update golemmus, golemmus-hub & golemmus-executor · Esc back"))
 		}
 
 	case stepInstalling:

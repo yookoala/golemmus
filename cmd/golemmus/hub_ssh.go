@@ -466,12 +466,14 @@ func checkAndPromptRemoteHubUpdate(
 	localFullVer := currentVersion()
 	localHub, _ := hubBinaryPath()
 	localExec, _ := executorBinaryPath()
+	localClient, _ := clientBinaryPath()
 	sourceDir := hubLocalSourceDir()
 
 	prepCtx, cancelPrep := context.WithTimeout(ctx, 2*time.Minute)
 	prepared, prepErr := remote.PrepareRemoteCheck(prepCtx, probe, remote.InstallOptions{
 		LocalHubPath:      localHub,
 		LocalExecutorPath: localExec,
+		LocalClientPath:   localClient,
 		LocalSourceDir:    sourceDir,
 		LocalVersion:      localVer,
 		LocalCommit:       localCommit,
@@ -491,7 +493,8 @@ func checkAndPromptRemoteHubUpdate(
 
 	hubStatus, hubReason := remote.CheckCompatibilityWithSHA256(probe, localVer, localCommit, prepared.HubSHA256)
 	execStatus, execReason := remote.CheckExecutorCompatibilityWithSHA256(probe, localFullVer, prepared.ExecutorSHA256)
-	if hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate {
+	clientStatus, clientReason := remote.CheckClientCompatibilityWithSHA256(probe, localFullVer, prepared.ClientSHA256)
+	if hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate && clientStatus == remote.CompatUpToDate {
 		return nil
 	}
 
@@ -502,6 +505,7 @@ func checkAndPromptRemoteHubUpdate(
 	}
 
 	fmt.Fprintf(out, "\nRemote host %s (%s/%s) binaries do not match local %s:\n", label, probe.OS, probe.GoArch, localFullVer)
+	fmt.Fprintf(out, "  golemmus:          %s — %s\n", clientStatus, clientReason)
 	fmt.Fprintf(out, "  golemmus-hub:      %s — %s\n", hubStatus, hubReason)
 	fmt.Fprintf(out, "  golemmus-executor: %s — %s\n", execStatus, execReason)
 	if allowContinue {
@@ -522,8 +526,10 @@ func checkAndPromptRemoteHubUpdate(
 		after, installErr := remote.InstallOrUpdateRemoteBinaries(installCtx, runner, rt, probe, remote.InstallOptions{
 			LocalHubPath:         localHub,
 			LocalExecutorPath:    localExec,
+			LocalClientPath:      localClient,
 			PreparedHubPath:      prepared.HubPath,
 			PreparedExecutorPath: prepared.ExecutorPath,
+			PreparedClientPath:   prepared.ClientPath,
 			LocalSourceDir:       sourceDir,
 			LocalVersion:         localVer,
 			LocalCommit:          localCommit,

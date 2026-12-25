@@ -64,10 +64,12 @@ func newHubSetupCommand() *cobra.Command {
 			}
 			localHub, _ := hubBinaryPath()
 			localExec, _ := executorBinaryPath()
+			localClient, _ := clientBinaryPath()
 			localVer, localCommit := currentVersionParts()
 			opts := hubsetup.Options{
 				LocalHubPath:      localHub,
 				LocalExecutorPath: localExec,
+				LocalClientPath:   localClient,
 				LocalSourceDir:    hubLocalSourceDir(),
 				LocalVersion:      localVer,
 				LocalCommit:       localCommit,
@@ -133,7 +135,7 @@ func newHubUpdateCommand() *cobra.Command {
 	var checkFlag bool
 	cmd := &cobra.Command{
 		Use:   "update [target]",
-		Short: "Update remote golemmus-hub and golemmus-executor binaries over SSH",
+		Short: "Update remote golemmus, golemmus-hub, and golemmus-executor binaries over SSH",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if allFlag && len(args) > 0 {
@@ -208,6 +210,7 @@ func newHubUpdateCommand() *cobra.Command {
 			}
 			localHub, _ := hubBinaryPath()
 			localExec, _ := executorBinaryPath()
+			localClient, _ := clientBinaryPath()
 			localVer, localCommit := currentVersionParts()
 			localFullVer := currentVersion()
 			sourceDir := hubLocalSourceDir()
@@ -220,6 +223,7 @@ func newHubUpdateCommand() *cobra.Command {
 				if err := updateOneRemoteTarget(ctx, runner, entry.label, entry.target, out, remoteUpdateConfig{
 					localHubPath:      localHub,
 					localExecutorPath: localExec,
+					localClientPath:   localClient,
 					localSourceDir:    sourceDir,
 					localVersion:      localVer,
 					localCommit:       localCommit,
@@ -245,6 +249,7 @@ func newHubUpdateCommand() *cobra.Command {
 type remoteUpdateConfig struct {
 	localHubPath      string
 	localExecutorPath string
+	localClientPath   string
 	localSourceDir    string
 	localVersion      string
 	localCommit       string
@@ -266,6 +271,7 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	prepared, prepErr := remote.PrepareRemoteCheck(prepCtx, probe, remote.InstallOptions{
 		LocalHubPath:      cfg.localHubPath,
 		LocalExecutorPath: cfg.localExecutorPath,
+		LocalClientPath:   cfg.localClientPath,
 		LocalSourceDir:    cfg.localSourceDir,
 		LocalVersion:      cfg.localVersion,
 		LocalCommit:       cfg.localCommit,
@@ -281,9 +287,11 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 
 	hubStatus, hubReason := remote.CheckCompatibilityWithSHA256(probe, cfg.localVersion, cfg.localCommit, prepared.HubSHA256)
 	execStatus, execReason := remote.CheckExecutorCompatibilityWithSHA256(probe, cfg.localFullVersion, prepared.ExecutorSHA256)
+	clientStatus, clientReason := remote.CheckClientCompatibilityWithSHA256(probe, cfg.localFullVersion, prepared.ClientSHA256)
 
 	fmt.Fprintf(out, "  Local version:      %s\n", cfg.localFullVersion)
 	fmt.Fprintf(out, "  Remote platform:    %s/%s (%s)\n", probe.OS, probe.GoArch, probe.BinDir)
+	fmt.Fprintf(out, "  golemmus:           %s — %s\n", clientStatus, clientReason)
 	fmt.Fprintf(out, "  golemmus-hub:       %s — %s\n", hubStatus, hubReason)
 	fmt.Fprintf(out, "  golemmus-executor:  %s — %s\n", execStatus, execReason)
 	if prepared.SHA256Notice != "" {
@@ -293,7 +301,7 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	if cfg.checkOnly {
 		return nil
 	}
-	if !cfg.force && hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate {
+	if !cfg.force && hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate && clientStatus == remote.CompatUpToDate {
 		fmt.Fprintln(out, "  Already up to date.")
 		return nil
 	}
@@ -303,8 +311,10 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	after, err := remote.InstallOrUpdateRemoteBinaries(installCtx, runner, target, probe, remote.InstallOptions{
 		LocalHubPath:         cfg.localHubPath,
 		LocalExecutorPath:    cfg.localExecutorPath,
+		LocalClientPath:      cfg.localClientPath,
 		PreparedHubPath:      prepared.HubPath,
 		PreparedExecutorPath: prepared.ExecutorPath,
+		PreparedClientPath:   prepared.ClientPath,
 		LocalSourceDir:       cfg.localSourceDir,
 		LocalVersion:         cfg.localVersion,
 		LocalCommit:          cfg.localCommit,
@@ -318,6 +328,8 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 
 	newHubStatus, newHubReason := remote.CheckCompatibilityWithSHA256(after, cfg.localVersion, cfg.localCommit, prepared.HubSHA256)
 	newExecStatus, newExecReason := remote.CheckExecutorCompatibilityWithSHA256(after, cfg.localFullVersion, prepared.ExecutorSHA256)
+	newClientStatus, newClientReason := remote.CheckClientCompatibilityWithSHA256(after, cfg.localFullVersion, prepared.ClientSHA256)
+	fmt.Fprintf(out, "  Updated golemmus:          %s — %s\n", newClientStatus, newClientReason)
 	fmt.Fprintf(out, "  Updated golemmus-hub:      %s — %s\n", newHubStatus, newHubReason)
 	fmt.Fprintf(out, "  Updated golemmus-executor: %s — %s\n", newExecStatus, newExecReason)
 
