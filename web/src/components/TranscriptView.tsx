@@ -127,13 +127,18 @@ export function TranscriptView({
           <div class="transcript-items">
             {items.map((item) => {
               switch (item.kind) {
-                case "user_message":
+                case "user_message": {
+                  const authorLabel =
+                    item.author_name && item.author_name !== "local"
+                      ? item.author_name
+                      : "You";
                   return (
                     <div key={item.id} class="msg msg-user">
-                      <div class="msg-role">You</div>
+                      <div class="msg-role">{authorLabel}</div>
                       <div class="msg-user-text">{item.text || ""}</div>
                     </div>
                   );
+                }
                 case "reasoning":
                   return <ReasoningBlock key={item.id} item={item} />;
                 case "assistant_text":

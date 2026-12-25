@@ -15,6 +15,7 @@ import type {
   SandboxStartParams,
   SelectionOption,
   SelectionRequest,
+  SessionParticipant,
   SessionRole,
   SessionRuntimeInfo,
   SessionsAttachResult,
@@ -89,6 +90,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const [queuePaused, setQueuePaused] = useState(true);
   const [queueItems, setQueueItems] = useState<QueueItemView[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [participants, setParticipants] = useState<SessionParticipant[]>([]);
 
   const [sessionIOOpen, setSessionIOOpen] = useState(false);
   const [connected, setConnected] = useState(false);
@@ -192,6 +194,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       setActiveSessionId(res.session_id);
       activeSessionRef.current = res.session_id;
       setActiveRole(res.role);
+      setParticipants(res.participants ?? []);
       setPauseState(res.pause_state ?? "active");
       setPauseBlockers(res.pause_blockers ?? []);
       setIsRunning(false);
@@ -332,6 +335,12 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
               setActiveRole(st.role);
             }
             setIsRunning(st.state === "running");
+          }
+        });
+
+        client.onSessionPresence((presence) => {
+          if (presence.session_id === activeSessionRef.current) {
+            setParticipants(presence.participants ?? []);
           }
         });
 
@@ -524,6 +533,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       if (activeSessionId === s.id) {
         setActiveSessionId(null);
         setActiveRole("");
+        setParticipants([]);
         setPauseState("active");
         setPauseBlockers([]);
         setItems([]);
@@ -544,6 +554,9 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     try {
       const res = await client.sessionsTakeover(activeSessionId);
       setActiveRole(res.role);
+      if (res.participants) {
+        setParticipants(res.participants);
+      }
       setPauseState(res.pause_state ?? "active");
       setPauseBlockers(res.pause_blockers ?? []);
       if (res.attach_id) {
@@ -614,10 +627,11 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       }
     }
     const turnId = `web-${Date.now()}`;
+    const optimisticId = `user:${turnId}`;
     setItems((prev) => [
       ...prev,
       {
-        id: `local-user-${turnId}`,
+        id: optimisticId,
         turn_id: turnId,
         kind: "user_message",
         state: "succeeded",
@@ -629,8 +643,12 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     setIsRunning(true);
     setPhase("sending");
     try {
-      await client.sendUserMessage(text, turnId);
+      const res = await client.sendUserMessage(text, turnId);
+      if (res?.queued) {
+        setItems((prev) => prev.filter((it) => it.id !== optimisticId));
+      }
     } catch (err) {
+      setItems((prev) => prev.filter((it) => it.id !== optimisticId));
       setIsRunning(false);
       setStatusBanner(err instanceof Error ? err.message : String(err));
     }
@@ -965,6 +983,14 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             >
               Export/Import
             </button>
+            {participants.length > 1 && (
+              <span
+                class="role-pill"
+                title={participants.map((p) => `${p.display_name} (${p.role})`).join(", ")}
+              >
+                {participants.length} users: {participants.map((p) => p.display_name).join(", ")}
+              </span>
+            )}
             {activeRole && (
               <span
                 class={`role-pill ${

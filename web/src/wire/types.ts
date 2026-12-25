@@ -18,13 +18,45 @@ export interface WireNotification<T = unknown> {
   params: T;
 }
 
+export interface Principal {
+  user_id: string;
+  display_name: string;
+  role?: string;
+  client_id?: string;
+  client_kind?: string;
+}
+
+export interface SessionParticipant {
+  user_id: string;
+  display_name: string;
+  client_id: string;
+  client_kind?: string;
+  role: SessionRole;
+}
+
+export interface SessionPresenceParams {
+  session_id: string;
+  participants: SessionParticipant[];
+}
+
+export interface SendResult {
+  accepted: boolean;
+  queued?: boolean;
+  turn_id?: string;
+}
+
 export interface AuthParams {
   token: string;
+  username?: string;
+  display_name?: string;
+  client_id?: string;
+  client_kind?: string;
 }
 
 export interface AuthResult {
   ok: boolean;
   protocol_version?: number;
+  user?: Principal;
 }
 
 export interface PingResult {
@@ -48,6 +80,7 @@ export interface SessionSummary {
 export interface SessionRuntimeInfo extends SessionSummary {
   live: boolean;
   state: SessionLifecycleState;
+  participants?: SessionParticipant[];
 }
 
 export interface OutputChunk {
@@ -126,6 +159,8 @@ export interface TranscriptItem {
   target_item_id?: string;
   model?: string;
   provider?: string;
+  author_id?: string;
+  author_name?: string;
   tool?: ToolInvocation;
   started_at?: string;
   finished_at?: string;
@@ -175,6 +210,7 @@ export interface SessionsAttachResult {
   pause_state?: PauseState;
   pause_blockers?: string[];
   speed_stats?: SpeedStats;
+  participants?: SessionParticipant[];
 }
 
 export interface TranscriptTailParams {
@@ -312,6 +348,8 @@ export interface EventFrame {
   kind: string;
   actor_id: string;
   actor_type: ActorTypeValue;
+  author_id?: string;
+  author_name?: string;
   turn_id?: string;
   generation_id?: string;
   generation_state?: string;
@@ -586,6 +624,8 @@ export interface QueueItemView {
   text: string;
   state: ItemState;
   auto_count: number;
+  author_id?: string;
+  author_name?: string;
   created_at: string;
   updated_at: string;
   doing_since: string;
@@ -611,6 +651,8 @@ export interface QueuePromptParams {
   text: string;
   model_id?: string;
   provider_name?: string;
+  author_id?: string;
+  author_name?: string;
   created_at?: string;
 }
 

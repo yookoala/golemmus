@@ -151,4 +151,37 @@ describe("applyEventToTranscript", () => {
     expect(items[0].kind).toBe("user_message");
     expect(items[0].text).toBe("run full verification");
   });
+
+  it("applies user_prompt events idempotently with author attribution", () => {
+    const ev = {
+      seq: 10,
+      kind: "user_prompt",
+      actor_id: "agent-1",
+      actor_type: 2 as const,
+      author_id: "alice",
+      author_name: "Alice",
+      turn_id: "turn-remote-1",
+      content: "hello from alice",
+      model_state: { provider_key: "p", provider_name: "Prov", model_id: "m1" },
+      type: 0 as never,
+      end: false,
+      occurred_at: "2026-12-25T00:00:00Z",
+    };
+
+    const once = applyEventToTranscript([], ev);
+    expect(once).toHaveLength(1);
+    expect(once[0]).toMatchObject({
+      id: "user:turn-remote-1",
+      turn_id: "turn-remote-1",
+      kind: "user_message",
+      text: "hello from alice",
+      author_id: "alice",
+      author_name: "Alice",
+      model: "m1",
+      provider: "Prov",
+    });
+
+    const twice = applyEventToTranscript(once, ev);
+    expect(twice).toHaveLength(1);
+  });
 });

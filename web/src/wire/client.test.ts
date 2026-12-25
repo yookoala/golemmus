@@ -290,4 +290,63 @@ describe("WireClient", () => {
     }
     await Promise.all([list, add, reorder, setPaused, send]);
   });
+
+  it("dispatches session_presence notifications and ignores malformed payloads", () => {
+    const transport = new MockTransport();
+    const client = new WireClient(transport);
+
+    const seen: unknown[] = [];
+    client.onSessionPresence((p) => seen.push(p));
+
+    transport.emitFrame({
+      method: "session_presence",
+      params: { session_id: "s1" }, // malformed: missing participants array
+    });
+    transport.emitFrame({
+      method: "session_presence",
+      params: {
+        session_id: "s1",
+        participants: [
+          {
+            user_id: "alice",
+            display_name: "Alice",
+            client_id: "c-1",
+            client_kind: "tui",
+            role: "controller",
+          },
+          {
+            user_id: "bob",
+            display_name: "Bob",
+            client_id: "c-2",
+            client_kind: "web",
+            role: "controller",
+          },
+        ],
+      },
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      session_id: "s1",
+      participants: [
+        { user_id: "alice", display_name: "Alice", role: "controller" },
+        { user_id: "bob", display_name: "Bob", role: "controller" },
+      ],
+    });
+  });
+
+  it("returns SendResult including queued flag from sendUserMessage", async () => {
+    const transport = new MockTransport();
+    const client = new WireClient(transport);
+
+    const pending = client.sendUserMessage("hello", "t-1");
+    const req = JSON.parse(transport.sent[0]);
+    expect(req.method).toBe("send");
+    transport.emitFrame({
+      id: req.id,
+      result: { accepted: true, queued: true },
+    });
+    const res = await pending;
+    expect(res).toEqual({ accepted: true, queued: true });
+  });
 });

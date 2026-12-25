@@ -22,6 +22,33 @@ export function applyEventToTranscript(
     return items;
   }
 
+  if (ev.kind === "user_prompt") {
+    const text = (ev.content || "").trim();
+    if (!text) {
+      return items;
+    }
+    const itemId = ev.turn_id ? `user:${ev.turn_id}` : "";
+    if (itemId && items.some((it) => it.id === itemId)) {
+      return items;
+    }
+    return [
+      ...items,
+      {
+        id: itemId || `live-user-${ev.seq}`,
+        turn_id: ev.turn_id || `turn-${ev.seq}`,
+        kind: "user_message",
+        state: "succeeded",
+        text: ev.content || "",
+        model: ev.model_state?.model_id,
+        provider: ev.model_state?.provider_name,
+        author_id: ev.author_id,
+        author_name: ev.author_name,
+        started_at: ev.occurred_at,
+        finished_at: ev.occurred_at,
+      },
+    ];
+  }
+
   if (ev.kind === "command" && ev.command) {
     if (
       (ev.command.name === "models" || ev.command.name === "agents") &&
@@ -254,6 +281,8 @@ export function applyQueuePromptToTranscript(
       text,
       model: prompt.model_id,
       provider: prompt.provider_name,
+      author_id: prompt.author_id,
+      author_name: prompt.author_name,
       started_at: ts,
       finished_at: ts,
     },

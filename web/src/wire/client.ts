@@ -2,6 +2,7 @@ import type { TransportDiagnostics, WireTransport } from "./transport";
 import {
   MIN_PROTOCOL_VERSION,
   type AgentRequest,
+  type AuthParams,
   type AuthResult,
   type BashJobInspectResult,
   type BashJobsStateResult,
@@ -30,6 +31,8 @@ import {
   type RewindTimelineResult,
   type SandboxStartParams,
   type SandboxStartResult,
+  type SendResult,
+  type SessionPresenceParams,
   type SessionRuntimeInfo,
   type SessionsExportParams,
   type SessionsExportResult,
@@ -86,6 +89,7 @@ export class WireClient {
   private eventGapListeners = new Set<(gap: EventGapParams, needTailRefresh: boolean) => void>();
   private sessionStatusListeners = new Set<(status: SessionStatus) => void>();
   private sessionStateListeners = new Set<(state: SessionStateParams) => void>();
+  private sessionPresenceListeners = new Set<(presence: SessionPresenceParams) => void>();
   private transcriptResetListeners = new Set<(reset: TranscriptResetParams) => void>();
   private queueUpdateListeners = new Set<(update: QueueUpdateParams) => void>();
   private queueNoticeListeners = new Set<(notice: QueueNoticeParams) => void>();
@@ -129,6 +133,11 @@ export class WireClient {
   onSessionState(fn: (state: SessionStateParams) => void): () => void {
     this.sessionStateListeners.add(fn);
     return () => this.sessionStateListeners.delete(fn);
+  }
+
+  onSessionPresence(fn: (presence: SessionPresenceParams) => void): () => void {
+    this.sessionPresenceListeners.add(fn);
+    return () => this.sessionPresenceListeners.delete(fn);
   }
 
   onTranscriptReset(fn: (reset: TranscriptResetParams) => void): () => void {
@@ -191,8 +200,12 @@ export class WireClient {
     });
   }
 
-  async authenticate(token: string): Promise<AuthResult> {
-    const res = await this.call<AuthResult>("auth", { token });
+  async authenticate(
+    token: string,
+    identity?: Omit<AuthParams, "token">
+  ): Promise<AuthResult> {
+    const params: AuthParams = { token, ...identity };
+    const res = await this.call<AuthResult>("auth", params);
     if (!res?.ok) {
       throw new Error("authentication failed");
     }
@@ -263,11 +276,11 @@ export class WireClient {
     return this.call<TranscriptTailResult>("transcript_tail", params);
   }
 
-  send(request: AgentRequest): Promise<{ accepted: boolean }> {
-    return this.call<{ accepted: boolean }>("send", { request });
+  send(request: AgentRequest): Promise<SendResult> {
+    return this.call<SendResult>("send", { request });
   }
 
-  sendUserMessage(content: string, turnId?: string): Promise<{ accepted: boolean }> {
+  sendUserMessage(content: string, turnId?: string): Promise<SendResult> {
     return this.send({
       Kind: "user",
       Content: content,
@@ -275,7 +288,7 @@ export class WireClient {
     });
   }
 
-  sendCommand(command: UserCommand): Promise<{ accepted: boolean }> {
+  sendCommand(command: UserCommand): Promise<SendResult> {
     return this.send({
       Kind: "user_command",
       Command: command,
@@ -536,6 +549,16 @@ export class WireClient {
         const state = notif.params as SessionStateParams;
         for (const fn of this.sessionStateListeners) {
           fn(state);
+        }
+        break;
+      }
+      case "session_presence": {
+        const presence = notif.params as SessionPresenceParams;
+        if (!presence || !Array.isArray(presence.participants)) {
+          return;
+        }
+        for (const fn of this.sessionPresenceListeners) {
+          fn(presence);
         }
         break;
       }
