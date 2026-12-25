@@ -113,6 +113,7 @@ type EventKind string
 
 const (
 	EventKindTurn          EventKind = "turn"
+	EventKindUserPrompt    EventKind = "user_prompt"
 	EventKindCommand       EventKind = "command"
 	EventKindSelection     EventKind = "selection"
 	EventKindModelState    EventKind = "model_state"

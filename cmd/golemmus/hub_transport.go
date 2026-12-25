@@ -16,9 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/hub"
 	"github.com/yookoala/golemmus/pkg/ui/tui"
+	"github.com/yookoala/golemmus/pkg/wire"
 )
 
 const (
@@ -418,6 +420,17 @@ func dialHubWithBackoff(ctx context.Context, address, token string, timeout time
 	}
 }
 
+func tuiAuthParams(token string) wire.AuthParams {
+	username := resolveTUIUsername(tuiUser)
+	return wire.AuthParams{
+		Token:       token,
+		Username:    username,
+		DisplayName: username,
+		ClientID:    uuid.NewString(),
+		ClientKind:  "tui",
+	}
+}
+
 func dialHubWithBackoffOnce(address, token string) (*tui.RemoteAgentClient, error) {
 	network := "unix"
 	if strings.Contains(address, ":") && !strings.Contains(address, "/") {
@@ -428,10 +441,12 @@ func dialHubWithBackoffOnce(address, token string) (*tui.RemoteAgentClient, erro
 		return nil, err
 	}
 	client := tui.NewRemoteAgentClient(conn)
-	if err := client.Authenticate(token); err != nil {
+	authParams := tuiAuthParams(token)
+	if err := client.AuthenticateWithIdentity(authParams); err != nil {
 		_ = client.Close()
 		return nil, err
 	}
+	client.SetAuthIdentity(authParams)
 	if err := client.Ping(); err != nil {
 		_ = client.Close()
 		return nil, err

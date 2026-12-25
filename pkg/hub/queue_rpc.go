@@ -33,7 +33,8 @@ func (h *Hub) handleQueueRPC(c *conn, method string, request wire.Request) (any,
 		if err := json.Unmarshal(request.Params, &p); err != nil {
 			return nil, fmt.Sprintf("invalid %s params: %v", method, err)
 		}
-		if _, err := runtime.Queue.Add(p.Text); err != nil {
+		principal := c.principal()
+		if _, err := runtime.Queue.AddWithAuthor(p.Text, principal.UserID, principal.DisplayName); err != nil {
 			return nil, err.Error()
 		}
 	case wire.MethodQueueEdit:

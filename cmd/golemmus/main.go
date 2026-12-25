@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
@@ -50,6 +51,22 @@ var tuiDir string
 
 // tuiSkipVersionCheck skips the pre-connect remote SSH version probe/prompt.
 var tuiSkipVersionCheck bool
+
+// tuiUser optionally overrides the username presented to the hub on auth.
+var tuiUser string
+
+func resolveTUIUsername(flagUser string) string {
+	if name := strings.TrimSpace(flagUser); name != "" {
+		return name
+	}
+	if name := strings.TrimSpace(os.Getenv("GOLEMMUS_USER")); name != "" {
+		return name
+	}
+	if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+		return strings.TrimSpace(u.Username)
+	}
+	return "local"
+}
 
 // runHubTUI is the hub-backed TUI launcher seam; production defaults to
 // tui.RunWithHub and tests can stub it to avoid opening /dev/tty.
@@ -476,6 +493,7 @@ func newTUICommand() *cobra.Command {
 	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to a hub preset name, ssh://[user@]host[:port][/path] URI, unix socket path, or host:port address")
 	command.Flags().StringVar(&tuiHubMode, "hub-mode", "", "Local hub lifecycle mode: semi-persistent (default) or ephemeral")
 	command.Flags().StringVar(&tuiDir, "dir", "", "Working directory for the session (remote project directory for SSH hubs)")
+	command.Flags().StringVar(&tuiUser, "user", "", "Username displayed to co-drivers on shared hub sessions (default: $GOLEMMUS_USER or OS username)")
 	command.Flags().BoolVar(&tuiSkipVersionCheck, "skip-version-check", false, "Skip pre-connect remote hub/executor version check for SSH targets")
 	command.Flags().StringVar(&proxyURL, "proxy", "", "Connect to a provider proxy URL")
 	command.Flags().StringVar(&proxyAPIKey, "proxy-api-key", "", "Authenticate to the provider proxy")

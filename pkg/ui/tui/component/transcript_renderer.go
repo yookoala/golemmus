@@ -106,6 +106,7 @@ type transcriptRenderCacheKey struct {
 	pauseState          agent.PauseState
 	model               string
 	provider            string
+	authorName          string
 	tool                bool
 	callID              string
 	name                string
@@ -1816,6 +1817,7 @@ func transcriptRenderCacheKeyFor(item transcript.Item, width int, capturedTableI
 	if item.Kind == transcript.KindUserMessage {
 		key.model = item.Model
 		key.provider = item.Provider
+		key.authorName = item.AuthorName
 		if item.StartedAt != nil {
 			key.userStartedAtSec = item.StartedAt.Unix()
 		}
@@ -1933,6 +1935,9 @@ func localDayKey(at time.Time) time.Time {
 func promptTitleSegment(item transcript.Item) string {
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(inputForeground)).Render("Prompt")
 	var spec []string
+	if item.AuthorName != "" && item.AuthorName != "local" {
+		spec = append(spec, item.AuthorName)
+	}
 	if item.Model != "" {
 		spec = append(spec, item.Model)
 	}

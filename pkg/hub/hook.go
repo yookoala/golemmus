@@ -571,25 +571,34 @@ func (rt *Runtime) dispatchAutoSend(item QueueItem, turnID string) error {
 // item can retry; it is shared by the auto-advance and manual-send dispatch
 // paths.
 func (rt *Runtime) dispatchClaimed(queue *Queue, item QueueItem, turnID string) error {
-	if _, err := rt.sendUserPrompt(turnID, item.Text); err != nil {
+	if _, err := rt.sendUserPromptWithAuthor(turnID, item.Text, item.AuthorID, item.AuthorName); err != nil {
 		queue.DemoteDoingToTodoOnError("user:" + turnID)
 		return err
 	}
 	return nil
 }
 
-// sendUserPrompt performs one hub-internal user-prompt submission: the same
-// bookkeeping handleSend applies to a client "send" — history initialisation,
-// the per-turn transcript commit, the agent send, and the rewind prompt
-// checkpoint — so an auto-advanced queue item becomes a first-class turn of
-// its own. It returns the submission's acceptance.
+// sendUserPrompt performs one hub-internal user-prompt submission.
 func (rt *Runtime) sendUserPrompt(turnID, text string) (accepted bool, err error) {
+	return rt.sendUserPromptWithAuthor(turnID, text, "", "")
+}
+
+func (rt *Runtime) sendUserPromptWithAuthor(turnID, text, authorID, authorName string) (accepted bool, err error) {
 	if rt.Agent == nil || strings.TrimSpace(text) == "" {
 		return false, fmt.Errorf("send user prompt: nothing to send")
 	}
 	if _, err := rt.ensureCoordinator(); err != nil {
 		return false, err
 	}
+	rt.sendMu.Lock()
+	defer rt.sendMu.Unlock()
+	if rt.hasActiveMainTurn() {
+		return false, fmt.Errorf("send user prompt: a turn is already in progress")
+	}
+	rt.turnMu.Lock()
+	rt.activeTurnID = turnID
+	rt.turnMu.Unlock()
+
 	rt.Agent.InitializeHistory()
 	preHistory, _ := rt.Agent.EncodeHistory()
 	rt.projMu.Lock()
@@ -600,7 +609,7 @@ func (rt *Runtime) sendUserPrompt(turnID, text string) (accepted bool, err error
 	itemID := "user:" + turnID
 	model := rt.Agent.ActiveModelState()
 	rt.projMu.Lock()
-	if err := rt.Projector.AppendUserMessageForTurn(itemID, turnID, text, model.ModelID, model.ProviderName); err != nil {
+	if err := rt.Projector.AppendUserMessageForTurnWithAuthor(itemID, turnID, text, model.ModelID, model.ProviderName, authorID, authorName); err != nil {
 		rt.Projector.AppendError(err)
 	}
 	rt.projMu.Unlock()
@@ -611,9 +620,16 @@ func (rt *Runtime) sendUserPrompt(turnID, text string) (accepted bool, err error
 		Text:         text,
 		ModelID:      model.ModelID,
 		ProviderName: model.ProviderName,
+		AuthorID:     authorID,
+		AuthorName:   authorName,
 		CreatedAt:    now,
 	})
 	if err := rt.Agent.Send(&agent.Request{Kind: agent.RequestKindUser, Content: text, TurnID: turnID}); err != nil {
+		rt.turnMu.Lock()
+		if rt.activeTurnID == turnID {
+			rt.activeTurnID = ""
+		}
+		rt.turnMu.Unlock()
 		return false, err
 	}
 	if tl := rt.currentTimeline(); tl != nil {
@@ -623,16 +639,14 @@ func (rt *Runtime) sendUserPrompt(turnID, text string) (accepted bool, err error
 }
 
 // OfferPromptToQueue routes a human prompt that arrived while the main
-// conversation is busy (the TUI's busy-state path, plan §6) to the
-// instruction queue instead of the agent. The offer is accepted when the
-// runtime's own turn tracking (the hub-side equivalent of the TUI's
-// g.Receiving) shows a turn in flight and the item was added; a false
-// return means the prompt should go to the agent as normal — which happens
-// exactly when no turn is in flight. An accepted offer emits the
-// user-visible confirmation notice through the queue notice path; the
-// queue_update notification the Add already fired confirms the item to
-// every client.
+// conversation is busy to the instruction queue instead of the agent.
 func (rt *Runtime) OfferPromptToQueue(text string) (offered bool) {
+	return rt.OfferPromptToQueueWithAuthor(text, "", "")
+}
+
+// OfferPromptToQueueWithAuthor routes a busy human prompt to the instruction
+// queue with optional author attribution.
+func (rt *Runtime) OfferPromptToQueueWithAuthor(text, authorID, authorName string) (offered bool) {
 	if rt.Queue == nil {
 		return false
 	}
@@ -642,7 +656,7 @@ func (rt *Runtime) OfferPromptToQueue(text string) (offered bool) {
 	if !busy {
 		return false
 	}
-	itemID, err := rt.Queue.Add(text)
+	itemID, err := rt.Queue.AddWithAuthor(text, authorID, authorName)
 	if err != nil {
 		return false
 	}

@@ -86,6 +86,28 @@ func (a *Agent) emitStandaloneEvent(event *Event) {
 	a.events.EmitStandalone(event)
 }
 
+// EmitUserPrompt publishes a sequenced user_prompt event through the agent's
+// event bus so every attached client observes the prompt in strict journal
+// order ahead of the turn's assistant tokens.
+func (a *Agent) EmitUserPrompt(turnID, content, authorID, authorName string, model *ModelState) {
+	if a == nil || a.events == nil {
+		return
+	}
+	var ms *ModelState
+	if model != nil {
+		copied := *model
+		ms = &copied
+	}
+	a.emitStandaloneEvent(&Event{
+		Kind:       EventKindUserPrompt,
+		TurnID:     turnID,
+		AuthorID:   authorID,
+		AuthorName: authorName,
+		ModelState: ms,
+		Content:    content,
+	})
+}
+
 func (a *Agent) setEventContext(turnID, generationID string) {
 	a.events.SetContext(turnID, generationID)
 }
@@ -191,6 +213,8 @@ type Event struct {
 	Kind            EventKind
 	ActorID         uuid.UUID
 	ActorType       ActorType
+	AuthorID        string `json:"author_id,omitempty"`
+	AuthorName      string `json:"author_name,omitempty"`
 	TurnID          string
 	GenerationID    string
 	GenerationState GenerationState

@@ -210,6 +210,7 @@ func (m *BasicStateModel) handleRewindExecuted(msg rewindExecutedMsg) (BasicStat
 	m.RateTracker.Reset()
 	m.HubSpeedStats = nil
 	m.Receiving = false
+	m.ActiveTurnID = ""
 	m.CancelRequested = false
 	m.TurnPhase = ""
 	m.LatestToken = ""
@@ -261,6 +262,7 @@ func (m *BasicStateModel) handleViewerTranscriptResynced(msg viewerTranscriptRes
 	m.RateTracker.Reset()
 	m.HubSpeedStats = nil
 	m.Receiving = false
+	m.ActiveTurnID = ""
 	m.CancelRequested = false
 	if m.tailPaging != nil {
 		m.tailPaging.pages = []wire.Window{msg.tail.Window}

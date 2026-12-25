@@ -48,6 +48,8 @@ type Item struct {
 	TargetItemID  ItemID             `json:"target_item_id,omitempty"`
 	Model         string             `json:"model,omitempty"`
 	Provider      string             `json:"provider,omitempty"`
+	AuthorID      string             `json:"author_id,omitempty"`
+	AuthorName    string             `json:"author_name,omitempty"`
 	Tool          *ToolInvocation    `json:"tool,omitempty"`
 	SubagentSetup *SubagentSetupInfo `json:"subagent_setup,omitempty"`
 	StartedAt     *time.Time         `json:"started_at,omitempty"`
@@ -295,6 +297,10 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 }
 
 func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text, model, provider string) error {
+	return t.AddUserMessageWithAuthor(itemID, turnID, text, model, provider, "", "")
+}
+
+func (t *Transcript) AddUserMessageWithAuthor(itemID ItemID, turnID TurnID, text, model, provider, authorID, authorName string) error {
 	// The turn start and the user item publish separately (as they did before
 	// the record was locked): observers see the opened turn and then the
 	// message carried on it.
@@ -308,9 +314,68 @@ func (t *Transcript) AddUserMessage(itemID ItemID, turnID TurnID, text, model, p
 	}
 	return t.mutate(func() error {
 		started := time.Now().Round(0)
-		t.appendItem(Item{ID: itemID, TurnID: turnID, Kind: KindUserMessage, State: StateSucceeded, Text: text, Model: model, Provider: provider, StartedAt: &started})
+		t.appendItem(Item{
+			ID:         itemID,
+			TurnID:     turnID,
+			Kind:       KindUserMessage,
+			State:      StateSucceeded,
+			Text:       text,
+			Model:      model,
+			Provider:   provider,
+			AuthorID:   authorID,
+			AuthorName: authorName,
+			StartedAt:  &started,
+		})
 		return nil
 	})
+}
+
+// RemoveItem removes an existing item by ID (used when rolling back an
+// optimistic local user bubble whose send was diverted to the queue). If the
+// item's turn has no remaining items or generations, the empty turn record is
+// also removed.
+func (t *Transcript) RemoveItem(id ItemID) bool {
+	if t == nil || id == "" {
+		return false
+	}
+	removed := false
+	_ = t.mutate(func() error {
+		idx, ok := t.itemIndex[id]
+		if !ok {
+			return errors.New("not found")
+		}
+		turnID := t.items[idx].TurnID
+		delete(t.itemIndex, id)
+		copy(t.items[idx:], t.items[idx+1:])
+		t.items[len(t.items)-1] = Item{}
+		t.items = t.items[:len(t.items)-1]
+		for i := idx; i < len(t.items); i++ {
+			t.itemIndex[t.items[i].ID] = i
+		}
+		if turnID != "" {
+			hasTurnRef := false
+			for _, item := range t.items {
+				if item.TurnID == turnID {
+					hasTurnRef = true
+					break
+				}
+			}
+			if !hasTurnRef {
+				for _, gen := range t.generations {
+					if gen.TurnID == turnID {
+						hasTurnRef = true
+						break
+					}
+				}
+			}
+			if !hasTurnRef {
+				delete(t.turns, turnID)
+			}
+		}
+		removed = true
+		return nil
+	})
+	return removed
 }
 
 func (t *Transcript) AddSubagentSetup(itemID ItemID, turnID TurnID, setup SubagentSetupInfo) error {

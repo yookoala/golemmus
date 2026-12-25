@@ -370,7 +370,11 @@ func (m QueueOverlayModel) View() string {
 					prefix = "▸ "
 				}
 				chip := itemStateChip(item, now)
-				text := fmt.Sprintf("%d. %s %s", row+1, chip, summarizeQueuePrompt(item.Text))
+				authorTag := ""
+				if item.AuthorName != "" && item.AuthorName != "local" {
+					authorTag = " [" + item.AuthorName + "]"
+				}
+				text := fmt.Sprintf("%d. %s %s%s", row+1, chip, summarizeQueuePrompt(item.Text), authorTag)
 				lines = append(lines, queueRowRender(innerWidth, prefix, text, chip, row == m.Cursor))
 			}
 		}

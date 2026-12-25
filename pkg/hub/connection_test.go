@@ -140,7 +140,7 @@ func waitForJournalAdvance(t *testing.T, rt *Runtime) {
 	t.Helper()
 	watched := rt.Journal.lastSeq()
 	deadline := time.Now().Add(15 * time.Second)
-	for rt.Journal.lastSeq() == watched {
+	for rt.Journal.lastSeq() == watched || rt.hasActiveMainTurn() {
 		if time.Now().After(deadline) {
 			dump := make([]byte, 8<<20)
 			n := runtime.Stack(dump, true)
@@ -196,19 +196,19 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("healthy attach: %v", err)
 	}
-	select {
-	case frame := <-healthy.frames:
-		if frame.ID != "attach-healthy" && frame.Method != wire.NotifySessionState {
-			t.Fatalf("unexpected healthy frame = %+v", frame)
+	for {
+		select {
+		case frame := <-healthy.frames:
+			if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifySessionPresence || frame.Method == wire.NotifyQueueUpdate {
+				continue
+			}
+			if frame.ID != "attach-healthy" || frame.Error != "" {
+				t.Fatalf("healthy attach response = %+v", frame)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("healthy client did not receive its attach response")
 		}
-		if frame.Method == wire.NotifySessionState {
-			frame = <-healthy.frames
-		}
-		if frame.ID != "attach-healthy" || frame.Error != "" {
-			t.Fatalf("healthy attach response = %+v", frame)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("healthy client did not receive its attach response")
+		break
 	}
 
 	subscribe := func(id string) wire.Request {
@@ -228,7 +228,7 @@ func TestHubSlowConnectionGapAndIsolation(t *testing.T) {
 	for {
 		select {
 		case frame := <-healthy.frames:
-			if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifyQueueUpdate {
+			if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifyQueueUpdate || frame.Method == wire.NotifySessionPresence {
 				continue
 			}
 			if frame.ID != "sub-healthy" || frame.Method != "" {

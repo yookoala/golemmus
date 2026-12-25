@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -338,7 +339,7 @@ func (s *supervisor) createSession(directory string, params wire.AttachParams, c
 		s.closeRuntimeNow(runtime)
 		return nil, wire.SessionSummary{}, errors.New("hub supervisor is closed")
 	}
-	runtime.controller = c
+	runtime.addController(c)
 	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 	s.mu.Unlock()
 	if !s.cfg.DefaultLocalExecutor {
@@ -423,7 +424,7 @@ func (s *supervisor) ensureCapacity() error {
 			if rt == nil || rt.isClosing() || rt.isClosed() || rt.idleSince.IsZero() {
 				continue
 			}
-			if rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+			if rt.hasActiveWork() || rt.hasControllers() || s.attachedConnCount(rt) > 0 {
 				continue
 			}
 			if victim == nil || rt.idleSince.Before(victim.idleSince) {
@@ -452,7 +453,7 @@ func (s *supervisor) evictIfIdle(rt *Runtime) bool {
 		return false
 	}
 	s.mu.Lock()
-	if s.closed || rt.isClosing() || rt.isClosed() || rt.idleSince.IsZero() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+	if s.closed || rt.isClosing() || rt.isClosed() || rt.idleSince.IsZero() || rt.hasActiveWork() || rt.hasControllers() || s.attachedConnCount(rt) > 0 {
 		s.mu.Unlock()
 		return false
 	}
@@ -576,6 +577,7 @@ func (s *supervisor) listSessions(rows []db.ConversationSession) []wire.SessionR
 			info.State = state
 			info.Live = state != wire.SessionStateIdle
 			info.Unread = runtime.isUnread()
+			info.Participants = s.sessionParticipants(runtime)
 		}
 		infos = append(infos, info)
 	}
@@ -745,11 +747,15 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 			s.mu.Unlock()
 			return runtime, false, true, nil
 		}
-		if runtime.controller != nil && runtime.controller != c {
+		// Cold-attach serialization: while the initial attacher is still in
+		// the restore_commit / restore_reject handoff, reject concurrent
+		// sessions_attach calls as retryable session_busy so two clients never
+		// race the restore handshake.
+		if runtime.isRestoring() && runtime.hasControllers() && !runtime.isController(c) {
 			s.mu.Unlock()
 			return runtime, false, true, nil
 		}
-		runtime.controller = c
+		runtime.addController(c)
 		s.cancelCooldownLocked(runtime)
 		cold := runtime.isRestoring()
 		runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
@@ -780,18 +786,18 @@ func (s *supervisor) attachSession(sessionID string, params wire.AttachParams, c
 		return nil, false, false, errors.New("hub supervisor is closed")
 	}
 	if registered := s.runtimes[sessionID]; registered != nil && registered != runtime {
-		// A concurrent attach to the same row won the registry: this runtime
-		// never leased anything, so it closes clean and the caller reports
-		// the winner's session as busy.
+		// A concurrent attach to the same row won the registry: close this
+		// unused runtime. If the winner is still restoring or closing, report
+		// busy; if it is already live, join it as a Co-Driver.
 		s.mu.Unlock()
 		s.closeRuntimeNow(runtime)
-		return registered, false, true, nil
+		return s.attachSession(sessionID, params, c)
 	}
-	if runtime.controller != nil && runtime.controller != c {
+	if runtime.isRestoring() && runtime.hasControllers() && !runtime.isController(c) {
 		s.mu.Unlock()
 		return runtime, false, true, nil
 	}
-	runtime.controller = c
+	runtime.addController(c)
 	runtime.setRestoring(true)
 	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 	s.mu.Unlock()
@@ -813,20 +819,21 @@ func (s *supervisor) takeoverSession(sessionID string, params wire.AttachParams,
 			s.mu.Unlock()
 			return nil, nil, false, fmt.Errorf("sessions_takeover: session %s is closing", sessionID)
 		}
-		prev := runtime.controller
-		if prev == c {
-			prev = nil
-		}
-		if prev != nil {
-			prev.runtimeMu.Lock()
-			if prev.runtime == runtime && prev.role == roleController {
-				prev.role = roleViewer
-			} else {
-				prev = nil
+		var prev *conn
+		for other := range runtime.controllers {
+			if other == c {
+				continue
 			}
-			prev.runtimeMu.Unlock()
+			other.runtimeMu.Lock()
+			if other.runtime == runtime && other.role == roleController {
+				other.role = roleViewer
+				if prev == nil {
+					prev = other
+				}
+			}
+			other.runtimeMu.Unlock()
 		}
-		runtime.controller = c
+		runtime.controllers = map[*conn]struct{}{c: {}}
 		s.cancelCooldownLocked(runtime)
 		cold := runtime.isRestoring()
 		runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
@@ -861,20 +868,21 @@ func (s *supervisor) takeoverSession(sessionID string, params wire.AttachParams,
 		s.closeRuntimeNow(runtime)
 		return s.takeoverSession(sessionID, params, c)
 	}
-	prev := runtime.controller
-	if prev == c {
-		prev = nil
-	}
-	if prev != nil {
-		prev.runtimeMu.Lock()
-		if prev.runtime == runtime && prev.role == roleController {
-			prev.role = roleViewer
-		} else {
-			prev = nil
+	var prev *conn
+	for other := range runtime.controllers {
+		if other == c {
+			continue
 		}
-		prev.runtimeMu.Unlock()
+		other.runtimeMu.Lock()
+		if other.runtime == runtime && other.role == roleController {
+			other.role = roleViewer
+			if prev == nil {
+				prev = other
+			}
+		}
+		other.runtimeMu.Unlock()
 	}
-	runtime.controller = c
+	runtime.controllers = map[*conn]struct{}{c: {}}
 	runtime.setRestoring(true)
 	runtime.lastPublicState = computePublicState(runtime.hasActiveWork(), true)
 	s.mu.Unlock()
@@ -938,7 +946,7 @@ func (s *supervisor) publicState(rt *Runtime) string {
 		return computePublicState(rt.hasActiveWork(), false)
 	}
 	s.mu.Lock()
-	hasController := rt.controller != nil
+	hasController := rt.hasControllers()
 	closed := rt.isClosing() || rt.isClosed()
 	s.mu.Unlock()
 	if closed {
@@ -979,7 +987,7 @@ func (s *supervisor) reconcileRuntime(rt *Runtime) {
 		return
 	}
 	activeWork := rt.hasActiveWork()
-	hasController := rt.controller != nil
+	hasController := rt.hasControllers()
 	attachedConns := s.attachedConnCount(rt)
 	state := computePublicState(activeWork, hasController)
 
@@ -1025,7 +1033,7 @@ func (s *supervisor) expireCooldown(rt *Runtime, gen uint64) {
 		return
 	}
 	rt.cooldownTimer = nil
-	if s.closed || rt.isClosing() || rt.isClosed() || rt.hasActiveWork() || rt.controller != nil || s.attachedConnCount(rt) > 0 {
+	if s.closed || rt.isClosing() || rt.isClosed() || rt.hasActiveWork() || rt.hasControllers() || s.attachedConnCount(rt) > 0 {
 		rt.idleSince = time.Time{}
 		s.mu.Unlock()
 		return
@@ -1040,11 +1048,11 @@ func (s *supervisor) expireCooldown(rt *Runtime, gen uint64) {
 // public state and cooldown timer. It returns true when c's claim was released.
 func (s *supervisor) releaseClaim(runtime *Runtime, c *conn) bool {
 	s.mu.Lock()
-	if runtime == nil || s.closed || runtime.controller != c || runtime.isClosing() || runtime.isClosed() {
+	if runtime == nil || s.closed || !runtime.isController(c) || runtime.isClosing() || runtime.isClosed() {
 		s.mu.Unlock()
 		return false
 	}
-	runtime.controller = nil
+	runtime.removeController(c)
 	s.mu.Unlock()
 	s.reconcileRuntime(runtime)
 	return true
@@ -1063,11 +1071,7 @@ func (s *supervisor) detachConnection(c *conn, runtime *Runtime, role sessionRol
 		s.mu.Unlock()
 		return false
 	}
-	released := false
-	if runtime.controller == c {
-		runtime.controller = nil
-		released = true
-	}
+	released := runtime.removeController(c)
 	s.mu.Unlock()
 	s.reconcileRuntime(runtime)
 	return released
@@ -1075,23 +1079,22 @@ func (s *supervisor) detachConnection(c *conn, runtime *Runtime, role sessionRol
 
 // connClosed reports a connection leaving the runtime it was attached to. A
 // controller claim is cleared and the runtime is reconciled so either it stays
-// running (active work), stays warm (other viewers remain), or arms cooldown.
+// running (active work), stays warm (other viewers/controllers remain), or
+// arms cooldown.
 func (s *supervisor) connClosed(c *conn, runtime *Runtime, role sessionRole) bool {
 	if runtime == nil || s.isClosed() {
 		return false
 	}
+	runtime.clearCommandOwner(c)
 	s.mu.Lock()
 	if s.closed || runtime.isClosing() || runtime.isClosed() {
 		s.mu.Unlock()
 		return false
 	}
-	released := false
-	if runtime.controller == c {
-		runtime.controller = nil
-		released = true
-	}
+	released := runtime.removeController(c)
 	s.mu.Unlock()
 	s.reconcileRuntime(runtime)
+	s.notifyRuntimePresence(runtime, "")
 	return released
 }
 
@@ -1241,6 +1244,66 @@ func (s *supervisor) notifyRuntimeRoles(runtime *Runtime, sessionID, state strin
 	}
 }
 
+// sessionParticipants snapshots every connection currently attached to rt,
+// deterministically sorted by DisplayName then ClientID.
+func (s *supervisor) sessionParticipants(rt *Runtime) []wire.SessionParticipant {
+	if s == nil || s.hub == nil || rt == nil {
+		return nil
+	}
+	s.hub.connMu.Lock()
+	participants := make([]wire.SessionParticipant, 0)
+	for c := range s.hub.conns {
+		if !c.attachesTo(rt) {
+			continue
+		}
+		p := c.principal()
+		participants = append(participants, wire.SessionParticipant{
+			UserID:      p.UserID,
+			DisplayName: p.DisplayName,
+			ClientID:    p.ClientID,
+			ClientKind:  p.ClientKind,
+			Role:        string(c.currentRole()),
+		})
+	}
+	s.hub.connMu.Unlock()
+	sort.Slice(participants, func(i, j int) bool {
+		if participants[i].DisplayName != participants[j].DisplayName {
+			return participants[i].DisplayName < participants[j].DisplayName
+		}
+		return participants[i].ClientID < participants[j].ClientID
+	})
+	return participants
+}
+
+// notifyRuntimePresence broadcasts the current participant roster for rt to
+// every connection attached to it.
+func (s *supervisor) notifyRuntimePresence(rt *Runtime, sessionID string) {
+	if s == nil || s.hub == nil || rt == nil {
+		return
+	}
+	if sessionID == "" {
+		sessionID = rt.SessionID()
+	}
+	if sessionID == "" {
+		return
+	}
+	participants := s.sessionParticipants(rt)
+	if participants == nil {
+		participants = []wire.SessionParticipant{}
+	}
+	params := wire.SessionPresenceParams{
+		SessionID:    sessionID,
+		Participants: participants,
+	}
+	s.hub.connMu.Lock()
+	defer s.hub.connMu.Unlock()
+	for c := range s.hub.conns {
+		if c.attachesTo(rt) {
+			c.notify(wire.NotifySessionPresence, params)
+		}
+	}
+}
+
 // isClosed reports whether the supervisor has been closed (hub shutdown).
 func (s *supervisor) isClosed() bool {
 	s.mu.Lock()
@@ -1252,8 +1315,8 @@ func (s *supervisor) isClosed() bool {
 // the runtime itself is being closed.
 func (s *supervisor) clearClaim(runtime *Runtime, c *conn) {
 	s.mu.Lock()
-	if runtime != nil && runtime.controller == c {
-		runtime.controller = nil
+	if runtime != nil {
+		runtime.removeController(c)
 	}
 	s.mu.Unlock()
 }
@@ -1265,10 +1328,10 @@ func (s *supervisor) finishRestore(runtime *Runtime, c *conn) {
 		return
 	}
 	s.mu.Lock()
-	if runtime.controller == c && runtime.isRestoring() && !runtime.isClosing() {
+	if runtime.isController(c) && runtime.isRestoring() && !runtime.isClosing() {
 		runtime.setRestoring(false)
 	}
-	state := computePublicState(runtime.hasActiveWork(), runtime.controller != nil)
+	state := computePublicState(runtime.hasActiveWork(), runtime.hasControllers())
 	runtime.lastPublicState = state
 	s.mu.Unlock()
 	s.notifyRuntimeState(runtime, "", RoleWireController, state)

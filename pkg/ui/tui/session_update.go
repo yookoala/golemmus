@@ -324,6 +324,27 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 			}
 			return effect
 		}
+		if msg.queued {
+			// Concurrent send collision: another Co-Driver started a turn first
+			// so the hub diverted our prompt into the instruction queue. Roll
+			// back our optimistic local user bubble and show the busy-queued
+			// notice; the hub's queue_update populates the queue strip.
+			g.ensureConversation()
+			if msg.turnID != "" {
+				g.Conversation.RemoveItem(transcript.ItemID("user:" + msg.turnID))
+				if g.ActiveTurnID == msg.turnID {
+					g.ActiveTurnID = ""
+					g.Receiving = false
+					g.CancelRequested = false
+				}
+			}
+			g.Conversation.AppendNoticeWithTarget(
+				"busy: instruction queued; it will be sent when the current turn ends",
+				transcript.StateSucceeded,
+				transcript.ItemID(""),
+			)
+			effect.RefreshConversation = true
+		}
 		effect.Command = g.ensureActivityTick()
 	case agentEventMsg:
 		effect.Handled = true
@@ -646,6 +667,53 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 		}
 		return effect, true, false
 	}
+	if ev.Kind == agent.EventKindUserPrompt {
+		if strings.TrimSpace(ev.Content) == "" {
+			return effect, false, false
+		}
+		g.ensureConversation()
+		itemID := ""
+		if ev.TurnID != "" {
+			itemID = "user:" + ev.TurnID
+		}
+		alreadyExists := false
+		if itemID != "" {
+			for _, existing := range g.Conversation.Snapshot().Items {
+				if string(existing.ID) == itemID {
+					alreadyExists = true
+					break
+				}
+			}
+		}
+		if !alreadyExists {
+			modelID := g.ModelID
+			providerName := g.ProviderName
+			if ev.ModelState != nil {
+				if ev.ModelState.ModelID != "" {
+					modelID = ev.ModelState.ModelID
+				}
+				if ev.ModelState.ProviderName != "" {
+					providerName = ev.ModelState.ProviderName
+				}
+			}
+			if itemID == "" {
+				itemID = "user:" + uuid.NewString()
+			}
+			if err := g.Conversation.AppendUserMessageForTurnWithAuthor(itemID, ev.TurnID, ev.Content, modelID, providerName, ev.AuthorID, ev.AuthorName); err != nil {
+				g.Conversation.AppendError(err)
+			}
+			effect.RefreshConversation = true
+		}
+		if !g.Receiving {
+			g.Receiving = true
+			g.ActiveTurnID = ev.TurnID
+			g.CancelRequested = false
+			g.TurnPhase = agent.TurnPhaseConnecting
+			g.LastActivity = g.now()
+		}
+		return effect, true, true
+	}
+	startedRemoteTurn := false
 	if ev.SubagentID == "" && (ev.Kind == "" || ev.Kind == agent.EventKindTurn) {
 		if ev.Seq > 0 {
 			runtime := g.ensureRuntime()
@@ -657,6 +725,7 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 			g.Receiving = true
 			g.ActiveTurnID = ev.TurnID
 			g.CancelRequested = false
+			startedRemoteTurn = true
 		}
 	}
 	if ev.Kind == agent.EventKindCommand {
@@ -791,7 +860,7 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 	if ev.End && activeEvent && !g.Receiving {
 		g.appendSubmission(&effect, g.submitPendingInitialMessage())
 	}
-	return effect, true, false
+	return effect, true, startedRemoteTurn
 }
 
 func (g *GlobalState) requestCancellation() tea.Cmd {
@@ -893,7 +962,12 @@ func (g *GlobalState) submitPrompt(content string, clearPromptDraft bool) prompt
 	g.ensureConversation()
 	runtime := g.ensureRuntime()
 	turnID := uuid.NewString()
-	if err := g.Conversation.AppendUserMessageForTurn("user:"+turnID, turnID, parsed.Text, g.ModelID, g.ProviderName); err != nil {
+	authorID, authorName := "", ""
+	if g.CurrentUser != nil {
+		authorID = g.CurrentUser.UserID
+		authorName = g.CurrentUser.DisplayName
+	}
+	if err := g.Conversation.AppendUserMessageForTurnWithAuthor("user:"+turnID, turnID, parsed.Text, g.ModelID, g.ProviderName, authorID, authorName); err != nil {
 		g.Conversation.AppendError(err)
 		return promptSubmission{Attempted: true, Refresh: true}
 	}

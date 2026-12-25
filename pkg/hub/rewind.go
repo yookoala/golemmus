@@ -154,9 +154,11 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 
 	// Stop any active turn and all spawned subagents, then wait briefly for
 	// the active turn to settle so late events do not leak into the restored state.
+	// Never hold sendMu across blocking waits.
 	runtime.Agent.Terminate()
 	runtime.waitForTurnIdle(500 * time.Millisecond)
 
+	runtime.sendMu.Lock()
 	// Collect every prompt turn id undone by this rewind (entries[targetIdx:prevPos])
 	// before mutating the timeline so multi-turn rewinds revert every done/doing
 	// queue item sent in the undone range (decision 012 rule 3).
@@ -185,6 +187,7 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	if params.Mode == "rewind" {
 		entry, rewindErr := tl.RewindTo(targetID, headHistory, headTranscript)
 		if rewindErr != nil {
+			runtime.sendMu.Unlock()
 			return nil, rewindErr.Error()
 		}
 		targetHistory, targetTranscript, prompt = entry.History, entry.Transcript, entry.Prompt
@@ -195,6 +198,7 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 		var ffErr error
 		targetHistory, targetTranscript, prompt, isHead, ffErr = tl.FastForwardTo(targetID)
 		if ffErr != nil {
+			runtime.sendMu.Unlock()
 			return nil, ffErr.Error()
 		}
 	}
@@ -202,19 +206,23 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 	var restoredSnap transcript.Snapshot
 	if len(targetTranscript) > 0 {
 		if err := json.Unmarshal(targetTranscript, &restoredSnap); err != nil {
+			runtime.sendMu.Unlock()
 			return nil, fmt.Sprintf("rewind_execute: decode target transcript: %v", err)
 		}
 	}
 	normalized, err := transcript.NormalizeInterrupted(restoredSnap)
 	if err != nil {
+		runtime.sendMu.Unlock()
 		return nil, fmt.Sprintf("rewind_execute: normalize target transcript: %v", err)
 	}
 	restoredProjector, err := projector.Restore(normalized)
 	if err != nil {
+		runtime.sendMu.Unlock()
 		return nil, fmt.Sprintf("rewind_execute: restore projector: %v", err)
 	}
 
 	if err := runtime.Agent.RestoreHistory(targetHistory); err != nil {
+		runtime.sendMu.Unlock()
 		return nil, fmt.Sprintf("rewind_execute: restore history: %v", err)
 	}
 	runtime.Agent.RefreshSystemPrompt()
@@ -247,11 +255,17 @@ func (h *Hub) handleRewindExecute(c *conn, request wire.Request) (any, string) {
 		coord.RebindTranscript()
 		_ = coord.Save()
 	}
+	runtime.sendMu.Unlock()
 
 	if h.sup != nil {
 		h.sup.reconcileRuntime(runtime)
 	}
 	runtime.notifyTranscriptReset(c, params.Mode)
+	if params.Mode == "fast-forward" {
+		runtime.emitMultiUserNotice(c, "fast-forwarded the session")
+	} else {
+		runtime.emitMultiUserNotice(c, "rewound the session")
+	}
 
 	window, totalItems, err := baselineWindow(normalized)
 	if err != nil {

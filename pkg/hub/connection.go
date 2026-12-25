@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
 
@@ -46,6 +47,7 @@ const eventGapCloseGrace = 2 * time.Second
 type conn struct {
 	hub        *Hub
 	rw         io.ReadWriteCloser
+	user       wire.Principal
 	queue      chan outboundFrame
 	respQueue  chan outboundFrame
 	flush      chan struct{}
@@ -79,11 +81,36 @@ type conn struct {
 	subscribeCancels []func()
 }
 
-// newConn starts the connection's writer goroutine. The writer owns all
-// stream writes; everything else hands it frames through the queue. The
-// connection starts unattached with roleNone until it explicitly creates,
-// attaches, or views a session.
+func defaultLocalPrincipal() wire.Principal {
+	return wire.Principal{
+		UserID:      "local",
+		DisplayName: "local",
+		Role:        "member",
+		ClientID:    uuid.NewString(),
+	}
+}
+
+// newConn starts the connection's writer goroutine with the default "local"
+// principal (used by in-process unit tests that bypass Daemon.authenticate).
 func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
+	return newConnWithPrincipal(h, rw, defaultLocalPrincipal())
+}
+
+// newConnWithPrincipal starts the connection's writer goroutine with an
+// immutable authenticated Principal.
+func newConnWithPrincipal(h *Hub, rw io.ReadWriteCloser, principal wire.Principal) *conn {
+	if principal.UserID == "" {
+		principal.UserID = "local"
+	}
+	if principal.DisplayName == "" {
+		principal.DisplayName = principal.UserID
+	}
+	if principal.Role == "" {
+		principal.Role = "member"
+	}
+	if principal.ClientID == "" {
+		principal.ClientID = uuid.NewString()
+	}
 	qSize := MaxConnectionQueue
 	if h != nil {
 		qSize = h.currentConnectionQueueSize()
@@ -91,6 +118,7 @@ func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 	c := &conn{
 		hub:        h,
 		rw:         rw,
+		user:       principal,
 		queue:      make(chan outboundFrame, qSize),
 		respQueue:  make(chan outboundFrame, MaxConnectionResponseQueue),
 		flush:      make(chan struct{}),
@@ -99,6 +127,14 @@ func newConn(h *Hub, rw io.ReadWriteCloser) *conn {
 	}
 	go c.serveWriter()
 	return c
+}
+
+// principal returns the immutable Principal authenticated for this connection.
+func (c *conn) principal() wire.Principal {
+	if c == nil {
+		return wire.Principal{}
+	}
+	return c.user
 }
 
 // attachedRuntime reports the runtime this connection is attached to, or nil

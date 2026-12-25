@@ -3,6 +3,8 @@ package wire
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/yookoala/golemmus/pkg/agent"
 )
 
 func TestAuthResultProtocolVersionJSON(t *testing.T) {
@@ -60,5 +62,85 @@ func TestSessionsTakeoverParamsJSON(t *testing.T) {
 	}
 	if out.SessionID != "sess-123" {
 		t.Fatalf("SessionID = %q, want %q", out.SessionID, "sess-123")
+	}
+}
+
+func TestEventFrameOfUserPromptAuthorRoundTrip(t *testing.T) {
+	ev := &agent.Event{
+		Seq:        42,
+		Kind:       agent.EventKindUserPrompt,
+		TurnID:     "turn-1",
+		AuthorID:   "alice",
+		AuthorName: "Alice",
+		Content:    "hello co-drivers",
+		ModelState: &agent.ModelState{ModelID: "m1", ProviderName: "p1"},
+	}
+	frame := EventFrameOf(ev)
+	if frame.Kind != agent.EventKindUserPrompt || frame.AuthorID != "alice" || frame.AuthorName != "Alice" {
+		t.Fatalf("unexpected frame: %+v", frame)
+	}
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		t.Fatalf("marshal frame: %v", err)
+	}
+	var decoded EventFrame
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal frame: %v", err)
+	}
+	roundTrip := EventOf(decoded)
+	if roundTrip.Kind != agent.EventKindUserPrompt || roundTrip.AuthorID != "alice" || roundTrip.AuthorName != "Alice" || roundTrip.Content != "hello co-drivers" || roundTrip.TurnID != "turn-1" {
+		t.Fatalf("roundTrip mismatch: %+v", roundTrip)
+	}
+}
+
+func TestMultiUserWireTypesJSON(t *testing.T) {
+	authParams := AuthParams{
+		Token:       "tok",
+		Username:    "alice",
+		DisplayName: "Alice",
+		ClientID:    "c-1",
+		ClientKind:  "tui",
+	}
+	raw, err := json.Marshal(authParams)
+	if err != nil {
+		t.Fatalf("marshal AuthParams: %v", err)
+	}
+	var gotAuth AuthParams
+	if err := json.Unmarshal(raw, &gotAuth); err != nil {
+		t.Fatalf("unmarshal AuthParams: %v", err)
+	}
+	if gotAuth != authParams {
+		t.Fatalf("AuthParams round-trip = %+v, want %+v", gotAuth, authParams)
+	}
+
+	presence := SessionPresenceParams{
+		SessionID: "sess-1",
+		Participants: []SessionParticipant{
+			{UserID: "alice", DisplayName: "Alice", ClientID: "c-1", ClientKind: "tui", Role: "controller"},
+		},
+	}
+	raw, err = json.Marshal(presence)
+	if err != nil {
+		t.Fatalf("marshal SessionPresenceParams: %v", err)
+	}
+	var gotPresence SessionPresenceParams
+	if err := json.Unmarshal(raw, &gotPresence); err != nil {
+		t.Fatalf("unmarshal SessionPresenceParams: %v", err)
+	}
+	if gotPresence.SessionID != "sess-1" || len(gotPresence.Participants) != 1 || gotPresence.Participants[0].DisplayName != "Alice" {
+		t.Fatalf("SessionPresenceParams round-trip = %+v", gotPresence)
+	}
+
+	sendRes := SendResult{Accepted: true, Queued: true, TurnID: "t-1"}
+	raw, err = json.Marshal(sendRes)
+	if err != nil {
+		t.Fatalf("marshal SendResult: %v", err)
+	}
+	var gotSend SendResult
+	if err := json.Unmarshal(raw, &gotSend); err != nil {
+		t.Fatalf("unmarshal SendResult: %v", err)
+	}
+	if gotSend != sendRes {
+		t.Fatalf("SendResult round-trip = %+v, want %+v", gotSend, sendRes)
 	}
 }

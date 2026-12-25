@@ -243,7 +243,7 @@ func TestWebRTCLoopbackAuthPingLargeTranscriptAndEvents(t *testing.T) {
 		if f.Method == wire.NotifyEvent {
 			var ev wire.EventFrame
 			if json.Unmarshal(f.Params, &ev) == nil {
-				if ev.Content != "" {
+				if ev.Kind == agent.EventKindTurn && ev.Content != "" {
 					gotStreamed.WriteString(ev.Content)
 				}
 				if ev.End {

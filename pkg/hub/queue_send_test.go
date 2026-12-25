@@ -98,10 +98,8 @@ func TestSendWhileBusyOffersToQueueWithoutDrop(t *testing.T) {
 	if rt == nil {
 		t.Fatal("runtime for the created session is missing")
 	}
-	waitFor(t, "first turn to be active", func() bool {
-		rt.turnMu.Lock()
-		defer rt.turnMu.Unlock()
-		return rt.activeTurnID != ""
+	waitForEventFrame(t, controller, 5*time.Second, "first turn streaming", func(ev wire.EventFrame) bool {
+		return ev.Kind == agent.EventKindTurn && ev.TurnID == "slow-turn" && ev.Content != ""
 	})
 	journalBase := rt.Journal.lastSeq()
 

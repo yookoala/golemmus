@@ -174,6 +174,7 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 		agent.CommandInfo{Name: "queue", Description: "List, edit, reorder, discard, and pause the instruction queue"},
 		agent.CommandInfo{Name: "queue_pause", Description: "Pause instruction auto-advance"},
 		agent.CommandInfo{Name: "queue_unpause", Description: "Resume instruction auto-advance"},
+		agent.CommandInfo{Name: "users", Description: "List users currently attached to this session"},
 	)
 	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
@@ -184,9 +185,10 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	if model.InputBox.PaletteRows() != 5 || !strings.Contains(model.View(), "/models") {
 		t.Fatalf("slash command palette did not open: rows=%d view=%q", model.InputBox.PaletteRows(), model.View())
 	}
-	if model.InputBox.Commands[len(model.InputBox.Commands)-3].Name != "queue" ||
-		model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "queue_pause" ||
-		model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "queue_unpause" {
+	if model.InputBox.Commands[len(model.InputBox.Commands)-4].Name != "queue" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-3].Name != "queue_pause" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "queue_unpause" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "users" {
 		t.Fatalf("TUI commands are not last in palette listing in the expected order: %+v", model.InputBox.Commands)
 	}
 	availableHeight := 30 - model.footerBarHeight()

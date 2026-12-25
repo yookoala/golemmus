@@ -336,7 +336,7 @@ func (h *Hub) dryRunImport(database *db.DB, prepared []db.ConversationSession, p
 		case db.ImportConflictOverwrite:
 			if rt := h.sup.runtimeFor(row.ID); rt != nil && !rt.isClosed() {
 				h.sup.mu.Lock()
-				busy := rt.isClosing() || rt.idleSince.IsZero() || rt.hasActiveWork() || rt.controller != nil || h.sup.attachedConnCount(rt) > 0
+				busy := rt.isClosing() || rt.idleSince.IsZero() || rt.hasActiveWork() || rt.hasControllers() || h.sup.attachedConnCount(rt) > 0
 				h.sup.mu.Unlock()
 				if busy {
 					return nil, fmt.Sprintf("%s: cannot overwrite active session %s", sessionBusyReason, row.ID)

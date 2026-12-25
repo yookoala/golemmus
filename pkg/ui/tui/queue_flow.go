@@ -194,7 +194,7 @@ func (m *BasicStateModel) applyQueuePrompt(msg hubQueuePromptMsg) (BasicStateMod
 	if providerName == "" {
 		providerName = m.ProviderName
 	}
-	if err := m.Conversation.AppendUserMessageForTurn(itemID, msg.TurnID, msg.Text, modelID, providerName); err != nil {
+	if err := m.Conversation.AppendUserMessageForTurnWithAuthor(itemID, msg.TurnID, msg.Text, modelID, providerName, msg.AuthorID, msg.AuthorName); err != nil {
 		m.Conversation.AppendError(err)
 	}
 	if !m.Receiving {

@@ -88,12 +88,12 @@ type Runtime struct {
 	// a database so callers can still attach to it by session id.
 	syntheticID string
 
-	// controller is the connection holding this runtime's controller claim;
-	// lastPublicState, idleSince, cooldownTimer, and cooldownGen track public
-	// state transitions and idle warm-cooldown eviction. All five are
-	// supervisor-owned and guarded by supervisor.mu. turnMu guards the
-	// in-flight main-turn id.
-	controller      *conn
+	// controllers holds every connection currently holding the controller role
+	// on this runtime (multi-user Co-Driver support); lastPublicState,
+	// idleSince, cooldownTimer, and cooldownGen track public state transitions
+	// and idle warm-cooldown eviction. All five are supervisor-owned and
+	// guarded by supervisor.mu. turnMu guards the in-flight main-turn id.
+	controllers     map[*conn]struct{}
 	lastPublicState string
 	idleSince       time.Time
 	cooldownTimer   *time.Timer
@@ -101,6 +101,20 @@ type Runtime struct {
 	turnMu          sync.Mutex
 	activeTurnID    string
 	agentExitOnce   sync.Once
+
+	// sendMu serializes human prompt submission (handleSend), hub-internal
+	// queue dispatch (sendUserPrompt), and rewind execution (handleRewindExecute)
+	// so concurrent Co-Drivers cannot race into the same idle turn.
+	// Lock ordering: sendMu is strictly outside projMu, turnMu, Journal.mu,
+	// coordinatorMu, and s.mu, and is never held across blocking waits.
+	sendMu sync.Mutex
+
+	// cmdOwnerMu guards commandOwners, mapping Request.ID -> requesting *conn
+	// so interactive EventKindSelection popups are delivered only to the
+	// caller that issued the slash command instead of all Co-Drivers.
+	cmdOwnerMu        sync.Mutex
+	commandOwners     map[string]*conn
+	commandOwnerOrder []string
 
 	// titleRoute/titleModel/titleSummarizeTimeout come from the supervisor
 	// config at adopt time and feed the coordinator's one-shot hub-side title
@@ -153,6 +167,131 @@ type Runtime struct {
 	subagentBg    map[string]bool
 }
 
+const maxCommandOwners = 256
+
+// hasControllers reports whether at least one connection holds the controller
+// role on this runtime. Caller must hold supervisor.mu.
+func (rt *Runtime) hasControllers() bool {
+	return rt != nil && len(rt.controllers) > 0
+}
+
+// isController reports whether c currently holds the controller role on this
+// runtime. Caller must hold supervisor.mu.
+func (rt *Runtime) isController(c *conn) bool {
+	if rt == nil || c == nil {
+		return false
+	}
+	_, ok := rt.controllers[c]
+	return ok
+}
+
+// controllerCount reports the number of active controllers on this runtime.
+// Caller must hold supervisor.mu.
+func (rt *Runtime) controllerCount() int {
+	if rt == nil {
+		return 0
+	}
+	return len(rt.controllers)
+}
+
+// addController registers c as a controller on this runtime. Caller must hold
+// supervisor.mu.
+func (rt *Runtime) addController(c *conn) {
+	if rt == nil || c == nil {
+		return
+	}
+	if rt.controllers == nil {
+		rt.controllers = make(map[*conn]struct{})
+	}
+	rt.controllers[c] = struct{}{}
+}
+
+// removeController removes c from this runtime's controller set and reports
+// whether c was present. Caller must hold supervisor.mu.
+func (rt *Runtime) removeController(c *conn) bool {
+	if rt == nil || c == nil || rt.controllers == nil {
+		return false
+	}
+	if _, ok := rt.controllers[c]; !ok {
+		return false
+	}
+	delete(rt.controllers, c)
+	return true
+}
+
+func (rt *Runtime) hasActiveMainTurn() bool {
+	if rt == nil {
+		return false
+	}
+	rt.turnMu.Lock()
+	defer rt.turnMu.Unlock()
+	return rt.activeTurnID != ""
+}
+
+func (rt *Runtime) registerCommandOwner(commandID string, c *conn) {
+	if rt == nil || commandID == "" || c == nil {
+		return
+	}
+	rt.cmdOwnerMu.Lock()
+	defer rt.cmdOwnerMu.Unlock()
+	if rt.commandOwners == nil {
+		rt.commandOwners = make(map[string]*conn)
+	}
+	if _, exists := rt.commandOwners[commandID]; !exists {
+		rt.commandOwnerOrder = append(rt.commandOwnerOrder, commandID)
+	}
+	rt.commandOwners[commandID] = c
+	for len(rt.commandOwnerOrder) > maxCommandOwners {
+		evict := rt.commandOwnerOrder[0]
+		rt.commandOwnerOrder = rt.commandOwnerOrder[1:]
+		delete(rt.commandOwners, evict)
+	}
+}
+
+func (rt *Runtime) takeCommandOwner(commandID string) *conn {
+	if rt == nil || commandID == "" {
+		return nil
+	}
+	rt.cmdOwnerMu.Lock()
+	defer rt.cmdOwnerMu.Unlock()
+	owner, ok := rt.commandOwners[commandID]
+	if !ok {
+		return nil
+	}
+	delete(rt.commandOwners, commandID)
+	return owner
+}
+
+func (rt *Runtime) clearCommandOwner(c *conn) {
+	if rt == nil || c == nil {
+		return
+	}
+	rt.cmdOwnerMu.Lock()
+	defer rt.cmdOwnerMu.Unlock()
+	for id, owner := range rt.commandOwners {
+		if owner == c {
+			delete(rt.commandOwners, id)
+		}
+	}
+}
+
+// emitMultiUserNotice appends and broadcasts a concise attributed control
+// notice when more than one connection is attached to this runtime. Single-
+// client sessions emit nothing so existing UX and tests stay unchanged.
+func (rt *Runtime) emitMultiUserNotice(actor *conn, action string) {
+	if rt == nil || actor == nil || action == "" || rt.hub == nil || rt.hub.sup == nil {
+		return
+	}
+	if rt.hub.sup.attachedConnCount(rt) <= 1 {
+		return
+	}
+	name := actor.principal().DisplayName
+	if name == "" {
+		name = "user"
+	}
+	rt.emitQueueNotice(fmt.Sprintf("[%s %s]", name, action))
+}
+
 // NewRuntime builds the hub-owned runtime around an agent.
 func NewRuntime(a *agent.Agent) *Runtime {
 	return &Runtime{
@@ -162,6 +301,7 @@ func NewRuntime(a *agent.Agent) *Runtime {
 		heartbeatDone: make(chan struct{}),
 		timeline:      session.NewTimeline(),
 		Queue:         NewQueue(),
+		controllers:   make(map[*conn]struct{}),
 	}
 }
 
@@ -312,11 +452,17 @@ func (h *Hub) ServeConn(rw io.ReadWriteCloser) {
 	h.serveReader(rw, bufio.NewReader(rw))
 }
 
-// serveReader runs the request loop over an already-buffered stream so a
-// caller that consumed the first frames (the daemon's auth handshake) can
-// hand the connection over without losing buffered bytes.
+// serveReader runs the request loop over an already-buffered stream with the
+// default "local" principal (used by in-process unit tests).
 func (h *Hub) serveReader(rw io.ReadWriteCloser, reader *bufio.Reader) {
-	c := newConn(h, rw)
+	h.serveReaderWithPrincipal(rw, reader, defaultLocalPrincipal())
+}
+
+// serveReaderWithPrincipal runs the request loop over an already-buffered
+// stream with an authenticated Principal so a caller that consumed the auth
+// handshake can hand the connection over without losing buffered bytes.
+func (h *Hub) serveReaderWithPrincipal(rw io.ReadWriteCloser, reader *bufio.Reader, principal wire.Principal) {
+	c := newConnWithPrincipal(h, rw, principal)
 	h.connMu.Lock()
 	h.conns[c] = struct{}{}
 	h.connMu.Unlock()
@@ -344,10 +490,20 @@ func (h *Hub) serveReader(rw io.ReadWriteCloser, reader *bufio.Reader) {
 	}
 }
 
+// authorize is the centralized dispatch authorization gate for Hub.handle.
+// Currently checks session controller role for mutating session RPCs; future
+// RBAC / per-user permission checks slot in here without dispatch refactors.
+func (h *Hub) authorize(c *conn, method string) string {
+	if requiresSessionController(method) && !c.currentRole().isController() {
+		return fmt.Sprintf("%s requires the session controller role", method)
+	}
+	return ""
+}
+
 func (h *Hub) handle(c *conn, request wire.Request) {
 	response := wire.Response{ID: request.ID}
-	if requiresSessionController(request.Method) && !c.currentRole().isController() {
-		response.Error = fmt.Sprintf("%s requires the session controller role", request.Method)
+	if authErr := h.authorize(c, request.Method); authErr != "" {
+		response.Error = authErr
 		c.respond(response)
 		return
 	}
@@ -362,6 +518,7 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 	case wire.MethodTerminate:
 		if runtime := c.attachedRuntime(); runtime != nil {
 			runtime.Agent.Terminate()
+			runtime.emitMultiUserNotice(c, "terminated the turn")
 		}
 	case wire.MethodPause:
 		result, response.Error = h.handlePause(c)
@@ -389,13 +546,13 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 	case wire.MethodTranscriptTail:
 		result, response.Error = h.handleTranscriptTail(c, request)
 	case wire.MethodPromptHistoryList:
-		result, response.Error = h.handlePromptHistoryList(request)
+		result, response.Error = h.handlePromptHistoryList(c, request)
 	case wire.MethodPromptHistoryRecord:
-		result, response.Error = h.handlePromptHistoryRecord(request)
+		result, response.Error = h.handlePromptHistoryRecord(c, request)
 	case wire.MethodSettingsGet:
-		result, response.Error = h.handleSettingsGet(request)
+		result, response.Error = h.handleSettingsGet(c, request)
 	case wire.MethodSettingsSet:
-		result, response.Error = h.handleSettingsSet(request)
+		result, response.Error = h.handleSettingsSet(c, request)
 	case wire.MethodSessionsNewestAvailable:
 		result, response.Error = h.handleSessionsNewestAvailable(request)
 	case wire.MethodSessionsList:
@@ -535,82 +692,93 @@ func (h *Hub) handleSend(c *conn, request wire.Request) (any, string) {
 	if err := json.Unmarshal(request.Params, &params); err != nil {
 		return nil, fmt.Sprintf("invalid %s params: %v", request.Method, err)
 	}
-	var isHumanPrompt bool
-	var preHistory, preTranscript []byte
-	if params.Request.Kind != agent.RequestKindCommand && params.Request.Content != "" {
-		if _, err := runtime.ensureCoordinator(); err != nil {
-			return nil, fmt.Sprintf("hub persistence: %v", err)
+	if params.Request.Kind == agent.RequestKindCommand {
+		if params.Request.ID != "" {
+			runtime.registerCommandOwner(params.Request.ID, c)
 		}
-		isHumanPrompt = params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser
-		if isHumanPrompt {
-			if runtime.IsPausedOrPausing() {
-				return nil, "session is paused — run /unpause to resume"
+		if err := runtime.Agent.Send(&params.Request); err != nil {
+			return nil, err.Error()
+		}
+		return wire.SendResult{Accepted: true}, ""
+	}
+	isHumanPrompt := params.Request.Content != "" && (params.Request.Kind == "" || params.Request.Kind == agent.RequestKindUser)
+	if !isHumanPrompt {
+		if params.Request.Content != "" {
+			if _, err := runtime.ensureCoordinator(); err != nil {
+				return nil, fmt.Sprintf("hub persistence: %v", err)
 			}
-			turnID := params.Request.TurnID
-			// Plan §6 (decision 012): a human prompt that carries no turn id
-			// is the busy-state offer path — while the main conversation is
-			// busy it is offered to the instruction queue instead of being
-			// dropped; the offer path mints the turn id. A prompt that
-			// carries a turn id is a direct submission (a reply or a typed
-			// prompt from a client that tracks turns itself) and must reach
-			// the agent: diverting it to the queue would strand it in a
-			// default-paused queue forever, so a busy hub would silently
-			// swallow it. Nothing is recorded for an offered prompt now, and
-			// crucially no rewind checkpoint is captured: a queued item must
-			// never appear as a timeline entry. The kind test mirrors
-			// isHumanPrompt above (empty kind is the TUI's canonical human
-			// prompt); commands never reach here.
-			//
-			// A busy-state offer runs BEFORE the reply reset (rule 3) and
-			// before the grace-window bookkeeping: the offer is a new
-			// instruction, not a reply — decision 012 scopes the reply reset
-			// to "when the user submits a message", which for the hub means a
-			// message that reaches the agent. Flipping a pending_user item to
-			// doing on an offer would claim an item whose prompt never got
-			// sent, and the busy turn's boundary would then branch out on it.
-			if turnID == "" && runtime.OfferPromptToQueue(params.Request.Content) {
-				// The offer is not user input at the busy turn's boundary:
-				// clear any grace window a previous submission opened so the
-				// queued item auto-advances there instead of being skipped as
-				// "the user just spoke".
-				if runtime.hook != nil {
-					runtime.hook.clearUserInput()
-				}
-				return map[string]bool{"accepted": true, "queued": true}, ""
+		}
+		if err := runtime.Agent.Send(&params.Request); err != nil {
+			return nil, err.Error()
+		}
+		return wire.SendResult{Accepted: true}, ""
+	}
+
+	if _, err := runtime.ensureCoordinator(); err != nil {
+		return nil, fmt.Sprintf("hub persistence: %v", err)
+	}
+
+	principal := c.principal()
+	runtime.sendMu.Lock()
+	if runtime.IsPausedOrPausing() {
+		runtime.sendMu.Unlock()
+		return nil, "session is paused — run /unpause to resume"
+	}
+	if runtime.hasActiveMainTurn() {
+		if runtime.OfferPromptToQueueWithAuthor(params.Request.Content, principal.UserID, principal.DisplayName) {
+			if runtime.hook != nil {
+				runtime.hook.clearUserInput()
 			}
-			if turnID == "" {
-				turnID = uuid.NewString()
-				params.Request.TurnID = turnID
-			}
-			// Human prompt going to the agent: commit its user message under
-			// the turn and capture the rewind checkpoint, as the TUI's
-			// submitPrompt does. noteUserInput runs only after Agent.Send
-			// succeeds so a failed send never flips pending_user or opens the
-			// grace window.
-			runtime.Agent.InitializeHistory()
-			preHistory, _ = runtime.Agent.EncodeHistory()
-			runtime.projMu.Lock()
-			preSnap := runtime.Projector.Snapshot()
-			runtime.projMu.Unlock()
-			preTranscript, _ = json.Marshal(preSnap)
-			model := runtime.Agent.ActiveModelState()
-			runtime.projMu.Lock()
-			if err := runtime.Projector.AppendUserMessageForTurn("user:"+turnID, turnID, params.Request.Content, model.ModelID, model.ProviderName); err != nil {
-				runtime.Projector.AppendError(err)
-			}
-			runtime.projMu.Unlock()
+			runtime.sendMu.Unlock()
+			return wire.SendResult{Accepted: true, Queued: true}, ""
 		}
 	}
+
+	turnID := params.Request.TurnID
+	if turnID == "" {
+		turnID = uuid.NewString()
+		params.Request.TurnID = turnID
+	}
+	// Reserve the active turn atomically before releasing sendMu so a
+	// concurrent Co-Driver sending at the exact same instant diverts cleanly
+	// to the queue instead of starting a second overlapping turn.
+	runtime.turnMu.Lock()
+	runtime.activeTurnID = turnID
+	runtime.turnMu.Unlock()
+
+	runtime.Agent.InitializeHistory()
+	preHistory, _ := runtime.Agent.EncodeHistory()
+	runtime.projMu.Lock()
+	preSnap := runtime.Projector.Snapshot()
+	runtime.projMu.Unlock()
+	preTranscript, _ := json.Marshal(preSnap)
+	model := runtime.Agent.ActiveModelState()
+	runtime.projMu.Lock()
+	if err := runtime.Projector.AppendUserMessageForTurnWithAuthor("user:"+turnID, turnID, params.Request.Content, model.ModelID, model.ProviderName, principal.UserID, principal.DisplayName); err != nil {
+		runtime.Projector.AppendError(err)
+	}
+	runtime.projMu.Unlock()
+	// Emit sequenced user_prompt through the agent event bus BEFORE Agent.Send
+	// so every attached client receives it with a contiguous Seq strictly ahead
+	// of the turn's first assistant frame.
+	runtime.Agent.EmitUserPrompt(turnID, params.Request.Content, principal.UserID, principal.DisplayName, &model)
+
+	// Send raw anonymous content to the LLM (no speaker prefixing).
 	if err := runtime.Agent.Send(&params.Request); err != nil {
+		runtime.turnMu.Lock()
+		if runtime.activeTurnID == turnID {
+			runtime.activeTurnID = ""
+		}
+		runtime.turnMu.Unlock()
+		runtime.sendMu.Unlock()
 		return nil, err.Error()
 	}
-	if isHumanPrompt && params.Request.TurnID != "" {
-		runtime.noteUserInput(params.Request.TurnID)
-		if tl := runtime.currentTimeline(); tl != nil {
-			tl.RecordPrompt(params.Request.TurnID, params.Request.Content, preHistory, preTranscript)
-		}
+	runtime.noteUserInput(turnID)
+	if tl := runtime.currentTimeline(); tl != nil {
+		tl.RecordPrompt(turnID, params.Request.Content, preHistory, preTranscript)
 	}
-	return map[string]bool{"accepted": true}, ""
+	runtime.sendMu.Unlock()
+	return wire.SendResult{Accepted: true, TurnID: turnID}, ""
 }
 
 // handleSubscribe attaches, or re-attaches, the connection to its runtime's
@@ -641,7 +809,9 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 			c.runtime, c.role = target, roleViewer
 			c.runtimeMu.Unlock()
 			h.sup.releaseClaim(oldRuntime, c)
+			h.sup.notifyRuntimePresence(oldRuntime, "")
 			h.sup.reconcileRuntime(target)
+			h.sup.notifyRuntimePresence(target, params.SessionID)
 		} else if oldRuntime != target {
 			c.runtimeMu.Lock()
 			c.runtime = target
@@ -651,8 +821,10 @@ func (h *Hub) handleSubscribe(c *conn, request wire.Request, response *wire.Resp
 			c.runtimeMu.Unlock()
 			if oldRuntime != nil {
 				h.sup.reconcileRuntime(oldRuntime)
+				h.sup.notifyRuntimePresence(oldRuntime, "")
 			}
 			h.sup.reconcileRuntime(target)
+			h.sup.notifyRuntimePresence(target, params.SessionID)
 		}
 	}
 	c.attachMu.Lock()
@@ -836,8 +1008,10 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 		} else {
 			h.sup.reconcileRuntime(oldRuntime)
 		}
+		h.sup.notifyRuntimePresence(oldRuntime, "")
 	}
 	h.sup.notifyRuntimeState(runtime, summary.ID, RoleWireController, h.sup.publicState(runtime))
+	h.sup.notifyRuntimePresence(runtime, summary.ID)
 	ps := runtime.PauseStatus()
 	runtime.pushQueueUpdateTo(c)
 	attachSeq, _, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
@@ -852,6 +1026,7 @@ func (h *Hub) handleSessionsCreate(c *conn, request wire.Request) (any, string) 
 		SandboxInitiating: sandboxInitiating,
 		SandboxInitID:     sandboxInitID,
 		SpeedStats:        runtime.speedStatsPtr(),
+		Participants:      h.sup.sessionParticipants(runtime),
 	}, ""
 }
 
@@ -875,7 +1050,7 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 		return nil, err.Error()
 	}
 	if busy {
-		return nil, fmt.Sprintf("%s: session %s is already controlled by another connection", sessionBusyReason, params.SessionID)
+		return nil, fmt.Sprintf("%s: session %s is currently restoring or closing", sessionBusyReason, params.SessionID)
 	}
 
 	c.runtimeMu.Lock()
@@ -888,9 +1063,11 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 		} else {
 			h.sup.reconcileRuntime(oldRuntime)
 		}
+		h.sup.notifyRuntimePresence(oldRuntime, "")
 	}
 	h.sup.clearUnread(runtime, params.SessionID)
-	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireController, h.sup.publicState(runtime))
+	h.sup.notifyRuntimeRoles(runtime, params.SessionID, h.sup.publicState(runtime))
+	h.sup.notifyRuntimePresence(runtime, params.SessionID)
 
 	if !cold {
 		ps := runtime.PauseStatus()
@@ -908,6 +1085,7 @@ func (h *Hub) handleSessionsAttach(c *conn, request wire.Request) (any, string) 
 			SandboxInitiating: sandboxInitiating,
 			SandboxInitID:     sandboxInitID,
 			SpeedStats:        runtime.speedStatsPtr(),
+			Participants:      h.sup.sessionParticipants(runtime),
 		}, ""
 	}
 
@@ -942,9 +1120,11 @@ func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string
 		} else {
 			h.sup.reconcileRuntime(oldRuntime)
 		}
+		h.sup.notifyRuntimePresence(oldRuntime, "")
 	}
 	h.sup.clearUnread(runtime, params.SessionID)
 	h.sup.notifyRuntimeRoles(runtime, params.SessionID, h.sup.publicState(runtime))
+	h.sup.notifyRuntimePresence(runtime, params.SessionID)
 
 	if !cold {
 		ps := runtime.PauseStatus()
@@ -962,6 +1142,7 @@ func (h *Hub) handleSessionsTakeover(c *conn, request wire.Request) (any, string
 			SandboxInitiating: sandboxInitiating,
 			SandboxInitID:     sandboxInitID,
 			SpeedStats:        runtime.speedStatsPtr(),
+			Participants:      h.sup.sessionParticipants(runtime),
 		}, ""
 	}
 	return h.prepareColdAttach(c, runtime, params.SessionID, "sessions_takeover")
@@ -1007,6 +1188,7 @@ func (h *Hub) prepareColdAttach(c *conn, runtime *Runtime, sessionID, method str
 		ActiveTurnID:      activeTurnID,
 		SandboxInitiating: sandboxInitiating,
 		SandboxInitID:     sandboxInitID,
+		Participants:      h.sup.sessionParticipants(runtime),
 	}, ""
 }
 
@@ -1037,10 +1219,14 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 		} else if oldRuntime != runtime {
 			h.sup.reconcileRuntime(oldRuntime)
 		}
+		if oldRuntime != runtime {
+			h.sup.notifyRuntimePresence(oldRuntime, "")
+		}
 	}
 	h.sup.clearUnread(runtime, params.SessionID)
 	h.sup.reconcileRuntime(runtime)
-	h.sup.notifyRuntimeState(runtime, params.SessionID, RoleWireViewer, h.sup.publicState(runtime))
+	h.sup.notifyRuntimeRoles(runtime, params.SessionID, h.sup.publicState(runtime))
+	h.sup.notifyRuntimePresence(runtime, params.SessionID)
 	ps := runtime.PauseStatus()
 	runtime.pushQueueUpdateTo(c)
 	attachSeq, oldestSeq, activeTurnID, sandboxInitiating, sandboxInitID := runtime.Journal.attachSnapshot()
@@ -1056,6 +1242,7 @@ func (h *Hub) handleSessionsView(c *conn, request wire.Request) (any, string) {
 		SandboxInitiating: sandboxInitiating,
 		SandboxInitID:     sandboxInitID,
 		SpeedStats:        runtime.speedStatsPtr(),
+		Participants:      h.sup.sessionParticipants(runtime),
 	}, ""
 }
 
@@ -1102,7 +1289,9 @@ func (h *Hub) handleSessionsDetach(c *conn, request wire.Request) (any, string) 
 	}
 	c.runtime, c.role = nil, roleNone
 	c.runtimeMu.Unlock()
+	target.clearCommandOwner(c)
 	h.sup.detachConnection(c, target, role)
+	h.sup.notifyRuntimePresence(target, params.SessionID)
 	return map[string]bool{"accepted": true}, ""
 }
 
@@ -1165,6 +1354,16 @@ func (rt *Runtime) record(events <-chan *agent.Event) {
 			}
 			rt.notifyPauseStatus(ps)
 		}
+		if event.Kind == agent.EventKindSelection && event.Selection != nil {
+			if owner := rt.takeCommandOwner(event.Selection.CommandID); owner != nil {
+				if owner.attachesTo(rt) {
+					frame := wire.EventFrameOf(event)
+					frame.Seq = 0
+					owner.notify(wire.NotifyEvent, frame)
+				}
+				continue
+			}
+		}
 		rt.projMu.Lock()
 		rt.projectEventLocked(event)
 		rt.projMu.Unlock()
@@ -1225,6 +1424,10 @@ func (rt *Runtime) projectEventLocked(event *agent.Event) {
 		if err := rt.Projector.Apply(event); err != nil {
 			rt.Projector.AppendError(err)
 		}
+	case event.Kind == agent.EventKindUserPrompt:
+		// Already projected at send time in handleSend; skip re-projecting to
+		// avoid duplicate transcript items while letting the sequenced frame
+		// enter rt.Journal for all connected clients.
 	case (event.Kind == "" || event.Kind == agent.EventKindTurn) && event.SubagentID == "":
 		if err := rt.Projector.Apply(event); err != nil {
 			rt.Projector.AppendErrorForTurn(event.TurnID, err)

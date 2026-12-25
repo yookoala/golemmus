@@ -200,7 +200,11 @@ func (p *Projector) AppendUserMessage(text, model, provider string) {
 }
 
 func (p *Projector) AppendUserMessageForTurn(itemID, turnID, text, model, provider string) error {
-	if err := p.transcript.AddUserMessage(transcript.ItemID(itemID), transcript.TurnID(turnID), text, model, provider); err != nil {
+	return p.AppendUserMessageForTurnWithAuthor(itemID, turnID, text, model, provider, "", "")
+}
+
+func (p *Projector) AppendUserMessageForTurnWithAuthor(itemID, turnID, text, model, provider, authorID, authorName string) error {
+	if err := p.transcript.AddUserMessageWithAuthor(transcript.ItemID(itemID), transcript.TurnID(turnID), text, model, provider, authorID, authorName); err != nil {
 		return err
 	}
 	p.turns[turnID] = true
@@ -211,6 +215,47 @@ func (p *Projector) AppendUserMessageForTurn(itemID, turnID, text, model, provid
 	p.receiving = true
 	p.clientTurnID = turnID
 	return nil
+}
+
+// RemoveItem removes an item from the underlying transcript and cleans up
+// turn tracking if the item's turn no longer exists.
+func (p *Projector) RemoveItem(id transcript.ItemID) bool {
+	if p == nil || p.transcript == nil {
+		return false
+	}
+	var turnID string
+	snap := p.transcript.Snapshot()
+	for _, item := range snap.Items {
+		if item.ID == id {
+			turnID = string(item.TurnID)
+			break
+		}
+	}
+	if !p.transcript.RemoveItem(id) {
+		return false
+	}
+	if turnID != "" {
+		after := p.transcript.Snapshot()
+		stillPresent := false
+		for _, turn := range after.Turns {
+			if string(turn.ID) == turnID {
+				stillPresent = true
+				break
+			}
+		}
+		if !stillPresent {
+			delete(p.turns, turnID)
+			delete(p.openTurns, turnID)
+			if p.activeTurnID == turnID {
+				p.activeTurnID = ""
+			}
+			if p.clientTurnID == turnID {
+				p.clientTurnID = ""
+				p.receiving = false
+			}
+		}
+	}
+	return true
 }
 
 // PendingUserMessage stages a user message that is committed under

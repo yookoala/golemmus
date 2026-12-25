@@ -109,6 +109,14 @@ type GlobalState struct {
 	// attach/create and hub session_state notifications carrying a role).
 	SessionID string
 
+	// CurrentUser is the authenticated Principal returned by the hub (nil in
+	// non-hub/simulation mode).
+	CurrentUser *wire.Principal
+
+	// SessionParticipants is the live roster of users attached to the current
+	// session, updated from attach results and hub session_presence events.
+	SessionParticipants []wire.SessionParticipant
+
 	// SessionRole reports the hub role ("controller" or "viewer") this
 	// connection holds on the session it currently views; SessionState is
 	// the public session state ("running", "attached", or "idle") the hub's

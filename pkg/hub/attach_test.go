@@ -182,23 +182,16 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 		return event.Kind == agent.EventKindTurn && event.End && event.TurnID == "claim-turn"
 	})
 
-	// A second connection cannot claim the live session out from under its
-	// controller: attach reports the typed busy reason.
+	// A second connection can join the live session as a viewer (read-only)
+	// and is refused controller-only mutations while in the viewer role.
 	second := dialRawHub(t, h)
-	if frame := rpcRoundTrip(t, second, "b-attach", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}); frame.Error == "" ||
-		!strings.Contains(frame.Error, sessionBusyReason) {
-		t.Fatalf("attach on a live session = %q, want a %s rejection", frame.Error, sessionBusyReason)
-	}
-
-	// It may take the viewer role instead.
 	viewFrame := mustRPC(t, second, "b-view", wire.MethodSessionsView, wire.SessionsSessionParams{SessionID: sessionID})
 	viewResult := decodeAttachResult(t, viewFrame)
 	if viewResult.Role != RoleWireViewer || viewResult.SessionID != sessionID {
 		t.Fatalf("sessions_view result = %+v, want the viewer role on session %s", viewResult, sessionID)
 	}
 
-	// Every controller-only method is refused with a role error (attach keeps
-	// its busy semantics rather than a role error).
+	// Every controller-only method is refused with a role error for a viewer.
 	controllerOnly := []struct {
 		method string
 		params any
@@ -215,9 +208,11 @@ func TestControllerClaimAndViewerRejections(t *testing.T) {
 			t.Fatalf("%s from a viewer = %q, want a controller-role rejection", probe.method, frame.Error)
 		}
 	}
-	if frame := rpcRoundTrip(t, second, "b-attach-2", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}); frame.Error == "" ||
-		!strings.Contains(frame.Error, sessionBusyReason) {
-		t.Fatalf("attach from a viewer of the same session = %q, want %s", frame.Error, sessionBusyReason)
+	// Calling sessions_attach on a live session upgrades the connection into a
+	// Co-Driver controller alongside the existing controller.
+	coAttach := decodeAttachResult(t, mustRPC(t, second, "b-attach-2", wire.MethodSessionsAttach, wire.SessionsAttachParams{SessionID: sessionID}))
+	if coAttach.Role != RoleWireController || coAttach.SessionID != sessionID {
+		t.Fatalf("co-driver attach result = %+v, want controller role on session %s", coAttach, sessionID)
 	}
 
 	// Every viewer-allowed method succeeds, including the hub-global data RPCs.

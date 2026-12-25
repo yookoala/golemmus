@@ -611,6 +611,7 @@ func (m *BasicStateModel) applyAttachedSession(
 		}
 	}
 	m.SessionRole = attach.Role
+	m.SessionParticipants = append([]wire.SessionParticipant(nil), attach.Participants...)
 	m.PauseState = agent.PauseState(attach.PauseState)
 	m.PauseBlockers = append([]string(nil), attach.PauseBlockers...)
 	m.OutputBox.SetBashLiveData(nil, m.canTerminateBash())

@@ -13,8 +13,10 @@ import (
 )
 
 // handlePromptHistoryList serves the prompt history table the TUI used to
-// read straight from the database.
-func (h *Hub) handlePromptHistoryList(request wire.Request) (any, string) {
+// read straight from the database. Accepts *conn so follow-up per-user DB
+// scoping plugs in without changing dispatch signatures.
+func (h *Hub) handlePromptHistoryList(c *conn, request wire.Request) (any, string) {
+	_ = c.principal()
 	database, failure := h.dataDatabase(request)
 	if database == nil {
 		return nil, failure
@@ -31,7 +33,8 @@ func (h *Hub) handlePromptHistoryList(request wire.Request) (any, string) {
 }
 
 // handlePromptHistoryRecord inserts one submitted prompt.
-func (h *Hub) handlePromptHistoryRecord(request wire.Request) (any, string) {
+func (h *Hub) handlePromptHistoryRecord(c *conn, request wire.Request) (any, string) {
+	_ = c.principal()
 	database, failure := h.dataDatabase(request)
 	if database == nil {
 		return nil, failure
@@ -48,7 +51,8 @@ func (h *Hub) handlePromptHistoryRecord(request wire.Request) (any, string) {
 }
 
 // handleSettingsGet serves the TUI settings map.
-func (h *Hub) handleSettingsGet(request wire.Request) (any, string) {
+func (h *Hub) handleSettingsGet(c *conn, request wire.Request) (any, string) {
+	_ = c.principal()
 	database, failure := h.dataDatabase(request)
 	if database == nil {
 		return nil, failure
@@ -61,7 +65,8 @@ func (h *Hub) handleSettingsGet(request wire.Request) (any, string) {
 }
 
 // handleSettingsSet writes one TUI setting.
-func (h *Hub) handleSettingsSet(request wire.Request) (any, string) {
+func (h *Hub) handleSettingsSet(c *conn, request wire.Request) (any, string) {
+	_ = c.principal()
 	database, failure := h.dataDatabase(request)
 	if database == nil {
 		return nil, failure
@@ -263,6 +268,7 @@ func (h *Hub) handleSessionsRename(c *conn, request wire.Request) (any, string) 
 	if coord != nil {
 		coord.SetTitle(title)
 	}
+	runtime.emitMultiUserNotice(c, fmt.Sprintf("renamed the session to %q", title))
 	return wire.SessionsRenameResult{Title: title}, ""
 }
 

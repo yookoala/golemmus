@@ -64,12 +64,14 @@ func (q *Queue) Version() uint64 {
 
 // QueueItem is one queued instruction with its lifecycle state.
 type QueueItem struct {
-	ID        string         `json:"id"`
-	Text      string         `json:"text"`
-	State     wire.ItemState `json:"state"`
-	AutoCount int            `json:"auto_count"`
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	ID         string         `json:"id"`
+	Text       string         `json:"text"`
+	State      wire.ItemState `json:"state"`
+	AutoCount  int            `json:"auto_count"`
+	AuthorID   string         `json:"author_id,omitempty"`
+	AuthorName string         `json:"author_name,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at"`
 
 	// DoingSince is set when the item entered Doing and cleared when it
 	// leaves, so the TUI can show elapsed doing time (decision 012 known gap).
@@ -89,6 +91,8 @@ func (item *QueueItem) view() wire.QueueItemView {
 		Text:       item.Text,
 		State:      item.State,
 		AutoCount:  item.AutoCount,
+		AuthorID:   item.AuthorID,
+		AuthorName: item.AuthorName,
 		CreatedAt:  item.CreatedAt,
 		UpdatedAt:  item.UpdatedAt,
 		DoingSince: item.DoingSince,
@@ -120,17 +124,24 @@ func (q *Queue) Paused() bool {
 
 // Add appends a new todo item and returns its id. Empty text is rejected.
 func (q *Queue) Add(text string) (string, error) {
+	return q.AddWithAuthor(text, "", "")
+}
+
+// AddWithAuthor appends a new todo item with optional author attribution.
+func (q *Queue) AddWithAuthor(text, authorID, authorName string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", fmt.Errorf("queue add: instruction text cannot be empty")
 	}
 	q.mu.Lock()
 	now := time.Now()
 	item := QueueItem{
-		ID:        fmt.Sprintf("q-%d", q.nextID),
-		Text:      text,
-		State:     wire.ItemStateTodo,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:         fmt.Sprintf("q-%d", q.nextID),
+		Text:       text,
+		State:      wire.ItemStateTodo,
+		AuthorID:   authorID,
+		AuthorName: authorName,
+		CreatedAt:  now,
+		UpdatedAt:  now,
 	}
 	q.nextID++
 	q.items = append(q.items, item)

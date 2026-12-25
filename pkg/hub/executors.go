@@ -291,7 +291,7 @@ func (s *supervisor) controllerIs(runtime *Runtime, c *conn) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return runtime.controller == c
+	return runtime.isController(c)
 }
 
 // Executor credentials: executors_connect and executors_create key their

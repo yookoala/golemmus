@@ -66,6 +66,8 @@ type RemoteAgentClient struct {
 	connGen          uint64
 	dialer           HubDialer
 	authToken        string
+	authIdentity     wire.AuthParams
+	currentUser      *wire.Principal
 	reconnecting     bool
 	heartbeatStarted bool
 
@@ -130,6 +132,8 @@ type RemoteAgentClient struct {
 	sessionStateMu         sync.Mutex
 	sessionStates          map[string]wire.SessionStateParams
 	sessionStateHandler    func(wire.SessionStateParams)
+	sessionPresenceMu      sync.Mutex
+	sessionPresenceHandler func(wire.SessionPresenceParams)
 	transcriptResetMu      sync.Mutex
 	transcriptResetHandler func(wire.TranscriptResetParams)
 	sessionDirMu           sync.Mutex
@@ -206,7 +210,36 @@ func (c *RemoteAgentClient) SetDialer(dialer HubDialer) {
 func (c *RemoteAgentClient) SetAuthToken(token string) {
 	c.connMu.Lock()
 	c.authToken = token
+	c.authIdentity.Token = token
 	c.connMu.Unlock()
+}
+
+// SetAuthIdentity configures the full AuthParams (token + username/client info)
+// re-sent automatically after each reconnect.
+func (c *RemoteAgentClient) SetAuthIdentity(params wire.AuthParams) {
+	c.connMu.Lock()
+	c.authToken = params.Token
+	c.authIdentity = params
+	c.connMu.Unlock()
+}
+
+// CurrentUser returns a copy of the Principal returned by hub auth, if any.
+func (c *RemoteAgentClient) CurrentUser() *wire.Principal {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.currentUser == nil {
+		return nil
+	}
+	copied := *c.currentUser
+	return &copied
+}
+
+// SetSessionPresenceHandler registers the callback for hub session_presence
+// notifications.
+func (c *RemoteAgentClient) SetSessionPresenceHandler(handler func(wire.SessionPresenceParams)) {
+	c.sessionPresenceMu.Lock()
+	c.sessionPresenceHandler = handler
+	c.sessionPresenceMu.Unlock()
 }
 
 // SetReconnectHandler registers the callback notified on transport reconnect
@@ -438,6 +471,17 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		if handler != nil {
 			handler(state)
 		}
+	case wire.NotifySessionPresence:
+		var presence wire.SessionPresenceParams
+		if err := json.Unmarshal(params, &presence); err != nil {
+			return
+		}
+		c.sessionPresenceMu.Lock()
+		handler := c.sessionPresenceHandler
+		c.sessionPresenceMu.Unlock()
+		if handler != nil {
+			handler(presence)
+		}
 	case wire.NotifyTranscriptReset:
 		var reset wire.TranscriptResetParams
 		if err := json.Unmarshal(params, &reset); err != nil {
@@ -611,6 +655,10 @@ func (c *RemoteAgentClient) reconnectLoop(initialErr error) {
 		c.connMu.Lock()
 		dialer := c.dialer
 		authToken := c.authToken
+		authIdentity := c.authIdentity
+		if authIdentity.Token == "" {
+			authIdentity.Token = authToken
+		}
 		c.connMu.Unlock()
 		if dialer == nil {
 			c.terminate(lastErr)
@@ -651,8 +699,15 @@ func (c *RemoteAgentClient) reconnectLoop(initialErr error) {
 			go c.readFrames(newGen, newConn)
 
 			var verifyErr error
-			if authToken != "" {
-				verifyErr = c.callInternal(wire.MethodAuth, wire.AuthParams{Token: authToken}, nil, pingTimeout, nil, newGen)
+			if authIdentity.Token != "" {
+				var authRes wire.AuthResult
+				verifyErr = c.callInternal(wire.MethodAuth, authIdentity, &authRes, pingTimeout, nil, newGen)
+				if verifyErr == nil && authRes.User != nil {
+					copied := *authRes.User
+					c.connMu.Lock()
+					c.currentUser = &copied
+					c.connMu.Unlock()
+				}
 			}
 			if verifyErr == nil {
 				verifyErr = c.callInternal(wire.MethodPing, nil, nil, pingTimeout, nil, newGen)
@@ -935,10 +990,22 @@ func (c *RemoteAgentClient) callInternal(method string, params any, result any, 
 
 // Send submits an agent request to the hub.
 func (c *RemoteAgentClient) Send(request *agent.Request) error {
+	_, err := c.SendWithResult(request)
+	return err
+}
+
+// SendWithResult submits an agent request to the hub and returns the decoded
+// wire.SendResult (including whether a concurrent turn diverted the prompt
+// into the instruction queue).
+func (c *RemoteAgentClient) SendWithResult(request *agent.Request) (wire.SendResult, error) {
 	if request == nil {
-		return errors.New("request cannot be nil")
+		return wire.SendResult{}, errors.New("request cannot be nil")
 	}
-	return c.call(wire.MethodSend, wire.SendParams{Request: *request}, nil)
+	var result wire.SendResult
+	if err := c.call(wire.MethodSend, wire.SendParams{Request: *request}, &result); err != nil {
+		return wire.SendResult{}, err
+	}
+	return result, nil
 }
 
 // Subscribe returns a channel fed with hub event frames (journal replay plus
@@ -1625,7 +1692,25 @@ func (c *RemoteAgentClient) BackgroundBash() bool {
 // Authenticate sends the mandatory auth first frame on a hub daemon
 // connection; every other RPC requires it.
 func (c *RemoteAgentClient) Authenticate(token string) error {
-	return c.call(wire.MethodAuth, wire.AuthParams{Token: token}, nil)
+	return c.AuthenticateWithIdentity(wire.AuthParams{Token: token})
+}
+
+// AuthenticateWithIdentity sends the mandatory auth first frame carrying
+// optional client identity metadata and records the resolved Principal.
+func (c *RemoteAgentClient) AuthenticateWithIdentity(params wire.AuthParams) error {
+	var result wire.AuthResult
+	if err := c.call(wire.MethodAuth, params, &result); err != nil {
+		return err
+	}
+	c.connMu.Lock()
+	c.authToken = params.Token
+	c.authIdentity = params
+	if result.User != nil {
+		copied := *result.User
+		c.currentUser = &copied
+	}
+	c.connMu.Unlock()
+	return nil
 }
 
 // Shutdown asks the hub daemon to exit gracefully (final save, lease

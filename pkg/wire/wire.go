@@ -97,6 +97,7 @@ const (
 	NotifyEventGap        = "event_gap"
 	NotifySessionStatus   = "session_status"
 	NotifySessionState    = "session_state"
+	NotifySessionPresence = "session_presence"
 	NotifyTranscriptReset = "transcript_reset"
 	NotifyQueueUpdate     = "queue_update"
 	NotifyQueueNotice     = "queue_notice"
@@ -143,6 +144,8 @@ type EventFrame struct {
 	Kind            agent.EventKind           `json:"kind"`
 	ActorID         string                    `json:"actor_id"`
 	ActorType       agent.ActorType           `json:"actor_type"`
+	AuthorID        string                    `json:"author_id,omitempty"`
+	AuthorName      string                    `json:"author_name,omitempty"`
 	TurnID          string                    `json:"turn_id,omitempty"`
 	GenerationID    string                    `json:"generation_id,omitempty"`
 	GenerationState agent.GenerationState     `json:"generation_state,omitempty"`
@@ -187,6 +190,8 @@ func EventFrameOf(event *agent.Event) EventFrame {
 		Kind:            event.Kind,
 		ActorID:         event.ActorID.String(),
 		ActorType:       event.ActorType,
+		AuthorID:        event.AuthorID,
+		AuthorName:      event.AuthorName,
 		TurnID:          event.TurnID,
 		GenerationID:    event.GenerationID,
 		GenerationState: event.GenerationState,
@@ -282,6 +287,8 @@ func EventOf(frame EventFrame) *agent.Event {
 		Seq:             frame.Seq,
 		Kind:            frame.Kind,
 		ActorType:       frame.ActorType,
+		AuthorID:        frame.AuthorID,
+		AuthorName:      frame.AuthorName,
 		TurnID:          frame.TurnID,
 		GenerationID:    frame.GenerationID,
 		GenerationState: frame.GenerationState,
@@ -326,6 +333,15 @@ func EventOf(frame EventFrame) *agent.Event {
 // model state, so the client does not send model/provider fields.
 type SendParams struct {
 	Request agent.Request `json:"request"`
+}
+
+// SendResult reports the outcome of a send RPC. When Queued is true, a
+// concurrent turn was already active and the prompt was diverted into the
+// instruction queue instead of starting a new turn immediately.
+type SendResult struct {
+	Accepted bool   `json:"accepted"`
+	Queued   bool   `json:"queued,omitempty"`
+	TurnID   string `json:"turn_id,omitempty"`
 }
 
 // EventsSubscribeParams requests journal replay plus live delivery. An absent
@@ -444,16 +460,47 @@ type RestoreRejectParams struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// AuthParams is the token carried by the mandatory first frame of every
-// hub daemon connection.
+// Principal identifies the authenticated user and client connection on a hub.
+type Principal struct {
+	UserID      string `json:"user_id"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+	ClientKind  string `json:"client_kind,omitempty"`
+}
+
+// SessionParticipant describes one client currently attached to a session.
+type SessionParticipant struct {
+	UserID      string `json:"user_id"`
+	DisplayName string `json:"display_name"`
+	ClientID    string `json:"client_id"`
+	ClientKind  string `json:"client_kind,omitempty"`
+	Role        string `json:"role"`
+}
+
+// SessionPresenceParams is the payload of the session_presence notification
+// emitted whenever the set of clients attached to a session or their roles
+// changes.
+type SessionPresenceParams struct {
+	SessionID    string               `json:"session_id"`
+	Participants []SessionParticipant `json:"participants"`
+}
+
+// AuthParams is the token (and optional client identity) carried by the
+// mandatory first frame of every hub daemon connection.
 type AuthParams struct {
-	Token string `json:"token"`
+	Token       string `json:"token"`
+	Username    string `json:"username,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+	ClientKind  string `json:"client_kind,omitempty"`
 }
 
 // AuthResult reports a successful authentication.
 type AuthResult struct {
-	OK              bool `json:"ok"`
-	ProtocolVersion int  `json:"protocol_version,omitempty"`
+	OK              bool       `json:"ok"`
+	ProtocolVersion int        `json:"protocol_version,omitempty"`
+	User            *Principal `json:"user,omitempty"`
 }
 
 // PromptRecord mirrors one db.PromptHistory row across the wire.
@@ -576,8 +623,9 @@ const (
 // (history, transcript) stay hub-side.
 type SessionRuntimeInfo struct {
 	SessionSummary
-	Live  bool   `json:"live"`
-	State string `json:"state"`
+	Live         bool                 `json:"live"`
+	State        string               `json:"state"`
+	Participants []SessionParticipant `json:"participants,omitempty"`
 }
 
 // SessionsCreateParams requests a new conversation session bound to
@@ -626,9 +674,10 @@ type SessionsAttachResult struct {
 	PauseState        string          `json:"pause_state,omitempty"`
 	PauseBlockers     []string        `json:"pause_blockers,omitempty"`
 	ActiveTurnID      string            `json:"active_turn_id,omitempty"`
-	SandboxInitiating bool              `json:"sandbox_initiating,omitempty"`
-	SandboxInitID     string            `json:"sandbox_init_id,omitempty"`
-	SpeedStats        *agent.SpeedStats `json:"speed_stats,omitempty"`
+	SandboxInitiating bool                 `json:"sandbox_initiating,omitempty"`
+	SandboxInitID     string               `json:"sandbox_init_id,omitempty"`
+	SpeedStats        *agent.SpeedStats    `json:"speed_stats,omitempty"`
+	Participants      []SessionParticipant `json:"participants,omitempty"`
 }
 
 // SessionStateParams is the payload of the session_state notification the hub
@@ -1155,6 +1204,8 @@ type QueueItemView struct {
 	Text       string    `json:"text"`
 	State      ItemState `json:"state"`
 	AutoCount  int       `json:"auto_count"`
+	AuthorID   string    `json:"author_id,omitempty"`
+	AuthorName string    `json:"author_name,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 	DoingSince time.Time `json:"doing_since"`
@@ -1189,6 +1240,8 @@ type QueuePromptParams struct {
 	Text         string    `json:"text"`
 	ModelID      string    `json:"model_id,omitempty"`
 	ProviderName string    `json:"provider_name,omitempty"`
+	AuthorID     string    `json:"author_id,omitempty"`
+	AuthorName   string    `json:"author_name,omitempty"`
 	CreatedAt    time.Time `json:"created_at,omitempty"`
 }
 

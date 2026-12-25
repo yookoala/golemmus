@@ -397,7 +397,7 @@ func TestConnWriteDeadlineDisconnectsStalledConnection(t *testing.T) {
 	}
 	for {
 		frame := nextFrame(t, healthy, 5*time.Second)
-		if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifyQueueUpdate {
+		if frame.Method == wire.NotifySessionState || frame.Method == wire.NotifyQueueUpdate || frame.Method == wire.NotifySessionPresence {
 			continue
 		}
 		if frame.ID != "sub-healthy" {
@@ -452,8 +452,8 @@ func TestConnWriteDeadlineDisconnectsStalledConnection(t *testing.T) {
 	}
 	var lastEventSeq uint64
 	for _, frame := range frames[:len(frames)-1] {
-		if frame.ID != "" || frame.Method == wire.NotifySessionState {
-			// Skip the subscribe response and session_state lifecycle transitions.
+		if frame.ID != "" || frame.Method == wire.NotifySessionState || frame.Method == wire.NotifySessionPresence {
+			// Skip the subscribe response and session_state/session_presence lifecycle transitions.
 			continue
 		}
 		if frame.Method != wire.NotifyEvent {
@@ -1095,13 +1095,20 @@ func TestRuntimeClosingGuardPreventsReclaim(t *testing.T) {
 	if armed {
 		t.Fatal("reconcileRuntime armed cooldown timer on a closing runtime")
 	}
-	if h.sup.detachConnection(runtime.controller, runtime, roleController) {
+	var ctrl *conn
+	h.sup.mu.Lock()
+	for c := range runtime.controllers {
+		ctrl = c
+		break
+	}
+	h.sup.mu.Unlock()
+	if h.sup.detachConnection(ctrl, runtime, roleController) {
 		t.Fatal("detachConnection succeeded on a closing runtime, want false")
 	}
-	if h.sup.connClosed(runtime.controller, runtime, roleController) {
+	if h.sup.connClosed(ctrl, runtime, roleController) {
 		t.Fatal("connClosed succeeded on a closing runtime, want false")
 	}
-	if h.sup.releaseClaim(runtime, runtime.controller) {
+	if h.sup.releaseClaim(runtime, ctrl) {
 		t.Fatal("releaseClaim released claim on a closing runtime, want false")
 	}
 }

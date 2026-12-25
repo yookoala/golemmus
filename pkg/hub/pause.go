@@ -10,7 +10,9 @@ func (h *Hub) handlePause(c *conn) (any, string) {
 	if runtime == nil {
 		return nil, "pause: no attached session"
 	}
-	return runtime.Pause(), ""
+	status := runtime.Pause()
+	runtime.emitMultiUserNotice(c, "paused the session")
+	return status, ""
 }
 
 func (h *Hub) handleUnpause(c *conn) (any, string) {
@@ -18,7 +20,9 @@ func (h *Hub) handleUnpause(c *conn) (any, string) {
 	if runtime == nil {
 		return nil, "unpause: no attached session"
 	}
-	return runtime.Unpause(), ""
+	status := runtime.Unpause()
+	runtime.emitMultiUserNotice(c, "unpaused the session")
+	return status, ""
 }
 
 // Pause requests opportunistic pause on the runtime's agent and flushes

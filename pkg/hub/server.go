@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor/ssh"
@@ -40,6 +41,70 @@ var ErrHubAlreadyRunning = errors.New("hub already running")
 // never distinguishes a wrong token from a wrong frame type or a missing one.
 const authFailure = "authentication failed"
 
+// Authenticator verifies the first-frame auth request and resolves the
+// connection's immutable Principal. Swapping implementations (e.g. per-user
+// tokens or OIDC) plugs in here without changing hub/session/runtime code.
+type Authenticator interface {
+	Authenticate(params wire.AuthParams) (wire.Principal, error)
+}
+
+// SharedTokenAuthenticator is the default Authenticator: it constant-time
+// validates params.Token against the shared hub token and derives a Principal
+// from the optional identity fields in AuthParams (falling back to "local").
+type SharedTokenAuthenticator struct {
+	Token string
+}
+
+// Authenticate validates the shared token and resolves the connection Principal.
+func (a *SharedTokenAuthenticator) Authenticate(params wire.AuthParams) (wire.Principal, error) {
+	if a == nil || subtle.ConstantTimeCompare([]byte(params.Token), []byte(a.Token)) != 1 {
+		return wire.Principal{}, errors.New(authFailure)
+	}
+	userID := normalizeUserID(params.Username)
+	displayName := strings.TrimSpace(params.DisplayName)
+	if displayName == "" {
+		displayName = strings.TrimSpace(params.Username)
+	}
+	if displayName == "" {
+		displayName = userID
+	}
+	clientID := strings.TrimSpace(params.ClientID)
+	if clientID == "" {
+		clientID = uuid.NewString()
+	}
+	return wire.Principal{
+		UserID:      userID,
+		DisplayName: displayName,
+		Role:        "member",
+		ClientID:    clientID,
+		ClientKind:  strings.TrimSpace(params.ClientKind),
+	}, nil
+}
+
+func normalizeUserID(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "local"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	lastDash := false
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "local"
+	}
+	return slug
+}
+
 // Daemon fronts a Hub with the token-authenticated socket transport: an
 // accept loop, a deadline-bounded auth first frame per connection, connection
 // accounting, an idle close mirroring the executor daemon, and the shutdown
@@ -47,6 +112,7 @@ const authFailure = "authentication failed"
 type Daemon struct {
 	hub                  *Hub
 	token                string
+	authenticator        Authenticator
 	idleTimeout          time.Duration
 	exitWhenIdle         bool
 	authHandshakeTimeout time.Duration
@@ -78,14 +144,15 @@ func NewDaemon(h *Hub, token string, idleTimeout time.Duration) *Daemon {
 func NewDaemonWithOptions(h *Hub, token string, idleTimeout time.Duration, exitWhenIdle bool) *Daemon {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Daemon{
-		hub:          h,
-		token:        token,
-		idleTimeout:  idleTimeout,
-		exitWhenIdle: exitWhenIdle,
-		ctx:          ctx,
-		cancel:       cancel,
-		done:         make(chan struct{}),
-		lastActive:   time.Now(),
+		hub:           h,
+		token:         token,
+		authenticator: &SharedTokenAuthenticator{Token: token},
+		idleTimeout:   idleTimeout,
+		exitWhenIdle:  exitWhenIdle,
+		ctx:           ctx,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		lastActive:    time.Now(),
 	}
 	h.SetShutdownHook(d.Close)
 	if idleTimeout > 0 || exitWhenIdle {
@@ -161,7 +228,8 @@ func (d *Daemon) Close() {
 func (d *Daemon) ServeStream(rw io.ReadWriteCloser) {
 	stream := &activityStream{ReadWriteCloser: rw, daemon: d}
 	stream.reader = bufio.NewReader(stream)
-	if !d.authenticate(stream) {
+	principal, ok := d.authenticate(stream)
+	if !ok {
 		_ = stream.Close()
 		return
 	}
@@ -169,7 +237,7 @@ func (d *Daemon) ServeStream(rw io.ReadWriteCloser) {
 	d.clients++
 	d.hadClient = true
 	d.mu.Unlock()
-	d.hub.serveReader(stream, stream.reader)
+	d.hub.serveReaderWithPrincipal(stream, stream.reader, principal)
 	d.mu.Lock()
 	d.clients--
 	d.lastActive = time.Now()
@@ -181,10 +249,10 @@ type readDeadliner interface {
 }
 
 // authenticate consumes the first frame under the handshake deadline: it must
-// decode to an auth request whose token constant-time-matches the daemon's.
-// Every failure writes exactly one opaque error frame (when a frame was
-// readable at all) and leaves the caller to close the stream.
-func (d *Daemon) authenticate(stream *activityStream) bool {
+// decode to an auth request accepted by the daemon's Authenticator. Every
+// failure writes exactly one opaque error frame (when a frame was readable at
+// all) and leaves the caller to close the stream.
+func (d *Daemon) authenticate(stream *activityStream) (wire.Principal, bool) {
 	timeout := d.handshakeTimeout()
 	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
 		_ = dl.SetReadDeadline(time.Now().Add(timeout))
@@ -197,22 +265,29 @@ func (d *Daemon) authenticate(stream *activityStream) bool {
 	line, err := stream.reader.ReadBytes('\n')
 	if err != nil {
 		slog.Warn("hub auth failed", "reason", "handshake_read_error", "error", err)
-		return false
+		return wire.Principal{}, false
 	}
 	var request wire.Request
 	if decodeErr := json.Unmarshal(line, &request); decodeErr != nil {
 		slog.Warn("hub auth failed", "reason", "invalid_json")
 		d.writeFrame(stream, wire.Response{Error: authFailure})
-		return false
+		return wire.Principal{}, false
 	}
 	var params wire.AuthParams
-	tokenOK := request.Method == wire.MethodAuth &&
-		json.Unmarshal(request.Params, &params) == nil &&
-		subtle.ConstantTimeCompare([]byte(params.Token), []byte(d.token)) == 1
-	if !tokenOK {
+	if request.Method != wire.MethodAuth || json.Unmarshal(request.Params, &params) != nil {
+		slog.Warn("hub auth failed", "reason", "invalid_method_or_params", "method", request.Method)
+		d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
+		return wire.Principal{}, false
+	}
+	auth := d.authenticator
+	if auth == nil {
+		auth = &SharedTokenAuthenticator{Token: d.token}
+	}
+	principal, authErr := auth.Authenticate(params)
+	if authErr != nil {
 		slog.Warn("hub auth failed", "reason", "invalid_token", "method", request.Method)
 		d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
-		return false
+		return wire.Principal{}, false
 	}
 	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
 		_ = dl.SetReadDeadline(time.Time{})
@@ -220,8 +295,15 @@ func (d *Daemon) authenticate(stream *activityStream) bool {
 	d.mu.Lock()
 	d.lastActive = time.Now()
 	d.mu.Unlock()
-	result, _ := json.Marshal(wire.AuthResult{OK: true, ProtocolVersion: wire.ProtocolVersion})
-	return d.writeFrame(stream, wire.Response{ID: request.ID, Result: result})
+	result, _ := json.Marshal(wire.AuthResult{
+		OK:              true,
+		ProtocolVersion: wire.ProtocolVersion,
+		User:            &principal,
+	})
+	if !d.writeFrame(stream, wire.Response{ID: request.ID, Result: result}) {
+		return wire.Principal{}, false
+	}
+	return principal, true
 }
 
 func (d *Daemon) writeFrame(rw io.ReadWriteCloser, response wire.Response) bool {

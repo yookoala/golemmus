@@ -20,6 +20,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/session"
+	"github.com/yookoala/golemmus/pkg/transcript"
 	"github.com/yookoala/golemmus/pkg/ui/tui/component"
 	"github.com/yookoala/golemmus/pkg/wire"
 )
@@ -135,6 +136,7 @@ const tuiContextCommand = agent.CommandName("context")
 const tuiSkillsCommand = agent.CommandName("skills")
 const tuiToolsCommand = agent.CommandName("tools")
 const tuiQueueCommand = agent.CommandName("queue")
+const tuiUsersCommand = agent.CommandName("users")
 const tuiQueuePauseCommand = agent.CommandName("queue_pause")
 const tuiQueueUnpauseCommand = agent.CommandName("queue_unpause")
 
@@ -265,8 +267,11 @@ type agentSendResultMsg struct {
 	turnID  string
 	command bool
 	offer   bool // queue offer while busy (plan §6), not a turn submission
+	queued  bool // concurrent send collision diverted into the hub queue
 	err     error
 }
+
+type hubSessionPresenceMsg wire.SessionPresenceParams
 
 type promptHistoryLoadMsg struct {
 	prompts []db.PromptHistory
@@ -717,6 +722,9 @@ func newHubBasicStateModel(initialMessage string, client AgentClient, seam DataC
 	if idProvider, ok := client.(interface{ SessionID() string }); ok {
 		m.SessionID = idProvider.SessionID()
 	}
+	if userProvider, ok := client.(interface{ CurrentUser() *wire.Principal }); ok {
+		m.CurrentUser = userProvider.CurrentUser()
+	}
 	m.Agent = client
 	m.InitialMessage = initialMessage
 	if resumer, ok := client.(interface{ PendingResume() bool }); ok && resumer.PendingResume() {
@@ -816,6 +824,13 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 	}); ok {
 		stateSetter.SetSessionStateHandler(func(state wire.SessionStateParams) {
 			dispatcher.Enqueue(hubSessionStateMsg(state))
+		})
+	}
+	if presenceSetter, ok := client.(interface {
+		SetSessionPresenceHandler(func(wire.SessionPresenceParams))
+	}); ok {
+		presenceSetter.SetSessionPresenceHandler(func(presence wire.SessionPresenceParams) {
+			dispatcher.Enqueue(hubSessionPresenceMsg(presence))
 		})
 	}
 	if resetSetter, ok := client.(interface {
@@ -1010,6 +1025,13 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 			m.restoreCtrlPPaletteDraft(false)
 			return m.toggleQueuePause(false)
+		case "/" + string(tuiUsersCommand):
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.showSessionUsersNotice()
 		}
 	}
 	if submit, ok := msg.(component.InputSubmitMsg); ok {
@@ -1136,6 +1158,11 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleRewindExecuted(msg)
 	case hubTranscriptResetMsg:
 		return m.handleTranscriptReset(msg)
+	case hubSessionPresenceMsg:
+		if msg.SessionID == "" || m.SessionID == "" || msg.SessionID == m.SessionID {
+			m.SessionParticipants = append([]wire.SessionParticipant(nil), msg.Participants...)
+		}
+		return m, nil
 	case viewerTranscriptResyncedMsg:
 		return m.handleViewerTranscriptResynced(msg)
 	case component.ExecutorsPopupCloseMsg:
@@ -2657,6 +2684,7 @@ func (m *BasicStateModel) applyAgentCommands(agentCommands []agent.CommandInfo) 
 		agent.CommandInfo{Name: tuiQueueCommand, Description: "List, edit, reorder, discard, and pause the instruction queue"},
 		agent.CommandInfo{Name: tuiQueuePauseCommand, Description: "Pause instruction auto-advance"},
 		agent.CommandInfo{Name: tuiQueueUnpauseCommand, Description: "Resume instruction auto-advance"},
+		agent.CommandInfo{Name: tuiUsersCommand, Description: "List users currently attached to this session"},
 	)
 	m.InputBox.SetCommands(commands)
 }
@@ -2918,6 +2946,9 @@ func (m BasicStateModel) footerBarView(width int) string {
 	if bgSummary := m.footerBackgroundSummary(); bgSummary != "" {
 		parts = append(parts, bgSummary)
 	}
+	if userSummary := m.footerParticipantSummary(); userSummary != "" {
+		parts = append(parts, userSummary)
+	}
 	parts = append(parts, "? help")
 
 	line := flattenSingleLine(strings.Join(parts, " · "))
@@ -3152,8 +3183,75 @@ func waitForAgentEventStream(events <-chan *agent.Event) tea.Cmd {
 	}
 }
 
+func (m BasicStateModel) footerParticipantSummary() string {
+	if len(m.SessionParticipants) <= 1 {
+		return ""
+	}
+	names := make([]string, 0, len(m.SessionParticipants))
+	for _, p := range m.SessionParticipants {
+		name := strings.TrimSpace(p.DisplayName)
+		if name == "" {
+			name = p.UserID
+		}
+		if name == "" {
+			name = "user"
+		}
+		names = append(names, name)
+	}
+	return fmt.Sprintf("%d users: %s", len(m.SessionParticipants), strings.Join(names, ", "))
+}
+
+func (m *BasicStateModel) showSessionUsersNotice() (BasicStateModel, tea.Cmd) {
+	m.ensureConversation()
+	if len(m.SessionParticipants) == 0 {
+		m.Conversation.AppendNoticeWithTarget("Connected users: only you", transcript.StateSucceeded, "")
+	} else {
+		entries := make([]string, 0, len(m.SessionParticipants))
+		for _, p := range m.SessionParticipants {
+			name := strings.TrimSpace(p.DisplayName)
+			if name == "" {
+				name = p.UserID
+			}
+			if name == "" {
+				name = "user"
+			}
+			meta := p.Role
+			if p.ClientKind != "" {
+				if meta != "" {
+					meta += ", " + p.ClientKind
+				} else {
+					meta = p.ClientKind
+				}
+			}
+			if meta != "" {
+				entries = append(entries, fmt.Sprintf("%s (%s)", name, meta))
+			} else {
+				entries = append(entries, name)
+			}
+		}
+		m.Conversation.AppendNoticeWithTarget(
+			fmt.Sprintf("Connected users (%d): %s", len(m.SessionParticipants), strings.Join(entries, ", ")),
+			transcript.StateSucceeded,
+			"",
+		)
+	}
+	m.bindActiveConversation(false)
+	return *m, m.flushFinalizedScrollbackCmd()
+}
+
 func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {
 	return func() tea.Msg {
+		if rich, ok := agentClient.(interface {
+			SendWithResult(*agent.Request) (wire.SendResult, error)
+		}); ok {
+			res, err := rich.SendWithResult(request)
+			return agentSendResultMsg{
+				turnID:  request.TurnID,
+				command: request.Kind == agent.RequestKindCommand,
+				queued:  res.Queued,
+				err:     err,
+			}
+		}
 		return agentSendResultMsg{turnID: request.TurnID, command: request.Kind == agent.RequestKindCommand, err: agentClient.Send(request)}
 	}
 }
