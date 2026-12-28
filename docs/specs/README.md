@@ -19,6 +19,7 @@ incomplete pairs fail so nothing is silently skipped.
 | `TUIMainBufferStream.tla` | Single-reader coalescing event consumer (`waitForAgentEventStream` + `agentEventBatchMsg`) and incremental main-buffer scrollback flushing & alt-screen rewrite | `docs/plans/2026-12-23.001-tui-streaming-performance-plan.md` (in the parent repository) |
 | `WebDevicePairing.tla` | Web client Option 1 single-use pairing codes, Option 2 bounded pending approval requests & stream upgrade, and per-device token revocation disconnecting live connections | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
 | `WebClientReconnect.tla` | Browser auto-reconnect backoff controller, hidden-tab retry pause, tab-wake liveness ping recovery for half-open sockets, and reload auto-reattach | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
+| `MultiClientSessionControl.tla` | Multi-client Co-Driver shared session control: cold-restore serialization, cooldown safety, serialized concurrent `send` with busy-race queue diversion, sequenced `EventKindUserPrompt` convergence & optimistic rollback, and caller-scoped `EventKindSelection` isolation | `docs/plans/2026-12-23.005-multi-client-shared-session-control-plan.md` (in the parent repository) |
 
 ## `TurnRunner.tla` <-> Go Correspondence
 
@@ -84,6 +85,17 @@ incomplete pairs fail so nothing is silently skipped.
 | `clientState`, `ReconnectSucceed`, `ReconnectTransientFail`, `ReconnectPermanentFail`, `NoRetryWhileHidden` | `web/src/lib/reconnect.ts` (`ReconnectController`, `isPermanentDisconnectError`, `isAuthRejectionError`) |
 | `savedToken`, `lastActiveHub`, `savedSession`, `MountAutoConnectSucceed`, `MountAutoConnectPermanentFail` | `web/src/storage/hubs.ts` (`loadLastActiveHubId`, `saveLastActiveHubId`, `updateHubLastSession`, `loadHubToken`, `clearHubToken`), `web/src/App.tsx` (mount auto-connect & `finishAttach`) |
 | `ManualDisconnect`, `ManualDisconnectStaysDisconnected`, `ReconnectingPreservesSession`, `HalfOpenEventuallyRecovered`, `ReloadEventuallyReattaches` | `web/src/App.tsx` (`handleDisconnect`, `onClose` -> `"reconnecting"`), `web/src/lib/reconnect.test.ts`, `web/src/pairing_reconnect.test.tsx` |
+
+## `MultiClientSessionControl.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `runtimeLive`, `restoring`, `restoreOwner`, `controllers`, `viewers`, `ColdAttach`, `CommitRestore`, `LiveAttachController`, `TakeoverController`, `AttachViewer` | `pkg/hub/supervisor.go` (`Runtime.controllers`, `isRestoring`, `attachSession`, `takeoverSession`, `viewSession`, `finishRestore`), `pkg/hub/restore.go` (`handleRestoreCommit`) |
+| `cooldownArmed`, `bgWork`, `ClientDetach`, `ExpireCooldown`, `StartBgWork`, `FinishBgWork` | `pkg/hub/supervisor.go` (`detachConnection`, `connClosed`, `reconcileRuntime`, `expireCooldown`, `cancelCooldownLocked`) |
+| `ClientStartSend`, `HubHandleSend`, `ClientReceiveSendAccepted`, `ClientReceiveSendQueued`, `EndTurn`, `committedPrompts`, `queuedPrompts` | `pkg/hub/hub.go` (`Runtime.sendMu`, `handleSend`, `hasActiveMainTurn`, `OfferPromptToQueueWithAuthor`, `EmitUserPrompt`), `pkg/ui/tui/session_update.go` (`submitPrompt`, `agentSendResultMsg{queued: true}`) |
+| `ClientReplayEvent`, `ClientSubscribeGapReconcile`, `clientPrompts`, `clientReceiving`, `clientActiveTurn` | `pkg/hub/hub.go` (`handleSubscribe`), `pkg/ui/tui/session_update.go` (`handleAgentEvent` `EventKindUserPrompt` idempotency, tail reordering, and hub-authoritative `ActiveTurnID` adoption) |
+| `cmdOwner`, `selDeliveredTo`, `hubModel`, `clientModel`, `ClientRequestSelection`, `HubDeliverSelection`, `ClientSelectModel` | `pkg/hub/hub.go` (`commandOwners`, `registerCommandOwner`, `takeCommandOwner`, `clearCommandOwner`, `Runtime.record` `EventKindSelection` with `owner.attachesTo(rt)` guard, `EventKindModelState` journal broadcast) |
+| `SingleColdRestore`, `CooldownSafety`, `NoDualActiveTurn`, `PromptAndReceivingConvergence`, `SelectionCallerIsolation`, `InFlightSendEventuallyResolves`, `AttachedClientsEventuallyCatchUp` | `pkg/hub/multi_client_test.go`, `pkg/ui/tui/multi_user_tui_test.go` |
 
 ## Running TLC locally
 
