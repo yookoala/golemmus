@@ -23,6 +23,8 @@ describe("extractAndScrubFragmentToken", () => {
     const parsed = extractAndScrubPairingFragment(window);
     expect(parsed).toEqual({
       token: "sec",
+      pairCode: null,
+      wsUrl: null,
       signalUrl: "https://sig.example.com/ws",
       hubId: "hub-1",
       fingerprint: "AA:BB",
@@ -39,9 +41,19 @@ describe("extractAndScrubFragmentToken", () => {
   });
 
   it("NEVER reads tokens from ?query parameters", () => {
-    window.history.replaceState(null, "", "/?token=query-secret");
-    const token = extractAndScrubFragmentToken(window);
-    expect(token).toBeNull();
+    window.history.replaceState(null, "", "/?token=query-secret&pair=gpc_query");
+    const parsed = extractAndScrubPairingFragment(window);
+    expect(parsed.token).toBeNull();
+    expect(parsed.pairCode).toBeNull();
+  });
+
+  it("extracts and immediately scrubs #pair=... from window.location.hash", () => {
+    window.history.replaceState(null, "", "/#pair=gpc_one_time_123&hub=hub-9");
+    const parsed = extractAndScrubPairingFragment(window);
+    expect(parsed.pairCode).toBe("gpc_one_time_123");
+    expect(parsed.hubId).toBe("hub-9");
+    expect(window.location.hash).not.toContain("pair=");
+    expect(window.location.hash).toContain("hub=hub-9");
   });
 });
 
@@ -55,6 +67,8 @@ describe("parsePairingURL", () => {
       hubId: "hub-123",
       fingerprint: "AA:BB",
       token: null,
+      pairCode: null,
+      wsUrl: null,
     });
   });
 
@@ -65,6 +79,8 @@ describe("parsePairingURL", () => {
       hubId: "local-1",
       fingerprint: null,
       token: null,
+      pairCode: null,
+      wsUrl: null,
     });
   });
 
@@ -77,6 +93,20 @@ describe("parsePairingURL", () => {
       hubId: "hub-ntfy",
       fingerprint: "11:22",
       token: null,
+      pairCode: null,
+      wsUrl: null,
+    });
+  });
+
+  it("parses #pair=... one-time pairing URLs", () => {
+    const parsed = parsePairingURL("http://127.0.0.1:4242/#pair=gpc_abc123");
+    expect(parsed).toEqual({
+      signalUrl: null,
+      hubId: null,
+      fingerprint: null,
+      token: null,
+      pairCode: "gpc_abc123",
+      wsUrl: null,
     });
   });
 

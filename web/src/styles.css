@@ -255,3 +255,48 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
   .sidebar-open { transform: translateX(0); }
   .model-picker-grid { grid-template-columns: 1fr; }
 }
+
+/* Pairing challenge & auto-reconnect banner */
+.pairing-challenge-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #2e3440);
+  background: var(--surface-alt, rgba(255, 255, 255, 0.03));
+  text-align: center;
+}
+
+.pairing-challenge-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.pairing-verify-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--surface, rgba(0, 0, 0, 0.25));
+}
+
+.reconnect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 0;
+  margin: 0;
+}
+
+.reconnect-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}

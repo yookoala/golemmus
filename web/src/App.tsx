@@ -11,6 +11,7 @@ import type {
   ImportedSessionRecord,
   ModelDetails,
   ModelState,
+  PairChallengeParams,
   RewindTimelineResult,
   SandboxStartParams,
   SelectionOption,
@@ -24,13 +25,24 @@ import type {
   TranscriptItem,
 } from "./wire/types";
 import {
+  clearHubToken,
   deleteHubProfile,
+  findSavedHubByEndpoint,
+  loadHubToken,
+  loadLastActiveHubId,
   loadSavedHubs,
   saveHubProfile,
   saveHubToken,
+  saveLastActiveHubId,
+  updateHubLastSession,
   type SavedHubProfile,
 } from "./storage/hubs";
 import { extractAndScrubPairingFragment } from "./lib/auth_fragment";
+import {
+  isAuthRejectionError,
+  isPermanentDisconnectError,
+  ReconnectController,
+} from "./lib/reconnect";
 import {
   applyEventToTranscript,
   applyQueueNoticeToTranscript,
@@ -58,9 +70,41 @@ export interface AppProps {
 const defaultConnectTransport = (url?: string): Promise<WireTransport> =>
   WebSocketTransport.connect(url);
 
+type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
+
+function detectDeviceName(): string {
+  if (typeof navigator === "undefined" || !navigator.userAgent) {
+    return "Web Browser";
+  }
+  const ua = navigator.userAgent;
+  let browser = "Browser";
+  if (ua.includes("Firefox/")) browser = "Firefox";
+  else if (ua.includes("Edg/")) browser = "Edge";
+  else if (ua.includes("Chrome/")) browser = "Chrome";
+  else if (ua.includes("Safari/")) browser = "Safari";
+
+  let os = "";
+  if (ua.includes("Android")) os = "Android";
+  else if (ua.includes("iPhone") || ua.includes("iPad")) os = "iOS";
+  else if (ua.includes("Mac OS X")) os = "macOS";
+  else if (ua.includes("Windows")) os = "Windows";
+  else if (ua.includes("Linux")) os = "Linux";
+
+  return os ? `${browser} on ${os}` : browser;
+}
+
 export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const clientRef = useRef<WireClient | null>(null);
   const activeSessionRef = useRef<string | null>(null);
+  const activeProfileRef = useRef<SavedHubProfile | null>(null);
+  const lastConnectPayloadRef = useRef<ConnectSubmitPayload | null>(null);
+  const manualDisconnectRef = useRef<boolean>(false);
+  const forceReconnectCloseRef = useRef<boolean>(false);
+  const pairAbortRef = useRef<AbortController | null>(null);
+  const reconnectCtrlRef = useRef<ReconnectController | null>(null);
+  const connectionStateRef = useRef<ConnectionState>("disconnected");
+  const wakeProbeInFlightRef = useRef<boolean>(false);
+  const consecutivePingFailuresRef = useRef<number>(0);
   const streamStartRef = useRef<number | null>(null);
   const streamCharsRef = useRef<number>(0);
   const hubSpeedStatsActiveRef = useRef<boolean>(false);
@@ -93,9 +137,16 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const [participants, setParticipants] = useState<SessionParticipant[]>([]);
 
   const [sessionIOOpen, setSessionIOOpen] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [connecting, setConnecting] = useState(false);
+  const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected");
+  const setConnState = useCallback((next: ConnectionState) => {
+    connectionStateRef.current = next;
+    setConnectionState(next);
+  }, []);
+  const connected = connectionState === "connected";
+  const connecting = connectionState === "connecting";
+  const reconnecting = connectionState === "reconnecting";
   const [connectStatus, setConnectStatus] = useState<string | null>(null);
+  const [pendingChallenge, setPendingChallenge] = useState<PairChallengeParams | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [protocolMismatch, setProtocolMismatch] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -135,6 +186,10 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   }, [activeSessionId]);
 
   useEffect(() => {
+    connectionStateRef.current = connectionState;
+  }, [connectionState]);
+
+  useEffect(() => {
     if (!isRunning) {
       streamStartRef.current = null;
       hubSpeedStatsActiveRef.current = false;
@@ -157,16 +212,19 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     return () => clearInterval(timer);
   }, [isRunning]);
 
-  const refreshSessions = useCallback(async (client: WireClient) => {
+  const refreshSessions = useCallback(async (client: WireClient): Promise<SessionRuntimeInfo[]> => {
     try {
       const [list, dirs] = await Promise.all([
         client.sessionsList(),
         client.sessionsDirectories(),
       ]);
-      setSessions(list || []);
+      const normalized = list || [];
+      setSessions(normalized);
       setDirectories(dirs || []);
+      return normalized;
     } catch (err) {
       setStatusBanner(err instanceof Error ? err.message : String(err));
+      return [];
     }
   }, []);
 
@@ -193,6 +251,14 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     async (client: WireClient, res: SessionsAttachResult) => {
       setActiveSessionId(res.session_id);
       activeSessionRef.current = res.session_id;
+      if (activeProfileRef.current) {
+        const updated = updateHubLastSession(activeProfileRef.current.id, res.session_id);
+        activeProfileRef.current = {
+          ...activeProfileRef.current,
+          lastSessionId: res.session_id,
+        };
+        setSavedHubs(updated);
+      }
       setActiveRole(res.role);
       setParticipants(res.participants ?? []);
       setPauseState(res.pause_state ?? "active");
@@ -251,17 +317,32 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     [finishAttach]
   );
 
+  const handleCancelPairing = useCallback(() => {
+    pairAbortRef.current?.abort();
+    pairAbortRef.current = null;
+    setPendingChallenge(null);
+    setConnState("disconnected");
+    setConnectStatus(null);
+  }, [setConnState]);
+
   const handleConnect = useCallback(
-    async (payload: ConnectSubmitPayload) => {
+    async (payload: ConnectSubmitPayload, opts?: { isReconnect?: boolean }) => {
+      const isReconnect = Boolean(opts?.isReconnect);
       const wsTarget = payload.wsUrl || targetUrl;
-      setConnecting(true);
-      setConnectStatus(
-        payload.mode === "webrtc"
-          ? `Connecting via WebRTC signaling (${payload.signalUrl})…`
-          : `Opening WebSocket to ${wsTarget}…`
-      );
-      setAuthError(null);
-      setProtocolMismatch(null);
+      if (!isReconnect) {
+        reconnectCtrlRef.current?.stop();
+        manualDisconnectRef.current = false;
+        setConnState("connecting");
+        setConnectStatus(
+          payload.mode === "webrtc"
+            ? `Connecting via WebRTC signaling (${payload.signalUrl})…`
+            : `Opening WebSocket to ${wsTarget}…`
+        );
+        setAuthError(null);
+        setProtocolMismatch(null);
+        setPendingChallenge(null);
+      }
+
       try {
         const transport =
           payload.mode === "webrtc"
@@ -269,7 +350,9 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
                 signalUrl: payload.signalUrl || "",
                 hubId: payload.hubId || "",
                 expectedFingerprint: payload.fingerprint,
-                onStatus: (s) => setConnectStatus(s),
+                onStatus: (s) => {
+                  if (!isReconnect) setConnectStatus(s);
+                },
               })
             : await connectTransport(payload.wsUrl);
         const client = new WireClient(transport);
@@ -366,11 +449,6 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           }
         });
 
-        // Queue state is authoritative from the notification: the hub
-        // broadcasts the full ordered queue plus the pause flag on every
-        // mutation (queue_add/edit/remove/reorder/set_paused), so the UI
-        // renders identically after (re)attach without a list call per open.
-        // A queue_list refresh at attach covers clients that missed it.
         client.onQueueUpdate((update) => {
           setQueuePaused(update.paused);
           setQueueItems(update.items || []);
@@ -392,9 +470,31 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         });
 
         client.onClose((reason) => {
-          setConnected(false);
+          if (clientRef.current !== client) return;
+          const forcedReconnect = forceReconnectCloseRef.current;
+          forceReconnectCloseRef.current = false;
           setIsRunning(false);
           setConnectStatus(null);
+          if (connectionStateRef.current === "reconnecting" && !manualDisconnectRef.current) {
+            // While an in-place reconnect attempt is underway, let handleConnect's
+            // catch block and ReconnectController own transitions out of "reconnecting".
+            return;
+          }
+          if (manualDisconnectRef.current || (reason === "client close" && !forcedReconnect)) {
+            setConnState("disconnected");
+            setQueueItems([]);
+            setQueuePaused(true);
+            setQueueOpen(false);
+            return;
+          }
+          const savedPayload = lastConnectPayloadRef.current;
+          if (savedPayload?.token && connectionStateRef.current === "connected") {
+            // Keep transcript & activeSessionId visible while auto-reconnecting.
+            setConnState("reconnecting");
+            reconnectCtrlRef.current?.start();
+            return;
+          }
+          setConnState("disconnected");
           setQueueItems([]);
           setQueuePaused(true);
           setQueueOpen(false);
@@ -403,45 +503,141 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           }
         });
 
-        setConnectStatus("Authenticating with hub…");
-        await client.authenticate(payload.token);
-        setConnectStatus("Loading sessions…");
+        const deviceName = payload.deviceName || detectDeviceName();
+        let authRes;
+        if (payload.pairCode) {
+          if (!isReconnect) setConnectStatus("Pairing with hub…");
+          authRes = await client.authenticateWithPairCode(payload.pairCode, deviceName);
+        } else if (payload.requestApproval) {
+          if (!isReconnect) setConnectStatus("Requesting approval on hub…");
+          const abortCtrl = new AbortController();
+          pairAbortRef.current = abortCtrl;
+          try {
+            authRes = await client.pairRequest(
+              deviceName,
+              (challenge) => {
+                setPendingChallenge(challenge);
+                setConnectStatus(null);
+              },
+              abortCtrl.signal
+            );
+          } finally {
+            if (pairAbortRef.current === abortCtrl) {
+              pairAbortRef.current = null;
+            }
+            setPendingChallenge(null);
+          }
+        } else {
+          if (!isReconnect) setConnectStatus("Authenticating with hub…");
+          authRes = await client.authenticate(payload.token || "");
+        }
 
-        // Persist saved hub profile (with pinned DTLS fingerprint) if named or updated.
+        if (!isReconnect) setConnectStatus("Loading sessions…");
+
         const remoteFp =
           transport instanceof WebRTCTransport
             ? transport.remoteFingerprint
             : payload.fingerprint;
-        if (payload.profileName || payload.profileId) {
-          const id = payload.profileId || `hub-${Date.now()}`;
-          const updated = saveHubProfile({
+        const effectiveToken = authRes.device_token || payload.token || "";
+        const isPairedDevice = Boolean(authRes.device_token || authRes.device_id);
+        const shouldRemember = isPairedDevice ? true : Boolean(payload.rememberToken);
+
+        const existingMatch =
+          (payload.profileId
+            ? loadSavedHubs().find((h) => h.id === payload.profileId)
+            : undefined) ||
+          findSavedHubByEndpoint(payload.mode, wsTarget, payload.hubId);
+
+        let currentProfile: SavedHubProfile | null = existingMatch || null;
+        if (isPairedDevice || payload.profileName || payload.profileId || existingMatch) {
+          const id = payload.profileId || existingMatch?.id || `hub-${Date.now()}`;
+          const nextProfile: SavedHubProfile = {
             id,
             name:
               payload.profileName ||
-              (payload.mode === "webrtc" ? `WebRTC (${payload.hubId})` : "Localhost"),
+              existingMatch?.name ||
+              (payload.mode === "webrtc"
+                ? `WebRTC (${(payload.hubId || "").slice(0, 8)})`
+                : "Localhost"),
             mode: payload.mode,
-            wsUrl: payload.wsUrl,
+            wsUrl: payload.mode === "ws" ? wsTarget : undefined,
             signalUrl: payload.signalUrl,
             hubId: payload.hubId,
-            pinnedFingerprint: remoteFp,
-            rememberToken: Boolean(payload.rememberToken),
+            pinnedFingerprint: remoteFp || existingMatch?.pinnedFingerprint,
+            deviceId: authRes.device_id || existingMatch?.deviceId,
+            lastSessionId: activeSessionRef.current || existingMatch?.lastSessionId,
+            rememberToken: shouldRemember,
             lastConnectedAt: new Date().toISOString(),
-          });
+          };
+          const updated = saveHubProfile(nextProfile);
           setSavedHubs(updated);
-          saveHubToken(id, payload.token, Boolean(payload.rememberToken));
+          if (effectiveToken) {
+            saveHubToken(id, effectiveToken, shouldRemember);
+          }
+          saveLastActiveHubId(id);
+          currentProfile = nextProfile;
+        }
+        activeProfileRef.current = currentProfile;
+        lastConnectPayloadRef.current = {
+          mode: payload.mode,
+          token: effectiveToken,
+          wsUrl: payload.mode === "ws" ? wsTarget : undefined,
+          signalUrl: payload.signalUrl,
+          hubId: payload.hubId,
+          fingerprint: remoteFp || payload.fingerprint,
+          profileId: currentProfile?.id,
+          profileName: currentProfile?.name,
+          rememberToken: shouldRemember,
+        };
+
+        consecutivePingFailuresRef.current = 0;
+        reconnectCtrlRef.current?.recordSuccess();
+        setConnState("connected");
+        setConnectStatus(null);
+        setAuthError(null);
+        setProtocolMismatch(null);
+        void client.getTransportDiagnostics().then(setDiag).catch(() => {});
+        void client.measurePingRTT(5000).then(setPingRttMs).catch(() => {});
+        const sessionList = await refreshSessions(client);
+
+        // Automatically re-attach to the active or last persisted session.
+        const resumeSessionId = activeSessionRef.current || currentProfile?.lastSessionId;
+        if (resumeSessionId && sessionList.some((s) => s.id === resumeSessionId)) {
+          await attachOrViewSession(client, resumeSessionId);
+        }
+      } catch (err) {
+        const failedClient = clientRef.current;
+        clientRef.current = null;
+        failedClient?.close();
+        setPendingChallenge(null);
+        setConnectStatus(null);
+
+        if (isReconnect) {
+          if (isPermanentDisconnectError(err)) {
+            reconnectCtrlRef.current?.stop();
+            if (isAuthRejectionError(err) && activeProfileRef.current) {
+              clearHubToken(activeProfileRef.current.id);
+              saveLastActiveHubId(null);
+            }
+            setConnState("disconnected");
+            if (err instanceof ProtocolMismatchError) {
+              setProtocolMismatch(err.message);
+            } else {
+              setAuthError(err instanceof Error ? err.message : String(err));
+            }
+            return;
+          }
+          // Let ReconnectController schedule the next exponential backoff retry.
+          throw err;
         }
 
-        setConnected(true);
-        setConnecting(false);
-        setConnectStatus(null);
-        void client.getTransportDiagnostics().then(setDiag).catch(() => {});
-        void client.measurePingRTT().then(setPingRttMs).catch(() => {});
-        await refreshSessions(client);
-      } catch (err) {
-        clientRef.current?.close();
-        clientRef.current = null;
-        setConnecting(false);
-        setConnectStatus(null);
+        if (isAuthRejectionError(err) && payload.profileId) {
+          clearHubToken(payload.profileId);
+          if (loadLastActiveHubId() === payload.profileId) {
+            saveLastActiveHubId(null);
+          }
+        }
+        setConnState("disconnected");
         if (err instanceof ProtocolMismatchError) {
           setProtocolMismatch(err.message);
         } else {
@@ -449,26 +645,179 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         }
       }
     },
-    [connectTransport, loadTranscriptTail, refreshSessions, targetUrl]
+    [attachOrViewSession, connectTransport, loadTranscriptTail, refreshSessions, setConnState, targetUrl]
   );
 
-  // Auto-connect once if a #token=... fragment was provided on page load (WS mode).
+  // Maintain a single ReconnectController tied to the latest handleConnect.
+  const handleConnectRef = useRef(handleConnect);
+  handleConnectRef.current = handleConnect;
+  useEffect(() => {
+    const ctrl = new ReconnectController({
+      onAttempt: async () => {
+        const payload = lastConnectPayloadRef.current;
+        if (!payload?.token || manualDisconnectRef.current) {
+          ctrl.stop();
+          setConnState("disconnected");
+          return;
+        }
+        await handleConnectRef.current(payload, { isReconnect: true });
+      },
+      onPermanentError: (err) => {
+        if (isAuthRejectionError(err) && activeProfileRef.current) {
+          clearHubToken(activeProfileRef.current.id);
+          saveLastActiveHubId(null);
+        }
+        setConnState("disconnected");
+        if (err instanceof ProtocolMismatchError) {
+          setProtocolMismatch(err.message);
+        } else {
+          setAuthError(err.message);
+        }
+      },
+    });
+    reconnectCtrlRef.current = ctrl;
+    return () => {
+      ctrl.stop();
+      if (reconnectCtrlRef.current === ctrl) {
+        reconnectCtrlRef.current = null;
+      }
+    };
+  }, [setConnState]);
+
+  // Mount auto-connect priority:
+  //  1. #pair= one-time pairing code (Option 1)
+  //  2. Public QR (#signal=&hub=) matching an existing Saved Hub with stored token
+  //  3. #token= direct WS fragment token
+  //  4. Last active Saved Hub with stored device token (tab reload / discard recovery)
   const autoConnectStartedRef = useRef(false);
   useEffect(() => {
-    if (pairing.token && !pairing.signalUrl && !autoConnectStartedRef.current) {
-      autoConnectStartedRef.current = true;
-      void handleConnect({ mode: "ws", token: pairing.token });
+    if (autoConnectStartedRef.current) return;
+    autoConnectStartedRef.current = true;
+
+    if (pairing.pairCode) {
+      const mode = pairing.signalUrl || pairing.hubId ? "webrtc" : "ws";
+      void handleConnect({
+        mode,
+        pairCode: pairing.pairCode,
+        wsUrl: pairing.wsUrl || undefined,
+        signalUrl: pairing.signalUrl || undefined,
+        hubId: pairing.hubId || undefined,
+        fingerprint: pairing.fingerprint || undefined,
+        rememberToken: true,
+      });
+      return;
     }
-  }, [pairing.token, pairing.signalUrl, handleConnect]);
+
+    if (pairing.signalUrl && pairing.hubId && !pairing.token) {
+      const existing = findSavedHubByEndpoint("webrtc", undefined, pairing.hubId);
+      if (existing) {
+        const savedTok = loadHubToken(existing.id);
+        if (savedTok) {
+          void handleConnect({
+            mode: "webrtc",
+            token: savedTok,
+            signalUrl: pairing.signalUrl,
+            hubId: pairing.hubId,
+            fingerprint: existing.pinnedFingerprint || pairing.fingerprint || undefined,
+            profileId: existing.id,
+            profileName: existing.name,
+            rememberToken: Boolean(existing.rememberToken),
+          });
+          return;
+        }
+      }
+    }
+
+    if (pairing.token && !pairing.signalUrl) {
+      void handleConnect({ mode: "ws", token: pairing.token, wsUrl: pairing.wsUrl || undefined });
+      return;
+    }
+
+    // Only auto-reconnect from lastActiveHubId if no fresh pairing URL was opened.
+    if (!pairing.signalUrl && !pairing.hubId) {
+      const lastId = loadLastActiveHubId();
+      if (lastId) {
+        const profile = loadSavedHubs().find((h) => h.id === lastId);
+        const savedTok = profile ? loadHubToken(profile.id) : "";
+        if (profile && savedTok) {
+          void handleConnect({
+            mode: profile.mode,
+            token: savedTok,
+            wsUrl: profile.wsUrl,
+            signalUrl: profile.signalUrl,
+            hubId: profile.hubId,
+            fingerprint: profile.pinnedFingerprint,
+            profileId: profile.id,
+            profileName: profile.name,
+            rememberToken: Boolean(profile.rememberToken),
+          });
+        }
+      }
+    }
+  }, [pairing, handleConnect]);
 
   // Close the active hub connection only when App actually unmounts.
   useEffect(() => {
     return () => {
+      pairAbortRef.current?.abort();
+      reconnectCtrlRef.current?.stop();
       clientRef.current?.close();
     };
   }, []);
 
-  // Periodically refresh ping RTT & WebRTC transport diagnostics while connected.
+  // Tab-wake & network-change liveness probe (visibilitychange, pageshow, online).
+  useEffect(() => {
+    const runWakeCheck = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      if (connectionStateRef.current === "reconnecting") {
+        reconnectCtrlRef.current?.triggerNow();
+        return;
+      }
+      if (connectionStateRef.current !== "connected") {
+        return;
+      }
+      const c = clientRef.current;
+      if (!c || c.isClosed() || wakeProbeInFlightRef.current) {
+        return;
+      }
+      wakeProbeInFlightRef.current = true;
+      void c
+        .measurePingRTT(3000)
+        .then((rtt) => {
+          consecutivePingFailuresRef.current = 0;
+          setPingRttMs(rtt);
+        })
+        .catch(() => {
+          // Half-open socket detected on wake: force-close to trigger immediate reconnect.
+          if (clientRef.current === c && !c.isClosed()) {
+            forceReconnectCloseRef.current = true;
+            c.close();
+          }
+        })
+        .finally(() => {
+          wakeProbeInFlightRef.current = false;
+        });
+    };
+
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        runWakeCheck();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", runWakeCheck);
+    window.addEventListener("online", runWakeCheck);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", runWakeCheck);
+      window.removeEventListener("online", runWakeCheck);
+    };
+  }, []);
+
+  // Periodically refresh ping RTT & WebRTC transport diagnostics while connected,
+  // and detect dead sockets after 2 consecutive ping failures.
   useEffect(() => {
     if (!connected) {
       setDiag(null);
@@ -478,16 +827,36 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     const timer = setInterval(() => {
       const c = clientRef.current;
       if (!c || c.isClosed()) return;
-      void c.measurePingRTT().then(setPingRttMs).catch(() => {});
+      if (typeof document !== "undefined" && document.hidden) return;
+      void c
+        .measurePingRTT(5000)
+        .then((rtt) => {
+          consecutivePingFailuresRef.current = 0;
+          setPingRttMs(rtt);
+        })
+        .catch(() => {
+          consecutivePingFailuresRef.current += 1;
+          if (consecutivePingFailuresRef.current >= 2 && clientRef.current === c && !c.isClosed()) {
+            forceReconnectCloseRef.current = true;
+            c.close();
+          }
+        });
       void c.getTransportDiagnostics().then(setDiag).catch(() => {});
     }, 15000);
     return () => clearInterval(timer);
   }, [connected]);
 
   const handleDisconnect = () => {
+    manualDisconnectRef.current = true;
+    reconnectCtrlRef.current?.stop();
+    pairAbortRef.current?.abort();
+    saveLastActiveHubId(null);
+    lastConnectPayloadRef.current = null;
+    activeProfileRef.current = null;
     clientRef.current?.close();
     clientRef.current = null;
-    setConnected(false);
+    setConnState("disconnected");
+    setPendingChallenge(null);
     setActiveSessionId(null);
     setItems([]);
     setQueuePaused(true);
@@ -864,7 +1233,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     return res.sessions || [];
   };
 
-  if (!connected) {
+  if (!connected && !reconnecting) {
     return (
       <ConnectView
         initialToken={pairing.token || ""}
@@ -878,6 +1247,8 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         status={connectStatus}
         error={authError}
         protocolMismatch={protocolMismatch}
+        pendingChallenge={pendingChallenge}
+        onCancelPairing={handleCancelPairing}
         onDeleteSavedHub={(id) => setSavedHubs(deleteHubProfile(id))}
         onConnect={(p) => void handleConnect(p)}
       />
@@ -906,6 +1277,28 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       />
 
       <main class="main-pane">
+        {reconnecting && (
+          <div class="banner banner-info reconnect-banner" role="status">
+            <span class="status-spinner" />
+            <span>Reconnecting to hub…</span>
+            <div class="reconnect-banner-actions">
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                onClick={() => reconnectCtrlRef.current?.triggerNow()}
+              >
+                Retry now
+              </button>
+              <button
+                type="button"
+                class="btn-ghost btn-xs"
+                onClick={handleDisconnect}
+              >
+                Switch hub
+              </button>
+            </div>
+          </div>
+        )}
         <header class="topbar">
           <div class="topbar-left">
             <button

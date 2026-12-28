@@ -8,6 +8,8 @@ export interface SavedHubProfile {
   signalUrl?: string;
   hubId?: string;
   pinnedFingerprint?: string;
+  deviceId?: string;
+  lastSessionId?: string;
   rememberToken?: boolean;
   lastConnectedAt?: string;
 }
@@ -15,6 +17,7 @@ export interface SavedHubProfile {
 const PROFILES_KEY = "golemmus_saved_hubs_v1";
 const SESSION_TOKENS_KEY = "golemmus_hub_tokens_session_v1";
 const PERSIST_TOKENS_KEY = "golemmus_hub_tokens_persist_v1";
+const LAST_ACTIVE_HUB_KEY = "golemmus_last_active_hub_v1";
 
 function safeGetStorage(kind: "local" | "session"): Storage | null {
   try {
@@ -68,7 +71,7 @@ export function saveHubProfile(profile: SavedHubProfile): SavedHubProfile[] {
   };
   const idx = list.findIndex((h) => h.id === normalized.id);
   if (idx >= 0) {
-    list[idx] = normalized;
+    list[idx] = { ...list[idx], ...normalized };
   } else {
     list.unshift(normalized);
   }
@@ -94,12 +97,76 @@ export function deleteHubProfile(id: string): SavedHubProfile[] {
     }
   }
   clearHubToken(id);
+  if (loadLastActiveHubId() === id) {
+    saveLastActiveHubId(null);
+  }
   return next;
 }
 
+export function loadLastActiveHubId(): string | null {
+  const ls = safeGetStorage("local");
+  if (!ls) return null;
+  try {
+    const raw = ls.getItem(LAST_ACTIVE_HUB_KEY)?.trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLastActiveHubId(id: string | null): void {
+  const ls = safeGetStorage("local");
+  if (!ls) return;
+  try {
+    if (id && id.trim()) {
+      ls.setItem(LAST_ACTIVE_HUB_KEY, id.trim());
+    } else {
+      ls.removeItem(LAST_ACTIVE_HUB_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function updateHubLastSession(hubId: string, sessionId: string | null): SavedHubProfile[] {
+  const list = loadSavedHubs();
+  const idx = list.findIndex((h) => h.id === hubId);
+  if (idx < 0) return list;
+  list[idx] = {
+    ...list[idx],
+    lastSessionId: sessionId || undefined,
+  };
+  const ls = safeGetStorage("local");
+  if (ls) {
+    try {
+      ls.setItem(PROFILES_KEY, JSON.stringify(list));
+    } catch {
+      // ignore
+    }
+  }
+  return list;
+}
+
+export function findSavedHubByEndpoint(
+  mode: SavedHubMode,
+  wsUrl?: string,
+  hubId?: string
+): SavedHubProfile | undefined {
+  const list = loadSavedHubs();
+  if (mode === "webrtc") {
+    const targetHub = hubId?.trim();
+    if (!targetHub) return undefined;
+    return list.find((h) => h.mode === "webrtc" && h.hubId === targetHub);
+  }
+  const targetWs = wsUrl?.trim();
+  if (!targetWs) return undefined;
+  return list.find((h) => h.mode === "ws" && h.wsUrl === targetWs);
+}
+
 /**
- * Stores a hub token in sessionStorage by default. Only persists to
- * localStorage when the user explicitly opts in via rememberToken=true.
+ * Stores a hub token in sessionStorage by default. Persists to localStorage
+ * when rememberToken=true (default for paired per-device tokens so browser
+ * tab reloads/discards reconnect automatically without human intervention).
  */
 export function saveHubToken(id: string, token: string, rememberToken: boolean): void {
   const ss = safeGetStorage("session");

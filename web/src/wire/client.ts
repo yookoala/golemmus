@@ -14,6 +14,8 @@ import {
   type ExecutorsListResult,
   type ExecutorSwitchResult,
   type ModelInfoResult,
+  type PairChallengeParams,
+  type PairRequestParams,
   type PingResult,
   type QueueAddParams,
   type QueueEditParams,
@@ -94,6 +96,7 @@ export class WireClient {
   private queueUpdateListeners = new Set<(update: QueueUpdateParams) => void>();
   private queueNoticeListeners = new Set<(notice: QueueNoticeParams) => void>();
   private queuePromptListeners = new Set<(prompt: QueuePromptParams) => void>();
+  private pairChallengeListeners = new Set<(challenge: PairChallengeParams) => void>();
   private closeListeners = new Set<(reason?: string) => void>();
 
   constructor(transport: WireTransport, opts: WireClientOptions = {}) {
@@ -163,6 +166,11 @@ export class WireClient {
     return () => this.queuePromptListeners.delete(fn);
   }
 
+  onPairChallenge(fn: (challenge: PairChallengeParams) => void): () => void {
+    this.pairChallengeListeners.add(fn);
+    return () => this.pairChallengeListeners.delete(fn);
+  }
+
   onClose(fn: (reason?: string) => void): () => void {
     this.closeListeners.add(fn);
     return () => this.closeListeners.delete(fn);
@@ -206,6 +214,55 @@ export class WireClient {
   ): Promise<AuthResult> {
     const params: AuthParams = { token, ...identity };
     const res = await this.call<AuthResult>("auth", params);
+    return this.validateAuthResult(res);
+  }
+
+  async authenticateWithPairCode(
+    pairCode: string,
+    deviceName?: string,
+    identity?: Omit<AuthParams, "pair_code" | "device_name">
+  ): Promise<AuthResult> {
+    const params: AuthParams = {
+      pair_code: pairCode,
+      device_name: deviceName,
+      client_kind: "web",
+      ...identity,
+    };
+    const res = await this.call<AuthResult>("auth", params);
+    return this.validateAuthResult(res);
+  }
+
+  async pairRequest(
+    deviceName: string,
+    onChallenge: (challenge: PairChallengeParams) => void,
+    signal?: AbortSignal
+  ): Promise<AuthResult> {
+    const off = this.onPairChallenge(onChallenge);
+    const onAbort = () => {
+      this.close();
+    };
+    if (signal) {
+      if (signal.aborted) {
+        off();
+        throw new Error("Pairing request cancelled");
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      const params: PairRequestParams = {
+        device_name: deviceName,
+        client_kind: "web",
+      };
+      // Wait up to 130s (exceeds hub's 120s approval TTL).
+      const res = await this.call<AuthResult>("pair_request", params, 130_000);
+      return this.validateAuthResult(res);
+    } finally {
+      off();
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private validateAuthResult(res: AuthResult): AuthResult {
     if (!res?.ok) {
       throw new Error("authentication failed");
     }
@@ -216,8 +273,8 @@ export class WireClient {
     return res;
   }
 
-  ping(): Promise<PingResult> {
-    return this.call<PingResult>("ping");
+  ping(timeoutMs?: number): Promise<PingResult> {
+    return this.call<PingResult>("ping", undefined, timeoutMs);
   }
 
   sessionsList(directory?: string): Promise<SessionRuntimeInfo[]> {
@@ -326,9 +383,9 @@ export class WireClient {
     return this.call<CommandInfo[]>("commands_list");
   }
 
-  async measurePingRTT(): Promise<number> {
+  async measurePingRTT(timeoutMs?: number): Promise<number> {
     const start = performance.now();
-    await this.ping();
+    await this.ping(timeoutMs);
     return Math.max(0, Math.round(performance.now() - start));
   }
 
@@ -596,6 +653,16 @@ export class WireClient {
         }
         for (const fn of this.queuePromptListeners) {
           fn(prompt);
+        }
+        break;
+      }
+      case "pair_challenge": {
+        const challenge = notif.params as PairChallengeParams;
+        if (!challenge || typeof challenge.verify_code !== "string") {
+          return;
+        }
+        for (const fn of this.pairChallengeListeners) {
+          fn(challenge);
         }
         break;
       }

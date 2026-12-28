@@ -24,6 +24,7 @@ export interface Principal {
   role?: string;
   client_id?: string;
   client_kind?: string;
+  device_id?: string;
 }
 
 export interface SessionParticipant {
@@ -46,7 +47,9 @@ export interface SendResult {
 }
 
 export interface AuthParams {
-  token: string;
+  token?: string;
+  pair_code?: string;
+  device_name?: string;
   username?: string;
   display_name?: string;
   client_id?: string;
@@ -57,6 +60,22 @@ export interface AuthResult {
   ok: boolean;
   protocol_version?: number;
   user?: Principal;
+  device_token?: string;
+  device_id?: string;
+}
+
+export interface PairRequestParams {
+  device_name?: string;
+  client_id?: string;
+  client_kind?: string;
+  username?: string;
+  display_name?: string;
+}
+
+export interface PairChallengeParams {
+  request_id: string;
+  verify_code: string;
+  expires_at: string;
 }
 
 export interface PingResult {

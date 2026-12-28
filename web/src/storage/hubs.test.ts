@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   deleteHubProfile,
+  findSavedHubByEndpoint,
   loadHubToken,
+  loadLastActiveHubId,
   loadSavedHubs,
   saveHubProfile,
   saveHubToken,
+  saveLastActiveHubId,
+  updateHubLastSession,
 } from "./hubs";
 
 function makeMemoryStorage(): Storage {
@@ -60,5 +64,27 @@ describe("Saved Hubs storage & token scoping", () => {
     // Deleting profile scrubs token from both storages.
     deleteHubProfile("hub-1");
     expect(loadHubToken("hub-1")).toBe("");
+  });
+
+  it("tracks lastActiveHubId, lastSessionId, and endpoint lookup", () => {
+    saveHubProfile({
+      id: "hub-rtc",
+      name: "Remote Hub",
+      mode: "webrtc",
+      signalUrl: "https://ntfy.sh",
+      hubId: "uuid-rtc",
+      deviceId: "dev-1",
+      rememberToken: true,
+    });
+    saveLastActiveHubId("hub-rtc");
+    expect(loadLastActiveHubId()).toBe("hub-rtc");
+
+    updateHubLastSession("hub-rtc", "sess-42");
+    const found = findSavedHubByEndpoint("webrtc", undefined, "uuid-rtc");
+    expect(found?.lastSessionId).toBe("sess-42");
+    expect(found?.deviceId).toBe("dev-1");
+
+    deleteHubProfile("hub-rtc");
+    expect(loadLastActiveHubId()).toBeNull();
   });
 });
