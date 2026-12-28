@@ -42,7 +42,7 @@ var (
 // the TUI dials that hub daemon instead of autostarting its private one.
 var tuiHubAddress string
 
-// tuiHubMode optionally overrides config hub.mode ("semi-persistent" or "ephemeral").
+// tuiHubMode optionally overrides config hub.mode ("semi-persistent", "persistent", or "ephemeral").
 var tuiHubMode string
 
 // tuiDir optionally overrides the session working directory (required or
@@ -491,7 +491,7 @@ func newTUICommand() *cobra.Command {
 	command.Flags().BoolVar(&resume, "resume", false, "Resume the newest conversation session for the current directory")
 	command.Flags().StringVar(&agentName, "agent", "", "Named agent profile to activate")
 	command.Flags().StringVar(&tuiHubAddress, "hub", "", "Connect to a hub preset name, ssh://[user@]host[:port][/path] URI, unix socket path, or host:port address")
-	command.Flags().StringVar(&tuiHubMode, "hub-mode", "", "Local hub lifecycle mode: semi-persistent (default) or ephemeral")
+	command.Flags().StringVar(&tuiHubMode, "hub-mode", "", "Local hub lifecycle mode: semi-persistent (default), persistent, or ephemeral")
 	command.Flags().StringVar(&tuiDir, "dir", "", "Working directory for the session (remote project directory for SSH hubs)")
 	command.Flags().StringVar(&tuiUser, "user", "", "Username displayed to co-drivers on shared hub sessions (default: $GOLEMMUS_USER or OS username)")
 	command.Flags().BoolVar(&tuiSkipVersionCheck, "skip-version-check", false, "Skip pre-connect remote hub/executor version check for SSH targets")
@@ -652,8 +652,8 @@ func runTUICommandWithContext(ctx context.Context, firstMessage, systemPrompt st
 		}
 	}
 	if trimmed := strings.TrimSpace(tuiHubMode); trimmed != "" {
-		if trimmed != config.HubModeSemiPersistent && trimmed != config.HubModeEphemeral {
-			fmt.Fprintf(os.Stderr, "Invalid --hub-mode %q: must be %q or %q\n", trimmed, config.HubModeSemiPersistent, config.HubModeEphemeral)
+		if trimmed != config.HubModeSemiPersistent && trimmed != config.HubModePersistent && trimmed != config.HubModeEphemeral {
+			fmt.Fprintf(os.Stderr, "Invalid --hub-mode %q: must be %q, %q, or %q\n", trimmed, config.HubModeSemiPersistent, config.HubModePersistent, config.HubModeEphemeral)
 			return
 		}
 		hubMode = trimmed

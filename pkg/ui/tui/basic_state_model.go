@@ -199,7 +199,9 @@ var (
 // hub is an explicit external --hub daemon, and the persistence callback for
 // toggling Hub Mode in /settings.
 func SetHubLifecycleConfig(mode string, external bool, saveFn func(string) error) {
-	if mode != config.HubModeEphemeral {
+	switch mode {
+	case config.HubModeEphemeral, config.HubModePersistent:
+	default:
 		mode = config.HubModeSemiPersistent
 	}
 	defaultHubLifecycleMu.Lock()
@@ -452,7 +454,10 @@ func (m *BasicStateModel) refreshSettingsPalette() {
 		mouseMode = "On"
 	}
 	hubMode := "Semi-persistent (until idle)"
-	if m.effectiveHubMode() == config.HubModeEphemeral {
+	switch m.effectiveHubMode() {
+	case config.HubModePersistent:
+		hubMode = "Persistent (stay running)"
+	case config.HubModeEphemeral:
 		hubMode = "Ephemeral (terminate on exit)"
 	}
 	m.SettingsPalette.Items = []component.SettingsPaletteItem{
@@ -626,10 +631,13 @@ func (m *BasicStateModel) toggleSetting(key string) (BasicStateModel, tea.Cmd) {
 		m.MouseMode = !m.MouseMode
 		value = strconv.FormatBool(m.MouseMode)
 	case component.SettingKeyHubMode:
-		if m.effectiveHubMode() == config.HubModeEphemeral {
-			m.HubMode = config.HubModeSemiPersistent
-		} else {
+		switch m.effectiveHubMode() {
+		case config.HubModeSemiPersistent:
+			m.HubMode = config.HubModePersistent
+		case config.HubModePersistent:
 			m.HubMode = config.HubModeEphemeral
+		default:
+			m.HubMode = config.HubModeSemiPersistent
 		}
 		newMode := m.HubMode
 		m.refreshSettingsPalette()

@@ -123,7 +123,7 @@ type hubTransport struct {
 	address    string
 	socketPath string // "" for TCP hubs
 	token      string
-	mode       string // config.HubModeSemiPersistent or config.HubModeEphemeral
+	mode       string // config.HubModeSemiPersistent, config.HubModePersistent, or config.HubModeEphemeral
 	shared     bool   // true for shared hub.DefaultSocketPath() transports
 	external   bool   // true for explicit --hub connections
 	child      *exec.Cmd
@@ -197,18 +197,25 @@ func connectHubTransport(ctx context.Context, l *slog.Logger, address, directory
 
 // startOrConnectLocalHub opens the local hub according to mode:
 //   - ephemeral: spawns a private per-TUI hub child (terminated on Close).
+//   - persistent: attaches to an already-running local hub on
+//     hub.DefaultSocketPath() if reachable, or spawns golemmus-hub with
+//     --idle-timeout 0 (and no --exit-when-idle) so it stays running across TUI
+//     exits until explicitly stopped.
 //   - semi-persistent (default): attaches to an already-running local hub on
 //     hub.DefaultSocketPath() if reachable, or spawns golemmus-hub with
 //     --exit-when-idle so running sessions finish in the background after the
 //     client detaches. When --proxy-url is set, spawns a scoped tui-<pid>.sock
-//     child with --exit-when-idle so proxy-scoped sessions don't collide with
-//     the default socket.
+//     child so proxy-scoped sessions don't collide with the default socket.
 func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, proxyURL, proxyAPIKey, mode string) (*hubTransport, error) {
 	if mode == config.HubModeEphemeral {
 		return startPrivateHub(ctx, l, directory, proxyURL, proxyAPIKey)
 	}
+	resolvedMode := config.HubModeSemiPersistent
+	if mode == config.HubModePersistent {
+		resolvedMode = config.HubModePersistent
+	}
 	if strings.TrimSpace(proxyURL) != "" {
-		return startHubChild(ctx, l, directory, proxyURL, proxyAPIKey, config.HubModeSemiPersistent, true)
+		return startHubChild(ctx, l, directory, proxyURL, proxyAPIKey, resolvedMode, resolvedMode != config.HubModePersistent)
 	}
 	configToken, _, _ := hubConfigSettings()
 	token, err := hub.ResolveToken("", configToken)
@@ -217,13 +224,13 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 	}
 	socketPath := hub.DefaultSocketPath()
 	if client, dialErr := dialHubWithBackoffOnce(socketPath, token); dialErr == nil {
-		l.Debug("attached to existing local semi-persistent hub", "socket", socketPath, "directory", directory)
+		l.Debug("attached to existing local hub", "socket", socketPath, "mode", resolvedMode, "directory", directory)
 		return &hubTransport{
 			client:     client,
 			address:    socketPath,
 			socketPath: socketPath,
 			token:      token,
-			mode:       config.HubModeSemiPersistent,
+			mode:       resolvedMode,
 			shared:     true,
 		}, nil
 	}
@@ -241,25 +248,30 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 		_ = logFile.Close()
 		return nil, fmt.Errorf("resolve hub binary: %w", err)
 	}
-	child := exec.Command(hubBin,
+	args := []string{
 		"--socket", socketPath,
 		"--token", token,
 		"--work-dir", directory,
 		"--detach-grace", privateHubDetachGrace.String(),
-		"--exit-when-idle",
-	)
+	}
+	if resolvedMode == config.HubModePersistent {
+		args = append(args, "--idle-timeout", "0")
+	} else {
+		args = append(args, "--exit-when-idle")
+	}
+	child := exec.Command(hubBin, args...)
 	child.Stdout = logFile
 	child.Stderr = logFile
 	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := child.Start(); err != nil {
 		_ = logFile.Close()
-		return nil, fmt.Errorf("start semi-persistent hub child: %w", err)
+		return nil, fmt.Errorf("start %s hub child: %w", resolvedMode, err)
 	}
 	transport := &hubTransport{
 		address:    socketPath,
 		socketPath: socketPath,
 		token:      token,
-		mode:       config.HubModeSemiPersistent,
+		mode:       resolvedMode,
 		shared:     true,
 		child:      child,
 		pid:        child.Process.Pid,
@@ -276,13 +288,13 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 			if transport.logFile != nil {
 				_ = transport.logFile.Close()
 			}
-			l.Debug("attached to concurrently started local hub", "socket", socketPath, "directory", directory)
+			l.Debug("attached to concurrently started local hub", "socket", socketPath, "mode", resolvedMode, "directory", directory)
 			return &hubTransport{
 				client:     raced,
 				address:    socketPath,
 				socketPath: socketPath,
 				token:      token,
-				mode:       config.HubModeSemiPersistent,
+				mode:       resolvedMode,
 				shared:     true,
 			}, nil
 		}
@@ -290,7 +302,7 @@ func startOrConnectLocalHub(ctx context.Context, l *slog.Logger, directory, prox
 		return nil, err
 	}
 	transport.client = client
-	l.Debug("semi-persistent local hub started", "socket", socketPath, "pid", transport.pid, "directory", directory)
+	l.Debug("local hub started", "socket", socketPath, "pid", transport.pid, "mode", resolvedMode, "directory", directory)
 	return transport, nil
 }
 
@@ -328,6 +340,8 @@ func startHubChild(ctx context.Context, l *slog.Logger, directory, proxyURL, pro
 	}
 	if exitWhenIdle {
 		args = append(args, "--exit-when-idle")
+	} else if mode == config.HubModePersistent {
+		args = append(args, "--idle-timeout", "0")
 	}
 	if strings.TrimSpace(proxyURL) != "" {
 		args = append(args, "--proxy-url", strings.TrimSpace(proxyURL))
@@ -483,7 +497,7 @@ func (t *hubTransport) Close() error {
 		if t.client != nil {
 			_ = t.client.ForceClose()
 		}
-		if t.child != nil && !shared && !external && mode != config.HubModeSemiPersistent && t.pid > 0 {
+		if t.child != nil && !shared && !external && mode != config.HubModeSemiPersistent && mode != config.HubModePersistent && t.pid > 0 {
 			_ = syscall.Kill(-t.pid, syscall.SIGKILL)
 			select {
 			case <-t.waitDone:
@@ -496,7 +510,7 @@ func (t *hubTransport) Close() error {
 		}
 		return nil
 	}
-	if t.child == nil || shared || external || mode == config.HubModeSemiPersistent {
+	if t.child == nil || shared || external || mode == config.HubModeSemiPersistent || mode == config.HubModePersistent {
 		if t.client != nil {
 			_ = t.client.Close()
 		}

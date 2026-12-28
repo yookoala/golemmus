@@ -32,6 +32,9 @@ const (
 	// running after clients disconnect, and exits cleanly once all sessions are
 	// idle. This is the default when hub.mode is unset.
 	HubModeSemiPersistent = "semi-persistent"
+	// HubModePersistent keeps the local hub running indefinitely across TUI
+	// exits (no idle auto-exit) until explicitly stopped.
+	HubModePersistent = "persistent"
 	// HubModeEphemeral runs a private hub per TUI process and terminates it
 	// immediately when the client exits.
 	HubModeEphemeral = "ephemeral"
@@ -69,7 +72,15 @@ type ICEServerConfig struct {
 	Credential string   `yaml:"credential,omitempty"`
 }
 
+type HubWebConfig struct {
+	Listen       string   `yaml:"listen,omitempty"`
+	WebURL       string   `yaml:"web_url,omitempty"`
+	AllowOrigins []string `yaml:"allow_origins,omitempty"`
+	StaticDir    string   `yaml:"static_dir,omitempty"`
+}
+
 type HubWebRTCConfig struct {
+	Enabled    bool              `yaml:"enabled,omitempty"`
 	HubID      string            `yaml:"hub_id,omitempty"`
 	SignalURL  string            `yaml:"signal_url,omitempty"`
 	ICEServers []ICEServerConfig `yaml:"ice_servers,omitempty"`
@@ -100,6 +111,7 @@ type HubConfig struct {
 	WorkDir  string                     `yaml:"work_dir,omitempty"`
 	Mode     string                     `yaml:"mode,omitempty"`
 	Remotes  map[string]HubRemoteConfig `yaml:"remotes,omitempty"`
+	Web      HubWebConfig               `yaml:"web,omitempty"`
 	WebRTC   HubWebRTCConfig            `yaml:"webrtc,omitempty"`
 	Executor HubExecutorConfig          `yaml:"executor,omitempty"`
 }
@@ -175,10 +187,12 @@ func (cfg Config) HubMode() (string, error) {
 	switch strings.TrimSpace(cfg.Hub.Mode) {
 	case "", HubModeSemiPersistent:
 		return HubModeSemiPersistent, nil
+	case HubModePersistent:
+		return HubModePersistent, nil
 	case HubModeEphemeral:
 		return HubModeEphemeral, nil
 	default:
-		return "", fmt.Errorf("invalid hub.mode %q: must be %q or %q", cfg.Hub.Mode, HubModeSemiPersistent, HubModeEphemeral)
+		return "", fmt.Errorf("invalid hub.mode %q: must be %q, %q, or %q", cfg.Hub.Mode, HubModeSemiPersistent, HubModePersistent, HubModeEphemeral)
 	}
 }
 

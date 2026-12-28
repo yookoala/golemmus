@@ -89,8 +89,8 @@ func TestConfigHubModeValidationAndRoundTrip(t *testing.T) {
 		t.Fatalf("default HubMode() = %q, %v; want %q, nil", mode, err, HubModeSemiPersistent)
 	}
 
-	// Explicit ephemeral and semi-persistent succeed.
-	for _, want := range []string{HubModeEphemeral, HubModeSemiPersistent} {
+	// Explicit ephemeral, persistent, and semi-persistent succeed.
+	for _, want := range []string{HubModeEphemeral, HubModePersistent, HubModeSemiPersistent} {
 		c, err := ParseBytes([]byte("providers: {}\nhub:\n  mode: " + want + "\n"))
 		if err != nil {
 			t.Fatalf("ParseBytes(%q): %v", want, err)
@@ -133,6 +133,49 @@ func TestConfigHubModeValidationAndRoundTrip(t *testing.T) {
 	}
 	if got, _ := loaded.HubMode(); got != HubModeSemiPersistent {
 		t.Fatalf("loaded HubMode() = %q, want %q", got, HubModeSemiPersistent)
+	}
+}
+
+func TestConfigHubWebAndWebRTCEnabled(t *testing.T) {
+	raw := []byte(`providers: {}
+hub:
+  mode: persistent
+  web:
+    listen: 127.0.0.1:9090
+    web_url: https://example.com/app/
+    allow_origins:
+      - https://example.com
+      - http://192.168.1.10:3000
+    static_dir: /srv/golemmus-web
+  webrtc:
+    enabled: true
+    hub_id: my-hub-id
+    signal_url: https://ntfy.example.com
+`)
+	cfg, err := ParseBytes(raw)
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	if mode, err := cfg.HubMode(); err != nil || mode != HubModePersistent {
+		t.Fatalf("HubMode() = %q, %v; want %q", mode, err, HubModePersistent)
+	}
+	if cfg.Hub.Web.Listen != "127.0.0.1:9090" {
+		t.Fatalf("Hub.Web.Listen = %q, want 127.0.0.1:9090", cfg.Hub.Web.Listen)
+	}
+	if cfg.Hub.Web.WebURL != "https://example.com/app/" {
+		t.Fatalf("Hub.Web.WebURL = %q, want https://example.com/app/", cfg.Hub.Web.WebURL)
+	}
+	if len(cfg.Hub.Web.AllowOrigins) != 2 || cfg.Hub.Web.AllowOrigins[0] != "https://example.com" || cfg.Hub.Web.AllowOrigins[1] != "http://192.168.1.10:3000" {
+		t.Fatalf("Hub.Web.AllowOrigins = %v", cfg.Hub.Web.AllowOrigins)
+	}
+	if cfg.Hub.Web.StaticDir != "/srv/golemmus-web" {
+		t.Fatalf("Hub.Web.StaticDir = %q, want /srv/golemmus-web", cfg.Hub.Web.StaticDir)
+	}
+	if !cfg.Hub.WebRTC.Enabled {
+		t.Fatal("Hub.WebRTC.Enabled = false, want true")
+	}
+	if cfg.Hub.WebRTC.HubID != "my-hub-id" || cfg.Hub.WebRTC.SignalURL != "https://ntfy.example.com" {
+		t.Fatalf("Hub.WebRTC = %+v", cfg.Hub.WebRTC)
 	}
 }
 

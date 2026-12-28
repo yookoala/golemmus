@@ -166,6 +166,88 @@ func TestHubTransportSemiPersistentVsEphemeral(t *testing.T) {
 	}
 }
 
+func TestHubTransportPersistentModeStaysRunningAcrossExit(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	writeTestHubConfig(t, home, "http://127.0.0.1:1", "")
+	binary := buildHubBinary(t)
+	useHubBinary(t, binary)
+
+	directory, err := db.CanonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonical directory: %v", err)
+	}
+
+	first, err := startOrConnectLocalHub(context.Background(), slog.Default(), directory, "", "", config.HubModePersistent)
+	if err != nil {
+		t.Fatalf("start persistent hub: %v", err)
+	}
+	t.Cleanup(func() {
+		// Ensure persistent hub child is shut down after test completes.
+		if c, dialErr := dialHubWithBackoffOnce(first.socketPath, first.token); dialErr == nil {
+			_ = c.Shutdown()
+			_ = c.Close()
+		}
+		select {
+		case <-first.waitDone:
+		case <-time.After(3 * time.Second):
+		}
+	})
+	if first.child == nil {
+		t.Fatal("expected first persistent launch to spawn a hub child")
+	}
+	if !first.isSharedOrExternal() {
+		t.Fatal("expected persistent transport to report isSharedOrExternal() == true")
+	}
+	if first.socketPath != hub.DefaultSocketPath() {
+		t.Fatalf("persistent socket = %q, want %q", first.socketPath, hub.DefaultSocketPath())
+	}
+	hasIdleZero := false
+	for i, arg := range first.child.Args {
+		if arg == "--exit-when-idle" {
+			t.Fatalf("persistent child args must not include --exit-when-idle: %v", first.child.Args)
+		}
+		if arg == "--idle-timeout" && i+1 < len(first.child.Args) && first.child.Args[i+1] == "0" {
+			hasIdleZero = true
+		}
+	}
+	if !hasIdleZero {
+		t.Fatalf("persistent child args missing --idle-timeout 0: %v", first.child.Args)
+	}
+
+	// Closing client must NOT shut down the persistent hub, even when idle.
+	if err := first.Close(); err != nil {
+		t.Fatalf("first.Close(): %v", err)
+	}
+	select {
+	case err := <-first.waitDone:
+		t.Fatalf("persistent hub exited after client Close: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	// Second client attaches to the still-running persistent hub without spawning.
+	second, err := startOrConnectLocalHub(context.Background(), slog.Default(), directory, "", "", config.HubModePersistent)
+	if err != nil {
+		t.Fatalf("second persistent connect: %v", err)
+	}
+	if second.child != nil {
+		t.Fatal("expected second client to attach to existing persistent hub, not spawn a new child")
+	}
+	if err := second.client.Shutdown(); err != nil {
+		t.Fatalf("explicit Shutdown: %v", err)
+	}
+	_ = second.Close()
+	select {
+	case err := <-first.waitDone:
+		if err != nil {
+			t.Fatalf("persistent hub exited with error after explicit Shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("persistent hub did not exit after explicit Shutdown")
+	}
+}
+
 func TestHubTransportCloseSkipsShutdownRPCOnForceQuit(t *testing.T) {
 	t.Cleanup(tui.ResetForceQuit)
 

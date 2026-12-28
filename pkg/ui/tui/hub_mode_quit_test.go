@@ -36,7 +36,7 @@ func TestSettingsPaletteHubModeToggleAndPersist(t *testing.T) {
 		t.Fatal("Hub Mode item missing from /settings palette")
 	}
 
-	// Toggle -> ephemeral.
+	// Toggle -> persistent.
 	updated, cmd := model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeyHubMode})
 	model = updated.(BasicStateModel)
 	if cmd == nil {
@@ -44,11 +44,28 @@ func TestSettingsPaletteHubModeToggleAndPersist(t *testing.T) {
 	}
 	updated, _ = model.Update(cmd())
 	model = updated.(BasicStateModel)
+	if model.HubMode != config.HubModePersistent {
+		t.Fatalf("HubMode = %q, want %q", model.HubMode, config.HubModePersistent)
+	}
+	if len(saved) != 1 || saved[0] != config.HubModePersistent {
+		t.Fatalf("saved modes = %v, want [%s]", saved, config.HubModePersistent)
+	}
+	for _, item := range model.SettingsPalette.Items {
+		if item.Key == component.SettingKeyHubMode && item.Value != "Persistent (stay running)" {
+			t.Fatalf("toggled Hub Mode value = %q, want Persistent (stay running)", item.Value)
+		}
+	}
+
+	// Toggle -> ephemeral.
+	updated, cmd = model.Update(component.SettingsPaletteToggleMsg{Key: component.SettingKeyHubMode})
+	model = updated.(BasicStateModel)
+	updated, _ = model.Update(cmd())
+	model = updated.(BasicStateModel)
 	if model.HubMode != config.HubModeEphemeral {
 		t.Fatalf("HubMode = %q, want %q", model.HubMode, config.HubModeEphemeral)
 	}
-	if len(saved) != 1 || saved[0] != config.HubModeEphemeral {
-		t.Fatalf("saved modes = %v, want [%s]", saved, config.HubModeEphemeral)
+	if len(saved) != 2 || saved[1] != config.HubModeEphemeral {
+		t.Fatalf("saved modes = %v, want [persistent ephemeral]", saved)
 	}
 	for _, item := range model.SettingsPalette.Items {
 		if item.Key == component.SettingKeyHubMode && item.Value != "Ephemeral (terminate on exit)" {
@@ -64,8 +81,8 @@ func TestSettingsPaletteHubModeToggleAndPersist(t *testing.T) {
 	if model.HubMode != config.HubModeSemiPersistent {
 		t.Fatalf("HubMode = %q, want %q", model.HubMode, config.HubModeSemiPersistent)
 	}
-	if len(saved) != 2 || saved[1] != config.HubModeSemiPersistent {
-		t.Fatalf("saved modes = %v, want [ephemeral semi-persistent]", saved)
+	if len(saved) != 3 || saved[2] != config.HubModeSemiPersistent {
+		t.Fatalf("saved modes = %v, want [persistent ephemeral semi-persistent]", saved)
 	}
 }
 
@@ -113,6 +130,18 @@ func TestModeAwareQuitConfirmationWhileSessionRunning(t *testing.T) {
 		}
 		if _, ok := quitCmd().(tea.QuitMsg); !ok {
 			t.Fatalf("second Ctrl+D returned %T, want tea.QuitMsg", quitCmd())
+		}
+	})
+
+	t.Run("persistent warns continue in background and requires second Ctrl+D", func(t *testing.T) {
+		m := newModel(config.HubModePersistent, false)
+		m.Receiving = true
+
+		updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+		m = updated.(BasicStateModel)
+		footer := ansi.Strip(m.footerBarView(120))
+		if !strings.Contains(footer, "Session is running — will continue in background. Press Ctrl+D again to exit") {
+			t.Fatalf("persistent running footer = %q", footer)
 		}
 	})
 

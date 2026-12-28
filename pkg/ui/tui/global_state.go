@@ -62,7 +62,7 @@ type GlobalState struct {
 	// TokenPeekVisible indicates whether views should present latest-token activity.
 	TokenPeekVisible bool
 
-	// HubMode tracks the local hub lifecycle mode ("semi-persistent" or "ephemeral").
+	// HubMode tracks the local hub lifecycle mode ("semi-persistent", "persistent", or "ephemeral").
 	// Empty defaults to "semi-persistent".
 	HubMode string
 
@@ -773,10 +773,14 @@ func (g *GlobalState) HasRunningSubagents() bool {
 }
 
 func (g GlobalState) effectiveHubMode() string {
-	if strings.TrimSpace(g.HubMode) == config.HubModeEphemeral {
+	switch strings.TrimSpace(g.HubMode) {
+	case config.HubModeEphemeral:
 		return config.HubModeEphemeral
+	case config.HubModePersistent:
+		return config.HubModePersistent
+	default:
+		return config.HubModeSemiPersistent
 	}
-	return config.HubModeSemiPersistent
 }
 
 func (g *GlobalState) effectiveExecutorID() string {
