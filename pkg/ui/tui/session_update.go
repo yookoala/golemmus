@@ -678,9 +678,17 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 		}
 		alreadyExists := false
 		if itemID != "" {
-			for _, existing := range g.Conversation.Snapshot().Items {
+			items := g.Conversation.Snapshot().Items
+			for idx, existing := range items {
 				if string(existing.ID) == itemID {
-					alreadyExists = true
+					if idx == len(items)-1 {
+						alreadyExists = true
+					} else {
+						// An optimistic local bubble landed before another
+						// turn's events arrived; remove the stale position so
+						// it re-appends at the tail in canonical journal order.
+						g.Conversation.RemoveItem(transcript.ItemID(itemID))
+					}
 					break
 				}
 			}
@@ -704,7 +712,7 @@ func (g *GlobalState) handleAgentEvent(ev *agent.Event) (effect SessionUpdate, n
 			}
 			effect.RefreshConversation = true
 		}
-		if !g.Receiving {
+		if !g.Receiving || (ev.TurnID != "" && g.ActiveTurnID != ev.TurnID) {
 			g.Receiving = true
 			g.ActiveTurnID = ev.TurnID
 			g.CancelRequested = false

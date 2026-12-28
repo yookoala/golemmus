@@ -196,3 +196,97 @@ func TestMultiUserTUICoDriverTranscriptResetResync(t *testing.T) {
 	}
 	_ = tea.Batch
 }
+
+func TestMultiUserTUIConcurrentSendRemotePromptArrivesBeforeQueuedRollback(t *testing.T) {
+	m := NewBasicStateModel("")
+	m.ViewWidth = 100
+	m.ViewHeight = 30
+	m.ensureConversation()
+
+	// Bob optimistically submits turn-bob-2 while idle.
+	if err := m.Conversation.AppendUserMessageForTurnWithAuthor("user:turn-bob-2", "turn-bob-2", "bob prompt", "m1", "prov", "bob", "Bob"); err != nil {
+		t.Fatalf("append optimistic user message: %v", err)
+	}
+	m.ActiveTurnID = "turn-bob-2"
+	m.Receiving = true
+
+	// Alice's winning EventKindUserPrompt arrives BEFORE Bob's {queued: true} RPC reply.
+	_, _, _ = m.handleAgentEvent(&agent.Event{
+		Seq:        1,
+		Kind:       agent.EventKindUserPrompt,
+		TurnID:     "turn-alice-1",
+		AuthorID:   "alice",
+		AuthorName: "Alice",
+		Content:    "alice prompt",
+		ModelState: &agent.ModelState{ModelID: "m1", ProviderName: "prov"},
+	})
+	if !m.Receiving || m.ActiveTurnID != "turn-alice-1" {
+		t.Fatalf("after remote user prompt: (receiving=%v, activeTurn=%q), want (true, turn-alice-1)", m.Receiving, m.ActiveTurnID)
+	}
+
+	// Now Bob's {queued: true} reply arrives: it must roll back user:turn-bob-2
+	// WITHOUT clobbering Alice's active turn or Receiving state.
+	_ = m.GlobalState.Update(agentSendResultMsg{turnID: "turn-bob-2", queued: true})
+	if !m.Receiving || m.ActiveTurnID != "turn-alice-1" {
+		t.Fatalf("after queued rollback: (receiving=%v, activeTurn=%q), want (true, turn-alice-1)", m.Receiving, m.ActiveTurnID)
+	}
+	var userIDs []string
+	for _, item := range m.Conversation.Snapshot().Items {
+		if item.Kind == transcript.KindUserMessage {
+			userIDs = append(userIDs, string(item.ID))
+		}
+	}
+	if len(userIDs) != 1 || userIDs[0] != "user:turn-alice-1" {
+		t.Fatalf("user items = %v, want [user:turn-alice-1]", userIDs)
+	}
+}
+
+func TestMultiUserTUIDelayedOptimisticPromptReorderedToCanonicalJournalOrder(t *testing.T) {
+	m := NewBasicStateModel("")
+	m.ViewWidth = 100
+	m.ViewHeight = 30
+	m.ensureConversation()
+
+	// Bob optimistically submits turn-bob-2 before Alice's turn-alice-1 arrives.
+	if err := m.Conversation.AppendUserMessageForTurnWithAuthor("user:turn-bob-2", "turn-bob-2", "bob prompt", "m1", "prov", "bob", "Bob"); err != nil {
+		t.Fatalf("append optimistic user message: %v", err)
+	}
+	m.ActiveTurnID = "turn-bob-2"
+	m.Receiving = true
+
+	// Alice's turn-alice-1 runs and finishes before Bob's Send reaches handleSend.
+	_, _, _ = m.handleAgentEvent(&agent.Event{
+		Seq:        1,
+		Kind:       agent.EventKindUserPrompt,
+		TurnID:     "turn-alice-1",
+		AuthorID:   "alice",
+		AuthorName: "Alice",
+		Content:    "alice prompt",
+	})
+	_, _, _ = m.handleAgentEvent(&agent.Event{
+		Seq:    2,
+		Kind:   agent.EventKindTurn,
+		TurnID: "turn-alice-1",
+		End:    true,
+	})
+
+	// Bob's Send is then accepted as the second turn and emits EventKindUserPrompt(turn-bob-2).
+	_, _, _ = m.handleAgentEvent(&agent.Event{
+		Seq:        3,
+		Kind:       agent.EventKindUserPrompt,
+		TurnID:     "turn-bob-2",
+		AuthorID:   "bob",
+		AuthorName: "Bob",
+		Content:    "bob prompt",
+	})
+
+	var userIDs []string
+	for _, item := range m.Conversation.Snapshot().Items {
+		if item.Kind == transcript.KindUserMessage {
+			userIDs = append(userIDs, string(item.ID))
+		}
+	}
+	if len(userIDs) != 2 || userIDs[0] != "user:turn-alice-1" || userIDs[1] != "user:turn-bob-2" {
+		t.Fatalf("user items = %v, want [user:turn-alice-1 user:turn-bob-2]", userIDs)
+	}
+}
