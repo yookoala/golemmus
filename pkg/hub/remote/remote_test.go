@@ -3,6 +3,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -896,4 +897,69 @@ func TestUploadRemoteBinaryAtomicVerifiesSHA256(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("expected failed upload to leave remote dir clean (no target or .tmp files), found %d entries", len(entries))
 	}
+}
+
+func TestRestartRemoteSystemdServiceIfActive(t *testing.T) {
+	t.Run("restarts when service is active or enabled", func(t *testing.T) {
+		runner := &fakeSSHRunner{
+			runFn: func(call fakeSSHCall) (SSHResult, error) {
+				if !strings.Contains(call.script, "systemctl --user restart golemmus-hub.service") {
+					t.Errorf("unexpected script: %q", call.script)
+				}
+				return SSHResult{Stdout: "RESTARTED\n"}, nil
+			},
+		}
+		restarted, err := RestartRemoteSystemdServiceIfActive(context.Background(), runner, Target{Host: "devbox"})
+		if err != nil {
+			t.Fatalf("RestartRemoteSystemdServiceIfActive: %v", err)
+		}
+		if !restarted {
+			t.Fatal("expected restarted=true")
+		}
+	})
+
+	t.Run("degrades cleanly on non-systemd host", func(t *testing.T) {
+		runner := &fakeSSHRunner{
+			runFn: func(call fakeSSHCall) (SSHResult, error) {
+				return SSHResult{Stdout: "NO_SYSTEMD\n"}, nil
+			},
+		}
+		restarted, err := RestartRemoteSystemdServiceIfActive(context.Background(), runner, Target{Host: "macbook"})
+		if err != nil {
+			t.Fatalf("unexpected error on non-systemd host: %v", err)
+		}
+		if restarted {
+			t.Fatal("expected restarted=false on non-systemd host")
+		}
+	})
+
+	t.Run("degrades cleanly when service is inactive and not enabled", func(t *testing.T) {
+		runner := &fakeSSHRunner{
+			runFn: func(call fakeSSHCall) (SSHResult, error) {
+				return SSHResult{Stdout: "INACTIVE\n"}, nil
+			},
+		}
+		restarted, err := RestartRemoteSystemdServiceIfActive(context.Background(), runner, Target{Host: "devbox"})
+		if err != nil {
+			t.Fatalf("unexpected error when inactive: %v", err)
+		}
+		if restarted {
+			t.Fatal("expected restarted=false when inactive")
+		}
+	})
+
+	t.Run("surfaces error when systemctl restart fails", func(t *testing.T) {
+		runner := &fakeSSHRunner{
+			runFn: func(call fakeSSHCall) (SSHResult, error) {
+				return SSHResult{Stderr: "Job for golemmus-hub.service failed."}, errors.New("exit status 1")
+			},
+		}
+		restarted, err := RestartRemoteSystemdServiceIfActive(context.Background(), runner, Target{Host: "devbox"})
+		if err == nil || !strings.Contains(err.Error(), "restart remote golemmus-hub.service") {
+			t.Fatalf("err = %v, want restart error", err)
+		}
+		if restarted {
+			t.Fatal("expected restarted=false on error")
+		}
+	})
 }

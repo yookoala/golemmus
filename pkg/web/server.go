@@ -36,6 +36,9 @@ type Config struct {
 	StaticDir     string
 	StreamHandler StreamHandler
 	Logger        *slog.Logger
+	// OnReady, when non-nil, is invoked once the TCP listener is bound and
+	// before HTTP serving begins.
+	OnReady func(addr net.Addr)
 }
 
 // Server hosts static UI assets, /healthz, and the /ws WebSocket bridge.
@@ -114,6 +117,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		Handler:           s.mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
+
+	if s.cfg.OnReady != nil {
+		s.cfg.OnReady(ln.Addr())
 	}
 
 	errCh := make(chan error, 1)

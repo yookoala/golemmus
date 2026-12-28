@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -138,6 +139,185 @@ func TestHubServeRunsUnixSocketAndWebSocketConcurrently(t *testing.T) {
 	}
 
 	// Cancel context and verify clean shutdown.
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("golemmus-hub serve did not exit after context cancellation")
+	}
+}
+
+func TestHubServeReadsConfigDefaultsAndNotifiesSystemd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workDir := t.TempDir()
+	socketPath := filepath.Join(t.TempDir(), "hub.sock")
+	cfgAddr := reserveFreeLocalAddr(t)
+	token := "hub-serve-config-token"
+
+	// Write config.yaml with hub.web.listen configured.
+	cfgDir := filepath.Join(home, ".config", "golemmus")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	cfgYAML := fmt.Sprintf(`providers: {}
+hub:
+  token: %s
+  work_dir: %s
+  web:
+    listen: %s
+    web_url: https://custom.example.com/app/
+    allow_origins:
+      - https://custom.example.com
+`, token, workDir, cfgAddr)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	// Set up a temporary unixgram NOTIFY_SOCKET to capture READY=1 and STOPPING=1.
+	notifySock := filepath.Join(t.TempDir(), "notify.sock")
+	pc, err := net.ListenPacket("unixgram", notifySock)
+	if err != nil {
+		t.Fatalf("listen unixgram: %v", err)
+	}
+	defer pc.Close()
+	t.Setenv("NOTIFY_SOCKET", notifySock)
+
+	notifyCh := make(chan string, 4)
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, _, readErr := pc.ReadFrom(buf)
+			if readErr != nil {
+				return
+			}
+			notifyCh <- string(buf[:n])
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Do NOT pass --http so it must fall back to hub.web.listen from config.yaml.
+	root := newRootCommand()
+	root.SetArgs([]string{
+		"serve",
+		"--socket", socketPath,
+	})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- root.ExecuteContext(ctx)
+	}()
+
+	// Wait for READY=1 notification.
+	select {
+	case msg := <-notifyCh:
+		if !strings.HasPrefix(msg, "READY=1") || !strings.Contains(msg, cfgAddr) {
+			t.Fatalf("unexpected sd_notify READY message: %q (want READY=1 with %s)", msg, cfgAddr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sd_notify READY=1")
+	}
+
+	// Both HTTP (/healthz on config addr) and Unix socket must already be accepting connections.
+	resp, err := http.Get(fmt.Sprintf("http://%s/healthz", cfgAddr))
+	if err != nil {
+		t.Fatalf("GET /healthz on config addr %s after READY=1: %v", cfgAddr, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz status = %d, want 200", resp.StatusCode)
+	}
+	unixConn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial unix socket %s after READY=1: %v", socketPath, err)
+	}
+	_ = unixConn.Close()
+
+	// Cancel context and verify STOPPING=1 is sent and serve exits cleanly.
+	cancel()
+	select {
+	case msg := <-notifyCh:
+		if msg != "STOPPING=1" {
+			t.Fatalf("unexpected sd_notify shutdown message: %q, want STOPPING=1", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sd_notify STOPPING=1")
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serve exited with error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("golemmus-hub serve did not exit after context cancellation")
+	}
+}
+
+func TestHubServeCLIFlagsOverrideConfigYAML(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workDir := t.TempDir()
+	socketPath := filepath.Join(t.TempDir(), "hub.sock")
+	cfgAddr := reserveFreeLocalAddr(t)
+	cliAddr := reserveFreeLocalAddr(t)
+
+	cfgDir := filepath.Join(home, ".config", "golemmus")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	cfgYAML := fmt.Sprintf(`providers: {}
+hub:
+  token: cfg-tok
+  work_dir: %s
+  web:
+    listen: %s
+  webrtc:
+    enabled: true
+`, workDir, cfgAddr)
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Explicitly pass --http and --webrtc=false to override config.yaml.
+	root := newRootCommand()
+	root.SetArgs([]string{
+		"serve",
+		"--http", cliAddr,
+		"--webrtc=false",
+		"--socket", socketPath,
+	})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- root.ExecuteContext(ctx)
+	}()
+
+	// Should listen on cliAddr, NOT cfgAddr.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(fmt.Sprintf("http://%s/healthz", cliAddr))
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for CLI override addr %s", cliAddr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if resp, err := http.Get(fmt.Sprintf("http://%s/healthz", cfgAddr)); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected config addr %s not to be bound when --http overrides it", cfgAddr)
+	}
+
 	cancel()
 	select {
 	case err := <-errCh:

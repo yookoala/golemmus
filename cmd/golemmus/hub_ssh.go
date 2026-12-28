@@ -546,7 +546,16 @@ func checkAndPromptRemoteHubUpdate(
 			if rep.Busy {
 				fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted; continuing with existing daemon.\n", rep.BusySessions)
 			} else if rep.Shutdown {
-				fmt.Fprintln(out, "  Remote golemmus-hub daemon restarted cleanly.")
+				restartCtx, cancelRestart := context.WithTimeout(ctx, 20*time.Second)
+				restarted, restartErr := remote.RestartRemoteSystemdServiceIfActive(restartCtx, runner, rt)
+				cancelRestart()
+				if restartErr != nil {
+					fmt.Fprintf(out, "  Warning: remote daemon shut down, but could not restart golemmus-hub.service: %v\n", restartErr)
+				} else if restarted {
+					fmt.Fprintln(out, "  Remote golemmus-hub.service restarted cleanly.")
+				} else {
+					fmt.Fprintln(out, "  Remote golemmus-hub daemon restarted cleanly.")
+				}
 			}
 		}
 		return nil

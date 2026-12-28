@@ -92,6 +92,7 @@ type fakeHubCmdSSHRunner struct {
 	probeAfter   string
 	probeCount   int
 	shutdownResp string
+	systemdResp  string
 }
 
 func (f *fakeHubCmdSSHRunner) RunSSH(_ context.Context, _ remote.Target, script string, _ io.Reader) (remote.SSHResult, error) {
@@ -108,6 +109,11 @@ func (f *fakeHubCmdSSHRunner) RunSSH(_ context.Context, _ remote.Target, script 
 			return remote.SSHResult{Stdout: f.shutdownResp}, nil
 		}
 		return remote.SSHResult{Stdout: `{"running":true,"shutdown":true}`}, nil
+	case strings.Contains(script, "systemctl"):
+		if f.systemdResp != "" {
+			return remote.SSHResult{Stdout: f.systemdResp}, nil
+		}
+		return remote.SSHResult{Stdout: "NO_SYSTEMD\n"}, nil
 	default:
 		return remote.SSHResult{}, nil
 	}
@@ -227,12 +233,18 @@ func TestHubUpdateCommandCheckUpdateForceAndAll(t *testing.T) {
 	if !strings.Contains(out.String(), "active session(s)") || !strings.Contains(out.String(), "--force") {
 		t.Fatalf("expected busy daemon warning in output:\n%s", out.String())
 	}
+	for _, call := range runner.calls {
+		if strings.Contains(call, "systemctl") {
+			t.Fatalf("must not invoke systemctl restart while remote daemon is busy: %q", call)
+		}
+	}
 
-	// 3. --force updates even when up-to-date and omits --if-idle on shutdown.
+	// 3. --force updates even when up-to-date, omits --if-idle on shutdown, and restarts active systemd service.
 	runner = &fakeHubCmdSSHRunner{
 		probeBefore:  probeCurrent,
 		probeAfter:   probeCurrent,
 		shutdownResp: `{"running":true,"shutdown":true}`,
+		systemdResp:  "RESTARTED\n",
 	}
 	newHubRemoteRunner = func() remote.SSHRunner { return runner }
 	out.Reset()
@@ -242,9 +254,19 @@ func TestHubUpdateCommandCheckUpdateForceAndAll(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("hub update --force: %v", err)
 	}
-	lastCall := runner.calls[len(runner.calls)-1]
-	if strings.Contains(lastCall, "--if-idle") || !strings.Contains(lastCall, "shutdown --json") {
-		t.Fatalf("expected force shutdown without --if-idle, got %q", lastCall)
+	if len(runner.calls) < 2 {
+		t.Fatalf("expected shutdown and systemctl calls, got %d calls", len(runner.calls))
+	}
+	shutdownCall := runner.calls[len(runner.calls)-2]
+	if strings.Contains(shutdownCall, "--if-idle") || !strings.Contains(shutdownCall, "shutdown --json") {
+		t.Fatalf("expected force shutdown without --if-idle, got %q", shutdownCall)
+	}
+	systemdCall := runner.calls[len(runner.calls)-1]
+	if !strings.Contains(systemdCall, "systemctl --user restart golemmus-hub.service") {
+		t.Fatalf("expected systemd restart check after shutdown, got %q", systemdCall)
+	}
+	if !strings.Contains(out.String(), "golemmus-hub.service restarted") {
+		t.Fatalf("expected systemd restart confirmation in output:\n%s", out.String())
 	}
 
 	// 4. --all checks all presets.

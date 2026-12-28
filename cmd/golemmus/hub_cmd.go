@@ -342,7 +342,16 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	}
 	switch {
 	case rep.Shutdown:
-		fmt.Fprintln(out, "  Remote golemmus-hub daemon shut down (next connection will launch the updated binary).")
+		restartCtx, cancelRestart := context.WithTimeout(ctx, 20*time.Second)
+		restarted, restartErr := remote.RestartRemoteSystemdServiceIfActive(restartCtx, runner, target)
+		cancelRestart()
+		if restartErr != nil {
+			fmt.Fprintf(out, "  Warning: remote daemon shut down, but could not restart golemmus-hub.service: %v\n", restartErr)
+		} else if restarted {
+			fmt.Fprintln(out, "  Remote golemmus-hub.service restarted with the updated binary.")
+		} else {
+			fmt.Fprintln(out, "  Remote golemmus-hub daemon shut down (next connection will launch the updated binary).")
+		}
 	case rep.Busy:
 		fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted. Re-run with --force or wait until sessions are idle.\n", rep.BusySessions)
 	case !rep.Running:

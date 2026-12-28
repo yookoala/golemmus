@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -41,14 +43,34 @@ func newServeCommand() *cobra.Command {
 			if opts.WorkDir == "" {
 				opts.WorkDir = configWorkDir
 			}
-			var webrtcCfg config.HubWebRTCConfig
+			var (
+				webCfg    config.HubWebConfig
+				webrtcCfg config.HubWebRTCConfig
+			)
 			if cfg, err := config.Load(remoteConfigPath()); err == nil && cfg != nil {
+				webCfg = cfg.Hub.Web
 				webrtcCfg = cfg.Hub.WebRTC
 			}
-			if strings.TrimSpace(signalURL) == "" {
+			// Precedence: explicit CLI flag > config.yaml > built-in default.
+			if !cmd.Flags().Changed("http") && strings.TrimSpace(webCfg.Listen) != "" {
+				httpAddr = strings.TrimSpace(webCfg.Listen)
+			}
+			if !cmd.Flags().Changed("web-url") && strings.TrimSpace(webCfg.WebURL) != "" {
+				webURL = strings.TrimSpace(webCfg.WebURL)
+			}
+			if !cmd.Flags().Changed("allow-origin") && len(webCfg.AllowOrigins) > 0 {
+				allowOrigins = append([]string(nil), webCfg.AllowOrigins...)
+			}
+			if !cmd.Flags().Changed("static-dir") && strings.TrimSpace(webCfg.StaticDir) != "" {
+				staticDir = strings.TrimSpace(webCfg.StaticDir)
+			}
+			if !cmd.Flags().Changed("webrtc") && webrtcCfg.Enabled {
+				enableWebRTC = true
+			}
+			if !cmd.Flags().Changed("signal") && strings.TrimSpace(signalURL) == "" {
 				signalURL = strings.TrimSpace(webrtcCfg.SignalURL)
 			}
-			if strings.TrimSpace(hubIDFlag) == "" {
+			if !cmd.Flags().Changed("hub-id") && strings.TrimSpace(hubIDFlag) == "" {
 				hubIDFlag = strings.TrimSpace(webrtcCfg.HubID)
 			}
 			if enableWebRTC && signalURL == "" && !webrtcManual {
@@ -60,12 +82,28 @@ func newServeCommand() *cobra.Command {
 				logger = slog.Default()
 			}
 			opts.OnServe = func(ctx context.Context, d *hub.Daemon) error {
+				var stoppingOnce sync.Once
+				notifyStopping := func() {
+					stoppingOnce.Do(func() {
+						if err := hub.NotifyStopping(); err != nil {
+							logger.Debug("sd_notify STOPPING failed", "error", err)
+						}
+					})
+				}
+				defer notifyStopping()
+
 				webSrv, err := web.NewServer(web.Config{
 					ListenAddr:    httpAddr,
 					AllowOrigins:  allowOrigins,
 					StaticDir:     staticDir,
 					StreamHandler: d.ServeStream,
 					Logger:        logger,
+					OnReady: func(addr net.Addr) {
+						status := fmt.Sprintf("listening on %s", addr.String())
+						if notifyErr := hub.NotifyReady(status); notifyErr != nil {
+							logger.Debug("sd_notify READY failed", "error", notifyErr)
+						}
+					},
 				})
 				if err != nil {
 					return err
@@ -75,6 +113,10 @@ func newServeCommand() *cobra.Command {
 				go func() {
 					select {
 					case <-d.Done():
+						notifyStopping()
+						webCancel()
+					case <-ctx.Done():
+						notifyStopping()
 						webCancel()
 					case <-webCtx.Done():
 					}

@@ -514,6 +514,25 @@ func ShutdownRemoteDaemon(ctx context.Context, runner SSHRunner, target Target, 
 	return &report, nil
 }
 
+// RestartRemoteSystemdServiceIfActive checks whether golemmus-hub.service is
+// active or enabled under systemd --user on the remote host; if so, it runs
+// `systemctl --user restart golemmus-hub.service` so a persistent service
+// immediately comes back up on the newly installed binary.
+//
+// Callers should only invoke this after ShutdownRemoteDaemon confirms the
+// daemon was idle (or --force was passed) and shut down cleanly. On
+// non-systemd hosts (e.g. macOS or containers without a user systemd bus) or
+// hosts without golemmus-hub.service active/enabled, it degrades cleanly and
+// returns (false, nil).
+func RestartRemoteSystemdServiceIfActive(ctx context.Context, runner SSHRunner, target Target) (bool, error) {
+	const script = `if ! command -v systemctl >/dev/null 2>&1; then printf 'NO_SYSTEMD\n'; exit 0; fi; if systemctl --user is-active --quiet golemmus-hub.service 2>/dev/null || systemctl --user is-enabled --quiet golemmus-hub.service 2>/dev/null; then systemctl --user restart golemmus-hub.service && printf 'RESTARTED\n'; else printf 'INACTIVE\n'; fi`
+	res, err := runner.RunSSH(ctx, target, script, nil)
+	if err != nil {
+		return false, fmt.Errorf("restart remote golemmus-hub.service: %w (stderr: %s)", err, strings.TrimSpace(res.Stderr))
+	}
+	return strings.TrimSpace(res.Stdout) == "RESTARTED", nil
+}
+
 // CheckRemoteConfig runs `golemmus-hub check-config --json` on the remote host.
 func CheckRemoteConfig(ctx context.Context, runner SSHRunner, target Target, binPath string) (*ConfigCheckReport, error) {
 	if strings.TrimSpace(binPath) == "" {
