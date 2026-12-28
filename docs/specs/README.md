@@ -17,6 +17,8 @@ incomplete pairs fail so nothing is silently skipped.
 | `SessionAttachLifecycle.tla` | Hub session attach lifecycle, atomic journal attach snapshot, event replay, and TUI `Receiving` / `sandboxInitiating` convergence | `docs/plans/2026-12-22.001-fix-attach-receiving-stuck-and-tla-spec-plan.md` (in the parent repository) |
 | `TUIHubDispatch.tla` | TUI–Hub prioritized wire framing, non-blocking FIFO notification bridge (`teaMsgDispatcher`), async `tea.Cmd` RPC dispatch, and AB-BA deadlock freedom | `docs/plans/2026-12-22.009-fix-tui-hub-dispatch-deadlock-and-tla-spec-plan.md` (in the parent repository) |
 | `TUIMainBufferStream.tla` | Single-reader coalescing event consumer (`waitForAgentEventStream` + `agentEventBatchMsg`) and incremental main-buffer scrollback flushing & alt-screen rewrite | `docs/plans/2026-12-23.001-tui-streaming-performance-plan.md` (in the parent repository) |
+| `WebDevicePairing.tla` | Web client Option 1 single-use pairing codes, Option 2 bounded pending approval requests & stream upgrade, and per-device token revocation disconnecting live connections | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
+| `WebClientReconnect.tla` | Browser auto-reconnect backoff controller, hidden-tab retry pause, tab-wake liveness ping recovery for half-open sockets, and reload auto-reattach | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
 
 ## `TurnRunner.tla` <-> Go Correspondence
 
@@ -63,6 +65,25 @@ incomplete pairs fail so nothing is silently skipped.
 | `FlushScrollback`, `ReadyToFlush`, `flushedKeys`, `printedScrollback` | `pkg/ui/tui/main_buffer_scrollback.go` (`flushFinalizedScrollbackCmd`), `pkg/ui/tui/component/transcript_renderer.go` (`FlushFinalizedMainBufferBlocks`) |
 | `EnterAltScreen`, `ExitAltScreen`, `RequestRewrite`, `ExecutePendingClear`, `inAltScreen`, `pendingClear` | `pkg/ui/tui/main_buffer_scrollback.go` (`rewriteMainBufferCmd`, `flushFinalizedScrollbackCmd`), `pkg/ui/tui/full_screen_output_state_model.go` (`exitFocusModeToBasic`) |
 | `SingleReaderInvariant`, `FIFOOrderInvariant`, `NoDuplicateScrollbackBlock`, `ScrollbackOnlyFinalizedAndOrdered`, `NoFlushWhileInAltScreen`, `EventuallyFlushed` | `pkg/ui/tui/streaming_perf_test.go`, `pkg/ui/tui/component/transcript_renderer_test.go` |
+
+## `WebDevicePairing.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `codeState`, `codeRedeemCount`, `CreateCode`, `ExpireCode`, `RedeemCode`, `RedeemCodeFail` | `pkg/hub/pairing.go` (`PairingManager.CreatePairingCode`, `PairingManager.RedeemPairingCode`) |
+| `reqStatus`, `PendingStreams`, `MaxPending`, `SubmitPairRequest`, `ApprovePairRequest`, `DenyPairRequest`, `ExpirePairRequest`, `CancelPairRequest` | `pkg/hub/pairing.go` (`PairingManager.SubmitApprovalRequest`, `ApprovePairingRequest`, `DenyPairingRequest`, `MaxPendingApprovalRequests`) |
+| `UpgradeApprovedStream`, `streamState`, `streamDevice` | `pkg/hub/server.go` (`Daemon.authenticatePairRequest`, `handoffReader`, `ServeStream`) |
+| `deviceState`, `AuthWithDeviceToken`, `AuthWithRevokedDeviceFail`, `RevokeDevice` | `pkg/db/device_token.go` (`PairedDevice`, `LookupActivePairedDeviceByHash`, `RevokePairedDevice`), `pkg/hub/server.go` (`HubAuthenticator`), `pkg/hub/pairing_rpc.go` (`handleDevicesRevoke`), `pkg/hub/hub.go` (`disconnectDevice`) |
+| `SingleUsePairingCode`, `NoAuthWithExpiredOrUsedCode`, `PendingCapRespected`, `NoUnapprovedUpgrade`, `RevokedDeviceDisconnected`, `NoAuthWithRevokedDevice`, `PendingEventuallyResolves` | `pkg/hub/pairing_test.go` |
+
+## `WebClientReconnect.tla` <-> TypeScript Correspondence
+
+| TLA+ Symbol | TypeScript File & Symbol |
+| --- | --- |
+| `tabVis`, `TabHide`, `TabWake`, `wakeProbeNeeded`, `WakePingSucceed`, `WakePingFailForceClose` | `web/src/App.tsx` (`visibilitychange` / `pageshow` / `online` wake liveness probe `measurePingRTT(3000)` + forced reconnect close) |
+| `clientState`, `ReconnectSucceed`, `ReconnectTransientFail`, `ReconnectPermanentFail`, `NoRetryWhileHidden` | `web/src/lib/reconnect.ts` (`ReconnectController`, `isPermanentDisconnectError`, `isAuthRejectionError`) |
+| `savedToken`, `lastActiveHub`, `savedSession`, `MountAutoConnectSucceed`, `MountAutoConnectPermanentFail` | `web/src/storage/hubs.ts` (`loadLastActiveHubId`, `saveLastActiveHubId`, `updateHubLastSession`, `loadHubToken`, `clearHubToken`), `web/src/App.tsx` (mount auto-connect & `finishAttach`) |
+| `ManualDisconnect`, `ManualDisconnectStaysDisconnected`, `ReconnectingPreservesSession`, `HalfOpenEventuallyRecovered`, `ReloadEventuallyReattaches` | `web/src/App.tsx` (`handleDisconnect`, `onClose` -> `"reconnecting"`), `web/src/lib/reconnect.test.ts`, `web/src/pairing_reconnect.test.tsx` |
 
 ## Running TLC locally
 
