@@ -186,7 +186,11 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 		return outcome
 	}
 
-	r.sess.AppendUserPrompt(req.Content)
+	var extraParts []string
+	if req.Kind == "" || req.Kind == RequestKindUser {
+		extraParts = r.resolveMentionedSkills(req.Content)
+	}
+	r.sess.AppendUserPromptWithContext(req.Content, extraParts...)
 	r.flushPendingSystemNotices()
 	refreshTurns := 5
 	maxToolGenerations := r.maxToolGenerations
@@ -880,4 +884,57 @@ func (r *turnRunner) isToolArgumentText(content string) bool {
 		}
 	}
 	return false
+}
+
+func (r *turnRunner) resolveMentionedSkills(prompt string) []string {
+	if r.spec == nil {
+		return nil
+	}
+	skills := r.spec.Skills()
+	names := tool.ExtractSkillMentions(prompt, skills)
+	if len(names) == 0 {
+		return nil
+	}
+	baseCtx := r.spec.Context()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	secCtx := tool.WithSecurityContext(baseCtx, r.spec.SecurityContext())
+	var extraParts []string
+	for _, name := range names {
+		skillInfo, ok := skills[name]
+		if !ok {
+			continue
+		}
+		if err := tool.CheckCommandPermission(secCtx, "skill", name); err != nil {
+			if r.events != nil {
+				r.events.Emit(&Event{
+					Type:    EventTypeOperation,
+					Phase:   TurnPhaseConnecting,
+					Content: fmt.Sprintf("Skipped skill @%s: %s", name, err.Error()),
+				})
+			}
+			continue
+		}
+		formatted, err := tool.FormatSkillContent(skillInfo)
+		if err != nil {
+			if r.events != nil {
+				r.events.Emit(&Event{
+					Type:    EventTypeOperation,
+					Phase:   TurnPhaseConnecting,
+					Content: fmt.Sprintf("Skipped skill @%s: %s", name, err.Error()),
+				})
+			}
+			continue
+		}
+		extraParts = append(extraParts, "\n\n"+formatted)
+		if r.events != nil {
+			r.events.Emit(&Event{
+				Type:    EventTypeOperation,
+				Phase:   TurnPhaseConnecting,
+				Content: fmt.Sprintf("Included skill @%s", name),
+			})
+		}
+	}
+	return extraParts
 }

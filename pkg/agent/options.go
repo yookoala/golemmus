@@ -272,7 +272,14 @@ func (s *agentSpec) SetDB(database *db.DB) {
 }
 
 func (s *agentSpec) ComposedSystemPrompt() string {
-	prompt := fmt.Sprintf("%s\n\n%s", s.sysPrompt, s.skills)
+	prompt := s.sysPrompt
+	if skillsText := s.skills.String(); skillsText != "" {
+		if prompt != "" {
+			prompt = fmt.Sprintf("%s\n\n%s", prompt, skillsText)
+		} else {
+			prompt = skillsText
+		}
+	}
 	active := s.ActiveExecutor()
 	if active == nil {
 		return prompt

@@ -133,9 +133,24 @@ func (s *Session) Append(message Message) {
 // AppendUserPrompt first closes interrupted tool results and then appends a
 // new user prompt, tracking it as the compaction anchor.
 func (s *Session) AppendUserPrompt(content string) {
+	s.AppendUserPromptWithContext(content)
+}
+
+// AppendUserPromptWithContext first closes interrupted tool results and then
+// appends a single RoleUser message containing content followed by any
+// non-empty extraParts as additional TextParts, tracking it as the compaction
+// anchor.
+func (s *Session) AppendUserPromptWithContext(content string, extraParts ...string) {
+	parts := make([]Part, 0, 1+len(extraParts))
+	parts = append(parts, TextPart{Text: content})
+	for _, extra := range extraParts {
+		if extra != "" {
+			parts = append(parts, TextPart{Text: extra})
+		}
+	}
 	s.historyMu.Lock()
 	s.appendInterruptedToolResultsLocked()
-	s.messages = append(s.messages, TextMessage(RoleUser, content))
+	s.messages = append(s.messages, Message{Role: RoleUser, Parts: parts})
 	s.lastUserIndex = len(s.messages) - 1
 	s.historyVersion++
 	publish := s.historyPublicationLocked()

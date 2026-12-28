@@ -57,3 +57,30 @@ func TestSessionHasUserTurns(t *testing.T) {
 		t.Fatal("restored session lost user-turn state")
 	}
 }
+
+func TestAppendUserPromptWithContext(t *testing.T) {
+	s := NewSession(slog.Default(), "")
+	s.Initialize("system prompt")
+	s.AppendUserPromptWithContext("use @foo", "\n\n<skill_content name=\"foo\">body</skill_content>", "")
+
+	msgs, lastUserIdx, _ := s.Snapshot()
+	if len(msgs) != 2 {
+		t.Fatalf("len(msgs) = %d, want 2", len(msgs))
+	}
+	if lastUserIdx != 1 {
+		t.Fatalf("lastUserIndex = %d, want 1", lastUserIdx)
+	}
+	userMsg := msgs[1]
+	if userMsg.Role != RoleUser {
+		t.Fatalf("role = %q, want %q", userMsg.Role, RoleUser)
+	}
+	if len(userMsg.Parts) != 2 {
+		t.Fatalf("len(Parts) = %d, want 2 (empty extra part skipped)", len(userMsg.Parts))
+	}
+	if got := userMsg.Parts[0].(TextPart).Text; got != "use @foo" {
+		t.Fatalf("Parts[0] = %q, want %q", got, "use @foo")
+	}
+	if got := userMsg.Parts[1].(TextPart).Text; got != "\n\n<skill_content name=\"foo\">body</skill_content>" {
+		t.Fatalf("Parts[1] = %q", got)
+	}
+}
