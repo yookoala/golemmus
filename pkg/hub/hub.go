@@ -322,6 +322,7 @@ func NewRuntimeWithPersistence(a *agent.Agent, database *db.DB, directory string
 // against the runtime its connection is attached to.
 type Hub struct {
 	sup            *supervisor
+	pairing        *PairingManager
 	closeOnce      sync.Once
 	connMu         sync.Mutex
 	conns          map[*conn]struct{}
@@ -332,6 +333,70 @@ type Hub struct {
 	persistenceErr error
 	shutdownMu     sync.Mutex
 	shutdownHook   func()
+}
+
+// Pairing returns the hub's PairingManager.
+func (h *Hub) Pairing() *PairingManager {
+	if h == nil {
+		return nil
+	}
+	return h.pairing
+}
+
+// SetPairingInfo registers the hub's active web / WebRTC endpoints so
+// pair_create can return ready-to-scan URLs.
+func (h *Hub) SetPairingInfo(info PairingEndpointInfo) {
+	if h != nil && h.pairing != nil {
+		h.pairing.SetEndpointInfo(info)
+	}
+}
+
+// PairingInfo returns the hub's registered web / WebRTC endpoint metadata.
+func (h *Hub) PairingInfo() PairingEndpointInfo {
+	if h == nil || h.pairing == nil {
+		return PairingEndpointInfo{}
+	}
+	return h.pairing.EndpointInfo()
+}
+
+func (h *Hub) database() *db.DB {
+	if h == nil || h.sup == nil {
+		return nil
+	}
+	return h.sup.cfg.DB
+}
+
+func (h *Hub) broadcastNotification(method string, params any) {
+	if h == nil {
+		return
+	}
+	h.connMu.Lock()
+	conns := make([]*conn, 0, len(h.conns))
+	for c := range h.conns {
+		conns = append(conns, c)
+	}
+	h.connMu.Unlock()
+	for _, c := range conns {
+		c.notify(method, params)
+	}
+}
+
+func (h *Hub) disconnectDevice(deviceID string) int {
+	if h == nil || deviceID == "" {
+		return 0
+	}
+	h.connMu.Lock()
+	var victims []*conn
+	for c := range h.conns {
+		if c.principal().DeviceID == deviceID {
+			victims = append(victims, c)
+		}
+	}
+	h.connMu.Unlock()
+	for _, c := range victims {
+		c.beginClose()
+	}
+	return len(victims)
 }
 
 // SetShutdownHook registers the function the shutdown RPC runs after its
@@ -394,6 +459,7 @@ func New(rt *Runtime) (*Hub, error) {
 		conns:        make(map[*conn]struct{}),
 		writeTimeout: DefaultConnectionWriteTimeout,
 	}
+	h.pairing = NewPairingManager(rt.Database, h.broadcastNotification)
 	sup.hub = h
 	if (rt.Database == nil || rt.Directory == "") && rt.SessionID() == "" {
 		rt.syntheticID = uuid.NewString()
@@ -641,6 +707,18 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleSessionTools(c, request)
 	case wire.MethodQueueList, wire.MethodQueueAdd, wire.MethodQueueEdit, wire.MethodQueueRemove, wire.MethodQueueReorder, wire.MethodQueueSetPaused:
 		result, response.Error = h.handleQueueRPC(c, request.Method, request)
+	case wire.MethodPairCreate:
+		result, response.Error = h.handlePairCreate(request)
+	case wire.MethodPairListPending:
+		result, response.Error = h.handlePairListPending()
+	case wire.MethodPairApprove:
+		result, response.Error = h.handlePairApprove(request)
+	case wire.MethodPairDeny:
+		result, response.Error = h.handlePairDeny(request)
+	case wire.MethodDevicesList:
+		result, response.Error = h.handleDevicesList(request)
+	case wire.MethodDevicesRevoke:
+		result, response.Error = h.handleDevicesRevoke(request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook

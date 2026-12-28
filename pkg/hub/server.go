@@ -48,6 +48,98 @@ type Authenticator interface {
 	Authenticate(params wire.AuthParams) (wire.Principal, error)
 }
 
+// AuthOutcome carries the authenticated Principal and optional newly minted
+// device credentials (populated when redeeming an Option 1 pairing code).
+type AuthOutcome struct {
+	Principal   wire.Principal
+	DeviceToken string
+	DeviceID    string
+}
+
+// DetailedAuthenticator is an optional extension of Authenticator that also
+// returns newly minted device credentials when exchanging a pairing code.
+type DetailedAuthenticator interface {
+	Authenticator
+	AuthenticateDetailed(params wire.AuthParams) (AuthOutcome, error)
+}
+
+// HubAuthenticator validates:
+//  1. Option 1 single-use pairing codes (params.PairCode), minting a per-device token.
+//  2. The shared master hub token (constant-time comparison).
+//  3. Per-device tokens (SHA-256 hash lookup in SQLite PairedDevice table).
+type HubAuthenticator struct {
+	Token   string
+	Pairing *PairingManager
+	DB      *db.DB
+}
+
+// Authenticate satisfies Authenticator.
+func (a *HubAuthenticator) Authenticate(params wire.AuthParams) (wire.Principal, error) {
+	outcome, err := a.AuthenticateDetailed(params)
+	if err != nil {
+		return wire.Principal{}, err
+	}
+	return outcome.Principal, nil
+}
+
+// AuthenticateDetailed verifies Option 1 pairing codes, the master hub token,
+// or persisted per-device tokens.
+func (a *HubAuthenticator) AuthenticateDetailed(params wire.AuthParams) (AuthOutcome, error) {
+	if a == nil {
+		return AuthOutcome{}, errors.New(authFailure)
+	}
+	if strings.TrimSpace(params.PairCode) != "" {
+		if a.Pairing == nil {
+			return AuthOutcome{}, errors.New(authFailure)
+		}
+		rawToken, dev, principal, err := a.Pairing.RedeemPairingCode(
+			params.PairCode,
+			params.DeviceName,
+			params.ClientID,
+			params.ClientKind,
+		)
+		if err != nil {
+			return AuthOutcome{}, errors.New(authFailure)
+		}
+		return AuthOutcome{
+			Principal:   principal,
+			DeviceToken: rawToken,
+			DeviceID:    dev.ID,
+		}, nil
+	}
+	if params.Token == "" {
+		return AuthOutcome{}, errors.New(authFailure)
+	}
+	shared := &SharedTokenAuthenticator{Token: a.Token}
+	if principal, err := shared.Authenticate(params); err == nil {
+		return AuthOutcome{Principal: principal}, nil
+	}
+	if a.DB != nil {
+		hash := db.HashDeviceToken(params.Token)
+		dev, err := a.DB.LookupActivePairedDeviceByHash(hash)
+		if err == nil && dev != nil {
+			_ = a.DB.TouchPairedDeviceLastUsed(dev.ID, time.Now().UTC())
+			clientID := strings.TrimSpace(params.ClientID)
+			if clientID == "" {
+				clientID = uuid.NewString()
+			}
+			principal := wire.Principal{
+				UserID:      dev.UserID,
+				DisplayName: dev.DisplayName,
+				Role:        "member",
+				ClientID:    clientID,
+				ClientKind:  strings.TrimSpace(params.ClientKind),
+				DeviceID:    dev.ID,
+			}
+			return AuthOutcome{
+				Principal: principal,
+				DeviceID:  dev.ID,
+			}, nil
+		}
+	}
+	return AuthOutcome{}, errors.New(authFailure)
+}
+
 // SharedTokenAuthenticator is the default Authenticator: it constant-time
 // validates params.Token against the shared hub token and derives a Principal
 // from the optional identity fields in AuthParams (falling back to "local").
@@ -143,22 +235,40 @@ func NewDaemon(h *Hub, token string, idleTimeout time.Duration) *Daemon {
 // has connected).
 func NewDaemonWithOptions(h *Hub, token string, idleTimeout time.Duration, exitWhenIdle bool) *Daemon {
 	ctx, cancel := context.WithCancel(context.Background())
+	var pairing *PairingManager
+	var database *db.DB
+	if h != nil {
+		pairing = h.Pairing()
+		database = h.database()
+	}
 	d := &Daemon{
-		hub:           h,
-		token:         token,
-		authenticator: &SharedTokenAuthenticator{Token: token},
-		idleTimeout:   idleTimeout,
-		exitWhenIdle:  exitWhenIdle,
-		ctx:           ctx,
-		cancel:        cancel,
-		done:          make(chan struct{}),
-		lastActive:    time.Now(),
+		hub:   h,
+		token: token,
+		authenticator: &HubAuthenticator{
+			Token:   token,
+			Pairing: pairing,
+			DB:      database,
+		},
+		idleTimeout:  idleTimeout,
+		exitWhenIdle: exitWhenIdle,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		lastActive:   time.Now(),
 	}
 	h.SetShutdownHook(d.Close)
 	if idleTimeout > 0 || exitWhenIdle {
 		go d.watchIdle()
 	}
 	return d
+}
+
+// Hub returns the underlying Hub managed by this daemon.
+func (d *Daemon) Hub() *Hub {
+	if d == nil {
+		return nil
+	}
+	return d.hub
 }
 
 // ServeListener accepts connections until the context is cancelled or the
@@ -228,7 +338,7 @@ func (d *Daemon) Close() {
 func (d *Daemon) ServeStream(rw io.ReadWriteCloser) {
 	stream := &activityStream{ReadWriteCloser: rw, daemon: d}
 	stream.reader = bufio.NewReader(stream)
-	principal, ok := d.authenticate(stream)
+	principal, reader, ok := d.authenticate(stream)
 	if !ok {
 		_ = stream.Close()
 		return
@@ -237,7 +347,7 @@ func (d *Daemon) ServeStream(rw io.ReadWriteCloser) {
 	d.clients++
 	d.hadClient = true
 	d.mu.Unlock()
-	d.hub.serveReaderWithPrincipal(stream, stream.reader, principal)
+	d.hub.serveReaderWithPrincipal(stream, reader, principal)
 	d.mu.Lock()
 	d.clients--
 	d.lastActive = time.Now()
@@ -248,49 +358,108 @@ type readDeadliner interface {
 	SetReadDeadline(time.Time) error
 }
 
+type firstReadResult struct {
+	line []byte
+	err  error
+}
+
+// handoffReader transfers ownership of an underlying *bufio.Reader from a
+// single-shot watcher goroutine (used during Option 2 pair_request) back to
+// the hub's main request loop without data races or stolen bytes.
+type handoffReader struct {
+	firstCh   <-chan firstReadResult
+	buf       []byte
+	err       error
+	received  bool
+	handedOff bool
+	rest      io.Reader
+}
+
+func (r *handoffReader) Read(p []byte) (int, error) {
+	if r.handedOff {
+		return r.rest.Read(p)
+	}
+	if !r.received {
+		res := <-r.firstCh
+		r.received = true
+		r.buf = res.line
+		r.err = res.err
+	}
+	if len(r.buf) > 0 {
+		n := copy(p, r.buf)
+		r.buf = r.buf[n:]
+		if len(r.buf) == 0 && r.err == nil {
+			r.handedOff = true
+		}
+		return n, nil
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	r.handedOff = true
+	return r.rest.Read(p)
+}
+
 // authenticate consumes the first frame under the handshake deadline: it must
-// decode to an auth request accepted by the daemon's Authenticator. Every
-// failure writes exactly one opaque error frame (when a frame was readable at
-// all) and leaves the caller to close the stream.
-func (d *Daemon) authenticate(stream *activityStream) (wire.Principal, bool) {
+// decode to either an auth request (master token, device token, or Option 1
+// pair_code) or an Option 2 pair_request. Every failure writes exactly one
+// error frame (when a frame was readable at all) and leaves the caller to
+// close the stream.
+func (d *Daemon) authenticate(stream *activityStream) (wire.Principal, *bufio.Reader, bool) {
 	timeout := d.handshakeTimeout()
+	var fallbackTimer *time.Timer
 	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
 		_ = dl.SetReadDeadline(time.Now().Add(timeout))
 	} else {
-		timer := time.AfterFunc(timeout, func() {
+		fallbackTimer = time.AfterFunc(timeout, func() {
 			_ = stream.Close()
 		})
-		defer timer.Stop()
 	}
 	line, err := stream.reader.ReadBytes('\n')
+	if fallbackTimer != nil {
+		fallbackTimer.Stop()
+	}
 	if err != nil {
 		slog.Warn("hub auth failed", "reason", "handshake_read_error", "error", err)
-		return wire.Principal{}, false
+		return wire.Principal{}, nil, false
+	}
+	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
+		_ = dl.SetReadDeadline(time.Time{})
 	}
 	var request wire.Request
 	if decodeErr := json.Unmarshal(line, &request); decodeErr != nil {
 		slog.Warn("hub auth failed", "reason", "invalid_json")
 		d.writeFrame(stream, wire.Response{Error: authFailure})
-		return wire.Principal{}, false
+		return wire.Principal{}, nil, false
+	}
+	if request.Method == wire.MethodPairRequest {
+		return d.authenticatePairRequest(stream, request)
 	}
 	var params wire.AuthParams
 	if request.Method != wire.MethodAuth || json.Unmarshal(request.Params, &params) != nil {
 		slog.Warn("hub auth failed", "reason", "invalid_method_or_params", "method", request.Method)
 		d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
-		return wire.Principal{}, false
+		return wire.Principal{}, nil, false
 	}
 	auth := d.authenticator
 	if auth == nil {
 		auth = &SharedTokenAuthenticator{Token: d.token}
 	}
-	principal, authErr := auth.Authenticate(params)
+	var (
+		outcome AuthOutcome
+		authErr error
+	)
+	if detailed, ok := auth.(DetailedAuthenticator); ok {
+		outcome, authErr = detailed.AuthenticateDetailed(params)
+	} else {
+		var p wire.Principal
+		p, authErr = auth.Authenticate(params)
+		outcome = AuthOutcome{Principal: p, DeviceID: p.DeviceID}
+	}
 	if authErr != nil {
 		slog.Warn("hub auth failed", "reason", "invalid_token", "method", request.Method)
 		d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
-		return wire.Principal{}, false
-	}
-	if dl, ok := stream.ReadWriteCloser.(readDeadliner); ok {
-		_ = dl.SetReadDeadline(time.Time{})
+		return wire.Principal{}, nil, false
 	}
 	d.mu.Lock()
 	d.lastActive = time.Now()
@@ -298,12 +467,129 @@ func (d *Daemon) authenticate(stream *activityStream) (wire.Principal, bool) {
 	result, _ := json.Marshal(wire.AuthResult{
 		OK:              true,
 		ProtocolVersion: wire.ProtocolVersion,
-		User:            &principal,
+		User:            &outcome.Principal,
+		DeviceToken:     outcome.DeviceToken,
+		DeviceID:        outcome.DeviceID,
 	})
 	if !d.writeFrame(stream, wire.Response{ID: request.ID, Result: result}) {
-		return wire.Principal{}, false
+		return wire.Principal{}, nil, false
 	}
-	return principal, true
+	return outcome.Principal, stream.reader, true
+}
+
+func (d *Daemon) authenticatePairRequest(stream *activityStream, request wire.Request) (wire.Principal, *bufio.Reader, bool) {
+	if d.hub == nil || d.hub.Pairing() == nil {
+		d.writeFrame(stream, wire.Response{ID: request.ID, Error: "pairing is not enabled on this hub"})
+		return wire.Principal{}, nil, false
+	}
+	var params wire.PairRequestParams
+	if len(request.Params) > 0 {
+		if err := json.Unmarshal(request.Params, &params); err != nil {
+			d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
+			return wire.Principal{}, nil, false
+		}
+	}
+
+	info, decisionCh, cleanup, err := d.hub.Pairing().SubmitApprovalRequest(
+		params.DeviceName,
+		params.ClientID,
+		params.ClientKind,
+		params.Username,
+		params.DisplayName,
+	)
+	if err != nil {
+		d.writeFrame(stream, wire.Response{ID: request.ID, Error: err.Error()})
+		return wire.Principal{}, nil, false
+	}
+
+	challenge := wire.Notification{
+		Method: wire.NotifyPairChallenge,
+		Params: mustJSON(wire.PairChallengeParams{
+			RequestID:  info.RequestID,
+			VerifyCode: info.VerifyCode,
+			ExpiresAt:  info.ExpiresAt,
+		}),
+	}
+	if !d.writeNotification(stream, challenge) {
+		cleanup("cancelled")
+		return wire.Principal{}, nil, false
+	}
+
+	// Single-shot reader goroutine detects client disconnect (or disallowed
+	// pre-auth frames) while waiting for operator approval. On approval,
+	// handoffReader safely drains this goroutine's first post-auth frame before
+	// delegating back to stream.reader.
+	readCh := make(chan firstReadResult, 1)
+	go func() {
+		line, readErr := stream.reader.ReadBytes('\n')
+		readCh <- firstReadResult{line: line, err: readErr}
+	}()
+
+	ttl := time.Until(info.ExpiresAt)
+	if ttl <= 0 {
+		ttl = time.Millisecond
+	}
+	ttlTimer := time.NewTimer(ttl)
+	defer ttlTimer.Stop()
+
+	select {
+	case decision := <-decisionCh:
+		if !decision.Approved {
+			reason := decision.Reason
+			if reason == "" {
+				reason = "pairing denied"
+			}
+			d.writeFrame(stream, wire.Response{ID: request.ID, Error: reason})
+			return wire.Principal{}, nil, false
+		}
+		d.mu.Lock()
+		d.lastActive = time.Now()
+		d.mu.Unlock()
+		result, _ := json.Marshal(wire.AuthResult{
+			OK:              true,
+			ProtocolVersion: wire.ProtocolVersion,
+			User:            &decision.Principal,
+			DeviceToken:     decision.DeviceToken,
+			DeviceID:        decision.Device.ID,
+		})
+		if !d.writeFrame(stream, wire.Response{ID: request.ID, Result: result}) {
+			return wire.Principal{}, nil, false
+		}
+		postReader := bufio.NewReader(&handoffReader{
+			firstCh: readCh,
+			rest:    stream.reader,
+		})
+		return decision.Principal, postReader, true
+
+	case res := <-readCh:
+		cleanup("cancelled")
+		if res.err == nil {
+			d.writeFrame(stream, wire.Response{ID: request.ID, Error: authFailure})
+		}
+		return wire.Principal{}, nil, false
+
+	case <-ttlTimer.C:
+		cleanup("expired")
+		d.writeFrame(stream, wire.Response{ID: request.ID, Error: "pairing request expired"})
+		return wire.Principal{}, nil, false
+
+	case <-d.done:
+		cleanup("cancelled")
+		d.writeFrame(stream, wire.Response{ID: request.ID, Error: "hub shutting down"})
+		return wire.Principal{}, nil, false
+	}
+}
+
+func (d *Daemon) writeNotification(rw io.ReadWriteCloser, notif wire.Notification) bool {
+	encoded, err := json.Marshal(notif)
+	if err != nil {
+		return false
+	}
+	if dl, ok := rw.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	}
+	_, err = rw.Write(append(encoded, '\n'))
+	return err == nil
 }
 
 func (d *Daemon) writeFrame(rw io.ReadWriteCloser, response wire.Response) bool {

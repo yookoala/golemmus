@@ -89,6 +89,13 @@ const (
 	MethodHubDirs                 = "hub_dirs"
 	MethodHubRecentDirs           = "hub_recent_dirs"
 	MethodHubMkdir                = "hub_mkdir"
+	MethodPairRequest             = "pair_request"
+	MethodPairCreate              = "pair_create"
+	MethodPairListPending         = "pair_list_pending"
+	MethodPairApprove             = "pair_approve"
+	MethodPairDeny                = "pair_deny"
+	MethodDevicesList             = "devices_list"
+	MethodDevicesRevoke           = "devices_revoke"
 )
 
 // Notification method names (hub → client, no request id).
@@ -102,6 +109,9 @@ const (
 	NotifyQueueUpdate     = "queue_update"
 	NotifyQueueNotice     = "queue_notice"
 	NotifyQueuePrompt     = "queue_prompt"
+	NotifyPairChallenge   = "pair_challenge"
+	NotifyPairRequest     = "pair_request"
+	NotifyPairResolved    = "pair_resolved"
 )
 
 type Request struct {
@@ -467,6 +477,7 @@ type Principal struct {
 	Role        string `json:"role,omitempty"`
 	ClientID    string `json:"client_id,omitempty"`
 	ClientKind  string `json:"client_kind,omitempty"`
+	DeviceID    string `json:"device_id,omitempty"`
 }
 
 // SessionParticipant describes one client currently attached to a session.
@@ -489,7 +500,9 @@ type SessionPresenceParams struct {
 // AuthParams is the token (and optional client identity) carried by the
 // mandatory first frame of every hub daemon connection.
 type AuthParams struct {
-	Token       string `json:"token"`
+	Token       string `json:"token,omitempty"`
+	PairCode    string `json:"pair_code,omitempty"`
+	DeviceName  string `json:"device_name,omitempty"`
 	Username    string `json:"username,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
 	ClientID    string `json:"client_id,omitempty"`
@@ -501,6 +514,8 @@ type AuthResult struct {
 	OK              bool       `json:"ok"`
 	ProtocolVersion int        `json:"protocol_version,omitempty"`
 	User            *Principal `json:"user,omitempty"`
+	DeviceToken     string     `json:"device_token,omitempty"`
+	DeviceID        string     `json:"device_id,omitempty"`
 }
 
 // PromptRecord mirrors one db.PromptHistory row across the wire.
@@ -1295,4 +1310,127 @@ type QueueSendResult struct {
 type QueueUpdateResult struct {
 	Paused bool            `json:"paused"`
 	Items  []QueueItemView `json:"items"`
+}
+
+// --- Web client pairing & per-device token DTOs ---
+
+// PairRequestParams is sent as the unauthenticated first frame of a stream
+// requesting Option 2 interactive approval on the hub.
+type PairRequestParams struct {
+	DeviceName  string `json:"device_name,omitempty"`
+	ClientID    string `json:"client_id,omitempty"`
+	ClientKind  string `json:"client_kind,omitempty"`
+	Username    string `json:"username,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+}
+
+// PairChallengeParams is sent as a pair_challenge notification on an
+// unauthenticated pair_request stream so the browser can display the 6-digit
+// verification code while awaiting operator approval.
+type PairChallengeParams struct {
+	RequestID  string    `json:"request_id"`
+	VerifyCode string    `json:"verify_code"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// PendingPairRequestInfo describes one pending Option 2 pairing request, used
+// both in pair_list_pending results and pair_request broadcast notifications.
+type PendingPairRequestInfo struct {
+	RequestID  string    `json:"request_id"`
+	VerifyCode string    `json:"verify_code"`
+	DeviceName string    `json:"device_name"`
+	ClientKind string    `json:"client_kind,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// PairResolvedParams is broadcast to authenticated clients when a pending
+// pairing request resolves (approved, denied, expired, or cancelled).
+type PairResolvedParams struct {
+	RequestID  string `json:"request_id"`
+	VerifyCode string `json:"verify_code"`
+	Status     string `json:"status"`
+	DeviceID   string `json:"device_id,omitempty"`
+	DeviceName string `json:"device_name,omitempty"`
+}
+
+// PairCreateParams requests a new Option 1 single-use pairing code.
+type PairCreateParams struct {
+	TTLSeconds  int    `json:"ttl_seconds,omitempty"`
+	UserID      string `json:"user_id,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Label       string `json:"label,omitempty"`
+	WebURL      string `json:"web_url,omitempty"`
+}
+
+// PairCreateResult returns the generated single-use pairing code and ready-to-use
+// pairing URLs (strictly using #fragment, never ?query).
+type PairCreateResult struct {
+	Code       string    `json:"code"`
+	PairingURL string    `json:"pairing_url,omitempty"`
+	WSURL      string    `json:"ws_url,omitempty"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
+// PairListPendingResult lists currently pending Option 2 approval requests.
+type PairListPendingResult struct {
+	Requests []PendingPairRequestInfo `json:"requests"`
+}
+
+// PairApproveParams approves a pending Option 2 pairing request by 6-digit
+// verification code (with or without hyphen) or request ID.
+type PairApproveParams struct {
+	Code        string `json:"code"`
+	UserID      string `json:"user_id,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Label       string `json:"label,omitempty"`
+}
+
+// PairApproveResult reports the paired device created upon approval.
+type PairApproveResult struct {
+	Device PairedDeviceInfo `json:"device"`
+}
+
+// PairDenyParams denies a pending Option 2 pairing request.
+type PairDenyParams struct {
+	Code string `json:"code"`
+}
+
+// PairDenyResult reports whether the pairing request was denied.
+type PairDenyResult struct {
+	Denied bool `json:"denied"`
+}
+
+// PairedDeviceInfo is the wire-safe view of a db.PairedDevice (never carries
+// the raw token or its hash).
+type PairedDeviceInfo struct {
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	UserID      string     `json:"user_id"`
+	DisplayName string     `json:"display_name"`
+	CreatedAt   time.Time  `json:"created_at"`
+	LastUsedAt  time.Time  `json:"last_used_at"`
+	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+}
+
+// DevicesListParams configures devices_list.
+type DevicesListParams struct {
+	IncludeRevoked bool `json:"include_revoked,omitempty"`
+}
+
+// DevicesListResult returns paired devices.
+type DevicesListResult struct {
+	Devices []PairedDeviceInfo `json:"devices"`
+}
+
+// DevicesRevokeParams revokes a paired device by ID.
+type DevicesRevokeParams struct {
+	DeviceID string `json:"device_id"`
+}
+
+// DevicesRevokeResult reports revocation outcome and how many active streams
+// were disconnected.
+type DevicesRevokeResult struct {
+	Revoked      bool `json:"revoked"`
+	Disconnected int  `json:"disconnected"`
 }

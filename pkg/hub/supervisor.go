@@ -267,6 +267,7 @@ func (s *supervisor) newHub() (*Hub, error) {
 		conns:        make(map[*conn]struct{}),
 		writeTimeout: DefaultConnectionWriteTimeout,
 	}
+	h.pairing = NewPairingManager(s.cfg.DB, h.broadcastNotification)
 	s.hub = h
 	return h, nil
 }

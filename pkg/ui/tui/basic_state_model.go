@@ -132,6 +132,7 @@ type hubBackgroundOpResultMsg struct {
 }
 const tuiFastForwardCommand = agent.CommandName("fast-forward")
 const tuiRenameCommand = agent.CommandName("rename")
+const tuiPairCommand = agent.CommandName("pair")
 const tuiContextCommand = agent.CommandName("context")
 const tuiSkillsCommand = agent.CommandName("skills")
 const tuiToolsCommand = agent.CommandName("tools")
@@ -861,6 +862,20 @@ func RunWithHub(initialMessage string, client AgentClient, data ...DataClient) e
 			dispatcher.Enqueue(hubQueuePromptMsg(prompt))
 		})
 	}
+	if pairReqSetter, ok := client.(interface {
+		SetPairRequestHandler(func(wire.PendingPairRequestInfo))
+	}); ok {
+		pairReqSetter.SetPairRequestHandler(func(req wire.PendingPairRequestInfo) {
+			dispatcher.Enqueue(hubPairRequestMsg(req))
+		})
+	}
+	if pairResSetter, ok := client.(interface {
+		SetPairResolvedHandler(func(wire.PairResolvedParams))
+	}); ok {
+		pairResSetter.SetPairResolvedHandler(func(res wire.PairResolvedParams) {
+			dispatcher.Enqueue(hubPairResolvedMsg(res))
+		})
+	}
 	if gapSetter, ok := client.(interface {
 		SetSubscribeGapHandler(func(sessionID string, fromSeq uint64, result wire.EventsSubscribeResult))
 	}); ok {
@@ -1060,6 +1075,15 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m.renameCurrentSession(newTitle)
 		}
+		if trimmed == "/"+string(tuiPairCommand) || strings.HasPrefix(trimmed, "/"+string(tuiPairCommand)+" ") {
+			pairArgs := strings.TrimSpace(strings.TrimPrefix(trimmed, "/"+string(tuiPairCommand)))
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.handlePairCommand(pairArgs)
+		}
 		if trimmed == "/"+string(tuiPauseCommand) {
 			m.InputBox.SetValue("")
 			m.PromptDraft = ""
@@ -1227,6 +1251,12 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applyQueueNotice(msg)
 	case hubQueuePromptMsg:
 		return m.applyQueuePrompt(msg)
+	case hubPairRequestMsg:
+		return m.applyPairRequest(msg)
+	case hubPairResolvedMsg:
+		return m.applyPairResolved(msg)
+	case hubPairCommandResultMsg:
+		return m.applyPairCommandResult(msg)
 	case queueOverlayTickMsg:
 		return m, m.ensureQueueOverlayTick()
 	case queuePausedSetMsg:
@@ -2675,6 +2705,7 @@ func (m *BasicStateModel) applyAgentCommands(agentCommands []agent.CommandInfo) 
 		agent.CommandInfo{Name: tuiRewindCommand, Description: "Rewind conversation history to an earlier prompt"},
 		agent.CommandInfo{Name: tuiFastForwardCommand, Description: "Fast-forward conversation history after a rewind"},
 		agent.CommandInfo{Name: tuiRenameCommand, Description: "Rename the current conversation session"},
+		agent.CommandInfo{Name: tuiPairCommand, Description: "Pair Web UI clients (approve, deny, pending, devices, revoke)"},
 		agent.CommandInfo{Name: tuiContextCommand, Description: "Visualize current context window usage"},
 		agent.CommandInfo{Name: tuiSkillsCommand, Description: "Inspect loaded skills for this session"},
 		agent.CommandInfo{Name: tuiToolsCommand, Description: "Inspect available tools for this session"},

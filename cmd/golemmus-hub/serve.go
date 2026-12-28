@@ -27,6 +27,7 @@ func newServeCommand() *cobra.Command {
 		hubIDFlag    string
 		webURL       string
 		noQR         bool
+		pairQR       bool
 	)
 	cmd := &cobra.Command{
 		Use:           "serve",
@@ -79,6 +80,15 @@ func newServeCommand() *cobra.Command {
 					}
 				}()
 
+				baseURL := strings.TrimSpace(webURL)
+				if baseURL == "" {
+					baseURL = defaultPairingWebURL
+				}
+				pairingInfo := hub.PairingEndpointInfo{
+					WebURL:   baseURL,
+					HTTPAddr: httpAddr,
+				}
+
 				if enableWebRTC || webrtcManual {
 					host, hostErr := web.NewWebRTCHost(web.WebRTCHostConfig{
 						HubID:         hubIDFlag,
@@ -91,10 +101,10 @@ func newServeCommand() *cobra.Command {
 					}
 					defer host.Close()
 
-					baseURL := strings.TrimSpace(webURL)
-					if baseURL == "" {
-						baseURL = defaultPairingWebURL
-					}
+					pairingInfo.SignalURL = signalURL
+					pairingInfo.HubID = host.HubID()
+					pairingInfo.Fingerprint = host.Fingerprint()
+
 					pairingURL := web.BuildPairingURL(baseURL, signalURL, host.HubID(), host.Fingerprint())
 					out := cmd.OutOrStdout()
 					_, _ = fmt.Fprintf(out, "WebRTC Hub ID:          %s\n", host.HubID())
@@ -134,6 +144,35 @@ func newServeCommand() *cobra.Command {
 					}
 				}
 
+				if h := d.Hub(); h != nil {
+					h.SetPairingInfo(pairingInfo)
+					if pairQR && h.Pairing() != nil {
+						if rec, recErr := h.Pairing().CreatePairingCode(hub.PairingCodeOptions{}); recErr == nil {
+							var oneTimeURL string
+							if pairingInfo.SignalURL != "" && pairingInfo.HubID != "" {
+								oneTimeURL = web.BuildPairingURLWithCode(baseURL, pairingInfo.SignalURL, pairingInfo.HubID, pairingInfo.Fingerprint, rec.Code)
+							} else {
+								wsBase := "http://" + strings.TrimPrefix(httpAddr, "http://")
+								if strings.HasPrefix(httpAddr, ":") {
+									wsBase = "http://127.0.0.1" + httpAddr
+								}
+								if !strings.HasSuffix(wsBase, "/") {
+									wsBase += "/"
+								}
+								oneTimeURL = web.BuildPairingURLWithCode(wsBase, "", "", "", rec.Code)
+							}
+							out := cmd.OutOrStdout()
+							_, _ = fmt.Fprintf(out, "One-Time Pairing URL:   %s\n", oneTimeURL)
+							_, _ = fmt.Fprintf(out, "One-Time Pairing Code:  %s (expires %s)\n", rec.Code, rec.ExpiresAt.Local().Format("15:04:05"))
+							if !noQR {
+								if qrText, qrErr := web.RenderTerminalQR(oneTimeURL); qrErr == nil {
+									_, _ = fmt.Fprintf(out, "\n%s\n", qrText)
+								}
+							}
+						}
+					}
+				}
+
 				return webSrv.ListenAndServe(webCtx)
 			}
 			return hub.ServeDaemon(cmd.Context(), opts)
@@ -154,6 +193,7 @@ func newServeCommand() *cobra.Command {
 	cmd.Flags().StringVar(&hubIDFlag, "hub-id", "", "Override the persisted WebRTC hub ID")
 	cmd.Flags().StringVar(&webURL, "web-url", defaultPairingWebURL, "Base Web UI URL for the printed #signal=...&hub=...&fp=... pairing link")
 	cmd.Flags().BoolVar(&noQR, "no-qr", false, "Suppress printing the terminal QR code for the WebRTC pairing URL")
+	cmd.Flags().BoolVar(&pairQR, "pair-qr", false, "Also print a one-time #pair= pairing URL and QR code at startup")
 	cmd.Flags().StringVar(&opts.ProxyURL, "proxy-url", "", "Fetch the daemon's provider configuration from this proxy URL at startup")
 	cmd.Flags().StringVar(&opts.ProxyAPIKey, "proxy-api-key", "", "Bearer key for the --proxy-url provider proxy")
 	return cmd

@@ -165,6 +165,7 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 		agent.CommandInfo{Name: "rewind", Description: "Rewind conversation history to an earlier prompt"},
 		agent.CommandInfo{Name: "fast-forward", Description: "Fast-forward conversation history after a rewind"},
 		agent.CommandInfo{Name: "rename", Description: "Rename the current conversation session"},
+		agent.CommandInfo{Name: "pair", Description: "Pair Web UI clients (approve, deny, pending, devices, revoke)"},
 		agent.CommandInfo{Name: "context", Description: "Visualize current context window usage"},
 		agent.CommandInfo{Name: "skills", Description: "Inspect loaded skills for this session"},
 		agent.CommandInfo{Name: "tools", Description: "Inspect available tools for this session"},

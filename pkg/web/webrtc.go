@@ -181,6 +181,14 @@ func formatSHA256Fingerprint(der []byte) string {
 // BuildPairingURL builds a static-host pairing URL using ONLY the URL
 // #fragment (never ?query) and never embedding the hub token.
 func BuildPairingURL(webBaseURL, signalURL, hubID, fingerprint string) string {
+	return BuildPairingURLWithCode(webBaseURL, signalURL, hubID, fingerprint, "")
+}
+
+// BuildPairingURLWithCode builds a pairing URL using ONLY the URL #fragment
+// (never ?query). Empty fields are omitted so it works for both WebRTC
+// (#signal=...&hub=...&fp=...&pair=...) and WebSocket-only (http://host/#pair=...)
+// setups. The master hub token is never embedded.
+func BuildPairingURLWithCode(webBaseURL, signalURL, hubID, fingerprint, pairCode string) string {
 	base := strings.TrimSpace(webBaseURL)
 	if base == "" {
 		base = "https://golemmus.local/"
@@ -199,7 +207,14 @@ func BuildPairingURL(webBaseURL, signalURL, hubID, fingerprint string) string {
 	if fingerprint != "" {
 		frag.Set("fp", fingerprint)
 	}
-	return base + "#" + frag.Encode()
+	if pairCode != "" {
+		frag.Set("pair", pairCode)
+	}
+	encoded := frag.Encode()
+	if encoded == "" {
+		return base
+	}
+	return base + "#" + encoded
 }
 
 // WebRTCHostConfig configures the hub-side WebRTC peer manager.

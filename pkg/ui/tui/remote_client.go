@@ -112,10 +112,13 @@ type RemoteAgentClient struct {
 	attachErr            error
 	statusMu           sync.Mutex
 	statusHandler      func(wire.SessionStatus)
-	queueMu            sync.Mutex
-	queueHandler       func(wire.QueueUpdateParams)
-	queueNoticeHandler func(wire.QueueNoticeParams)
-	queuePromptHandler func(wire.QueuePromptParams)
+	queueMu             sync.Mutex
+	queueHandler        func(wire.QueueUpdateParams)
+	queueNoticeHandler  func(wire.QueueNoticeParams)
+	queuePromptHandler  func(wire.QueuePromptParams)
+	pairMu              sync.Mutex
+	pairRequestHandler  func(wire.PendingPairRequestInfo)
+	pairResolvedHandler func(wire.PairResolvedParams)
 	initialAttachMu        sync.Mutex
 	initialAttach          *AttachedSession
 	pendingResume          atomic.Bool
@@ -525,6 +528,28 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 		c.queueMu.Unlock()
 		if handler != nil {
 			handler(prompt)
+		}
+	case wire.NotifyPairRequest:
+		var req wire.PendingPairRequestInfo
+		if err := json.Unmarshal(params, &req); err != nil {
+			return
+		}
+		c.pairMu.Lock()
+		handler := c.pairRequestHandler
+		c.pairMu.Unlock()
+		if handler != nil {
+			handler(req)
+		}
+	case wire.NotifyPairResolved:
+		var resolved wire.PairResolvedParams
+		if err := json.Unmarshal(params, &resolved); err != nil {
+			return
+		}
+		c.pairMu.Lock()
+		handler := c.pairResolvedHandler
+		c.pairMu.Unlock()
+		if handler != nil {
+			handler(resolved)
 		}
 	}
 }

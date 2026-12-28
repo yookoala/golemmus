@@ -67,6 +67,45 @@ func TestBuildPairingURLUsesFragmentOnly(t *testing.T) {
 	}
 }
 
+func TestBuildPairingURLWithCodeUsesFragmentOnly(t *testing.T) {
+	// WebRTC + one-time pair code
+	uStr := BuildPairingURLWithCode("https://example.github.io/golemmus/#old", "https://ntfy.sh", "hub-123", "AA:BB:CC", "gpc_abc123")
+	u, err := url.Parse(uStr)
+	if err != nil {
+		t.Fatalf("parse pairing URL: %v", err)
+	}
+	if u.RawQuery != "" {
+		t.Fatalf("pairing URL must not contain query params, got %q", u.RawQuery)
+	}
+	frag, err := url.ParseQuery(u.Fragment)
+	if err != nil {
+		t.Fatalf("parse fragment: %v", err)
+	}
+	if frag.Get("signal") != "https://ntfy.sh" || frag.Get("hub") != "hub-123" || frag.Get("fp") != "AA:BB:CC" || frag.Get("pair") != "gpc_abc123" {
+		t.Fatalf("unexpected fragment params: %v", frag)
+	}
+	if frag.Get("token") != "" {
+		t.Fatalf("pairing URL must never embed token")
+	}
+
+	// WS-only + one-time pair code
+	wsStr := BuildPairingURLWithCode("http://127.0.0.1:4242/", "", "", "", "gpc_ws999")
+	wsU, err := url.Parse(wsStr)
+	if err != nil {
+		t.Fatalf("parse ws pairing URL: %v", err)
+	}
+	if wsU.RawQuery != "" {
+		t.Fatalf("ws pairing URL must not contain query params, got %q", wsU.RawQuery)
+	}
+	wsFrag, err := url.ParseQuery(wsU.Fragment)
+	if err != nil {
+		t.Fatalf("parse ws fragment: %v", err)
+	}
+	if wsFrag.Get("pair") != "gpc_ws999" || wsFrag.Get("signal") != "" || wsFrag.Get("hub") != "" {
+		t.Fatalf("unexpected ws fragment params: %v", wsFrag)
+	}
+}
+
 func TestWebRTCLoopbackAuthPingLargeTranscriptAndEvents(t *testing.T) {
 	// Generate a >1.1MB assistant response to exercise >70 chunks of 16KB framing
 	// in both live streaming events and transcript_tail.

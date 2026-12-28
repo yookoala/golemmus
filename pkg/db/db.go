@@ -92,6 +92,7 @@ func InitDB(dbPath string) (*DB, error) {
 		&ExecutorSessionCredential{},
 		&LightSandboxProfile{},
 		&LightSandboxSessionState{},
+		&PairedDevice{},
 	); err != nil {
 		return nil, fmt.Errorf("failed to migrate tables: %w", err)
 	}
