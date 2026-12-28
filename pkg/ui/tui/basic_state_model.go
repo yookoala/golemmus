@@ -80,6 +80,7 @@ type BasicStateModel struct {
 	executorFlow              *executorFlowState
 	sessionSandbox            *wire.SandboxSessionStateInfo
 	CommandsLoaded            bool
+	SkillsLoaded              bool
 	Selection                 *agent.SelectionRequest
 	PromptHistoryIndex        int
 	PromptHistoryDraft        string
@@ -89,6 +90,7 @@ type BasicStateModel struct {
 	quitConfirmUntil          time.Time
 	modelInspectSeq           uint64
 	commandsLoadSeq           uint64
+	skillsLoadSeq             uint64
 	pendingInitCmds           []tea.Cmd
 	mainBufferTailCache       *component.TranscriptRenderCache
 	outputBoxDirty            bool
@@ -125,6 +127,12 @@ type agentCommandsLoadedMsg struct {
 	sessionID string
 	seq       uint64
 	commands  []agent.CommandInfo
+}
+
+type inputSkillsLoadedMsg struct {
+	sessionID string
+	seq       uint64
+	skills    []agent.SkillInspectionEntry
 }
 
 type hubBackgroundOpResultMsg struct {
@@ -946,17 +954,28 @@ func (m BasicStateModel) Init() tea.Cmd {
 }
 
 func (m BasicStateModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var initCommandsCmd tea.Cmd
+	var initCmds []tea.Cmd
 	if !m.CommandsLoaded && !m.awaitingInitialSession() && !m.SessionLoadingVisible {
 		m.CommandsLoaded = true
-		initCommandsCmd = m.syncAgentCommandsCmd()
+		if c := m.syncAgentCommandsCmd(); c != nil {
+			initCmds = append(initCmds, c)
+		}
+	}
+	if !m.SkillsLoaded && !m.awaitingInitialSession() && !m.SessionLoadingVisible {
+		m.SkillsLoaded = true
+		if c := m.syncSessionSkillsCmd(); c != nil {
+			initCmds = append(initCmds, c)
+		}
 	}
 	updated, cmd := m.update(msg)
-	if initCommandsCmd != nil {
-		if cmd == nil {
-			return updated, initCommandsCmd
+	if len(initCmds) > 0 {
+		if cmd != nil {
+			initCmds = append(initCmds, cmd)
 		}
-		return updated, tea.Batch(initCommandsCmd, cmd)
+		if len(initCmds) == 1 {
+			return updated, initCmds[0]
+		}
+		return updated, tea.Batch(initCmds...)
 	}
 	return updated, cmd
 }
@@ -1127,6 +1146,15 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.applyAgentCommands(msg.commands)
+		return m, nil
+	case inputSkillsLoadedMsg:
+		if msg.seq != m.skillsLoadSeq {
+			return m, nil
+		}
+		if msg.sessionID != "" && msg.sessionID != m.currentSessionID() {
+			return m, nil
+		}
+		m.InputBox.SetSkills(msg.skills)
 		return m, nil
 	case hubBackgroundOpResultMsg:
 		if !msg.handled && m.CycleTab(-1) {
@@ -1660,6 +1688,7 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.OutputBox.AppendError(msg.err)
 			return m, nil
 		}
+		m.InputBox.SetSkills(msg.snapshot.Skills)
 		return m.showInspectPanel(component.NewSkillsPanelModel(msg.snapshot))
 	case sessionToolsLoadedMsg:
 		if msg.err != nil {
@@ -1872,7 +1901,7 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateTurnStatus(now)
 			return m, nil
 		}
-		if msg.String() == "tab" && m.Focus == FocusInputBox {
+		if msg.String() == "tab" && m.Focus == FocusInputBox && !m.InputBox.SkillPaletteOpen() {
 			return m, nil
 		}
 		if m.Focus == FocusInputBox && (msg.Type == tea.KeyPgUp || msg.Type == tea.KeyPgDown) {
@@ -2756,6 +2785,42 @@ func (m *BasicStateModel) syncAgentCommandsCmd() tea.Cmd {
 
 func (m *BasicStateModel) syncAgentCommands() {
 	_ = m.syncAgentCommandsCmd()
+}
+
+func (m *BasicStateModel) syncSessionSkillsCmd() tea.Cmd {
+	client, hasClient := m.Agent.(sessionSkillsClient)
+	if _, isHub := m.hubClient(); isHub {
+		m.InputBox.SetSkills(nil)
+		if !hasClient || client == nil {
+			return nil
+		}
+		m.skillsLoadSeq++
+		seq := m.skillsLoadSeq
+		sessionID := m.currentSessionID()
+		return func() tea.Msg {
+			snapshot, err := client.SessionSkills(context.Background())
+			if err != nil {
+				return inputSkillsLoadedMsg{sessionID: sessionID, seq: seq}
+			}
+			return inputSkillsLoadedMsg{
+				sessionID: sessionID,
+				seq:       seq,
+				skills:    snapshot.Skills,
+			}
+		}
+	}
+	if hasClient && client != nil {
+		if snapshot, err := client.SessionSkills(context.Background()); err == nil {
+			m.InputBox.SetSkills(snapshot.Skills)
+		}
+		return nil
+	}
+	if direct, ok := m.Agent.(interface {
+		LoadedSkills(string) agent.SkillsSnapshot
+	}); ok && direct != nil {
+		m.InputBox.SetSkills(direct.LoadedSkills(m.SessionDirectory).Skills)
+	}
+	return nil
 }
 
 func (m *BasicStateModel) requestSessionPause(pause bool) (BasicStateModel, tea.Cmd) {

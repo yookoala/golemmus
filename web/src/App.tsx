@@ -21,6 +21,7 @@ import type {
   SessionRuntimeInfo,
   SessionsAttachResult,
   SessionsExportParams,
+  SkillInspectionEntry,
   SubagentSummary,
   TranscriptItem,
 } from "./wire/types";
@@ -134,6 +135,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
   const [queuePaused, setQueuePaused] = useState(true);
   const [queueItems, setQueueItems] = useState<QueueItemView[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [sessionSkills, setSessionSkills] = useState<SkillInspectionEntry[]>([]);
   const [participants, setParticipants] = useState<SessionParticipant[]>([]);
 
   const [sessionIOOpen, setSessionIOOpen] = useState(false);
@@ -271,6 +273,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
       setQueueItems([]);
       setQueuePaused(true);
       setQueueOpen(false);
+      setSessionSkills([]);
 
       if (res.attach_id) {
         const initialItems = res.window?.items || [];
@@ -294,6 +297,12 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         setQueueItems(update.items || []);
       } catch {
         // Non-fatal: notifications keep the strip live.
+      }
+      try {
+        const skillsRes = await client.sessionSkills(res.session_id);
+        setSessionSkills(skillsRes.snapshot?.skills || []);
+      } catch {
+        setSessionSkills([]);
       }
     },
     [loadTranscriptTail, refreshSessions]
@@ -485,6 +494,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
             setQueueItems([]);
             setQueuePaused(true);
             setQueueOpen(false);
+            setSessionSkills([]);
             return;
           }
           const savedPayload = lastConnectPayloadRef.current;
@@ -498,6 +508,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           setQueueItems([]);
           setQueuePaused(true);
           setQueueOpen(false);
+          setSessionSkills([]);
           if (reason && reason !== "client close") {
             setAuthError((prev) => prev || `Disconnected: ${reason}`);
           }
@@ -862,6 +873,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
     setQueuePaused(true);
     setQueueItems([]);
     setQueueOpen(false);
+    setSessionSkills([]);
   };
 
   const handleSelectSession = (s: SessionRuntimeInfo) => {
@@ -909,6 +921,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
         setQueuePaused(true);
         setQueueItems([]);
         setQueueOpen(false);
+        setSessionSkills([]);
       }
       await refreshSessions(client);
     } catch (err) {
@@ -1462,6 +1475,7 @@ export function App({ connectTransport = defaultConnectTransport }: AppProps) {
           onOpenContext={handleOpenContext}
           hasActiveSession={Boolean(activeSessionId)}
           onOpenQueue={() => setQueueOpen(true)}
+          skills={sessionSkills}
         />
       </main>
 

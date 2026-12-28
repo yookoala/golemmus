@@ -415,6 +415,24 @@ export interface CommandInfo {
   Description: string;
 }
 
+export interface SkillInspectionEntry {
+  name: string;
+  description?: string;
+  path?: string;
+  scope?: string;
+}
+
+export interface SkillsSnapshot {
+  directory?: string;
+  home?: string;
+  searched_dirs?: string[];
+  skills: SkillInspectionEntry[];
+}
+
+export interface SessionSkillsResult {
+  snapshot: SkillsSnapshot;
+}
+
 export interface ContextUsageSnapshot {
   provider_name?: string;
   model_id?: string;

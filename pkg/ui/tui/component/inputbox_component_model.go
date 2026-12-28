@@ -34,6 +34,7 @@ type InputBoxCompModel struct {
 	Model        string
 	Provider     string
 	Commands     []agent.CommandInfo
+	Skills       []agent.SkillInspectionEntry
 
 	paletteIndex       int
 	paletteDismissedAt string
@@ -103,24 +104,34 @@ func (m InputBoxCompModel) Update(msg tea.Msg) (InputBoxCompModel, tea.Cmd) {
 			return m, nil
 		}
 
-		matches := m.paletteMatches()
-		if m.paletteOpen() {
+		mode, entries := m.activePalette()
+		if mode != paletteModeNone {
 			switch keyMsg.String() {
 			case "up":
-				index := m.paletteHighlight(matches)
-				m.paletteIndex = (index + len(matches) - 1) % len(matches)
+				index := m.paletteHighlightCount(len(entries))
+				m.paletteIndex = (index + len(entries) - 1) % len(entries)
 				return m, nil
 			case "down":
-				index := m.paletteHighlight(matches)
-				m.paletteIndex = (index + 1) % len(matches)
+				index := m.paletteHighlightCount(len(entries))
+				m.paletteIndex = (index + 1) % len(entries)
 				return m, nil
 			case "esc":
 				m.paletteDismissedAt = m.Value()
 				return m, nil
 			}
-			if shouldSubmit(keyMsg, m.EnterKeyMode) {
-				command := "/" + string(matches[m.paletteHighlight(matches)].Name)
-				return m, func() tea.Msg { return InputSubmitMsg{Value: command} }
+			if mode == paletteModeCommand {
+				if shouldSubmit(keyMsg, m.EnterKeyMode) {
+					command := entries[m.paletteHighlightCount(len(entries))].Label
+					return m, func() tea.Msg { return InputSubmitMsg{Value: command} }
+				}
+			} else if mode == paletteModeSkill {
+				if keyMsg.String() == "tab" || keyMsg.String() == "enter" {
+					m.acceptSkillCompletion(entries[m.paletteHighlightCount(len(entries))].Value)
+					return m, nil
+				}
+				if shouldSubmit(keyMsg, m.EnterKeyMode) {
+					return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
+				}
 			}
 		} else if shouldSubmit(keyMsg, m.EnterKeyMode) {
 			return m, func() tea.Msg { return InputSubmitMsg{Value: m.Value()} }
@@ -384,6 +395,24 @@ func (m *InputBoxCompModel) SetCommands(commands []agent.CommandInfo) {
 	m.Commands = append([]agent.CommandInfo(nil), commands...)
 }
 
+func (m *InputBoxCompModel) SetSkills(skills []agent.SkillInspectionEntry) {
+	m.Skills = append([]agent.SkillInspectionEntry(nil), skills...)
+}
+
+type paletteMode int
+
+const (
+	paletteModeNone paletteMode = iota
+	paletteModeCommand
+	paletteModeSkill
+)
+
+type paletteEntry struct {
+	Label       string
+	Value       string
+	Description string
+}
+
 func (m InputBoxCompModel) paletteFilter() string {
 	draft := m.Value()
 	if !strings.HasPrefix(draft, "/") {
@@ -407,15 +436,147 @@ func (m InputBoxCompModel) paletteMatches() []agent.CommandInfo {
 	return matches
 }
 
+func isSkillMentionRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '.' || r == '_' || r == '-'
+}
+
+func isSkillMentionBoundaryRune(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	switch r {
+	case '(', '[', '{', '"', '\'':
+		return true
+	default:
+		return false
+	}
+}
+
+func (m InputBoxCompModel) activeSkillMention() (lineIdx, atCol, cursorCol int, query string, ok bool) {
+	if len(m.Skills) == 0 {
+		return 0, 0, 0, "", false
+	}
+	line, col := m.CursorPos()
+	lines := strings.Split(m.Value(), "\n")
+	if line < 0 || line >= len(lines) {
+		return 0, 0, 0, "", false
+	}
+	runes := []rune(lines[line])
+	if col > len(runes) {
+		col = len(runes)
+	}
+	if col <= 0 {
+		return 0, 0, 0, "", false
+	}
+	i := col - 1
+	for i >= 0 && isSkillMentionRune(runes[i]) {
+		i--
+	}
+	if i < 0 || runes[i] != '@' {
+		return 0, 0, 0, "", false
+	}
+	if i > 0 && !isSkillMentionBoundaryRune(runes[i-1]) {
+		return 0, 0, 0, "", false
+	}
+	return line, i, col, string(runes[i+1 : col]), true
+}
+
+func (m InputBoxCompModel) skillPaletteMatches(query string) []agent.SkillInspectionEntry {
+	q := strings.ToLower(query)
+	var prefixMatches []agent.SkillInspectionEntry
+	var subMatches []agent.SkillInspectionEntry
+	for _, skill := range m.Skills {
+		lower := strings.ToLower(skill.Name)
+		if q == "" || strings.HasPrefix(lower, q) {
+			prefixMatches = append(prefixMatches, skill)
+		} else if strings.Contains(lower, q) {
+			subMatches = append(subMatches, skill)
+		}
+	}
+	return append(prefixMatches, subMatches...)
+}
+
+func (m InputBoxCompModel) activePalette() (paletteMode, []paletteEntry) {
+	if m.paletteDismissedAt == m.Value() {
+		return paletteModeNone, nil
+	}
+	if cmdMatches := m.paletteMatches(); len(cmdMatches) > 0 {
+		entries := make([]paletteEntry, len(cmdMatches))
+		for i, cmd := range cmdMatches {
+			entries[i] = paletteEntry{
+				Label:       "/" + string(cmd.Name),
+				Value:       string(cmd.Name),
+				Description: cmd.Description,
+			}
+		}
+		return paletteModeCommand, entries
+	}
+	if _, _, _, query, ok := m.activeSkillMention(); ok {
+		skillMatches := m.skillPaletteMatches(query)
+		if len(skillMatches) > 0 {
+			entries := make([]paletteEntry, len(skillMatches))
+			for i, skill := range skillMatches {
+				desc := strings.TrimSpace(skill.Description)
+				if skill.Scope != "" {
+					if desc != "" {
+						desc = "[" + skill.Scope + "] " + desc
+					} else {
+						desc = "[" + skill.Scope + "]"
+					}
+				}
+				entries[i] = paletteEntry{
+					Label:       "@" + skill.Name,
+					Value:       skill.Name,
+					Description: desc,
+				}
+			}
+			return paletteModeSkill, entries
+		}
+	}
+	return paletteModeNone, nil
+}
+
+func (m *InputBoxCompModel) acceptSkillCompletion(skillName string) {
+	lineIdx, atCol, cursorCol, _, ok := m.activeSkillMention()
+	if !ok {
+		return
+	}
+	lines := strings.Split(m.Value(), "\n")
+	if lineIdx < 0 || lineIdx >= len(lines) {
+		return
+	}
+	runes := []rune(lines[lineIdx])
+	if cursorCol > len(runes) {
+		cursorCol = len(runes)
+	}
+	m.PushUndoSnapshot()
+	inserted := "@" + skillName + " "
+	lines[lineIdx] = string(runes[:atCol]) + inserted + string(runes[cursorCol:])
+	newText := strings.Join(lines, "\n")
+	newCol := atCol + len([]rune(inserted))
+	m.TextArea.SetValue(newText)
+	m.SetCursorPos(lineIdx, newCol)
+	m.paletteIndex = 0
+	m.paletteDismissedAt = ""
+}
+
 func (m InputBoxCompModel) paletteOpen() bool {
-	return m.paletteDismissedAt != m.Value() && len(m.paletteMatches()) > 0
+	mode, _ := m.activePalette()
+	return mode != paletteModeNone
+}
+
+// SkillPaletteOpen reports whether the inline @ skill autocomplete palette is open.
+func (m InputBoxCompModel) SkillPaletteOpen() bool {
+	mode, _ := m.activePalette()
+	return mode == paletteModeSkill
 }
 
 func (m InputBoxCompModel) PaletteMatchCount() int {
-	if !m.paletteOpen() {
-		return 0
-	}
-	return len(m.paletteMatches())
+	_, entries := m.activePalette()
+	return len(entries)
 }
 
 func (m *InputBoxCompModel) SetPaletteRows(rows int) {
@@ -423,14 +584,18 @@ func (m *InputBoxCompModel) SetPaletteRows(rows int) {
 }
 
 func (m InputBoxCompModel) PaletteRows() int {
-	if !m.paletteOpen() {
+	_, entries := m.activePalette()
+	if len(entries) == 0 {
 		return 0
 	}
-	return min(m.paletteRows, len(m.paletteMatches()))
+	return min(m.paletteRows, len(entries))
 }
 
-func (m InputBoxCompModel) paletteHighlight(matches []agent.CommandInfo) int {
-	return min(m.paletteIndex, len(matches)-1)
+func (m InputBoxCompModel) paletteHighlightCount(count int) int {
+	if count <= 0 {
+		return 0
+	}
+	return min(m.paletteIndex, count-1)
 }
 
 func (m *InputBoxCompModel) Focus() tea.Cmd {
@@ -614,18 +779,19 @@ func (m InputBoxCompModel) View() string {
 		rows = append(rows, inputHalfRow(width, accentWidth, accentColor))
 	}
 	if visible > 0 {
-		matches := m.paletteMatches()
+		_, matches := m.activePalette()
+		highlight := m.paletteHighlightCount(len(matches))
 		// Palette rows are a selection list directly below the input box, so they carry no focus accent edge.
-		start := min(max(0, m.paletteHighlight(matches)-(visible-1)), len(matches)-visible)
+		start := min(max(0, highlight-(visible-1)), len(matches)-visible)
 		maxNameWidth := 0
 		for _, match := range matches {
-			maxNameWidth = max(maxNameWidth, ansi.StringWidth(string(match.Name)))
+			maxNameWidth = max(maxNameWidth, ansi.StringWidth(match.Label))
 		}
-		nameColumnWidth := min(maxNameWidth+3, 24)
+		nameColumnWidth := min(maxNameWidth+2, 24)
 		for row := 0; row < visible; row++ {
 			match := matches[start+row]
-			highlighted := start+row == m.paletteHighlight(matches)
-			name := "/" + string(match.Name)
+			highlighted := start+row == highlight
+			name := match.Label
 			gap := strings.Repeat(" ", max(1, nameColumnWidth-ansi.StringWidth(name)))
 			if highlighted {
 				blockStyle := lipgloss.NewStyle().Background(lipgloss.Color(inputForeground))

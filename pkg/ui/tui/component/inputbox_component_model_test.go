@@ -1124,3 +1124,116 @@ func TestInputBoxUndoRedoTypingKillsClearAndReplace(t *testing.T) {
 		t.Fatalf("expected Undo/Redo to return false after ResetUndoHistory")
 	}
 }
+
+func testPaletteSkills() []agent.SkillInspectionEntry {
+	return []agent.SkillInspectionEntry{
+		{Name: "code-review", Description: "Review pull requests", Scope: "project"},
+		{Name: "deploy", Description: "Deploy service", Scope: "global"},
+		{Name: "go-review", Description: "Go style review", Scope: "project"},
+	}
+}
+
+func TestInputBoxSkillAutocomplete_MidSentenceMultilineAndUndo(t *testing.T) {
+	model := NewInputBoxModel("")
+	model.SetCommands(testPaletteCommands())
+	model.SetSkills(testPaletteSkills())
+	model.SetPaletteRows(5)
+	model.SetSize(60, 10)
+
+	// 1. Mid-sentence @ trigger with substring ranking: "rev" matches "code-review" and "go-review",
+	// while "go" matches "go-review" first.
+	model.SetValue("Please run @rev")
+	if model.PaletteMatchCount() != 2 {
+		t.Fatalf("PaletteMatchCount for '@rev' = %d, want 2", model.PaletteMatchCount())
+	}
+	view := ansi.Strip(model.View())
+	if !strings.Contains(view, "@code-review") || !strings.Contains(view, "[project] Review pull requests") {
+		t.Fatalf("skill palette view missing expected row:\n%s", view)
+	}
+
+	// Down moves to second match (@go-review), Enter inserts "@go-review " without submitting.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyDown})
+	var cmd tea.Cmd
+	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		t.Fatalf("Enter on @ skill palette should not submit, got cmd=%v", cmd)
+	}
+	if model.Value() != "Please run @go-review " {
+		t.Fatalf("Value after completion = %q, want %q", model.Value(), "Please run @go-review ")
+	}
+	if model.PaletteMatchCount() != 0 {
+		t.Fatalf("palette should close after completion, got %d", model.PaletteMatchCount())
+	}
+
+	// Undo restores pre-completion text.
+	if !model.Undo() {
+		t.Fatal("Undo() returned false after skill completion")
+	}
+	if model.Value() != "Please run @rev" {
+		t.Fatalf("Value after Undo = %q, want %q", model.Value(), "Please run @rev")
+	}
+
+	// 2. Esc dismisses palette at current draft; typing another char reopens it.
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.PaletteMatchCount() != 0 {
+		t.Fatalf("PaletteMatchCount after Esc = %d, want 0", model.PaletteMatchCount())
+	}
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if model.PaletteMatchCount() != 2 {
+		t.Fatalf("PaletteMatchCount after typing 'i' = %d, want 2", model.PaletteMatchCount())
+	}
+
+	// 3. Multiline mid-line insertion preserves trailing text and places cursor right after trailing space.
+	model.SetValue("line one\ncheck @dep now\nline three")
+	model.SetCursorPos(1, len("check @dep"))
+	if model.PaletteMatchCount() != 1 {
+		t.Fatalf("PaletteMatchCount for multiline '@dep' = %d, want 1", model.PaletteMatchCount())
+	}
+	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if cmd != nil {
+		t.Fatalf("Tab on @ skill palette should not submit")
+	}
+	if model.Value() != "line one\ncheck @deploy  now\nline three" {
+		t.Fatalf("multiline Value after Tab = %q", model.Value())
+	}
+	line, col := model.CursorPos()
+	if line != 1 || col != len("check @deploy ") {
+		t.Fatalf("cursor after multiline completion = (%d,%d), want (1,%d)", line, col, len("check @deploy "))
+	}
+
+	// 4. Email address does NOT trigger @ palette.
+	model.SetValue("email user@dep")
+	if model.PaletteMatchCount() != 0 {
+		t.Fatalf("email should not open @ palette, got %d", model.PaletteMatchCount())
+	}
+
+	// 5. EnterKeyModeNewline: Enter accepts completion instead of inserting newline.
+	model.SetEnterKeyMode(EnterKeyModeNewline)
+	model.SetValue("use @dep")
+	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil {
+		t.Fatalf("Enter in newline mode with @ palette open should not submit")
+	}
+	if model.Value() != "use @deploy " {
+		t.Fatalf("Value after Enter in newline mode = %q, want %q", model.Value(), "use @deploy ")
+	}
+
+	// 6. CJK/Unicode prefix before @ preserves rune-indexed cursor replacement.
+	model.SetEnterKeyMode(EnterKeyModeSubmit)
+	model.SetValue("請用 @dep 幫我部署")
+	model.SetCursorPos(0, len([]rune("請用 @dep")))
+	if !model.SkillPaletteOpen() || model.PaletteMatchCount() != 1 {
+		t.Fatalf("expected skill palette open for CJK prefix, open=%v count=%d", model.SkillPaletteOpen(), model.PaletteMatchCount())
+	}
+	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if cmd != nil {
+		t.Fatalf("Tab on CJK @ skill palette should not submit")
+	}
+	if model.Value() != "請用 @deploy  幫我部署" {
+		t.Fatalf("CJK Value after Tab = %q, want %q", model.Value(), "請用 @deploy  幫我部署")
+	}
+	cjkLine, cjkCol := model.CursorPos()
+	if cjkLine != 0 || cjkCol != len([]rune("請用 @deploy ")) {
+		t.Fatalf("CJK cursor after Tab = (%d,%d), want (0,%d)", cjkLine, cjkCol, len([]rune("請用 @deploy ")))
+	}
+}

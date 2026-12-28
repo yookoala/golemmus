@@ -214,3 +214,95 @@ func TestSkillsInspectFlow_EmptyState(t *testing.T) {
 		t.Fatalf("empty /skills view missing expected text:\n%s", view)
 	}
 }
+
+func TestBasicStateModel_SyncSessionSkillsPopulatesInputBoxAndIgnoresStale(t *testing.T) {
+	stub := &stubInspectClient{
+		skills: agent.SkillsSnapshot{
+			Skills: []agent.SkillInspectionEntry{
+				{Name: "alpha", Description: "Alpha skill", Scope: "project"},
+				{Name: "beta", Description: "Beta skill", Scope: "global"},
+			},
+		},
+	}
+
+	model := NewBasicStateModel()
+	model.Agent = stub
+	model.SessionID = "sess-1"
+
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 90, Height: 24})
+	model = updated.(BasicStateModel)
+
+	if !model.SkillsLoaded {
+		t.Fatal("expected SkillsLoaded = true after first Update")
+	}
+	if len(model.InputBox.Skills) != 2 || model.InputBox.Skills[0].Name != "alpha" {
+		t.Fatalf("InputBox.Skills = %+v, want [alpha beta]", model.InputBox.Skills)
+	}
+
+	// Stale sequence number or mismatched session ID must be ignored.
+	model.skillsLoadSeq = 5
+	updated, _ = model.Update(inputSkillsLoadedMsg{
+		sessionID: "sess-1",
+		seq:       4,
+		skills:    []agent.SkillInspectionEntry{{Name: "stale"}},
+	})
+	model = updated.(BasicStateModel)
+	if len(model.InputBox.Skills) != 2 || model.InputBox.Skills[0].Name != "alpha" {
+		t.Fatalf("stale seq overwrote InputBox.Skills: %+v", model.InputBox.Skills)
+	}
+
+	updated, _ = model.Update(inputSkillsLoadedMsg{
+		sessionID: "other-session",
+		seq:       5,
+		skills:    []agent.SkillInspectionEntry{{Name: "wrong-session"}},
+	})
+	model = updated.(BasicStateModel)
+	if len(model.InputBox.Skills) != 2 || model.InputBox.Skills[0].Name != "alpha" {
+		t.Fatalf("mismatched sessionID overwrote InputBox.Skills: %+v", model.InputBox.Skills)
+	}
+}
+
+func TestBasicStateModel_TabAcceptsSkillCompletionAndUpdatesPromptDraft(t *testing.T) {
+	stub := &stubInspectClient{
+		skills: agent.SkillsSnapshot{
+			Skills: []agent.SkillInspectionEntry{
+				{Name: "alpha", Description: "Alpha skill", Scope: "project"},
+				{Name: "beta", Description: "Beta skill", Scope: "global"},
+			},
+		},
+	}
+
+	model := NewBasicStateModel()
+	model.Agent = stub
+	model.SessionID = "sess-1"
+
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 90, Height: 24})
+	model = updated.(BasicStateModel)
+
+	model.SetInput("Run @al")
+	if !model.InputBox.SkillPaletteOpen() {
+		t.Fatal("expected SkillPaletteOpen() = true for 'Run @al'")
+	}
+
+	updated, cmd := model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = updated.(BasicStateModel)
+	if cmd != nil {
+		t.Fatalf("Tab accepting @ skill should not submit, got cmd=%v", cmd)
+	}
+	if model.InputBox.Value() != "Run @alpha " {
+		t.Fatalf("InputBox.Value() = %q, want %q", model.InputBox.Value(), "Run @alpha ")
+	}
+	if model.PromptDraft != "Run @alpha " {
+		t.Fatalf("PromptDraft = %q, want %q", model.PromptDraft, "Run @alpha ")
+	}
+	if model.InputBox.SkillPaletteOpen() {
+		t.Fatal("expected SkillPaletteOpen() = false after Tab completion")
+	}
+
+	// Tab when skill palette is closed remains swallowed (does not insert tab char).
+	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = updated.(BasicStateModel)
+	if model.InputBox.Value() != "Run @alpha " {
+		t.Fatalf("Tab with closed palette mutated input: %q", model.InputBox.Value())
+	}
+}

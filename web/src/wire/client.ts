@@ -36,6 +36,7 @@ import {
   type SendResult,
   type SessionPresenceParams,
   type SessionRuntimeInfo,
+  type SessionSkillsResult,
   type SessionsExportParams,
   type SessionsExportResult,
   type SessionsImportParams,
@@ -381,6 +382,13 @@ export class WireClient {
 
   commandsList(): Promise<CommandInfo[]> {
     return this.call<CommandInfo[]>("commands_list");
+  }
+
+  sessionSkills(sessionId?: string): Promise<SessionSkillsResult> {
+    return this.call<SessionSkillsResult>(
+      "session_skills",
+      sessionId ? { session_id: sessionId } : {}
+    );
   }
 
   async measurePingRTT(timeoutMs?: number): Promise<number> {

@@ -252,6 +252,11 @@ func driveExecutorFlow(t *testing.T, m BasicStateModel, msg tea.Msg) (BasicState
 				m = updated.(BasicStateModel)
 				continue
 			}
+			if _, isSkills := result.(inputSkillsLoadedMsg); isSkills {
+				updated, _ = m.Update(result)
+				m = updated.(BasicStateModel)
+				continue
+			}
 			if !isExecutorFlowMessage(result) {
 				continue
 			}
@@ -434,11 +439,13 @@ func TestExecutorsPopupOverRPCParity(t *testing.T) {
 	}
 
 	// The hub path issued only executor RPCs (plus the one-time command
-	// palette sync) — one ExecutorsList per open (consuming list.Hints with no
-	// redundant ExecutorsHints RPC), no local connector, no local database.
+	// palette and skills sync) — one ExecutorsList per open (consuming
+	// list.Hints with no redundant ExecutorsHints RPC), no local connector,
+	// no local database.
 	want := []string{
 		wire.MethodExecutorsList,
 		wire.MethodCommandsList,
+		wire.MethodSessionSkills,
 		wire.MethodExecutorsDirs,
 		wire.MethodExecutorsCreate,
 		wire.MethodExecutorSwitch,

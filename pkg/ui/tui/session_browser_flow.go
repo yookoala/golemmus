@@ -725,6 +725,10 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 			cmds = append(cmds, syncCmd)
 		}
 	}
+	m.SkillsLoaded = true
+	if syncSkillsCmd := m.syncSessionSkillsCmd(); syncSkillsCmd != nil {
+		cmds = append(cmds, syncSkillsCmd)
+	}
 	if watchCmd := m.watchSessionCmd(msg.Attach); watchCmd != nil {
 		cmds = append(cmds, watchCmd)
 	}
@@ -910,6 +914,10 @@ func (m *BasicStateModel) handleHubReattachResult(msg hubReattachResultMsg) (Bas
 	}
 	if syncCmd := m.syncAgentCommandsCmd(); syncCmd != nil {
 		cmds = append(cmds, syncCmd)
+	}
+	m.SkillsLoaded = true
+	if syncSkillsCmd := m.syncSessionSkillsCmd(); syncSkillsCmd != nil {
+		cmds = append(cmds, syncSkillsCmd)
 	}
 	return *m, tea.Batch(cmds...)
 }
