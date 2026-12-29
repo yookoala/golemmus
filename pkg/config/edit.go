@@ -46,6 +46,9 @@ func ParseBytes(data []byte) (*Config, error) {
 	if _, err := cfg.CatalogPolicy(); err != nil {
 		return nil, err
 	}
+	if _, err := cfg.LazyLoadPolicy(); err != nil {
+		return nil, err
+	}
 	for name := range cfg.Hub.Remotes {
 		if err := ValidateRemotePresetName(name); err != nil {
 			return nil, fmt.Errorf("hub.remotes: %w", err)

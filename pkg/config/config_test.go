@@ -1197,3 +1197,134 @@ catalog:
 		t.Fatalf("Tags = %#v", policy.Matches[0].Tags)
 	}
 }
+
+func TestLazyLoadPolicyDefaultsAndYAML(t *testing.T) {
+	cfg, err := LoadBytes([]byte("providers: {}\n"))
+	if err != nil {
+		t.Fatalf("LoadBytes defaults: %v", err)
+	}
+	policy, err := cfg.LazyLoadPolicy()
+	if err != nil {
+		t.Fatalf("LazyLoadPolicy defaults: %v", err)
+	}
+	want := DefaultLazyLoadPolicy()
+	if policy.Mode != want.Mode ||
+		policy.AutoThresholdPercent != want.AutoThresholdPercent ||
+		policy.AutoMinTools != want.AutoMinTools ||
+		policy.SearchMode != want.SearchMode ||
+		policy.DefaultAlgorithm != want.DefaultAlgorithm ||
+		policy.MaxResults != want.MaxResults {
+		t.Fatalf("default policy = %+v, want %+v", policy, want)
+	}
+
+	raw := []byte(`providers: {}
+tools:
+  lazy_load:
+    mode: always
+    auto_threshold_percent: 25
+    auto_min_tools: 8
+    search_mode: regex
+    max_results: 12
+    always_load:
+      - "git"
+      - "mcp__github__*"
+    defer:
+      - "bash"
+`)
+	cfg, err = LoadBytes(raw)
+	if err != nil {
+		t.Fatalf("LoadBytes custom: %v", err)
+	}
+	policy, err = cfg.LazyLoadPolicy()
+	if err != nil {
+		t.Fatalf("LazyLoadPolicy custom: %v", err)
+	}
+	if policy.Mode != LazyLoadModeAlways ||
+		policy.AutoThresholdPercent != 25 ||
+		policy.AutoMinTools != 8 ||
+		policy.SearchMode != ToolSearchModeRegex ||
+		policy.DefaultAlgorithm != ToolSearchModeRegex ||
+		policy.MaxResults != 12 {
+		t.Fatalf("custom policy = %+v", policy)
+	}
+	if len(policy.AlwaysLoad) != 2 || policy.AlwaysLoad[0] != "git" || policy.AlwaysLoad[1] != "mcp__github__*" {
+		t.Fatalf("AlwaysLoad = %v", policy.AlwaysLoad)
+	}
+	if len(policy.Defer) != 1 || policy.Defer[0] != "bash" {
+		t.Fatalf("Defer = %v", policy.Defer)
+	}
+}
+
+func TestLazyLoadPolicyValidationErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "invalid mode",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    mode: sometimes\n",
+			want: "tools.lazy_load.mode",
+		},
+		{
+			name: "threshold too low",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    auto_threshold_percent: 0\n",
+			want: "auto_threshold_percent",
+		},
+		{
+			name: "threshold too high",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    auto_threshold_percent: 101\n",
+			want: "auto_threshold_percent",
+		},
+		{
+			name: "min tools zero",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    auto_min_tools: 0\n",
+			want: "auto_min_tools",
+		},
+		{
+			name: "invalid search mode",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    search_mode: fuzzy\n",
+			want: "search_mode",
+		},
+		{
+			name: "invalid default algorithm",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    default_algorithm: tfidf\n",
+			want: "default_algorithm",
+		},
+		{
+			name: "default algorithm conflicts with search mode",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    search_mode: bm25\n    default_algorithm: regex\n",
+			want: "conflicts with search_mode",
+		},
+		{
+			name: "max results too low",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    max_results: 0\n",
+			want: "max_results",
+		},
+		{
+			name: "max results too high",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    max_results: 21\n",
+			want: "max_results",
+		},
+		{
+			name: "empty always_load pattern",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    always_load:\n      - \"  \"\n",
+			want: "always_load[0]",
+		},
+		{
+			name: "empty defer pattern",
+			raw:  "providers: {}\ntools:\n  lazy_load:\n    defer:\n      - \"\"\n",
+			want: "defer[0]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadBytes([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadBytes error = %v, want substring %q", err, tc.want)
+			}
+			if _, err := ParseBytes([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParseBytes error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

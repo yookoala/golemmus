@@ -24,6 +24,7 @@ type Config struct {
 	TUI             TUIConfig                          `yaml:"tui,omitempty"`
 	Hub             HubConfig                          `yaml:"hub,omitempty"`
 	Catalog         CatalogConfig                      `yaml:"catalog,omitempty"`
+	Tools           ToolsConfig                        `yaml:"tools,omitempty"`
 }
 
 // HubConfig carries the hub daemon's persistent settings. Token overrides the
@@ -310,6 +311,153 @@ func (cfg Config) CatalogPolicy() (CatalogPolicy, error) {
 		}
 		policy.Matches = matches
 	}
+	return policy, nil
+}
+
+const (
+	LazyLoadModeOff    = "off"
+	LazyLoadModeAuto   = "auto"
+	LazyLoadModeAlways = "always"
+
+	ToolSearchModeBoth  = "both"
+	ToolSearchModeBM25  = "bm25"
+	ToolSearchModeRegex = "regex"
+
+	DefaultLazyLoadAutoThresholdPercent = 10
+	DefaultLazyLoadAutoMinTools         = 15
+	DefaultLazyLoadMaxResults           = 5
+	MaxLazyLoadMaxResults               = 20
+)
+
+// ToolsConfig configures tool loading and discovery behavior.
+type ToolsConfig struct {
+	LazyLoad LazyLoadConfig `yaml:"lazy_load,omitempty"`
+}
+
+// LazyLoadConfig configures on-demand deferred tool loading and tool_search.
+type LazyLoadConfig struct {
+	Mode                 string   `yaml:"mode,omitempty"`
+	AutoThresholdPercent *int     `yaml:"auto_threshold_percent,omitempty"`
+	AutoMinTools         *int     `yaml:"auto_min_tools,omitempty"`
+	SearchMode           string   `yaml:"search_mode,omitempty"`
+	DefaultAlgorithm     string   `yaml:"default_algorithm,omitempty"`
+	MaxResults           *int     `yaml:"max_results,omitempty"`
+	AlwaysLoad           []string `yaml:"always_load,omitempty"`
+	Defer                []string `yaml:"defer,omitempty"`
+}
+
+// LazyLoadPolicy is the validated, defaulted lazy tool loading policy.
+type LazyLoadPolicy struct {
+	Mode                 string
+	AutoThresholdPercent int
+	AutoMinTools         int
+	SearchMode           string
+	DefaultAlgorithm     string
+	MaxResults           int
+	AlwaysLoad           []string
+	Defer                []string
+}
+
+// DefaultLazyLoadPolicy returns the default lazy tool loading policy.
+func DefaultLazyLoadPolicy() LazyLoadPolicy {
+	return LazyLoadPolicy{
+		Mode:                 LazyLoadModeAuto,
+		AutoThresholdPercent: DefaultLazyLoadAutoThresholdPercent,
+		AutoMinTools:         DefaultLazyLoadAutoMinTools,
+		SearchMode:           ToolSearchModeBoth,
+		DefaultAlgorithm:     ToolSearchModeBM25,
+		MaxResults:           DefaultLazyLoadMaxResults,
+	}
+}
+
+// LazyLoadPolicy validates and resolves the tools.lazy_load section with defaults.
+func (cfg Config) LazyLoadPolicy() (LazyLoadPolicy, error) {
+	policy := DefaultLazyLoadPolicy()
+	ll := cfg.Tools.LazyLoad
+
+	switch mode := strings.ToLower(strings.TrimSpace(ll.Mode)); mode {
+	case "", LazyLoadModeAuto:
+		policy.Mode = LazyLoadModeAuto
+	case LazyLoadModeOff:
+		policy.Mode = LazyLoadModeOff
+	case LazyLoadModeAlways:
+		policy.Mode = LazyLoadModeAlways
+	default:
+		return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.mode %q must be %q, %q, or %q", ll.Mode, LazyLoadModeOff, LazyLoadModeAuto, LazyLoadModeAlways)
+	}
+
+	if ll.AutoThresholdPercent != nil {
+		if *ll.AutoThresholdPercent < 1 || *ll.AutoThresholdPercent > 100 {
+			return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.auto_threshold_percent must be between 1 and 100")
+		}
+		policy.AutoThresholdPercent = *ll.AutoThresholdPercent
+	}
+
+	if ll.AutoMinTools != nil {
+		if *ll.AutoMinTools < 1 {
+			return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.auto_min_tools must be at least 1")
+		}
+		policy.AutoMinTools = *ll.AutoMinTools
+	}
+
+	switch searchMode := strings.ToLower(strings.TrimSpace(ll.SearchMode)); searchMode {
+	case "", ToolSearchModeBoth:
+		policy.SearchMode = ToolSearchModeBoth
+	case ToolSearchModeBM25:
+		policy.SearchMode = ToolSearchModeBM25
+	case ToolSearchModeRegex:
+		policy.SearchMode = ToolSearchModeRegex
+	default:
+		return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.search_mode %q must be %q, %q, or %q", ll.SearchMode, ToolSearchModeBoth, ToolSearchModeBM25, ToolSearchModeRegex)
+	}
+
+	switch alg := strings.ToLower(strings.TrimSpace(ll.DefaultAlgorithm)); alg {
+	case "":
+		if policy.SearchMode == ToolSearchModeRegex {
+			policy.DefaultAlgorithm = ToolSearchModeRegex
+		} else {
+			policy.DefaultAlgorithm = ToolSearchModeBM25
+		}
+	case ToolSearchModeBM25, ToolSearchModeRegex:
+		if policy.SearchMode != ToolSearchModeBoth && alg != policy.SearchMode {
+			return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.default_algorithm %q conflicts with search_mode %q", ll.DefaultAlgorithm, policy.SearchMode)
+		}
+		policy.DefaultAlgorithm = alg
+	default:
+		return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.default_algorithm %q must be %q or %q", ll.DefaultAlgorithm, ToolSearchModeBM25, ToolSearchModeRegex)
+	}
+
+	if ll.MaxResults != nil {
+		if *ll.MaxResults < 1 || *ll.MaxResults > MaxLazyLoadMaxResults {
+			return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.max_results must be between 1 and %d", MaxLazyLoadMaxResults)
+		}
+		policy.MaxResults = *ll.MaxResults
+	}
+
+	if len(ll.AlwaysLoad) > 0 {
+		patterns := make([]string, 0, len(ll.AlwaysLoad))
+		for i, raw := range ll.AlwaysLoad {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.always_load[%d] must not be empty", i)
+			}
+			patterns = append(patterns, p)
+		}
+		policy.AlwaysLoad = patterns
+	}
+
+	if len(ll.Defer) > 0 {
+		patterns := make([]string, 0, len(ll.Defer))
+		for i, raw := range ll.Defer {
+			p := strings.TrimSpace(raw)
+			if p == "" {
+				return LazyLoadPolicy{}, fmt.Errorf("tools.lazy_load.defer[%d] must not be empty", i)
+			}
+			patterns = append(patterns, p)
+		}
+		policy.Defer = patterns
+	}
+
 	return policy, nil
 }
 
@@ -723,6 +871,9 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, err
 	}
 	if _, err := cfg.CatalogPolicy(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.LazyLoadPolicy(); err != nil {
 		return nil, err
 	}
 	for name := range cfg.Hub.Remotes {
