@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -31,6 +32,11 @@ type turnRunner struct {
 	tokenEstimator     func([]session.Message, []llms.Tool) int
 	maxToolGenerations int
 	stallPolicies      map[StallClass]StallPolicy
+
+	lazyMu            sync.Mutex
+	lazyPolicy        config.LazyLoadPolicy
+	lazyAutoEvaluated bool
+	lazyAutoActive    bool
 
 	noticesMu            sync.Mutex
 	inToolBatch          bool
@@ -55,6 +61,69 @@ func newTurnRunner(spec *agentSpec, sess *session.Session, modelRegistry *modelR
 		monitor:            monitor,
 		tokenEstimator:     EstimateTokens,
 		maxToolGenerations: 0,
+		lazyPolicy:         config.DefaultLazyLoadPolicy(),
+	}
+}
+
+func (r *turnRunner) SetLazyLoadPolicy(policy config.LazyLoadPolicy) {
+	r.lazyMu.Lock()
+	r.lazyPolicy = policy
+	r.lazyAutoEvaluated = false
+	r.lazyAutoActive = false
+	r.lazyMu.Unlock()
+}
+
+func (r *turnRunner) ResetLazyAuto() {
+	r.lazyMu.Lock()
+	r.lazyAutoEvaluated = false
+	r.lazyAutoActive = false
+	r.lazyMu.Unlock()
+}
+
+// resolveLazyMode evaluates and latches lazy tool loading for auto mode using
+// the resolved model context size (falling back to auto_min_tools when context
+// size is unknown).
+func (r *turnRunner) resolveLazyMode(ctx context.Context, contextSize int) {
+	if r.tools == nil {
+		return
+	}
+	r.lazyMu.Lock()
+	policy := r.lazyPolicy
+	evaluated := r.lazyAutoEvaluated
+	latched := r.lazyAutoActive
+	r.lazyMu.Unlock()
+
+	switch policy.Mode {
+	case config.LazyLoadModeOff:
+		r.tools.SetLazyLoading(false)
+		return
+	case config.LazyLoadModeAlways:
+		r.tools.SetLazyLoading(true)
+		return
+	default: // LazyLoadModeAuto
+		if evaluated {
+			r.tools.SetLazyLoading(latched)
+			return
+		}
+		active := false
+		if len(r.tools.DeferredNamesForContext(ctx)) > 0 {
+			allPermitted := r.tools.AllPermittedInfoForContext(ctx)
+			if contextSize > 0 {
+				toolTokens := r.tokenEstimator(nil, allPermitted)
+				active = toolTokens*100 >= contextSize*policy.AutoThresholdPercent
+			} else {
+				active = len(allPermitted) >= policy.AutoMinTools
+			}
+		}
+		wasLazy := r.tools.LazyLoading()
+		r.lazyMu.Lock()
+		r.lazyAutoEvaluated = true
+		r.lazyAutoActive = active
+		r.lazyMu.Unlock()
+		r.tools.SetLazyLoading(active)
+		if active != wasLazy && r.sess != nil {
+			r.sess.SetSystemPrompt(r.spec.ComposedSystemPrompt())
+		}
 	}
 }
 
@@ -204,6 +273,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 	}
 	logger := r.spec.Logger()
 	triggerTokens := r.modelRegistry.ResolveTriggerTokens(logger, refreshTurns)
+	contextSize := r.modelRegistry.KnownContextSize()
 	var lastCompactedVersion uint64
 	recoveryAttempts := 0
 	toolFailureAttempts := 0
@@ -228,6 +298,7 @@ func (r *turnRunner) RunTurnWithOutcome(req *Request) TurnOutcome {
 			}
 		}
 		r.events.SetContext(turnID, "")
+		r.resolveLazyMode(ctx, contextSize)
 		history, lastUserIndex, version := r.sess.Snapshot()
 		toolsForContext := r.tools.InfoForContext(ctx)
 		policyProviderKey, policyModelID, policyRetention := r.modelRegistry.ActiveReasoningRetention()

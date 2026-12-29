@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tmc/langchaingo/llms"
+	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
@@ -400,8 +402,63 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	registerGolemmusTools(a.tools, a)
 	registerSubagentTool(a.tools, a.subagents)
 	registerBashTools(a.tools, a.bashJobs)
+	a.configureLazyLoading()
+	a.spec.SetTools(a.tools)
 	a.runner.SetTools(a.tools)
 	return
+}
+
+var defaultBuiltinDeferredTools = map[string]bool{
+	"read":               false,
+	"write_file":         false,
+	"edit_file":          false,
+	"bash":               false,
+	"grep":               false,
+	"glob_search":        false,
+	"append_file":        true,
+	"delete_file":        true,
+	"find":               true,
+	"git":                true,
+	"bash_inspect":       true,
+	"bash_terminate":     true,
+	"subagent_spawn":     true,
+	"subagent_send":      true,
+	"subagent_inspect":   true,
+	"subagent_terminate": true,
+	"list_skills":        true,
+	"skill":              true,
+	"golemmus_models":    true,
+	"golemmus_agents":    true,
+	"golemmus_agents_md": true,
+	"queue_status":       true,
+}
+
+func (a *Agent) resolveLazyLoadPolicy() config.LazyLoadPolicy {
+	if appConfig := a.modelRegistry.AppConfig(); appConfig != nil {
+		if policy, err := appConfig.LazyLoadPolicy(); err == nil {
+			return policy
+		}
+	}
+	return config.DefaultLazyLoadPolicy()
+}
+
+func (a *Agent) configureLazyLoading() {
+	if a.tools == nil {
+		return
+	}
+	policy := a.resolveLazyLoadPolicy()
+	a.tools.Register(tool.NewToolSearchTool(a.tools, tool.ToolSearchConfig{
+		SearchMode:       policy.SearchMode,
+		DefaultAlgorithm: policy.DefaultAlgorithm,
+		MaxResults:       policy.MaxResults,
+	}))
+	a.tools.ApplyDeferralPolicy(tool.DeferralPolicy{
+		DefaultDeferred: defaultBuiltinDeferredTools,
+		AlwaysLoad:      policy.AlwaysLoad,
+		Defer:           policy.Defer,
+	})
+	a.tools.SetLazyLoading(policy.Mode == config.LazyLoadModeAlways)
+	a.runner.SetLazyLoadPolicy(policy)
 }
 
 // SetSystemPrompt sets the system prompt for the agent, which is used to
@@ -446,6 +503,7 @@ func (a *Agent) ApplyAgentProfile(profile *AgentProfile) error {
 	}
 	a.spec.SetProfilePrompt(prompt)
 	a.spec.SetAgentProfile(name, description, security)
+	a.runner.ResetLazyAuto()
 	a.sess.SetSystemPrompt(a.spec.ComposedSystemPrompt())
 
 	state := a.spec.AgentState()
@@ -612,9 +670,51 @@ func (a *Agent) GetHistory() ([]session.Message, error) {
 	return messages, nil
 }
 
-// RestoreHistory replaces the conversation history from an encoded snapshot.
+// RestoreHistory replaces the conversation history from an encoded snapshot
+// and rehydrates any previously used or discovered deferred tools.
 func (a *Agent) RestoreHistory(data []byte) error {
-	return a.sess.Restore(data)
+	if err := a.sess.Restore(data); err != nil {
+		return err
+	}
+	a.rehydrateLoadedTools()
+	return nil
+}
+
+func (a *Agent) rehydrateLoadedTools() {
+	if a == nil || a.tools == nil || a.sess == nil {
+		return
+	}
+	messages := a.sess.Messages()
+	if len(messages) == 0 {
+		return
+	}
+	var names []string
+	for _, msg := range messages {
+		for _, part := range msg.Parts {
+			switch p := part.(type) {
+			case session.ToolCallPart:
+				if p.Name != "" && p.Name != tool.ToolSearchName {
+					names = append(names, p.Name)
+				}
+			case session.ToolResultPart:
+				if p.Name == tool.ToolSearchName && p.Content != "" {
+					var res tool.ToolSearchResult
+					if err := json.Unmarshal([]byte(p.Content), &res); err == nil {
+						for _, entry := range res.Loaded {
+							if entry.Name != "" {
+								names = append(names, entry.Name)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	ctx := tool.WithSecurityContext(context.Background(), a.spec.SecurityContext())
+	a.tools.Activate(ctx, names...)
 }
 
 // EncodeHistory serializes the current conversation history.

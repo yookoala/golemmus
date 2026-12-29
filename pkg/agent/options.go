@@ -49,6 +49,7 @@ type agentSpec struct {
 	startupDirectory string
 	db               *db.DB
 	baseSysPrompt    string
+	tools            *tool.Registry
 	profile          *agentProfileState
 }
 
@@ -272,6 +273,18 @@ func (s *agentSpec) SetDB(database *db.DB) {
 	s.db = database
 }
 
+func (s *agentSpec) SetTools(tools *tool.Registry) {
+	s.profile.mu.Lock()
+	defer s.profile.mu.Unlock()
+	s.tools = tools
+}
+
+func (s *agentSpec) Tools() *tool.Registry {
+	s.profile.mu.RLock()
+	defer s.profile.mu.RUnlock()
+	return s.tools
+}
+
 func (s *agentSpec) ComposedSystemPrompt() string {
 	prompt := s.sysPrompt
 	if skillsText := s.skills.String(); skillsText != "" {
@@ -279,6 +292,21 @@ func (s *agentSpec) ComposedSystemPrompt() string {
 			prompt = fmt.Sprintf("%s\n\n%s", prompt, skillsText)
 		} else {
 			prompt = skillsText
+		}
+	}
+	if reg := s.Tools(); reg != nil && reg.LazyLoading() {
+		ctx := tool.WithSecurityContext(context.Background(), s.SecurityContext())
+		if deferred := reg.DeferredNamesForContext(ctx); len(deferred) > 0 && tool.CanUseTool(ctx, tool.ToolSearchName) {
+			block := fmt.Sprintf(
+				"<available_deferred_tools>\nThe following additional tools are available on demand. Use %s before calling them to load their full schemas:\n%s\n</available_deferred_tools>",
+				tool.ToolSearchName,
+				strings.Join(deferred, ", "),
+			)
+			if prompt != "" {
+				prompt = fmt.Sprintf("%s\n\n%s", prompt, block)
+			} else {
+				prompt = block
+			}
 		}
 	}
 	active := s.ActiveExecutor()

@@ -1341,17 +1341,24 @@ func (m *SubagentManager) emitWithSetup(record *subagentRecord, status SubagentS
 }
 
 func cloneSubagentTools(parent *tool.Registry) *tool.Registry {
-	tools := make([]tool.Tool, 0)
+	registry := tool.NewRegistry()
+	metaSnap := parent.ToolMetaSnapshot()
 	for _, registered := range parent.Tools() {
 		switch registered.(type) {
 		case *spawnSubagentTool, *sendSubagentTool, *inspectSubagentTool, *terminateSubagentTool,
-			*golemmusModelsTool, *golemmusAgentsTool, *golemmusAgentsMDTool:
+			*golemmusModelsTool, *golemmusAgentsTool, *golemmusAgentsMDTool,
+			*tool.ToolSearchTool:
 			continue
 		}
-		tools = append(tools, registered)
+		info := registered.Info()
+		if info.Function == nil || info.Function.Name == "" {
+			continue
+		}
+		meta := metaSnap[info.Function.Name]
+		registry.RegisterWithOptions(registered, tool.WithDeferred(meta.Deferred), tool.WithSource(meta.Source))
 	}
-	registry := tool.NewRegistry(tools...)
 	registry.SetExecutor(parent.Executor())
+	registry.SetLazyLoading(parent.LazyLoading())
 	return registry
 }
 

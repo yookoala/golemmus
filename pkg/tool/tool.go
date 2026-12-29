@@ -318,7 +318,11 @@ func (r *Registry) ApplyDeferralPolicy(policy DeferralPolicy) {
 		}
 		deferred := m.Deferred
 		if policy.DefaultDeferred != nil {
-			deferred = policy.DefaultDeferred[name]
+			if def, ok := policy.DefaultDeferred[name]; ok {
+				deferred = def
+			} else if strings.HasPrefix(name, "mcp__") || strings.HasPrefix(m.Source, "mcp:") {
+				deferred = true
+			}
 		}
 		if matchesAnyToolPattern(policy.Defer, name, m.Source) {
 			deferred = true

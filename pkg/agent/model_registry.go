@@ -76,6 +76,40 @@ func (r *modelRegistry) ResolveTriggerTokens(logger *slog.Logger, turnsPerRefres
 	return policy.TriggerTokens(r.resolveContextSizeForRoute(logger, providerKey, providerCfg, modelID, turnsPerRefresh))
 }
 
+// KnownContextSize returns the active model's known context size from the
+// in-memory cache or model catalog resolver without performing provider network
+// I/O. Returns 0 when the context size is unknown.
+func (r *modelRegistry) KnownContextSize() int {
+	if r == nil {
+		return 0
+	}
+	r.ioLock.RLock()
+	providerKey := r.activeProviderKey
+	modelID := r.activeModel
+	var providerCfg *provider.ProviderConfig
+	if r.activeProviderCfg != nil {
+		copyCfg := *r.activeProviderCfg
+		providerCfg = &copyCfg
+	}
+	r.ioLock.RUnlock()
+	if providerCfg == nil || modelID == "" {
+		return 0
+	}
+	key := providerKey + "\x00" + modelID
+	r.contextSizeMu.Lock()
+	cached, ok := r.contextSizeCache[key]
+	r.contextSizeMu.Unlock()
+	if ok && cached.contextSize > 0 {
+		return cached.contextSize
+	}
+	if resolver := r.ModelResolver(); resolver != nil {
+		if fallback := resolver.LookupContextSize(providerKey, providerCfg, modelID); fallback > 0 {
+			return fallback
+		}
+	}
+	return 0
+}
+
 // ResolveContextSize returns the active model's cached context size, refreshing
 // metadata at most once per configured number of turns. Provider I/O is done
 // without holding either registry lock.
