@@ -13,6 +13,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -969,6 +970,58 @@ func TestModelCommandGroupsByProviderAndSortsByModelName(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("model options order = %+v, want %+v", got, want)
+	}
+}
+
+func TestModelCommandEnrichesOptionLabelsAndDescriptions(t *testing.T) {
+	cat := fakeAgentCatalog{entries: map[string]modelcatalog.Entry{
+		"unsloth/qwen4-35b-a3b": {
+			ID:   "unsloth/qwen4-35b-a3b",
+			Name: "Qwen4 35B A3B",
+		},
+	}}
+	rules := []config.MatchRule{{
+		Model: "unsloth/Qwen4-35B-A3B-GGUF:*",
+		Ref:   "unsloth/qwen4-35b-a3b",
+		Tags:  map[string]string{"uncensored": "true"},
+	}}
+	resolver := modelcatalog.NewResolver(cat, rules, true, nil)
+
+	appConfig := &config.Config{
+		DefaultProvider: "local",
+		Providers: map[string]provider.ProviderConfig{
+			"local": {
+				Name:   "local",
+				Type:   "llama-server",
+				Model:  "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+				Models: []string{"unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS"},
+			},
+		},
+	}
+	a := NewAgent(WithAppConfig(appConfig), WithModelResolver(resolver))
+	events, unsubscribe := a.Subscribe()
+	defer unsubscribe()
+
+	a.handleUserCommand(&Request{ID: "enriched-models", Command: &UserCommand{Name: CommandModel}})
+	selectionEvent := receiveEvent(t, events, func(event *Event) bool {
+		return event.Kind == EventKindSelection && event.Selection != nil && event.Selection.CommandID == "enriched-models"
+	})
+
+	if len(selectionEvent.Selection.Options) != 1 {
+		t.Fatalf("len(Options) = %d, want 1", len(selectionEvent.Selection.Options))
+	}
+	opt := selectionEvent.Selection.Options[0]
+	if opt.ID == "" || opt.ID == opt.ModelID {
+		t.Fatalf("expected opaque continuation option ID, got %q", opt.ID)
+	}
+	if opt.ModelID != "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS" {
+		t.Fatalf("ModelID = %q", opt.ModelID)
+	}
+	if opt.Label != "Qwen4 35B A3B [UD_IQ3_XXS]" {
+		t.Fatalf("Label = %q, want %q", opt.Label, "Qwen4 35B A3B [UD_IQ3_XXS]")
+	}
+	if opt.Description != "local · UD_IQ3_XXS · unsloth · uncensored" {
+		t.Fatalf("Description = %q, want %q", opt.Description, "local · UD_IQ3_XXS · unsloth · uncensored")
 	}
 }
 

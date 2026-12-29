@@ -46,11 +46,16 @@ func (t *golemmusModelsTool) Use(ctx context.Context, input string) (any, error)
 			if providerName == "" {
 				providerName = model.ProviderKey
 			}
-			items = append(items, map[string]any{
+			item := map[string]any{
 				"model":    model.ProviderKey + "/" + model.ID,
+				"name":     modelDisplayName(model),
 				"provider": providerName,
 				"active":   model.IsActive,
-			})
+			}
+			if len(model.Tags) > 0 {
+				item["tags"] = model.Tags
+			}
+			items = append(items, item)
 		}
 		return marshalGolemmus(items), nil
 	}
@@ -60,11 +65,23 @@ func (t *golemmusModelsTool) Use(ctx context.Context, input string) (any, error)
 		if providerName == "" {
 			providerName = active.ProviderKey
 		}
-		return marshalGolemmus([]map[string]any{{
+		item := map[string]any{
 			"model":    active.ProviderKey + "/" + active.ModelID,
+			"name":     active.ModelID,
 			"provider": providerName,
 			"active":   true,
-		}}), nil
+		}
+		if resolver := t.agent.modelRegistry.ModelResolver(); resolver != nil {
+			providerKey, provCfg, modelID := t.agent.modelRegistry.ActiveRouteIdentity()
+			res := resolver.Resolve(providerKey, provCfg, modelID)
+			if res.DisplayName != "" {
+				item["name"] = res.DisplayName
+			}
+			if len(res.Tags) > 0 {
+				item["tags"] = res.Tags
+			}
+		}
+		return marshalGolemmus([]map[string]any{item}), nil
 	}
 	return "[]", nil
 }

@@ -2,12 +2,14 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/yookoala/golemmus/pkg/config"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 )
 
@@ -34,6 +36,68 @@ func TestGolemmusModelsToolListsLocalModelsAndActiveMarker(t *testing.T) {
 	}
 	if remote.calls != 0 {
 		t.Fatalf("remote executor received %d calls for local inspection tool", remote.calls)
+	}
+}
+
+func TestGolemmusModelsToolIncludesDisplayNames(t *testing.T) {
+	cat := fakeAgentCatalog{entries: map[string]modelcatalog.Entry{
+		"unsloth/qwen4-35b-a3b": {
+			ID:   "unsloth/qwen4-35b-a3b",
+			Name: "Qwen4 35B A3B",
+		},
+	}}
+	rules := []config.MatchRule{{
+		Model: "unsloth/Qwen4-35B-A3B-GGUF:*",
+		Ref:   "unsloth/qwen4-35b-a3b",
+	}}
+	resolver := modelcatalog.NewResolver(cat, rules, true, nil)
+
+	a := NewAgent(
+		WithAppConfig(&config.Config{
+			DefaultProvider: "local",
+			Providers: map[string]provider.ProviderConfig{
+				"local": {
+					Name:   "Local",
+					Model:  "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+					Models: []string{"unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS", "plain-model"},
+				},
+			},
+		}),
+		WithModelResolver(resolver),
+	)
+
+	output, err := a.tools.UseWithDiagnostics(context.Background(), "golemmus_models", `{}`)
+	if err != nil {
+		t.Fatalf("golemmus_models: %v", err)
+	}
+
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(output), &items); err != nil {
+		t.Fatalf("unmarshal golemmus_models output %q: %v", output, err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d, want 2", len(items))
+	}
+	byModel := make(map[string]map[string]any, len(items))
+	for _, it := range items {
+		byModel[it["model"].(string)] = it
+	}
+
+	enriched := byModel["local/unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS"]
+	if enriched["name"] != "Qwen4 35B A3B" {
+		t.Fatalf("enriched name = %v, want Qwen4 35B A3B", enriched["name"])
+	}
+	tags, ok := enriched["tags"].(map[string]any)
+	if !ok || tags["quant"] != "UD_IQ3_XXS" || tags["vendor"] != "unsloth" {
+		t.Fatalf("enriched tags = %#v", enriched["tags"])
+	}
+
+	plain := byModel["local/plain-model"]
+	if plain["name"] != "plain-model" {
+		t.Fatalf("plain name = %v, want plain-model", plain["name"])
+	}
+	if _, hasTags := plain["tags"]; hasTags {
+		t.Fatalf("plain item should omit tags, got %#v", plain["tags"])
 	}
 }
 

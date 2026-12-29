@@ -265,8 +265,8 @@ func (mc *modelCommand) discoverModelsForCommand(request *Request) {
 		state.Targets = append(state.Targets, modelSelectionTarget{OptionID: optionID, Model: model})
 		options = append(options, SelectionOption{
 			ID:          optionID,
-			Label:       model.ID,
-			Description: modelProviderDisplayName(model),
+			Label:       modelOptionLabel(model),
+			Description: modelOptionDescription(model),
 			ProviderKey: model.ProviderKey,
 			ModelID:     model.ID,
 			Selected:    model.IsActive,
