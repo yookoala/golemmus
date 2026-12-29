@@ -561,12 +561,53 @@ func TestHubUpdatePerBinarySkipAndOnlySkipFlags(t *testing.T) {
 		}
 	})
 
-	// 5. Validation errors: combining --only and --skip, and invalid binary names.
-	t.Run("validation rejects conflicting flags and unknown binary names", func(t *testing.T) {
+	// 5. --force --only executor re-uploads executor even when up-to-date, without shutting down or restarting hub daemon.
+	t.Run("force with only executor does not shut down or restart hub daemon", func(t *testing.T) {
+		runner := &fakeHubCmdSSHRunner{
+			probeBefore: probeAllCurrent,
+			probeAfter:  probeAllCurrent,
+		}
+		newHubRemoteRunner = func() remote.SSHRunner { return runner }
+		out := &bytes.Buffer{}
+		cmd := newHubCommand()
+		cmd.SetOut(out)
+		cmd.SetArgs([]string{"update", "devbox", "--force", "--only", "executor"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("hub update --force --only executor: %v", err)
+		}
+		got := strings.Join(uploadedBinaries(runner.calls), ",")
+		if got != "executor" {
+			t.Fatalf("uploaded binaries = %q, want %q", got, "executor")
+		}
+		if hasCallContaining(runner.calls, "shutdown") || hasCallContaining(runner.calls, "systemctl") {
+			t.Fatalf("must not shut down or restart hub daemon when hub was excluded: %v", runner.calls)
+		}
+	})
+
+	// 6. Validation errors: combining --only and --skip, empty --only/--skip values, and invalid binary names.
+	t.Run("validation rejects conflicting flags, empty values, and unknown binary names", func(t *testing.T) {
 		cmd := newHubCommand()
 		cmd.SetArgs([]string{"update", "devbox", "--only", "hub", "--skip", "client"})
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "cannot specify both --only and --skip") {
 			t.Fatalf("conflicting --only/--skip err = %v", err)
+		}
+
+		cmd = newHubCommand()
+		cmd.SetArgs([]string{"update", "devbox", "--only", "", "--skip", "client"})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "cannot specify both --only and --skip") {
+			t.Fatalf("conflicting empty --only with --skip err = %v", err)
+		}
+
+		cmd = newHubCommand()
+		cmd.SetArgs([]string{"update", "devbox", "--only", ""})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--only requires at least one binary name") {
+			t.Fatalf("empty --only err = %v", err)
+		}
+
+		cmd = newHubCommand()
+		cmd.SetArgs([]string{"update", "devbox", "--skip", ""})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--skip requires at least one binary name") {
+			t.Fatalf("empty --skip err = %v", err)
 		}
 
 		cmd = newHubCommand()

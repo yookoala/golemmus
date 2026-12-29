@@ -146,7 +146,10 @@ func newHubUpdateCommand() *cobra.Command {
 			if !allFlag && len(args) == 0 {
 				return errors.New("specify a remote target (preset name or ssh:// URI) or pass --all")
 			}
-			excluded, err := parseHubUpdateBinaryFlags(onlyFlag, skipFlag)
+			excluded, err := parseHubUpdateBinaryFlags(
+				cmd.Flags().Changed("only"), onlyFlag,
+				cmd.Flags().Changed("skip"), skipFlag,
+			)
 			if err != nil {
 				return err
 			}
@@ -278,11 +281,16 @@ func normalizeRemoteBinaryName(raw string) (string, error) {
 	}
 }
 
-func parseHubUpdateBinaryFlags(only, skip []string) (binarySkipSet, error) {
-	if len(only) > 0 && len(skip) > 0 {
+func parseHubUpdateBinaryFlags(onlyChanged bool, only []string, skipChanged bool, skip []string) (binarySkipSet, error) {
+	hasOnly := onlyChanged || len(only) > 0
+	hasSkip := skipChanged || len(skip) > 0
+	if hasOnly && hasSkip {
 		return binarySkipSet{}, errors.New("cannot specify both --only and --skip")
 	}
-	if len(only) > 0 {
+	if hasOnly {
+		if len(only) == 0 {
+			return binarySkipSet{}, errors.New("--only requires at least one binary name (valid values: hub, executor, client, golemmus-hub, golemmus-executor, golemmus)")
+		}
 		excluded := binarySkipSet{hub: true, executor: true, client: true}
 		for _, item := range only {
 			canonical, err := normalizeRemoteBinaryName(item)
@@ -300,7 +308,10 @@ func parseHubUpdateBinaryFlags(only, skip []string) (binarySkipSet, error) {
 		}
 		return excluded, nil
 	}
-	if len(skip) > 0 {
+	if hasSkip {
+		if len(skip) == 0 {
+			return binarySkipSet{}, errors.New("--skip requires at least one binary name (valid values: hub, executor, client, golemmus-hub, golemmus-executor, golemmus)")
+		}
 		var excluded binarySkipSet
 		for _, item := range skip {
 			canonical, err := normalizeRemoteBinaryName(item)
@@ -444,7 +455,7 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	fmt.Fprintf(out, "  Updated golemmus-hub:      %s — %s\n", newHubStatus, newHubReason)
 	fmt.Fprintf(out, "  Updated golemmus-executor: %s — %s\n", newExecStatus, newExecReason)
 
-	if !skipHub || cfg.force {
+	if !skipHub {
 		shutCtx, cancelShut := context.WithTimeout(ctx, 15*time.Second)
 		defer cancelShut()
 		rep, shutErr := remote.ShutdownRemoteDaemon(shutCtx, runner, target, after.BinaryPath, cfg.force)
