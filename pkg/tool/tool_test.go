@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tmc/langchaingo/llms"
@@ -416,5 +418,210 @@ func TestRegistry(t *testing.T) {
 	_, err = reg.Use(ctx, "unknown_tool", `{}`)
 	if err == nil {
 		t.Errorf("expected error for unknown tool")
+	}
+}
+
+func toolNames(infos []llms.Tool) []string {
+	names := make([]string, len(infos))
+	for i, info := range infos {
+		if info.Function != nil {
+			names[i] = info.Function.Name
+		}
+	}
+	return names
+}
+
+func TestRegistryLazyLoadingOrderingAndPrefixStability(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.RegisterWithOptions(namedResultTool{name: "read", output: "r"}, tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "bash", output: "b"}, tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "git", output: "g"}, tool.WithDeferred(true), tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "find", output: "f"}, tool.WithDeferred(true), tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "subagent_spawn", output: "s"}, tool.WithDeferred(true), tool.WithSource("subagent"))
+	reg.Register(namedResultTool{name: tool.ToolSearchName, output: "{}"})
+
+	ctx := context.Background()
+
+	// Lazy loading off: all non-search tools returned sorted; tool_search omitted.
+	gotOff := toolNames(reg.InfoForContext(ctx))
+	wantOff := []string{"bash", "find", "git", "read", "subagent_spawn"}
+	if !reflect.DeepEqual(gotOff, wantOff) {
+		t.Fatalf("lazy off InfoForContext = %v, want %v", gotOff, wantOff)
+	}
+
+	// Enable lazy loading: sorted eager tools + tool_search.
+	reg.SetLazyLoading(true)
+	prefix0 := toolNames(reg.InfoForContext(ctx))
+	want0 := []string{"bash", "read", tool.ToolSearchName}
+	if !reflect.DeepEqual(prefix0, want0) {
+		t.Fatalf("lazy on initial InfoForContext = %v, want %v", prefix0, want0)
+	}
+
+	// Activate subagent_spawn then find: appended in activation order, preserving prefix.
+	activated := reg.Activate(ctx, "subagent_spawn", "read", "unknown")
+	if !reflect.DeepEqual(activated, []string{"subagent_spawn"}) {
+		t.Fatalf("Activate #1 = %v, want [subagent_spawn]", activated)
+	}
+	prefix1 := toolNames(reg.InfoForContext(ctx))
+	want1 := []string{"bash", "read", tool.ToolSearchName, "subagent_spawn"}
+	if !reflect.DeepEqual(prefix1, want1) {
+		t.Fatalf("after Activate #1 InfoForContext = %v, want %v", prefix1, want1)
+	}
+	if !reflect.DeepEqual(prefix1[:len(prefix0)], prefix0) {
+		t.Fatalf("prefix broken: %v is not prefix of %v", prefix0, prefix1)
+	}
+
+	// Re-activating subagent_spawn is idempotent and does not duplicate or reorder.
+	activated2 := reg.Activate(ctx, "subagent_spawn", "find")
+	if !reflect.DeepEqual(activated2, []string{"find"}) {
+		t.Fatalf("Activate #2 = %v, want [find]", activated2)
+	}
+	prefix2 := toolNames(reg.InfoForContext(ctx))
+	want2 := []string{"bash", "read", tool.ToolSearchName, "subagent_spawn", "find"}
+	if !reflect.DeepEqual(prefix2, want2) {
+		t.Fatalf("after Activate #2 InfoForContext = %v, want %v", prefix2, want2)
+	}
+	if !reflect.DeepEqual(prefix2[:len(prefix1)], prefix1) {
+		t.Fatalf("prefix broken: %v is not prefix of %v", prefix1, prefix2)
+	}
+	if !reg.IsLoaded("find") || !reg.IsLoaded("subagent_spawn") || reg.IsLoaded("git") {
+		t.Fatalf("unexpected IsLoaded state: loaded=%v", reg.LoadedTools())
+	}
+}
+
+func TestRegistryToolSearchOmittedWhenNoPermittedDeferred(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(namedResultTool{name: "read", output: "r"})
+	reg.RegisterWithOptions(namedResultTool{name: "bash", output: "b"}, tool.WithDeferred(true))
+	reg.Register(namedResultTool{name: tool.ToolSearchName, output: "{}"})
+	reg.SetLazyLoading(true)
+
+	// Deny bash: 0 permitted deferred tools -> tool_search must be omitted.
+	ctx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		Rules: []tool.PermissionRule{
+			{Action: "bash", Resource: "*", Effect: tool.EffectDeny},
+		},
+	})
+	got := toolNames(reg.InfoForContext(ctx))
+	if !reflect.DeepEqual(got, []string{"read"}) {
+		t.Fatalf("InfoForContext with 0 permitted deferred = %v, want [read]", got)
+	}
+	if deferred := reg.DeferredNamesForContext(ctx); len(deferred) != 0 {
+		t.Fatalf("DeferredNamesForContext = %v, want empty", deferred)
+	}
+	if activated := reg.Activate(ctx, "bash"); len(activated) != 0 || reg.IsLoaded("bash") {
+		t.Fatalf("denied tool was activated: %v", activated)
+	}
+}
+
+func TestRegistryDirectCallAutoActivatesPermittedDeferredTool(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(namedResultTool{name: "read", output: "r"})
+	reg.RegisterWithOptions(namedResultTool{name: "git", output: "git ok"}, tool.WithDeferred(true))
+	reg.Register(namedResultTool{name: tool.ToolSearchName, output: "{}"})
+	reg.SetLazyLoading(true)
+
+	// Denied direct call must NOT auto-activate.
+	deniedCtx := tool.WithSecurityContext(context.Background(), &tool.SecurityContext{
+		Rules: []tool.PermissionRule{
+			{Action: "git", Resource: "*", Effect: tool.EffectDeny},
+		},
+	})
+	if _, _, err := reg.UseWithOutcome(deniedCtx, "git", `{}`); err == nil {
+		t.Fatal("expected error for denied deferred tool")
+	}
+	if reg.IsLoaded("git") {
+		t.Fatal("denied deferred tool should not be auto-activated")
+	}
+
+	// Permitted direct call auto-activates and executes.
+	out, _, err := reg.UseWithOutcome(context.Background(), "git", `{}`)
+	if err != nil || out != "git ok" {
+		t.Fatalf("UseWithOutcome(git) = %q, %v; want 'git ok', nil", out, err)
+	}
+	if !reg.IsLoaded("git") {
+		t.Fatal("permitted deferred tool should be auto-activated on direct call")
+	}
+	got := toolNames(reg.InfoForContext(context.Background()))
+	want := []string{"read", tool.ToolSearchName, "git"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("InfoForContext after auto-activate = %v, want %v", got, want)
+	}
+}
+
+func TestRegistryApplyDeferralPolicy(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.RegisterWithOptions(namedResultTool{name: "read", output: "r"}, tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "bash", output: "b"}, tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "git", output: "g"}, tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "mcp__github__list_issues", output: "i"}, tool.WithSource("mcp:github"))
+	reg.Register(namedResultTool{name: tool.ToolSearchName, output: "{}"})
+
+	reg.ApplyDeferralPolicy(tool.DeferralPolicy{
+		DefaultDeferred: map[string]bool{
+			"git":                    true,
+			"mcp__github__list_issues": true,
+		},
+		Defer:      []string{"bash", tool.ToolSearchName},
+		AlwaysLoad: []string{"mcp__github__*"},
+	})
+
+	check := func(name string, want bool) {
+		t.Helper()
+		m, ok := reg.Meta(name)
+		if !ok {
+			t.Fatalf("missing meta for %s", name)
+		}
+		if m.Deferred != want {
+			t.Errorf("Meta(%q).Deferred = %v, want %v", name, m.Deferred, want)
+		}
+	}
+	check("read", false)
+	check("bash", true)
+	check("git", true)
+	check("mcp__github__list_issues", false)
+	check(tool.ToolSearchName, false)
+}
+
+func TestRegistryConcurrentLazyLoadingRace(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(namedResultTool{name: "read", output: "r"})
+	reg.Register(namedResultTool{name: tool.ToolSearchName, output: "{}"})
+	for i := 0; i < 20; i++ {
+		reg.RegisterWithOptions(
+			namedResultTool{name: fmt.Sprintf("tool_%02d", i), output: "ok"},
+			tool.WithDeferred(true),
+		)
+	}
+	reg.SetLazyLoading(true)
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				name := fmt.Sprintf("tool_%02d", (i+id)%20)
+				reg.Activate(ctx, name)
+				_ = reg.InfoForContext(ctx)
+				_ = reg.DeferredNamesForContext(ctx)
+				_ = reg.IsLoaded(name)
+				_ = reg.LoadedTools()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	loaded := reg.LoadedTools()
+	if len(loaded) != 20 {
+		t.Fatalf("len(LoadedTools) = %d, want 20", len(loaded))
+	}
+	seen := make(map[string]bool, len(loaded))
+	for _, name := range loaded {
+		if seen[name] {
+			t.Fatalf("duplicate tool %q in LoadedTools", name)
+		}
+		seen[name] = true
 	}
 }

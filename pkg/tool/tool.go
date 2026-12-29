@@ -5,10 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/tmc/langchaingo/llms"
 )
+
+// ToolSearchName is the canonical function name of the lazy-loading discovery meta-tool.
+const ToolSearchName = "tool_search"
 
 // Tool defines an agent tool coupling its function schema with its execution logic.
 type Tool interface {
@@ -120,9 +126,46 @@ func ToLLMSTools(tools []Tool) []llms.Tool {
 	return result
 }
 
+// ToolMeta stores registry-level loading and origin metadata for a tool.
+type ToolMeta struct {
+	Deferred bool
+	Source   string
+}
+
+// RegisterOption configures ToolMeta during RegisterWithOptions.
+type RegisterOption func(*ToolMeta)
+
+// WithDeferred marks a tool as deferred (eligible for lazy loading).
+func WithDeferred(deferred bool) RegisterOption {
+	return func(m *ToolMeta) {
+		m.Deferred = deferred
+	}
+}
+
+// WithSource attaches an origin tag (e.g. "builtin", "subagent", "mcp:github") to a tool.
+func WithSource(source string) RegisterOption {
+	return func(m *ToolMeta) {
+		m.Source = source
+	}
+}
+
+// DeferralPolicy declaratively configures which registered tools are deferred
+// when lazy loading is active.
+type DeferralPolicy struct {
+	DefaultDeferred map[string]bool
+	AlwaysLoad      []string
+	Defer           []string
+}
+
 // Registry manages a set of tools keyed by their function name.
 type Registry struct {
-	tools      map[string]Tool
+	mu          sync.RWMutex
+	tools       map[string]Tool
+	meta        map[string]ToolMeta
+	lazyLoading bool
+	loaded      map[string]bool
+	loadedOrder []string
+
 	executorMu sync.RWMutex
 	executor   ToolExecutor
 }
@@ -170,33 +213,247 @@ func (r *Registry) Executor() ToolExecutor {
 // NewRegistry creates a new tool registry.
 func NewRegistry(tools ...Tool) *Registry {
 	r := &Registry{
-		tools: make(map[string]Tool),
+		tools:  make(map[string]Tool),
+		meta:   make(map[string]ToolMeta),
+		loaded: make(map[string]bool),
 	}
 	r.Register(tools...)
 	return r
 }
 
-// Register registers one or more tools.
+// Register registers one or more tools with default (non-deferred) metadata
+// when not previously configured. Re-registering an existing tool name
+// preserves its previously configured ToolMeta.
 func (r *Registry) Register(tools ...Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for _, t := range tools {
+		if t == nil {
+			continue
+		}
 		info := t.Info()
 		if info.Function != nil && info.Function.Name != "" {
-			r.tools[info.Function.Name] = t
+			name := info.Function.Name
+			r.tools[name] = t
+			if _, exists := r.meta[name]; !exists {
+				r.meta[name] = ToolMeta{}
+			}
 		}
 	}
 }
 
+// RegisterWithOptions registers a single tool with explicit ToolMeta options.
+func (r *Registry) RegisterWithOptions(t Tool, opts ...RegisterOption) {
+	if t == nil {
+		return
+	}
+	info := t.Info()
+	if info.Function == nil || info.Function.Name == "" {
+		return
+	}
+	name := info.Function.Name
+	var m ToolMeta
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&m)
+		}
+	}
+	if name == ToolSearchName {
+		m.Deferred = false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tools[name] = t
+	r.meta[name] = m
+}
+
+// SetDeferred updates whether a registered tool is deferred.
+// tool_search can never be marked deferred.
+func (r *Registry) SetDeferred(name string, deferred bool) {
+	if name == ToolSearchName && deferred {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.tools[name]; !exists {
+		return
+	}
+	m := r.meta[name]
+	m.Deferred = deferred
+	r.meta[name] = m
+}
+
+// Meta returns the ToolMeta for a registered tool.
+func (r *Registry) Meta(name string) (ToolMeta, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, exists := r.tools[name]; !exists {
+		return ToolMeta{}, false
+	}
+	return r.meta[name], true
+}
+
+// ToolMetaSnapshot returns a shallow copy of metadata for all registered tools.
+func (r *Registry) ToolMetaSnapshot() map[string]ToolMeta {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]ToolMeta, len(r.meta))
+	for k, v := range r.meta {
+		out[k] = v
+	}
+	return out
+}
+
+// ApplyDeferralPolicy applies default deferrals and glob overrides across all
+// currently registered tools. tool_search is always kept eager.
+func (r *Registry) ApplyDeferralPolicy(policy DeferralPolicy) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name := range r.tools {
+		m := r.meta[name]
+		if name == ToolSearchName {
+			m.Deferred = false
+			r.meta[name] = m
+			continue
+		}
+		deferred := m.Deferred
+		if policy.DefaultDeferred != nil {
+			deferred = policy.DefaultDeferred[name]
+		}
+		if matchesAnyToolPattern(policy.Defer, name, m.Source) {
+			deferred = true
+		}
+		if matchesAnyToolPattern(policy.AlwaysLoad, name, m.Source) {
+			deferred = false
+		}
+		m.Deferred = deferred
+		r.meta[name] = m
+	}
+}
+
+func matchesAnyToolPattern(patterns []string, name, source string) bool {
+	for _, pattern := range patterns {
+		if matchToolWildcard(pattern, name) || (source != "" && matchToolWildcard(pattern, source)) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchToolWildcard(pattern, value string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	var expr strings.Builder
+	expr.WriteString("^")
+	for _, ch := range pattern {
+		switch ch {
+		case '*':
+			expr.WriteString(".*")
+		case '?':
+			expr.WriteByte('.')
+		default:
+			expr.WriteString(regexp.QuoteMeta(string(ch)))
+		}
+	}
+	expr.WriteString("$")
+	matched, err := regexp.MatchString(expr.String(), value)
+	return err == nil && matched
+}
+
+// SetLazyLoading enables or disables lazy tool loading for InfoForContext.
+func (r *Registry) SetLazyLoading(enabled bool) {
+	r.mu.Lock()
+	r.lazyLoading = enabled
+	r.mu.Unlock()
+}
+
+// LazyLoading reports whether lazy tool loading is currently active.
+func (r *Registry) LazyLoading() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lazyLoading
+}
+
+// Activate marks registered, deferred, permitted tools as loaded in an
+// append-only activation order. It is idempotent and returns only newly
+// activated tool names.
+func (r *Registry) Activate(ctx context.Context, names ...string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var newlyActivated []string
+	for _, name := range names {
+		if _, exists := r.tools[name]; !exists {
+			continue
+		}
+		if !r.meta[name].Deferred {
+			continue
+		}
+		if !CanUseTool(ctx, name) {
+			continue
+		}
+		if r.loaded[name] {
+			continue
+		}
+		r.loaded[name] = true
+		r.loadedOrder = append(r.loadedOrder, name)
+		newlyActivated = append(newlyActivated, name)
+	}
+	return newlyActivated
+}
+
+// IsLoaded reports whether a deferred tool has been activated.
+func (r *Registry) IsLoaded(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.loaded[name]
+}
+
+// LoadedTools returns a copy of activated deferred tool names in activation order.
+func (r *Registry) LoadedTools() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, len(r.loadedOrder))
+	copy(out, r.loadedOrder)
+	return out
+}
+
+// DeferredNamesForContext returns a sorted list of registered deferred tool
+// names permitted under ctx.
+func (r *Registry) DeferredNamesForContext(ctx context.Context) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var names []string
+	for name := range r.tools {
+		if r.meta[name].Deferred && CanUseTool(ctx, name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
 // Get returns the tool registered under the given name, if present.
 func (r *Registry) Get(name string) (Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	t, ok := r.tools[name]
 	return t, ok
 }
 
-// Tools returns all registered tools as a slice.
+// Tools returns all registered tools in deterministic name order.
 func (r *Registry) Tools() []Tool {
-	result := make([]Tool, 0, len(r.tools))
-	for _, t := range r.tools {
-		result = append(result, t)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.tools))
+	for name := range r.tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	result := make([]Tool, 0, len(names))
+	for _, name := range names {
+		result = append(result, r.tools[name])
 	}
 	return result
 }
@@ -206,13 +463,90 @@ func (r *Registry) Info() []llms.Tool {
 	return ToLLMSTools(r.Tools())
 }
 
-// InfoForContext returns tool schemas visible under the context's security rules.
-func (r *Registry) InfoForContext(ctx context.Context) []llms.Tool {
-	var result []llms.Tool
-	for name, t := range r.tools {
-		if CanUseTool(ctx, name) {
-			result = append(result, t.Info())
+// AllPermittedInfoForContext returns all permitted registered tool schemas
+// (excluding tool_search) in deterministic sorted order, regardless of whether
+// lazy loading is active. Used for auto-mode threshold estimation.
+func (r *Registry) AllPermittedInfoForContext(ctx context.Context) []llms.Tool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.tools))
+	for name := range r.tools {
+		if name == ToolSearchName {
+			continue
 		}
+		if CanUseTool(ctx, name) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	result := make([]llms.Tool, 0, len(names))
+	for _, name := range names {
+		result = append(result, r.tools[name].Info())
+	}
+	return result
+}
+
+// InfoForContext returns tool schemas visible under the context's security
+// rules in deterministic KV-cache-friendly order:
+//   - When lazy loading is inactive: all permitted tools (excluding tool_search)
+//     sorted lexicographically.
+//   - When lazy loading is active: sorted permitted eager tools (including
+//     tool_search iff permitted and at least one permitted deferred tool exists),
+//     followed by activated deferred tools in append-only loadedOrder.
+func (r *Registry) InfoForContext(ctx context.Context) []llms.Tool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if !r.lazyLoading {
+		names := make([]string, 0, len(r.tools))
+		for name := range r.tools {
+			if name == ToolSearchName {
+				continue
+			}
+			if CanUseTool(ctx, name) {
+				names = append(names, name)
+			}
+		}
+		sort.Strings(names)
+		result := make([]llms.Tool, 0, len(names))
+		for _, name := range names {
+			result = append(result, r.tools[name].Info())
+		}
+		return result
+	}
+
+	hasPermittedDeferred := false
+	eagerNames := make([]string, 0, len(r.tools))
+	for name := range r.tools {
+		if name == ToolSearchName {
+			continue
+		}
+		if !CanUseTool(ctx, name) {
+			continue
+		}
+		if r.meta[name].Deferred {
+			hasPermittedDeferred = true
+			continue
+		}
+		eagerNames = append(eagerNames, name)
+	}
+	if hasPermittedDeferred {
+		if _, ok := r.tools[ToolSearchName]; ok && CanUseTool(ctx, ToolSearchName) {
+			eagerNames = append(eagerNames, ToolSearchName)
+		}
+	}
+	sort.Strings(eagerNames)
+
+	result := make([]llms.Tool, 0, len(eagerNames)+len(r.loadedOrder))
+	for _, name := range eagerNames {
+		result = append(result, r.tools[name].Info())
+	}
+	for _, name := range r.loadedOrder {
+		t, exists := r.tools[name]
+		if !exists || !r.meta[name].Deferred || !CanUseTool(ctx, name) {
+			continue
+		}
+		result = append(result, t.Info())
 	}
 	return result
 }
@@ -237,7 +571,10 @@ func (r *Registry) UseWithDiagnostics(ctx context.Context, name string, input st
 // LLM-facing serialized output, optional structured DisplayData for the UI,
 // and any execution error.
 func (r *Registry) UseWithOutcome(ctx context.Context, name string, input string) (string, *DisplayData, error) {
+	r.mu.RLock()
 	t, ok := r.tools[name]
+	isDeferred := r.meta[name].Deferred
+	r.mu.RUnlock()
 	if !ok {
 		err := fmt.Errorf("Unknown tool: %s", name)
 		return formatErrorResponse(err), nil, err
@@ -245,6 +582,9 @@ func (r *Registry) UseWithOutcome(ctx context.Context, name string, input string
 	if !CanUseTool(ctx, name) {
 		err := fmt.Errorf("agent is not permitted to use tool %q", name)
 		return formatErrorResponse(err), nil, err
+	}
+	if isDeferred {
+		r.Activate(ctx, name)
 	}
 	bypassExecutor := false
 	if aware, ok := t.(interface{ HandlesExecutor() bool }); ok && aware.HandlesExecutor() {
