@@ -1034,3 +1034,166 @@ hub:
 		})
 	}
 }
+
+func TestCatalogPolicyDefaults(t *testing.T) {
+	cfg, err := LoadBytes([]byte("providers: {}\n"))
+	if err != nil {
+		t.Fatalf("LoadBytes default: %v", err)
+	}
+	policy, err := cfg.CatalogPolicy()
+	if err != nil {
+		t.Fatalf("CatalogPolicy: %v", err)
+	}
+	if !policy.Enabled {
+		t.Fatal("default Enabled = false, want true")
+	}
+	if policy.URL != DefaultCatalogURL {
+		t.Fatalf("default URL = %q, want %q", policy.URL, DefaultCatalogURL)
+	}
+	if policy.Refresh != 24*time.Hour {
+		t.Fatalf("default Refresh = %v, want 24h", policy.Refresh)
+	}
+	if !policy.AutoTag {
+		t.Fatal("default AutoTag = false, want true")
+	}
+	if len(policy.Matches) != 0 {
+		t.Fatalf("default Matches = %#v, want empty", policy.Matches)
+	}
+}
+
+func TestCatalogPolicyOverrides(t *testing.T) {
+	raw := []byte(`providers: {}
+catalog:
+  enabled: false
+  url: https://example.com/models.json
+  refresh: 12h
+  auto_tag: false
+  matches:
+    - provider: local
+      type: llama-server
+      model: "unsloth/Qwen4-35B-A3B-GGUF:*"
+      ref: unsloth/qwen4-35b-a3b
+      tags:
+        uncensored: "true"
+        tier: fast
+    - model: "gemma-4-12B*"
+      ref: google/gemma-4-12b
+`)
+	cfg, err := LoadBytes(raw)
+	if err != nil {
+		t.Fatalf("LoadBytes: %v", err)
+	}
+	policy, err := cfg.CatalogPolicy()
+	if err != nil {
+		t.Fatalf("CatalogPolicy: %v", err)
+	}
+	if policy.Enabled {
+		t.Fatal("Enabled = true, want false")
+	}
+	if policy.URL != "https://example.com/models.json" {
+		t.Fatalf("URL = %q, want https://example.com/models.json", policy.URL)
+	}
+	if policy.Refresh != 12*time.Hour {
+		t.Fatalf("Refresh = %v, want 12h", policy.Refresh)
+	}
+	if policy.AutoTag {
+		t.Fatal("AutoTag = true, want false")
+	}
+	if len(policy.Matches) != 2 {
+		t.Fatalf("len(Matches) = %d, want 2", len(policy.Matches))
+	}
+	m0 := policy.Matches[0]
+	if m0.Provider != "local" || m0.Type != "llama-server" || m0.Model != "unsloth/Qwen4-35B-A3B-GGUF:*" || m0.Ref != "unsloth/qwen4-35b-a3b" {
+		t.Fatalf("Matches[0] = %#v", m0)
+	}
+	if m0.Tags["uncensored"] != "true" || m0.Tags["tier"] != "fast" {
+		t.Fatalf("Matches[0].Tags = %#v", m0.Tags)
+	}
+	m1 := policy.Matches[1]
+	if m1.Provider != "" || m1.Type != "" || m1.Model != "gemma-4-12B*" || m1.Ref != "google/gemma-4-12b" || len(m1.Tags) != 0 {
+		t.Fatalf("Matches[1] = %#v", m1)
+	}
+}
+
+func TestCatalogPolicyRejectsBadRefresh(t *testing.T) {
+	cases := []string{
+		"providers: {}\ncatalog:\n  refresh: not-a-duration\n",
+		"providers: {}\ncatalog:\n  refresh: 0s\n",
+		"providers: {}\ncatalog:\n  refresh: -5m\n",
+	}
+	for _, raw := range cases {
+		_, err := LoadBytes([]byte(raw))
+		if err == nil {
+			t.Fatalf("LoadBytes(%q) succeeded, want error", raw)
+		}
+		if !strings.Contains(err.Error(), "catalog.refresh") {
+			t.Fatalf("error %q does not mention catalog.refresh", err.Error())
+		}
+		if _, err := ParseBytes([]byte(raw)); err == nil {
+			t.Fatalf("ParseBytes(%q) succeeded, want error", raw)
+		}
+	}
+}
+
+func TestCatalogPolicyRejectsBadRules(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "empty model",
+			raw:  "providers: {}\ncatalog:\n  matches:\n    - ref: openai/gpt-4o\n",
+			want: "matches[0]",
+		},
+		{
+			name: "empty tag value",
+			raw:  "providers: {}\ncatalog:\n  matches:\n    - model: \"foo*\"\n      tags:\n        quant: \"\"\n",
+			want: "matches[0]",
+		},
+		{
+			name: "second rule bad",
+			raw:  "providers: {}\ncatalog:\n  matches:\n    - model: \"ok*\"\n    - model: \"  \"\n",
+			want: "matches[1]",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadBytes([]byte(tc.raw))
+			if err == nil {
+				t.Fatalf("LoadBytes succeeded, want error containing %q", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestCatalogPolicyRuleValidation(t *testing.T) {
+	// A tag-only rule with empty ref and empty provider/type is valid.
+	raw := []byte(`providers: {}
+catalog:
+  matches:
+    - model: "*-uncensored-*"
+      tags:
+        uncensored: "true"
+`)
+	cfg, err := LoadBytes(raw)
+	if err != nil {
+		t.Fatalf("LoadBytes tag-only rule: %v", err)
+	}
+	policy, err := cfg.CatalogPolicy()
+	if err != nil {
+		t.Fatalf("CatalogPolicy: %v", err)
+	}
+	if len(policy.Matches) != 1 {
+		t.Fatalf("len(Matches) = %d, want 1", len(policy.Matches))
+	}
+	if policy.Matches[0].Provider != "" || policy.Matches[0].Type != "" || policy.Matches[0].Ref != "" {
+		t.Fatalf("unexpected non-empty optional fields: %#v", policy.Matches[0])
+	}
+	if policy.Matches[0].Tags["uncensored"] != "true" {
+		t.Fatalf("Tags = %#v", policy.Matches[0].Tags)
+	}
+}

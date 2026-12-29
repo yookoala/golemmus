@@ -23,6 +23,7 @@ type Config struct {
 	Session         SessionConfig                      `yaml:"session"`
 	TUI             TUIConfig                          `yaml:"tui,omitempty"`
 	Hub             HubConfig                          `yaml:"hub,omitempty"`
+	Catalog         CatalogConfig                      `yaml:"catalog,omitempty"`
 }
 
 // HubConfig carries the hub daemon's persistent settings. Token overrides the
@@ -209,6 +210,107 @@ func (cfg Config) EnterKeyMode() (string, error) {
 	default:
 		return "", fmt.Errorf("tui.enter_key_mode must be either submit or newline")
 	}
+}
+
+const (
+	// DefaultCatalogURL is the default models.dev canonical catalog endpoint.
+	DefaultCatalogURL = "https://models.dev/models.json"
+	// DefaultCatalogRefresh is the default TTL before revalidating the cached catalog.
+	DefaultCatalogRefresh = 24 * time.Hour
+)
+
+// MatchRule maps served model IDs (optionally constrained by provider key
+// and/or provider type) to a canonical models.dev reference and/or tags.
+type MatchRule struct {
+	Provider string            `yaml:"provider,omitempty"` // exact provider map key; "" = any
+	Type     string            `yaml:"type,omitempty"`     // exact provider type; "" = any
+	Model    string            `yaml:"model"`              // glob on served ID (required)
+	Ref      string            `yaml:"ref,omitempty"`      // canonical ID; "" = tag-only rule
+	Tags     map[string]string `yaml:"tags,omitempty"`
+}
+
+// CatalogConfig configures the optional models.dev catalog enrichment.
+type CatalogConfig struct {
+	Enabled *bool  `yaml:"enabled,omitempty"`
+	URL     string `yaml:"url,omitempty"`
+	Refresh string `yaml:"refresh,omitempty"`
+	AutoTag *bool  `yaml:"auto_tag,omitempty"`
+	// Matches is an ordered list of global model match rules.
+	// Cumulative match semantics apply: every matching rule contributes its
+	// tags in list order (later rules override earlier ones per key), and the
+	// canonical ref is the last non-empty Ref among all matches (empty ref
+	// everywhere means a tag-only rule).
+	// Convention: place broad/base rules early and specific overrides later.
+	Matches []MatchRule `yaml:"matches,omitempty"`
+}
+
+// CatalogPolicy is the validated, defaulted catalog configuration.
+type CatalogPolicy struct {
+	Enabled bool
+	URL     string
+	Refresh time.Duration
+	AutoTag bool
+	Matches []MatchRule
+}
+
+// CatalogPolicy validates and resolves the catalog section with defaults.
+func (cfg Config) CatalogPolicy() (CatalogPolicy, error) {
+	policy := CatalogPolicy{
+		Enabled: true,
+		URL:     DefaultCatalogURL,
+		Refresh: DefaultCatalogRefresh,
+		AutoTag: true,
+	}
+	if cfg.Catalog.Enabled != nil {
+		policy.Enabled = *cfg.Catalog.Enabled
+	}
+	if u := strings.TrimSpace(cfg.Catalog.URL); u != "" {
+		policy.URL = u
+	}
+	if rawRefresh := strings.TrimSpace(cfg.Catalog.Refresh); rawRefresh != "" {
+		d, err := time.ParseDuration(rawRefresh)
+		if err != nil {
+			return CatalogPolicy{}, fmt.Errorf("catalog.refresh must be a duration: %w", err)
+		}
+		if d <= 0 {
+			return CatalogPolicy{}, fmt.Errorf("catalog.refresh must be positive")
+		}
+		policy.Refresh = d
+	}
+	if cfg.Catalog.AutoTag != nil {
+		policy.AutoTag = *cfg.Catalog.AutoTag
+	}
+	if len(cfg.Catalog.Matches) > 0 {
+		matches := make([]MatchRule, 0, len(cfg.Catalog.Matches))
+		for i, rule := range cfg.Catalog.Matches {
+			model := strings.TrimSpace(rule.Model)
+			if model == "" {
+				return CatalogPolicy{}, fmt.Errorf("catalog.matches[%d].model must not be empty", i)
+			}
+			var tags map[string]string
+			if len(rule.Tags) > 0 {
+				tags = make(map[string]string, len(rule.Tags))
+				for k, v := range rule.Tags {
+					if strings.TrimSpace(k) == "" {
+						return CatalogPolicy{}, fmt.Errorf("catalog.matches[%d].tags key must not be empty", i)
+					}
+					if strings.TrimSpace(v) == "" {
+						return CatalogPolicy{}, fmt.Errorf("catalog.matches[%d].tags[%q] value must not be empty", i, k)
+					}
+					tags[k] = v
+				}
+			}
+			matches = append(matches, MatchRule{
+				Provider: strings.TrimSpace(rule.Provider),
+				Type:     strings.TrimSpace(rule.Type),
+				Model:    model,
+				Ref:      strings.TrimSpace(rule.Ref),
+				Tags:     tags,
+			})
+		}
+		policy.Matches = matches
+	}
+	return policy, nil
 }
 
 type DatabaseConfig struct {
@@ -618,6 +720,9 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, err
 	}
 	if _, err := cfg.HubMode(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.CatalogPolicy(); err != nil {
 		return nil, err
 	}
 	for name := range cfg.Hub.Remotes {
