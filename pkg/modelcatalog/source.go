@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultCatalogURL = "https://models.dev/models.json"
+	defaultCatalogURL  = "https://models.dev/models.json"
 	defaultHTTPTimeout = 10 * time.Second
 	defaultCacheTTL    = 24 * time.Hour
 )

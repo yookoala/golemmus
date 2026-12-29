@@ -18,6 +18,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/executor/podman"
 	"github.com/yookoala/golemmus/pkg/executor/ssh"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/wire"
@@ -195,6 +196,7 @@ type supervisorConfig struct {
 	ExecutorRunner       ssh.Runner
 	PodmanRunner         podman.Runner
 	DefaultLocalExecutor bool
+	ModelResolver        *modelcatalog.Resolver
 
 	// TitleSummarizeTimeout bounds one hub-side session title summarization
 	// (summarizer.go); zero selects DefaultTitleSummarizeTimeout.
@@ -216,6 +218,8 @@ type supervisor struct {
 	// model is preferred at summarization time. See summarizer.go.
 	titleRoute *provider.ProviderConfig
 	titleModel string
+
+	modelResolver *modelcatalog.Resolver
 
 	mu             sync.Mutex
 	runtimes       map[string]*Runtime
@@ -243,10 +247,19 @@ func newSupervisor(cfg supervisorConfig) *supervisor {
 		cfg.TitleSummarizeTimeout = DefaultTitleSummarizeTimeout
 	}
 	titleRoute, titleModel, _ := defaultTitleRoute(cfg.AppConfig)
+	resolver := cfg.ModelResolver
+	if resolver == nil && cfg.AppConfig != nil {
+		var err error
+		resolver, err = modelcatalog.NewResolverFromConfig(cfg.AppConfig, cfg.Logger)
+		if err != nil {
+			cfg.Logger.Warn("failed to initialize model catalog resolver", "error", err)
+		}
+	}
 	return &supervisor{
 		cfg:            cfg,
 		titleRoute:     titleRoute,
 		titleModel:     titleModel,
+		modelResolver:  resolver,
 		runtimes:       make(map[string]*Runtime),
 		attachRuntimes: make(map[string]*Runtime),
 		executors:      make(map[string]*executorEntry),
@@ -477,11 +490,12 @@ func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agen
 		return nil, err
 	}
 	cfg := agent.AgentConfig{
-		Context:   s.cfg.Context,
-		ActorType: agent.ActorTypeAgent,
-		AppConfig: s.cfg.AppConfig,
-		Logger:    s.cfg.Logger,
-		Skills:    skills,
+		Context:       s.cfg.Context,
+		ActorType:     agent.ActorTypeAgent,
+		AppConfig:     s.cfg.AppConfig,
+		Logger:        s.cfg.Logger,
+		Skills:        skills,
+		ModelResolver: s.modelResolver,
 	}
 	if params.SystemPrompt != "" {
 		cfg.SystemPrompt = params.SystemPrompt
