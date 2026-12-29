@@ -1,14 +1,18 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"gopkg.in/yaml.v3"
 )
@@ -544,5 +548,244 @@ default_provider: static
 	}
 	if got := blocking.callCount(); got != 0 {
 		t.Fatalf("static/invalid restore calls invoked GetModelIds %d times, want 0", got)
+	}
+}
+
+type fakeAgentCatalog struct {
+	entries map[string]modelcatalog.Entry
+}
+
+func (f fakeAgentCatalog) Lookup(id string) (modelcatalog.Entry, bool) {
+	e, ok := f.entries[strings.ToLower(id)]
+	return e, ok
+}
+
+func (f fakeAgentCatalog) MatchBySuffix(suffix string) (modelcatalog.Entry, bool) {
+	for id, e := range f.entries {
+		if idx := strings.LastIndex(id, "/"); idx >= 0 && id[idx+1:] == strings.ToLower(suffix) {
+			return e, true
+		}
+	}
+	return modelcatalog.Entry{}, false
+}
+
+func TestListAllModelsEnrichesFromResolver(t *testing.T) {
+	cat := fakeAgentCatalog{entries: map[string]modelcatalog.Entry{
+		"unsloth/qwen4-35b-a3b": {
+			ID:          "unsloth/qwen4-35b-a3b",
+			Name:        "Qwen4 35B A3B",
+			Family:      "qwen4",
+			ContextSize: 262144,
+		},
+	}}
+	rules := []config.MatchRule{{
+		Model: "unsloth/Qwen4-35B-A3B-GGUF:*",
+		Ref:   "unsloth/qwen4-35b-a3b",
+	}}
+	resolver := modelcatalog.NewResolver(cat, rules, true, nil)
+
+	appConfig := &config.Config{
+		DefaultProvider: "local",
+		Providers: map[string]provider.ProviderConfig{
+			"local": {
+				Name:   "Local",
+				Type:   "llama-server",
+				Model:  "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+				Models: []string{"unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS"},
+			},
+		},
+	}
+
+	reg := newModelRegistry()
+	reg.ConfigureApp(appConfig)
+	reg.SetModelResolver(resolver)
+
+	models := reg.ListAllModels()
+	if len(models) != 1 {
+		t.Fatalf("len(models) = %d, want 1", len(models))
+	}
+	m := models[0]
+	if m.ID != "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS" {
+		t.Fatalf("ID mutated: %q", m.ID)
+	}
+	if m.DisplayName != "Qwen4 35B A3B" || m.Family != "qwen4" {
+		t.Fatalf("DisplayName/Family = %q/%q, want Qwen4 35B A3B/qwen4", m.DisplayName, m.Family)
+	}
+	if m.Tags["quant"] != "UD_IQ3_XXS" || m.Tags["vendor"] != "unsloth" {
+		t.Fatalf("Tags = %#v", m.Tags)
+	}
+}
+
+func TestListAllModelsWithoutResolverKeepsRawIDs(t *testing.T) {
+	appConfig := &config.Config{
+		DefaultProvider: "local",
+		Providers: map[string]provider.ProviderConfig{
+			"local": {
+				Name:   "Local",
+				Type:   "llama-server",
+				Model:  "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+				Models: []string{"b-model", "a-model"},
+			},
+		},
+	}
+
+	reg := newModelRegistry()
+	reg.ConfigureApp(appConfig)
+
+	models := reg.ListAllModels()
+	if len(models) != 2 || models[0].ID != "a-model" || models[1].ID != "b-model" {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+	for _, m := range models {
+		if m.DisplayName != "" || m.Family != "" || len(m.Tags) != 0 {
+			t.Fatalf("expected zero enrichment without resolver, got %+v", m)
+		}
+	}
+}
+
+func TestListAllModelsEnrichesQuantVariantsSeparately(t *testing.T) {
+	cat := fakeAgentCatalog{entries: map[string]modelcatalog.Entry{
+		"unsloth/qwen4-35b-a3b": {
+			ID:   "unsloth/qwen4-35b-a3b",
+			Name: "Qwen4 35B A3B",
+		},
+	}}
+	rules := []config.MatchRule{{
+		Model: "unsloth/Qwen4-35B-A3B-GGUF:*",
+		Ref:   "unsloth/qwen4-35b-a3b",
+	}}
+	resolver := modelcatalog.NewResolver(cat, rules, true, nil)
+
+	appConfig := &config.Config{
+		DefaultProvider: "local",
+		Providers: map[string]provider.ProviderConfig{
+			"local": {
+				Name: "Local",
+				Type: "llama-server",
+				Models: []string{
+					"unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M",
+					"unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+				},
+			},
+		},
+	}
+
+	reg := newModelRegistry()
+	reg.ConfigureApp(appConfig)
+	reg.SetModelResolver(resolver)
+
+	models := reg.ListAllModels()
+	if len(models) != 2 {
+		t.Fatalf("len(models) = %d, want 2", len(models))
+	}
+	if models[0].DisplayName != "Qwen4 35B A3B" || models[1].DisplayName != "Qwen4 35B A3B" {
+		t.Fatalf("expected shared display name, got %q and %q", models[0].DisplayName, models[1].DisplayName)
+	}
+	if models[0].Tags["quant"] != "Q4_K_M" || models[1].Tags["quant"] != "UD_IQ3_XXS" {
+		t.Fatalf("expected distinct quant tags, got %#v and %#v", models[0].Tags, models[1].Tags)
+	}
+}
+
+func TestResolveContextSizeCatalogFallback(t *testing.T) {
+	zeroProv := &contextSizeProvider{size: 0}
+	provider.Index.Register(zeroProv)
+
+	cat := fakeAgentCatalog{entries: map[string]modelcatalog.Entry{
+		"unsloth/qwen4-35b-a3b": {
+			ID:          "unsloth/qwen4-35b-a3b",
+			Name:        "Qwen4 35B A3B",
+			ContextSize: 262144,
+		},
+	}}
+	rules := []config.MatchRule{{
+		Model: "unsloth/Qwen4-35B-A3B-GGUF:*",
+		Ref:   "unsloth/qwen4-35b-a3b",
+	}}
+	resolver := modelcatalog.NewResolver(cat, rules, true, nil)
+
+	appConfig := &config.Config{
+		DefaultProvider: "local",
+		Providers: map[string]provider.ProviderConfig{
+			"local": {
+				Name:  "Local",
+				Type:  "context-size-test",
+				Model: "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+			},
+		},
+	}
+
+	reg := newModelRegistry()
+	reg.ConfigureApp(appConfig)
+	reg.SetModelResolver(resolver)
+
+	if got := reg.ResolveContextSize(5); got != 262144 {
+		t.Fatalf("provider 0 fallback = %d, want 262144", got)
+	}
+
+	// Provider-reported > 0 always wins over catalog.
+	zeroProv.size = 4096
+	reg.FlushContextSizeCache()
+	if got := reg.ResolveContextSize(5); got != 4096 {
+		t.Fatalf("provider 4096 = %d, want 4096", got)
+	}
+}
+
+func TestInspectModelEnrichesCatalogMetadataAndContextFallback(t *testing.T) {
+	prov := &contextSizeProvider{size: 0}
+	provider.Index.Register(prov)
+
+	cat := fakeAgentCatalog{entries: map[string]modelcatalog.Entry{
+		"unsloth/qwen4-35b-a3b": {
+			ID:          "unsloth/qwen4-35b-a3b",
+			Name:        "Qwen4 35B A3B",
+			Family:      "qwen4",
+			ContextSize: 262144,
+		},
+	}}
+	rules := []config.MatchRule{{
+		Model: "unsloth/Qwen4-35B-A3B-GGUF:*",
+		Ref:   "unsloth/qwen4-35b-a3b",
+		Tags:  map[string]string{"uncensored": "true"},
+	}}
+	resolver := modelcatalog.NewResolver(cat, rules, true, nil)
+
+	secretKey := "super-secret-api-key-do-not-leak"
+	appConfig := &config.Config{
+		DefaultProvider: "local",
+		Providers: map[string]provider.ProviderConfig{
+			"local": {
+				Name:   "Local",
+				Type:   "context-size-test",
+				APIKey: secretKey,
+				Model:  "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+			},
+		},
+	}
+
+	reg := newModelRegistry()
+	reg.ConfigureApp(appConfig)
+	reg.SetModelResolver(resolver)
+
+	// Provider returns 0 → catalog fills ContextSize + DisplayName + Family + Tags.
+	details := reg.InspectModel(context.Background(), "local", "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS")
+	if details.DisplayName != "Qwen4 35B A3B" || details.Family != "qwen4" || details.ContextSize != 262144 {
+		t.Fatalf("unexpected details: %+v", details)
+	}
+	if details.Tags["quant"] != "UD_IQ3_XXS" || details.Tags["uncensored"] != "true" {
+		t.Fatalf("Tags = %#v", details.Tags)
+	}
+	rawJSON, _ := json.Marshal(details)
+	if strings.Contains(string(rawJSON), secretKey) {
+		t.Fatalf("InspectModel leaked provider API key: %s", string(rawJSON))
+	}
+
+	// Provider returns 4096 → provider ContextSize wins over catalog 262144.
+	prov.size = 4096
+	details2 := reg.InspectModel(context.Background(), "local", "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS")
+	if details2.ContextSize != 4096 {
+		t.Fatalf("provider ContextSize 4096 overwritten: got %d", details2.ContextSize)
+	}
+	if details2.DisplayName != "Qwen4 35B A3B" {
+		t.Fatalf("DisplayName = %q, want Qwen4 35B A3B", details2.DisplayName)
 	}
 }

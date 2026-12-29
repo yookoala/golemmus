@@ -22,6 +22,9 @@ type ModelInfo struct {
 	ProviderKey  string
 	ProviderName string
 	IsActive     bool
+	DisplayName  string
+	Family       string
+	Tags         map[string]string
 }
 
 // Agent is a struct for constructing an agent from context, config, logger

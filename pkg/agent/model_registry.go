@@ -11,6 +11,7 @@ import (
 
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 )
 
@@ -19,6 +20,7 @@ import (
 type modelRegistry struct {
 	appConfig         *config.Config
 	db                *db.DB
+	modelResolver     *modelcatalog.Resolver
 	ioLock            *sync.RWMutex
 	activeProviderKey string
 	activeProviderCfg *provider.ProviderConfig
@@ -121,6 +123,13 @@ func (r *modelRegistry) resolveContextSizeForRoute(logger *slog.Logger, provider
 			contextSize = info.ContextSize
 		}
 	}
+	if contextSize <= 0 {
+		if resolver := r.ModelResolver(); resolver != nil {
+			if fallback := resolver.LookupContextSize(providerKey, providerCfg, modelID); fallback > 0 {
+				contextSize = fallback
+			}
+		}
+	}
 	r.contextSizeMu.Lock()
 	r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh - 1}
 	r.contextSizeMu.Unlock()
@@ -191,11 +200,18 @@ func (r *modelRegistry) ResolveContextAndTrigger(ctx context.Context, logger *sl
 		case res := <-done:
 			if res.ok {
 				contextSize = res.size
-				if contextSize > 0 {
-					r.contextSizeMu.Lock()
-					r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh}
-					r.contextSizeMu.Unlock()
+			}
+			if contextSize <= 0 {
+				if resolver := r.ModelResolver(); resolver != nil {
+					if fallback := resolver.LookupContextSize(providerKey, providerCfg, modelID); fallback > 0 {
+						contextSize = fallback
+					}
 				}
+			}
+			if contextSize > 0 {
+				r.contextSizeMu.Lock()
+				r.contextSizeCache[key] = cachedContextSize{contextSize: contextSize, turnsRemaining: turnsPerRefresh}
+				r.contextSizeMu.Unlock()
 			}
 		case <-lookupCtx.Done():
 			if ok {
@@ -221,13 +237,16 @@ func (r *modelRegistry) ResolveContextAndTrigger(ctx context.Context, logger *sl
 // ModelDetails carries live or configured metadata for a specific provider/model
 // pair without exposing provider secrets (APIKey, etc.).
 type ModelDetails struct {
-	ProviderKey  string         `json:"provider_key"`
-	ProviderName string         `json:"provider_name,omitempty"`
-	ProviderType string         `json:"provider_type,omitempty"`
-	ModelID      string         `json:"model_id"`
-	ContextSize  int            `json:"context_size,omitempty"`
-	Attributes   map[string]any `json:"attributes,omitempty"`
-	Error        string         `json:"error,omitempty"`
+	ProviderKey  string            `json:"provider_key"`
+	ProviderName string            `json:"provider_name,omitempty"`
+	ProviderType string            `json:"provider_type,omitempty"`
+	ModelID      string            `json:"model_id"`
+	DisplayName  string            `json:"display_name,omitempty"`
+	Family       string            `json:"family,omitempty"`
+	Tags         map[string]string `json:"tags,omitempty"`
+	ContextSize  int               `json:"context_size,omitempty"`
+	Attributes   map[string]any    `json:"attributes,omitempty"`
+	Error        string            `json:"error,omitempty"`
 }
 
 // InspectModel fetches metadata for a specific providerKey/modelID pair with a
@@ -271,8 +290,30 @@ func (r *modelRegistry) InspectModel(ctx context.Context, providerKey, modelID s
 	}
 	details.ProviderType = providerCfg.Type
 
+	var resolvedCatalog *modelcatalog.Resolved
+	if resolver := r.ModelResolver(); resolver != nil {
+		res := resolver.Resolve(providerKey, providerCfg, modelID)
+		resolvedCatalog = &res
+		if res.DisplayName != "" {
+			details.DisplayName = res.DisplayName
+		} else {
+			details.DisplayName = modelID
+		}
+		details.Family = res.Family
+		if len(res.Tags) > 0 {
+			tags := make(map[string]string, len(res.Tags))
+			for k, v := range res.Tags {
+				tags[k] = v
+			}
+			details.Tags = tags
+		}
+	}
+
 	providerType, ok := provider.Index.Get(providerCfg.Type)
 	if !ok {
+		if resolvedCatalog != nil && details.ContextSize <= 0 && resolvedCatalog.ContextSize > 0 {
+			details.ContextSize = resolvedCatalog.ContextSize
+		}
 		details.Error = fmt.Sprintf("unsupported provider type %q", providerCfg.Type)
 		return details
 	}
@@ -297,9 +338,7 @@ func (r *modelRegistry) InspectModel(ctx context.Context, providerKey, modelID s
 	case res := <-done:
 		if res.err != nil {
 			details.Error = res.err.Error()
-			return details
-		}
-		if res.info != nil {
+		} else if res.info != nil {
 			details.ContextSize = res.info.ContextSize
 			if len(res.info.Attributes) > 0 {
 				attrs := make(map[string]any, len(res.info.Attributes))
@@ -311,6 +350,9 @@ func (r *modelRegistry) InspectModel(ctx context.Context, providerKey, modelID s
 		}
 	case <-lookupCtx.Done():
 		details.Error = fmt.Sprintf("model info lookup timed out: %v", lookupCtx.Err())
+	}
+	if resolvedCatalog != nil && details.ContextSize <= 0 && resolvedCatalog.ContextSize > 0 {
+		details.ContextSize = resolvedCatalog.ContextSize
 	}
 	return details
 }
@@ -345,6 +387,38 @@ func (r *modelRegistry) SetDB(database *db.DB) {
 	r.ioLock.Lock()
 	r.db = database
 	r.ioLock.Unlock()
+}
+
+func (r *modelRegistry) SetModelResolver(resolver *modelcatalog.Resolver) {
+	r.ioLock.Lock()
+	r.modelResolver = resolver
+	r.ioLock.Unlock()
+}
+
+func (r *modelRegistry) ModelResolver() *modelcatalog.Resolver {
+	r.ioLock.RLock()
+	defer r.ioLock.RUnlock()
+	return r.modelResolver
+}
+
+func (r *modelRegistry) newModelInfo(key string, provConf provider.ProviderConfig, modelID, activeProviderKey, activeModel string) ModelInfo {
+	info := ModelInfo{
+		ID:           modelID,
+		ProviderKey:  key,
+		ProviderName: provConf.Name,
+		IsActive:     activeProviderKey == key && activeModel == modelID,
+	}
+	if resolver := r.ModelResolver(); resolver != nil {
+		res := resolver.Resolve(key, &provConf, modelID)
+		if res.DisplayName != "" {
+			info.DisplayName = res.DisplayName
+		} else {
+			info.DisplayName = modelID
+		}
+		info.Family = res.Family
+		info.Tags = res.Tags
+	}
+	return info
 }
 
 // SnapshotActiveRoute acquires a read lock on ioLock and returns a copy of the
@@ -471,12 +545,7 @@ drain:
 		for _, key := range missing {
 			provConf := appConfig.Providers[key]
 			if provConf.Model != "" {
-				results = append(results, ModelInfo{
-					ID:           provConf.Model,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == provConf.Model,
-				})
+				results = append(results, r.newModelInfo(key, provConf, provConf.Model, activeProviderKey, activeModel))
 			}
 		}
 	}
@@ -518,12 +587,7 @@ func (r *modelRegistry) fetchProviderModels(key string, provConf provider.Provid
 	if len(provConf.Models) > 0 {
 		models := make([]ModelInfo, 0, len(provConf.Models))
 		for _, m := range provConf.Models {
-			models = append(models, ModelInfo{
-				ID:           m,
-				ProviderKey:  key,
-				ProviderName: provConf.Name,
-				IsActive:     activeProviderKey == key && activeModel == m,
-			})
+			models = append(models, r.newModelInfo(key, provConf, m, activeProviderKey, activeModel))
 		}
 		return models
 	}
@@ -531,23 +595,13 @@ func (r *modelRegistry) fetchProviderModels(key string, provConf provider.Provid
 		if fetchedModels, err := provType.GetModelIds(&provConf); err == nil && len(fetchedModels) > 0 {
 			models := make([]ModelInfo, 0, len(fetchedModels))
 			for _, m := range fetchedModels {
-				models = append(models, ModelInfo{
-					ID:           m,
-					ProviderKey:  key,
-					ProviderName: provConf.Name,
-					IsActive:     activeProviderKey == key && activeModel == m,
-				})
+				models = append(models, r.newModelInfo(key, provConf, m, activeProviderKey, activeModel))
 			}
 			return models
 		}
 	}
 	if provConf.Model != "" {
-		return []ModelInfo{{
-			ID:           provConf.Model,
-			ProviderKey:  key,
-			ProviderName: provConf.Name,
-			IsActive:     activeProviderKey == key && activeModel == provConf.Model,
-		}}
+		return []ModelInfo{r.newModelInfo(key, provConf, provConf.Model, activeProviderKey, activeModel)}
 	}
 	return nil
 }

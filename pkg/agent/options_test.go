@@ -13,6 +13,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -294,5 +295,22 @@ func TestLightSandboxComposedSystemPromptAndDefaultSecurityContext(t *testing.T)
 	}
 	if err := tool.CheckPathPermission(ctx, "write_file", roFile); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("CheckPathPermission(write_file, roFile) error = %v, want read-only denial", err)
+	}
+}
+
+func TestOptionsFromConfigModelResolver(t *testing.T) {
+	if opts := OptionsFromConfig(AgentConfig{}); len(opts) != 0 {
+		t.Fatalf("empty AgentConfig produced %d options, want 0", len(opts))
+	}
+
+	resolver := modelcatalog.NewResolver(nil, nil, true, nil)
+	opts := OptionsFromConfig(AgentConfig{ModelResolver: resolver})
+	if len(opts) != 1 {
+		t.Fatalf("AgentConfig with ModelResolver produced %d options, want 1", len(opts))
+	}
+
+	a := NewAgent(opts...)
+	if got := a.modelRegistry.ModelResolver(); got != resolver {
+		t.Fatalf("modelRegistry.ModelResolver() = %p, want %p", got, resolver)
 	}
 }

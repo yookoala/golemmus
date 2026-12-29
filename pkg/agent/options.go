@@ -14,6 +14,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
 )
@@ -339,6 +340,7 @@ type AgentConfig struct {
 	TurnMonitor             TurnMonitor
 	EventPublisher          EventPublisher
 	TokenEstimator          func([]session.Message, []llms.Tool) int
+	ModelResolver           *modelcatalog.Resolver
 }
 
 // SubagentWatchdogOptions controls subagent nesting and inactivity handling.
@@ -363,7 +365,7 @@ func DefaultSubagentWatchdogOptions() SubagentWatchdogOptions {
 // OptionsFromConfig converts a declarative AgentConfig into options in stable
 // field order, omitting values that were not configured.
 func OptionsFromConfig(cfg AgentConfig) []AgentOption {
-	options := make([]AgentOption, 0, 17)
+	options := make([]AgentOption, 0, 18)
 	if cfg.Context != nil {
 		options = append(options, WithContext(cfg.Context))
 	}
@@ -414,6 +416,9 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 	}
 	if cfg.TokenEstimator != nil {
 		options = append(options, WithTokenEstimator(cfg.TokenEstimator))
+	}
+	if cfg.ModelResolver != nil {
+		options = append(options, WithModelResolver(cfg.ModelResolver))
 	}
 	return options
 }
@@ -584,6 +589,15 @@ func WithDB(database *db.DB) AgentOption {
 	return newAgentOption(fmt.Sprintf("set database connection (nil=%t)", database == nil), func(a *Agent) error {
 		a.spec.SetDB(database)
 		a.modelRegistry.SetDB(database)
+		return nil
+	})
+}
+
+// WithModelResolver binds an optional model catalog resolver used to enrich
+// discovered models, model inspection details, and context-size fallbacks.
+func WithModelResolver(resolver *modelcatalog.Resolver) AgentOption {
+	return newAgentOption(fmt.Sprintf("set model catalog resolver (nil=%t)", resolver == nil), func(a *Agent) error {
+		a.modelRegistry.SetModelResolver(resolver)
 		return nil
 	})
 }
