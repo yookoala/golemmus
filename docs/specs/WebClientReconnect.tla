@@ -1,4 +1,21 @@
 -------------------------- MODULE WebClientReconnect --------------------------
+
+(*
+  TLA+ specification of the golemmus browser auto-reconnect backoff controller,
+  hidden-tab retry pause, tab-wake liveness ping recovery for half-open
+  sockets, and reload auto-reattach.
+
+  Companion to:
+    - docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md
+      (in the parent repository)
+    - web/src/lib/reconnect.ts (ReconnectController, isPermanentDisconnectError,
+      isAuthRejectionError)
+    - web/src/App.tsx (visibilitychange / pageshow / online wake liveness probe
+      measurePingRTT, mount auto-connect, finishAttach, handleDisconnect)
+    - web/src/storage/hubs.ts (loadLastActiveHubId, saveLastActiveHubId,
+      updateHubLastSession, loadHubToken, clearHubToken)
+*)
+
 EXTENDS Naturals
 
 VARIABLES

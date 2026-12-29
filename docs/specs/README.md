@@ -20,6 +20,18 @@ incomplete pairs fail so nothing is silently skipped.
 | `WebDevicePairing.tla` | Web client Option 1 single-use pairing codes, Option 2 bounded pending approval requests & stream upgrade, and per-device token revocation disconnecting live connections | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
 | `WebClientReconnect.tla` | Browser auto-reconnect backoff controller, hidden-tab retry pause, tab-wake liveness ping recovery for half-open sockets, and reload auto-reattach | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
 | `MultiClientSessionControl.tla` | Multi-client Co-Driver shared session control: cold-restore serialization, cooldown safety, serialized concurrent `send` with busy-race queue diversion, sequenced `EventKindUserPrompt` convergence & optimistic rollback, and caller-scoped `EventKindSelection` isolation | `docs/plans/2026-12-23.005-multi-client-shared-session-control-plan.md` (in the parent repository) |
+| `ModelCatalog.tla` | Model catalog cache & ETag revalidation (`Source.Load`), ordered cumulative rule resolution & auto-tagging (`Resolver.Resolve`), provider-wins context-size fallback (`modelRegistry`), and non-blocking async startup wiring | `docs/plans/2026-12-06.002-model-catalog-plan.md`, `docs/decisions/009-model-catalog.md` (in the parent repository) |
+
+## `QueueStateMachine.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `state`, `attempts`, `paused`, `doingItem` | `pkg/hub/queue.go` (`Queue`, `QueueItem`) |
+| `ActionRemove`, `ActionPause`, `ActionUnpause` | `pkg/hub/queue.go` (`Queue.Remove`, `Queue.SetPaused`) |
+| `ActionManualSend`, `ActionAutoAdvance`, `ActionPark` | `pkg/hub/queue.go` (`Queue.MarkSending`, `Queue.MarkSendingAuto`, `Queue.ExhaustedTodo`, `Queue.ParkTodo`), `pkg/hub/hook.go` (`turnHook.autoAdvanceOrNotice`) |
+| `ActionCancelDemote`, `ActionBranchOutPendingUser`, `ActionBranchOutDone`, `ActionReplyReset` | `pkg/hub/queue.go` (`Queue.DemoteDoingToTodo`, `Queue.DemoteDoingToTodoOnError`, `Queue.DemoteDoingItem`, `Queue.MarkPendingUser`, `Queue.MarkDone`, `Queue.ResetPendingUserOnReply`), `pkg/hub/hook.go` (`turnHook.onTurnIdle`, `turnHook.fireBranchOut`) |
+| `ActionRewindDemote`, `ActionRewindRevertDone` | `pkg/hub/queue.go` (`Queue.RewindUndo`, `Queue.RewindUndoTurns`), `pkg/hub/rewind.go` (`Hub.handleRewindExecute`) |
+| `TypeOK`, `OneDoing`, `CapHolds` | `pkg/hub/queue_test.go`, `pkg/hub/hook_test.go` |
 
 ## `TurnRunner.tla` <-> Go Correspondence
 
@@ -96,6 +108,18 @@ incomplete pairs fail so nothing is silently skipped.
 | `ClientReplayEvent`, `ClientSubscribeGapReconcile`, `clientPrompts`, `clientReceiving`, `clientActiveTurn` | `pkg/hub/hub.go` (`handleSubscribe`), `pkg/ui/tui/session_update.go` (`handleAgentEvent` `EventKindUserPrompt` idempotency, tail reordering, and hub-authoritative `ActiveTurnID` adoption) |
 | `cmdOwner`, `selDeliveredTo`, `hubModel`, `clientModel`, `ClientRequestSelection`, `HubDeliverSelection`, `ClientSelectModel` | `pkg/hub/hub.go` (`commandOwners`, `registerCommandOwner`, `takeCommandOwner`, `clearCommandOwner`, `Runtime.record` `EventKindSelection` with `owner.attachesTo(rt)` guard, `EventKindModelState` journal broadcast) |
 | `SingleColdRestore`, `CooldownSafety`, `NoDualActiveTurn`, `PromptAndReceivingConvergence`, `SelectionCallerIsolation`, `InFlightSendEventuallyResolves`, `AttachedClientsEventuallyCatchUp` | `pkg/hub/multi_client_test.go`, `pkg/ui/tui/multi_user_tui_test.go` |
+
+## `ModelCatalog.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `memSnap`, `CatalogLookup`, `CatalogMatchBySuffix` | `pkg/modelcatalog/catalog.go` (`Catalog` interface: `Lookup`, `MatchBySuffix`; `Entry` struct) |
+| `diskState`, `diskSnap`, `diskEtag`, `loadState`, `StartLoadFromFreshCache`, `StartLoadFetch`, `FinishLoad304`, `FinishLoad200`, `FinishLoadFail`, `CacheExpire` | `pkg/modelcatalog/source.go` (`Source` struct: `Load`, `Lookup`, `MatchBySuffix`, `mu sync.RWMutex`, `etag`, `fetchedAt`) |
+| `RuleMatches`, `AutoTagFor` | `pkg/modelcatalog/glob.go` (`MatchGlob`), `pkg/modelcatalog/autotag.go` (`AutoTags`) |
+| `CumulativeRef`, `CumulativeRuleQuant`, `CatalogContextFor`, `ResolveModel`, `lastResolved` | `pkg/modelcatalog/resolver.go` (`Resolver` struct: `Resolve`, `LookupContextSize`, `normalize`) |
+| `providerCtx`, `cachedCtx`, `inspectedCtx`, `inspectedName`, `ResolveContextSize`, `InspectModelContext` | `pkg/agent/model_registry.go` (`modelRegistry` struct: `SetModelResolver`, `newModelInfo`, `resolveContextSizeForRoute`, `InspectModel`, `contextSizeCache`) |
+| Non-blocking interleaved `StartLoadFetch` + `ResolveModel` / `ResolveContextSize` / `InspectModelContext` | `pkg/modelcatalog/wiring.go` (`NewResolverFromConfig`), `pkg/hub/supervisor.go` (`newSupervisor`, `supervisor.newAgent`) |
+| `FreshCacheSkipsFetch`, `StalePreservedOnFailure`, `RuleTagsBeatAutoTags`, `LastNonEmptyRefWins`, `ProviderContextWins`, `BestEffortNeverFails`, `AsyncLoadEventuallySettles` | `pkg/modelcatalog/source_test.go`, `pkg/modelcatalog/resolver_test.go`, `pkg/agent/model_registry_test.go`, `pkg/modelcatalog/wiring_test.go` |
 
 ## Running TLC locally
 

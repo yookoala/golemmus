@@ -1,4 +1,24 @@
 --------------------------- MODULE WebDevicePairing ---------------------------
+
+(*
+  TLA+ specification of golemmus web client device pairing (Option 1 single-use
+  codes, Option 2 bounded pending approval requests & stream upgrade) and
+  per-device token revocation.
+
+  Companion to:
+    - docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md
+      (in the parent repository)
+    - pkg/hub/pairing.go (PairingManager.CreatePairingCode, RedeemPairingCode,
+      SubmitApprovalRequest, ApprovePairingRequest, DenyPairingRequest,
+      MaxPendingApprovalRequests)
+    - pkg/hub/server.go (Daemon.authenticatePairRequest, handoffReader,
+      ServeStream, HubAuthenticator)
+    - pkg/db/device_token.go (PairedDevice, LookupActivePairedDeviceByHash,
+      RevokePairedDevice)
+    - pkg/hub/pairing_rpc.go (handleDevicesRevoke)
+    - pkg/hub/hub.go (disconnectDevice)
+*)
+
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS

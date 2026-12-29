@@ -4,13 +4,21 @@
   TLA+ specification of the golemmus turnRunner loop, opportunistic session
   pause state machine (active -> pausing -> paused -> active), and immediately
   connected subsystems:
-    - operationGate & out-of-band control ops (/pause, /unpause, Cancel)
-    - Checkpoints CP1 (pre-compaction / pre-route-resolve),
-                  CP2 (post-stream / pre-tool-batch),
-                  CP3 (inter-turn hub control plane: turnHook & wakeups)
-    - Context-carried PauseScope / PauseParticipant protocol (subagents and
-      pause-aware tools joining, reporting draining/paused, and leaving)
-    - Sleep-safe DB session lease renewal across LaptopSleep / LaptopWake
+    - pkg/agent/turn_runner.go (turnRunner.RunTurnWithOutcome): Checkpoints
+      CP1 (pre-compaction / pre-route-resolve), CP2 (post-stream /
+      pre-tool-batch), and tool execution rounds
+    - pkg/agent/operation_gate.go (operationGate): out-of-band control ops
+      (/pause, /unpause, Cancel)
+    - pkg/agent/pause.go (PauseState, pauseController) & pkg/tool/pause.go
+      (PauseScope, PauseParticipant, WithPauseScope, PauseScopeFrom) &
+      pkg/agent/agent.go, pkg/agent/subagent.go: context-carried participant
+      join/drain/pause/leave protocol
+    - pkg/agent/stall.go (toolStallChecker): stall micro-judge lifecycle
+    - pkg/hub/hook.go (turnHook): Checkpoint CP3 inter-turn hub control plane
+      (hook deferral & buffered wakeups while paused)
+    - pkg/db/session.go (RenewConversationSessionLease) &
+      pkg/hub/persistence.go (coordinator): sleep-safe DB session lease
+      renewal across LaptopSleep / LaptopWake
 
   Model with:
       tlc -workers auto -cleanup -config docs/specs/TurnRunner.cfg docs/specs/TurnRunner.tla

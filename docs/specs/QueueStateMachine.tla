@@ -3,10 +3,17 @@
 (*
   TLA+ specification of the golemmus instruction queue state machine.
 
-  Companion to ../docs/decisions/012-queue-state-machine.md.
+  Companion to:
+    - docs/decisions/012-queue-state-machine.md (in the parent repository)
+    - pkg/hub/queue.go (Queue, QueueItem, Remove, SetPaused, MarkSending,
+      MarkSendingAuto, ParkTodo, ExhaustedTodo, MarkPendingUser, MarkDone,
+      DemoteDoingToTodo, DemoteDoingToTodoOnError, DemoteDoingItem,
+      ResetPendingUserOnReply, RewindUndo, RewindUndoTurns)
+    - pkg/hub/hook.go (turnHook, onTurnIdle, fireBranchOut, autoAdvanceOrNotice)
+    - pkg/hub/rewind.go (handleRewindExecute)
 
   Model with:
-      java -jar tla2tools.jar -config queue.cfg QueueStateMachine.tla
+      java -jar tla2tools.jar -config QueueStateMachine.cfg QueueStateMachine.tla
 
   Every action below corresponds to one method or hook step in the Go
   implementation (pkg/hub/queue.go and the turn-end hook). Item text,
@@ -182,7 +189,7 @@ Spec == Init /\ [][Next]_vars
 FairSpec == Spec /\ WF_vars(Next)
 
 THEOREM Spec => []Invariant
-  (* Verified by TLC against queue.cfg. If this fails, the state
+  (* Verified by TLC against QueueStateMachine.cfg. If this fails, the state
      machine in Go must be fixed, not the spec relaxed. *)
 
 =================================
