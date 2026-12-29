@@ -21,6 +21,7 @@ incomplete pairs fail so nothing is silently skipped.
 | `WebClientReconnect.tla` | Browser auto-reconnect backoff controller, hidden-tab retry pause, tab-wake liveness ping recovery for half-open sockets, and reload auto-reattach | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
 | `MultiClientSessionControl.tla` | Multi-client Co-Driver shared session control: cold-restore serialization, cooldown safety, serialized concurrent `send` with busy-race queue diversion, sequenced `EventKindUserPrompt` convergence & optimistic rollback, and caller-scoped `EventKindSelection` isolation | `docs/plans/2026-12-23.005-multi-client-shared-session-control-plan.md` (in the parent repository) |
 | `ModelCatalog.tla` | Model catalog cache & ETag revalidation (`Source.Load`), ordered cumulative rule resolution & auto-tagging (`Resolver.Resolve`), provider-wins context-size fallback (`modelRegistry`), and non-blocking async startup wiring | `docs/plans/2026-12-06.002-model-catalog-plan.md`, `docs/decisions/009-model-catalog.md` (in the parent repository) |
+| `ToolSearch.tla` | Lazy tool loading (`off`/`auto`/`always`), deterministic KV-cache-friendly `InfoForContext` ordering, BM25/regex/direct-select `tool_search`, `CanUseTool` security isolation, direct-call auto-activation, and `RestoreHistory` rehydration | `docs/plans/2026-12-29.002-lazy-tool-loading-and-tool-search-plan.md` (in the parent repository) |
 
 ## `QueueStateMachine.tla` <-> Go Correspondence
 
@@ -120,6 +121,18 @@ incomplete pairs fail so nothing is silently skipped.
 | `providerCtx`, `cachedCtx`, `inspectedCtx`, `inspectedName`, `ResolveContextSize`, `InspectModelContext` | `pkg/agent/model_registry.go` (`modelRegistry` struct: `SetModelResolver`, `newModelInfo`, `resolveContextSizeForRoute`, `InspectModel`, `contextSizeCache`) |
 | Non-blocking interleaved `StartLoadFetch` + `ResolveModel` / `ResolveContextSize` / `InspectModelContext` | `pkg/modelcatalog/wiring.go` (`NewResolverFromConfig`), `pkg/hub/supervisor.go` (`newSupervisor`, `supervisor.newAgent`) |
 | `FreshCacheSkipsFetch`, `StalePreservedOnFailure`, `RuleTagsBeatAutoTags`, `LastNonEmptyRefWins`, `ProviderContextWins`, `BestEffortNeverFails`, `AsyncLoadEventuallySettles` | `pkg/modelcatalog/source_test.go`, `pkg/modelcatalog/resolver_test.go`, `pkg/agent/model_registry_test.go`, `pkg/modelcatalog/wiring_test.go` |
+
+## `ToolSearch.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `registered`, `deferred`, `permitted` | `pkg/tool/tool.go` (`Registry`, `ToolMeta`, `RegisterWithOptions`, `SetDeferred`, `CanUseTool`) |
+| `lazyMode`, `aboveThreshold`, `autoEvaluated`, `lazyActive`, `EvalAutoThreshold` | `pkg/config/config.go` (`ToolsConfig`, `LazyLoadConfig`, `LazyLoadPolicy`, `Config.LazyLoadPolicy`), `pkg/agent/turn_runner.go` (`turnRunner.resolveLazyMode`) |
+| `loadedOrder`, `ActiveTools`, `ActiveToolsFor`, `SearchToolIncluded` | `pkg/tool/tool.go` (`Registry.loaded`, `Registry.loadedOrder`, `Registry.InfoForContext`, `Registry.DeferredNamesForContext`) |
+| `SearchBM25`, `SearchRegex`, `DirectSelect` | `pkg/tool/search.go` (`SearchBM25`, `SearchRegex`, `ParseDirectSelect`), `pkg/tool/tool_search.go` (`ToolSearchTool`, `ToolSearchTool.Use`) |
+| `DirectCallAutoActivate` | `pkg/tool/tool.go` (`Registry.UseWithOutcome`, `Registry.Activate`) |
+| `RestoreFromHistory` | `pkg/agent/agent.go` (`Agent.RestoreHistory`, `rehydrateLoadedTools`) |
+| `SecurityIsolation`, `PrefixStability`, `NoDuplicateActiveTools`, `SearchToolPresenceInvariant`, `LoadedSubsetOfDeferredAndPermitted` | `pkg/tool/tool_test.go`, `pkg/tool/search_test.go`, `pkg/tool/tool_search_test.go`, `pkg/agent/tool_search_test.go` |
 
 ## Running TLC locally
 
