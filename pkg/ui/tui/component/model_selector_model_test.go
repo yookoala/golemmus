@@ -732,3 +732,58 @@ func TestModelSelectorInspectDetailPage(t *testing.T) {
 		t.Fatalf("esc in detail view should return to list without canceling selector: inspecting=%t cmd=%v", model.IsInspecting(), escCmd)
 	}
 }
+
+func TestModelSelectorInspectRendersCatalogMetadata(t *testing.T) {
+	model := NewModelSelectorModel([]agent.SelectionOption{
+		{
+			ID:          "opt-1",
+			Label:       "Qwen4 35B A3B [UD_IQ3_XXS]",
+			Description: "local · UD_IQ3_XXS · unsloth",
+			ProviderKey: "local",
+			ModelID:     "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+		},
+	})
+	model.InspectEnabled = true
+	model.SetSize(100, 14)
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRight})
+
+	// Enriched details render Name, Family, and Tags.
+	model.SetInspectDetails("opt-1", agent.ModelDetails{
+		ProviderKey:  "local",
+		ProviderName: "local",
+		ProviderType: "llama-server",
+		ModelID:      "unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+		DisplayName:  "Qwen4 35B A3B",
+		Family:       "qwen4",
+		Tags: map[string]string{
+			"uncensored": "true",
+			"vendor":     "unsloth",
+			"quant":      "UD_IQ3_XXS",
+		},
+		ContextSize: 262144,
+	})
+	enriched := ansi.Strip(strings.Join(model.inspectBodyLines(90), "\n"))
+	for _, want := range []string{
+		"Name: Qwen4 35B A3B",
+		"Model: unsloth/Qwen4-35B-A3B-GGUF:UD_IQ3_XXS",
+		"Family: qwen4",
+		"Tags: UD_IQ3_XXS · unsloth · uncensored",
+	} {
+		if !strings.Contains(enriched, want) {
+			t.Errorf("enriched inspectBodyLines missing %q:\n%s", want, enriched)
+		}
+	}
+
+	// Unenriched details omit Name, Family, and Tags cleanly.
+	model.SetInspectDetails("opt-1", agent.ModelDetails{
+		ProviderKey:  "openai",
+		ProviderName: "OpenAI",
+		ModelID:      "gpt-4o",
+	})
+	plain := ansi.Strip(strings.Join(model.inspectBodyLines(90), "\n"))
+	for _, forbidden := range []string{"Name:", "Family:", "Tags:"} {
+		if strings.Contains(plain, forbidden) {
+			t.Errorf("plain inspectBodyLines unexpectedly contained %q:\n%s", forbidden, plain)
+		}
+	}
+}

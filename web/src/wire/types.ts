@@ -463,6 +463,9 @@ export interface ModelDetails {
   provider_name?: string;
   provider_type?: string;
   model_id: string;
+  display_name?: string;
+  family?: string;
+  tags?: Record<string, string>;
   context_size?: number;
   attributes?: Record<string, unknown>;
   error?: string;

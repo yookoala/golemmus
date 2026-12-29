@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/modelcatalog"
 )
 
 const (
@@ -663,11 +664,21 @@ func (m ModelSelectorModel) inspectBodyLines(innerWidth int) []string {
 		contextText = fmt.Sprintf("%s tokens (%s)", formatIntWithCommas(d.ContextSize), formatCompactTokenCount(d.ContextSize))
 	}
 
-	rows := []string{
-		formatKV("Model", modelID, valStyle),
+	rows := make([]string, 0, 8)
+	if name := strings.TrimSpace(d.DisplayName); name != "" && name != modelID {
+		rows = append(rows, formatKV("Name", name, valStyle))
+	}
+	rows = append(rows, formatKV("Model", modelID, valStyle))
+	if family := strings.TrimSpace(d.Family); family != "" {
+		rows = append(rows, formatKV("Family", family, valStyle))
+	}
+	if tagSummary := modelcatalog.FormatTagSummary(d.Tags); tagSummary != "" {
+		rows = append(rows, formatKV("Tags", tagSummary, valStyle))
+	}
+	rows = append(rows,
 		formatKV("Provider", providerText, valStyle),
 		formatKV("Context", contextText, valStyle),
-	}
+	)
 	if d.Error != "" {
 		rows = append(rows, formatKV("Error", d.Error, warnStyle))
 	}

@@ -216,6 +216,8 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .info-dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0.35rem 0.75rem; font-size: 12.5px; }
 .info-dl dt { color: var(--muted); }
 .info-dl dd { margin: 0; word-break: break-word; }
+.model-tag-list { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.model-tag-chip { display: inline-block; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 11px; background: var(--bg-panel); border: 1px solid var(--border); color: var(--fg); }
 
 /* Context usage grid */
 .ctx-headline { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; }

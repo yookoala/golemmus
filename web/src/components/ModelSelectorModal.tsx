@@ -2,6 +2,51 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import type { ModelDetails, SelectionOption, SelectionRequest } from "../wire/types";
 import { formatTokens } from "../lib/format";
 
+function tagRank(key: string): number {
+  switch (key) {
+    case "quant":
+      return 0;
+    case "vendor":
+      return 1;
+    case "uncensored":
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+function isTruthyTagValue(val: string): boolean {
+  switch (val.trim().toLowerCase()) {
+    case "true":
+    case "1":
+    case "yes":
+    case "on":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function formatModelTags(tags?: Record<string, string>): string[] {
+  if (!tags) return [];
+  const keys = Object.keys(tags).sort((a, b) => {
+    const diff = tagRank(a) - tagRank(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+  const out: string[] = [];
+  for (const k of keys) {
+    const v = (tags[k] || "").trim();
+    if (k === "quant" || k === "vendor") {
+      if (v) out.push(v);
+    } else if (k === "uncensored") {
+      if (isTruthyTagValue(v)) out.push("uncensored");
+    } else if (v) {
+      out.push(`${k}=${v}`);
+    }
+  }
+  return out;
+}
+
 export interface ModelSelectorModalProps {
   selection: SelectionRequest | null;
   loading: boolean;
@@ -130,8 +175,33 @@ export function ModelSelectorModal({
                   <div class="muted">Inspecting model…</div>
                 ) : details ? (
                   <dl class="info-dl">
+                    {details.display_name && details.display_name !== details.model_id && (
+                      <>
+                        <dt>Display Name</dt>
+                        <dd>{details.display_name}</dd>
+                      </>
+                    )}
                     <dt>Model ID</dt>
                     <dd><code>{details.model_id}</code></dd>
+                    {details.family && (
+                      <>
+                        <dt>Family</dt>
+                        <dd>{details.family}</dd>
+                      </>
+                    )}
+                    {(() => {
+                      const renderedTags = formatModelTags(details.tags);
+                      return renderedTags.length > 0 ? (
+                        <>
+                          <dt>Tags</dt>
+                          <dd class="model-tag-list">
+                            {renderedTags.map((tag) => (
+                              <span key={tag} class="model-tag-chip">{tag}</span>
+                            ))}
+                          </dd>
+                        </>
+                      ) : null;
+                    })()}
                     <dt>Provider</dt>
                     <dd>{details.provider_name || details.provider_key}</dd>
                     {details.provider_type && (
