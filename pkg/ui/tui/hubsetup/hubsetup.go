@@ -6,6 +6,7 @@ package hubsetup
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -80,6 +81,14 @@ type probeDoneMsg struct {
 	err      error
 }
 
+type installStageMsg struct {
+	stage string
+}
+
+type installUploadProgressMsg struct {
+	progress remote.UploadProgress
+}
+
 type installDoneMsg struct {
 	probe           *remote.RemoteProbe
 	shutdownWarning string
@@ -133,15 +142,21 @@ type Model struct {
 	presetName string
 
 	// Step 2: Probe & Binary
-	probe            *remote.RemoteProbe
-	prepared         *remote.PreparedBinaries
-	compatStatus     remote.CompatStatus
-	compatReason     string
+	probe              *remote.RemoteProbe
+	prepared           *remote.PreparedBinaries
+	compatStatus       remote.CompatStatus
+	compatReason       string
 	execCompatStatus   remote.CompatStatus
 	execCompatReason   string
 	clientCompatStatus remote.CompatStatus
 	clientCompatReason string
-	shutdownWarning  string
+	shutdownWarning    string
+
+	// Step 2b: Install progress streaming
+	installCh        chan tea.Msg
+	installCancel    context.CancelFunc
+	completedUploads []string
+	activeUpload     *remote.UploadProgress
 
 	// Step 3: Remote Config & Provider
 	localConfigExists bool
@@ -263,8 +278,13 @@ func Run(opts Options) error {
 	return err
 }
 
-// Close releases any temporary prepared binaries held by the model.
+// Close releases any temporary prepared binaries and cancels any in-flight
+// install goroutine held by the model.
 func (m *Model) Close() error {
+	if m.installCancel != nil {
+		m.installCancel()
+		m.installCancel = nil
+	}
 	if m.prepared != nil {
 		err := m.prepared.Close()
 		m.prepared = nil
@@ -314,7 +334,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		m.step = stepBinaryReview
 		return m, nil
+	case installStageMsg:
+		if m.step == stepInstalling {
+			m.statusMsg = msg.stage
+		}
+		return m, waitForInstallEventCmd(m.installCh)
+	case installUploadProgressMsg:
+		if m.step == stepInstalling {
+			p := msg.progress
+			if p.Done {
+				m.completedUploads = append(m.completedUploads, fmt.Sprintf("%s (%s)", p.Binary, formatByteCount(p.Total)))
+				m.activeUpload = nil
+			} else {
+				m.activeUpload = &p
+			}
+		}
+		return m, waitForInstallEventCmd(m.installCh)
 	case installDoneMsg:
+		m.installCh = nil
+		if m.installCancel != nil {
+			m.installCancel()
+			m.installCancel = nil
+		}
+		m.activeUpload = nil
 		if msg.err != nil {
 			m.errMsg = msg.err.Error()
 			m.step = stepBinaryReview
@@ -566,6 +608,8 @@ func (m Model) handleBinaryReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.step = stepInstalling
 		m.statusMsg = "Installing/updating golemmus, golemmus-hub, and golemmus-executor..."
 		m.errMsg = ""
+		m.completedUploads = nil
+		m.activeUpload = nil
 		return m, m.runInstallCmd()
 	case "s":
 		if m.compatStatus == remote.CompatOutdated || m.compatStatus == remote.CompatUpToDate {
@@ -816,16 +860,66 @@ func (m Model) runProbeCmd() tea.Cmd {
 	}
 }
 
-func (m Model) runInstallCmd() tea.Cmd {
+func waitForInstallEventCmd(ch <-chan tea.Msg) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+func (m *Model) runInstallCmd() tea.Cmd {
+	if m.installCancel != nil {
+		m.installCancel()
+		m.installCancel = nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ch := make(chan tea.Msg, 64)
+	m.installCh = ch
+	m.installCancel = cancel
+
 	runner := m.opts.Runner
 	target := m.target
 	probe := m.probe
+	presetName := m.presetName
 	var prepHub, prepExec, prepClient string
 	if m.prepared != nil {
 		prepHub = m.prepared.HubPath
 		prepExec = m.prepared.ExecutorPath
 		prepClient = m.prepared.ClientPath
 	}
+
+	// sendNonBlocking drops stale intermediate frames if the UI hasn't drained yet.
+	sendNonBlocking := func(msg tea.Msg) {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+	// sendLatest ensures important transitions (stage, Verifying, Done, installDoneMsg)
+	// are always enqueued without ever blocking the install goroutine, even if the UI
+	// has stopped draining ch. Safe because this goroutine is the sole producer.
+	sendLatest := func(msg tea.Msg) {
+		select {
+		case ch <- msg:
+			return
+		default:
+		}
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+
 	opts := remote.InstallOptions{
 		LocalHubPath:           m.opts.LocalHubPath,
 		LocalExecutorPath:      m.opts.LocalExecutorPath,
@@ -839,20 +933,34 @@ func (m Model) runInstallCmd() tea.Cmd {
 		CrossCompileFn:         m.opts.CrossCompileFn,
 		CrossCompileExecutorFn: m.opts.CrossCompileExecutorFn,
 		CrossCompileClientFn:   m.opts.CrossCompileClientFn,
+		Progress: func(stage string) {
+			sendLatest(installStageMsg{stage: stage})
+		},
+		UploadProgress: func(p remote.UploadProgress) {
+			if p.Verifying || p.Done {
+				sendLatest(installUploadProgressMsg{progress: p})
+				return
+			}
+			sendNonBlocking(installUploadProgressMsg{progress: p})
+		},
 	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+
+	go func() {
 		defer cancel()
+		defer close(ch)
 		after, err := remote.InstallOrUpdateRemoteBinaries(ctx, runner, target, probe, opts)
 		if err != nil {
-			return installDoneMsg{probe: after, err: err}
+			sendLatest(installDoneMsg{probe: after, err: err})
+			return
 		}
 		var shutdownWarning string
 		if rep, shutErr := remote.ShutdownRemoteDaemon(ctx, runner, target, after.BinaryPath, false); shutErr == nil && rep != nil && rep.Busy {
-			shutdownWarning = fmt.Sprintf("Remote daemon has %d active session(s) and was not restarted; run 'golemmus hub update %s --force' to restart it.", rep.BusySessions, m.presetName)
+			shutdownWarning = fmt.Sprintf("Remote daemon has %d active session(s) and was not restarted; run 'golemmus hub update %s --force' to restart it.", rep.BusySessions, presetName)
 		}
-		return installDoneMsg{probe: after, shutdownWarning: shutdownWarning}
-	}
+		sendLatest(installDoneMsg{probe: after, shutdownWarning: shutdownWarning})
+	}()
+
+	return waitForInstallEventCmd(ch)
 }
 
 func (m Model) runReadRemoteConfigCmd() tea.Cmd {
@@ -999,6 +1107,16 @@ func (m Model) View() string {
 
 	case stepInstalling:
 		b.WriteString(fmt.Sprintf("%s %s\n", m.spinner.View(), m.statusMsg))
+		if len(m.completedUploads) > 0 {
+			b.WriteString("\n")
+			for _, item := range m.completedUploads {
+				b.WriteString(okStyle.Render("  ✓ "+item) + "\n")
+			}
+		}
+		if m.activeUpload != nil {
+			b.WriteString("\n")
+			b.WriteString(renderUploadProgressBar(*m.activeUpload, m.width) + "\n")
+		}
 
 	case stepCheckingConfig:
 		b.WriteString(fmt.Sprintf("%s Checking remote config and testing providers on %s...\n", m.spinner.View(), m.target.Host))
@@ -1182,4 +1300,132 @@ func slugPreset(host string) string {
 		return "remote"
 	}
 	return s
+}
+
+func renderUploadProgressBar(p remote.UploadProgress, termWidth int) string {
+	var pct float64
+	if p.Total <= 0 {
+		if p.Done || p.Verifying {
+			pct = 100.0
+		}
+	} else {
+		pct = float64(p.Sent) * 100.0 / float64(p.Total)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+	}
+
+	barWidth := 24
+	if termWidth > 0 && termWidth < 64 {
+		barWidth = termWidth - 36
+		if barWidth < 10 {
+			barWidth = 10
+		}
+		if barWidth > 24 {
+			barWidth = 24
+		}
+	}
+	filled := int(math.Round(pct / 100.0 * float64(barWidth)))
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > barWidth {
+		filled = barWidth
+	}
+	bar := "[" + titleStyle.Render(strings.Repeat("█", filled)) + mutedStyle.Render(strings.Repeat("░", barWidth-filled)) + "]"
+	sizes := formatUploadSizePair(p.Sent, p.Total)
+
+	var detail string
+	switch {
+	case p.Verifying:
+		detail = mutedStyle.Render("verifying...")
+	default:
+		if rate := formatByteRate(p.Sent, p.Elapsed); rate != "" {
+			detail = mutedStyle.Render(rate)
+		}
+	}
+
+	if termWidth > 0 && termWidth < 55 {
+		line1 := fmt.Sprintf("  %s %s %5.1f%%", p.Binary, bar, pct)
+		line2 := "    " + sizes
+		if detail != "" {
+			line2 += "  " + detail
+		}
+		return line1 + "\n" + line2
+	}
+	line := fmt.Sprintf("  %-17s %s %5.1f%%  %s", p.Binary, bar, pct, sizes)
+	if detail != "" {
+		line += "  " + detail
+	}
+	return line
+}
+
+func formatByteCount(n int64) string {
+	if n <= 0 {
+		return "0 B"
+	}
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case n < kib:
+		return fmt.Sprintf("%d B", n)
+	case n < mib:
+		return fmt.Sprintf("%.1f KiB", float64(n)/kib)
+	case n < gib:
+		return fmt.Sprintf("%.1f MiB", float64(n)/mib)
+	default:
+		return fmt.Sprintf("%.2f GiB", float64(n)/gib)
+	}
+}
+
+func formatUploadSizePair(sent, total int64) string {
+	if sent < 0 {
+		sent = 0
+	}
+	if total <= 0 {
+		return formatByteCount(sent)
+	}
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case total < kib:
+		return fmt.Sprintf("%d / %d B", sent, total)
+	case total < mib:
+		return fmt.Sprintf("%.1f / %.1f KiB", float64(sent)/kib, float64(total)/kib)
+	case total < gib:
+		return fmt.Sprintf("%.1f / %.1f MiB", float64(sent)/mib, float64(total)/mib)
+	default:
+		return fmt.Sprintf("%.2f / %.2f GiB", float64(sent)/gib, float64(total)/gib)
+	}
+}
+
+func formatByteRate(bytes int64, elapsed time.Duration) string {
+	if bytes <= 0 || elapsed <= 0 {
+		return ""
+	}
+	bps := float64(bytes) / elapsed.Seconds()
+	const (
+		kib = 1024.0
+		mib = 1024.0 * kib
+		gib = 1024.0 * mib
+	)
+	switch {
+	case bps < kib:
+		return fmt.Sprintf("%.0f B/s", bps)
+	case bps < mib:
+		return fmt.Sprintf("%.1f KiB/s", bps/kib)
+	case bps < gib:
+		return fmt.Sprintf("%.1f MiB/s", bps/mib)
+	default:
+		return fmt.Sprintf("%.2f GiB/s", bps/gib)
+	}
 }

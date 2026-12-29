@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -79,6 +80,13 @@ func runCmd(m Model, cmd tea.Cmd) (Model, tea.Cmd) {
 	msg := cmd()
 	updated, next := m.Update(msg)
 	return updated.(Model), next
+}
+
+func drainCmds(m Model, cmd tea.Cmd) Model {
+	for cmd != nil {
+		m, cmd = runCmd(m, cmd)
+	}
+	return m
 }
 
 func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
@@ -170,7 +178,7 @@ func TestHubSetupFullFlowFromScratchAndNoLocalConfigOptionHidden(t *testing.T) {
 	if m.Step() != stepInstalling {
 		t.Fatalf("step = %v, want stepInstalling", m.Step())
 	}
-	m, _ = runCmd(m, cmd)
+	m = drainCmds(m, cmd)
 	if m.Step() != stepConfigMissing {
 		t.Fatalf("after install: step=%v err=%q, want stepConfigMissing", m.Step(), m.errMsg)
 	}
@@ -626,7 +634,7 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 
 	// Press Enter to install -> should reuse prepared binaries (still 1 compile each!).
 	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
-	m, _ = runCmd(m, cmd)
+	m = drainCmds(m, cmd)
 	if m.Step() != stepConfigMissing {
 		t.Fatalf("step after install = %v (err=%q), want stepConfigMissing", m.Step(), m.errMsg)
 	}
@@ -692,4 +700,223 @@ func TestHubSetupSHA256MismatchCrossCompileReuseAndNoSourceNotice(t *testing.T) 
 	if _, err := os.Stat(execTmp); !os.IsNotExist(err) {
 		t.Fatalf("expected temp exec file %s to be deleted on Esc quit", execTmp)
 	}
+}
+
+func TestHubSetupStepInstallingStreamsProgressAndRendersBar(t *testing.T) {
+	dir := t.TempDir()
+	localCfgPath := filepath.Join(dir, "config.yaml")
+
+	m := NewModel(Options{
+		SSHConfigPath:   filepath.Join(dir, "ssh_config"),
+		LocalConfigPath: localCfgPath,
+		InitialHost:     "devbox",
+	})
+	m.step = stepInstalling
+	m.statusMsg = "Installing..."
+	m.width = 80
+
+	// Stage update renders in View().
+	updated, _ := m.Update(installStageMsg{stage: "Uploading golemmus-hub (linux/amd64) to /home/a/.local/bin..."})
+	m = updated.(Model)
+	if !strings.Contains(m.View(), "Uploading golemmus-hub") {
+		t.Fatalf("expected stage message in View():\n%s", m.View())
+	}
+
+	// Active upload progress renders bar, percentage, transferred/total MiB, and rate.
+	total := int64(20 * 1024 * 1024)
+	updated, _ = m.Update(installUploadProgressMsg{
+		progress: remote.UploadProgress{
+			Binary:  "golemmus-hub",
+			Sent:    total / 2,
+			Total:   total,
+			Elapsed: 2 * time.Second,
+		},
+	})
+	m = updated.(Model)
+	view := m.View()
+	for _, want := range []string{"golemmus-hub", "50.0%", "10.0 / 20.0 MiB", "5.0 MiB/s", "█", "░"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("in-flight stepInstalling View() missing %q:\n%s", want, view)
+		}
+	}
+
+	// Verifying state renders verifying...
+	updated, _ = m.Update(installUploadProgressMsg{
+		progress: remote.UploadProgress{
+			Binary:    "golemmus-hub",
+			Sent:      total,
+			Total:     total,
+			Elapsed:   4 * time.Second,
+			Verifying: true,
+		},
+	})
+	m = updated.(Model)
+	if !strings.Contains(m.View(), "verifying...") || !strings.Contains(m.View(), "100.0%") {
+		t.Fatalf("verifying stepInstalling View() missing expected text:\n%s", m.View())
+	}
+
+	// Done moves binary into completedUploads list and clears activeUpload.
+	updated, _ = m.Update(installUploadProgressMsg{
+		progress: remote.UploadProgress{
+			Binary:  "golemmus-hub",
+			Sent:    total,
+			Total:   total,
+			Elapsed: 4 * time.Second,
+			Done:    true,
+		},
+	})
+	m = updated.(Model)
+	if m.activeUpload != nil || len(m.completedUploads) != 1 {
+		t.Fatalf("expected 1 completed upload and nil activeUpload, got active=%v completed=%v", m.activeUpload, m.completedUploads)
+	}
+	if !strings.Contains(m.View(), "✓ golemmus-hub (20.0 MiB)") {
+		t.Fatalf("expected completed binary checkmark in View():\n%s", m.View())
+	}
+
+	// Narrow width and 0-byte total render cleanly without panicking.
+	m.width = 40
+	updated, _ = m.Update(installUploadProgressMsg{
+		progress: remote.UploadProgress{
+			Binary: "golemmus-executor",
+			Sent:   0,
+			Total:  0,
+		},
+	})
+	m = updated.(Model)
+	narrowView := m.View()
+	if !strings.Contains(narrowView, "golemmus-executor") || !strings.Contains(narrowView, "0.0%") {
+		t.Fatalf("unexpected narrow zero-total View():\n%s", narrowView)
+	}
+}
+
+func TestHubSetupInstallStreamingEndToEndAndCtrlCCancel(t *testing.T) {
+	dir := t.TempDir()
+	localBin := filepath.Join(dir, "golemmus-hub")
+	localExec := filepath.Join(dir, "golemmus-executor")
+	localClient := filepath.Join(dir, "golemmus")
+	for _, p := range []string{localBin, localExec, localClient} {
+		if err := os.WriteFile(p, bytes.Repeat([]byte("X"), 4096), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=" + runtime.GOOS,
+			"ARCH=" + runtime.GOARCH,
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=0",
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=0",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=0",
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+		probeAfter: strings.Join([]string{
+			"OS=" + runtime.GOOS,
+			"ARCH=" + runtime.GOARCH,
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   filepath.Join(dir, "config.yaml"),
+		LocalHubPath:      localBin,
+		LocalExecutorPath: localExec,
+		LocalClientPath:   localClient,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+	})
+
+	// Probe -> stepBinaryReview -> Enter starts streaming install.
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepInstalling {
+		t.Fatalf("step = %v, want stepInstalling", m.Step())
+	}
+
+	// Step through streamed messages and verify we observe completed uploads before landing on stepConfigMissing.
+	sawCompleted := false
+	for cmd != nil {
+		m, cmd = runCmd(m, cmd)
+		if len(m.completedUploads) > 0 {
+			sawCompleted = true
+		}
+	}
+	if !sawCompleted {
+		t.Fatal("expected streamed completedUploads during stepInstalling")
+	}
+	if m.Step() != stepConfigMissing {
+		t.Fatalf("final step = %v (err=%q), want stepConfigMissing", m.Step(), m.errMsg)
+	}
+
+	// Verify ctrl+c during stepInstalling cancels the in-flight install context cleanly.
+	ctxCancelled := make(chan struct{})
+	blockingRunner := &blockingInstallRunner{
+		probeOut: runner.probeBefore,
+		onUpload: func(ctx context.Context) error {
+			<-ctx.Done()
+			close(ctxCancelled)
+			return ctx.Err()
+		},
+	}
+	m2 := NewModel(Options{
+		Runner:            blockingRunner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   filepath.Join(dir, "config.yaml"),
+		LocalHubPath:      localBin,
+		LocalExecutorPath: localExec,
+		LocalClientPath:   localClient,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+	})
+	m2, cmd = sendKey(m2, tea.KeyMsg{Type: tea.KeyEnter})
+	m2, _ = runCmd(m2, cmd)
+	m2, _ = sendKey(m2, tea.KeyMsg{Type: tea.KeyEnter})
+	if m2.Step() != stepInstalling {
+		t.Fatalf("m2 step = %v, want stepInstalling", m2.Step())
+	}
+	m2, _ = sendKey(m2, tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !m2.quitting {
+		t.Fatal("expected m2.quitting after ctrl+c")
+	}
+	select {
+	case <-ctxCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected in-flight install context to be cancelled on ctrl+c")
+	}
+}
+
+type blockingInstallRunner struct {
+	probeOut string
+	onUpload func(ctx context.Context) error
+}
+
+func (b *blockingInstallRunner) RunSSH(ctx context.Context, _ remote.Target, script string, _ io.Reader) (remote.SSHResult, error) {
+	if strings.Contains(script, "uname -s") {
+		return remote.SSHResult{Stdout: b.probeOut}, nil
+	}
+	return remote.SSHResult{}, b.onUpload(ctx)
+}
+
+func (b *blockingInstallRunner) StartSSHStream(_ context.Context, _ remote.Target, _ string) (io.ReadWriteCloser, error) {
+	return nil, io.EOF
 }
