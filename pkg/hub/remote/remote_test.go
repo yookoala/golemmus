@@ -1210,3 +1210,170 @@ func TestInstallOrUpdateRemoteBinariesThreadsUploadProgress(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallOrUpdateRemoteBinariesPerBinarySkip(t *testing.T) {
+	dir := t.TempDir()
+	localHub := filepath.Join(dir, "golemmus-hub")
+	localExec := filepath.Join(dir, "golemmus-executor")
+	localClient := filepath.Join(dir, "golemmus")
+	if err := os.WriteFile(localHub, []byte("HUB-DATA"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localExec, []byte("EXEC-DATA"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localClient, []byte("CLIENT-DATA"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	verifiedOut := "OS=linux\nARCH=x86_64\nBIN_DIR=/home/a/.local/bin\nBIN_EXISTS=1\nVER_JSON={\"version\":\"v0.12.5\",\"commit\":\"abc1234\",\"protocol\":1}\nEXEC_EXISTS=1\nEXEC_VER=v0.12.5 (abc1234)\nCLIENT_EXISTS=1\nCLIENT_VER=v0.12.5 (abc1234)\n"
+	probe := &RemoteProbe{OS: "linux", Arch: "x86_64", GoArch: "amd64", BinDir: "/home/a/.local/bin"}
+
+	t.Run("partial skip skips hub and installs executor and client", func(t *testing.T) {
+		runner := &fakeSSHRunner{
+			runFn: func(call fakeSSHCall) (SSHResult, error) {
+				if strings.Contains(call.script, "uname -s") {
+					return SSHResult{Stdout: verifiedOut}, nil
+				}
+				return SSHResult{}, nil
+			},
+		}
+		var stages []string
+		after, err := InstallOrUpdateRemoteBinaries(context.Background(), runner, Target{Host: "devbox"}, probe, InstallOptions{
+			LocalHubPath:      localHub,
+			LocalExecutorPath: localExec,
+			LocalClientPath:   localClient,
+			LocalGOOS:         "linux",
+			LocalGOARCH:       "amd64",
+			SkipHub:           true,
+			Progress: func(stage string) {
+				stages = append(stages, stage)
+			},
+		})
+		if err != nil {
+			t.Fatalf("InstallOrUpdateRemoteBinaries: %v", err)
+		}
+		if after == nil || !after.BinaryExists {
+			t.Fatalf("expected re-probed RemoteProbe, got %+v", after)
+		}
+		// 2 uploads (executor, client) + 1 re-probe = 3 SSH calls.
+		if len(runner.calls) != 3 {
+			t.Fatalf("expected 3 SSH calls (exec upload, client upload, re-probe), got %d", len(runner.calls))
+		}
+		if string(runner.calls[0].stdin) != "EXEC-DATA" || !strings.Contains(runner.calls[0].script, "golemmus-executor") {
+			t.Fatalf("expected first upload to be golemmus-executor, got %+v", runner.calls[0])
+		}
+		if string(runner.calls[1].stdin) != "CLIENT-DATA" || !strings.Contains(runner.calls[1].script, "golemmus") {
+			t.Fatalf("expected second upload to be golemmus, got %+v", runner.calls[1])
+		}
+		if len(stages) == 0 || stages[0] != "Skipping golemmus-hub..." {
+			t.Fatalf("expected first stage 'Skipping golemmus-hub...', got %v", stages)
+		}
+	})
+
+	t.Run("all three skipped short-circuits without SSH calls or re-probe", func(t *testing.T) {
+		runner := &fakeSSHRunner{}
+		var stages []string
+		after, err := InstallOrUpdateRemoteBinaries(context.Background(), runner, Target{Host: "devbox"}, probe, InstallOptions{
+			LocalHubPath:      localHub,
+			LocalExecutorPath: localExec,
+			LocalClientPath:   localClient,
+			LocalGOOS:         "linux",
+			LocalGOARCH:       "amd64",
+			SkipHub:           true,
+			SkipExecutor:      true,
+			SkipClient:        true,
+			Progress: func(stage string) {
+				stages = append(stages, stage)
+			},
+		})
+		if err != nil {
+			t.Fatalf("all-skipped InstallOrUpdateRemoteBinaries: %v", err)
+		}
+		if after != probe {
+			t.Fatalf("expected original probe pointer returned on all-skip, got %+v", after)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("expected 0 SSH calls when all binaries skipped, got %d", len(runner.calls))
+		}
+		wantStages := []string{"Skipping golemmus-hub...", "Skipping golemmus-executor...", "Skipping golemmus..."}
+		if strings.Join(stages, "|") != strings.Join(wantStages, "|") {
+			t.Fatalf("stages = %v, want %v", stages, wantStages)
+		}
+	})
+
+	t.Run("PrepareRemoteCheck skips hashing and cross-compiling skipped binaries", func(t *testing.T) {
+		// Same-arch skips hashing skipped binaries.
+		prepSame, err := PrepareRemoteCheck(context.Background(), probe, InstallOptions{
+			LocalHubPath:      localHub,
+			LocalExecutorPath: localExec,
+			LocalClientPath:   localClient,
+			LocalGOOS:         "linux",
+			LocalGOARCH:       "amd64",
+			SkipHub:           true,
+			SkipClient:        true,
+		})
+		if err != nil {
+			t.Fatalf("PrepareRemoteCheck same-arch skip: %v", err)
+		}
+		defer prepSame.Close()
+		if prepSame.HubSHA256 != "" || prepSame.HubPath != "" {
+			t.Fatalf("expected hub to be skipped in PrepareRemoteCheck, got %+v", prepSame)
+		}
+		if prepSame.ExecutorSHA256 == "" || prepSame.ExecutorPath != localExec {
+			t.Fatalf("expected executor to be hashed in PrepareRemoteCheck, got %+v", prepSame)
+		}
+		if prepSame.ClientSHA256 != "" || prepSame.ClientPath != "" {
+			t.Fatalf("expected client to be skipped in PrepareRemoteCheck, got %+v", prepSame)
+		}
+
+		// Cross-arch skips cross-compiling skipped binaries.
+		hubCompiles, execCompiles, clientCompiles := 0, 0, 0
+		crossProbe := &RemoteProbe{OS: "linux", GoArch: "arm64", BinDir: "/home/a/.local/bin"}
+		prepCross, err := PrepareRemoteCheck(context.Background(), crossProbe, InstallOptions{
+			LocalGOOS:    "darwin",
+			LocalGOARCH:  "arm64",
+			SkipHub:      true,
+			SkipExecutor: false,
+			SkipClient:   true,
+			CrossCompileFn: func(_ context.Context, _, _, outPath string) error {
+				hubCompiles++
+				return os.WriteFile(outPath, []byte("H"), 0o755)
+			},
+			CrossCompileExecutorFn: func(_ context.Context, _, _, outPath string) error {
+				execCompiles++
+				return os.WriteFile(outPath, []byte("E"), 0o755)
+			},
+			CrossCompileClientFn: func(_ context.Context, _, _, outPath string) error {
+				clientCompiles++
+				return os.WriteFile(outPath, []byte("C"), 0o755)
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareRemoteCheck cross-arch skip: %v", err)
+		}
+		defer prepCross.Close()
+		if hubCompiles != 0 || execCompiles != 1 || clientCompiles != 0 {
+			t.Fatalf("expected only executor to compile, got hub=%d exec=%d client=%d", hubCompiles, execCompiles, clientCompiles)
+		}
+		if prepCross.HubSHA256 != "" || prepCross.ExecutorSHA256 == "" || prepCross.ClientSHA256 != "" {
+			t.Fatalf("unexpected cross prepared digests: %+v", prepCross)
+		}
+
+		// Cross-arch with all 3 skipped produces no SHA256Notice even without local source.
+		prepAllSkip, err := PrepareRemoteCheck(context.Background(), crossProbe, InstallOptions{
+			LocalGOOS:    "darwin",
+			LocalGOARCH:  "arm64",
+			SkipHub:      true,
+			SkipExecutor: true,
+			SkipClient:   true,
+		})
+		if err != nil {
+			t.Fatalf("PrepareRemoteCheck all-skip: %v", err)
+		}
+		defer prepAllSkip.Close()
+		if prepAllSkip.SHA256Notice != "" {
+			t.Fatalf("expected empty SHA256Notice when all binaries skipped, got %q", prepAllSkip.SHA256Notice)
+		}
+	})
+}
