@@ -559,7 +559,7 @@ func TestRegistryApplyDeferralPolicy(t *testing.T) {
 
 	reg.ApplyDeferralPolicy(tool.DeferralPolicy{
 		DefaultDeferred: map[string]bool{
-			"git":                    true,
+			"git":                      true,
 			"mcp__github__list_issues": true,
 		},
 		Defer:      []string{"bash", tool.ToolSearchName},
