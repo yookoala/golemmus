@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeSSHCall struct {
@@ -19,9 +20,9 @@ type fakeSSHCall struct {
 }
 
 type fakeSSHRunner struct {
-	calls     []fakeSSHCall
-	runFn     func(call fakeSSHCall) (SSHResult, error)
-	streamFn  func(target Target, script string) (io.ReadWriteCloser, error)
+	calls    []fakeSSHCall
+	runFn    func(call fakeSSHCall) (SSHResult, error)
+	streamFn func(target Target, script string) (io.ReadWriteCloser, error)
 }
 
 func (f *fakeSSHRunner) RunSSH(_ context.Context, target Target, script string, stdin io.Reader) (SSHResult, error) {
@@ -871,7 +872,7 @@ func TestUploadRemoteBinaryAtomicVerifiesSHA256(t *testing.T) {
 				return SSHResult{Stdout: stdout.String(), Stderr: stderr.String()}, err
 			},
 		}
-		err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, remoteBinDir, "golemmus-hub", localBin)
+		err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, remoteBinDir, "golemmus-hub", localBin, nil)
 		return remoteBinDir, err
 	}
 
@@ -962,4 +963,250 @@ func TestRestartRemoteSystemdServiceIfActive(t *testing.T) {
 			t.Fatal("expected restarted=false on error")
 		}
 	})
+}
+
+type inspectingSSHRunner struct {
+	runFn func(target Target, script string, stdin io.Reader) (SSHResult, error)
+}
+
+func (r *inspectingSSHRunner) RunSSH(_ context.Context, target Target, script string, stdin io.Reader) (SSHResult, error) {
+	return r.runFn(target, script, stdin)
+}
+
+func (r *inspectingSSHRunner) StartSSHStream(_ context.Context, _ Target, _ string) (io.ReadWriteCloser, error) {
+	return nil, io.EOF
+}
+
+func TestUploadRemoteBinaryAtomicProgressLifecycle(t *testing.T) {
+	t.Run("normal upload emits initial, verifying, and done without exposing *os.File", func(t *testing.T) {
+		dir := t.TempDir()
+		localBin := filepath.Join(dir, "golemmus-hub")
+		payload := bytes.Repeat([]byte("A"), 128*1024)
+		if err := os.WriteFile(localBin, payload, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		var gotEvents []UploadProgress
+		var sawOSFile bool
+		var uploaded bytes.Buffer
+		runner := &inspectingSSHRunner{
+			runFn: func(_ Target, _ string, stdin io.Reader) (SSHResult, error) {
+				if _, ok := stdin.(*os.File); ok {
+					sawOSFile = true
+				}
+				buf := make([]byte, 16*1024)
+				for {
+					n, err := stdin.Read(buf)
+					if n > 0 {
+						uploaded.Write(buf[:n])
+					}
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						return SSHResult{}, err
+					}
+				}
+				return SSHResult{}, nil
+			},
+		}
+
+		err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, "/home/a/.local/bin", "golemmus-hub", localBin, func(p UploadProgress) {
+			gotEvents = append(gotEvents, p)
+		})
+		if err != nil {
+			t.Fatalf("uploadRemoteBinaryAtomic: %v", err)
+		}
+		if sawOSFile {
+			t.Fatal("stdin passed to RunSSH must not be *os.File when onProgress is set")
+		}
+		if !bytes.Equal(uploaded.Bytes(), payload) {
+			t.Fatalf("uploaded %d bytes, want %d", uploaded.Len(), len(payload))
+		}
+		if len(gotEvents) < 3 {
+			t.Fatalf("expected at least 3 events (initial, verifying, done), got %d: %+v", len(gotEvents), gotEvents)
+		}
+		first := gotEvents[0]
+		if first.Binary != "golemmus-hub" || first.Sent != 0 || first.Total != int64(len(payload)) || first.Verifying || first.Done {
+			t.Fatalf("unexpected initial event: %+v", first)
+		}
+		var sawVerifying bool
+		var prevSent int64
+		for _, ev := range gotEvents {
+			if ev.Sent < prevSent {
+				t.Fatalf("Sent decreased from %d to %d", prevSent, ev.Sent)
+			}
+			if ev.Sent > ev.Total {
+				t.Fatalf("Sent %d exceeded Total %d", ev.Sent, ev.Total)
+			}
+			prevSent = ev.Sent
+			if ev.Verifying {
+				sawVerifying = true
+			}
+		}
+		if !sawVerifying {
+			t.Fatalf("expected Verifying event before Done, got %+v", gotEvents)
+		}
+		last := gotEvents[len(gotEvents)-1]
+		if !last.Done || last.Sent != int64(len(payload)) || last.Total != int64(len(payload)) {
+			t.Fatalf("unexpected final event: %+v", last)
+		}
+	})
+
+	t.Run("nil callback passes *os.File directly", func(t *testing.T) {
+		dir := t.TempDir()
+		localBin := filepath.Join(dir, "golemmus-hub")
+		if err := os.WriteFile(localBin, []byte("BIN"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var sawOSFile bool
+		runner := &inspectingSSHRunner{
+			runFn: func(_ Target, _ string, stdin io.Reader) (SSHResult, error) {
+				_, sawOSFile = stdin.(*os.File)
+				_, _ = io.Copy(io.Discard, stdin)
+				return SSHResult{}, nil
+			},
+		}
+		if err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, "/home/a/.local/bin", "golemmus-hub", localBin, nil); err != nil {
+			t.Fatalf("uploadRemoteBinaryAtomic(nil): %v", err)
+		}
+		if !sawOSFile {
+			t.Fatal("expected *os.File stdin when onProgress is nil")
+		}
+	})
+
+	t.Run("error path does not emit Done", func(t *testing.T) {
+		dir := t.TempDir()
+		localBin := filepath.Join(dir, "golemmus-hub")
+		if err := os.WriteFile(localBin, []byte("PAYLOAD"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var gotEvents []UploadProgress
+		runner := &inspectingSSHRunner{
+			runFn: func(_ Target, _ string, stdin io.Reader) (SSHResult, error) {
+				_, _ = io.Copy(io.Discard, stdin)
+				return SSHResult{Stderr: "checksum mismatch"}, errors.New("exit status 1")
+			},
+		}
+		err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, "/home/a/.local/bin", "golemmus-hub", localBin, func(p UploadProgress) {
+			gotEvents = append(gotEvents, p)
+		})
+		if err == nil {
+			t.Fatal("expected error from failed upload")
+		}
+		for _, ev := range gotEvents {
+			if ev.Done {
+				t.Fatalf("must not emit Done on error, got %+v", gotEvents)
+			}
+		}
+	})
+
+	t.Run("zero-byte file completes safely", func(t *testing.T) {
+		dir := t.TempDir()
+		localBin := filepath.Join(dir, "empty-bin")
+		if err := os.WriteFile(localBin, nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var gotEvents []UploadProgress
+		runner := &inspectingSSHRunner{
+			runFn: func(_ Target, _ string, stdin io.Reader) (SSHResult, error) {
+				_, _ = io.Copy(io.Discard, stdin)
+				return SSHResult{}, nil
+			},
+		}
+		err := uploadRemoteBinaryAtomic(context.Background(), runner, Target{Host: "devbox"}, "/home/a/.local/bin", "empty-bin", localBin, func(p UploadProgress) {
+			gotEvents = append(gotEvents, p)
+		})
+		if err != nil {
+			t.Fatalf("zero-byte upload failed: %v", err)
+		}
+		if len(gotEvents) != 3 || !gotEvents[1].Verifying || !gotEvents[2].Done {
+			t.Fatalf("unexpected events for zero-byte file: %+v", gotEvents)
+		}
+	})
+
+	t.Run("throttling limits intermediate callbacks and emits after interval", func(t *testing.T) {
+		data := bytes.Repeat([]byte("x"), 1024)
+		var events []UploadProgress
+		pr := &progressReader{
+			r:        bytes.NewReader(data),
+			binName:  "golemmus-hub",
+			total:    int64(len(data)),
+			start:    time.Now(),
+			lastEmit: time.Now(),
+			throttle: 15 * time.Millisecond,
+			onProgress: func(p UploadProgress) {
+				events = append(events, p)
+			},
+		}
+		buf := make([]byte, 256)
+		// Rapid reads within throttle window should be suppressed.
+		if _, err := pr.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pr.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("expected 0 throttled events during rapid reads, got %d", len(events))
+		}
+		// After throttle window passes, next read emits progress.
+		time.Sleep(20 * time.Millisecond)
+		if _, err := pr.Read(buf); err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 1 || events[0].Sent != 768 || events[0].Verifying {
+			t.Fatalf("expected 1 intermediate event at 768 bytes, got %+v", events)
+		}
+		// Drain to EOF -> must emit Verifying.
+		if _, err := io.ReadAll(pr); err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 2 || !events[1].Verifying || events[1].Sent != 1024 {
+			t.Fatalf("expected Verifying event at EOF, got %+v", events)
+		}
+	})
+}
+
+func TestInstallOrUpdateRemoteBinariesThreadsUploadProgress(t *testing.T) {
+	dir := t.TempDir()
+	localHub := filepath.Join(dir, "golemmus-hub")
+	localExec := filepath.Join(dir, "golemmus-executor")
+	localClient := filepath.Join(dir, "golemmus")
+	for _, p := range []string{localHub, localExec, localClient} {
+		if err := os.WriteFile(p, []byte("BIN-DATA"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifiedOut := "OS=linux\nARCH=x86_64\nBIN_DIR=/home/a/.local/bin\nBIN_EXISTS=1\nVER_JSON={\"version\":\"v0.12.5\",\"commit\":\"abc1234\",\"protocol\":1}\nEXEC_EXISTS=1\nEXEC_VER=v0.12.5 (abc1234)\nCLIENT_EXISTS=1\nCLIENT_VER=v0.12.5 (abc1234)\n"
+	runner := &fakeSSHRunner{
+		runFn: func(call fakeSSHCall) (SSHResult, error) {
+			if strings.Contains(call.script, "uname -s") {
+				return SSHResult{Stdout: verifiedOut}, nil
+			}
+			return SSHResult{}, nil
+		},
+	}
+	doneBins := make(map[string]bool)
+	probe := &RemoteProbe{OS: "linux", Arch: "x86_64", GoArch: "amd64", BinDir: "/home/a/.local/bin"}
+	_, err := InstallOrUpdateRemoteBinaries(context.Background(), runner, Target{Host: "devbox"}, probe, InstallOptions{
+		LocalHubPath:      localHub,
+		LocalExecutorPath: localExec,
+		LocalClientPath:   localClient,
+		LocalGOOS:         "linux",
+		LocalGOARCH:       "amd64",
+		UploadProgress: func(p UploadProgress) {
+			if p.Done {
+				doneBins[p.Binary] = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("InstallOrUpdateRemoteBinaries: %v", err)
+	}
+	for _, name := range []string{"golemmus-hub", "golemmus-executor", "golemmus"} {
+		if !doneBins[name] {
+			t.Fatalf("missing Done UploadProgress for %s (got %v)", name, doneBins)
+		}
+	}
 }

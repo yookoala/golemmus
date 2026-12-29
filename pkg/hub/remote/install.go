@@ -15,9 +15,20 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/yookoala/golemmus/pkg/wire"
 )
+
+// UploadProgress reports byte-level progress for a single remote binary upload.
+type UploadProgress struct {
+	Binary    string
+	Sent      int64
+	Total     int64
+	Elapsed   time.Duration
+	Verifying bool // true once all bytes have been piped and remote is verifying SHA-256 + mv
+	Done      bool // true once remote upload and verification succeeded
+}
 
 // ProviderCheckResult mirrors the JSON item returned by `golemmus-hub check-config`
 // and `golemmus-hub test-provider`.
@@ -58,6 +69,7 @@ type InstallOptions struct {
 	CrossCompileExecutorFn func(ctx context.Context, goos, goarch, outPath string) error
 	CrossCompileClientFn   func(ctx context.Context, goos, goarch, outPath string) error
 	Progress               func(stage string)
+	UploadProgress         func(UploadProgress)
 }
 
 // PreparedBinaries holds expected SHA-256 digests and any temporary binaries
@@ -334,7 +346,7 @@ func installOneRemoteBinary(
 		if info, err := os.Stat(preparedPath); err == nil && !info.IsDir() {
 			if !requireStatic || isStaticBinaryFile(preparedPath) {
 				opts.emit(fmt.Sprintf("Uploading %s (%s/%s) to %s...", binName, probe.OS, probe.GoArch, probe.BinDir))
-				if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, preparedPath); err != nil {
+				if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, preparedPath, opts.UploadProgress); err != nil {
 					return err
 				}
 				installed = true
@@ -347,7 +359,7 @@ func installOneRemoteBinary(
 		if info, err := os.Stat(localBinPath); err == nil && !info.IsDir() {
 			if !requireStatic || isStaticBinaryFile(localBinPath) {
 				opts.emit(fmt.Sprintf("Uploading local %s (%s/%s) to %s...", binName, probe.OS, probe.GoArch, probe.BinDir))
-				if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, localBinPath); err != nil {
+				if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, localBinPath, opts.UploadProgress); err != nil {
 					return err
 				}
 				installed = true
@@ -372,7 +384,7 @@ func installOneRemoteBinary(
 		}
 		if err := buildFn(ctx, probe.OS, probe.GoArch, tmpPath); err == nil {
 			opts.emit(fmt.Sprintf("Uploading cross-compiled %s to %s...", binName, probe.BinDir))
-			if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, tmpPath); err != nil {
+			if err := uploadRemoteBinaryAtomic(ctx, runner, target, probe.BinDir, binName, tmpPath, opts.UploadProgress); err != nil {
 				return err
 			}
 			installed = true
@@ -461,7 +473,61 @@ func isStaticBinaryFile(binPath string) bool {
 	return !bytes.Contains(data, []byte("/ld-linux")) && !bytes.Contains(data, []byte("/ld-musl"))
 }
 
-func uploadRemoteBinaryAtomic(ctx context.Context, runner SSHRunner, target Target, binDir, binName, localPath string) error {
+const uploadProgressThrottle = 50 * time.Millisecond
+
+// progressReader wraps an io.Reader (intentionally NOT implementing *os.File)
+// so os/exec streams chunks through Go and invokes onProgress with throttled
+// byte counts plus a Verifying notification at EOF.
+type progressReader struct {
+	r          io.Reader
+	binName    string
+	total      int64
+	sent       int64
+	start      time.Time
+	lastEmit   time.Time
+	throttle   time.Duration
+	onProgress func(UploadProgress)
+	verifying  bool
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.sent += int64(n)
+	}
+	sent := pr.sent
+	if pr.total > 0 && sent > pr.total {
+		sent = pr.total
+	}
+	if err == io.EOF {
+		if !pr.verifying {
+			pr.verifying = true
+			pr.onProgress(UploadProgress{
+				Binary:    pr.binName,
+				Sent:      sent,
+				Total:     pr.total,
+				Elapsed:   time.Since(pr.start),
+				Verifying: true,
+			})
+		}
+		return n, err
+	}
+	if n > 0 {
+		now := time.Now()
+		if now.Sub(pr.lastEmit) >= pr.throttle {
+			pr.lastEmit = now
+			pr.onProgress(UploadProgress{
+				Binary:  pr.binName,
+				Sent:    sent,
+				Total:   pr.total,
+				Elapsed: now.Sub(pr.start),
+			})
+		}
+	}
+	return n, err
+}
+
+func uploadRemoteBinaryAtomic(ctx context.Context, runner SSHRunner, target Target, binDir, binName, localPath string, onProgress func(UploadProgress)) error {
 	expectedSHA256, err := FileSHA256(localPath)
 	if err != nil {
 		return fmt.Errorf("checksum local binary %s: %w", localPath, err)
@@ -471,6 +537,30 @@ func uploadRemoteBinaryAtomic(ctx context.Context, runner SSHRunner, target Targ
 		return fmt.Errorf("open local binary %s: %w", localPath, err)
 	}
 	defer f.Close()
+
+	var stdin io.Reader = f
+	var total int64
+	var start time.Time
+	if onProgress != nil {
+		if info, statErr := f.Stat(); statErr == nil {
+			total = info.Size()
+		}
+		start = time.Now()
+		onProgress(UploadProgress{
+			Binary: binName,
+			Sent:   0,
+			Total:  total,
+		})
+		stdin = &progressReader{
+			r:          f,
+			binName:    binName,
+			total:      total,
+			start:      start,
+			lastEmit:   start,
+			throttle:   uploadProgressThrottle,
+			onProgress: onProgress,
+		}
+	}
 
 	dest := path.Join(binDir, binName)
 	// $$ must expand in remote sh so concurrent uploads use distinct temp files.
@@ -484,9 +574,18 @@ func uploadRemoteBinaryAtomic(ctx context.Context, runner SSHRunner, target Targ
 		ShellSingleQuote(binName),
 		ShellSingleQuote(dest),
 	)
-	res, err := runner.RunSSH(ctx, target, script, f)
+	res, err := runner.RunSSH(ctx, target, script, stdin)
 	if err != nil {
 		return fmt.Errorf("upload %s to %s: %w (stderr: %s)", binName, dest, err, strings.TrimSpace(res.Stderr))
+	}
+	if onProgress != nil {
+		onProgress(UploadProgress{
+			Binary:  binName,
+			Sent:    total,
+			Total:   total,
+			Elapsed: time.Since(start),
+			Done:    true,
+		})
 	}
 	return nil
 }
