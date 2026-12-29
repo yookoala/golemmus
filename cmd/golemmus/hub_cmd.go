@@ -133,6 +133,8 @@ func newHubUpdateCommand() *cobra.Command {
 	var allFlag bool
 	var forceFlag bool
 	var checkFlag bool
+	var onlyFlag []string
+	var skipFlag []string
 	cmd := &cobra.Command{
 		Use:   "update [target]",
 		Short: "Update remote golemmus, golemmus-hub, and golemmus-executor binaries over SSH",
@@ -143,6 +145,10 @@ func newHubUpdateCommand() *cobra.Command {
 			}
 			if !allFlag && len(args) == 0 {
 				return errors.New("specify a remote target (preset name or ssh:// URI) or pass --all")
+			}
+			excluded, err := parseHubUpdateBinaryFlags(onlyFlag, skipFlag)
+			if err != nil {
+				return err
 			}
 
 			cfgPath := filepath.Join(os.ExpandEnv("$HOME"), ".config", "golemmus", "config.yaml")
@@ -230,6 +236,7 @@ func newHubUpdateCommand() *cobra.Command {
 					localFullVersion:  localFullVer,
 					force:             forceFlag,
 					checkOnly:         checkFlag,
+					excluded:          excluded,
 				}); err != nil {
 					fmt.Fprintf(out, "  Error: %v\n", err)
 					if firstErr == nil {
@@ -243,7 +250,75 @@ func newHubUpdateCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&allFlag, "all", false, "Update all configured remote presets in hub.remotes")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Force reinstall even if up to date, and restart busy remote daemons")
 	cmd.Flags().BoolVar(&checkFlag, "check", false, "Check remote versions without installing or restarting")
+	cmd.Flags().StringSliceVar(&onlyFlag, "only", nil, "Only update specified binaries (hub, executor, client; comma-separated or repeatable)")
+	cmd.Flags().StringSliceVar(&skipFlag, "skip", nil, "Skip specified binaries even if outdated or --force is set (hub, executor, client; comma-separated or repeatable)")
 	return cmd
+}
+
+type binarySkipSet struct {
+	hub      bool
+	executor bool
+	client   bool
+}
+
+func (s binarySkipSet) any() bool {
+	return s.hub || s.executor || s.client
+}
+
+func normalizeRemoteBinaryName(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "hub", "golemmus-hub":
+		return "hub", nil
+	case "executor", "golemmus-executor":
+		return "executor", nil
+	case "client", "golemmus":
+		return "client", nil
+	default:
+		return "", fmt.Errorf("unknown binary %q (valid values: hub, executor, client, golemmus-hub, golemmus-executor, golemmus)", raw)
+	}
+}
+
+func parseHubUpdateBinaryFlags(only, skip []string) (binarySkipSet, error) {
+	if len(only) > 0 && len(skip) > 0 {
+		return binarySkipSet{}, errors.New("cannot specify both --only and --skip")
+	}
+	if len(only) > 0 {
+		excluded := binarySkipSet{hub: true, executor: true, client: true}
+		for _, item := range only {
+			canonical, err := normalizeRemoteBinaryName(item)
+			if err != nil {
+				return binarySkipSet{}, err
+			}
+			switch canonical {
+			case "hub":
+				excluded.hub = false
+			case "executor":
+				excluded.executor = false
+			case "client":
+				excluded.client = false
+			}
+		}
+		return excluded, nil
+	}
+	if len(skip) > 0 {
+		var excluded binarySkipSet
+		for _, item := range skip {
+			canonical, err := normalizeRemoteBinaryName(item)
+			if err != nil {
+				return binarySkipSet{}, err
+			}
+			switch canonical {
+			case "hub":
+				excluded.hub = true
+			case "executor":
+				excluded.executor = true
+			case "client":
+				excluded.client = true
+			}
+		}
+		return excluded, nil
+	}
+	return binarySkipSet{}, nil
 }
 
 type remoteUpdateConfig struct {
@@ -256,6 +331,7 @@ type remoteUpdateConfig struct {
 	localFullVersion  string
 	force             bool
 	checkOnly         bool
+	excluded          binarySkipSet
 }
 
 func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label string, target remote.Target, out io.Writer, cfg remoteUpdateConfig) error {
@@ -275,6 +351,9 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 		LocalSourceDir:    cfg.localSourceDir,
 		LocalVersion:      cfg.localVersion,
 		LocalCommit:       cfg.localCommit,
+		SkipHub:           cfg.excluded.hub,
+		SkipExecutor:      cfg.excluded.executor,
+		SkipClient:        cfg.excluded.client,
 		Progress: func(stage string) {
 			fmt.Fprintf(out, "  %s\n", stage)
 		},
@@ -289,11 +368,17 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	execStatus, execReason := remote.CheckExecutorCompatibilityWithSHA256(probe, cfg.localFullVersion, prepared.ExecutorSHA256)
 	clientStatus, clientReason := remote.CheckClientCompatibilityWithSHA256(probe, cfg.localFullVersion, prepared.ClientSHA256)
 
+	flagNote := func(excluded bool) string {
+		if excluded {
+			return " (skipped by flag)"
+		}
+		return ""
+	}
 	fmt.Fprintf(out, "  Local version:      %s\n", cfg.localFullVersion)
 	fmt.Fprintf(out, "  Remote platform:    %s/%s (%s)\n", probe.OS, probe.GoArch, probe.BinDir)
-	fmt.Fprintf(out, "  golemmus:           %s — %s\n", clientStatus, clientReason)
-	fmt.Fprintf(out, "  golemmus-hub:       %s — %s\n", hubStatus, hubReason)
-	fmt.Fprintf(out, "  golemmus-executor:  %s — %s\n", execStatus, execReason)
+	fmt.Fprintf(out, "  golemmus:           %s — %s%s\n", clientStatus, clientReason, flagNote(cfg.excluded.client))
+	fmt.Fprintf(out, "  golemmus-hub:       %s — %s%s\n", hubStatus, hubReason, flagNote(cfg.excluded.hub))
+	fmt.Fprintf(out, "  golemmus-executor:  %s — %s%s\n", execStatus, execReason, flagNote(cfg.excluded.executor))
 	if prepared.SHA256Notice != "" {
 		fmt.Fprintf(out, "  Note: %s\n", prepared.SHA256Notice)
 	}
@@ -301,12 +386,31 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	if cfg.checkOnly {
 		return nil
 	}
-	if !cfg.force && hubStatus == remote.CompatUpToDate && execStatus == remote.CompatUpToDate && clientStatus == remote.CompatUpToDate {
-		fmt.Fprintln(out, "  Already up to date.")
+
+	skipHub := cfg.excluded.hub || (!cfg.force && hubStatus == remote.CompatUpToDate)
+	skipExec := cfg.excluded.executor || (!cfg.force && execStatus == remote.CompatUpToDate)
+	skipClient := cfg.excluded.client || (!cfg.force && clientStatus == remote.CompatUpToDate)
+
+	uploadCount := 0
+	if !skipHub {
+		uploadCount++
+	}
+	if !skipExec {
+		uploadCount++
+	}
+	if !skipClient {
+		uploadCount++
+	}
+	if uploadCount == 0 {
+		if cfg.excluded.any() {
+			fmt.Fprintln(out, "  Nothing to update (all selected binaries are up to date or skipped).")
+		} else {
+			fmt.Fprintln(out, "  Already up to date.")
+		}
 		return nil
 	}
 
-	installCtx, cancelInstall := context.WithTimeout(ctx, 3*time.Minute)
+	installCtx, cancelInstall := context.WithTimeout(ctx, time.Duration(uploadCount)*3*time.Minute)
 	defer cancelInstall()
 	progressRenderer := newCLIUploadProgressRenderer(out)
 	defer progressRenderer.Finish()
@@ -320,6 +424,9 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 		LocalSourceDir:       cfg.localSourceDir,
 		LocalVersion:         cfg.localVersion,
 		LocalCommit:          cfg.localCommit,
+		SkipHub:              skipHub,
+		SkipExecutor:         skipExec,
+		SkipClient:           skipClient,
 		Progress: func(stage string) {
 			progressRenderer.Finish()
 			fmt.Fprintf(out, "  %s\n", stage)
@@ -337,29 +444,31 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 	fmt.Fprintf(out, "  Updated golemmus-hub:      %s — %s\n", newHubStatus, newHubReason)
 	fmt.Fprintf(out, "  Updated golemmus-executor: %s — %s\n", newExecStatus, newExecReason)
 
-	shutCtx, cancelShut := context.WithTimeout(ctx, 15*time.Second)
-	defer cancelShut()
-	rep, shutErr := remote.ShutdownRemoteDaemon(shutCtx, runner, target, after.BinaryPath, cfg.force)
-	if shutErr != nil {
-		fmt.Fprintf(out, "  Warning: could not shut down remote daemon automatically: %v\n", shutErr)
-		return nil
-	}
-	switch {
-	case rep.Shutdown:
-		restartCtx, cancelRestart := context.WithTimeout(ctx, 20*time.Second)
-		restarted, restartErr := remote.RestartRemoteSystemdServiceIfActive(restartCtx, runner, target)
-		cancelRestart()
-		if restartErr != nil {
-			fmt.Fprintf(out, "  Warning: remote daemon shut down, but could not restart golemmus-hub.service: %v\n", restartErr)
-		} else if restarted {
-			fmt.Fprintln(out, "  Remote golemmus-hub.service restarted with the updated binary.")
-		} else {
-			fmt.Fprintln(out, "  Remote golemmus-hub daemon shut down (next connection will launch the updated binary).")
+	if !skipHub || cfg.force {
+		shutCtx, cancelShut := context.WithTimeout(ctx, 15*time.Second)
+		defer cancelShut()
+		rep, shutErr := remote.ShutdownRemoteDaemon(shutCtx, runner, target, after.BinaryPath, cfg.force)
+		if shutErr != nil {
+			fmt.Fprintf(out, "  Warning: could not shut down remote daemon automatically: %v\n", shutErr)
+			return nil
 		}
-	case rep.Busy:
-		fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted. Re-run with --force or wait until sessions are idle.\n", rep.BusySessions)
-	case !rep.Running:
-		fmt.Fprintln(out, "  Remote golemmus-hub daemon is not currently running.")
+		switch {
+		case rep.Shutdown:
+			restartCtx, cancelRestart := context.WithTimeout(ctx, 20*time.Second)
+			restarted, restartErr := remote.RestartRemoteSystemdServiceIfActive(restartCtx, runner, target)
+			cancelRestart()
+			if restartErr != nil {
+				fmt.Fprintf(out, "  Warning: remote daemon shut down, but could not restart golemmus-hub.service: %v\n", restartErr)
+			} else if restarted {
+				fmt.Fprintln(out, "  Remote golemmus-hub.service restarted with the updated binary.")
+			} else {
+				fmt.Fprintln(out, "  Remote golemmus-hub daemon shut down (next connection will launch the updated binary).")
+			}
+		case rep.Busy:
+			fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted. Re-run with --force or wait until sessions are idle.\n", rep.BusySessions)
+		case !rep.Running:
+			fmt.Fprintln(out, "  Remote golemmus-hub daemon is not currently running.")
+		}
 	}
 	return nil
 }

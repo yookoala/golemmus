@@ -351,3 +351,234 @@ func TestHubUpdateCommandCheckUpdateForceAndAll(t *testing.T) {
 		t.Fatalf("expected cross-OS SHA-256 notice in output:\n%s", out.String())
 	}
 }
+
+func TestHubUpdatePerBinarySkipAndOnlySkipFlags(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	origRunner := newHubRemoteRunner
+	origHubBin := hubBinaryPath
+	origExecBin := executorBinaryPath
+	origClientBin := clientBinaryPath
+	origSrcDir := hubLocalSourceDir
+	origTag, origCommit := versionTag, commitHash
+	t.Cleanup(func() {
+		newHubRemoteRunner = origRunner
+		hubBinaryPath = origHubBin
+		executorBinaryPath = origExecBin
+		clientBinaryPath = origClientBin
+		hubLocalSourceDir = origSrcDir
+		versionTag, commitHash = origTag, origCommit
+	})
+
+	versionTag, commitHash = "v0.12.5", "abc1234"
+	binDir := t.TempDir()
+	localHub := filepath.Join(binDir, "golemmus-hub")
+	localExec := filepath.Join(binDir, "golemmus-executor")
+	localClient := filepath.Join(binDir, "golemmus")
+	if err := os.WriteFile(localHub, []byte("FAKE-HUB"), 0o755); err != nil {
+		t.Fatalf("write hub: %v", err)
+	}
+	if err := os.WriteFile(localExec, []byte("FAKE-STATIC-EXEC"), 0o755); err != nil {
+		t.Fatalf("write exec: %v", err)
+	}
+	if err := os.WriteFile(localClient, []byte("FAKE-CLIENT"), 0o755); err != nil {
+		t.Fatalf("write client: %v", err)
+	}
+	hubBinaryPath = func() (string, error) { return localHub, nil }
+	executorBinaryPath = func() (string, error) { return localExec, nil }
+	clientBinaryPath = func() (string, error) { return localClient, nil }
+	hubLocalSourceDir = func() string { return "" }
+
+	cfgPath := filepath.Join(home, ".config", "golemmus", "config.yaml")
+	if err := config.UpsertHubRemoteFile(cfgPath, "devbox", config.HubRemoteConfig{Host: "devbox.internal", User: "alice"}); err != nil {
+		t.Fatalf("upsert devbox: %v", err)
+	}
+
+	probeHubCurrentOthersOutdated := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=0",
+		"EXEC_VER=",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=0",
+		"CLIENT_VER=",
+	}, "\n")
+	probeAllOutdated := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.1","commit":"1111111","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=0",
+		"EXEC_VER=",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=0",
+		"CLIENT_VER=",
+	}, "\n")
+	probeAllCurrent := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=1",
+		"EXEC_VER=v0.12.5 (abc1234)",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=1",
+		"CLIENT_VER=v0.12.5 (abc1234)",
+	}, "\n")
+
+	uploadedBinaries := func(calls []string) []string {
+		var uploaded []string
+		for _, script := range calls {
+			if !strings.Contains(script, "mv -f") {
+				continue
+			}
+			switch {
+			case strings.Contains(script, "'golemmus-hub'"):
+				uploaded = append(uploaded, "hub")
+			case strings.Contains(script, "'golemmus-executor'"):
+				uploaded = append(uploaded, "executor")
+			case strings.Contains(script, "'golemmus'"):
+				uploaded = append(uploaded, "client")
+			}
+		}
+		return uploaded
+	}
+	hasCallContaining := func(calls []string, substr string) bool {
+		for _, c := range calls {
+			if strings.Contains(c, substr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Auto-skip up-to-date hub while uploading outdated executor + client, without shutting down hub.
+	t.Run("auto-skip up-to-date hub skips hub upload and daemon shutdown", func(t *testing.T) {
+		runner := &fakeHubCmdSSHRunner{
+			probeBefore: probeHubCurrentOthersOutdated,
+			probeAfter:  probeAllCurrent,
+		}
+		newHubRemoteRunner = func() remote.SSHRunner { return runner }
+		out := &bytes.Buffer{}
+		cmd := newHubCommand()
+		cmd.SetOut(out)
+		cmd.SetArgs([]string{"update", "devbox"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("hub update auto-skip: %v", err)
+		}
+		got := strings.Join(uploadedBinaries(runner.calls), ",")
+		if got != "executor,client" {
+			t.Fatalf("uploaded binaries = %q, want %q", got, "executor,client")
+		}
+		if hasCallContaining(runner.calls, "shutdown") || hasCallContaining(runner.calls, "systemctl") {
+			t.Fatalf("must not shut down or restart hub daemon when hub was skipped: %v", runner.calls)
+		}
+		if !strings.Contains(out.String(), "Skipping golemmus-hub...") {
+			t.Fatalf("expected 'Skipping golemmus-hub...' in output:\n%s", out.String())
+		}
+	})
+
+	// 2. --only executor updates only executor even when hub and client are outdated, and skips daemon shutdown.
+	t.Run("only executor updates only executor and skips daemon shutdown", func(t *testing.T) {
+		runner := &fakeHubCmdSSHRunner{
+			probeBefore: probeAllOutdated,
+			probeAfter:  probeAllCurrent,
+		}
+		newHubRemoteRunner = func() remote.SSHRunner { return runner }
+		out := &bytes.Buffer{}
+		cmd := newHubCommand()
+		cmd.SetOut(out)
+		cmd.SetArgs([]string{"update", "devbox", "--only", "golemmus-executor"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("hub update --only executor: %v", err)
+		}
+		got := strings.Join(uploadedBinaries(runner.calls), ",")
+		if got != "executor" {
+			t.Fatalf("uploaded binaries = %q, want %q", got, "executor")
+		}
+		if hasCallContaining(runner.calls, "shutdown") {
+			t.Fatalf("must not shut down hub daemon when --only executor: %v", runner.calls)
+		}
+		if !strings.Contains(out.String(), "(skipped by flag)") {
+			t.Fatalf("expected '(skipped by flag)' note in output:\n%s", out.String())
+		}
+	})
+
+	// 3. --force --skip client re-uploads hub and executor even when all are up-to-date, skips client, and force-restarts daemon.
+	t.Run("force with skip client still skips client and force restarts daemon", func(t *testing.T) {
+		runner := &fakeHubCmdSSHRunner{
+			probeBefore:  probeAllCurrent,
+			probeAfter:   probeAllCurrent,
+			shutdownResp: `{"running":true,"shutdown":true}`,
+		}
+		newHubRemoteRunner = func() remote.SSHRunner { return runner }
+		out := &bytes.Buffer{}
+		cmd := newHubCommand()
+		cmd.SetOut(out)
+		cmd.SetArgs([]string{"update", "devbox", "--force", "--skip", "CLIENT"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("hub update --force --skip CLIENT: %v", err)
+		}
+		got := strings.Join(uploadedBinaries(runner.calls), ",")
+		if got != "hub,executor" {
+			t.Fatalf("uploaded binaries = %q, want %q", got, "hub,executor")
+		}
+		if !hasCallContaining(runner.calls, "shutdown --json") {
+			t.Fatalf("expected force shutdown call, got %v", runner.calls)
+		}
+	})
+
+	// 4. --only hub when hub is already up-to-date prints nothing to update and makes no upload/shutdown calls.
+	t.Run("only up-to-date binary does not upload or restart", func(t *testing.T) {
+		runner := &fakeHubCmdSSHRunner{
+			probeBefore: probeHubCurrentOthersOutdated,
+		}
+		newHubRemoteRunner = func() remote.SSHRunner { return runner }
+		out := &bytes.Buffer{}
+		cmd := newHubCommand()
+		cmd.SetOut(out)
+		cmd.SetArgs([]string{"update", "devbox", "--only", "hub"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("hub update --only hub (up to date): %v", err)
+		}
+		if len(runner.calls) != 1 {
+			t.Fatalf("expected only 1 probe call when nothing to update, got %d", len(runner.calls))
+		}
+		if !strings.Contains(out.String(), "Nothing to update") {
+			t.Fatalf("expected 'Nothing to update' in output:\n%s", out.String())
+		}
+	})
+
+	// 5. Validation errors: combining --only and --skip, and invalid binary names.
+	t.Run("validation rejects conflicting flags and unknown binary names", func(t *testing.T) {
+		cmd := newHubCommand()
+		cmd.SetArgs([]string{"update", "devbox", "--only", "hub", "--skip", "client"})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "cannot specify both --only and --skip") {
+			t.Fatalf("conflicting --only/--skip err = %v", err)
+		}
+
+		cmd = newHubCommand()
+		cmd.SetArgs([]string{"update", "devbox", "--only", "bogus"})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "unknown binary") {
+			t.Fatalf("unknown --only err = %v", err)
+		}
+
+		cmd = newHubCommand()
+		cmd.SetArgs([]string{"update", "devbox", "--skip", "hub,invalid"})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "unknown binary") {
+			t.Fatalf("unknown --skip err = %v", err)
+		}
+	})
+}

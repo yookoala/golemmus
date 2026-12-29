@@ -725,4 +725,45 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 	if !strings.Contains(out.String(), "verified by version/commit only") {
 		t.Fatalf("expected cross-OS notice in output, got:\n%s", out.String())
 	}
+
+	// 10. Auto-skip: up-to-date hub with outdated executor/client skips hub upload and daemon shutdown.
+	probeHubCurrentOthersMissing := strings.Join([]string{
+		"OS=" + runtime.GOOS,
+		"ARCH=" + runtime.GOARCH,
+		"BIN_DIR=/home/alice/.local/bin",
+		"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+		"BIN_EXISTS=1",
+		`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+		"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+		"EXEC_EXISTS=0",
+		"EXEC_VER=",
+		"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+		"CLIENT_EXISTS=0",
+		"CLIENT_VER=",
+	}, "\n")
+	runner = &fakeHubCmdSSHRunner{
+		probeBefore: probeHubCurrentOthersMissing,
+		probeAfter:  probeCurrent,
+	}
+	newHubRemoteRunner = func() remote.SSHRunner { return runner }
+	out.Reset()
+	if err := checkAndPromptRemoteHubUpdate(context.Background(), nil, target, strings.NewReader("u\n"), out, true, false); err != nil {
+		t.Fatalf("partial auto-skip update err = %v", err)
+	}
+	for _, call := range runner.calls {
+		if strings.Contains(call, "'golemmus-hub'") && strings.Contains(call, "mv -f") {
+			t.Fatalf("must not re-upload up-to-date golemmus-hub: %q", call)
+		}
+		if strings.Contains(call, "shutdown") || strings.Contains(call, "systemctl") {
+			t.Fatalf("must not shut down or restart hub daemon when hub was skipped: %q", call)
+		}
+	}
+	if !strings.Contains(out.String(), "Skipping golemmus-hub...") {
+		t.Fatalf("expected 'Skipping golemmus-hub...' in output:\n%s", out.String())
+	}
+	for _, want := range []string{"golemmus-executor: 100%", "golemmus: 100%"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected upload progress %q in output:\n%s", want, out.String())
+		}
+	}
 }

@@ -521,7 +521,23 @@ func checkAndPromptRemoteHubUpdate(
 	choice := strings.ToLower(strings.TrimSpace(line))
 	switch choice {
 	case "", "u", "update":
-		installCtx, cancelInstall := context.WithTimeout(ctx, 3*time.Minute)
+		skipHub := hubStatus == remote.CompatUpToDate
+		skipExec := execStatus == remote.CompatUpToDate
+		skipClient := clientStatus == remote.CompatUpToDate
+		uploadCount := 0
+		if !skipHub {
+			uploadCount++
+		}
+		if !skipExec {
+			uploadCount++
+		}
+		if !skipClient {
+			uploadCount++
+		}
+		if uploadCount == 0 {
+			return nil
+		}
+		installCtx, cancelInstall := context.WithTimeout(ctx, time.Duration(uploadCount)*3*time.Minute)
 		defer cancelInstall()
 		progressRenderer := newCLIUploadProgressRenderer(out)
 		defer progressRenderer.Finish()
@@ -535,6 +551,9 @@ func checkAndPromptRemoteHubUpdate(
 			LocalSourceDir:       sourceDir,
 			LocalVersion:         localVer,
 			LocalCommit:          localCommit,
+			SkipHub:              skipHub,
+			SkipExecutor:         skipExec,
+			SkipClient:           skipClient,
 			Progress: func(stage string) {
 				progressRenderer.Finish()
 				fmt.Fprintf(out, "  %s\n", stage)
@@ -544,21 +563,23 @@ func checkAndPromptRemoteHubUpdate(
 		if installErr != nil {
 			return fmt.Errorf("update remote binaries on %s: %w", label, installErr)
 		}
-		shutCtx, cancelShut := context.WithTimeout(ctx, 15*time.Second)
-		defer cancelShut()
-		if rep, shutErr := remote.ShutdownRemoteDaemon(shutCtx, runner, rt, after.BinaryPath, false); shutErr == nil && rep != nil {
-			if rep.Busy {
-				fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted; continuing with existing daemon.\n", rep.BusySessions)
-			} else if rep.Shutdown {
-				restartCtx, cancelRestart := context.WithTimeout(ctx, 20*time.Second)
-				restarted, restartErr := remote.RestartRemoteSystemdServiceIfActive(restartCtx, runner, rt)
-				cancelRestart()
-				if restartErr != nil {
-					fmt.Fprintf(out, "  Warning: remote daemon shut down, but could not restart golemmus-hub.service: %v\n", restartErr)
-				} else if restarted {
-					fmt.Fprintln(out, "  Remote golemmus-hub.service restarted cleanly.")
-				} else {
-					fmt.Fprintln(out, "  Remote golemmus-hub daemon restarted cleanly.")
+		if !skipHub {
+			shutCtx, cancelShut := context.WithTimeout(ctx, 15*time.Second)
+			defer cancelShut()
+			if rep, shutErr := remote.ShutdownRemoteDaemon(shutCtx, runner, rt, after.BinaryPath, false); shutErr == nil && rep != nil {
+				if rep.Busy {
+					fmt.Fprintf(out, "  Warning: remote daemon has %d active session(s) and was not restarted; continuing with existing daemon.\n", rep.BusySessions)
+				} else if rep.Shutdown {
+					restartCtx, cancelRestart := context.WithTimeout(ctx, 20*time.Second)
+					restarted, restartErr := remote.RestartRemoteSystemdServiceIfActive(restartCtx, runner, rt)
+					cancelRestart()
+					if restartErr != nil {
+						fmt.Fprintf(out, "  Warning: remote daemon shut down, but could not restart golemmus-hub.service: %v\n", restartErr)
+					} else if restarted {
+						fmt.Fprintln(out, "  Remote golemmus-hub.service restarted cleanly.")
+					} else {
+						fmt.Fprintln(out, "  Remote golemmus-hub daemon restarted cleanly.")
+					}
 				}
 			}
 		}
