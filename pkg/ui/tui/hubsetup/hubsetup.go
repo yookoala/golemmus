@@ -879,7 +879,23 @@ func (m *Model) runInstallCmd() tea.Cmd {
 		m.installCancel()
 		m.installCancel = nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	skipHub := m.compatStatus == remote.CompatUpToDate
+	skipExec := m.execCompatStatus == remote.CompatUpToDate
+	skipClient := m.clientCompatStatus == remote.CompatUpToDate
+	uploadCount := 0
+	if !skipHub {
+		uploadCount++
+	}
+	if !skipExec {
+		uploadCount++
+	}
+	if !skipClient {
+		uploadCount++
+	}
+	if uploadCount == 0 {
+		uploadCount = 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(uploadCount)*3*time.Minute)
 	ch := make(chan tea.Msg, 64)
 	m.installCh = ch
 	m.installCancel = cancel
@@ -934,6 +950,9 @@ func (m *Model) runInstallCmd() tea.Cmd {
 		CrossCompileFn:         m.opts.CrossCompileFn,
 		CrossCompileExecutorFn: m.opts.CrossCompileExecutorFn,
 		CrossCompileClientFn:   m.opts.CrossCompileClientFn,
+		SkipHub:                skipHub,
+		SkipExecutor:           skipExec,
+		SkipClient:             skipClient,
 		Progress: func(stage string) {
 			sendLatest(installStageMsg{stage: stage})
 		},
@@ -955,8 +974,10 @@ func (m *Model) runInstallCmd() tea.Cmd {
 			return
 		}
 		var shutdownWarning string
-		if rep, shutErr := remote.ShutdownRemoteDaemon(ctx, runner, target, after.BinaryPath, false); shutErr == nil && rep != nil && rep.Busy {
-			shutdownWarning = fmt.Sprintf("Remote daemon has %d active session(s) and was not restarted; run 'golemmus hub update %s --force' to restart it.", rep.BusySessions, presetName)
+		if !skipHub {
+			if rep, shutErr := remote.ShutdownRemoteDaemon(ctx, runner, target, after.BinaryPath, false); shutErr == nil && rep != nil && rep.Busy {
+				shutdownWarning = fmt.Sprintf("Remote daemon has %d active session(s) and was not restarted; run 'golemmus hub update %s --force' to restart it.", rep.BusySessions, presetName)
+			}
 		}
 		sendLatest(installDoneMsg{probe: after, shutdownWarning: shutdownWarning})
 	}()

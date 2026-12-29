@@ -24,6 +24,7 @@ type fakeWizardRunner struct {
 	existingConfig string
 	testOut        string
 	wroteConfig    []byte
+	uploadedBins   []string
 	pinged         bool
 	shutdownCalled bool
 }
@@ -48,6 +49,19 @@ func (f *fakeWizardRunner) RunSSH(_ context.Context, _ remote.Target, script str
 	case strings.Contains(script, "chmod 0600"):
 		if stdin != nil {
 			f.wroteConfig, _ = io.ReadAll(stdin)
+		}
+		return remote.SSHResult{}, nil
+	case strings.Contains(script, "mv -f"):
+		if stdin != nil {
+			_, _ = io.Copy(io.Discard, stdin)
+		}
+		switch {
+		case strings.Contains(script, "'golemmus-hub'"):
+			f.uploadedBins = append(f.uploadedBins, "golemmus-hub")
+		case strings.Contains(script, "'golemmus-executor'"):
+			f.uploadedBins = append(f.uploadedBins, "golemmus-executor")
+		case strings.Contains(script, "'golemmus'"):
+			f.uploadedBins = append(f.uploadedBins, "golemmus")
 		}
 		return remote.SSHResult{}, nil
 	default:
@@ -919,4 +933,89 @@ func (b *blockingInstallRunner) RunSSH(ctx context.Context, _ remote.Target, scr
 
 func (b *blockingInstallRunner) StartSSHStream(_ context.Context, _ remote.Target, _ string) (io.ReadWriteCloser, error) {
 	return nil, io.EOF
+}
+
+func TestHubSetupInstallSkipsUpToDateBinaryAndDaemonShutdown(t *testing.T) {
+	dir := t.TempDir()
+	localHub := filepath.Join(dir, "golemmus-hub")
+	localExec := filepath.Join(dir, "golemmus-executor")
+	localClient := filepath.Join(dir, "golemmus")
+	for _, p := range []string{localHub, localExec, localClient} {
+		if err := os.WriteFile(p, []byte("BIN-BYTES"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner := &fakeWizardRunner{
+		probeBefore: strings.Join([]string{
+			"OS=" + runtime.GOOS,
+			"ARCH=" + runtime.GOARCH,
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=0",
+			"EXEC_VER=",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=0",
+			"CLIENT_VER=",
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+		probeAfter: strings.Join([]string{
+			"OS=" + runtime.GOOS,
+			"ARCH=" + runtime.GOARCH,
+			"BIN_DIR=/home/alice/.local/bin",
+			"BIN_PATH=/home/alice/.local/bin/golemmus-hub",
+			"BIN_EXISTS=1",
+			`VER_JSON={"version":"v0.12.5","commit":"abc1234","protocol":1}`,
+			"EXEC_PATH=/home/alice/.local/bin/golemmus-executor",
+			"EXEC_EXISTS=1",
+			"EXEC_VER=v0.12.5 (abc1234)",
+			"CLIENT_PATH=/home/alice/.local/bin/golemmus",
+			"CLIENT_EXISTS=1",
+			"CLIENT_VER=v0.12.5 (abc1234)",
+			"CFG_PATH=/home/alice/.config/golemmus/config.yaml",
+			"CFG_EXISTS=0",
+		}, "\n"),
+	}
+
+	m := NewModel(Options{
+		Runner:            runner,
+		SSHConfigPath:     filepath.Join(dir, "ssh_config"),
+		LocalConfigPath:   filepath.Join(dir, "config.yaml"),
+		LocalHubPath:      localHub,
+		LocalExecutorPath: localExec,
+		LocalClientPath:   localClient,
+		LocalVersion:      "v0.12.5",
+		LocalCommit:       "abc1234",
+		InitialHost:       "devbox",
+	})
+
+	// Probe -> stepBinaryReview (hub is up_to_date, executor and client are missing).
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = runCmd(m, cmd)
+	if m.Step() != stepBinaryReview {
+		t.Fatalf("step = %v, want stepBinaryReview", m.Step())
+	}
+	if m.compatStatus != remote.CompatUpToDate || m.execCompatStatus != remote.CompatMissing || m.clientCompatStatus != remote.CompatMissing {
+		t.Fatalf("unexpected compat statuses: hub=%v exec=%v client=%v", m.compatStatus, m.execCompatStatus, m.clientCompatStatus)
+	}
+
+	// Enter -> stepInstalling -> skips golemmus-hub, installs executor and client, skips daemon shutdown, lands on stepConfigMissing.
+	m, cmd = sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.Step() != stepInstalling {
+		t.Fatalf("step = %v, want stepInstalling", m.Step())
+	}
+	m = drainCmds(m, cmd)
+	if m.Step() != stepConfigMissing {
+		t.Fatalf("after install: step=%v err=%q, want stepConfigMissing", m.Step(), m.errMsg)
+	}
+	if got := strings.Join(runner.uploadedBins, ","); got != "golemmus-executor,golemmus" {
+		t.Fatalf("uploaded binaries = %q, want %q", got, "golemmus-executor,golemmus")
+	}
+	if runner.shutdownCalled {
+		t.Fatal("must not call ShutdownRemoteDaemon when golemmus-hub was skipped")
+	}
 }
