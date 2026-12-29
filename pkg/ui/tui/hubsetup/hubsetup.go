@@ -272,8 +272,8 @@ func bytesTrimSpace(b []byte) []byte {
 func Run(opts Options) error {
 	p := tea.NewProgram(NewModel(opts), tea.WithAltScreen())
 	finalModel, err := p.Run()
-	if fm, ok := finalModel.(Model); ok && fm.prepared != nil {
-		_ = fm.prepared.Close()
+	if fm, ok := finalModel.(Model); ok {
+		_ = fm.Close()
 	}
 	return err
 }
@@ -610,7 +610,8 @@ func (m Model) handleBinaryReviewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		m.completedUploads = nil
 		m.activeUpload = nil
-		return m, m.runInstallCmd()
+		cmd := m.runInstallCmd()
+		return m, cmd
 	case "s":
 		if m.compatStatus == remote.CompatOutdated || m.compatStatus == remote.CompatUpToDate {
 			return m.enterConfigStep()

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mattn/go-isatty"
@@ -28,6 +29,7 @@ func writerIsTerminal(w io.Writer) bool {
 // In TTY mode it updates a single line in place using \r\x1b[K; in non-TTY
 // mode it prints clean milestone lines without control sequences.
 type cliUploadProgressRenderer struct {
+	mu            sync.Mutex
 	out           io.Writer
 	isTTY         bool
 	barWidth      int
@@ -50,7 +52,12 @@ func newCLIUploadProgressRendererWithTTY(out io.Writer, isTTY bool) *cliUploadPr
 
 // Handle renders a single upload progress update.
 func (r *cliUploadProgressRenderer) Handle(p remote.UploadProgress) {
-	if r == nil || r.out == nil {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.out == nil {
 		return
 	}
 	pct := uploadPercent(p)
@@ -64,7 +71,12 @@ func (r *cliUploadProgressRenderer) Handle(p remote.UploadProgress) {
 // Finish terminates any open carriage-return line so subsequent output (such
 // as an error message after an interrupted upload) starts on a fresh line.
 func (r *cliUploadProgressRenderer) Finish() {
-	if r == nil || r.out == nil {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.out == nil {
 		return
 	}
 	if r.isTTY && r.lineOpen {
