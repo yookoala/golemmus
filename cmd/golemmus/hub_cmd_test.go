@@ -233,6 +233,11 @@ func TestHubUpdateCommandCheckUpdateForceAndAll(t *testing.T) {
 	if !strings.Contains(out.String(), "active session(s)") || !strings.Contains(out.String(), "--force") {
 		t.Fatalf("expected busy daemon warning in output:\n%s", out.String())
 	}
+	for _, want := range []string{"golemmus-hub: 100%", "golemmus-executor: 100%", "golemmus: 100%", "done"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected upload progress output %q in hub update output:\n%s", want, out.String())
+		}
+	}
 	for _, call := range runner.calls {
 		if strings.Contains(call, "systemctl") {
 			t.Fatalf("must not invoke systemctl restart while remote daemon is busy: %q", call)

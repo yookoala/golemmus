@@ -663,6 +663,11 @@ func TestCheckAndPromptRemoteHubUpdate(t *testing.T) {
 	if len(runner.calls) < 4 || !strings.Contains(out.String(), "restarted cleanly") {
 		t.Fatalf("expected probe + hub upload + exec upload + re-probe + shutdown; calls=%d out=%q", len(runner.calls), out.String())
 	}
+	for _, want := range []string{"golemmus-hub: 100%", "golemmus-executor: 100%", "golemmus: 100%", "done"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected upload progress output %q in pre-TUI update output:\n%s", want, out.String())
+		}
+	}
 
 	// 8. Same version+commit but differing SHA-256 prompts for update.
 	probeSHAMismatch := strings.Join([]string{

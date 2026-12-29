@@ -308,6 +308,8 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 
 	installCtx, cancelInstall := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancelInstall()
+	progressRenderer := newCLIUploadProgressRenderer(out)
+	defer progressRenderer.Finish()
 	after, err := remote.InstallOrUpdateRemoteBinaries(installCtx, runner, target, probe, remote.InstallOptions{
 		LocalHubPath:         cfg.localHubPath,
 		LocalExecutorPath:    cfg.localExecutorPath,
@@ -319,8 +321,10 @@ func updateOneRemoteTarget(ctx context.Context, runner remote.SSHRunner, label s
 		LocalVersion:         cfg.localVersion,
 		LocalCommit:          cfg.localCommit,
 		Progress: func(stage string) {
+			progressRenderer.Finish()
 			fmt.Fprintf(out, "  %s\n", stage)
 		},
+		UploadProgress: progressRenderer.Handle,
 	})
 	if err != nil {
 		return err

@@ -523,6 +523,8 @@ func checkAndPromptRemoteHubUpdate(
 	case "", "u", "update":
 		installCtx, cancelInstall := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancelInstall()
+		progressRenderer := newCLIUploadProgressRenderer(out)
+		defer progressRenderer.Finish()
 		after, installErr := remote.InstallOrUpdateRemoteBinaries(installCtx, runner, rt, probe, remote.InstallOptions{
 			LocalHubPath:         localHub,
 			LocalExecutorPath:    localExec,
@@ -534,8 +536,10 @@ func checkAndPromptRemoteHubUpdate(
 			LocalVersion:         localVer,
 			LocalCommit:          localCommit,
 			Progress: func(stage string) {
+				progressRenderer.Finish()
 				fmt.Fprintf(out, "  %s\n", stage)
 			},
+			UploadProgress: progressRenderer.Handle,
 		})
 		if installErr != nil {
 			return fmt.Errorf("update remote binaries on %s: %w", label, installErr)
