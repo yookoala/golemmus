@@ -18,10 +18,10 @@ func TestMinimalFooterBarStates(t *testing.T) {
 	now := baseTime
 
 	m := NewBasicStateModelFromGlobalState(GlobalState{
-		ModelID:          "gpt-5",
-		ProviderName:     "openai",
-		ExecutorLabel:    "remote (prod)",
-		HubSpeedStats:    &agent.SpeedStats{AvgTPS: 42.5, Generations: 2},
+		ModelID:       "gpt-5",
+		ProviderName:  "openai",
+		ExecutorLabel: "remote (prod)",
+		HubSpeedStats: &agent.SpeedStats{AvgTPS: 42.5, Generations: 2},
 		SessionParticipants: []wire.SessionParticipant{
 			{UserID: "u1", DisplayName: "Alice", Role: "controller"},
 			{UserID: "u2", DisplayName: "Bob", Role: "viewer"},
