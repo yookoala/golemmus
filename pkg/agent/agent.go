@@ -13,6 +13,7 @@ import (
 	"github.com/tmc/langchaingo/llms"
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
+	"github.com/yookoala/golemmus/pkg/mcp"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -37,6 +38,7 @@ type Agent struct {
 	sess                    *session.Session
 	manager                 *session.Manager
 	modelRegistry           *modelRegistry
+	mcpManager              *mcp.Manager
 	tools                   *tool.Registry
 	events                  EventPublisher
 	gate                    *operationGate
@@ -402,6 +404,7 @@ func NewAgent(opts ...AgentOption) (a *Agent) {
 	registerGolemmusTools(a.tools, a)
 	registerSubagentTool(a.tools, a.subagents)
 	registerBashTools(a.tools, a.bashJobs)
+	a.registerMCPTools()
 	a.configureLazyLoading()
 	a.spec.SetTools(a.tools)
 	a.runner.SetTools(a.tools)
@@ -452,13 +455,127 @@ func (a *Agent) configureLazyLoading() {
 		DefaultAlgorithm: policy.DefaultAlgorithm,
 		MaxResults:       policy.MaxResults,
 	}))
-	a.tools.ApplyDeferralPolicy(tool.DeferralPolicy{
-		DefaultDeferred: defaultBuiltinDeferredTools,
-		AlwaysLoad:      policy.AlwaysLoad,
-		Defer:           policy.Defer,
-	})
+	a.applyDeferralPolicy(policy)
 	a.tools.SetLazyLoading(policy.Mode == config.LazyLoadModeAlways)
 	a.runner.SetLazyLoadPolicy(policy)
+}
+
+func (a *Agent) applyDeferralPolicy(policy config.LazyLoadPolicy) {
+	if a.tools == nil {
+		return
+	}
+	alwaysLoad := append([]string(nil), policy.AlwaysLoad...)
+	seen := make(map[string]bool, len(alwaysLoad))
+	for _, p := range alwaysLoad {
+		seen[p] = true
+	}
+	addAlwaysLoad := func(source string) {
+		if !seen[source] {
+			seen[source] = true
+			alwaysLoad = append(alwaysLoad, source)
+		}
+	}
+	if a.mcpManager != nil {
+		for _, srv := range a.mcpManager.AlwaysLoadServers() {
+			addAlwaysLoad("mcp:" + srv)
+		}
+	}
+	if appConfig := a.modelRegistry.AppConfig(); appConfig != nil {
+		for name, srv := range appConfig.MCP.Servers {
+			if srv.IsEnabled() && srv.AlwaysLoad {
+				addAlwaysLoad("mcp:" + name)
+			}
+		}
+	}
+	a.tools.ApplyDeferralPolicy(tool.DeferralPolicy{
+		DefaultDeferred: defaultBuiltinDeferredTools,
+		AlwaysLoad:      alwaysLoad,
+		Defer:           policy.Defer,
+	})
+}
+
+func (a *Agent) registerMCPTools() {
+	if a.tools == nil || a.mcpManager == nil {
+		return
+	}
+	for _, entry := range a.mcpManager.Tools() {
+		a.tools.RegisterWithOptions(
+			entry.Tool,
+			tool.WithDeferred(!entry.AlwaysLoad),
+			tool.WithSource("mcp:"+entry.Server),
+		)
+	}
+}
+
+// SyncMCPTools reconciles the agent's tool registry with the current tool set
+// reported by its MCP manager. Disconnected or removed server tools are
+// unregistered cleanly, while newly discovered tools are registered deferred
+// by default without disturbing already-activated tools in loadedOrder.
+func (a *Agent) SyncMCPTools() {
+	if a == nil || a.tools == nil || a.mcpManager == nil {
+		return
+	}
+	entries := a.mcpManager.Tools()
+	nextBySource := make(map[string]map[string]mcp.RegisteredMCPTool)
+	for _, entry := range entries {
+		src := "mcp:" + entry.Server
+		info := entry.Tool.Info()
+		if info.Function == nil || info.Function.Name == "" {
+			continue
+		}
+		if nextBySource[src] == nil {
+			nextBySource[src] = make(map[string]mcp.RegisteredMCPTool)
+		}
+		nextBySource[src][info.Function.Name] = entry
+	}
+
+	snap := a.tools.ToolMetaSnapshot()
+	existingBySource := make(map[string]map[string]bool)
+	for name, meta := range snap {
+		if strings.HasPrefix(meta.Source, "mcp:") {
+			if existingBySource[meta.Source] == nil {
+				existingBySource[meta.Source] = make(map[string]bool)
+			}
+			existingBySource[meta.Source][name] = true
+		}
+	}
+
+	// Unregister any mcp:<server> source that disappeared or had a tool removed.
+	for src, oldNames := range existingBySource {
+		nextNames := nextBySource[src]
+		if len(nextNames) == 0 {
+			a.tools.UnregisterBySource(src)
+			continue
+		}
+		removedAny := false
+		for oldName := range oldNames {
+			if _, stillPresent := nextNames[oldName]; !stillPresent {
+				removedAny = true
+				break
+			}
+		}
+		if removedAny {
+			a.tools.UnregisterBySource(src)
+		}
+	}
+
+	// Register current MCP tools (updating existing ones in place to keep loadedOrder stable).
+	for _, entry := range entries {
+		a.tools.RegisterWithOptions(
+			entry.Tool,
+			tool.WithDeferred(!entry.AlwaysLoad),
+			tool.WithSource("mcp:"+entry.Server),
+		)
+	}
+	a.applyDeferralPolicy(a.resolveLazyLoadPolicy())
+}
+
+// MCPManager returns the agent's optional MCP client manager.
+func (a *Agent) MCPManager() *mcp.Manager {
+	if a == nil {
+		return nil
+	}
+	return a.mcpManager
 }
 
 // SetSystemPrompt sets the system prompt for the agent, which is used to

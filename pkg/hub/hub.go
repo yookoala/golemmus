@@ -491,6 +491,7 @@ func (h *Hub) Close() {
 			c.beginClose()
 		}
 		h.recordPersistenceError(h.sup.closeRuntimes())
+		h.sup.closeMCPManager()
 	})
 }
 
@@ -719,6 +720,10 @@ func (h *Hub) handle(c *conn, request wire.Request) {
 		result, response.Error = h.handleDevicesList(request)
 	case wire.MethodDevicesRevoke:
 		result, response.Error = h.handleDevicesRevoke(request)
+	case wire.MethodMCPList:
+		result, response.Error = h.handleMCPList()
+	case wire.MethodMCPReconnect:
+		result, response.Error = h.handleMCPReconnect(request)
 	case wire.MethodShutdown:
 		h.shutdownMu.Lock()
 		hook := h.shutdownHook

@@ -14,6 +14,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/config"
 	"github.com/yookoala/golemmus/pkg/db"
 	"github.com/yookoala/golemmus/pkg/executor"
+	"github.com/yookoala/golemmus/pkg/mcp"
 	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/session"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -369,6 +370,7 @@ type AgentConfig struct {
 	EventPublisher          EventPublisher
 	TokenEstimator          func([]session.Message, []llms.Tool) int
 	ModelResolver           *modelcatalog.Resolver
+	MCPManager              *mcp.Manager
 }
 
 // SubagentWatchdogOptions controls subagent nesting and inactivity handling.
@@ -447,6 +449,9 @@ func OptionsFromConfig(cfg AgentConfig) []AgentOption {
 	}
 	if cfg.ModelResolver != nil {
 		options = append(options, WithModelResolver(cfg.ModelResolver))
+	}
+	if cfg.MCPManager != nil {
+		options = append(options, WithMCPManager(cfg.MCPManager))
 	}
 	return options
 }
@@ -626,6 +631,15 @@ func WithDB(database *db.DB) AgentOption {
 func WithModelResolver(resolver *modelcatalog.Resolver) AgentOption {
 	return newAgentOption(fmt.Sprintf("set model catalog resolver (nil=%t)", resolver == nil), func(a *Agent) error {
 		a.modelRegistry.SetModelResolver(resolver)
+		return nil
+	})
+}
+
+// WithMCPManager binds an optional MCP client manager whose discovered tools
+// are registered with the agent's tool registry (deferred by default).
+func WithMCPManager(manager *mcp.Manager) AgentOption {
+	return newAgentOption(fmt.Sprintf("set MCP manager (nil=%t)", manager == nil), func(a *Agent) error {
+		a.mcpManager = manager
 		return nil
 	})
 }

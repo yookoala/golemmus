@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yookoala/golemmus/pkg/agent"
+	"github.com/yookoala/golemmus/pkg/mcp"
 	"github.com/yookoala/golemmus/pkg/tool"
 	"github.com/yookoala/golemmus/pkg/transcript"
 )
@@ -96,6 +97,8 @@ const (
 	MethodPairDeny                = "pair_deny"
 	MethodDevicesList             = "devices_list"
 	MethodDevicesRevoke           = "devices_revoke"
+	MethodMCPList                 = "mcp.list"
+	MethodMCPReconnect            = "mcp.reconnect"
 )
 
 // Notification method names (hub → client, no request id).
@@ -1433,4 +1436,43 @@ type DevicesRevokeParams struct {
 type DevicesRevokeResult struct {
 	Revoked      bool `json:"revoked"`
 	Disconnected int  `json:"disconnected"`
+}
+
+// MCPServerStatus is the wire DTO for mcp.ServerStatus.
+type MCPServerStatus struct {
+	Name       string `json:"name"`
+	Transport  string `json:"transport"`
+	State      string `json:"state"`
+	ToolCount  int    `json:"tool_count"`
+	LastError  string `json:"last_error,omitempty"`
+	AlwaysLoad bool   `json:"always_load,omitempty"`
+	Enabled    bool   `json:"enabled"`
+}
+
+// MCPServerStatusFrom converts a pkg/mcp ServerStatus to its wire DTO.
+func MCPServerStatusFrom(s mcp.ServerStatus) MCPServerStatus {
+	return MCPServerStatus{
+		Name:       s.Name,
+		Transport:  s.Transport,
+		State:      string(s.State),
+		ToolCount:  s.ToolCount,
+		LastError:  s.LastError,
+		AlwaysLoad: s.AlwaysLoad,
+		Enabled:    s.Enabled,
+	}
+}
+
+// MCPListResult returns configured MCP server statuses.
+type MCPListResult struct {
+	Servers []MCPServerStatus `json:"servers"`
+}
+
+// MCPReconnectParams selects one server (or "all"/empty for all enabled servers).
+type MCPReconnectParams struct {
+	Server string `json:"server,omitempty"`
+}
+
+// MCPReconnectResult reports updated server statuses after a reconnect request.
+type MCPReconnectResult struct {
+	Servers []MCPServerStatus `json:"servers"`
 }

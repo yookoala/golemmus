@@ -18,6 +18,7 @@ import (
 	"github.com/yookoala/golemmus/pkg/executor"
 	"github.com/yookoala/golemmus/pkg/executor/podman"
 	"github.com/yookoala/golemmus/pkg/executor/ssh"
+	"github.com/yookoala/golemmus/pkg/mcp"
 	"github.com/yookoala/golemmus/pkg/modelcatalog"
 	"github.com/yookoala/golemmus/pkg/provider"
 	"github.com/yookoala/golemmus/pkg/tool"
@@ -197,6 +198,7 @@ type supervisorConfig struct {
 	PodmanRunner         podman.Runner
 	DefaultLocalExecutor bool
 	ModelResolver        *modelcatalog.Resolver
+	MCPManager           *mcp.Manager
 
 	// TitleSummarizeTimeout bounds one hub-side session title summarization
 	// (summarizer.go); zero selects DefaultTitleSummarizeTimeout.
@@ -220,6 +222,7 @@ type supervisor struct {
 	titleModel string
 
 	modelResolver *modelcatalog.Resolver
+	mcpManager    *mcp.Manager
 
 	mu             sync.Mutex
 	runtimes       map[string]*Runtime
@@ -255,15 +258,49 @@ func newSupervisor(cfg supervisorConfig) *supervisor {
 			cfg.Logger.Warn("failed to initialize model catalog resolver", "error", err)
 		}
 	}
-	return &supervisor{
+	mcpMgr := cfg.MCPManager
+	if mcpMgr == nil && cfg.AppConfig != nil && len(cfg.AppConfig.MCP.Servers) > 0 {
+		mcpMgr = mcp.NewManager(cfg.AppConfig.MCP, mcp.WithLogger(cfg.Logger))
+		mcpMgr.Start(cfg.Context)
+	}
+	sup := &supervisor{
 		cfg:            cfg,
 		titleRoute:     titleRoute,
 		titleModel:     titleModel,
 		modelResolver:  resolver,
+		mcpManager:     mcpMgr,
 		runtimes:       make(map[string]*Runtime),
 		attachRuntimes: make(map[string]*Runtime),
 		executors:      make(map[string]*executorEntry),
 	}
+	if mcpMgr != nil {
+		mcpMgr.OnToolsChanged(sup.syncAllRuntimesMCPTools)
+	}
+	return sup
+}
+
+func (s *supervisor) syncAllRuntimesMCPTools() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	runtimes := make([]*Runtime, 0, len(s.runtimes))
+	for _, rt := range s.runtimes {
+		if rt != nil && rt.Agent != nil {
+			runtimes = append(runtimes, rt)
+		}
+	}
+	s.mu.Unlock()
+	for _, rt := range runtimes {
+		rt.Agent.SyncMCPTools()
+	}
+}
+
+func (s *supervisor) closeMCPManager() {
+	if s == nil || s.mcpManager == nil {
+		return
+	}
+	_ = s.mcpManager.Close()
 }
 
 // newSupervisedHub builds a hub whose supervisor owns the runtime registry
@@ -496,6 +533,7 @@ func (s *supervisor) newAgent(directory string, params wire.AttachParams) (*agen
 		Logger:        s.cfg.Logger,
 		Skills:        skills,
 		ModelResolver: s.modelResolver,
+		MCPManager:    s.mcpManager,
 	}
 	if params.SystemPrompt != "" {
 		cfg.SystemPrompt = params.SystemPrompt
