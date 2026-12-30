@@ -1328,3 +1328,180 @@ func TestLazyLoadPolicyValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPConfigDefaultsAndValidation(t *testing.T) {
+	validYAML := `
+providers: {}
+mcp:
+  servers:
+    github:
+      command: npx
+      args: ["-y", "@modelcontextprotocol/server-github"]
+      env:
+        GITHUB_TOKEN: "${GITHUB_TOKEN}"
+      cwd: /tmp
+    docs:
+      url: https://docs.example.com/mcp
+      headers:
+        Authorization: "Bearer ${DOCS_API_KEY}"
+      always_load: true
+      timeout: 45s
+      max_output_bytes: 16384
+    legacy-sse:
+      transport: sse
+      url: http://localhost:8080/sse
+    disabled_srv:
+      enabled: false
+`
+	for _, fn := range []struct {
+		name  string
+		parse func([]byte) (*Config, error)
+	}{
+		{name: "LoadBytes", parse: LoadBytes},
+		{name: "ParseBytes", parse: ParseBytes},
+	} {
+		t.Run(fn.name, func(t *testing.T) {
+			cfg, err := fn.parse([]byte(validYAML))
+			if err != nil {
+				t.Fatalf("%s failed: %v", fn.name, err)
+			}
+			gh := cfg.MCP.Servers["github"]
+			if !gh.IsEnabled() {
+				t.Fatal("github should default to enabled=true")
+			}
+			if gh.AlwaysLoad {
+				t.Fatal("github should default to always_load=false")
+			}
+			if got := gh.EffectiveTransport(); got != MCPTransportStdio {
+				t.Fatalf("github EffectiveTransport() = %q, want %q", got, MCPTransportStdio)
+			}
+			if got, err := gh.EffectiveTimeout(); err != nil || got != DefaultMCPTimeout {
+				t.Fatalf("github EffectiveTimeout() = %v, %v; want %v", got, err, DefaultMCPTimeout)
+			}
+			if got := gh.EffectiveMaxOutputBytes(); got != DefaultMCPMaxOutputBytes {
+				t.Fatalf("github EffectiveMaxOutputBytes() = %d, want %d", got, DefaultMCPMaxOutputBytes)
+			}
+
+			docs := cfg.MCP.Servers["docs"]
+			if !docs.IsEnabled() || !docs.AlwaysLoad {
+				t.Fatalf("docs enabled=%v always_load=%v, want true/true", docs.IsEnabled(), docs.AlwaysLoad)
+			}
+			if got := docs.EffectiveTransport(); got != MCPTransportHTTP {
+				t.Fatalf("docs EffectiveTransport() = %q, want %q", got, MCPTransportHTTP)
+			}
+			if got, err := docs.EffectiveTimeout(); err != nil || got != 45*time.Second {
+				t.Fatalf("docs EffectiveTimeout() = %v, %v; want 45s", got, err)
+			}
+			if got := docs.EffectiveMaxOutputBytes(); got != 16384 {
+				t.Fatalf("docs EffectiveMaxOutputBytes() = %d, want 16384", got)
+			}
+
+			sse := cfg.MCP.Servers["legacy-sse"]
+			if got := sse.EffectiveTransport(); got != MCPTransportSSE {
+				t.Fatalf("legacy-sse EffectiveTransport() = %q, want %q", got, MCPTransportSSE)
+			}
+
+			disabled := cfg.MCP.Servers["disabled_srv"]
+			if disabled.IsEnabled() {
+				t.Fatal("disabled_srv should have IsEnabled()=false")
+			}
+		})
+	}
+
+	// ParseBytes preserves ${VAR} placeholders unexpanded on disk.
+	t.Setenv("DOCS_API_KEY", "super-secret")
+	parsed, err := ParseBytes([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	if got := parsed.MCP.Servers["docs"].Headers["Authorization"]; got != "Bearer ${DOCS_API_KEY}" {
+		t.Fatalf("ParseBytes mutated placeholder header: got %q", got)
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "invalid server name with dot",
+			raw:  "providers: {}\nmcp:\n  servers:\n    bad.name:\n      command: echo\n",
+			want: "invalid MCP server name",
+		},
+		{
+			name: "invalid server name leading dash",
+			raw:  "providers: {}\nmcp:\n  servers:\n    -bad:\n      command: echo\n",
+			want: "invalid MCP server name",
+		},
+		{
+			name: "both command and url",
+			raw:  "providers: {}\nmcp:\n  servers:\n    both:\n      command: echo\n      url: https://example.com/mcp\n",
+			want: "cannot set both command and url",
+		},
+		{
+			name: "neither command nor url when enabled",
+			raw:  "providers: {}\nmcp:\n  servers:\n    empty: {}\n",
+			want: "must set either command",
+		},
+		{
+			name: "invalid transport",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badt:\n      transport: grpc\n      url: https://example.com\n",
+			want: "transport",
+		},
+		{
+			name: "stdio with url",
+			raw:  "providers: {}\nmcp:\n  servers:\n    mismatch:\n      transport: stdio\n      url: https://example.com\n",
+			want: "cannot be combined with url",
+		},
+		{
+			name: "http with command",
+			raw:  "providers: {}\nmcp:\n  servers:\n    mismatch:\n      transport: http\n      command: echo\n",
+			want: "cannot be combined with command",
+		},
+		{
+			name: "non-http url scheme",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badscheme:\n      url: ftp://example.com/mcp\n",
+			want: "http:// or https://",
+		},
+		{
+			name: "url without host",
+			raw:  "providers: {}\nmcp:\n  servers:\n    nohost:\n      url: https:///mcp\n",
+			want: "http:// or https://",
+		},
+		{
+			name: "non-positive timeout",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badto:\n      command: echo\n      timeout: 0s\n",
+			want: "timeout must be positive",
+		},
+		{
+			name: "invalid timeout syntax",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badto:\n      command: echo\n      timeout: forever\n",
+			want: "timeout must be a duration",
+		},
+		{
+			name: "non-positive max_output_bytes",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badmax:\n      command: echo\n      max_output_bytes: 0\n",
+			want: "max_output_bytes must be positive",
+		},
+		{
+			name: "invalid env key",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badenv:\n      command: echo\n      env:\n        \"A=B\": val\n",
+			want: "mcp.servers.badenv.env",
+		},
+		{
+			name: "invalid header newline",
+			raw:  "providers: {}\nmcp:\n  servers:\n    badhdr:\n      url: https://example.com/mcp\n      headers:\n        X-Test: \"a\\nb\"\n",
+			want: "mcp.servers.badhdr.headers",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadBytes([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadBytes error = %v, want substring %q", err, tc.want)
+			}
+			if _, err := ParseBytes([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ParseBytes error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

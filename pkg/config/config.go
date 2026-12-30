@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -25,6 +26,7 @@ type Config struct {
 	Hub             HubConfig                          `yaml:"hub,omitempty"`
 	Catalog         CatalogConfig                      `yaml:"catalog,omitempty"`
 	Tools           ToolsConfig                        `yaml:"tools,omitempty"`
+	MCP             MCPConfig                          `yaml:"mcp,omitempty"`
 }
 
 // HubConfig carries the hub daemon's persistent settings. Token overrides the
@@ -461,6 +463,167 @@ func (cfg Config) LazyLoadPolicy() (LazyLoadPolicy, error) {
 	return policy, nil
 }
 
+const (
+	MCPTransportStdio = "stdio"
+	MCPTransportHTTP  = "http"
+	MCPTransportSSE   = "sse"
+
+	DefaultMCPTimeout        = 30 * time.Second
+	DefaultMCPMaxOutputBytes = 65536
+)
+
+var mcpServerNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// ValidateMCPServerName validates an mcp.servers.<name> key.
+func ValidateMCPServerName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("MCP server name must not be empty")
+	}
+	if !mcpServerNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid MCP server name %q: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$", name)
+	}
+	return nil
+}
+
+// MCPConfig configures external Model Context Protocol (MCP) servers.
+type MCPConfig struct {
+	Servers map[string]MCPServerConfig `yaml:"servers,omitempty"`
+}
+
+// MCPServerConfig configures a single external MCP server.
+type MCPServerConfig struct {
+	Transport      string            `yaml:"transport,omitempty"`
+	Command        string            `yaml:"command,omitempty"`
+	Args           []string          `yaml:"args,omitempty"`
+	Env            map[string]string `yaml:"env,omitempty"`
+	Cwd            string            `yaml:"cwd,omitempty"`
+	URL            string            `yaml:"url,omitempty"`
+	Headers        map[string]string `yaml:"headers,omitempty"`
+	Enabled        *bool             `yaml:"enabled,omitempty"`
+	AlwaysLoad     bool              `yaml:"always_load,omitempty"`
+	Timeout        string            `yaml:"timeout,omitempty"`
+	MaxOutputBytes *int              `yaml:"max_output_bytes,omitempty"`
+}
+
+// IsEnabled reports whether the server is enabled (defaults to true when omitted).
+func (s MCPServerConfig) IsEnabled() bool {
+	if s.Enabled == nil {
+		return true
+	}
+	return *s.Enabled
+}
+
+// EffectiveTransport returns the normalized transport ("stdio", "http", or "sse"),
+// auto-inferring from command vs url when transport is omitted.
+func (s MCPServerConfig) EffectiveTransport() string {
+	if t := strings.ToLower(strings.TrimSpace(s.Transport)); t != "" {
+		return t
+	}
+	if strings.TrimSpace(s.Command) != "" {
+		return MCPTransportStdio
+	}
+	if strings.TrimSpace(s.URL) != "" {
+		return MCPTransportHTTP
+	}
+	return ""
+}
+
+// EffectiveTimeout parses and returns the per-call timeout (default 30s).
+func (s MCPServerConfig) EffectiveTimeout() (time.Duration, error) {
+	raw := strings.TrimSpace(s.Timeout)
+	if raw == "" {
+		return DefaultMCPTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("timeout must be a duration: %w", err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("timeout must be positive")
+	}
+	return d, nil
+}
+
+// EffectiveMaxOutputBytes returns the configured output byte cap (default 65536).
+func (s MCPServerConfig) EffectiveMaxOutputBytes() int {
+	if s.MaxOutputBytes == nil {
+		return DefaultMCPMaxOutputBytes
+	}
+	return *s.MaxOutputBytes
+}
+
+// ValidateMCP validates all configured MCP servers in cfg.MCP.
+func (cfg Config) ValidateMCP() error {
+	for name, srv := range cfg.MCP.Servers {
+		if err := ValidateMCPServerName(name); err != nil {
+			return fmt.Errorf("mcp.servers: %w", err)
+		}
+		if _, err := srv.EffectiveTimeout(); err != nil {
+			return fmt.Errorf("mcp.servers.%s: %w", name, err)
+		}
+		if srv.MaxOutputBytes != nil && *srv.MaxOutputBytes <= 0 {
+			return fmt.Errorf("mcp.servers.%s.max_output_bytes must be positive", name)
+		}
+		if err := ValidateExecutorEnv(srv.Env); err != nil {
+			return fmt.Errorf("mcp.servers.%s.env: %w", name, err)
+		}
+		for k, v := range srv.Headers {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("mcp.servers.%s.headers: header name must not be empty", name)
+			}
+			if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+				return fmt.Errorf("mcp.servers.%s.headers[%q]: must not contain newline, carriage return, or NUL", name, k)
+			}
+		}
+
+		transport := strings.ToLower(strings.TrimSpace(srv.Transport))
+		if transport != "" && transport != MCPTransportStdio && transport != MCPTransportHTTP && transport != MCPTransportSSE {
+			return fmt.Errorf("mcp.servers.%s.transport %q must be %q, %q, or %q", name, srv.Transport, MCPTransportStdio, MCPTransportHTTP, MCPTransportSSE)
+		}
+
+		hasCmd := strings.TrimSpace(srv.Command) != ""
+		hasURL := strings.TrimSpace(srv.URL) != ""
+
+		if srv.IsEnabled() {
+			if hasCmd && hasURL {
+				return fmt.Errorf("mcp.servers.%s: cannot set both command and url", name)
+			}
+			if !hasCmd && !hasURL {
+				return fmt.Errorf("mcp.servers.%s: must set either command (stdio) or url (http/sse)", name)
+			}
+		}
+
+		switch transport {
+		case MCPTransportStdio:
+			if hasURL {
+				return fmt.Errorf("mcp.servers.%s: transport %q cannot be combined with url", name, transport)
+			}
+			if srv.IsEnabled() && !hasCmd {
+				return fmt.Errorf("mcp.servers.%s: transport %q requires command", name, transport)
+			}
+		case MCPTransportHTTP, MCPTransportSSE:
+			if hasCmd {
+				return fmt.Errorf("mcp.servers.%s: transport %q cannot be combined with command", name, transport)
+			}
+			if srv.IsEnabled() && !hasURL {
+				return fmt.Errorf("mcp.servers.%s: transport %q requires url", name, transport)
+			}
+		}
+
+		if hasURL {
+			u, err := url.Parse(strings.TrimSpace(srv.URL))
+			if err != nil {
+				return fmt.Errorf("mcp.servers.%s.url: %w", name, err)
+			}
+			scheme := strings.ToLower(u.Scheme)
+			if (scheme != "http" && scheme != "https") || u.Host == "" {
+				return fmt.Errorf("mcp.servers.%s.url %q must be an http:// or https:// URL with a host", name, srv.URL)
+			}
+		}
+	}
+	return nil
+}
+
 type DatabaseConfig struct {
 	BackupInterval string `yaml:"backup_interval"`
 	BackupKeep     *int   `yaml:"backup_keep"`
@@ -874,6 +1037,9 @@ func LoadBytes(data []byte) (*Config, error) {
 		return nil, err
 	}
 	if _, err := cfg.LazyLoadPolicy(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateMCP(); err != nil {
 		return nil, err
 	}
 	for name := range cfg.Hub.Remotes {
