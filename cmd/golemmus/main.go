@@ -95,6 +95,7 @@ func main() {
 	rootCmd.AddCommand(newHubCommand())
 	rootCmd.AddCommand(newProxyCommand())
 	rootCmd.AddCommand(newConfigCommand())
+	rootCmd.AddCommand(newMCPCommand())
 	rootCmd.AddCommand(newSessionCommand())
 	rootCmd.AddCommand(newConnectCommand())
 	rootCmd.AddCommand(newVersionCommand())

@@ -252,3 +252,69 @@ func TestAgentSyncMCPToolsPreservesKVPrefixStability(t *testing.T) {
 		t.Fatalf("unexpected tool output: %q (err=%v)", raw, err)
 	}
 }
+
+func TestAgentMCPCommandListAndReconnect(t *testing.T) {
+	conn := &testMCPConnector{
+		tools: map[string][]*sdkmcp.Tool{
+			"github": {{Name: "list_issues", Description: "List issues"}},
+		},
+	}
+	mcpCfg := config.MCPConfig{
+		Servers: map[string]config.MCPServerConfig{
+			"github": {Command: "fake-gh"},
+		},
+	}
+	mgr := mcp.NewManager(mcpCfg, mcp.WithConnector(conn))
+	defer mgr.Close()
+	if err := mgr.Reconnect(context.Background(), "github"); err != nil {
+		t.Fatalf("Reconnect: %v", err)
+	}
+
+	a := NewAgent(
+		WithAppConfig(&config.Config{MCP: mcpCfg}),
+		WithMCPManager(mgr),
+	)
+	events, unsub := a.Subscribe()
+	defer unsub()
+	nextCmdEvent := func() *Event {
+		for ev := range events {
+			if ev != nil && ev.Kind == EventKindCommand {
+				return ev
+			}
+		}
+		return nil
+	}
+
+	// /mcp list
+	a.commands.Dispatch(&Request{
+		ID:      "req-list",
+		Command: &UserCommand{Name: CommandMCP, Arguments: []string{"list"}},
+	})
+	ev1 := nextCmdEvent()
+	if ev1 == nil || ev1.Command == nil || ev1.Command.Status != CommandStatusSucceeded {
+		t.Fatalf("expected succeeded /mcp list event, got %#v", ev1)
+	}
+	if !strings.Contains(ev1.Command.Message, "github") || !strings.Contains(ev1.Command.Message, "deferred") {
+		t.Fatalf("unexpected /mcp list output: %q", ev1.Command.Message)
+	}
+
+	// Add a tool and run /mcp reconnect github
+	conn.mu.Lock()
+	conn.tools["github"] = append(conn.tools["github"], &sdkmcp.Tool{Name: "get_issue"})
+	conn.mu.Unlock()
+
+	a.commands.Dispatch(&Request{
+		ID:      "req-reconnect",
+		Command: &UserCommand{Name: CommandMCP, Arguments: []string{"reconnect", "github"}},
+	})
+	ev2 := nextCmdEvent()
+	if ev2 == nil || ev2.Command == nil || ev2.Command.Status != CommandStatusSucceeded {
+		t.Fatalf("expected succeeded /mcp reconnect event, got %#v", ev2)
+	}
+	if !strings.Contains(ev2.Command.Message, "Reconnected MCP (github)") {
+		t.Fatalf("unexpected /mcp reconnect output: %q", ev2.Command.Message)
+	}
+	if _, ok := a.tools.Get("mcp__github__get_issue"); !ok {
+		t.Fatal("expected /mcp reconnect to sync newly added tool into agent registry")
+	}
+}

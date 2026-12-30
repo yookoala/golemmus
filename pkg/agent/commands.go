@@ -18,6 +18,7 @@ const (
 	CommandCompact      CommandName = "compact"
 	CommandCompactFlush CommandName = "compact:flush"
 	CommandAgents       CommandName = "agents"
+	CommandMCP          CommandName = "mcp"
 )
 
 const CommandContinuationVersion = 1
