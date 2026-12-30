@@ -41,6 +41,8 @@ type sessionRuntime struct {
 	sandboxInitID            string
 	lastTurnEventSeq         uint64
 	lastSandboxEventSeq      uint64
+	hubReattachGen           uint64
+	hubWatchGen              uint64
 }
 
 func (g *GlobalState) isSandboxInitiating() bool {

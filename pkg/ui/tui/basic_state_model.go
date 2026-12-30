@@ -1335,10 +1335,14 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.completeBrowserAttach(msg)
 	case hubWatchSessionResultMsg:
 		return m.handleWatchSessionResult(msg)
+	case hubWatchRetryMsg:
+		return m.handleHubWatchRetry(msg)
 	case hubReconnectMsg:
 		return m.handleHubReconnect(HubReconnectEvent(msg))
 	case hubReattachResultMsg:
 		return m.handleHubReattachResult(msg)
+	case hubReattachRetryMsg:
+		return m.handleHubReattachRetry(msg)
 	case sessionBrowserDeleteResultMsg:
 		return m.completeBrowserDelete(msg)
 	case component.DirBrowserLoadMsg:

@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -61,9 +63,21 @@ type hubReconnectMsg HubReconnectEvent
 // session re-attachment (sessions_attach / sessions_takeover / sessions_view).
 type hubReattachResultMsg struct {
 	SessionID string
+	WasViewer bool
+	Gen       uint64
+	Attempt   int
 	Attached  AttachedSession
 	TookOver  bool
 	Err       error
+}
+
+// hubReattachRetryMsg triggers a bounded-backoff retry of post-reconnect
+// session re-attachment after a transient error.
+type hubReattachRetryMsg struct {
+	SessionID string
+	WasViewer bool
+	Gen       uint64
+	Attempt   int
 }
 
 // hubTakeoverClient is the optional HubClient capability for claiming control
@@ -78,10 +92,26 @@ type hubTakeoverClient interface {
 // (OldestSeq > FromSeq) reconcile TUI Receiving/sandboxInitiating state.
 type hubWatchSessionResultMsg struct {
 	SessionID string
+	Attach    wire.SessionsAttachResult
 	FromSeq   uint64
+	Gen       uint64
+	Attempt   int
 	Result    wire.EventsSubscribeResult
 	Err       error
 }
+
+// hubWatchRetryMsg triggers a retry of WatchSession after a transient error.
+type hubWatchRetryMsg struct {
+	Attach  wire.SessionsAttachResult
+	Gen     uint64
+	Attempt int
+}
+
+var (
+	hubReattachBaseBackoff = 1 * time.Second
+	hubReattachMaxBackoff  = 15 * time.Second
+	hubWatchRetryDelay     = 1 * time.Second
+)
 
 // sessionBrowserAttachResultMsg is one browser attach outcome: the claimed
 // attach, the baseline window the conversation view is rebuilt from (a cold
@@ -562,6 +592,9 @@ func (m *BasicStateModel) applyAttachedSession(
 		return nil, err
 	}
 	m.resetBackgroundNotices()
+	rt := m.ensureRuntime()
+	rt.hubReattachGen++
+	rt.hubWatchGen++
 	m.RateTracker.Reset()
 	m.HubSpeedStats = attach.SpeedStats.Clone()
 	m.TurnState = TurnState{}
@@ -744,6 +777,12 @@ func (m *BasicStateModel) completeBrowserAttach(msg sessionBrowserAttachResultMs
 // applyAttachedSession has hydrated the TUI model, so replayed terminal frames
 // can never be overwritten by an out-of-order attach snapshot.
 func (m *BasicStateModel) watchSessionCmd(attach wire.SessionsAttachResult) tea.Cmd {
+	rt := m.ensureRuntime()
+	rt.hubWatchGen++
+	return m.watchSessionWithGenCmd(attach, rt.hubWatchGen, 1)
+}
+
+func (m *BasicStateModel) watchSessionWithGenCmd(attach wire.SessionsAttachResult, gen uint64, attempt int) tea.Cmd {
 	client, ok := m.hubClient()
 	if !ok || attach.SessionID == "" {
 		return nil
@@ -752,11 +791,87 @@ func (m *BasicStateModel) watchSessionCmd(attach wire.SessionsAttachResult) tea.
 		res, err := client.WatchSession(attach)
 		return hubWatchSessionResultMsg{
 			SessionID: attach.SessionID,
+			Attach:    attach,
 			FromSeq:   attach.AttachSeq,
+			Gen:       gen,
+			Attempt:   attempt,
 			Result:    res,
 			Err:       err,
 		}
 	}
+}
+
+func isPermanentSessionMissingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "session not found") ||
+		strings.Contains(msg, "session_not_found") ||
+		strings.Contains(msg, "no such session") ||
+		strings.Contains(msg, "deleted")
+}
+
+func isTransientHubError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrHubDisconnected) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "disconnected") ||
+		strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "timed out") ||
+		strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "closed") ||
+		strings.Contains(msg, "restoring")
+}
+
+func hubReattachBackoff(attempt int) time.Duration {
+	delay := hubReattachBaseBackoff
+	if delay <= 0 {
+		delay = time.Second
+	}
+	maxDelay := hubReattachMaxBackoff
+	if maxDelay < delay {
+		maxDelay = delay
+	}
+	for i := 1; i < attempt && delay < maxDelay; i++ {
+		delay *= 2
+		if delay > maxDelay {
+			delay = maxDelay
+		}
+	}
+	return delay
+}
+
+func hubReattachRetryCmd(sessionID string, wasViewer bool, gen uint64, attempt int) tea.Cmd {
+	delay := hubReattachBackoff(attempt)
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return hubReattachRetryMsg{
+			SessionID: sessionID,
+			WasViewer: wasViewer,
+			Gen:       gen,
+			Attempt:   attempt,
+		}
+	})
+}
+
+func hubWatchRetryCmd(attach wire.SessionsAttachResult, gen uint64, attempt int) tea.Cmd {
+	delay := hubWatchRetryDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return hubWatchRetryMsg{
+			Attach:  attach,
+			Gen:     gen,
+			Attempt: attempt,
+		}
+	})
 }
 
 // handleWatchSessionResult surfaces WatchSession errors and reconciles live
@@ -766,9 +881,19 @@ func (m *BasicStateModel) handleWatchSessionResult(msg hubWatchSessionResultMsg)
 	if msg.SessionID != "" && m.currentSessionID() != "" && msg.SessionID != m.currentSessionID() {
 		return *m, nil
 	}
+	if msg.Gen != 0 && msg.Gen != m.ensureRuntime().hubWatchGen {
+		return *m, nil
+	}
 	if msg.Err != nil {
+		if m.HubReconnecting || errors.Is(msg.Err, ErrHubDisconnected) {
+			// Active reconnect will re-attach and re-subscribe once the transport is back.
+			return *m, nil
+		}
+		if !m.HubDisconnected && isTransientHubError(msg.Err) && msg.Attach.SessionID != "" {
+			return *m, hubWatchRetryCmd(msg.Attach, msg.Gen, msg.Attempt+1)
+		}
 		m.SessionError = fmt.Sprintf("Session event stream failed: %v", msg.Err)
-		m.updateTurnStatus(time.Now())
+		m.updateTurnStatus(m.now())
 		return *m, nil
 	}
 	if msg.Result.OldestSeq > msg.FromSeq {
@@ -802,11 +927,27 @@ func (m *BasicStateModel) handleWatchSessionResult(msg hubWatchSessionResultMsg)
 	return *m, nil
 }
 
+func (m *BasicStateModel) handleHubWatchRetry(msg hubWatchRetryMsg) (BasicStateModel, tea.Cmd) {
+	if m.HubReconnecting || m.HubDisconnected {
+		return *m, nil
+	}
+	if msg.Attach.SessionID == "" || msg.Attach.SessionID != m.currentSessionID() {
+		return *m, nil
+	}
+	if msg.Gen != 0 && msg.Gen != m.ensureRuntime().hubWatchGen {
+		return *m, nil
+	}
+	return *m, m.watchSessionWithGenCmd(msg.Attach, msg.Gen, msg.Attempt)
+}
+
 // handleHubReconnect responds to transport reconnect lifecycle events emitted
 // by RemoteAgentClient.
 func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateModel, tea.Cmd) {
+	rt := m.ensureRuntime()
 	switch ev.State {
 	case HubConnReconnecting:
+		rt.hubReattachGen++
+		rt.hubWatchGen++
 		attempt := ev.Attempt
 		if attempt < 1 {
 			attempt = 1
@@ -823,13 +964,15 @@ func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateMo
 		m.updateTurnStatus(m.now())
 		return *m, m.ensureActivityTick()
 	case HubConnReconnected:
+		rt.hubReattachGen++
+		reattachGen := rt.hubReattachGen
 		m.HubDisconnected = false
 		client, ok := m.hubClient()
 		if sessionID := m.currentSessionID(); sessionID != "" && ok {
 			m.SessionError = "Reconnected — restoring session state…"
 			m.updateTurnStatus(m.now())
 			wasViewer := m.SessionRole == "viewer"
-			return *m, tea.Batch(m.ensureActivityTick(), m.reattachAfterReconnectCmd(client, sessionID, wasViewer))
+			return *m, tea.Batch(m.ensureActivityTick(), m.reattachAfterReconnectCmd(client, sessionID, wasViewer, reattachGen, 1))
 		}
 		m.HubReconnecting = false
 		m.HubReconnectAttempt = 0
@@ -847,6 +990,8 @@ func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateMo
 		m.updateTurnStatus(m.now())
 		return *m, nil
 	case HubConnDisconnected:
+		rt.hubReattachGen++
+		rt.hubWatchGen++
 		m.HubReconnecting = false
 		m.HubDisconnected = true
 		m.HubReconnectAttempt = 0
@@ -861,12 +1006,15 @@ func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateMo
 	}
 }
 
-func (m *BasicStateModel) reattachAfterReconnectCmd(client HubClient, sessionID string, wasViewer bool) tea.Cmd {
+func (m *BasicStateModel) reattachAfterReconnectCmd(client HubClient, sessionID string, wasViewer bool, gen uint64, attempt int) tea.Cmd {
 	return func() tea.Msg {
 		if wasViewer {
 			attached, err := AttachHubSession(client, sessionID, true)
 			return hubReattachResultMsg{
 				SessionID: sessionID,
+				WasViewer: true,
+				Gen:       gen,
+				Attempt:   attempt,
 				Attached:  attached,
 				Err:       err,
 			}
@@ -877,6 +1025,9 @@ func (m *BasicStateModel) reattachAfterReconnectCmd(client HubClient, sessionID 
 			if takeErr == nil {
 				return hubReattachResultMsg{
 					SessionID: sessionID,
+					WasViewer: false,
+					Gen:       gen,
+					Attempt:   attempt,
 					Attached:  tookAttached,
 					TookOver:  true,
 				}
@@ -885,22 +1036,76 @@ func (m *BasicStateModel) reattachAfterReconnectCmd(client HubClient, sessionID 
 		}
 		return hubReattachResultMsg{
 			SessionID: sessionID,
+			WasViewer: false,
+			Gen:       gen,
+			Attempt:   attempt,
 			Attached:  attached,
 			Err:       err,
 		}
 	}
 }
 
+func (m *BasicStateModel) handleHubReattachRetry(msg hubReattachRetryMsg) (BasicStateModel, tea.Cmd) {
+	if !m.HubReconnecting || m.HubDisconnected {
+		return *m, nil
+	}
+	if msg.SessionID == "" || msg.SessionID != m.currentSessionID() {
+		return *m, nil
+	}
+	if msg.Gen != 0 && msg.Gen != m.ensureRuntime().hubReattachGen {
+		return *m, nil
+	}
+	client, ok := m.hubClient()
+	if !ok {
+		return *m, nil
+	}
+	return *m, m.reattachAfterReconnectCmd(client, msg.SessionID, msg.WasViewer, msg.Gen, msg.Attempt)
+}
+
 func (m *BasicStateModel) handleHubReattachResult(msg hubReattachResultMsg) (BasicStateModel, tea.Cmd) {
+	if msg.SessionID != "" && m.currentSessionID() != "" && msg.SessionID != m.currentSessionID() {
+		return *m, nil
+	}
+	if msg.Gen != 0 && msg.Gen != m.ensureRuntime().hubReattachGen {
+		return *m, nil
+	}
+	if msg.Err != nil {
+		if isPermanentSessionMissingError(msg.Err) {
+			m.HubReconnecting = false
+			m.HubDisconnected = false
+			m.HubReconnectAttempt = 0
+			m.HubReconnectStartedAt = time.Time{}
+			m.SessionError = fmt.Sprintf("Reconnected to hub, but session is no longer available: %v (use /sessions to attach)", msg.Err)
+			m.updateTurnStatus(m.now())
+			return *m, nil
+		}
+		// Transient error: keep HubReconnecting true and preserve HubReconnectStartedAt.
+		m.HubReconnecting = true
+		m.HubDisconnected = false
+		if m.HubReconnectStartedAt.IsZero() {
+			m.HubReconnectStartedAt = m.now()
+		}
+		if errors.Is(msg.Err, ErrHubDisconnected) {
+			// Transport dropped again; wait for the next HubConnReconnected.
+			m.updateTurnStatus(m.now())
+			return *m, m.ensureActivityTick()
+		}
+		nextAttempt := msg.Attempt + 1
+		if nextAttempt < 1 {
+			nextAttempt = 1
+		}
+		m.HubReconnectAttempt = nextAttempt
+		m.SessionError = fmt.Sprintf("Reconnected — retrying session re-attach (attempt %d)…", nextAttempt)
+		m.updateTurnStatus(m.now())
+		return *m, tea.Batch(
+			m.ensureActivityTick(),
+			hubReattachRetryCmd(msg.SessionID, msg.WasViewer, msg.Gen, nextAttempt),
+		)
+	}
 	m.HubReconnecting = false
 	m.HubDisconnected = false
 	m.HubReconnectAttempt = 0
 	m.HubReconnectStartedAt = time.Time{}
-	if msg.Err != nil {
-		m.SessionError = fmt.Sprintf("Reconnected to hub, but session re-attach failed: %v (use /sessions to attach)", msg.Err)
-		m.updateTurnStatus(time.Now())
-		return *m, nil
-	}
 	postCmds, err := m.applyAttachedSession(
 		msg.Attached.Attach,
 		msg.Attached.Window,
@@ -912,7 +1117,7 @@ func (m *BasicStateModel) handleHubReattachResult(msg hubReattachResultMsg) (Bas
 	)
 	if err != nil {
 		m.SessionError = fmt.Sprintf("Reconnected to hub, but session re-attach failed: %v (use /sessions to attach)", err)
-		m.updateTurnStatus(time.Now())
+		m.updateTurnStatus(m.now())
 		return *m, nil
 	}
 	m.SessionError = ""

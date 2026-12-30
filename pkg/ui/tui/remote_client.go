@@ -51,6 +51,7 @@ const (
 	defaultHubHeartbeatInterval       = 5 * time.Second
 	defaultHubHeartbeatIdleThreshold  = 10 * time.Second
 	defaultHubDialAttemptTimeout      = 20 * time.Second
+	defaultHubReconnectGracePeriod    = 1 * time.Second
 	defaultHubReconnectInitialBackoff = 1 * time.Second
 	defaultHubReconnectMaxBackoff     = 15 * time.Second
 )
@@ -93,6 +94,7 @@ type RemoteAgentClient struct {
 	heartbeatIdleThreshold  time.Duration
 	heartbeatPingTimeout    time.Duration
 	dialAttemptTimeout      time.Duration
+	reconnectGracePeriod    time.Duration
 	reconnectInitialBackoff time.Duration
 	reconnectMaxBackoff     time.Duration
 	nowFunc                 func() time.Time
@@ -177,6 +179,7 @@ func NewRemoteAgentClient(conn io.ReadWriteCloser) *RemoteAgentClient {
 		heartbeatIdleThreshold:  defaultHubHeartbeatIdleThreshold,
 		heartbeatPingTimeout:    controlRPCTimeout,
 		dialAttemptTimeout:      defaultHubDialAttemptTimeout,
+		reconnectGracePeriod:    defaultHubReconnectGracePeriod,
 		reconnectInitialBackoff: defaultHubReconnectInitialBackoff,
 		reconnectMaxBackoff:     defaultHubReconnectMaxBackoff,
 		nowFunc:                 time.Now,
@@ -243,6 +246,22 @@ func (c *RemoteAgentClient) SetSessionPresenceHandler(handler func(wire.SessionP
 	c.sessionPresenceMu.Lock()
 	c.sessionPresenceHandler = handler
 	c.sessionPresenceMu.Unlock()
+}
+
+// SetReconnectTiming overrides the reconnect grace period and backoff bounds.
+// Passing negative durations leaves the corresponding value unchanged.
+func (c *RemoteAgentClient) SetReconnectTiming(gracePeriod, initialBackoff, maxBackoff time.Duration) {
+	c.connMu.Lock()
+	if gracePeriod >= 0 {
+		c.reconnectGracePeriod = gracePeriod
+	}
+	if initialBackoff > 0 {
+		c.reconnectInitialBackoff = initialBackoff
+	}
+	if maxBackoff > 0 {
+		c.reconnectMaxBackoff = maxBackoff
+	}
+	c.connMu.Unlock()
 }
 
 // SetReconnectHandler registers the callback notified on transport reconnect
@@ -562,10 +581,20 @@ func (c *RemoteAgentClient) dispatchNotification(method string, params json.RawM
 // in the transcript, the client ends the session with an explicit error and
 // drops the stream so the hub releases its subscription.
 func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
+	c.connMu.Lock()
+	gen := c.connGen
+	hasDialer := c.dialer != nil
+	c.connMu.Unlock()
+
 	c.gapMu.Lock()
 	if c.gapRetries >= remoteGapRetryBudget {
 		c.gapMu.Unlock()
-		c.terminate(fmt.Errorf("hub dropped event frames from sequence %d: event_gap retry budget exhausted", gap.FromSeq))
+		err := fmt.Errorf("hub dropped event frames from sequence %d: event_gap retry budget exhausted", gap.FromSeq)
+		if hasDialer && !c.closingByClient.Load() {
+			c.handleTransportDrop(gen, err)
+			return
+		}
+		c.terminate(err)
 		_ = c.closeActiveConn()
 		return
 	}
@@ -576,7 +605,15 @@ func (c *RemoteAgentClient) handleEventGap(gap wire.EventGapParams) {
 	go func() {
 		var result wire.EventsSubscribeResult
 		if err := c.call(wire.MethodEventsSubscribe, wire.EventsSubscribeParams{FromSeq: fromSeq}, &result); err != nil {
-			c.terminate(fmt.Errorf("hub event resubscribe after event_gap failed: %w", err))
+			resubErr := fmt.Errorf("hub event resubscribe after event_gap failed: %w", err)
+			c.connMu.Lock()
+			curHasDialer := c.dialer != nil
+			c.connMu.Unlock()
+			if curHasDialer && !c.closingByClient.Load() {
+				c.handleTransportDrop(gen, resubErr)
+				return
+			}
+			c.terminate(resubErr)
 			_ = c.closeActiveConn()
 			return
 		}
@@ -645,6 +682,7 @@ func (c *RemoteAgentClient) handleTransportDrop(gen uint64, err error) {
 
 func (c *RemoteAgentClient) reconnectLoop(initialErr error) {
 	c.connMu.Lock()
+	gracePeriod := c.reconnectGracePeriod
 	backoff := c.reconnectInitialBackoff
 	maxBackoff := c.reconnectMaxBackoff
 	attemptTimeout := c.dialAttemptTimeout
@@ -665,6 +703,30 @@ func (c *RemoteAgentClient) reconnectLoop(initialErr error) {
 	}
 
 	lastErr := initialErr
+	if gracePeriod > 0 {
+		if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+			return
+		}
+		c.emitReconnectEvent(HubReconnectEvent{
+			State:       HubConnReconnecting,
+			Attempt:     1,
+			NextRetryIn: gracePeriod,
+			Err:         lastErr,
+		})
+		timer := time.NewTimer(gracePeriod)
+		select {
+		case <-c.clientCtx.Done():
+			timer.Stop()
+			return
+		case <-c.nudgeReconnect:
+			timer.Stop()
+		case <-timer.C:
+		}
+		if c.clientCtx.Err() != nil || c.closingByClient.Load() {
+			return
+		}
+	}
+
 	for attempt := 1; ; attempt++ {
 		if c.clientCtx.Err() != nil || c.closingByClient.Load() {
 			return

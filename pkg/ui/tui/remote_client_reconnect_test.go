@@ -90,6 +90,7 @@ func TestRemoteAgentClient_ReconnectBackoffAuthPingAndEvents(t *testing.T) {
 	client := NewRemoteAgentClient(conn1)
 	defer client.Close()
 
+	client.reconnectGracePeriod = 0
 	client.reconnectInitialBackoff = 15 * time.Millisecond
 	client.reconnectMaxBackoff = 40 * time.Millisecond
 	client.heartbeatInterval = 5 * time.Second
@@ -183,6 +184,7 @@ func TestRemoteAgentClient_StaleReadFramesEOFIgnored(t *testing.T) {
 	client := NewRemoteAgentClient(conn1)
 	defer client.Close()
 
+	client.reconnectGracePeriod = 0
 	client.reconnectInitialBackoff = 10 * time.Millisecond
 	client.reconnectMaxBackoff = 20 * time.Millisecond
 	client.heartbeatInterval = 5 * time.Second
@@ -236,6 +238,7 @@ func TestRemoteAgentClient_HeartbeatTimeoutKillsBlackholedConnAndReconnects(t *t
 	client.heartbeatInterval = 20 * time.Millisecond
 	client.heartbeatIdleThreshold = 20 * time.Millisecond
 	client.heartbeatPingTimeout = 40 * time.Millisecond
+	client.reconnectGracePeriod = 0
 	client.reconnectInitialBackoff = 10 * time.Millisecond
 	client.reconnectMaxBackoff = 20 * time.Millisecond
 
@@ -269,6 +272,7 @@ func TestRemoteAgentClient_CloseDuringBackoffCancelsCleanly(t *testing.T) {
 	conn1, srv1 := newFakeHubPipe(t, false)
 	client := NewRemoteAgentClient(conn1)
 
+	client.reconnectGracePeriod = 0
 	client.reconnectInitialBackoff = 5 * time.Second
 	client.reconnectMaxBackoff = 15 * time.Second
 	client.heartbeatInterval = 5 * time.Second
@@ -320,6 +324,7 @@ func TestRemoteAgentClient_CloseDuringVerificationEmitsNoBackoffEvent(t *testing
 	conn1, srv1 := newFakeHubPipe(t, false)
 	client := NewRemoteAgentClient(conn1)
 
+	client.reconnectGracePeriod = 0
 	client.reconnectInitialBackoff = 5 * time.Second
 	client.reconnectMaxBackoff = 15 * time.Second
 	client.heartbeatInterval = 5 * time.Second
@@ -401,4 +406,188 @@ func TestRemoteAgentClient_WithoutDialerPreservesHubDisconnectedBehavior(t *test
 	case <-time.After(time.Second):
 		t.Fatal("expected client.closed to be closed when dialer == nil")
 	}
+}
+
+func TestRemoteAgentClient_EventGapReconnectsInsteadOfTerminating(t *testing.T) {
+	conn1, srv1 := newFakeHubPipe(t, false)
+	client := NewRemoteAgentClient(conn1)
+	defer client.Close()
+
+	client.SetReconnectTiming(0, 10*time.Millisecond, 30*time.Millisecond)
+	client.heartbeatInterval = 5 * time.Second
+
+	var (
+		evMu          sync.Mutex
+		sawDisconnect bool
+		sawReconnect  bool
+	)
+	reconnectedCh := make(chan struct{}, 2)
+	client.SetReconnectHandler(func(ev HubReconnectEvent) {
+		evMu.Lock()
+		if ev.State == HubConnDisconnected {
+			sawDisconnect = true
+		}
+		if ev.State == HubConnReconnecting {
+			sawReconnect = true
+		}
+		evMu.Unlock()
+		if ev.State == HubConnReconnected {
+			select {
+			case reconnectedCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	client.SetDialer(func(ctx context.Context) (io.ReadWriteCloser, error) {
+		c2, _ := newFakeHubPipe(t, false)
+		return c2, nil
+	})
+
+	if err := client.PingWithTimeout(time.Second); err != nil {
+		t.Fatalf("initial ping: %v", err)
+	}
+
+	// Exhaust event_gap retry budget (remoteGapRetryBudget == 1, so 2nd gap exhausts it).
+	client.gapMu.Lock()
+	client.gapRetries = remoteGapRetryBudget
+	client.gapMu.Unlock()
+	client.handleEventGap(wire.EventGapParams{FromSeq: 5})
+
+	select {
+	case <-reconnectedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for reconnect after event_gap budget exhaustion")
+	}
+
+	select {
+	case <-client.closed:
+		t.Fatal("client.closed should NOT be closed on event_gap when dialer is configured")
+	default:
+	}
+
+	evMu.Lock()
+	disc := sawDisconnect
+	reconn := sawReconnect
+	evMu.Unlock()
+	if disc {
+		t.Fatal("unexpected HubConnDisconnected on event_gap with dialer configured")
+	}
+	if !reconn {
+		t.Fatal("expected HubConnReconnecting on event_gap")
+	}
+	_ = srv1
+	if err := client.PingWithTimeout(time.Second); err != nil {
+		t.Fatalf("post-event_gap reconnect ping failed: %v", err)
+	}
+}
+
+func TestRemoteAgentClient_GracePeriodHonoredAndNudgeable(t *testing.T) {
+	t.Run("honors grace period before first dial", func(t *testing.T) {
+		conn1, srv1 := newFakeHubPipe(t, false)
+		client := NewRemoteAgentClient(conn1)
+		defer client.Close()
+
+		grace := 120 * time.Millisecond
+		client.SetReconnectTiming(grace, 10*time.Millisecond, 30*time.Millisecond)
+		client.heartbeatInterval = 5 * time.Second
+
+		graceEventCh := make(chan HubReconnectEvent, 1)
+		reconnectedCh := make(chan struct{}, 1)
+		client.SetReconnectHandler(func(ev HubReconnectEvent) {
+			if ev.State == HubConnReconnecting && ev.NextRetryIn == grace {
+				select {
+				case graceEventCh <- ev:
+				default:
+				}
+			}
+			if ev.State == HubConnReconnected {
+				select {
+				case reconnectedCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+
+		dropAt := time.Now()
+		var firstDialAt atomic.Int64
+		client.SetDialer(func(ctx context.Context) (io.ReadWriteCloser, error) {
+			firstDialAt.CompareAndSwap(0, time.Now().UnixNano())
+			c2, _ := newFakeHubPipe(t, false)
+			return c2, nil
+		})
+
+		_ = srv1.conn.Close()
+
+		select {
+		case ev := <-graceEventCh:
+			if ev.Attempt != 1 || ev.NextRetryIn != grace {
+				t.Fatalf("grace event = %+v, want Attempt=1 NextRetryIn=%v", ev, grace)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for grace period HubConnReconnecting event")
+		}
+
+		select {
+		case <-reconnectedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reconnect after grace period")
+		}
+
+		elapsed := time.Unix(0, firstDialAt.Load()).Sub(dropAt)
+		if elapsed < 80*time.Millisecond {
+			t.Fatalf("first dial happened too early (%v < 80ms); grace period %v was not honored", elapsed, grace)
+		}
+	})
+
+	t.Run("TriggerReconnect interrupts grace period immediately", func(t *testing.T) {
+		conn1, srv1 := newFakeHubPipe(t, false)
+		client := NewRemoteAgentClient(conn1)
+		defer client.Close()
+
+		client.SetReconnectTiming(5*time.Second, 10*time.Millisecond, 30*time.Millisecond)
+		client.heartbeatInterval = 5 * time.Second
+
+		graceEntered := make(chan struct{}, 1)
+		reconnectedCh := make(chan struct{}, 1)
+		client.SetReconnectHandler(func(ev HubReconnectEvent) {
+			if ev.State == HubConnReconnecting && ev.NextRetryIn == 5*time.Second {
+				select {
+				case graceEntered <- struct{}{}:
+				default:
+				}
+			}
+			if ev.State == HubConnReconnected {
+				select {
+				case reconnectedCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+
+		client.SetDialer(func(ctx context.Context) (io.ReadWriteCloser, error) {
+			c2, _ := newFakeHubPipe(t, false)
+			return c2, nil
+		})
+
+		_ = srv1.conn.Close()
+
+		select {
+		case <-graceEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for grace period")
+		}
+
+		nudgeAt := time.Now()
+		client.TriggerReconnect()
+
+		select {
+		case <-reconnectedCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for nudged reconnect")
+		}
+		if elapsed := time.Since(nudgeAt); elapsed > time.Second {
+			t.Fatalf("nudged reconnect took %v, expected immediate retry", elapsed)
+		}
+	})
 }
