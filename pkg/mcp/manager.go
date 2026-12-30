@@ -159,14 +159,15 @@ func (m *Manager) Start(ctx context.Context) {
 		}
 	}
 	sort.Strings(names)
+	m.wg.Add(len(names))
+	baseCtx := m.baseCtx
 	m.mu.Unlock()
 
 	for _, name := range names {
 		srvName := name
-		m.wg.Add(1)
 		go func() {
 			defer m.wg.Done()
-			_ = m.connectServer(m.baseCtx, srvName)
+			_ = m.connectServer(baseCtx, srvName)
 		}()
 	}
 }
@@ -208,12 +209,14 @@ func (m *Manager) Reconnect(ctx context.Context, serverName string) error {
 		}
 		targets = []string{serverName}
 	}
+	m.wg.Add(len(targets))
 	m.mu.Unlock()
 
 	if len(targets) == 0 {
 		return nil
 	}
 	if len(targets) == 1 {
+		defer m.wg.Done()
 		return m.connectServer(ctx, targets[0])
 	}
 
@@ -226,6 +229,7 @@ func (m *Manager) Reconnect(ctx context.Context, serverName string) error {
 		srvName := name
 		wg.Add(1)
 		go func() {
+			defer m.wg.Done()
 			defer wg.Done()
 			if err := m.connectServer(ctx, srvName); err != nil {
 				mu.Lock()
@@ -274,13 +278,13 @@ func (m *Manager) connectServer(ctx context.Context, name string) error {
 
 	onChanged := func() {
 		m.mu.RLock()
-		closed := m.closed
-		bctx := m.baseCtx
-		m.mu.RUnlock()
-		if closed {
+		if m.closed {
+			m.mu.RUnlock()
 			return
 		}
+		bctx := m.baseCtx
 		m.wg.Add(1)
+		m.mu.RUnlock()
 		go func() {
 			defer m.wg.Done()
 			_ = m.refreshTools(bctx, name, gen)

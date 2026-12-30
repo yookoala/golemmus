@@ -143,9 +143,9 @@ incomplete pairs fail so nothing is silently skipped.
 | `managerClosed`, `serverState`, `serverGen`, `serverTools`, `serverToolGen`, `pendingRefresh` | `pkg/mcp/manager.go` (`Manager`, `mu sync.RWMutex`, per-server `serverEntry`, `generation` epoch) |
 | `StartConnect`, `ConnectSucceed`, `ConnectFail`, `DisconnectServer` | `pkg/mcp/manager.go` (`Manager.Start`, `connectServer`), `pkg/mcp/transport.go` (`Connector.Connect`, `SDKConnector`, `Session`) |
 | `TriggerRefresh`, `ApplyRefresh`, `DiscardStaleRefresh` | `pkg/mcp/transport.go` (`ToolListChangedHandler`, `Session.ListTools`), `pkg/mcp/manager.go` (`Manager.refreshTools`, `applyRefresh`) |
-| `Reconnect` | `pkg/mcp/manager.go` (`Manager.Reconnect`), `pkg/hub/hub.go` (`Hub.handleMCPReconnect`) |
+| `Reconnect` | `pkg/mcp/manager.go` (`Manager.Reconnect`), `pkg/hub/mcp_rpc.go` (`Hub.handleMCPReconnect`) |
 | `permitted`, `StartCall`, `FinishCall` | `pkg/tool/security.go` (`CanUseTool`, `"mcp"` action group, `mcp__<server>__*` glob rules), `pkg/mcp/adapter.go` (`ToolAdapter.Use`), `pkg/mcp/manager.go` (`Manager.CallTool`) |
-| `CloseManager`, `CloseServer` | `pkg/mcp/manager.go` (`Manager.Close`), `pkg/hub/hub.go` (`Hub.Close`) |
+| `CloseManager`, `CloseServer` | `pkg/mcp/manager.go` (`Manager.Close`), `pkg/hub/hub.go` (`Hub.Close`), `pkg/hub/supervisor.go` (`supervisor.mcpManager`, `closeMCPManager`) |
 | `TypeOK`, `FaultIsolation`, `NoStaleGenerationOverwrite`, `NoCallDispatchedWhenClosedOrDenied`, `ShutdownTerminatesAll`, `InFlightCallsEventuallyFinish` | `pkg/mcp/manager_test.go`, `pkg/mcp/adapter_test.go`, `pkg/hub/mcp_test.go` |
 
 ## Running TLC locally

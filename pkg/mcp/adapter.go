@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tmc/langchaingo/llms"
@@ -282,6 +283,9 @@ func formatCallToolResult(res *sdkmcp.CallToolResult, maxBytes int) string {
 		cut := maxBytes
 		if cut > len(out) {
 			cut = len(out)
+		}
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
 		}
 		out = out[:cut] + notice
 	}

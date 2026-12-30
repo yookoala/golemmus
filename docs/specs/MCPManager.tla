@@ -15,7 +15,9 @@
     - pkg/mcp/adapter.go (ToolAdapter struct implementing tool.Tool: Info,
       Use, Describe, per-call timeout & output cap)
     - pkg/tool/security.go (CanUseTool, "mcp" action group, mcp__<server>__* glob rules)
-    - pkg/hub/hub.go (Hub.mcpManager, handleMCPList, handleMCPReconnect, Hub.Close)
+    - pkg/hub/hub.go (Hub.Close, RPC dispatch), pkg/hub/mcp_rpc.go
+      (Hub.handleMCPList, Hub.handleMCPReconnect), pkg/hub/supervisor.go
+      (supervisor.mcpManager, syncAllRuntimesMCPTools, closeMCPManager)
 
   Model with:
       tlc -workers auto -cleanup -config docs/specs/MCPManager.cfg docs/specs/MCPManager.tla
@@ -205,7 +207,7 @@ DiscardStaleRefresh(s, g) ==
                  callGen, staleOverwrite, dispatchedClosedOrDenied>>
 
 (*
-  pkg/mcp/manager.go: Manager.Reconnect(ctx, s) & pkg/hub/hub.go: handleMCPReconnect
+  pkg/mcp/manager.go: Manager.Reconnect(ctx, s) & pkg/hub/mcp_rpc.go: Hub.handleMCPReconnect
   Closes any existing session for s, clears its published tools, and starts a
   new connection epoch (serverGen[s] + 1). Any older pendingRefresh remains
   tagged with the old generation and will be discarded by DiscardStaleRefresh.

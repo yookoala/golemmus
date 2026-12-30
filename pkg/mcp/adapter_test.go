@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/yookoala/golemmus/pkg/config"
@@ -200,5 +201,20 @@ func TestEnvAndHeaderExpansionInMemory(t *testing.T) {
 	}
 	if rawHeaders["Authorization"] != "Bearer ${TEST_MCP_SECRET}" {
 		t.Fatal("rawHeaders map was mutated")
+	}
+}
+
+func TestFormatCallToolResultUTF8SafeTruncation(t *testing.T) {
+	// Each CJK rune is 3 bytes ("你好世界" = 12 bytes). Slicing at 5 bytes would
+	// split the second rune unless cut backtracks to a valid rune boundary (3 bytes).
+	res := &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "你好世界"}},
+	}
+	out := formatCallToolResult(res, 5)
+	if !utf8.ValidString(out) {
+		t.Fatalf("truncated output is not valid UTF-8: %q", out)
+	}
+	if !strings.HasPrefix(out, "你\n... [truncated: output exceeded 5 bytes]") {
+		t.Fatalf("unexpected UTF-8 truncated output: %q", out)
 	}
 }

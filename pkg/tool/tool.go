@@ -267,6 +267,39 @@ func (r *Registry) RegisterWithOptions(t Tool, opts ...RegisterOption) {
 	r.meta[name] = m
 }
 
+// Unregister removes the named tools from the registry, pruning them from
+// loaded and loadedOrder while preserving the relative order of remaining
+// activated tools.
+func (r *Registry) Unregister(names ...string) int {
+	if len(names) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := make(map[string]bool, len(names))
+	for _, name := range names {
+		if _, exists := r.tools[name]; exists {
+			delete(r.tools, name)
+			delete(r.meta, name)
+			delete(r.loaded, name)
+			removed[name] = true
+		}
+	}
+	if len(removed) == 0 {
+		return 0
+	}
+	if len(r.loadedOrder) > 0 {
+		kept := r.loadedOrder[:0]
+		for _, name := range r.loadedOrder {
+			if !removed[name] {
+				kept = append(kept, name)
+			}
+		}
+		r.loadedOrder = kept
+	}
+	return len(removed)
+}
+
 // UnregisterBySource removes all registered tools whose ToolMeta.Source equals
 // source, pruning them from loaded and loadedOrder while preserving the
 // relative order of remaining activated tools.

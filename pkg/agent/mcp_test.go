@@ -318,3 +318,66 @@ func TestAgentMCPCommandListAndReconnect(t *testing.T) {
 		t.Fatal("expected /mcp reconnect to sync newly added tool into agent registry")
 	}
 }
+
+func TestAgentSyncMCPToolsRemovalPreservesActivatedSiblings(t *testing.T) {
+	conn := &testMCPConnector{
+		tools: map[string][]*sdkmcp.Tool{
+			"github": {
+				{Name: "list_issues", Description: "List issues"},
+				{Name: "delete_repo", Description: "Delete repo"},
+			},
+		},
+	}
+	mcpCfg := config.MCPConfig{
+		Servers: map[string]config.MCPServerConfig{
+			"github": {Command: "fake-gh"},
+		},
+	}
+	mgr := mcp.NewManager(mcpCfg, mcp.WithConnector(conn))
+	defer mgr.Close()
+	if err := mgr.Reconnect(context.Background(), "github"); err != nil {
+		t.Fatalf("Reconnect: %v", err)
+	}
+
+	a := NewAgent(
+		WithAppConfig(&config.Config{
+			Tools: config.ToolsConfig{LazyLoad: config.LazyLoadConfig{Mode: config.LazyLoadModeAlways}},
+			MCP:   mcpCfg,
+		}),
+		WithMCPManager(mgr),
+	)
+	ctx := context.Background()
+
+	// Activate sibling mcp__github__list_issues, git, and mcp__github__delete_repo.
+	a.tools.Activate(ctx, "mcp__github__list_issues", "git", "mcp__github__delete_repo")
+
+	// Server removes delete_repo while keeping list_issues.
+	conn.mu.Lock()
+	conn.tools["github"] = []*sdkmcp.Tool{
+		{Name: "list_issues", Description: "List issues"},
+	}
+	conn.mu.Unlock()
+	if err := mgr.Reconnect(ctx, "github"); err != nil {
+		t.Fatalf("Reconnect after removing tool: %v", err)
+	}
+	a.SyncMCPTools()
+
+	// delete_repo must be gone, while list_issues and git remain activated in exact order.
+	if _, ok := a.tools.Get("mcp__github__delete_repo"); ok {
+		t.Fatal("removed tool mcp__github__delete_repo should be unregistered")
+	}
+	loaded := a.tools.LoadedTools()
+	if len(loaded) != 2 || loaded[0] != "mcp__github__list_issues" || loaded[1] != "git" {
+		t.Fatalf("LoadedTools() = %v, want [mcp__github__list_issues git]", loaded)
+	}
+	foundSibling := false
+	for _, info := range a.tools.InfoForContext(ctx) {
+		if info.Function.Name == "mcp__github__list_issues" {
+			foundSibling = true
+			break
+		}
+	}
+	if !foundSibling {
+		t.Fatal("expected activated sibling mcp__github__list_issues to remain in InfoForContext")
+	}
+}

@@ -363,3 +363,62 @@ func TestManagerWithInProcessSDKServer(t *testing.T) {
 		return len(mgr.Tools()) == 2
 	}, "second tool discovered via tools/list_changed")
 }
+
+func TestManagerCloseRacesWithOnChangedAndReconnect(t *testing.T) {
+	for iter := 0; iter < 25; iter++ {
+		cfg := config.MCPConfig{
+			Servers: map[string]config.MCPServerConfig{
+				"s1": {Command: "fake1"},
+				"s2": {Command: "fake2"},
+			},
+		}
+
+		var (
+			mu        sync.Mutex
+			callbacks []func()
+		)
+		conn := &fakeConnector{
+			connectFn: func(ctx context.Context, name string, _ config.MCPServerConfig, onChanged func()) (Session, error) {
+				mu.Lock()
+				callbacks = append(callbacks, onChanged)
+				mu.Unlock()
+				return &fakeSession{
+					listFn: func(context.Context) ([]*sdkmcp.Tool, error) {
+						return []*sdkmcp.Tool{{Name: name + "_tool"}}, nil
+					},
+				}, nil
+			},
+		}
+
+		mgr := NewManager(cfg, WithConnector(conn))
+		mgr.Start(context.Background())
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				mu.Lock()
+				cbs := append([]func(){}, callbacks...)
+				mu.Unlock()
+				for _, cb := range cbs {
+					if cb != nil {
+						cb()
+					}
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				_ = mgr.Reconnect(context.Background(), "all")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(iter%3) * time.Millisecond)
+			_ = mgr.Close()
+		}()
+		wg.Wait()
+	}
+}

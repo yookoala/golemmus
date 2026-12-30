@@ -540,22 +540,23 @@ func (a *Agent) SyncMCPTools() {
 		}
 	}
 
-	// Unregister any mcp:<server> source that disappeared or had a tool removed.
+	// Unregister any mcp:<server> source that disappeared completely, or
+	// unregister only the specific disappeared tool names so still-present
+	// activated sibling tools retain their loadedOrder position.
 	for src, oldNames := range existingBySource {
 		nextNames := nextBySource[src]
 		if len(nextNames) == 0 {
 			a.tools.UnregisterBySource(src)
 			continue
 		}
-		removedAny := false
+		var removed []string
 		for oldName := range oldNames {
 			if _, stillPresent := nextNames[oldName]; !stillPresent {
-				removedAny = true
-				break
+				removed = append(removed, oldName)
 			}
 		}
-		if removedAny {
-			a.tools.UnregisterBySource(src)
+		if len(removed) > 0 {
+			a.tools.Unregister(removed...)
 		}
 	}
 

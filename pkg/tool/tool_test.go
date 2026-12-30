@@ -668,4 +668,15 @@ func TestRegistryUnregisterBySourcePreservesLoadedOrder(t *testing.T) {
 	if len(gotOrder) != 2 || gotOrder[0] != "git" || gotOrder[1] != "find" {
 		t.Fatalf("LoadedTools() after prefix unregister = %v, want [git find]", gotOrder)
 	}
+
+	// Unregister removes only the named tool and preserves relative order.
+	reg.RegisterWithOptions(namedResultTool{name: "extra", output: "ok"}, tool.WithDeferred(true))
+	reg.Activate(ctx, "extra")
+	if n := reg.Unregister("find"); n != 1 {
+		t.Fatalf("Unregister(find) = %d, want 1", n)
+	}
+	gotOrder = reg.LoadedTools()
+	if len(gotOrder) != 2 || gotOrder[0] != "git" || gotOrder[1] != "extra" {
+		t.Fatalf("LoadedTools() after Unregister(find) = %v, want [git extra]", gotOrder)
+	}
 }
