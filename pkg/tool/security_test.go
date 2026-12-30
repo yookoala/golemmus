@@ -471,3 +471,37 @@ func TestCheckPathPermissionAllowsMountedFileAndDirAndEnforcesReadOnly(t *testin
 		t.Fatal("narrowed child read on unmounted sibling was allowed")
 	}
 }
+
+func TestCanUseToolMCPActionGroupAndGlobs(t *testing.T) {
+	// Deny all MCP tools via "mcp" action group, then allow only github server tools.
+	sc := &tool.SecurityContext{
+		AgentName: "worker",
+		Rules: []tool.PermissionRule{
+			{Action: "mcp", Resource: "*", Effect: tool.EffectDeny},
+			{Action: "mcp__github__*", Resource: "*", Effect: tool.EffectAllow},
+		},
+	}
+	ctx := tool.WithSecurityContext(context.Background(), sc)
+
+	if !tool.CanUseTool(ctx, "read") {
+		t.Fatal("builtin tool read should still be permitted")
+	}
+	if tool.CanUseTool(ctx, "mcp__docs__search") {
+		t.Fatal("mcp__docs__search should be denied by mcp action group rule")
+	}
+	if !tool.CanUseTool(ctx, "mcp__github__list_issues") {
+		t.Fatal("mcp__github__list_issues should be allowed by mcp__github__* rule")
+	}
+
+	// Child context cannot widen parent's mcp deny.
+	childSC := tool.NarrowSecurityContext(sc, "subagent", "", []tool.PermissionRule{
+		{Action: "mcp", Resource: "*", Effect: tool.EffectAllow},
+	})
+	childCtx := tool.WithSecurityContext(context.Background(), childSC)
+	if tool.CanUseTool(childCtx, "mcp__docs__search") {
+		t.Fatal("child context must not widen parent's mcp deny")
+	}
+	if !tool.CanUseTool(childCtx, "mcp__github__list_issues") {
+		t.Fatal("child context should keep parent-allowed mcp__github__list_issues")
+	}
+}

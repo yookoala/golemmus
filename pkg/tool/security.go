@@ -91,6 +91,9 @@ func actionMatches(action, toolName string) bool {
 	if action == "*" || action == toolName {
 		return true
 	}
+	if action == "mcp" && strings.HasPrefix(toolName, "mcp__") {
+		return true
+	}
 	if group, ok := actionGroups[action]; ok {
 		for _, name := range group {
 			if name == toolName {

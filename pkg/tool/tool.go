@@ -267,6 +267,57 @@ func (r *Registry) RegisterWithOptions(t Tool, opts ...RegisterOption) {
 	r.meta[name] = m
 }
 
+// UnregisterBySource removes all registered tools whose ToolMeta.Source equals
+// source, pruning them from loaded and loadedOrder while preserving the
+// relative order of remaining activated tools.
+func (r *Registry) UnregisterBySource(source string) int {
+	if source == "" {
+		return 0
+	}
+	return r.unregisterMatching(func(m ToolMeta) bool {
+		return m.Source == source
+	})
+}
+
+// UnregisterBySourcePrefix removes all registered tools whose ToolMeta.Source
+// starts with prefix, pruning them from loaded and loadedOrder while preserving
+// the relative order of remaining activated tools.
+func (r *Registry) UnregisterBySourcePrefix(prefix string) int {
+	if prefix == "" {
+		return 0
+	}
+	return r.unregisterMatching(func(m ToolMeta) bool {
+		return strings.HasPrefix(m.Source, prefix)
+	})
+}
+
+func (r *Registry) unregisterMatching(match func(ToolMeta) bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := make(map[string]bool)
+	for name, m := range r.meta {
+		if match(m) {
+			delete(r.tools, name)
+			delete(r.meta, name)
+			delete(r.loaded, name)
+			removed[name] = true
+		}
+	}
+	if len(removed) == 0 {
+		return 0
+	}
+	if len(r.loadedOrder) > 0 {
+		kept := r.loadedOrder[:0]
+		for _, name := range r.loadedOrder {
+			if !removed[name] {
+				kept = append(kept, name)
+			}
+		}
+		r.loadedOrder = kept
+	}
+	return len(removed)
+}
+
 // SetDeferred updates whether a registered tool is deferred.
 // tool_search can never be marked deferred.
 func (r *Registry) SetDeferred(name string, deferred bool) {

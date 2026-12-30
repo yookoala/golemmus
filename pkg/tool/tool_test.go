@@ -625,3 +625,47 @@ func TestRegistryConcurrentLazyLoadingRace(t *testing.T) {
 		seen[name] = true
 	}
 }
+
+func TestRegistryUnregisterBySourcePreservesLoadedOrder(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.RegisterWithOptions(namedResultTool{name: "read", output: "ok"}, tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "git", output: "ok"}, tool.WithDeferred(true), tool.WithSource("builtin"))
+	reg.RegisterWithOptions(namedResultTool{name: "mcp__gh__issues", output: "ok"}, tool.WithDeferred(true), tool.WithSource("mcp:gh"))
+	reg.RegisterWithOptions(namedResultTool{name: "mcp__docs__search", output: "ok"}, tool.WithDeferred(true), tool.WithSource("mcp:docs"))
+	reg.RegisterWithOptions(namedResultTool{name: "find", output: "ok"}, tool.WithDeferred(true), tool.WithSource("builtin"))
+	reg.SetLazyLoading(true)
+
+	ctx := context.Background()
+	reg.Activate(ctx, "git", "mcp__gh__issues", "mcp__docs__search", "find")
+
+	removed := reg.UnregisterBySource("mcp:gh")
+	if removed != 1 {
+		t.Fatalf("UnregisterBySource(mcp:gh) = %d, want 1", removed)
+	}
+	if _, ok := reg.Get("mcp__gh__issues"); ok {
+		t.Fatal("mcp__gh__issues should have been removed")
+	}
+	if reg.IsLoaded("mcp__gh__issues") {
+		t.Fatal("mcp__gh__issues should not remain in loaded set")
+	}
+	gotOrder := reg.LoadedTools()
+	wantOrder := []string{"git", "mcp__docs__search", "find"}
+	if len(gotOrder) != len(wantOrder) {
+		t.Fatalf("LoadedTools() = %v, want %v", gotOrder, wantOrder)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("LoadedTools()[%d] = %q, want %q (full: %v)", i, gotOrder[i], wantOrder[i], gotOrder)
+		}
+	}
+
+	// UnregisterBySourcePrefix clears remaining mcp: tools while keeping builtin order intact.
+	removed = reg.UnregisterBySourcePrefix("mcp:")
+	if removed != 1 {
+		t.Fatalf("UnregisterBySourcePrefix(mcp:) = %d, want 1", removed)
+	}
+	gotOrder = reg.LoadedTools()
+	if len(gotOrder) != 2 || gotOrder[0] != "git" || gotOrder[1] != "find" {
+		t.Fatalf("LoadedTools() after prefix unregister = %v, want [git find]", gotOrder)
+	}
+}
