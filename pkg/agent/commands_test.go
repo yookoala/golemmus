@@ -70,6 +70,7 @@ func TestAgentCommandsListsRegisteredHandlersInOrder(t *testing.T) {
 		{Name: CommandCompact, Description: "Compact the conversation to free context"},
 		{Name: CommandCompactFlush, Description: "Flush the cached model context size"},
 		{Name: CommandAgents, Description: "Switch the active agent"},
+		{Name: CommandMCP, Description: "List or reconnect MCP servers"},
 	}
 	if got := a.Commands(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Commands() = %#v, want %#v", got, want)
