@@ -94,8 +94,8 @@ func TestBasicStateModel_CtrlOFocusToggleCtrlBAndBashModalFlow(t *testing.T) {
 	if model.runningBackgroundBashCount() != 1 {
 		t.Fatalf("runningBackgroundBashCount() = %d, want 1", model.runningBackgroundBashCount())
 	}
-	if !strings.Contains(ansi.Strip(model.footerBarView(model.ViewWidth)), "bg: 1 bash") {
-		t.Fatalf("expected footer to show 'bg: 1 bash', got %q", ansi.Strip(model.footerBarView(model.ViewWidth)))
+	if !strings.Contains(ansi.Strip(model.footerBarView(model.ViewWidth)), "1 bash") {
+		t.Fatalf("expected footer to show '1 bash', got %q", ansi.Strip(model.footerBarView(model.ViewWidth)))
 	}
 
 	// Tab and retired Ctrl+O keep focus in FocusInputBox.

@@ -146,6 +146,7 @@ const tuiSkillsCommand = agent.CommandName("skills")
 const tuiToolsCommand = agent.CommandName("tools")
 const tuiQueueCommand = agent.CommandName("queue")
 const tuiUsersCommand = agent.CommandName("users")
+const tuiStatusCommand = agent.CommandName("status")
 const tuiQueuePauseCommand = agent.CommandName("queue_pause")
 const tuiQueueUnpauseCommand = agent.CommandName("queue_unpause")
 
@@ -1074,6 +1075,13 @@ func (m BasicStateModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resize(m.ViewWidth, m.ViewHeight)
 			m.restoreCtrlPPaletteDraft(false)
 			return m.showSessionUsersNotice()
+		case "/" + string(tuiStatusCommand):
+			m.InputBox.SetValue("")
+			m.PromptDraft = ""
+			m.resetPromptHistoryNavigation()
+			m.resize(m.ViewWidth, m.ViewHeight)
+			m.restoreCtrlPPaletteDraft(false)
+			return m.showSessionStatusNotice()
 		}
 	}
 	if submit, ok := msg.(component.InputSubmitMsg); ok {
@@ -2753,6 +2761,7 @@ func (m *BasicStateModel) applyAgentCommands(agentCommands []agent.CommandInfo) 
 		agent.CommandInfo{Name: tuiQueuePauseCommand, Description: "Pause instruction auto-advance"},
 		agent.CommandInfo{Name: tuiQueueUnpauseCommand, Description: "Resume instruction auto-advance"},
 		agent.CommandInfo{Name: tuiUsersCommand, Description: "List users currently attached to this session"},
+		agent.CommandInfo{Name: tuiStatusCommand, Description: "Inspect current session information"},
 	)
 	m.InputBox.SetCommands(commands)
 }
@@ -3016,48 +3025,44 @@ func (m BasicStateModel) footerBarView(width int) string {
 	if modelID == "" {
 		modelID = "-"
 	}
-	provider := flattenSingleLine(m.ProviderName)
-	modelPart := modelID
-	if provider != "" && provider != "-" {
-		modelPart = fmt.Sprintf("%s (%s)", modelID, provider)
+	parts := []string{modelID}
+	if harnessState := m.footerHarnessState(); harnessState != "" {
+		parts = append(parts, harnessState)
 	}
-	executor := flattenSingleLine(m.ExecutorLabel)
-	if executor == "" {
-		executor = "local"
-	}
-	parts := []string{modelPart, executor}
-	if avgTPS, ok := m.effectiveAvgTPS(); ok {
-		if width < 80 {
-			parts = append(parts, fmt.Sprintf("%.1f t/s", avgTPS))
-		} else {
-			parts = append(parts, fmt.Sprintf("%.1f tok/s avg", avgTPS))
-		}
-	}
-
-	apiStatus := flattenSingleLine(m.APIStatusText)
-	status := flattenSingleLine(m.StatusText)
-	switch {
-	case apiStatus != "" && apiStatus != "-":
-		if status == "Save warning" || status == "Failed" {
-			parts = append(parts, status+": "+apiStatus)
-		} else {
-			parts = append(parts, apiStatus)
-		}
-	case status != "":
-		parts = append(parts, status)
-	}
-
-	if bgSummary := m.footerBackgroundSummary(); bgSummary != "" {
-		parts = append(parts, bgSummary)
-	}
-	if userSummary := m.footerParticipantSummary(); userSummary != "" {
-		parts = append(parts, userSummary)
-	}
-	parts = append(parts, "? help")
 
 	line := flattenSingleLine(strings.Join(parts, " · "))
 	innerWidth := max(1, width-footerBarStyle.GetHorizontalFrameSize())
 	return footerBarStyle.Render(ansi.Truncate(line, innerWidth, "…"))
+}
+
+func (m BasicStateModel) footerHarnessState() string {
+	switch {
+	case m.HubReconnecting:
+		if !m.HubReconnectStartedAt.IsZero() {
+			if elapsed := formatReconnectElapsed(m.now().Sub(m.HubReconnectStartedAt)); elapsed != "" {
+				return fmt.Sprintf("reconnecting (%s)", elapsed)
+			}
+		}
+		return "reconnecting"
+	case m.HubDisconnected:
+		return "disconnected"
+	default:
+		return m.footerBackgroundSummary()
+	}
+}
+
+func formatReconnectElapsed(d time.Duration) string {
+	if d < time.Second {
+		return ""
+	}
+	secs := int(d / time.Second)
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	if secs < 3600 {
+		return fmt.Sprintf("%dm%02ds", secs/60, secs%60)
+	}
+	return fmt.Sprintf("%dh%02dm", secs/3600, (secs%3600)/60)
 }
 
 func (m BasicStateModel) footerBackgroundSummary() string {
@@ -3077,7 +3082,7 @@ func (m BasicStateModel) footerBackgroundSummary() string {
 	if len(items) == 0 {
 		return ""
 	}
-	return "bg: " + strings.Join(items, ", ")
+	return strings.Join(items, ", ")
 }
 
 var (
@@ -3341,6 +3346,118 @@ func (m *BasicStateModel) showSessionUsersNotice() (BasicStateModel, tea.Cmd) {
 	}
 	m.bindActiveConversation(false)
 	return *m, m.flushFinalizedScrollbackCmd()
+}
+
+func (m *BasicStateModel) showSessionStatusNotice() (BasicStateModel, tea.Cmd) {
+	m.ensureConversation()
+	m.Conversation.AppendNoticeWithTarget(m.formatSessionStatusNotice(), transcript.StateSucceeded, "")
+	m.bindActiveConversation(false)
+	return *m, m.flushFinalizedScrollbackCmd()
+}
+
+func (m BasicStateModel) formatSessionStatusNotice() string {
+	var lines []string
+
+	title := flattenSingleLine(m.SessionTitle)
+	sessionID := flattenSingleLine(m.currentSessionID())
+	switch {
+	case title != "" && sessionID != "":
+		lines = append(lines, fmt.Sprintf("Session: %s (%s)", title, sessionID))
+	case title != "":
+		lines = append(lines, fmt.Sprintf("Session: %s", title))
+	case sessionID != "":
+		lines = append(lines, fmt.Sprintf("Session: %s", sessionID))
+	default:
+		lines = append(lines, "Session: -")
+	}
+
+	dir := flattenSingleLine(m.SessionDirectory)
+	if dir == "" {
+		dir = "-"
+	}
+	lines = append(lines, fmt.Sprintf("Directory: %s", dir))
+
+	modelID := flattenSingleLine(m.ModelID)
+	if modelID == "" {
+		modelID = "-"
+	}
+	provider := flattenSingleLine(m.ProviderName)
+	modelLine := modelID
+	if provider != "" && provider != "-" {
+		modelLine = fmt.Sprintf("%s (%s)", modelID, provider)
+	}
+	if avgTPS, ok := m.effectiveAvgTPS(); ok {
+		modelLine = fmt.Sprintf("%s · %.1f tok/s avg", modelLine, avgTPS)
+	}
+	lines = append(lines, fmt.Sprintf("Model: %s", modelLine))
+
+	agentName := flattenSingleLine(m.AgentName)
+	if agentName == "" {
+		agentName = "-"
+	}
+	executor := flattenSingleLine(m.ExecutorLabel)
+	if executor == "" {
+		executor = "local"
+	}
+	lines = append(lines, fmt.Sprintf("Agent: %s · Executor: %s", agentName, executor))
+
+	hubState := "connected"
+	switch {
+	case m.HubReconnecting:
+		var detail []string
+		if !m.HubReconnectStartedAt.IsZero() {
+			if elapsed := formatReconnectElapsed(m.now().Sub(m.HubReconnectStartedAt)); elapsed != "" {
+				detail = append(detail, elapsed)
+			}
+		}
+		if m.HubReconnectAttempt > 0 {
+			detail = append(detail, fmt.Sprintf("attempt %d", m.HubReconnectAttempt))
+		}
+		if len(detail) > 0 {
+			hubState = fmt.Sprintf("reconnecting (%s)", strings.Join(detail, ", "))
+		} else {
+			hubState = "reconnecting"
+		}
+	case m.HubDisconnected:
+		hubState = "disconnected"
+	}
+	hubMode := m.effectiveHubMode()
+	if m.HubExternal {
+		hubMode = "external"
+	}
+	lines = append(lines, fmt.Sprintf("Hub: %s (mode: %s)", hubState, hubMode))
+
+	bg := m.footerBackgroundSummary()
+	if bg == "" {
+		bg = "none"
+	}
+	lines = append(lines, fmt.Sprintf("Background jobs: %s", bg))
+
+	if userSummary := m.footerParticipantSummary(); userSummary != "" {
+		lines = append(lines, fmt.Sprintf("Participants: %s", userSummary))
+	}
+
+	var statusParts []string
+	if sessionErr := flattenSingleLine(m.SessionError); sessionErr != "" {
+		statusParts = append(statusParts, sessionErr)
+	}
+	apiStatus := flattenSingleLine(m.APIStatusText)
+	status := flattenSingleLine(m.StatusText)
+	switch {
+	case apiStatus != "" && apiStatus != "-":
+		if status == "Save warning" || status == "Failed" {
+			statusParts = append(statusParts, status+": "+apiStatus)
+		} else {
+			statusParts = append(statusParts, apiStatus)
+		}
+	case status != "":
+		statusParts = append(statusParts, status)
+	}
+	if len(statusParts) > 0 {
+		lines = append(lines, fmt.Sprintf("Status: %s", strings.Join(statusParts, " · ")))
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 func sendAgentRequest(agentClient AgentClient, request *agent.Request) tea.Cmd {

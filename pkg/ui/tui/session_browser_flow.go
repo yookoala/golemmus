@@ -812,22 +812,28 @@ func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateMo
 			attempt = 1
 		}
 		m.HubReconnecting = true
+		m.HubDisconnected = false
+		if m.HubReconnectStartedAt.IsZero() {
+			m.HubReconnectStartedAt = m.now()
+		}
 		m.HubReconnectAttempt = attempt
 		m.Receiving = false
 		m.CancelRequested = false
 		m.SessionError = fmt.Sprintf("Reconnecting to remote hub (attempt %d)… — sessions remain running on the hub", attempt)
-		m.updateTurnStatus(time.Now())
-		return *m, nil
+		m.updateTurnStatus(m.now())
+		return *m, m.ensureActivityTick()
 	case HubConnReconnected:
+		m.HubDisconnected = false
 		client, ok := m.hubClient()
 		if sessionID := m.currentSessionID(); sessionID != "" && ok {
 			m.SessionError = "Reconnected — restoring session state…"
-			m.updateTurnStatus(time.Now())
+			m.updateTurnStatus(m.now())
 			wasViewer := m.SessionRole == "viewer"
-			return *m, m.reattachAfterReconnectCmd(client, sessionID, wasViewer)
+			return *m, tea.Batch(m.ensureActivityTick(), m.reattachAfterReconnectCmd(client, sessionID, wasViewer))
 		}
 		m.HubReconnecting = false
 		m.HubReconnectAttempt = 0
+		m.HubReconnectStartedAt = time.Time{}
 		m.SessionError = ""
 		m.StatusText = "Reconnected to remote hub"
 		if m.DirBrowserVisible && ok {
@@ -838,15 +844,17 @@ func (m *BasicStateModel) handleHubReconnect(ev HubReconnectEvent) (BasicStateMo
 				fetchHubDirsCmd(client, req, m.DirBrowser.Path, m.DirBrowser.ShowHidden),
 			)
 		}
-		m.updateTurnStatus(time.Now())
+		m.updateTurnStatus(m.now())
 		return *m, nil
 	case HubConnDisconnected:
 		m.HubReconnecting = false
+		m.HubDisconnected = true
 		m.HubReconnectAttempt = 0
+		m.HubReconnectStartedAt = time.Time{}
 		m.Receiving = false
 		m.CancelRequested = false
 		m.SessionError = "Connection to remote hub dropped — sessions remain running on the hub"
-		m.updateTurnStatus(time.Now())
+		m.updateTurnStatus(m.now())
 		return *m, nil
 	default:
 		return *m, nil
@@ -885,7 +893,9 @@ func (m *BasicStateModel) reattachAfterReconnectCmd(client HubClient, sessionID 
 
 func (m *BasicStateModel) handleHubReattachResult(msg hubReattachResultMsg) (BasicStateModel, tea.Cmd) {
 	m.HubReconnecting = false
+	m.HubDisconnected = false
 	m.HubReconnectAttempt = 0
+	m.HubReconnectStartedAt = time.Time{}
 	if msg.Err != nil {
 		m.SessionError = fmt.Sprintf("Reconnected to hub, but session re-attach failed: %v (use /sessions to attach)", msg.Err)
 		m.updateTurnStatus(time.Now())

@@ -142,20 +142,20 @@ func TestTokenRateForegroundVsBackgroundSubagentAndUI(t *testing.T) {
 		t.Fatalf("activeStatusBarView missing live tok/s: %q", statusBar)
 	}
 
-	// Finish foreground subagent generation -> footer bar shows persistent avg.
+	// Finish foreground subagent generation -> /status shows persistent avg while footer stays minimal.
 	updated, _ = model.Update(agentEventMsg{event: &agent.Event{
 		TurnID: "fg-1", GenerationID: "fg-gen-1", SubagentID: fgSub, ParentActorID: primaryID,
 		Phase: agent.TurnPhaseCompleted, OccurredAt: now, End: true,
 	}})
 	model = updated.(BasicStateModel)
 
-	wideFooter := ansi.Strip(model.footerBarView(110))
-	if !strings.Contains(wideFooter, "50.0 tok/s avg") {
-		t.Fatalf("wide footer missing tok/s avg: %q", wideFooter)
+	statusNotice := model.formatSessionStatusNotice()
+	if !strings.Contains(statusNotice, "50.0 tok/s avg") {
+		t.Fatalf("/status missing tok/s avg: %q", statusNotice)
 	}
-	narrowFooter := ansi.Strip(model.footerBarView(60))
-	if !strings.Contains(narrowFooter, "50.0 t/s") {
-		t.Fatalf("narrow footer missing compact t/s: %q", narrowFooter)
+	wideFooter := strings.TrimSpace(ansi.Strip(model.footerBarView(110)))
+	if wideFooter != "gpt-5 · 2 subagents" {
+		t.Fatalf("minimal footer = %q, want %q", wideFooter, "gpt-5 · 2 subagents")
 	}
 
 	// Rewind resets RateTracker.
@@ -217,10 +217,10 @@ func TestHubSpeedStatsClockSkewRegressionAndAttachPreservation(t *testing.T) {
 		t.Fatalf("activeStatusBarView did not use hub LiveTPS under 30s clock skew: %q", statusBar)
 	}
 
-	// 2. Footer bar must render hub's accurate 30.0 tok/s avg.
-	footer := ansi.Strip(model.footerBarView(110))
-	if !strings.Contains(footer, "30.0 tok/s avg") {
-		t.Fatalf("footerBarView did not use hub AvgTPS under 30s clock skew: %q", footer)
+	// 2. /status must render hub's accurate 30.0 tok/s avg.
+	statusNotice := model.formatSessionStatusNotice()
+	if !strings.Contains(statusNotice, "30.0 tok/s avg") {
+		t.Fatalf("/status did not use hub AvgTPS under 30s clock skew: %q", statusNotice)
 	}
 
 	// 3. LastActivity must use local receipt time, not 30s-skewed remote OccurredAt.
@@ -262,9 +262,9 @@ func TestHubSpeedStatsClockSkewRegressionAndAttachPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("applyAttachedSession: %v", err)
 	}
-	reattachFooter := ansi.Strip(model.footerBarView(110))
-	if !strings.Contains(reattachFooter, "38.5 tok/s avg") {
-		t.Fatalf("re-attached footer did not preserve hub AvgTPS: %q", reattachFooter)
+	reattachStatus := model.formatSessionStatusNotice()
+	if !strings.Contains(reattachStatus, "38.5 tok/s avg") {
+		t.Fatalf("re-attached /status did not preserve hub AvgTPS: %q", reattachStatus)
 	}
 	// Context panel also receives preserved hub stats.
 	updated, _ = model.Update(contextUsageLoadedMsg{

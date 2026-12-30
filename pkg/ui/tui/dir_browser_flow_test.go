@@ -267,7 +267,8 @@ func TestDirBrowserAutoOpensOnStartupWithoutDirectoryAndHoldsInitialMessage(t *t
 	if !strings.Contains(view, "Directory — ~") || !strings.Contains(view, "✓ Use this directory") || !strings.Contains(view, "project/") {
 		t.Fatalf("View() missing inline DirBrowser content:\n%s", view)
 	}
-	if !strings.Contains(view, "? help") {
+	lines := strings.Split(view, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[len(lines)-1]) != "-" {
 		t.Fatalf("View() missing footer below DirBrowser:\n%s", view)
 	}
 

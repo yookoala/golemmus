@@ -158,7 +158,7 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		runtime := g.ensureRuntime()
 		runtime.activityTickScheduled = false
 		effect.Handled = true
-		if g.hasReceivingActivity() {
+		if g.hasReceivingActivity() || g.HubReconnecting {
 			effect.ActivityTick = true
 			effect.Command = g.ensureActivityTick()
 		}
@@ -183,6 +183,9 @@ func (g *GlobalState) Update(msg tea.Msg) SessionUpdate {
 		} else if msg.Error == "hub_disconnected" {
 			g.Receiving = false
 			g.CancelRequested = false
+			if !g.HubReconnecting {
+				g.HubDisconnected = true
+			}
 			if g.HubExternal || HubRemoteHost() != "" {
 				g.SessionError = "Connection to remote hub dropped — sessions remain running on the hub"
 			} else {
@@ -1065,7 +1068,8 @@ func (g *GlobalState) waitForNextEvent(events <-chan *agent.Event) tea.Cmd {
 // their own frame rate. Each clock re-arms independently while receiving
 // activity, and either may already be pending.
 func (g *GlobalState) ensureActivityTick() tea.Cmd {
-	if !g.hasReceivingActivity() {
+	receiving := g.hasReceivingActivity()
+	if !receiving && !g.HubReconnecting {
 		return nil
 	}
 	runtime := g.ensureRuntime()
@@ -1074,7 +1078,7 @@ func (g *GlobalState) ensureActivityTick() tea.Cmd {
 		runtime.activityTickScheduled = true
 		cmds = append(cmds, activityTick())
 	}
-	if !runtime.spinnerTickScheduled {
+	if receiving && !runtime.spinnerTickScheduled {
 		runtime.spinnerTickScheduled = true
 		cmds = append(cmds, spinnerTick())
 	}

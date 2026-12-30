@@ -176,6 +176,7 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 		agent.CommandInfo{Name: "queue_pause", Description: "Pause instruction auto-advance"},
 		agent.CommandInfo{Name: "queue_unpause", Description: "Resume instruction auto-advance"},
 		agent.CommandInfo{Name: "users", Description: "List users currently attached to this session"},
+		agent.CommandInfo{Name: "status", Description: "Inspect current session information"},
 	)
 	if !model.CommandsLoaded || !reflect.DeepEqual(model.InputBox.Commands, wantCommands) {
 		t.Fatalf("initial command listing = %+v, loaded=%t", model.InputBox.Commands, model.CommandsLoaded)
@@ -186,10 +187,11 @@ func TestBasicStateModelLoadsAndSizesCommandPalette(t *testing.T) {
 	if model.InputBox.PaletteRows() != 5 || !strings.Contains(model.View(), "/models") {
 		t.Fatalf("slash command palette did not open: rows=%d view=%q", model.InputBox.PaletteRows(), model.View())
 	}
-	if model.InputBox.Commands[len(model.InputBox.Commands)-4].Name != "queue" ||
-		model.InputBox.Commands[len(model.InputBox.Commands)-3].Name != "queue_pause" ||
-		model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "queue_unpause" ||
-		model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "users" {
+	if model.InputBox.Commands[len(model.InputBox.Commands)-5].Name != "queue" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-4].Name != "queue_pause" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-3].Name != "queue_unpause" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-2].Name != "users" ||
+		model.InputBox.Commands[len(model.InputBox.Commands)-1].Name != "status" {
 		t.Fatalf("TUI commands are not last in palette listing in the expected order: %+v", model.InputBox.Commands)
 	}
 	availableHeight := 30 - model.footerBarHeight()
@@ -497,8 +499,8 @@ func TestBasicStateModelExecutorsSetupWorkDirCreateAndAutoReattachFlow(t *testin
 	if model.ExecutorID == "local" || model.ExecutorLabel != "test executor (deploy@mock-host)" || model.ExecutorsPopupVisible {
 		t.Fatalf("remote executor switch = id:%q label:%q popup:%t", model.ExecutorID, model.ExecutorLabel, model.ExecutorsPopupVisible)
 	}
-	if !strings.Contains(ansi.Strip(model.footerBarView(120)), "test executor (deploy@mock-host)") {
-		t.Fatalf("footer bar did not display remote executor: %q", ansi.Strip(model.footerBarView(120)))
+	if !strings.Contains(model.formatSessionStatusNotice(), "test executor (deploy@mock-host)") {
+		t.Fatalf("/status did not display remote executor: %q", model.formatSessionStatusNotice())
 	}
 	firstProfileID := model.ExecutorID
 
@@ -911,14 +913,12 @@ func TestBasicStateUsesFullWidthWithCompactFooterAndStatusChrome(t *testing.T) {
 			}
 			if size.width >= 100 {
 				footer := ansi.Strip(model.footerBarView(size.width))
-				for _, want := range []string{"gpt-5 (openai)", "local", "Ready", "? help"} {
-					if !strings.Contains(footer, want) {
-						t.Fatalf("footer bar missing %q: %q", want, footer)
-					}
+				if strings.TrimSpace(footer) != "gpt-5" {
+					t.Fatalf("footer bar = %q, want %q", strings.TrimSpace(footer), "gpt-5")
 				}
-				for _, unwanted := range []string{"Ctrl+F Focus", "Ctrl+A Bg"} {
+				for _, unwanted := range []string{"(openai)", "local", "Ready", "? help", "Ctrl+F Focus", "Ctrl+A Bg"} {
 					if strings.Contains(footer, unwanted) {
-						t.Fatalf("footer bar should not contain noisy hint %q: %q", unwanted, footer)
+						t.Fatalf("footer bar should not contain %q: %q", unwanted, footer)
 					}
 				}
 			}
@@ -1117,8 +1117,8 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 		ModelID: "main-model", ProviderName: "main-provider",
 	})
 	model.resize(100, 30)
-	if got := ansi.Strip(model.footerBarView(100)); !strings.Contains(got, "main-model (main-provider)") {
-		t.Fatalf("initial footer bar does not use submission identity: %q", got)
+	if got := strings.TrimSpace(ansi.Strip(model.footerBarView(100))); got != "main-model" {
+		t.Fatalf("initial footer bar does not use submission model identity: %q", got)
 	}
 	if got := ansi.Strip(model.InputBox.View()); strings.Contains(got, "main-model · main-provider") {
 		t.Fatalf("compact InputBox should not duplicate model/provider footer: %q", got)
@@ -1132,8 +1132,8 @@ func TestBasicStatePromptFooterUsesSubmissionIdentity(t *testing.T) {
 	if model.InputBox.Model != "updated-model" || model.InputBox.Provider != "updated-provider" {
 		t.Fatalf("model/provider update did not sync InputBox identity: model=%q provider=%q", model.InputBox.Model, model.InputBox.Provider)
 	}
-	if got := ansi.Strip(model.footerBarView(100)); !strings.Contains(got, "updated-model (updated-provider)") {
-		t.Fatalf("compact footer bar did not refresh model/provider: %q", got)
+	if got := strings.TrimSpace(ansi.Strip(model.footerBarView(100))); got != "updated-model" {
+		t.Fatalf("compact footer bar did not refresh model: %q", got)
 	}
 }
 
@@ -1993,7 +1993,7 @@ func TestBasicStateModelCtrlPOpensSettingsAndPersistsAcrossInstances(t *testing.
 	if instance1.InputBox.Value() != "" {
 		t.Fatalf("settings selection should preserve the initially empty draft, got %q", instance1.InputBox.Value())
 	}
-	if view := ansi.Strip(instance1.View()); !strings.Contains(view, "? help") {
+	if view := ansi.Strip(instance1.View()); !strings.HasSuffix(strings.TrimRight(view, " "), "-") {
 		t.Fatalf("settings overlay did not preserve the underlying compact footer view: %q", view)
 	}
 
@@ -2811,7 +2811,7 @@ func TestBasicStateModelModelSelectorOverlaysExistingUI(t *testing.T) {
 		"Anthropic",
 		"OpenAI",
 		"draft prompt text",
-		"gpt-4o (OpenAI)",
+		"gpt-4o",
 	} {
 		if !strings.Contains(view, expected) {
 			t.Errorf("expected overlaid view to contain %q, got:\n%s", expected, view)
@@ -3029,9 +3029,9 @@ func TestBasicStateModelModelStateEventSetsFooterMetadata(t *testing.T) {
 		if models[index].ProviderName != "Startup Provider" || models[index].ModelID != "startup-model" {
 			t.Fatalf("UI %d did not reconcile model state: %q/%q", index, models[index].ProviderName, models[index].ModelID)
 		}
-		footer := ansi.Strip(models[index].footerBarView(120))
-		if !strings.Contains(footer, "startup-model (Startup Provider)") {
-			t.Fatalf("UI %d footer missing model/provider: %q", index, footer)
+		footer := strings.TrimSpace(ansi.Strip(models[index].footerBarView(120)))
+		if footer != "startup-model" {
+			t.Fatalf("UI %d footer = %q, want %q", index, footer, "startup-model")
 		}
 	}
 }
@@ -4776,10 +4776,10 @@ func TestBackgroundStatusLineAndDrawerNavigation(t *testing.T) {
 	m = updated.(BasicStateModel)
 
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "bg: 1 subagent, 1 bash") || !strings.Contains(view, "? help") {
+	if !strings.Contains(view, "1 subagent, 1 bash") {
 		t.Fatalf("expected compact footer background summary in view:\n%s", view)
 	}
-	if strings.Contains(view, "Ctrl+A Bg") || strings.Contains(view, "Ctrl+F Focus") {
+	if strings.Contains(view, "? help") || strings.Contains(view, "Ctrl+A Bg") || strings.Contains(view, "Ctrl+F Focus") {
 		t.Fatalf("footer should not contain removed shortcut hints:\n%s", view)
 	}
 	if strings.Contains(view, "2 subagents") || strings.Contains(view, "[#1 researcher") {
