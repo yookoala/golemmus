@@ -21,7 +21,8 @@ incomplete pairs fail so nothing is silently skipped.
 | `WebClientReconnect.tla` | Browser auto-reconnect backoff controller, hidden-tab retry pause, tab-wake liveness ping recovery for half-open sockets, and reload auto-reattach | `docs/plans/2026-12-28.001-web-pairing-device-tokens-and-auto-reconnect-plan.md` (in the parent repository) |
 | `MultiClientSessionControl.tla` | Multi-client Co-Driver shared session control: cold-restore serialization, cooldown safety, serialized concurrent `send` with busy-race queue diversion, sequenced `EventKindUserPrompt` convergence & optimistic rollback, and caller-scoped `EventKindSelection` isolation | `docs/plans/2026-12-23.005-multi-client-shared-session-control-plan.md` (in the parent repository) |
 | `ModelCatalog.tla` | Model catalog cache & ETag revalidation (`Source.Load`), ordered cumulative rule resolution & auto-tagging (`Resolver.Resolve`), provider-wins context-size fallback (`modelRegistry`), and non-blocking async startup wiring | `docs/plans/2026-12-06.002-model-catalog-plan.md`, `docs/decisions/009-model-catalog.md` (in the parent repository) |
-| `ToolSearch.tla` | Lazy tool loading (`off`/`auto`/`always`), deterministic KV-cache-friendly `InfoForContext` ordering, BM25/regex/direct-select `tool_search`, `CanUseTool` security isolation, direct-call auto-activation, and `RestoreHistory` rehydration | `docs/plans/2026-12-29.002-lazy-tool-loading-and-tool-search-plan.md` (in the parent repository) |
+| `ToolSearch.tla` | Lazy tool loading (`off`/`auto`/`always`), deterministic KV-cache-friendly `InfoForContext` ordering, BM25/regex/direct-select `tool_search`, `CanUseTool` security isolation, direct-call auto-activation, `RestoreHistory` rehydration, and dynamic MCP tool sync with default deferral & per-server `always_load` promotion | `docs/plans/2026-12-29.002-lazy-tool-loading-and-tool-search-plan.md`, `docs/plans/2026-12-30.003-mcp-support-and-tla-spec-plan.md` (in the parent repository) |
+| `MCPManager.tla` | MCP client manager per-server fault-isolated lifecycle, monotonic connection generation epochs, stale `tools/list` rejection, `CanUseTool` security gating, and clean shutdown termination | `docs/plans/2026-12-30.003-mcp-support-and-tla-spec-plan.md` (in the parent repository) |
 
 ## `QueueStateMachine.tla` <-> Go Correspondence
 
@@ -127,12 +128,25 @@ incomplete pairs fail so nothing is silently skipped.
 | TLA+ Symbol | Go File & Symbol |
 | --- | --- |
 | `registered`, `deferred`, `permitted` | `pkg/tool/tool.go` (`Registry`, `ToolMeta`, `RegisterWithOptions`, `SetDeferred`, `CanUseTool`) |
+| `mcpAlwaysLoad`, `DynamicMCPToolSyncAdd`, `DynamicMCPToolSyncRemove` | `pkg/config/config.go` (`MCPServerConfig.AlwaysLoad`), `pkg/tool/tool.go` (`Registry.RegisterWithOptions`, `Registry.UnregisterBySource`, `Registry.ApplyDeferralPolicy`), `pkg/agent/agent.go` (`configureLazyLoading`, `SyncMCPTools`) |
 | `lazyMode`, `aboveThreshold`, `autoEvaluated`, `lazyActive`, `EvalAutoThreshold` | `pkg/config/config.go` (`ToolsConfig`, `LazyLoadConfig`, `LazyLoadPolicy`, `Config.LazyLoadPolicy`), `pkg/agent/turn_runner.go` (`turnRunner.resolveLazyMode`) |
 | `loadedOrder`, `ActiveTools`, `ActiveToolsFor`, `SearchToolIncluded` | `pkg/tool/tool.go` (`Registry.loaded`, `Registry.loadedOrder`, `Registry.InfoForContext`, `Registry.DeferredNamesForContext`) |
 | `SearchBM25`, `SearchRegex`, `DirectSelect` | `pkg/tool/search.go` (`SearchBM25`, `SearchRegex`, `ParseDirectSelect`), `pkg/tool/tool_search.go` (`ToolSearchTool`, `ToolSearchTool.Use`) |
 | `DirectCallAutoActivate` | `pkg/tool/tool.go` (`Registry.UseWithOutcome`, `Registry.Activate`) |
 | `RestoreFromHistory` | `pkg/agent/agent.go` (`Agent.RestoreHistory`, `rehydrateLoadedTools`) |
-| `SecurityIsolation`, `PrefixStability`, `NoDuplicateActiveTools`, `SearchToolPresenceInvariant`, `LoadedSubsetOfDeferredAndPermitted` | `pkg/tool/tool_test.go`, `pkg/tool/search_test.go`, `pkg/tool/tool_search_test.go`, `pkg/agent/tool_search_test.go` |
+| `SecurityIsolation`, `PrefixStability`, `PrefixStabilityAcrossMCPSync`, `DefaultMCPDeferred`, `NoDuplicateActiveTools`, `SearchToolPresenceInvariant`, `LoadedSubsetOfDeferredAndPermitted` | `pkg/tool/tool_test.go`, `pkg/tool/search_test.go`, `pkg/tool/tool_search_test.go`, `pkg/agent/tool_search_test.go`, `pkg/agent/mcp_test.go` |
+
+## `MCPManager.tla` <-> Go Correspondence
+
+| TLA+ Symbol | Go File & Symbol |
+| --- | --- |
+| `managerClosed`, `serverState`, `serverGen`, `serverTools`, `serverToolGen`, `pendingRefresh` | `pkg/mcp/manager.go` (`Manager`, `mu sync.RWMutex`, per-server `serverEntry`, `generation` epoch) |
+| `StartConnect`, `ConnectSucceed`, `ConnectFail`, `DisconnectServer` | `pkg/mcp/manager.go` (`Manager.Start`, `connectServer`), `pkg/mcp/transport.go` (`Connector.Connect`, `SDKConnector`, `Session`) |
+| `TriggerRefresh`, `ApplyRefresh`, `DiscardStaleRefresh` | `pkg/mcp/transport.go` (`ToolListChangedHandler`, `Session.ListTools`), `pkg/mcp/manager.go` (`Manager.refreshTools`, `applyRefresh`) |
+| `Reconnect` | `pkg/mcp/manager.go` (`Manager.Reconnect`), `pkg/hub/hub.go` (`Hub.handleMCPReconnect`) |
+| `permitted`, `StartCall`, `FinishCall` | `pkg/tool/security.go` (`CanUseTool`, `"mcp"` action group, `mcp__<server>__*` glob rules), `pkg/mcp/adapter.go` (`ToolAdapter.Use`), `pkg/mcp/manager.go` (`Manager.CallTool`) |
+| `CloseManager`, `CloseServer` | `pkg/mcp/manager.go` (`Manager.Close`), `pkg/hub/hub.go` (`Hub.Close`) |
+| `TypeOK`, `FaultIsolation`, `NoStaleGenerationOverwrite`, `NoCallDispatchedWhenClosedOrDenied`, `ShutdownTerminatesAll`, `InFlightCallsEventuallyFinish` | `pkg/mcp/manager_test.go`, `pkg/mcp/adapter_test.go`, `pkg/hub/mcp_test.go` |
 
 ## Running TLC locally
 
